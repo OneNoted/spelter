@@ -1,0 +1,15 @@
+error[E0277]: this stack has no provider for `Cloud`
+  --> tests/ui/missing_provider.rs:11:12
+   |
+11 |         cx.add(Widget::new("Main"));
+   |            ^^^ `()` does not include `Cloud`
+   |
+   = help: the trait `Has<Cloud>` is not implemented for `()`
+   = note: pass it to `Stack::providers`; to use several providers, combine them with `spelter::providers!`
+help: the trait `Has<Cloud>` is implemented for `Cloud`
+  --> tests/ui/../common/mod.rs
+   |
+   | spelter::provider_set!(Cloud: Widget);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `Widget` to implement `Declaration<()>`
+   = note: this error originates in the macro `spelter::provider_set` (in Nightly builds, run with -Z macro-backtrace for more info)

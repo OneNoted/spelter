@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "examples/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+
+[workspace.dependencies]
+spelter = { path = "crates/spelter", version = "0.1.0" }
+spelter-macros = { path = "crates/spelter-macros", version = "0.1.0" }
+spelter-aws = { path = "crates/spelter-aws", version = "0.1.0" }
+
+[profile.release]
+strip = "debuginfo"

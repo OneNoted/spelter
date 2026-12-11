@@ -1,0 +1,14 @@
+error: field `uploads` is never read
+  --> tests/ui/grant_never_used.rs:17:5
+   |
+15 | struct Api {
+   |        --- field in this struct
+16 |     photos: s3::GetObject<Photos>,
+17 |     uploads: s3::PutObject<Photos>,
+   |     ^^^^^^^
+   |
+note: the lint level is defined here
+  --> tests/ui/grant_never_used.rs:5:9
+   |
+ 5 | #![deny(dead_code)]
+   |         ^^^^^^^^^

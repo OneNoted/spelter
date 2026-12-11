@@ -1,0 +1,19 @@
+[package]
+name = "notes"
+description = "A spelter example: an S3 bucket and a Lambda function, in one Rust program."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+spelter.workspace = true
+spelter-aws.workspace = true
+
+[dev-dependencies]
+aws-config = "1.14.0"
+aws-sdk-iam = "1.144.0"
+aws-sdk-lambda = "1.165.0"
+aws-sdk-s3 = "1.165.0"
+aws-sdk-ssm = "1.142.0"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "time"] }

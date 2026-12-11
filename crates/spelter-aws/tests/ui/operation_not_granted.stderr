@@ -1,0 +1,5 @@
+error[E0599]: no method named `put` found for struct `GetObject<B>` in the current scope
+  --> tests/ui/operation_not_granted.rs:16:16
+   |
+16 |     api.photos.put("cat.jpg", "not allowed").await?;
+   |                ^^^ method not found in `GetObject<Photos>`
