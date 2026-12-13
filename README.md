@@ -45,17 +45,16 @@ pub fn api() -> lambda::Function<Api> {
 ```
 
 That is the whole backend. The `Api` struct is read twice. When you deploy,
-its fields say what the function needs: the bucket to create, the IAM
-statements, where the secret goes. Inside Lambda it is built, one client per
-field, and passed to `serve`. Nobody writes a policy, an environment variable
-or a client.
+its fields say what the function needs: the bucket to create, what the
+function's role must allow, where the secret goes. Inside Lambda it is built,
+one client per field, and passed to `serve`. Nobody writes a policy, an
+environment variable or a client.
 
 The stack is the same crate's `main`:
 
 ```rust
 fn main() -> std::process::ExitCode {
     Stack::new("notes")
-        .providers(Aws::from_env())
         .program(|cx| async move {
             let api = cx.add(notes::api());
             let bucket = cx.add(notes::Notes);
@@ -73,20 +72,23 @@ $ cargo run -p notes -- deploy --stage demo --yes
 notes stage demo
 Plan: 2 to create
 
-+ Api (AWS.Lambda.Function)
 + Notes (AWS.S3.Bucket)
++ Api (AWS.Lambda.Function)
+    + may read Notes
+    + is given token (AWS.Lambda.Secret)
+    + may write to Notes
 
-✓ Notes (AWS.S3.Bucket) created 0.0s
-✓ Api (AWS.Lambda.Function) created 1.1s
+✓ Notes (AWS.S3.Bucket) created 0.1s
+✓ Api (AWS.Lambda.Function) created 0.9s
 {
-  "bucket": "notes-notes-demo-bkagi4awa5xu",
-  "url": "https://127.0.0.1:39223/_aws/lambda-url/9d60817b6a2e4b2ebc17da31a43d91a6/"
+  "bucket": "notes-notes-demo-adnrbe36pyt4",
+  "url": "https://127.0.0.1:46627/_aws/lambda-url/…/"
 }
 ```
 
-The binary that deploys is the binary Lambda runs. Deploying builds it for
-Lambda's Linux and uploads it. Started by Lambda, it serves the `Api`
-function instead of the command line.
+The plan says what each function may do, in words. The program that deploys
+is the program Lambda runs: deploying builds it again for Lambda's Linux,
+without the parts only a deploy needs, and uploads that.
 
 ## What the compiler checks
 
@@ -95,88 +97,189 @@ small program under `tests/ui` with the error the compiler must give.
 
 | Mistake | The error (paths shortened) |
 | --- | --- |
-| Declaring a resource on a stack that was not given its provider | ``this stack has no provider for `Aws` `` |
-| A function whose bindings name a resource the stack has no provider for | `` `Function<Api>` cannot be declared on this stack `` |
-| Declaring a function that has no handler | `` `Function` cannot be declared on this stack `` |
-| A handler whose first parameter is not a set of bindings | `` `Function<Settings>` cannot be declared on this stack `` |
+| Declaring a function that has no handler | `` `NoHandler` is not something a `Function` can be given `` |
+| A handler whose first parameter is not a set of bindings | `` `Settings` is not something a `Function` can be given `` |
 | Calling an operation that was not granted, such as `put` on a `GetObject` | ``no method named `put` found for struct `GetObject<B>` `` |
+| Granting something no code uses, with `#![deny(dead_code)]` | ``field `uploads` is never read`` |
 | Printing a secret | `` `spelter::Secret` doesn't implement `std::fmt::Display` `` |
+| Writing a secret out as JSON | ``the trait bound `spelter::Secret: serde::Serialize` is not satisfied`` |
 | Passing a secret to a prop that holds an ordinary value | ``the trait bound `Input<String>: From<Secret>` is not satisfied`` |
+| A provider reading a secret while it plans or deletes | ``no field `token` on type `&WidgetProps` `` |
+| A resource type its provider does not list | `` `Pencil` is not in the list of resource types its provider manages `` |
 
-One more holds by construction and needs no error: no client exists while
-the stack is planned. A client is a field of the bindings struct, and that
-struct is only ever built inside the deployed function, so nothing can call
-AWS through one from your machine during a deploy.
+Two more hold by construction and need no error.
+
+- **No client exists while the stack is planned.** A client is a field of the
+  bindings struct, and that struct is only ever built inside the deployed
+  function. Nothing can call AWS through one from your machine.
+- **Each declared resource names its provider.** The stack builds it from
+  the environment. If you remove the last declaration of a type, keep its
+  provider available through `Stack::provide` until cleanup finishes.
+
+## A plan is a promise
+
+A deploy does what its plan shows.
+
+- A provider says what a resource's attributes will be before it exists, as
+  far as it can. A bucket's name and ARN follow from its identity, so the
+  plan knows them and can plan everything that uses them exactly.
+- A value nobody can know yet is shown as `<known after deploy>`. A resource
+  that depends on one is planned as "may update": the deploy then updates it
+  or leaves it alone.
+- If such a resource turns out to need more than that, say a replacement,
+  the deploy stops before it and asks.
 
 ## Secrets
 
-A program names a secret; it never contains one. The value is read when you
-deploy, from the environment or `.env`, and a missing one fails the plan
-before anything changes.
+Use `secret!` to name a value supplied at deploy time. Spelter checks the
+process environment first, then `.env` or the file selected by `--env-file`.
+It reports missing values together before applying changes.
 
-- **Not in state.** spelter never writes a secret value to state. State
-  keeps a salted fingerprint, enough to tell that a secret changed and not
-  enough to read it. There is no key to manage and nothing to decrypt.
-- **Not in the function's configuration.** On Lambda, environment variables
-  are readable by anyone who can read the function. A `lambda::SecretValue`
-  is stored in an encrypted Parameter Store parameter instead. The
-  function's role may read that one parameter, and the function fetches it
+- Supplied inputs and stack outputs keep only salted fingerprints in state.
+  A rotation appears as `<secret> → <secret>` in the plan.
+- A Lambda `SecretValue` uses an encrypted Parameter Store parameter.
+  The role grants access to that parameter. The handler fetches the value
   once per cold start.
-- **Not in output.** Plans, diffs and `{:?}` show `<secret>`. A rotated
-  secret plans as `"<secret>" → "<secret>"`.
-- **Not by accident.** The only way to a value is `.expose()`.
+- A `Secret` redacts debug output and cannot be serialized or displayed.
+  Access the value explicitly with `.expose()`. Providers receive the
+  contents of secret props only during apply.
 
-A provider that *generates* a secret, such as a database password, is
-refused for now: a fingerprint cannot give the value back, and encrypted
-state does not exist yet.
+For a password **generated by a provider**, use a direct `Secret<T>` or
+`Option<Secret<T>>` field on a `#[spelter::attrs]` struct. Configure the
+stack with `.state_key(Secret::new(key_bytes))`. Keep the random 32-byte key
+outside the repository and the state store. Supply the same key on each
+deploy and when restoring a snapshot. Spelter encrypts the attribute record
+with AES-256-GCM and binds it to the stack, stage and resource instance.
+The public attributes stay redacted. Losing the key prevents recovery.
+See the [copy, rename and tamper tests](crates/spelter/tests/encrypted.rs).
+
+## Evolving a deployed stack
+
+Use `.renamed_from("Old")` on a declaration to keep the physical resource.
+An ID starting with `/` is relative to the stack root. Other IDs are relative
+to the current scope. A rename can free the old ID for a different object.
+
+```rust,ignore
+let files = cx.add(s3::Bucket::new("Files").renamed_from("Uploads").versioning(true));
+let domain = StackRef::new("network", "prod").output::<String>("domain");
+let shared = cx.lookup(s3::Bucket::new("Shared").name("existing-bucket"));
+```
+
+A lookup never takes ownership. Cross-stack reads use the last deployed
+state. Use `cx.action("Migrate", input, run)` for a deploy step that returns
+a typed output. Include every dependency in the input. Successful results
+are reused until inputs change or you pass `--force`. An interrupted action
+can run again. [Command and build examples](crates/spelter/tests/actions.rs)
+show how to include file contents and verify the resulting artifact.
+
+Use `plan --json` for a machine-readable plan. Both plan and deploy accept
+`--adopt` and `--force`. Run `drift --json` to compare observed attributes
+with the deployed state. Exit 2 means drift, 3 means an interrupted deploy
+and 1 means the check failed. `drift --repair` uses the last deployed inputs,
+checks ownership and leaves stack outputs alone. It skips actions and private
+generators. Use `deploy` to supply missing secrets, recompute mapped outputs
+or finish interrupted work.
+
+### Inspecting providers and state
+
+Linked crates register resource types with `manages!` and can add commands,
+dev services and state stores with [`contribute!`](crates/spelter/src/contributions.rs).
+Inspect them without running the stack program. The last two commands
+contact the selected AWS account.
+
+```sh
+cargo run --locked -p notes -- providers
+cargo run --locked -p files --features postgres -- state backends
+cargo run --locked -p notes -- --profile sandbox provider aws whoami
+cargo run --locked -p notes -- --profile sandbox list AWS.S3.Bucket
+```
+
+`--profile` selects an existing AWS profile for the default provider.
+It takes precedence over the process's `SPELTER_PROFILE`, followed by the
+SDK's normal configuration. An env file cannot select a profile.
+`list TYPE` includes unmanaged objects. Use `state ls` for the stage's
+records and `state show ID` to inspect one. `state delete ID --yes`
+forgets an unprotected resource with no dependents or unfinished work.
+It leaves the object and stack outputs in place.
+
+### Moving state
+
+Local files are the default. For shared state pass
+`spelter_postgres::PostgresState::connect(config, tls).await?` to
+`Stack::state` before building the app. Each active stage holds a PostgreSQL
+session lock. Use direct connections or session pooling.
+
+Stop deployments before moving a stage. When both stores are linked, the
+CLI locks both stages, copies and verifies the snapshot, then clears the
+source. On Unix, the `files` example can use an absolute socket directory
+in `SPELTER_POSTGRES_SOCKET`. The process variable `SPELTER_POSTGRES_DATABASE`
+defaults to `postgres`.
+
+```sh
+cargo run --locked -p files --features postgres -- state migrate --stage demo --to postgres --yes
+cargo run --locked -p files --features postgres -- --backend postgres plan --stage demo
+```
+
+`--backend` lasts for one invocation. Keep selecting the destination or
+change the stack's configured store. If interrupted after the copy,
+repeat the original migration before deploying. A different snapshot at
+the destination blocks the transfer.
+
+You can also export from the old store, then configure the same program
+to use the empty destination. Import only trusted snapshots. These commands
+operate on state without changing the cloud.
+
+```sh
+cargo run -- state export --stage demo > stage.json
+# Switch the configured store here.
+cargo run -- state import stage.json --stage demo --yes
+cargo run -- plan --stage demo
+```
+
+Keep the archive private. It contains resource metadata, public values and
+any encrypted attribute records. Resume deployments from a single store.
+
+Local state stores each resource in a separate file. IDs such as `A_/B`,
+`A/_B` and `A___B` are distinct. Spelter uses a digest for ambiguous or
+overlong filenames. The next writer moves an old ambiguous file using the
+ID recorded inside it. If two IDs previously overwrote one file, restore
+the missing row from a backup before deploying.
 
 ## Status
 
-Early. What exists is tested; what does not exist is listed below.
+Early. The [Alchemy parity checklist](docs/parity.md) links the Rust tests
+to the upstream behaviours they cover and tracks the remaining work.
 
 | Works | How it was checked |
 | --- | --- |
-| The engine: plan, create, update, replace, delete in dependency order, resume after a failed deploy, adoption, `retain`, stages, sealed secrets | 26 tests against an in-memory cloud |
-| The compile-time guarantees above | 8 programs that must fail to compile |
-| `AWS.S3.Bucket` and `AWS.Lambda.Function` lifecycles, the role and policy a function's bindings add up to, function URLs, secrets in Parameter Store and their rotation | Tests against the [AWS Emulator](https://github.com/aws/aws-emulator) |
-| The runtime half: the deployed program serving requests with the clients and the secret it was given | The real binary, started the way Lambda starts it, against the emulator. Also by hand: the cross-built artifact inside AWS's `provided:al2023` Lambda image |
+| Plans, dependency order, replacement, recovery, adoption, removal policies, stages, sealed secrets, retries and locking | [Lifecycle tests](crates/spelter-engine/tests/lifecycle.rs) driven by documents against an in-memory cloud |
+| Retry and rollback after interrupted deployments | [Simulation](crates/spelter-engine/tests/simulation.rs) across engine, cloud and user-selected names, including stalls and lost replies |
+| Typed props, outputs, secrets, resources as types, scoped bindings and services | [Stacks](crates/spelter/tests/stack.rs), [functions](crates/spelter/tests/functions.rs) and [notes scopes](examples/notes/tests/scopes.rs) |
+| The compile-time guarantees above | 9 programs that must fail to compile |
+| `AWS.S3.Bucket` and `AWS.Lambda.Function` lifecycles, the role and policy a function's bindings add up to, function URLs, secrets in Parameter Store and their rotation | Tests against the [AWS Emulator](https://github.com/aws/aws-emulator), and the commands above run by hand against it |
+| The runtime half: the deployed program serving requests with the clients and the secret it was given | The real binary, started the way Lambda starts it, against the emulator |
+| Lambda calls, SQS subscriptions and partial retries | [Jobs](examples/jobs/tests/queue.rs) matches HTTP response IDs to the consumer's logs and checks that the queue drains |
+| Workers, service bindings, KV and queue delivery | [Two Rust Workers](examples/edge) running together in local Wrangler |
+| Shared state and migration | [Separate PostgreSQL sessions](crates/spelter-postgres/tests/shared.rs) test locking and rollback. [CLI tests](examples/files/tests/cli.rs) move a stage between stores |
 
-**It has not been deployed to a real AWS account.** The emulator does not
-enforce IAM policies and does not run Rust functions, so two things are
-still unproven: that AWS accepts the generated policy as written, and how a
-new role's propagation delay behaves.
+### Remaining gaps
 
-### Not here yet, compared with Alchemy
+The AWS tests use an emulator and a local Rust runtime. A live deployment
+still needs to verify IAM enforcement, role propagation and Lambda event
+delivery. The Cloudflare provider writes local Wrangler configurations.
+KV and queues are local bindings. Remote provisioning remains open.
 
-The engine:
+The engine can [replace and repair peers](crates/spelter-engine/tests/cycles.rs)
+in circular bindings with stable attributes. It rejects cycles that need
+values first produced during apply. A local Lambda runs one request at a
+time. The caller observes a deadline, but a timeout cannot interrupt code
+in a separate process. Profile creation, external secret services, remote
+log streaming and hosted per-PR previews remain open.
 
-- Shared state stores and a lock. State is local files, so two people must
-  not deploy the same stage at once.
-- Encrypted state, needed for secrets a provider generates.
-- Drift detection, renaming a resource without replacing it, `protect`,
-  references to other stacks and stages, looking up resources spelter does
-  not manage, deploy-time actions, bindings that form a cycle.
-
-The tooling:
-
-- A `dev` mode, log tailing, credential profiles, a standalone CLI. You run
-  `cargo run -- deploy`.
-- Secret sources beyond the environment and `.env`, such as Doppler,
-  Infisical and 1Password.
-- A test harness that deploys a stage per test, per-pull-request previews,
-  telemetry.
-
-The runtime:
-
-- Event sources, calls between functions, queues, workflows, containers.
-- Stripping deploy-time code from the function. The binary carries it; the
-  example comes to 9 MB zipped.
-- A function's zip must fit Lambda's 50 MB direct upload, and built zips
-  pile up in `.spelter/artifacts`.
-
-Coverage: two AWS resources and five bindings, where Alchemy has hundreds
-across many clouds. And nothing of Alchemy's domain modelling or AI
-processes.
+Lambda plans build the function. Direct uploads must fit the 50 MB limit
+and `.spelter/artifacts` retains builds. The [upstream inventory](docs/provider-inventory.md)
+shows the wider provider surface. Most services, workflows, domain modelling
+and AI APIs remain unimplemented.
 
 ## Try it
 
@@ -188,6 +291,78 @@ cargo run -p files -- deploy
 cargo run -p files -- destroy
 ```
 
+**With an AWS emulator.** Install [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started-linux.html)
+or point `AWS_EMULATOR_BIN` at its executable. Start the regular application
+binary with a token for the local notes API.
+
+```sh
+NOTES_WRITE_TOKEN=local-notes cargo run --locked -p notes -- dev Api
+```
+
+The [AWS dev service](crates/spelter-aws/src/emulator.rs) starts a private
+emulator, deploys to temporary state and serves the [Rust HTTP handler](examples/notes/src/lib.rs)
+on `127.0.0.1:8787`. It waits for the function's first runtime poll before
+reporting readiness. Pass `--port 0` for a free port. To reload on Rust and
+Cargo changes, run `scripts/aws-local --watch` instead. Notes survive
+restarts until the launcher exits. In a second shell, try
+
+```sh
+curl -X PUT -H "Authorization: Bearer ${NOTES_WRITE_TOKEN:-local-notes}" \
+  --data 'milk' http://127.0.0.1:8787/shopping
+curl http://127.0.0.1:8787/shopping
+```
+
+Run `scripts/aws-local --stage preview_42 --check` to exercise the API on a
+free port and stop. You can also give the emulator to a command or test
+suite. The provider sets the child's SDK configuration, certificate and
+state directory. The parent's environment stays unchanged.
+
+```sh
+cargo run --locked -p notes -- dev -- cargo run --locked -p notes -- provider aws whoami
+cargo run --locked -p jobs -- dev -- cargo test --locked -p jobs --test queue -- --include-ignored
+```
+
+If multiple providers supply a dev service, select one with `--provider aws`.
+The HTTP server rejects explicit remote resources. Use `--local deploy`
+with configured local providers for a mixed deployment. Commands passed
+after `--` run normally and can access anything available to that process.
+
+**With several Lambda functions.** Start the [jobs example](examples/jobs/src/lib.rs).
+
+```sh
+cargo run --locked -p jobs -- dev Submit
+```
+
+In a second shell, send a job.
+
+```sh
+curl -i --data 'first' http://127.0.0.1:8787/
+```
+
+`Submit` calls `Publish`, which sends the message to SQS. The HTTP response
+is `202` with the message ID. Look for that ID in the `[Consume]` log.
+Only `Publish` gets the send grant. To call another Lambda from your own
+handler, enable the `invoke` feature on `spelter-aws` and bind
+[`InvokeFunction<F>`](crates/spelter-aws/src/lambda/invoke.rs) to its declaration.
+
+`dev` starts every function and gives each public function URL a local
+listener. Naming a function also exposes that handler locally on the
+requested port. Other listeners get free ports. Subscription handlers
+receive messages from the emulator. Failed messages become available
+again after the queue's visibility timeout.
+
+**With local Workers.** Install Wrangler and `worker-build` 0.9, then run
+
+```sh
+rustup target add wasm32-unknown-unknown
+scripts/edge-local
+```
+
+The gateway at `http://127.0.0.1:8788` passes requests to a second Worker.
+`PUT /shopping` stores a note. `GET /processed/shopping` returns `yes` after the
+queue consumer writes its receipt. Deleting a Worker configuration leaves
+Wrangler's local storage alone.
+
 **On AWS.** The `notes` example is a fuller version of the program above:
 `PUT` stores a note if the request carries the write token. It needs AWS
 credentials (`AWS_PROFILE`, SSO, or environment variables), a region, a
@@ -198,20 +373,42 @@ write token, and a tool to build for Lambda's Linux:
 echo 'NOTES_WRITE_TOKEN="pick something long"' >> .env
 cargo run -p notes -- plan      # builds the function, changes nothing
 cargo run -p notes -- deploy
-cargo run -p notes -- destroy
 ```
 
-Every program has the same commands: `deploy`, `plan`, `destroy`, `outputs`
-and `state`. `--stage` selects the stage, which defaults to `$SPELTER_STAGE`
-and then `dev_$USER`. Without a terminal, `deploy` and `destroy` refuse to
-run unless you pass `--yes`.
+To run the same HTTP checks against this stage, export `NOTES_WRITE_TOKEN`
+and run `scripts/notes-check "$NOTES_URL"` with the deployed HTTPS URL.
+This writes one new note under a random key. Run `cargo run -p notes -- destroy`
+to remove the demo stage and its notes.
+
+Every program has `deploy`, `plan`, `drift`, `destroy`, `outputs`, `document`,
+`state`, `list` and `providers`. Linked providers supply the implementations
+of `dev` and `provider` commands. Without a terminal, `deploy` and `destroy`
+require `--yes`.
+
+**Stage selection changed.** The CLI uses `--stage`, then `SPELTER_STAGE`
+in the process environment or selected env file, then `live_$USER`.
+With `dev` or `--local`, the fallback is `dev_$USER` and declarations default to
+registered local providers. A missing local provider fails. During
+`--local deploy`, explicit `.remote()` resources use their remote provider
+and cleanup follows the provider recorded in state. The isolated `dev`
+server refuses remote declarations. Keep local and remote deployments
+in separate stages to avoid replacing one with the other.
+
+The username keeps its case and unsupported characters become hyphens.
+Existing state stays in its original stage. Use `state stages` to find
+the previous name and pass it explicitly, for example `--stage dev_sam`.
 
 ## How it works
 
 **A program declares what should exist.** `cx.add(Notes)` touches nothing.
-It registers the bucket on the stack and returns a handle. `deploy` compares
-everything declared with the state of the last deploy, shows the plan, and
-applies the difference. A resource that is no longer declared is deleted.
+It records the bucket and returns a handle. What a program declares is a
+*stack document*: plain data. `cargo run -- document` prints it.
+
+**An engine plans and applies the document.** It compares the document with
+the state of the last deploy, shows the plan, and does what the plan shows.
+A resource that is no longer declared is deleted. The engine knows nothing
+about Rust types, clouds or capabilities, which is what will let a program
+in another language use the same one.
 
 **Outputs order the deploy.** A handle's fields are `Output<T>`: typed values
 that exist once the resource does. Passing one to another resource is what
@@ -223,69 +420,147 @@ let name = bucket.name.map(|name| name.to_uppercase());   // Output<String>
 let arn = interpolate!("{}/*", bucket.arn);                // Output<String>
 ```
 
-**Stages are separate copies.** Each stage has its own state and its own
-physical names (`notes-Api-prod-…`, `notes-Api-dev-sam-…`), so `dev` and
-`prod` never touch each other.
+**Stages are separate copies.** Each stage has its own state and generated
+physical names (`notes-Api-prod-…`, `notes-Api-dev-sam-…`). Explicit names
+must also be unique if the provider shares them across stages.
 
-**Bindings are types.** `s3::GetObject<Notes>` is the permission and the
-client at once. A struct of them composes: one that derives `Bindings` can be
-a field of another, so a service can own its infrastructure and a function
-only needs to hold the service. Both the deploy and the running function
-derive names from the same types, which is why nothing has to be kept in
-sync.
+**Bindings are types.** `s3::GetObject<Notes>` is the permission, the
+configuration and the client at once. A struct of them composes: one that
+derives `Bindings` can be a field of another, so a service can own its
+infrastructure and a function only needs to hold the service. What a
+capability passes from the deploy to the running code travels under the
+name of the field that holds it, so there is no environment variable to
+name twice.
 
-**Failures are safe to retry.** State records what was in progress. Physical
-names are derived from an instance ID that is saved before the cloud is
-called, so a retried create finds what the first attempt made instead of
-making a second one.
+**Bindings use the function's scope.** Adding `notes::api()` in scopes
+`Alice` and `Bob` gives each its own bucket, `Alice/Notes` and `Bob/Notes`.
+To share a bucket, bind its handle explicitly.
+
+```rust
+let shared = cx.add(notes::Notes);
+let public = cx.bind::<notes::Notes>(&shared);
+public.scope("Alice").add(notes::api());
+public.scope("Bob").add(notes::api());
+```
+
+**Upgrading a nested application** requires checking the plan. Earlier
+versions implicitly used the root bucket. Keep the original root declaration
+and bind it as above if you want to keep sharing. Otherwise the old bucket
+can appear as a deletion. Binding a handle does not move data.
+
+**A capability is ordinary code.** Both halves are one `impl`. This is
+`s3::GetObject`, shortened:
+
+```rust
+impl<B: Declare<Resource = Bucket> + Default + 'static> Bindings<lambda::Function> for GetObject<B> {
+    /// What the client needs at run time: the bucket's name.
+    type Wiring = String;
+
+    /// While the stack is planned: what to allow, and what to pass on.
+    fn grant(cx: &Scope) -> Result<Grant<lambda::Function, String>> {
+        let bucket = cx.resolve::<B>();
+        Ok(Grant::new("AWS.S3.GetObject", &bucket.name)
+            .may("read", &bucket)
+            .allow(Statement::allow(["s3:GetObject"], [interpolate!("{}/*", bucket.arn)])))
+    }
+
+    /// Inside the function: the same value comes back.
+    async fn connect(bucket: String, env: &lambda::Env) -> Result<Self> {
+        Ok(GetObject::new(env, bucket))
+    }
+}
+```
+
+**Resource policies travel with the declaration.** For example, protect a
+bucket in production and refuse adoption even when the deploy uses `--adopt`.
+
+```rust
+cx.add(
+    s3::Bucket::new("Logs")
+        .protect_if(cx.stage() == "prod")
+        .adopt_if(false),
+);
+```
+
+- `.protect()` blocks deletion and replacement. To lift protection, deploy
+  the resource under another policy first. A policy-only deploy can show
+  no infrastructure changes and still persist the new policy.
+- `.retain()` leaves the physical object behind when the stack forgets it.
+  `.destroy()` selects normal deletion. `.protect_if(false)` preserves the
+  previous choice, and `.retain_if(false)` selects deletion.
+- `.adopt()` allows a takeover for this resource. A known target is checked
+  during planning and again before creation or replacement. If a name only
+  resolves during deployment, its dependencies may already have run.
+- `cx.with_removal_policy(RemovalPolicy::Protect)` and
+  `cx.with_adoption(false)` set defaults for a scope and its descendants.
+  An explicit resource policy wins. Conflicting declarations of the same
+  ID are errors.
+
+**Recovery uses physical identity.** The engine records intent before a
+provider changes anything. If a later deploy returns to an earlier name, it
+can restore that generation and take it off the cleanup list.
+
+**The function does not carry the deployer.** Deploying builds the program a
+second time with `--cfg spelter_function`. Under that flag the engine, the
+command line, the providers and the cloud's control-plane clients are not
+compiled. The build checks the result and refuses a binary that still has
+the deployer in it.
 
 ## Anything with an API
 
-A provider is a struct for the props, a struct for the attributes, and a
-type with two functions. This is the provider from the `files` example:
+The [files provider](examples/files/src/main.rs) defines props, attributes
+and the operations that manage a file.
 
 ```rust
 #[spelter::resource("Example.File", attrs = FileAttrs, provider = Files)]
 pub struct File {
     /// Changing the path replaces the file.
     #[prop(required, immutable)]
-    pub path: Input<String>,
-    pub content: Input<String>,
+    pub path: String,
+    pub content: String,
 }
 
 #[spelter::attrs]
 pub struct FileAttrs {
     pub path: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
 }
 
 /// A real provider would hold an API client.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Files;
 
-spelter::provider_set!(Files: File);
+spelter::manages!(Files: File);
 
 impl Provider<File> for Files {
+    fn physical_key(&self, _: spelter::Identity<'_>, props: &FileProps) -> Result<String> {
+        Ok(std::path::absolute(&props.path)?.to_string_lossy().into_owned())
+    }
+
+    /// Check whether it exists and who owns it.
+    async fn observe(&self, request: Observe<'_, File>) -> Result<Option<Found<FileAttrs>>> {
+        // ...
+    }
+
     /// Called for creates and updates alike. Look at what exists, then
     /// change only what differs. It must be safe to run twice.
-    async fn reconcile(&self, request: Reconcile<'_, File>) -> Result<FileAttrs> {
-        let path = Path::new(request.news.path.as_str());
+    async fn apply(&self, request: Apply<'_, File>) -> Result<FileAttrs> {
+        let path = Path::new(&request.props.path);
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)?;
         }
         let existing = std::fs::read_to_string(path).ok();
-        if existing.as_deref() != Some(request.news.content.as_str()) {
-            std::fs::write(path, request.news.content.as_bytes())?;
+        if existing.as_deref() != Some(request.props.content.as_str()) {
+            std::fs::write(path, request.props.content.as_bytes())?;
         }
-        Ok(FileAttrs {
-            path: std::path::absolute(path)?.to_string_lossy().into_owned(),
-            bytes: request.news.content.len() as u64,
-        })
+        attrs(request.props)
     }
 
     /// A file that is already gone counts as deleted.
     async fn delete(&self, request: Delete<'_, File>) -> Result<()> {
-        match std::fs::remove_file(&request.output.path) {
+        match std::fs::remove_file(&request.props.path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }
@@ -293,20 +568,25 @@ impl Provider<File> for Files {
 }
 ```
 
-`#[spelter::resource]` generates `File::new(id, path)`, a setter per optional
-prop, and the typed handle. `#[prop(immutable)]` is all it takes for a change
-to replace the resource instead of updating it. A provider can also implement
-`diff`, to decide that itself, and `read`, so the engine can find a resource
-that exists but is missing from state.
+You write the props as the provider reads them: plain values.
+`#[spelter::resource]` turns the struct into what a program declares,
+`File::new(id, path).content(...)`, where every prop also accepts an output
+of another resource, and into `FileProps`, what the provider is handed with
+every value filled in. `#[prop(immutable)]` is all it takes for a change to
+replace the resource instead of updating it.
 
-A stack takes one with `Stack::new("app").providers(Files)`. To use several
-in one stack, name them:
+If a user can choose a physical address, implement `physical_key` with the
+same naming rules as `observe`, `apply` and `delete`. The default key is
+the instance ID. Ownership is a separate check. An untagged file created
+just before a crash may require explicit adoption because the file provider
+has no record linking it to this stack.
 
-```rust
-spelter::providers! {
-    pub struct Clouds { pub aws: Aws, pub files: Files }
-}
-```
+A provider can also implement `plan`, to say what applying will do before
+doing it. The more it says, the more a plan can promise.
+
+A failure has a kind. A provider that returns `Error::not_ready(...)` is
+tried again after a pause; one that reports a missing thing while deleting
+has succeeded.
 
 ## Coming from Alchemy
 
@@ -317,28 +597,54 @@ spelter::providers! {
 | `yield* S3.Bucket("Logs", { ... })` | `cx.add(s3::Bucket::new("Logs").tags(...))` |
 | `Output.map`, `Output.interpolate` | `output.map(...)`, `interpolate!(...)` |
 | `yield* AWS.S3.GetObject(Photos)` in the constructor | A field `photos: s3::GetObject<Photos>` |
-| A Layer that owns its resources | A struct that derives `Bindings`, used as a field |
+| A binding's contract and its implementation Layer | One `impl Bindings<Host>` with `grant` and `connect` |
+| A Layer that owns its resources | A struct that derives `Bindings`, used as a field; a trait when there is more than one way to provide it |
 | Constructor Effect returning `{ fetch }` | `.http(serve)` with `async fn serve(api: &Api, request)` |
 | `RuntimeContext` marks what only works inside a handler | Clients exist only inside the deployed function |
-| A missing provider is a type error | A missing provider is a compile error |
+| A missing provider is a type error | Each resource type names its provider |
+| `RemovalPolicy.protect()`, `RemovalPolicy.retain()` | `.protect()`, `.retain()` |
+| `adopt(true)`, `adopt(false)` | `.adopt()`, `.adopt_if(false)` |
 | `Config.Redacted("API_KEY")` bound as a secret | `secret! { pub ApiKey = "API_KEY"; }` and a `lambda::SecretValue<ApiKey>` field |
-| Secrets in state are encrypted if you configure it | Secrets are never in state |
-| The bundler ships the same file to the function | Cargo builds the same binary for the function |
+| Secrets in state are encrypted if you configure it | Supplied values are fingerprinted. Generated private attributes require a state key |
+| The bundler ships the same file to the function | Cargo builds the same program for the function, without the deployer |
 | `alchemy deploy --stage prod` | `cargo run -- deploy --stage prod` |
 
 ## Testing
 
-```sh
-cargo test --workspace
+Use `app.test()` from an async Rust test. The shared stage defaults to
+`SPELTER_TEST_STAGE` or `test_$USER`. Use `.stage("pr-42")` to override it.
+Call `.deploy().await?` and `.destroy().await?` to manage that shared stage
+across checks. For an isolated copy with automatic teardown, use `.run()`.
+
+```rust,ignore
+app.test().local().run(|deployment| async move {
+    let name = deployment.output::<String>("bucket")?;
+    assert!(!name.is_empty());
+    Ok(())
+}).await?;
 ```
 
-The tests that create AWS resources run only when `AWS_ENDPOINT_URL` points
-at this machine, and skip otherwise. To run them, start the
-[AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started.html),
-set the variables from
-[its guide](https://docs.aws.amazon.com/emulator/latest/userguide/point-sdk-to-emulator.html)
-(including `SSL_CERT_FILE` for the AWS SDK for Rust), and set
-`NOTES_WRITE_TOKEN` to anything.
+Each run appends a random suffix to the stage name. The harness attempts
+cleanup after success, an error or an unwinding panic. Killing the process
+or cancelling its future can leave a stage behind. Protection and retention
+policies still apply. Use `.local()` with a stack that registers local
+providers. The default uses the same providers as a normal deploy.
+
+### Workspace checks
+
+Run `scripts/check core` with Python 3 and Rust. It checks formatting,
+Clippy, the workspace tests and each example's Lambda build separately.
+Service tests are marked ignored in a regular Cargo run. Run
+[`scripts/check`](scripts/check) for the full suite, or choose one service.
+
+| Command | Requirements and checks |
+| --- | --- |
+| `scripts/check postgres` | `initdb` and `pg_ctl` on PATH or in `PG_BIN`. Starts a temporary server on a private Unix socket for locking, rollback and CLI migration. |
+| `scripts/check aws` | AWS Emulator on PATH or at `AWS_EMULATOR_BIN`. Exercises Notes and Jobs, including the HTTP listener, S3, SQS and Lambda calls. |
+| `scripts/check edge` | Wrangler, `worker-build` and the Wasm target described above. Checks the gateway, Worker binding, KV, queue delivery, drift and cleanup. |
+
+The simulation prints a seed when it fails. Run one case again with
+`SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`.
 
 The compile-fail tests compare compiler output word for word, so a compiler
 upgrade can change them. Regenerate with `TRYBUILD=overwrite` and read the
@@ -346,14 +652,27 @@ diff.
 
 `spelter_aws::lambda::testing::LocalLambda` is a small stand-in for the Lambda
 runtime interface. A test can start your program as Lambda would and send it
-events or HTTP requests; see `examples/notes/tests/emulator.rs`.
+events or HTTP requests. For several handlers, start a
+[`LocalStack`](crates/spelter-aws/src/lambda/testing/session.rs) inside
+`dev -- COMMAND`. Use `function(id)` to invoke a handler and `logs()` to
+subscribe to tagged stdout and stderr. The [queue test](examples/jobs/tests/queue.rs)
+follows both attempts of one job.
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `crates/spelter` | The engine: outputs, resources, providers, bindings, plan and apply, state, secrets, the command line. It knows no cloud. |
+| `crates/spelter-core` | The stack document, values and errors, and the contracts around the engine: what it asks of a provider, of a program and of a state store |
+| `crates/spelter-engine` | The engine: plans and applies a document. It knows no language and no cloud |
+| `crates/spelter` | The Rust SDK: typed resources, outputs, bindings, secrets, the function runtime and the command line |
 | `crates/spelter-macros` | `#[spelter::resource]`, `#[spelter::attrs]` and `#[derive(Bindings)]` |
-| `crates/spelter-aws` | S3 buckets, Lambda functions, and the bindings between them |
+| `crates/spelter-aws` | S3, Lambda, SQS, subscriptions and runtime bindings |
+| `crates/spelter-cloudflare` | Local Wrangler configuration and Worker bindings |
+| `crates/spelter-postgres` | Shared state with stage locking |
 | `examples/files` | A provider from scratch; runs without an account |
 | `examples/notes` | A bucket, a Lambda function with a URL, and a secret |
+| `examples/jobs` | HTTP entry point, Lambda publisher and SQS consumer |
+| `examples/edge` | Workers, service binding, KV and a queue |
+| [Provider inventory](docs/provider-inventory.md) | Source index produced by [the inventory script](scripts/alchemy_inventory.py) |
+| [Parity checklist](docs/parity.md) | Tested Alchemy behaviours and the remaining work |
+| `docs/foundation.md` | Why the foundation is shaped this way, what was measured, and what is left |

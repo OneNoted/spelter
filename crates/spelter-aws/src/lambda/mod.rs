@@ -7,9 +7,16 @@
 //! use spelter::prelude::*;
 //! use spelter_aws::{lambda, s3};
 //!
-//! spelter::declare! {
-//!     /// Where photos are stored.
-//!     pub Photos: s3::Bucket = s3::Bucket::new("Photos");
+//! /// Where photos are stored.
+//! #[derive(Default)]
+//! pub struct Photos;
+//!
+//! impl Declare for Photos {
+//!     type Resource = s3::Bucket;
+//!
+//!     fn declare(self, _: &StackInfo) -> s3::Bucket {
+//!         s3::Bucket::new("Photos")
+//!     }
 //! }
 //!
 //! /// Everything the API is given. Nothing else is in its role's policy.
@@ -32,9 +39,10 @@
 //! ```
 //!
 //! Deploying builds this same program for Lambda's Linux, uploads it,
-//! creates the function's role with one statement per field of `Api`, and
-//! passes the bucket's name in the environment. Inside Lambda the program
-//! builds an `Api`, with a client per field, and serves requests with it.
+//! creates the function's role with what each field of `Api` asks it to
+//! allow, and wires the bucket's name to the field that reads it. Inside
+//! Lambda the program builds an `Api`, with a client per field, and serves
+//! requests with it.
 //!
 //! The types rule out three mistakes. `api.photos.put(...)` does not
 //! compile, because reading was all that was granted. A function without a
@@ -42,13 +50,22 @@
 //! planned, so nothing can call AWS through one from your machine.
 
 mod build;
+#[cfg(not(spelter_function))]
+mod compile;
+#[cfg(not(spelter_function))]
+mod deploy;
 mod function;
+#[cfg(feature = "invoke")]
+mod invoke;
+#[cfg(feature = "invoke")]
+pub use invoke::InvokeFunction;
+#[cfg(not(spelter_function))]
 pub mod testing;
 
 pub use build::{Build, CodeArtifact, Tool};
 pub use function::{
-    Architecture, Event, Function, FunctionAttrs, FunctionAttrsOutputs, FunctionBinding,
-    FunctionEnv, FunctionResource, Handler, NoHandler, SecretValue,
+    Architecture, Env, Event, Function, FunctionAttrs, FunctionAttrsOutputs, FunctionProps,
+    Handler, NoHandler, SecretValue,
 };
 pub use lambda_http::{self, Body, Request, RequestExt, Response};
 pub use lambda_runtime::{self, Context};

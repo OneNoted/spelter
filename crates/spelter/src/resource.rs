@@ -1,84 +1,204 @@
 //! Resources: named things in a cloud that spelter manages.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::future::Future;
 use std::ops::Deref;
-use std::pin::Pin;
 use std::sync::Arc;
 
+use futures::future::LocalBoxFuture;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value as Json;
+use spelter_core::{Data, Result};
 
-use crate::error::Result;
-use crate::output::Output;
-use crate::provider::{Has, Provider};
+use crate::binding::Given;
+#[cfg(not(spelter_function))]
+use crate::provider::Provider;
+#[cfg(not(spelter_function))]
+use crate::registry::Manages;
 use crate::scope::Scope;
+use crate::value::{Input, Output, Pending, Value};
 
-/// What every resource declaration carries besides its props.
-#[derive(Clone, Debug, Default)]
-pub struct Meta {
-    /// The logical ID: the name of the resource within its stack.
-    pub id: String,
-    /// Keep the cloud object when the resource leaves the stack.
-    pub retain: bool,
+/// How to handle an object when it leaves the stack or is replaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemovalPolicy {
+    /// Delete the physical object.
+    #[default]
+    Destroy,
+    /// Forget the object and leave it in place.
+    Retain,
+    /// Refuse the removal or replacement.
+    Protect,
 }
 
-impl Meta {
-    /// Metadata for a resource with this logical ID.
+/// What a program says about one resource: its ID and its props.
+///
+/// Resource types hold one and fill it in through their setters. Programs
+/// do not use it directly.
+#[derive(Clone, Default)]
+pub struct Declaration {
+    pub(crate) id: String,
+    pub(crate) removal: Option<RemovalPolicy>,
+    pub(crate) adopt: Option<bool>,
+    pub(crate) former: Vec<String>,
+    pub(crate) lookup: bool,
+    pub(crate) local: Option<bool>,
+    pub(crate) props: BTreeMap<String, Pending>,
+}
+
+impl Declaration {
+    /// A declaration with this ID and no props.
     pub fn new(id: impl Into<String>) -> Self {
-        Meta {
+        Declaration {
             id: id.into(),
-            retain: false,
+            ..Self::default()
         }
+    }
+
+    /// Set one prop.
+    pub fn set<T>(&mut self, name: &str, value: impl Into<Input<T>>) {
+        self.props.insert(name.to_string(), value.into().pending);
+    }
+
+    /// The ID: the name of the resource within its scope.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 }
 
-/// A kind of resource: its type name, its input props (the struct itself),
-/// its output attributes, and what manages it.
+impl fmt::Debug for Declaration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct(&self.id);
+        for (name, value) in &self.props {
+            debug.field(name, &Input::<Json>::from_pending(value.clone()));
+        }
+        debug.finish()
+    }
+}
+
+/// A kind of resource.
 ///
-/// Implement it with [`#[spelter::resource]`](crate::resource), which also
-/// generates the constructor and a setter per prop.
-pub trait Resource: Serialize + DeserializeOwned + Clone + Send + Sync + 'static {
+/// Implement it with [`#[spelter::resource]`](crate::resource), which
+/// turns a struct of props into three things: the declaration a program
+/// writes (`Bucket::new("Photos").force_destroy(true)`), the props a
+/// provider reads (`BucketProps`), and, if any prop is a secret, the
+/// secrets a provider is handed while applying (`BucketSecrets`).
+pub trait Resource: Sized + 'static {
     /// The type name, for example `AWS.S3.Bucket`. It is recorded in state.
     const TYPE: &'static str;
+
+    /// The package the type comes from. It is recorded in state, so that
+    /// an error about a type the program no longer knows can say what to
+    /// add back.
+    const ORIGIN: &'static str;
+
+    /// The props as a provider reads them: every value filled in. It never
+    /// holds a secret, so it can be rebuilt from state.
+    type Props: DeserializeOwned + Send + Sync + 'static;
+
+    /// The props that are secrets. A provider is handed them only while
+    /// applying. `()` for a resource without any.
+    type Secrets: Send + Sync + 'static;
 
     /// What the resource reports back once deployed.
     type Attrs: Attrs;
 
-    /// The data other resources may attach to this one through
-    /// [bindings](crate::Bindings): environment variables and IAM
-    /// statements on a function, for example. [`NoBinding`] for resources
-    /// that accept none.
-    type Binding: Serialize + DeserializeOwned + Clone + Send + Sync + 'static;
+    /// What manages this kind of resource. A stack builds one with
+    /// `Default` the first time such a resource is declared, unless the
+    /// program handed it one with `Stack::provide`.
+    #[cfg(not(spelter_function))]
+    type Provider: Provider<Self> + Manages;
 
-    /// What manages this kind of resource. A resource can only be declared
-    /// on a stack that holds its provider, and the compiler checks that.
-    type Provider: Provider<Self> + Clone;
+    /// What manages this kind of resource. A program built to run as a
+    /// function names the type and never uses it.
+    #[cfg(spelter_function)]
+    type Provider;
 
-    /// The declaration's metadata.
-    fn meta(&self) -> &Meta;
+    /// What the program declared.
+    fn declaration(&self) -> &Declaration;
 
-    /// The declaration's metadata, mutably.
-    fn meta_mut(&mut self) -> &mut Meta;
+    /// What the program declared, mutably.
+    fn declaration_mut(&mut self) -> &mut Declaration;
 
-    /// Props that cannot change in place: a change to any of them replaces
-    /// the resource unless the provider's `diff` says otherwise.
+    /// Pick the secret props out of the filled-in props.
+    fn secrets(props: Data) -> Result<Self::Secrets>;
+
+    /// Props that cannot change in place: a known change to any of them
+    /// replaces the resource unless the provider's `plan` says otherwise.
     fn immutable_props() -> &'static [&'static str] {
         &[]
     }
 
-    /// The code a resource carries, for resources that run code.
-    #[doc(hidden)]
-    fn hooks(&self) -> Hooks {
-        Hooks::default()
+    /// What the resource's code is given. Only resources that run code
+    /// have anything to say; they answer with [`Given::of`].
+    fn given(&self, cx: &Scope) -> Result<Given> {
+        let _ = cx;
+        Ok(Given::default())
+    }
+
+    /// Run as this resource inside the deployed process. Only resources
+    /// that run code do.
+    fn run(self) -> Option<Run> {
+        None
     }
 }
 
+/// A resource's code, ready to run inside the deployed process until it
+/// ends.
+pub type Run = Box<dyn FnOnce() -> LocalBoxFuture<'static, Result<()>> + Send>;
+
 /// Options every resource declaration accepts.
 pub trait ResourceExt: Resource {
-    /// The logical ID.
+    /// The ID: the name of the resource within its scope.
     fn id(&self) -> &str {
-        &self.meta().id
+        &self.declaration().id
+    }
+
+    /// Deploy this resource through the local provider registered on the stack.
+    fn local(mut self) -> Self {
+        self.declaration_mut().local = Some(true);
+        self
+    }
+
+    /// Use the normal provider, even in a local scope.
+    fn remote(mut self) -> Self {
+        self.declaration_mut().local = Some(false);
+        self
+    }
+
+    /// Claim state under a previous ID relative to the current scope.
+    /// Call repeatedly with the most recent ID first. A leading slash
+    /// starts from the stack root, as in `/legacy/Logs`.
+    fn renamed_from(mut self, previous: impl Into<String>) -> Self {
+        self.declaration_mut().former.push(previous.into());
+        self
+    }
+
+    /// Take over an existing object at this resource's physical address.
+    fn adopt(self) -> Self {
+        self.adopt_if(true)
+    }
+
+    /// Set adoption for this resource. Passing false refuses takeover even
+    /// if the deploy uses `--adopt`. Omit this call to inherit the deploy flag.
+    fn adopt_if(mut self, adopt: bool) -> Self {
+        self.declaration_mut().adopt = Some(adopt);
+        self
+    }
+
+    /// Refuse deletion or replacement. To remove a protected object,
+    /// first deploy the same resource without protection.
+    fn protect(self) -> Self {
+        self.protect_if(true)
+    }
+
+    /// Protect this resource conditionally, for example only in production.
+    /// Passing false leaves the existing or inherited policy in effect.
+    fn protect_if(mut self, protect: bool) -> Self {
+        if protect {
+            self.declaration_mut().removal = Some(RemovalPolicy::Protect);
+        }
+        self
     }
 
     /// Keep the cloud object when this resource is removed from the stack or
@@ -87,10 +207,19 @@ pub trait ResourceExt: Resource {
         self.retain_if(true)
     }
 
-    /// [`ResourceExt::retain`] under a condition, for example only in `prod`.
+    /// Retain when true, destroy when false.
     fn retain_if(mut self, retain: bool) -> Self {
-        self.meta_mut().retain = retain;
+        self.declaration_mut().removal = Some(if retain {
+            RemovalPolicy::Retain
+        } else {
+            RemovalPolicy::Destroy
+        });
         self
+    }
+
+    /// Select deletion explicitly, overriding a retention default.
+    fn destroy(self) -> Self {
+        self.retain_if(false)
     }
 }
 
@@ -104,13 +233,20 @@ pub trait Attrs: Serialize + DeserializeOwned + Clone + Send + Sync + 'static {
     /// The same fields as the attributes, each an [`Output`].
     type Outputs: Send + Sync + 'static;
 
+    /// Top-level attributes. Omitted forecasts stay unknown until apply.
+    const FIELDS: &'static [&'static str] = &[];
+
+    /// Generated fields that need authenticated storage.
+    const PRIVATE: &'static [&'static str] = &[];
+
+    /// Preserve secret markings when reporting generated attributes.
+    fn into_data(self) -> Result<Data> {
+        Ok(Data::from(serde_json::to_value(self)?))
+    }
+
     /// Split an output of the whole attributes into one output per field.
     fn outputs(attrs: &Output<Self>) -> Self::Outputs;
 }
-
-/// The binding type of a resource that accepts no bindings.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum NoBinding {}
 
 /// The stack and stage a program is running for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,67 +257,48 @@ pub struct StackInfo {
     pub stage: String,
 }
 
-/// Something that can be declared on a stack whose providers are `P`.
+/// Something that declares a resource.
 ///
-/// Every [`Resource`] is one, provided `P` holds its provider. So is a type
-/// declared with [`declare!`](crate::declare), and so is a function with a
-/// handler, provided `P` also holds the provider of everything the handler
-/// binds. [`Scope::add`] accepts nothing else, which is what turns a
-/// missing provider into a compile error.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot be declared on this stack",
-    label = "not declarable on a stack whose providers are `{P}`",
-    note = "the stack must hold the provider of every resource this declares; pass it to `Stack::providers`, or combine several with `spelter::providers!`",
-    note = "a function must also be given a handler before it can be declared"
-)]
-pub trait Declaration<P> {
-    /// The resource this declares.
-    type Resource: Resource;
-
-    /// The resource to register.
-    fn into_resource(self, cx: &Scope<P>) -> Self::Resource;
-
-    /// The provider that manages it, taken from the stack's providers.
-    fn provider(providers: &P) -> <Self::Resource as Resource>::Provider;
-}
-
-impl<R: Resource, P: Has<R::Provider>> Declaration<P> for R {
-    type Resource = R;
-
-    fn into_resource(self, _: &Scope<P>) -> R {
-        self
-    }
-
-    fn provider(providers: &P) -> R::Provider {
-        providers.get().clone()
-    }
-}
-
-/// A resource declared as a type, so that other types can name it.
-///
-/// A binding such as `s3::GetObject<Notes>` says in its type which bucket
-/// it reads. That needs the bucket to be a type. Declare one with
-/// [`declare!`](crate::declare):
+/// Every resource declares itself, so `cx.add(s3::Bucket::new("Logs"))`
+/// works. A type of your own can declare one too, and then other types can
+/// name it: a binding such as `s3::GetObject<Notes>` says in its type which
+/// bucket it reads.
 ///
 /// ```ignore
-/// spelter::declare! {
-///     /// Where notes are stored.
-///     pub Notes: s3::Bucket = s3::Bucket::new("Notes");
+/// /// Where notes are stored.
+/// #[derive(Default)]
+/// pub struct Notes;
+///
+/// impl Declare for Notes {
+///     type Resource = s3::Bucket;
+///
+///     fn declare(self, _: &StackInfo) -> s3::Bucket {
+///         s3::Bucket::new("Notes")
+///     }
 /// }
 /// ```
-pub trait Declare: 'static {
-    /// The kind of resource this is.
+///
+/// A type that bindings name must also be `Default`: they have the type
+/// and need a value.
+pub trait Declare {
+    /// The kind of resource this declares.
     type Resource: Resource;
 
-    /// The declaration: the logical ID and the props.
-    fn declare(stack: &StackInfo) -> Self::Resource;
+    /// The declaration: the ID and the props. `stack` says which stack and
+    /// stage it is for, to vary props by stage.
+    fn declare(self, stack: &StackInfo) -> Self::Resource;
 }
 
-/// Declare resources as types.
-///
-/// Each entry defines a unit struct that implements [`Declare`] and can be
-/// passed to [`Scope::add`]. The value may be a closure over the
-/// [`StackInfo`] to vary props by stage.
+impl<R: Resource> Declare for R {
+    type Resource = R;
+
+    fn declare(self, _: &StackInfo) -> R {
+        self
+    }
+}
+
+/// Declare resources as types. Short for writing the unit struct and its
+/// [`Declare`] impl by hand.
 ///
 /// ```ignore
 /// spelter::declare! {
@@ -203,23 +320,8 @@ macro_rules! declare {
         impl $crate::Declare for $name {
             type Resource = $resource;
 
-            fn declare($stack: &$crate::StackInfo) -> $resource {
+            fn declare(self, $stack: &$crate::StackInfo) -> $resource {
                 $value
-            }
-        }
-
-        impl<P> $crate::Declaration<P> for $name
-        where
-            P: $crate::Has<<$resource as $crate::Resource>::Provider>,
-        {
-            type Resource = $resource;
-
-            fn into_resource(self, cx: &$crate::Scope<P>) -> $resource {
-                <$name as $crate::Declare>::declare(cx.info())
-            }
-
-            fn provider(providers: &P) -> <$resource as $crate::Resource>::Provider {
-                ::core::clone::Clone::clone($crate::Has::get(providers))
             }
         }
 
@@ -233,30 +335,33 @@ macro_rules! declare {
     };
 }
 
-/// A resource registered on a stack.
+/// A resource declared on a stack.
 ///
 /// It dereferences to the resource's attributes as outputs, so
 /// `bucket.name` is an `Output<String>` that can be passed to another
 /// resource.
 pub struct Handle<R: Resource> {
-    fqn: Arc<str>,
+    pub(crate) owner: Arc<()>,
+    id: Arc<str>,
     attrs: Output<R::Attrs>,
     outputs: Arc<<R::Attrs as Attrs>::Outputs>,
 }
 
 impl<R: Resource> Handle<R> {
-    pub(crate) fn new(fqn: &str) -> Self {
-        let attrs = Output::from_node(Arc::new(crate::output::Node::Resource(fqn.to_string())));
+    pub(crate) fn new(id: &str, owner: &Arc<()>) -> Self {
+        let attrs = Output::reference(id);
         Handle {
-            fqn: Arc::from(fqn),
+            owner: owner.clone(),
+            id: Arc::from(id),
             outputs: Arc::new(R::Attrs::outputs(&attrs)),
             attrs,
         }
     }
 
-    /// The fully qualified name: the namespace path and the logical ID.
-    pub fn fqn(&self) -> &str {
-        &self.fqn
+    /// The resource's ID within the stack: the scope path and the ID it
+    /// was declared with.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     /// All attributes as one output.
@@ -268,7 +373,8 @@ impl<R: Resource> Handle<R> {
 impl<R: Resource> Clone for Handle<R> {
     fn clone(&self) -> Self {
         Handle {
-            fqn: self.fqn.clone(),
+            owner: self.owner.clone(),
+            id: self.id.clone(),
             attrs: self.attrs.clone(),
             outputs: self.outputs.clone(),
         }
@@ -285,48 +391,12 @@ impl<R: Resource> Deref for Handle<R> {
 
 impl<R: Resource> fmt::Debug for Handle<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}({})", R::TYPE, self.fqn)
+        write!(f, "{}({})", R::TYPE, self.id)
     }
 }
 
-impl<R: Resource> Serialize for Handle<R> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.attrs.serialize(serializer)
-    }
-}
-
-/// A future that need not be `Send`: the code a resource carries may hold
-/// values that live on one thread.
-pub type LocalBoxFuture<T> = Pin<Box<dyn Future<Output = T> + 'static>>;
-
-/// Works out, while the stack is planned, what a resource's code needs:
-/// the bindings it declares, serialized.
-#[doc(hidden)]
-pub type PlanHook = Box<dyn FnOnce() -> LocalBoxFuture<Result<Vec<Captured>>> + Send>;
-
-/// Runs a resource's code inside the deployed process until it ends.
-#[doc(hidden)]
-pub type RuntimeHook = Box<dyn FnOnce() -> LocalBoxFuture<Result<()>> + Send>;
-
-/// The code a resource carries, in both phases.
-#[doc(hidden)]
-#[derive(Default)]
-pub struct Hooks {
-    /// Runs at plan time to discover bindings.
-    pub plan: Option<PlanHook>,
-    /// Runs at cold start inside the deployed process.
-    pub runtime: Option<RuntimeHook>,
-}
-
-/// A serialized binding with the outputs inside it recorded.
-#[doc(hidden)]
-pub struct Captured(pub(crate) crate::output::Template);
-
-impl Captured {
-    /// Serialize a binding, recording the outputs inside it. Resources that
-    /// carry code use this to attach what their own plan hook computes, such
-    /// as the hash of a built artifact.
-    pub fn capture<T: Serialize + ?Sized>(binding: &T) -> Result<Captured> {
-        crate::output::Template::capture(binding).map(Captured)
+impl<R: Resource> Value for Handle<R> {
+    fn to_input(&self) -> Input<Json> {
+        self.attrs.to_input()
     }
 }

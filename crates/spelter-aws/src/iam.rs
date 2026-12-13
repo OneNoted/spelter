@@ -5,7 +5,6 @@
 //! function's role ends up with exactly what its code uses.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use spelter::Input;
 
 /// Whether a statement grants or denies.
@@ -18,49 +17,50 @@ pub enum Effect {
 }
 
 /// One statement of an IAM policy: these actions, on these resources.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Statement {
     /// Grant or deny.
     pub effect: Effect,
     /// The actions, for example `s3:GetObject`.
     pub actions: Vec<String>,
     /// The ARNs the actions apply to.
-    pub resources: Vec<Input<String>>,
+    pub resources: Vec<String>,
 }
 
 impl Statement {
-    /// Allow `actions` on `resources`.
+    /// Allow `actions` on `resources`. A resource is an ARN, or an output
+    /// that will be one, such as `bucket.arn`.
     pub fn allow<A, R>(
         actions: impl IntoIterator<Item = A>,
         resources: impl IntoIterator<Item = R>,
-    ) -> Self
+    ) -> Input<Statement>
     where
         A: Into<String>,
         R: Into<Input<String>>,
     {
-        Statement {
-            effect: Effect::Allow,
-            actions: actions.into_iter().map(Into::into).collect(),
-            resources: resources.into_iter().map(Into::into).collect(),
-        }
+        let actions: Vec<String> = actions.into_iter().map(Into::into).collect();
+        Input::fields([
+            ("effect", Input::from(Effect::Allow).erase()),
+            ("actions", Input::from(actions).erase()),
+            ("resources", Input::<Vec<String>>::list(resources).erase()),
+        ])
     }
 }
 
 /// The policy document for a set of resolved statements, or `None` if
 /// there are none. Statements are sorted and deduplicated so the same
 /// bindings always give the same document.
+#[cfg(not(spelter_function))]
 pub(crate) fn policy_document(statements: &[Statement]) -> Option<String> {
+    use serde_json::{Value, json};
+
     let mut rendered: Vec<(String, Value)> = statements
         .iter()
         .map(|statement| {
             let mut actions = statement.actions.clone();
             actions.sort();
             actions.dedup();
-            let mut resources: Vec<String> = statement
-                .resources
-                .iter()
-                .map(|resource| (**resource).clone())
-                .collect();
+            let mut resources = statement.resources.clone();
             resources.sort();
             resources.dedup();
             let value = json!({
@@ -85,7 +85,17 @@ pub(crate) fn policy_document(statements: &[Statement]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
+
+    fn allow(action: &str, resource: &str) -> Statement {
+        Statement {
+            effect: Effect::Allow,
+            actions: vec![action.to_string()],
+            resources: vec![resource.to_string()],
+        }
+    }
 
     #[test]
     fn no_statements_means_no_policy() {
@@ -94,8 +104,8 @@ mod tests {
 
     #[test]
     fn the_document_does_not_depend_on_binding_order() {
-        let get = Statement::allow(["s3:GetObject"], ["arn:aws:s3:::photos/*"]);
-        let put = Statement::allow(["s3:PutObject"], ["arn:aws:s3:::photos/*"]);
+        let get = allow("s3:GetObject", "arn:aws:s3:::photos/*");
+        let put = allow("s3:PutObject", "arn:aws:s3:::photos/*");
         let forward = policy_document(&[get.clone(), put.clone(), get.clone()]).unwrap();
         let backward = policy_document(&[put, get]).unwrap();
         assert_eq!(forward, backward);

@@ -5,124 +5,81 @@
 //! [`#[spelter::attrs]`](crate::attrs), implement [`Provider`] for it, and
 //! the engine plans, deploys and destroys it like any built-in resource.
 
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
-use futures::future::BoxFuture;
-use serde_json::Value;
+use serde::Serialize;
+use spelter_core::{Effect, Hidden, Identity, Opaque, Partial, Result, Tree};
 
-use crate::error::{Error, Result};
-use crate::naming::{NameOptions, physical_name};
-use crate::resource::Resource;
+use crate::resource::{Attrs, Resource};
+use crate::value::Output;
 
-/// Which resource an operation is about.
-#[derive(Clone, Copy, Debug)]
-pub struct Context<'a> {
-    /// The name of the stack.
-    pub stack: &'a str,
-    /// The stage being deployed.
-    pub stage: &'a str,
-    /// The logical ID.
-    pub id: &'a str,
-    /// The fully qualified name: the namespace path and the logical ID.
-    pub fqn: &'a str,
-    /// Identifies this instance of the resource. Stable until the resource
-    /// is replaced.
-    pub instance_id: &'a str,
+/// The last confirmed deploy of a resource.
+pub struct Prior<'a, R: Resource> {
+    /// The props it was deployed with.
+    pub props: &'a R::Props,
+    /// The attributes it reported.
+    pub attrs: &'a R::Attrs,
 }
 
-impl Context<'_> {
-    /// A name for the cloud object: `{stack}-{id}-{stage}-{suffix}`. It is
-    /// the same on every call for one instance, so a retried create finds
-    /// what an earlier attempt made.
-    pub fn physical_name(&self) -> String {
-        self.physical_name_with(&NameOptions::default())
-    }
-
-    /// [`Context::physical_name`] shaped for a service's naming rules.
-    pub fn physical_name_with(&self, options: &NameOptions) -> String {
-        physical_name(self.stack, self.stage, self.fqn, self.instance_id, options)
+impl<R: Resource> Clone for Prior<'_, R> {
+    fn clone(&self) -> Self {
+        *self
     }
 }
 
-/// The input of [`Provider::reconcile`].
-pub struct Reconcile<'a, R: Resource> {
-    /// Which resource this is.
-    pub cx: Context<'a>,
-    /// The props the resource should have.
-    pub news: &'a R,
-    /// The props of the last successful deploy. `None` on a first create
-    /// and on an adoption.
-    pub olds: Option<&'a R>,
-    /// The attributes of the last successful deploy. `None` on a first
-    /// create.
-    pub output: Option<&'a R::Attrs>,
-    /// What other resources attached to this one.
-    pub bindings: &'a [R::Binding],
+impl<R: Resource> Copy for Prior<'_, R> {}
+
+/// Which props differ from the last deploy.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    /// Props known to differ.
+    pub(crate) changed: BTreeSet<String>,
+    /// Props whose new value is not known yet.
+    pub(crate) unknown: BTreeSet<String>,
+    pub(crate) given: bool,
+    everything: bool,
 }
 
-/// The input of [`Provider::delete`].
-pub struct Delete<'a, R: Resource> {
-    /// Which resource this is.
-    pub cx: Context<'a>,
-    /// The props of the last successful deploy, if they can still be read.
-    pub olds: Option<&'a R>,
-    /// The attributes of the resource to delete.
-    pub output: &'a R::Attrs,
-}
-
-/// The input of [`Provider::diff`].
-pub struct DiffRequest<'a, R: Resource> {
-    /// Which resource this is.
-    pub cx: Context<'a>,
-    /// The props the resource should have.
-    pub news: &'a R,
-    /// The props it was last deployed with.
-    pub olds: &'a R,
-    /// Its current attributes.
-    pub output: &'a R::Attrs,
-    /// The bindings it should have.
-    pub bindings: &'a [R::Binding],
-}
-
-/// The input of [`Provider::read`].
-pub struct Read<'a, R: Resource> {
-    /// Which resource this is.
-    pub cx: Context<'a>,
-    /// The props the resource should have.
-    pub news: &'a R,
-    /// The attributes recorded in state, when there are any.
-    pub output: Option<&'a R::Attrs>,
-}
-
-/// How a changed resource gets to its new props.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Diff {
-    /// The change does not need the cloud to be touched.
-    Noop,
-    /// Update the resource in place.
-    Update,
-    /// Create a new resource and delete the old one.
-    Replace {
-        /// Delete the old resource before creating the new one, for
-        /// resources that cannot exist twice.
-        delete_first: bool,
-    },
-}
-
-impl Diff {
-    /// Replace by creating the new resource first, so dependents move to it
-    /// without downtime.
-    pub fn replace() -> Self {
-        Diff::Replace {
-            delete_first: false,
+impl Changes {
+    pub(crate) fn everything() -> Self {
+        Changes {
+            everything: true,
+            ..Changes::default()
         }
     }
+
+    /// True if this prop is known to differ from the last deploy. A secret
+    /// counts when its value changed. Everything differs on a create.
+    pub fn prop(&self, name: &str) -> bool {
+        self.everything || self.changed.contains(name)
+    }
+
+    /// True if this prop's new value is not known yet, so it may differ.
+    pub fn unknown(&self, name: &str) -> bool {
+        self.unknown.contains(name)
+    }
+
+    /// True if what the resource's code is given differs.
+    pub fn given(&self) -> bool {
+        self.everything || self.given
+    }
 }
 
-/// What [`Provider::read`] found in the cloud.
+/// The input of [`Provider::observe`].
+pub struct Observe<'a, R: Resource> {
+    /// Which instance of which resource.
+    pub identity: Identity<'a>,
+    /// Its props.
+    pub props: &'a R::Props,
+    /// The attributes last reported for it, if any were. They may be out
+    /// of date, and they are missing after a crash: finding the resource
+    /// must not depend on them.
+    pub attrs: Option<&'a R::Attrs>,
+}
+
+/// What [`Provider::observe`] found in the cloud.
 #[derive(Clone, Debug)]
 pub enum Found<A> {
     /// The resource exists and this stack owns it.
@@ -132,373 +89,232 @@ pub enum Found<A> {
     Unowned(A),
 }
 
-/// The lifecycle of one kind of resource.
+/// The input of [`Provider::plan`].
+pub struct Planning<'a, R: Resource> {
+    /// Let providers refuse destructive in-place changes while protected.
+    pub protected: bool,
+    /// Which instance of which resource. For a create or a replacement,
+    /// the instance that does not exist yet.
+    pub identity: Identity<'a>,
+    /// The last confirmed deploy. `None` when the resource is being
+    /// created or replaced.
+    pub prior: Option<Prior<'a, R>>,
+    /// The props it should have. `None` while one of them depends on
+    /// something that is not deployed yet.
+    pub props: Option<&'a R::Props>,
+    /// Which props differ from `prior`.
+    pub changes: &'a Changes,
+}
+
+impl<R: Resource> Planning<'_, R> {
+    /// What spelter assumes when a provider says nothing: a known change
+    /// to an immutable prop replaces the resource, anything else updates
+    /// it, and no attribute is known until the deploy.
+    pub fn forecast(&self) -> Forecast<R> {
+        let replaced = R::immutable_props()
+            .iter()
+            .any(|name| self.changes.changed.contains(*name));
+        if replaced && self.prior.is_some() {
+            Forecast::replace()
+        } else {
+            Forecast::update()
+        }
+    }
+}
+
+/// What applying new props will do, as far as a provider can say before
+/// doing it.
 ///
-/// Only `reconcile` and `delete` are required. Both must be safe to run
-/// again after a partial failure: the engine retries them when a deploy is
-/// interrupted between a cloud call and the state being saved.
-pub trait Provider<R: Resource>: Send + Sync + 'static {
-    /// Make the cloud match `news`, whatever is there now, and return the
-    /// attributes. Called for creates, updates and adoptions alike.
-    ///
-    /// Write it as observe, ensure, sync: look up what exists, create it if
-    /// missing, then change only what differs. Do not branch on whether
-    /// `output` is `None`.
-    fn reconcile(&self, request: Reconcile<'_, R>)
-    -> impl Future<Output = Result<R::Attrs>> + Send;
-
-    /// Delete the resource. A resource that is already gone is a success.
-    fn delete(&self, request: Delete<'_, R>) -> impl Future<Output = Result<()>> + Send;
-
-    /// Decide how to apply a change. Called only when props or bindings
-    /// differ from the last deploy. `None` selects the default: replace if
-    /// an immutable prop changed, otherwise update in place.
-    fn diff(
-        &self,
-        request: DiffRequest<'_, R>,
-    ) -> impl Future<Output = Result<Option<Diff>>> + Send {
-        let _ = request;
-        async { Ok(None) }
-    }
-
-    /// Look for the resource in the cloud. The engine asks when state has
-    /// no record of it, to recover from a lost state write and to adopt
-    /// existing infrastructure.
-    fn read(
-        &self,
-        request: Read<'_, R>,
-    ) -> impl Future<Output = Result<Option<Found<R::Attrs>>>> + Send {
-        let _ = request;
-        async { Ok(None) }
-    }
-}
-
-/// The untyped view of a provider the engine works with.
-pub(crate) trait ErasedProvider: Send + Sync {
-    fn reconcile<'a>(
-        &'a self,
-        cx: Context<'a>,
-        news: &'a Value,
-        olds: Option<&'a Value>,
-        output: Option<&'a Value>,
-        bindings: &'a [Value],
-    ) -> BoxFuture<'a, Result<Value>>;
-
-    fn delete<'a>(
-        &'a self,
-        cx: Context<'a>,
-        olds: Option<&'a Value>,
-        output: &'a Value,
-    ) -> BoxFuture<'a, Result<()>>;
-
-    fn diff<'a>(
-        &'a self,
-        cx: Context<'a>,
-        news: &'a Value,
-        olds: &'a Value,
-        output: &'a Value,
-        bindings: &'a [Value],
-    ) -> BoxFuture<'a, Result<Option<Diff>>>;
-
-    fn read<'a>(
-        &'a self,
-        cx: Context<'a>,
-        news: &'a Value,
-        output: Option<&'a Value>,
-    ) -> BoxFuture<'a, Result<Option<Found<Value>>>>;
-}
-
-struct Typed<R: Resource> {
-    provider: R::Provider,
+/// The more a provider says here, the more a plan can promise. An
+/// attribute that is foreseen lets everything that uses it be planned
+/// exactly. One that is not is shown as known after the deploy, and
+/// whatever uses it is planned as "may update".
+pub struct Forecast<R: Resource> {
+    pub(crate) effect: Effect,
+    pub(crate) attrs: Partial,
     resource: PhantomData<fn() -> R>,
 }
 
-fn props<R: Resource>(cx: &Context<'_>, json: &Value) -> Result<R> {
-    serde_json::from_value(json.clone()).map_err(|error| {
-        Error::msg(format!(
-            "the props of {} do not fit {}: {error}",
-            cx.fqn,
-            R::TYPE
-        ))
-    })
-}
-
-fn attrs<R: Resource>(cx: &Context<'_>, json: &Value) -> Result<R::Attrs> {
-    serde_json::from_value(json.clone()).map_err(|error| {
-        Error::msg(format!(
-            "the attributes of {} in state do not fit {}: {error}",
-            cx.fqn,
-            R::TYPE
-        ))
-    })
-}
-
-fn bindings<R: Resource>(cx: &Context<'_>, json: &[Value]) -> Result<Vec<R::Binding>> {
-    json.iter()
-        .map(|binding| {
-            serde_json::from_value(binding.clone()).map_err(|error| {
-                Error::msg(format!(
-                    "a binding on {} does not fit {}: {error}",
-                    cx.fqn,
-                    R::TYPE
-                ))
-            })
-        })
-        .collect()
-}
-
-impl<R: Resource> ErasedProvider for Typed<R> {
-    fn reconcile<'a>(
-        &'a self,
-        cx: Context<'a>,
-        news: &'a Value,
-        olds: Option<&'a Value>,
-        output: Option<&'a Value>,
-        binding_values: &'a [Value],
-    ) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(async move {
-            let news: R = props(&cx, news)?;
-            // Old props and attributes written by an earlier version of the
-            // provider may no longer parse. Reconcile observes the cloud
-            // itself, so it can do without them.
-            let olds: Option<R> = olds.and_then(|olds| props(&cx, olds).ok());
-            let output: Option<R::Attrs> = output.and_then(|output| attrs::<R>(&cx, output).ok());
-            let bindings = bindings::<R>(&cx, binding_values)?;
-            let attributes = self
-                .provider
-                .reconcile(Reconcile {
-                    cx,
-                    news: &news,
-                    olds: olds.as_ref(),
-                    output: output.as_ref(),
-                    bindings: &bindings,
-                })
-                .await?;
-            Ok(serde_json::to_value(attributes)?)
-        })
-    }
-
-    fn delete<'a>(
-        &'a self,
-        cx: Context<'a>,
-        olds: Option<&'a Value>,
-        output: &'a Value,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let olds: Option<R> = olds.and_then(|olds| props(&cx, olds).ok());
-            let output = attrs::<R>(&cx, output)?;
-            self.provider
-                .delete(Delete {
-                    cx,
-                    olds: olds.as_ref(),
-                    output: &output,
-                })
-                .await
-        })
-    }
-
-    fn diff<'a>(
-        &'a self,
-        cx: Context<'a>,
-        news: &'a Value,
-        olds: &'a Value,
-        output: &'a Value,
-        binding_values: &'a [Value],
-    ) -> BoxFuture<'a, Result<Option<Diff>>> {
-        Box::pin(async move {
-            let news: R = props(&cx, news)?;
-            // Without readable old props or attributes the provider cannot
-            // compare; fall back to the default.
-            let (Ok(olds), Ok(output)) = (props::<R>(&cx, olds), attrs::<R>(&cx, output)) else {
-                return Ok(None);
-            };
-            let bindings = bindings::<R>(&cx, binding_values)?;
-            self.provider
-                .diff(DiffRequest {
-                    cx,
-                    news: &news,
-                    olds: &olds,
-                    output: &output,
-                    bindings: &bindings,
-                })
-                .await
-        })
-    }
-
-    fn read<'a>(
-        &'a self,
-        cx: Context<'a>,
-        news: &'a Value,
-        output: Option<&'a Value>,
-    ) -> BoxFuture<'a, Result<Option<Found<Value>>>> {
-        Box::pin(async move {
-            let news: R = props(&cx, news)?;
-            let output: Option<R::Attrs> = output.and_then(|output| attrs::<R>(&cx, output).ok());
-            let found = self
-                .provider
-                .read(Read {
-                    cx,
-                    news: &news,
-                    output: output.as_ref(),
-                })
-                .await?;
-            Ok(match found {
-                None => None,
-                Some(Found::Owned(attributes)) => {
-                    Some(Found::Owned(serde_json::to_value(attributes)?))
-                }
-                Some(Found::Unowned(attributes)) => {
-                    Some(Found::Unowned(serde_json::to_value(attributes)?))
-                }
-            })
-        })
-    }
-}
-
-/// `Self` holds a `C`: the stack's providers include this one.
-///
-/// A resource can be declared on a stack only if the stack's providers
-/// implement `Has<R::Provider>`. A provider holds itself, which
-/// [`provider_set!`](crate::provider_set) states for it. Several providers
-/// are combined with [`providers!`](crate::providers).
-#[diagnostic::on_unimplemented(
-    message = "this stack has no provider for `{C}`",
-    label = "`{Self}` does not include `{C}`",
-    note = "pass it to `Stack::providers`; to use several providers, combine them with `spelter::providers!`"
-)]
-pub trait Has<C> {
-    /// The provider.
-    fn get(&self) -> &C;
-}
-
-/// The providers of a stack: one provider, or several combined with
-/// [`providers!`](crate::providers).
-///
-/// It lists the resource types it manages by name. The engine needs the
-/// list to delete resources that are in state but no longer declared, when
-/// no declaration is left to name their type. Implement it with
-/// [`provider_set!`](crate::provider_set).
-pub trait ProviderSet: Send + Sync + 'static {
-    /// Add the provider of every resource type this manages.
-    fn register(&self, providers: &mut Providers);
-}
-
-impl ProviderSet for () {
-    fn register(&self, _: &mut Providers) {}
-}
-
-/// Say which resource types a provider manages. This also makes the
-/// provider usable on its own as the providers of a stack.
-///
-/// ```ignore
-/// spelter::provider_set!(Files: File, Directory);
-/// ```
-#[macro_export]
-macro_rules! provider_set {
-    ($provider:ty: $($resource:ty),+ $(,)?) => {
-        impl $crate::ProviderSet for $provider {
-            fn register(&self, providers: &mut $crate::Providers) {
-                $(providers.insert::<$resource>(::core::clone::Clone::clone(self));)+
-            }
-        }
-
-        impl $crate::Has<$provider> for $provider {
-            fn get(&self) -> &$provider {
-                self
-            }
-        }
-    };
-}
-
-/// Combine several providers into the providers of one stack.
-///
-/// ```ignore
-/// spelter::providers! {
-///     /// Everything this app deploys to.
-///     pub struct Clouds {
-///         pub aws: Aws,
-///         pub stripe: Stripe,
-///     }
-/// }
-///
-/// Stack::new("app").providers(Clouds { aws: Aws::from_env(), stripe: Stripe::from_env() })
-/// ```
-#[macro_export]
-macro_rules! providers {
-    ($(#[$meta:meta])* $vis:vis struct $name:ident { $($(#[$field_meta:meta])* $field_vis:vis $field:ident : $provider:ty),+ $(,)? }) => {
-        $(#[$meta])*
-        $vis struct $name {
-            $($(#[$field_meta])* $field_vis $field: $provider,)+
-        }
-
-        $(
-            impl $crate::Has<$provider> for $name {
-                fn get(&self) -> &$provider {
-                    &self.$field
-                }
-            }
-        )+
-
-        impl $crate::ProviderSet for $name {
-            fn register(&self, providers: &mut $crate::Providers) {
-                $($crate::ProviderSet::register(&self.$field, providers);)+
-            }
-        }
-    };
-}
-
-/// Providers by resource type name: the untyped registry the engine works
-/// with. Programs do not build one; it is filled from the stack's
-/// [`ProviderSet`] and from what the program declares.
-#[derive(Clone, Default)]
-pub struct Providers {
-    by_type: HashMap<&'static str, Arc<dyn ErasedProvider>>,
-}
-
-impl Providers {
-    /// No providers.
-    pub fn new() -> Self {
-        Providers::default()
-    }
-
-    /// Add the provider of one resource type, replacing any earlier one.
-    pub fn insert<R: Resource>(&mut self, provider: R::Provider) {
-        self.by_type.insert(
-            R::TYPE,
-            Arc::new(Typed::<R> {
-                provider,
-                resource: PhantomData,
-            }),
-        );
-    }
-
-    /// True if a provider for this resource type is registered.
-    pub fn contains(&self, resource_type: &str) -> bool {
-        self.by_type.contains_key(resource_type)
-    }
-
-    /// Add every provider in `other` for a type this does not have yet.
-    pub(crate) fn fill_from(&mut self, other: Providers) {
-        for (resource_type, provider) in other.by_type {
-            self.by_type.entry(resource_type).or_insert(provider);
+impl<R: Resource> Forecast<R> {
+    fn new(effect: Effect) -> Self {
+        Forecast {
+            effect,
+            attrs: Tree::Leaf(Opaque::Unknown),
+            resource: PhantomData,
         }
     }
 
-    /// The resource types that have a provider, sorted.
-    pub fn types(&self) -> Vec<&'static str> {
-        let mut types: Vec<_> = self.by_type.keys().copied().collect();
-        types.sort_unstable();
-        types
+    /// The resource is updated in place.
+    pub fn update() -> Self {
+        Forecast::new(Effect::Update)
     }
 
-    pub(crate) fn get(&self, resource_type: &str) -> Result<&dyn ErasedProvider> {
-        self.by_type
-            .get(resource_type)
-            .map(|provider| &**provider)
-            .ok_or_else(|| {
-                Error::msg(format!(
-                    "state holds a {resource_type}, but none of this stack's providers manages that type any more; put its provider back in `Stack::providers` to change or delete it"
-                ))
-            })
+    /// A new resource is created, what depends on it moves over, and the
+    /// old one is deleted.
+    pub fn replace() -> Self {
+        Forecast::new(Effect::Replace {
+            delete_first: false,
+        })
+    }
+
+    /// The old resource is deleted before the new one is created, for
+    /// resources that cannot exist twice.
+    pub fn replace_delete_first() -> Self {
+        Forecast::new(Effect::Replace { delete_first: true })
+    }
+
+    /// The change does not need the cloud to be touched.
+    pub fn none() -> Self {
+        Forecast::new(Effect::None)
+    }
+
+    /// Every attribute will be as `attrs` says.
+    pub fn attrs(mut self, attrs: &R::Attrs) -> Self {
+        if let Ok(json) = serde_json::to_value(attrs) {
+            self.attrs = Tree::from(json);
+        }
+        self
+    }
+
+    /// One attribute will have this value. Pick it the way a program reads
+    /// it from a handle:
+    ///
+    /// ```ignore
+    /// request.forecast().know(|bucket| &bucket.name, &name)
+    /// ```
+    pub fn know<T: Serialize>(
+        mut self,
+        pick: impl FnOnce(&<R::Attrs as Attrs>::Outputs) -> &Output<T>,
+        value: &T,
+    ) -> Self {
+        if let Ok(json) = serde_json::to_value(value) {
+            self.set(pick, Tree::from(json));
+        }
+        self
+    }
+
+    /// One attribute is not known until the deploy.
+    pub fn unknown<T>(
+        mut self,
+        pick: impl FnOnce(&<R::Attrs as Attrs>::Outputs) -> &Output<T>,
+    ) -> Self {
+        self.set(pick, Tree::Leaf(Opaque::Unknown));
+        self
+    }
+
+    fn set<T>(
+        &mut self,
+        pick: impl FnOnce(&<R::Attrs as Attrs>::Outputs) -> &Output<T>,
+        value: Partial,
+    ) {
+        let outputs = R::Attrs::outputs(&Output::reference(""));
+        let Some([name]) = pick(&outputs).path() else {
+            return;
+        };
+        if !matches!(self.attrs, Tree::Map(_)) {
+            self.attrs = Tree::map();
+        }
+        if let Tree::Map(map) = &mut self.attrs {
+            map.insert(name.clone(), value);
+        }
+    }
+}
+
+/// The input of [`Provider::apply`].
+pub struct Apply<'a, R: Resource> {
+    /// Guard destructive in-place changes, including during repair.
+    pub protected: bool,
+    /// Which instance of which resource.
+    pub identity: Identity<'a>,
+    /// The props it should have. Every value is filled in.
+    pub props: &'a R::Props,
+    /// The props that are secrets.
+    pub secrets: &'a R::Secrets,
+    /// What the resource's code is given, for resources that run code:
+    /// by field, what to allow and what to wire.
+    pub given: &'a std::collections::BTreeMap<String, spelter_core::Given<Hidden>>,
+    /// The last confirmed deploy, when this is an update.
+    pub prior: Option<Prior<'a, R>>,
+    /// The attributes last reported or observed for this instance, if any.
+    pub attrs: Option<&'a R::Attrs>,
+    /// Which props differ from `prior`.
+    pub changes: &'a Changes,
+}
+
+/// The input of [`Provider::delete`].
+pub struct Delete<'a, R: Resource> {
+    /// Which instance of which resource.
+    pub identity: Identity<'a>,
+    /// The props it was deployed with.
+    pub props: &'a R::Props,
+    /// The attributes last reported for it. Missing if its create was
+    /// never confirmed: deleting must not depend on them.
+    pub attrs: Option<&'a R::Attrs>,
+}
+
+/// The lifecycle of one kind of resource.
+///
+/// Every method must be safe to call again after it failed or its answer
+/// was lost: the engine does so when a deploy is interrupted. A method
+/// that fails with [`Error::not_ready`](spelter_core::Error::not_ready) is
+/// tried again after a pause.
+pub trait Provider<R: Resource>: Send + Sync + 'static {
+    /// Return all visible objects, following all pages. No enumeration
+    /// API means an empty result.
+    fn list(&self) -> impl Future<Output = Result<Vec<R::Attrs>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Previously used type names that this provider can still reconcile.
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Increment to reapply a resource once after a provider change.
+    fn version(&self) -> u32 {
+        0
+    }
+
+    /// Stable attributes available before any of the object's bindings.
+    /// Opt in only if peers can be configured from these values before
+    /// creation and the provider always returns them unchanged.
+    fn stable_identity(&self, _identity: Identity<'_>) -> Option<Forecast<R>> {
+        None
+    }
+
+    /// The stable address used by observe, apply and delete. The engine
+    /// compares keys across attempts at the same logical resource so a
+    /// rollback never deletes the object it just restored.
+    ///
+    /// The default suits objects identified by the instance ID. If props
+    /// select a physical name or path, return that address here, using
+    /// the same normalization as the other provider methods.
+    fn physical_key(&self, identity: Identity<'_>, _props: &R::Props) -> Result<String> {
+        Ok(identity.instance.to_owned())
+    }
+
+    /// Find a resource from its identity and props. The engine checks
+    /// ownership before creating or replacing an object, on retries and
+    /// before cleaning up an unconfirmed attempt. Attributes are optional.
+    fn observe(
+        &self,
+        request: Observe<'_, R>,
+    ) -> impl Future<Output = Result<Option<Found<R::Attrs>>>> + Send;
+
+    /// Make the cloud match the props, whatever is there now, and return
+    /// the attributes. Called for creates, updates and adoptions alike.
+    ///
+    /// Write it as observe, ensure, sync: look up what exists, create it if
+    /// missing, then change only what differs.
+    fn apply(&self, request: Apply<'_, R>) -> impl Future<Output = Result<R::Attrs>> + Send;
+
+    /// Delete the resource, found from its identity and props. One that is
+    /// already gone is a success.
+    fn delete(&self, request: Delete<'_, R>) -> impl Future<Output = Result<()>> + Send;
+
+    /// Say what applying new props will do, without doing it. The default
+    /// is [`Planning::forecast`].
+    fn plan(&self, request: Planning<'_, R>) -> impl Future<Output = Result<Forecast<R>>> + Send {
+        let forecast = request.forecast();
+        async move { Ok(forecast) }
     }
 }

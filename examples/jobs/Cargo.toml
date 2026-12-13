@@ -1,0 +1,18 @@
+[package]
+name = "jobs"
+description = "An HTTP entry point, a publisher and an SQS consumer in Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+spelter.workspace = true
+spelter-aws = { workspace = true, features = ["invoke"] }
+
+[dev-dependencies]
+aws-config = "1.14.0"
+aws-sdk-iam = "1.144.0"
+aws-sdk-lambda = "1.165.0"
+aws-sdk-sqs = "1.125.0"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "time"] }

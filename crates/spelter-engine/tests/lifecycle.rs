@@ -1,0 +1,1258 @@
+//! The engine's lifecycle, driven by documents against a pretend cloud.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{
+    Cloud, World, document, document_with, output, output_text, reference, stage_document, widget,
+};
+use futures::executor::block_on;
+use serde_json::{Value, json};
+use spelter_core::{Document, ErrorKind};
+use spelter_engine::{
+    Action, ApproveAll, ApprovePlanned, LocalState, MemoryState, StateStore, Status, Step,
+};
+
+#[test]
+fn first_deploy_creates_and_returns_outputs() {
+    let world = World::new();
+    let app = document_with(
+        json!([widget("Main", json!({ "size": 3 }))]),
+        json!({ "name": reference("Main", "name"), "size": reference("Main", "size") }),
+    );
+
+    let plan = world.plan(&app).unwrap();
+    assert_eq!(plan.count(Action::Create), 1);
+    assert!(
+        world.cloud.names().is_empty(),
+        "planning must not touch the cloud"
+    );
+
+    let deployment = world.deploy(&app).unwrap();
+    let name = output_text(&deployment, "name");
+    assert!(
+        name.starts_with("test-Main-unit-"),
+        "unexpected physical name {name}"
+    );
+    assert_eq!(output(&deployment, "size"), json!(3));
+    assert_eq!(world.cloud.get(&name).unwrap().size, 3);
+    assert_eq!(deployment.action("Main"), Some(Action::Create));
+    assert_eq!(deployment.resources["Main"]["name"], json!(name));
+    assert_eq!(
+        world.events(),
+        ["started Main Create", "finished Main Create"]
+    );
+}
+
+#[test]
+fn second_deploy_with_no_changes_calls_no_provider() {
+    let world = World::new();
+    let app = document(json!([widget("Main", json!({ "size": 3 }))]));
+    world.deploy(&app).unwrap();
+    world.cloud.clear_log();
+
+    assert!(world.plan(&app).unwrap().is_noop());
+    let deployment = world.deploy(&app).unwrap();
+    assert_eq!(deployment.action("Main"), Some(Action::Noop));
+    assert!(
+        world.cloud.log().is_empty(),
+        "unexpected calls: {:?}",
+        world.cloud.log()
+    );
+}
+
+#[test]
+fn a_reference_orders_the_deploy_and_carries_the_value() {
+    let world = World::new();
+    // Declared in the wrong order on purpose.
+    let app = document_with(
+        json!([
+            widget(
+                "Second",
+                json!({
+                    "label": { "$concat": ["next to ", reference("later/First", "name")] },
+                    "size": { "$call": { "closure": 0, "args": [reference("later/First", "size")] } },
+                })
+            ),
+            widget("later/First", json!({ "size": 7 })),
+        ]),
+        json!({ "second": reference("Second", "name") }),
+    );
+
+    let deployment = world.deploy(&app).unwrap();
+    assert_eq!(world.cloud.log(), ["create later/First", "create Second"]);
+    let stored = world
+        .cloud
+        .get(&output_text(&deployment, "second"))
+        .unwrap();
+    assert_eq!(stored.size, 8);
+    assert!(
+        stored.label.starts_with("next to test-later-First-unit-"),
+        "{}",
+        stored.label
+    );
+}
+
+#[test]
+fn a_changed_prop_updates_in_place() {
+    let world = World::new();
+    let app = |size: u32| {
+        document_with(
+            json!([widget("Main", json!({ "size": size }))]),
+            json!({ "name": reference("Main", "name") }),
+        )
+    };
+    let before = output_text(&world.deploy(&app(1)).unwrap(), "name");
+
+    let plan = world.plan(&app(5)).unwrap();
+    let change = plan.change("Main").unwrap();
+    assert_eq!(change.action, Action::Update);
+    assert!(!change.conditional);
+    assert_eq!(change.props.len(), 1);
+    assert_eq!(change.props[0].path, "size");
+    assert_eq!(
+        plan.to_string(),
+        "Plan: 1 to update\n\n~ Main (Test.Widget)\n    ~ size: 1 → 5\n"
+    );
+
+    let after = output_text(&world.deploy(&app(5)).unwrap(), "name");
+    assert_eq!(before, after, "an update keeps the physical name");
+    assert_eq!(world.cloud.get(&after).unwrap().size, 5);
+    assert_eq!(world.cloud.log(), ["create Main", "update Main"]);
+}
+
+fn base_and_user(region: &str) -> Value {
+    document_with(
+        json!([
+            widget("Base", json!({ "region": region })),
+            widget("User", json!({ "label": reference("Base", "name") })),
+        ]),
+        json!({ "base": reference("Base", "name"), "user": reference("User", "name") }),
+    )
+}
+
+#[test]
+fn a_replacement_moves_dependents_before_the_old_one_is_deleted() {
+    let world = World::new();
+    let old_base = output_text(&world.deploy(&base_and_user("eu")).unwrap(), "base");
+    world.cloud.clear_log();
+
+    // The provider says what the new widget will be called, so the plan
+    // knows what User's label becomes before anything is created.
+    let plan = world.plan(&base_and_user("us")).unwrap();
+    assert_eq!(plan.change("Base").unwrap().action, Action::Replace);
+    let user = plan.change("User").unwrap();
+    assert_eq!((user.action, user.conditional), (Action::Update, false));
+    assert_eq!(user.props[0].before, Some(json!(old_base)));
+    let planned_name = user.props[0].after.clone().unwrap();
+
+    let second = block_on(world.engine().apply(plan, &ApprovePlanned)).unwrap();
+    let new_base = output_text(&second, "base");
+    assert_ne!(old_base, new_base, "a replacement gets a new physical name");
+    assert_eq!(
+        json!(new_base),
+        planned_name,
+        "the plan named the new widget"
+    );
+    assert_eq!(
+        world.cloud.log(),
+        ["create Base", "update User", "delete Base"]
+    );
+    assert!(world.cloud.get(&old_base).is_none());
+    assert_eq!(world.cloud.get(&new_base).unwrap().region, "us");
+    assert_eq!(
+        world
+            .cloud
+            .get(&output_text(&second, "user"))
+            .unwrap()
+            .label,
+        new_base
+    );
+    assert!(
+        world
+            .rows("unit")
+            .iter()
+            .all(|row| row.retired.is_empty() && row.status == Status::Live)
+    );
+}
+
+#[test]
+fn what_is_not_known_yet_is_shown_as_such_and_the_deploy_stays_within_the_plan() {
+    let world = World::new();
+    world.cloud.state().foresees_nothing = true;
+    world.deploy(&base_and_user("eu")).unwrap();
+
+    // The provider says nothing about the replacement, so User's new label
+    // is not known until Base exists.
+    let plan = world.plan(&base_and_user("us")).unwrap();
+    let user = plan.change("User").unwrap();
+    assert_eq!((user.action, user.conditional), (Action::Update, true));
+    assert_eq!(
+        plan.to_string().lines().skip(2).collect::<Vec<_>>(),
+        [
+            "± Base (Test.Widget)",
+            "    ~ region: \"eu\" → \"us\"",
+            "~ User (Test.Widget) if what it depends on changes",
+            &format!(
+                "    ~ label: {} → <known after deploy>",
+                user.props[0].before.as_ref().unwrap()
+            ),
+        ]
+    );
+    assert!(
+        plan.to_string()
+            .starts_with("Plan: 1 to replace, 1 may update\n")
+    );
+
+    // An update is within what the plan showed, so nothing is asked.
+    let deployment = world
+        .deploy_with(&base_and_user("us"), &ApprovePlanned)
+        .unwrap();
+    assert_eq!(deployment.action("User"), Some(Action::Update));
+}
+
+#[test]
+fn a_conditional_update_does_nothing_when_the_value_turns_out_unchanged() {
+    let world = World::new();
+    world.cloud.state().foresees_nothing = true;
+    let app = |size: u32| {
+        document(json!([
+            widget("Base", json!({ "size": size })),
+            widget("User", json!({ "label": reference("Base", "name") })),
+        ]))
+    };
+    world.deploy(&app(1)).unwrap();
+    world.cloud.clear_log();
+
+    let plan = world.plan(&app(2)).unwrap();
+    let user = plan.change("User").unwrap();
+    assert_eq!((user.action, user.conditional), (Action::Update, true));
+
+    // Updating Base did not change its name.
+    let deployment = world.deploy_with(&app(2), &ApprovePlanned).unwrap();
+    assert_eq!(deployment.action("User"), Some(Action::Noop));
+    assert_eq!(world.cloud.log(), ["update Base"]);
+}
+
+#[test]
+fn a_deploy_stops_and_asks_before_doing_more_than_the_plan_showed() {
+    let world = World::new();
+    world.cloud.state().foresees_nothing = true;
+    // User's region follows Base's name, and a region cannot change in
+    // place.
+    let app = |region: &str| {
+        document(json!([
+            widget("Base", json!({ "region": region })),
+            widget("User", json!({ "region": reference("Base", "name") })),
+        ]))
+    };
+    world.deploy(&app("eu")).unwrap();
+
+    let plan = world.plan(&app("us")).unwrap();
+    let user = plan.change("User").unwrap();
+    assert_eq!((user.action, user.conditional), (Action::Update, true));
+
+    // Once Base is replaced its name is known, and User turns out to need
+    // a replacement. That is more than was approved.
+    let error = world
+        .deploy_with(&app("us"), &ApprovePlanned)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "User: stopped before changing it: it needs a replacement, and the plan showed an update. Deploy again to see the new plan"
+    );
+    assert_eq!(world.row("User").unwrap().status, Status::Live);
+    assert_eq!(world.cloud.names().len(), 3, "the old Base is still there");
+
+    // The next plan knows everything, and says so.
+    let plan = world.plan(&app("us")).unwrap();
+    let user = plan.change("User").unwrap();
+    assert_eq!((user.action, user.conditional), (Action::Replace, false));
+    let base = plan.change("Base").unwrap();
+    assert_eq!((base.action, base.leftovers), (Action::Noop, 1));
+    assert!(!plan.is_noop());
+    assert!(
+        plan.to_string()
+            .contains("    - 1 replaced instance(s) left by an earlier deploy\n"),
+        "{plan}"
+    );
+    let deployment = world.deploy_with(&app("us"), &ApprovePlanned).unwrap();
+    assert_eq!(deployment.action("User"), Some(Action::Replace));
+    assert_eq!(world.cloud.names().len(), 2);
+    assert!(world.plan(&app("us")).unwrap().is_noop());
+}
+
+#[test]
+fn an_approver_that_agrees_lets_the_deploy_go_on() {
+    let world = World::new();
+    world.cloud.state().foresees_nothing = true;
+    let app = |region: &str| {
+        document(json!([
+            widget("Base", json!({ "region": region })),
+            widget("User", json!({ "region": reference("Base", "name") })),
+        ]))
+    };
+    world.deploy(&app("eu")).unwrap();
+    let deployment = world.deploy_with(&app("us"), &ApproveAll).unwrap();
+    assert_eq!(deployment.action("User"), Some(Action::Replace));
+    assert_eq!(world.cloud.names().len(), 2);
+}
+
+#[test]
+fn resources_removed_from_the_document_are_deleted_dependents_first() {
+    let world = World::new();
+    let full = document(json!([
+        widget("Stays", json!({})),
+        widget("Base", json!({})),
+        widget("Middle", json!({ "label": reference("Base", "name") })),
+        widget("Top", json!({ "label": reference("Middle", "name") })),
+    ]));
+    world.deploy(&full).unwrap();
+    assert_eq!(world.cloud.names().len(), 4);
+    world.cloud.clear_log();
+
+    let less = document(json!([widget("Stays", json!({}))]));
+    let plan = world.plan(&less).unwrap();
+    assert_eq!(plan.count(Action::Delete), 3);
+    assert_eq!(plan.change("Stays").unwrap().action, Action::Noop);
+
+    world.deploy(&less).unwrap();
+    assert_eq!(
+        world.cloud.log(),
+        ["delete Top", "delete Middle", "delete Base"]
+    );
+    assert_eq!(world.cloud.names().len(), 1);
+}
+
+#[test]
+fn destroy_deletes_everything_and_clears_state() {
+    let world = World::new();
+    let app = document_with(
+        json!([
+            widget("Base", json!({})),
+            widget("User", json!({ "label": reference("Base", "name") })),
+        ]),
+        json!({ "base": reference("Base", "name") }),
+    );
+    world.deploy(&app).unwrap();
+    assert!(
+        block_on(world.state.outputs("test", "unit"))
+            .unwrap()
+            .is_some()
+    );
+    world.cloud.clear_log();
+
+    let empty = Document::empty("test", "unit");
+    let plan = block_on(world.engine().plan(&empty)).unwrap();
+    assert_eq!(plan.count(Action::Delete), 2);
+    world.destroy("unit").unwrap();
+
+    assert_eq!(world.cloud.log(), ["delete User", "delete Base"]);
+    assert!(world.cloud.names().is_empty());
+    assert!(world.rows("unit").is_empty());
+    assert!(
+        block_on(world.state.outputs("test", "unit"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(block_on(world.state.stages("test")).unwrap().is_empty());
+}
+
+#[test]
+fn stages_are_isolated() {
+    let world = World::new();
+    let app = |stage: &str| {
+        stage_document(
+            stage,
+            json!([widget("Main", json!({ "label": stage }))]),
+            json!({ "name": reference("Main", "name") }),
+        )
+    };
+    let dev = output_text(&world.deploy(&app("dev")).unwrap(), "name");
+    let prod = output_text(&world.deploy(&app("prod")).unwrap(), "name");
+    assert_ne!(dev, prod);
+    assert_eq!(world.cloud.get(&prod).unwrap().label, "prod");
+
+    world.destroy("dev").unwrap();
+    assert!(world.cloud.get(&dev).is_none());
+    assert!(
+        world.cloud.get(&prod).is_some(),
+        "destroying dev must not touch prod"
+    );
+    assert_eq!(block_on(world.state.stages("test")).unwrap(), ["prod"]);
+}
+
+#[test]
+fn a_failure_skips_dependents_keeps_the_rest_and_the_next_deploy_resumes() {
+    let world = World::new();
+    let app = document(json!([
+        widget("Broken", json!({})),
+        widget("Dependent", json!({ "label": reference("Broken", "name") })),
+        widget("Independent", json!({})),
+    ]));
+    world.cloud.fail(&["Broken"]);
+
+    let error = world.deploy(&app).unwrap_err().to_string();
+    assert_eq!(error, "Broken: the pretend cloud refused Broken");
+    assert_eq!(world.cloud.log(), ["create Independent"]);
+    assert!(
+        world
+            .events()
+            .contains(&"skipped Dependent because of Broken".to_string())
+    );
+
+    let broken = world.row("Broken").unwrap();
+    assert_eq!(broken.status, Status::Pending(Step::Create));
+    assert!(world.row("Dependent").is_none());
+    let instance = broken.current.instance.clone();
+
+    world.cloud.fail(&[]);
+    world.cloud.clear_log();
+    let plan = world.plan(&app).unwrap();
+    assert_eq!(plan.change("Broken").unwrap().action, Action::Create);
+    assert_eq!(plan.change("Independent").unwrap().action, Action::Noop);
+
+    world.deploy(&app).unwrap();
+    assert_eq!(world.cloud.log(), ["create Broken", "create Dependent"]);
+    let broken = world.row("Broken").unwrap();
+    assert_eq!(broken.status, Status::Live);
+    assert_eq!(
+        broken.current.instance, instance,
+        "the retry reuses the instance, so the name is the same"
+    );
+}
+
+#[test]
+fn a_failed_deploy_does_not_delete_what_is_no_longer_declared() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget("Old", json!({}))])))
+        .unwrap();
+
+    let next = document(json!([widget("New", json!({}))]));
+    world.cloud.fail(&["New"]);
+    let error = world.deploy(&next).unwrap_err().to_string();
+    assert!(error.contains("left in place"), "{error}");
+    assert_eq!(
+        world.cloud.names().len(),
+        1,
+        "Old must survive a failed deploy"
+    );
+
+    world.cloud.fail(&[]);
+    world.deploy(&next).unwrap();
+    assert_eq!(world.cloud.names().len(), 1);
+    assert!(world.cloud.names()[0].contains("-New-"));
+}
+
+#[test]
+fn an_interrupted_update_runs_again_even_if_the_props_now_match_state() {
+    let world = World::new();
+    let app = |size: u32| document(json!([widget("Main", json!({ "size": size }))]));
+    world.deploy(&app(1)).unwrap();
+
+    world.cloud.fail(&["Main"]);
+    world.deploy(&app(2)).unwrap_err();
+    let row = world.row("Main").unwrap();
+    assert_eq!(row.status, Status::Pending(Step::Update));
+    assert_eq!(
+        serde_json::to_value(&row.current.inputs.props).unwrap()["size"],
+        1,
+        "state keeps the last good props during an update"
+    );
+
+    // Back to the original props: state says size 1, but the cloud may be
+    // half updated, so the engine must apply again.
+    world.cloud.fail(&[]);
+    world.cloud.clear_log();
+    assert_eq!(
+        world.plan(&app(1)).unwrap().change("Main").unwrap().action,
+        Action::Update
+    );
+    world.deploy(&app(1)).unwrap();
+    assert_eq!(world.cloud.log(), ["observe Main"]);
+    assert_eq!(world.row("Main").unwrap().status, Status::Live);
+}
+
+#[test]
+fn retained_resources_are_forgotten_but_stay_in_the_cloud() {
+    let world = World::new();
+    let mut precious = widget("Precious", json!({}));
+    precious["retain"] = json!(true);
+    world.deploy(&document(json!([precious]))).unwrap();
+    world.cloud.clear_log();
+
+    let empty = document(json!([]));
+    let plan = world.plan(&empty).unwrap();
+    assert_eq!(plan.change("Precious").unwrap().action, Action::Forget);
+    assert_eq!(
+        plan.to_string(),
+        "Plan: 1 to forget\n\n- Precious (Test.Widget) retained\n"
+    );
+    let deployment = world.deploy(&empty).unwrap();
+
+    assert_eq!(deployment.action("Precious"), Some(Action::Forget));
+    assert!(world.cloud.log().is_empty());
+    assert_eq!(world.cloud.names().len(), 1);
+    assert!(world.rows("unit").is_empty());
+}
+
+#[test]
+fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
+    let mut world = World::new();
+    world.cloud.insert_foreign("legacy-widget");
+    let app = document(json!([widget(
+        "Legacy",
+        json!({ "name": "legacy-widget", "size": 9 })
+    )]));
+
+    // The plan fails, so nothing at all has been changed.
+    let error = world.plan(&app).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "Legacy: it already exists and was not created by this stack; deploy with --adopt to take it over"
+    );
+    assert!(world.deploy(&app).is_err());
+    assert_eq!(world.cloud.get("legacy-widget").unwrap().size, 1);
+    assert!(world.rows("unit").is_empty());
+
+    world.options.adopt = true;
+    let plan = world.plan(&app).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n"
+    );
+    let deployment = world.deploy(&app).unwrap();
+    assert_eq!(deployment.action("Legacy"), Some(Action::Adopt));
+    let adopted = world.cloud.get("legacy-widget").unwrap();
+    assert_eq!(adopted.size, 9);
+    assert_eq!(adopted.owner.as_deref(), Some("test"));
+}
+
+#[test]
+fn a_resource_whose_state_was_lost_is_found_again_not_duplicated() {
+    let world = World::new();
+    let app = document(json!([widget("Named", json!({ "name": "fixed-name" }))]));
+    world.deploy(&app).unwrap();
+
+    // Same cloud, empty state: as if state had been lost.
+    let again = World::on(world.cloud.clone(), MemoryState::new());
+    world.cloud.clear_log();
+    let deployment = again.deploy(&app).unwrap();
+    assert_eq!(deployment.action("Named"), Some(Action::Adopt));
+    assert_eq!(world.cloud.log(), ["observe Named"]);
+    assert_eq!(world.cloud.names(), ["fixed-name"]);
+}
+
+/// Everything a stage has in state, as text: rows and outputs.
+fn everything_recorded(world: &World) -> String {
+    let outputs = block_on(world.state.outputs("test", "unit")).unwrap();
+    format!(
+        "{} {}",
+        serde_json::to_string(&world.rows("unit")).unwrap(),
+        serde_json::to_string(&outputs).unwrap()
+    )
+}
+
+#[test]
+fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
+    let world = World::new();
+    world.secret("TOKEN", "first-token");
+    let app = document_with(
+        json!([widget("Main", json!({ "token": { "$secret": "TOKEN" } }))]),
+        json!({ "name": reference("Main", "name"), "token": { "$secret": "TOKEN" } }),
+    );
+    let deployment = world.deploy(&app).unwrap();
+    let name = output_text(&deployment, "name");
+    assert_eq!(
+        world.cloud.get(&name).unwrap().token.as_deref(),
+        Some("first-token"),
+        "the provider gets the value"
+    );
+    assert!(!format!("{deployment:?}").contains("first-token"));
+    assert_eq!(deployment.outputs.redacted()["token"], "<secret>");
+    let recorded = everything_recorded(&world);
+    assert!(
+        !recorded.contains("first-token"),
+        "state holds a secret: {recorded}"
+    );
+    assert!(recorded.contains("$sealed"), "{recorded}");
+
+    // Unchanged, the secret is recognized from its fingerprint alone.
+    world.cloud.clear_log();
+    assert!(world.plan(&app).unwrap().is_noop());
+    world.deploy(&app).unwrap();
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+
+    // Changed, it is an update that shows that it changed and not what to.
+    world.secret("TOKEN", "second-token");
+    let plan = world.plan(&app).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "Plan: 1 to update\n\n~ Main (Test.Widget)\n    ~ token: <secret> → <secret>\n"
+    );
+    assert!(!format!("{plan:?}").contains("second-token"));
+    world.deploy(&app).unwrap();
+    assert_eq!(world.cloud.log(), ["rotate Main", "update Main"]);
+    assert_eq!(
+        world.cloud.get(&name).unwrap().token.as_deref(),
+        Some("second-token")
+    );
+    let recorded = everything_recorded(&world);
+    assert!(
+        !recorded.contains("first-token") && !recorded.contains("second-token"),
+        "state holds a secret: {recorded}"
+    );
+}
+
+#[test]
+fn every_missing_secret_is_reported_before_anything_is_changed() {
+    let world = World::new();
+    let app = document(json!([
+        widget("Fine", json!({})),
+        widget("One", json!({ "token": { "$secret": "FIRST" } })),
+        widget("Two", json!({ "token": { "$secret": "SECOND" } })),
+    ]));
+    let error = world.deploy(&app).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "the secret FIRST is not set; export it or add it to .env\nthe secret SECOND is not set; export it or add it to .env"
+    );
+    assert!(world.cloud.names().is_empty());
+    assert!(world.rows("unit").is_empty());
+}
+
+#[test]
+fn a_resource_in_state_whose_provider_is_gone_is_reported_not_ignored() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget("Main", json!({}))])))
+        .unwrap();
+
+    // The same state, opened by a program without the provider.
+    let mut without = World::on(world.cloud.clone(), world.state.clone());
+    without.providers = spelter_engine::Providers::new();
+    let error = without
+        .deploy(&document(json!([])))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "state holds Main, a Test.Widget, and this program no longer has a provider for that type; depend on `test-cloud` again to change or delete it"
+    );
+    assert_eq!(world.cloud.names().len(), 1, "nothing was deleted");
+}
+
+#[test]
+fn the_plan_reads_like_the_documentation() {
+    let world = World::new();
+    let app = document(json!([widget("Main", json!({ "size": 3 }))]));
+    assert_eq!(
+        world.plan(&app).unwrap().to_string(),
+        "Plan: 1 to create\n\n+ Main (Test.Widget)\n"
+    );
+    world.deploy(&app).unwrap();
+    assert_eq!(
+        world.plan(&app).unwrap().to_string(),
+        "Plan: no changes\n\n• Main (Test.Widget)\n"
+    );
+}
+
+fn function(given: Value) -> Value {
+    document_with(
+        json!([
+            widget("Notes", json!({})),
+            { "id": "Api", "type": "Test.Func", "props": {}, "given": given },
+        ]),
+        json!({ "given": reference("Api", "given") }),
+    )
+}
+
+fn capability(may: &str, action: &str) -> Value {
+    json!({
+        "capability": format!("Test.{action}"),
+        "may": may,
+        "on": ["Notes"],
+        "allow": [{ "actions": [action], "resources": [reference("Notes", "arn")] }],
+        "wiring": reference("Notes", "name"),
+    })
+}
+
+#[test]
+fn the_plan_says_what_a_function_may_do_in_words() {
+    let world = World::new();
+    world.secret("TOKEN", "hunter2");
+    let first = function(json!({
+        "read": capability("read", "Get"),
+        "token": { "capability": "Test.Secret", "wiring": { "$secret": "TOKEN" } },
+    }));
+    assert_eq!(
+        world.plan(&first).unwrap().to_string(),
+        "Plan: 2 to create\n\n+ Notes (Test.Widget)\n+ Api (Test.Func)\n    + may read Notes\n    + is given token (Test.Secret)\n"
+    );
+    let deployment = world.deploy(&first).unwrap();
+
+    // The function's provider was handed both halves of each capability,
+    // filled in: what to allow and what to wire.
+    let notes = deployment.resources["Notes"].clone();
+    assert_eq!(
+        output(&deployment, "given"),
+        json!({
+            "read": {
+                "allow": [{ "actions": ["Get"], "resources": [notes["arn"]] }],
+                "wiring": notes["name"],
+            },
+            "token": { "allow": null, "wiring": "<secret>" },
+        })
+    );
+    // The function depends on what its capabilities are on.
+    assert_eq!(world.row("Api").unwrap().current.upstream, ["Notes"]);
+
+    let second = function(json!({
+        "write": capability("write", "Put"),
+        "token": { "capability": "Test.Secret", "wiring": { "$secret": "TOKEN" } },
+    }));
+    assert_eq!(
+        world.plan(&second).unwrap().to_string(),
+        "Plan: 1 to update\n\n• Notes (Test.Widget)\n~ Api (Test.Func)\n    - may no longer read Notes\n    + may write Notes\n"
+    );
+    world.deploy(&second).unwrap();
+    assert!(world.plan(&second).unwrap().is_noop());
+}
+
+#[test]
+fn a_provider_that_is_not_ready_is_tried_again_until_patience_runs_out() {
+    let mut world = World::new();
+    let app = document(json!([widget("Main", json!({}))]));
+    world.cloud.state().not_ready.insert("Main".to_string(), 3);
+
+    world.deploy(&app).unwrap();
+    assert_eq!(
+        *world.slept.lock().unwrap(),
+        [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_secs(1)
+        ]
+    );
+    assert_eq!(
+        world.events(),
+        [
+            "started Main Create",
+            "waiting Main: Main is not ready yet",
+            "waiting Main: Main is not ready yet",
+            "waiting Main: Main is not ready yet",
+            "finished Main Create",
+        ]
+    );
+
+    // An error of any other kind is not retried, and patience has an end.
+    world.options.patience = Duration::from_millis(600);
+    world.slept.lock().unwrap().clear();
+    world
+        .cloud
+        .state()
+        .not_ready
+        .insert("Other".to_string(), 100);
+    let error = world
+        .deploy(&document(json!([
+            widget("Main", json!({})),
+            widget("Other", json!({})),
+        ])))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Other: Other is not ready yet");
+    assert_eq!(world.slept.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn only_one_deploy_of_a_stage_runs_at_a_time() {
+    let world = World::new();
+    let app = document(json!([widget("Main", json!({}))]));
+    let held = block_on(world.state.lock("test", "unit")).unwrap();
+    let error = world.deploy(&app).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    assert_eq!(
+        error.to_string(),
+        "another deploy of test stage unit is running; wait for it to finish"
+    );
+    assert!(world.cloud.names().is_empty());
+    drop(held);
+    world.deploy(&app).unwrap();
+}
+
+#[test]
+fn provider_calls_are_bounded() {
+    let mut world = World::new();
+    world.options.concurrency = 3;
+    let widgets: Vec<Value> = (0..10)
+        .map(|index| widget(&format!("W{index}"), json!({})))
+        .collect();
+    world.deploy(&document(json!(widgets))).unwrap();
+    assert_eq!(world.cloud.names().len(), 10);
+    assert_eq!(world.cloud.state().most_in_flight, 3);
+}
+
+#[test]
+fn a_plan_is_not_applied_to_state_it_was_not_made_for() {
+    let world = World::new();
+    let first = Document::read(&document(json!([widget("Main", json!({}))]))).unwrap();
+    let plan = block_on(world.engine().plan(&first)).unwrap();
+
+    world
+        .deploy(&document(json!([widget("Other", json!({}))])))
+        .unwrap();
+    let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    assert_eq!(
+        error.to_string(),
+        "state has changed since this plan was made; plan again"
+    );
+    assert_eq!(world.cloud.names().len(), 1);
+
+    // A plan made for the state as it is applies.
+    let plan = block_on(world.engine().plan(&first)).unwrap();
+    let deployment = block_on(world.engine().apply(plan, &ApproveAll)).unwrap();
+    assert_eq!(deployment.action("Main"), Some(Action::Create));
+    assert_eq!(deployment.action("Other"), Some(Action::Delete));
+}
+
+#[test]
+fn mistakes_in_a_document_are_reported_while_planning() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget("Main", json!({}))])))
+        .unwrap();
+
+    let retyped = document(json!([{ "id": "Main", "type": "Test.Func", "props": {} }]));
+    assert_eq!(
+        world.plan(&retyped).unwrap_err().to_string(),
+        "Main: it was deployed as Test.Widget and is now declared as Test.Func; give the new resource a different ID"
+    );
+
+    let unknown = document(json!([{ "id": "Thing", "type": "Other.Thing", "props": {} }]));
+    assert_eq!(
+        world.plan(&unknown).unwrap_err().to_string(),
+        "Thing: this program has no provider for Other.Thing"
+    );
+
+    let cycle = document(json!([
+        widget("A", json!({ "label": reference("B", "name") })),
+        widget("B", json!({ "label": reference("A", "name") })),
+    ]));
+    assert_eq!(
+        world.plan(&cycle).unwrap_err().to_string(),
+        "these resources depend on each other in a cycle: A, B"
+    );
+}
+
+#[test]
+fn local_state_round_trips_through_the_disk() {
+    let directory = std::env::temp_dir().join(format!("spelter-state-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut world = World::new();
+    let app = document(json!([widget("nested/Main", json!({ "size": 4 }))]));
+    let on_disk = |world: &World, app: &Value| {
+        let store = LocalState::new(&directory);
+        let mut engine = world.engine();
+        engine.state = &store;
+        let document = Document::read(app).unwrap();
+        block_on(engine.deploy(&document, &ApproveAll)).unwrap()
+    };
+    on_disk(&world, &app);
+
+    let path = directory.join("test/unit/resources/nested__Main.json");
+    assert!(path.exists(), "expected a state file at {}", path.display());
+    let store = LocalState::new(&directory);
+    let rows = block_on(store.list("test", "unit")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "nested/Main");
+    assert_eq!(rows[0].origin.as_deref(), Some("test-cloud"));
+    world.cloud.clear_log();
+    assert_eq!(
+        on_disk(&world, &app).action("nested/Main"),
+        Some(Action::Noop)
+    );
+    assert!(world.cloud.log().is_empty());
+
+    on_disk(&world, &document(json!([])));
+    assert!(block_on(store.list("test", "unit")).unwrap().is_empty());
+    assert!(!path.exists());
+    world.options.adopt = false;
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn a_cloud_is_shared_between_worlds_but_state_is_not() {
+    // Guards the helpers the tests above rely on.
+    let cloud = Cloud::default();
+    let one = World::on(cloud.clone(), MemoryState::new());
+    let two = World::on(cloud.clone(), MemoryState::new());
+    one.deploy(&document(json!([widget("Main", json!({}))])))
+        .unwrap();
+    assert_eq!(cloud.names().len(), 1);
+    assert!(two.rows("unit").is_empty());
+}
+
+fn named(name: &str) -> Value {
+    document(json!([widget("Data", json!({ "name": name }))]))
+}
+
+#[test]
+fn replacing_a_named_object_requires_adoption_before_either_object_changes() {
+    for delete_first in [false, true] {
+        let mut world = World::new();
+        world.cloud.state().delete_first = delete_first;
+        world.deploy(&named("original")).unwrap();
+        let before = world.row("Data");
+        world.cloud.insert_foreign("target");
+        world.cloud.clear_log();
+
+        let error = world.deploy(&named("target")).unwrap_err().to_string();
+        assert!(error.contains("--adopt"), "{error}");
+        assert!(world.cloud.log().is_empty());
+        assert_eq!(world.row("Data"), before);
+        assert!(world.cloud.get("original").is_some());
+        assert_eq!(world.cloud.get("target").unwrap().owner, None);
+
+        world.options.adopt = true;
+        world.deploy(&named("target")).unwrap();
+        assert_eq!(world.cloud.names(), ["target"]);
+        assert_eq!(
+            world.cloud.get("target").unwrap().owner.as_deref(),
+            Some("test")
+        );
+    }
+}
+
+#[test]
+fn reverting_a_failed_replacement_preserves_the_original_object() {
+    let world = World::new();
+    world.deploy(&named("original")).unwrap();
+    let original = world.row("Data").unwrap().current.instance;
+    world.cloud.fail(&["Data"]);
+    assert!(world.deploy(&named("target")).is_err());
+    assert_eq!(
+        world.row("Data").unwrap().status,
+        Status::Pending(Step::Replace)
+    );
+
+    world.cloud.fail(&[]);
+    world.deploy(&named("original")).unwrap();
+    assert_eq!(world.cloud.names(), ["original"]);
+    let row = world.row("Data").unwrap();
+    assert_eq!(row.current.instance, original);
+    assert!(row.retired.is_empty());
+    assert!(world.plan(&named("original")).unwrap().is_noop());
+}
+
+#[test]
+fn a_replacement_checks_ownership_after_its_name_resolves() {
+    for delete_first in [false, true] {
+        let world = World::new();
+        world.cloud.state().foresees_nothing = true;
+        world.cloud.state().delete_first = delete_first;
+        world.deploy(&named("original")).unwrap();
+        world.cloud.insert_foreign("target-1");
+        let mut app = document(json!([
+            widget("Source", json!({ "size": 1 })),
+            widget(
+                "Data",
+                json!({ "name": {"$concat": ["target-", reference("Source", "size")]} })
+            ),
+        ]));
+        let error = world.deploy(&app).unwrap_err().to_string();
+        assert!(
+            error.contains("Data") && error.contains("--adopt"),
+            "{error}"
+        );
+        assert!(world.cloud.get("original").is_some());
+        assert_eq!(world.cloud.get("target-1").unwrap().owner, None);
+
+        app["resources"][1]["adopt"] = json!(true);
+        world.deploy(&app).unwrap();
+        assert_eq!(
+            world.cloud.get("target-1").unwrap().owner.as_deref(),
+            Some("test")
+        );
+        assert!(world.cloud.get("original").is_none());
+    }
+}
+
+fn protected(name: &str) -> Value {
+    let mut doc = named(name);
+    doc["resources"][0]["protect"] = json!(true);
+    doc
+}
+
+#[test]
+fn protection_must_be_removed_in_a_separate_successful_deploy() {
+    let world = World::new();
+    let original = named("original");
+    world.deploy(&original).unwrap();
+    assert!(world.plan(&protected("original")).unwrap().is_noop());
+    world.deploy(&protected("original")).unwrap();
+    world.cloud.clear_log();
+
+    for doc in [
+        protected("other"),
+        named("other"),
+        document(json!([widget("Unrelated", json!({}))])),
+    ] {
+        let error = world.deploy(&doc).unwrap_err().to_string();
+        assert!(
+            error.contains("Data") && error.contains("protected"),
+            "{error}"
+        );
+    }
+    assert!(
+        world
+            .destroy("unit")
+            .unwrap_err()
+            .to_string()
+            .contains("protected")
+    );
+    assert!(world.cloud.log().is_empty());
+    assert_eq!(world.cloud.names(), ["original"]);
+
+    assert!(world.plan(&original).unwrap().is_noop());
+    world.deploy(&original).unwrap();
+    world.deploy(&named("other")).unwrap();
+    world.destroy("unit").unwrap();
+    assert!(world.cloud.names().is_empty());
+}
+
+#[test]
+fn protection_on_the_new_declaration_also_refuses_replacement() {
+    let world = World::new();
+    world.deploy(&named("original")).unwrap();
+    assert!(world.plan(&protected("other")).is_err());
+    assert_eq!(world.cloud.names(), ["original"]);
+}
+
+#[test]
+fn a_failed_update_cannot_drop_protection() {
+    let world = World::new();
+    world.deploy(&protected("original")).unwrap();
+    let mut doc = named("original");
+    doc["resources"][0]["props"]["size"] = json!(9);
+    world.cloud.fail(&["Data"]);
+    assert!(world.deploy(&doc).is_err());
+    assert!(
+        world
+            .destroy("unit")
+            .unwrap_err()
+            .to_string()
+            .contains("protected")
+    );
+    world.cloud.fail(&[]);
+    world.deploy(&doc).unwrap();
+    world.destroy("unit").unwrap();
+    assert!(world.cloud.names().is_empty());
+}
+
+#[test]
+fn a_late_replacement_cannot_override_protection_even_with_approval() {
+    let world = World::new();
+    world.deploy(&protected("original")).unwrap();
+    world.cloud.state().foresees_nothing = true;
+    let app = document(json!([
+        widget("Data", json!({ "name": reference("Source", "name") })),
+        widget("Source", json!({})),
+    ]));
+    assert!(
+        world
+            .plan(&app)
+            .unwrap()
+            .change("Data")
+            .unwrap()
+            .conditional
+    );
+    let error = world.deploy(&app).unwrap_err().to_string();
+    assert!(error.contains("protected"), "{error}");
+    assert!(world.cloud.get("original").is_some());
+    assert_eq!(world.row("Data").unwrap().status, Status::Live);
+}
+
+#[test]
+fn a_replacement_rechecks_a_name_taken_after_planning() {
+    let world = World::new();
+    world.cloud.state().delete_first = true;
+    world.deploy(&named("original")).unwrap();
+    let plan = world.plan(&named("target")).unwrap();
+    world.cloud.insert_foreign("target");
+    world.cloud.clear_log();
+    let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
+    assert!(error.to_string().contains("--adopt"));
+    assert!(world.cloud.log().is_empty());
+    assert_eq!(world.row("Data").unwrap().status, Status::Live);
+}
+
+#[test]
+fn a_failed_attempt_does_not_claim_a_later_unowned_object() {
+    let world = World::new();
+    world.deploy(&named("original")).unwrap();
+    world.cloud.fail(&["Data"]);
+    assert!(world.deploy(&named("target")).is_err());
+    world.cloud.fail(&[]);
+    world.cloud.insert_foreign("target");
+
+    let error = world.deploy(&named("target")).unwrap_err();
+    assert!(error.to_string().contains("--adopt"));
+    world.deploy(&named("original")).unwrap();
+    assert_eq!(world.cloud.names(), ["original", "target"]);
+    assert_eq!(world.cloud.get("target").unwrap().owner, None);
+}
+
+#[test]
+fn returning_to_a_confirmed_name_cancels_its_pending_cleanup() {
+    let world = World::new();
+    world.deploy(&named("original")).unwrap();
+    let mut second = named("target");
+    second["resources"]
+        .as_array_mut()
+        .unwrap()
+        .push(widget("Other", json!({"label": reference("Data", "name")})));
+    world.cloud.fail(&["Other"]);
+    assert!(world.deploy(&second).is_err());
+    assert_eq!(world.cloud.names(), ["original", "target"]);
+    world.cloud.fail(&[]);
+    world.deploy(&named("original")).unwrap();
+    assert_eq!(world.cloud.names(), ["original"]);
+    assert!(world.row("Data").unwrap().retired.is_empty());
+}
+
+#[test]
+fn an_unsuccessful_adoption_does_not_authorize_deletion() {
+    let mut world = World::new();
+    world.cloud.insert_foreign("target");
+    world.cloud.fail(&["Data"]);
+    world.options.adopt = true;
+    assert!(world.deploy(&named("target")).is_err());
+    world.destroy("unit").unwrap();
+    assert_eq!(world.cloud.get("target").unwrap().owner, None);
+    assert!(world.row("Data").is_none());
+}
+
+#[test]
+fn a_replacement_at_the_same_address_needs_delete_first_and_cannot_retain() {
+    for delete_first in [false, true] {
+        let world = World::new();
+        world.cloud.state().delete_first = delete_first;
+        world.deploy(&named("fixed")).unwrap();
+        let mut changed = named("fixed");
+        changed["resources"][0]["props"]["region"] = json!("us");
+        changed["resources"][0]["retain"] = json!(true);
+        world.cloud.clear_log();
+        assert!(
+            world
+                .plan(&changed)
+                .unwrap_err()
+                .to_string()
+                .contains("overwrite")
+        );
+        changed["resources"][0]["retain"] = json!(false);
+        if delete_first {
+            world.deploy(&changed).unwrap();
+            assert_eq!(world.cloud.log(), ["delete Data", "create Data"]);
+            assert!(world.plan(&changed).unwrap().is_noop());
+        } else {
+            assert!(
+                world
+                    .plan(&changed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overwrite")
+            );
+            assert!(world.cloud.log().is_empty());
+        }
+    }
+}
+
+#[test]
+fn the_resource_adoption_policy_wins_over_the_deploy_flag() {
+    for delete_first in [false, true] {
+        let mut world = World::new();
+        world.cloud.state().delete_first = delete_first;
+        world.deploy(&named("original")).unwrap();
+        world.cloud.insert_foreign("target");
+        world.cloud.clear_log();
+        let mut target = named("target");
+        target["resources"][0]["adopt"] = json!(false);
+        world.options.adopt = true;
+        let error = world.deploy(&target).unwrap_err().to_string();
+        assert!(error.contains("disabled"), "{error}");
+        assert!(world.cloud.log().is_empty());
+
+        target["resources"][0]["adopt"] = json!(true);
+        world.options.adopt = false;
+        world.deploy(&target).unwrap();
+        assert_eq!(world.cloud.names(), ["target"]);
+        assert_eq!(
+            world.cloud.get("target").unwrap().owner.as_deref(),
+            Some("test")
+        );
+        // A probe that ran before the delete cannot supply the new object's attrs.
+        assert_eq!(
+            world.cloud.state().applied_with_attrs,
+            if delete_first { vec![] } else { vec!["Data"] }
+        );
+    }
+}
+
+#[test]
+fn protection_keeps_the_current_object_while_previous_generations_drain() {
+    for update in [false, true] {
+        let world = World::new();
+        world.deploy(&named("original")).unwrap();
+        let mut target = named("target");
+        target["resources"]
+            .as_array_mut()
+            .unwrap()
+            .push(widget("Other", json!({"label": reference("Data", "name")})));
+        world.cloud.fail(&["Other"]);
+        assert!(world.deploy(&target).is_err());
+        assert_eq!(world.cloud.names(), ["original", "target"]);
+        world.cloud.fail(&[]);
+        let mut keep = protected("target");
+        if update {
+            keep["resources"][0]["props"]["size"] = json!(3);
+        }
+        world.deploy(&keep).unwrap();
+        assert_eq!(world.cloud.names(), ["target"]);
+        assert!(world.row("Data").unwrap().retired.is_empty());
+        assert!(
+            world
+                .destroy("unit")
+                .unwrap_err()
+                .to_string()
+                .contains("protected")
+        );
+    }
+}
+
+#[test]
+fn protection_also_covers_an_update_that_has_not_finished() {
+    let world = World::new();
+    world.deploy(&named("original")).unwrap();
+    let mut doc = protected("original");
+    doc["resources"][0]["props"]["size"] = json!(9);
+    world.cloud.fail(&["Data"]);
+    assert!(world.deploy(&doc).is_err());
+    assert_eq!(
+        world.row("Data").unwrap().status,
+        Status::Pending(Step::Update)
+    );
+    assert!(
+        world
+            .destroy("unit")
+            .unwrap_err()
+            .to_string()
+            .contains("protected")
+    );
+    world.cloud.fail(&[]);
+    world.deploy(&named("original")).unwrap();
+    world.destroy("unit").unwrap();
+    assert!(world.cloud.names().is_empty());
+}

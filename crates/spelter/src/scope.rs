@@ -1,12 +1,18 @@
 //! Where resources are declared.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::any::TypeId;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::error::{Error, Result};
-use crate::output::Template;
-use crate::provider::Providers;
-use crate::resource::{Declaration, Handle, PlanHook, Resource, RuntimeHook, StackInfo};
+use spelter_core::invalid_id;
+
+#[cfg(not(spelter_function))]
+use crate::collect::{Collected, Declared};
+#[cfg(not(spelter_function))]
+use crate::registry::{Manages, Registry};
+use crate::resource::{Declare, Handle, RemovalPolicy, Resource, Run, StackInfo};
+#[cfg(not(spelter_function))]
+use crate::value::Pending;
 
 /// Which of its two lives a spelter program is living.
 ///
@@ -17,86 +23,70 @@ use crate::resource::{Declaration, Handle, PlanHook, Resource, RuntimeHook, Stac
 pub enum Phase {
     /// Deploying, planning or destroying: declarations are collected.
     Plan,
-    /// Running inside a deployed function with this fully qualified name.
+    /// Running inside the deployed function with this ID.
     Runtime {
         /// The function this process is.
         function: String,
     },
 }
 
-/// One declared resource, as the engine sees it.
-pub(crate) struct Declared {
-    pub(crate) fqn: String,
-    pub(crate) id: String,
-    pub(crate) resource_type: &'static str,
-    pub(crate) props: Template,
-    pub(crate) bindings: Vec<Template>,
-    pub(crate) retain: bool,
-    pub(crate) immutable: &'static [&'static str],
-}
-
-impl Declared {
-    /// The fully qualified names of the resources this one depends on.
-    pub(crate) fn upstream(&self) -> BTreeSet<String> {
-        let mut names = self.props.upstream();
-        for binding in &self.bindings {
-            names.extend(binding.upstream());
-        }
-        names.remove(&self.fqn);
-        names
-    }
-}
-
-#[derive(Default)]
-struct Registry {
-    nodes: Vec<Declared>,
-    index: HashMap<String, usize>,
-    providers: Providers,
-    plan_hooks: VecDeque<(String, PlanHook)>,
-    runtime_hook: Option<(String, RuntimeHook)>,
-    errors: Vec<String>,
-}
-
 struct Shared {
+    // Handles belong to one evaluation of a stack, even when two stacks
+    // use identical logical IDs.
+    owner: Arc<()>,
     info: StackInfo,
     phase: Phase,
+    default_local: bool,
+    /// The code of the function this process is, once the program has
+    /// declared it.
+    run: Mutex<Option<Run>>,
+    #[cfg(not(spelter_function))]
+    declared: Mutex<Declared>,
+    #[cfg(not(spelter_function))]
     registry: Mutex<Registry>,
 }
 
 /// The stack a program is declaring resources on.
 ///
-/// `P` is the stack's providers. It decides what can be declared:
-/// [`Scope::add`] only accepts a resource whose provider `P` holds.
 /// Cloning a scope is cheap and yields the same stack.
-pub struct Scope<P = ()> {
+#[derive(Clone)]
+pub struct Scope {
     shared: Arc<Shared>,
     path: Arc<Vec<String>>,
-    providers: Arc<P>,
+    bindings: Arc<BTreeMap<TypeId, String>>,
+    removal: Option<RemovalPolicy>,
+    local: bool,
+    adopt: Option<bool>,
 }
 
-impl<P> Clone for Scope<P> {
-    fn clone(&self) -> Self {
-        Scope {
-            shared: self.shared.clone(),
-            path: self.path.clone(),
-            providers: self.providers.clone(),
-        }
-    }
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-impl<P> Scope<P> {
-    pub(crate) fn new(stack: &str, stage: &str, phase: Phase, providers: Arc<P>) -> Self {
+impl Scope {
+    pub(crate) fn new(stack: &str, stage: &str, phase: Phase, default_local: bool) -> Self {
         Scope {
             shared: Arc::new(Shared {
+                owner: Arc::new(()),
                 info: StackInfo {
                     name: stack.to_string(),
                     stage: stage.to_string(),
                 },
                 phase,
+                default_local,
+                run: Mutex::new(None),
+                #[cfg(not(spelter_function))]
+                declared: Mutex::new(Declared::default()),
+                #[cfg(not(spelter_function))]
                 registry: Mutex::new(Registry::default()),
             }),
             path: Arc::new(Vec::new()),
-            providers,
+            bindings: Arc::default(),
+            removal: None,
+            local: default_local,
+            adopt: None,
         }
     }
 
@@ -125,31 +115,171 @@ impl<P> Scope<P> {
         matches!(self.shared.phase, Phase::Runtime { .. })
     }
 
-    /// The stack's providers.
-    pub fn providers(&self) -> &P {
-        &self.providers
-    }
-
     /// A nested namespace. Resources declared on it get `name/` in front of
-    /// their fully qualified name, so two components can each have a
-    /// resource called `Bucket`.
-    pub fn scope(&self, name: &str) -> Scope<P> {
+    /// their ID, so two components can each have a resource called
+    /// `Bucket`.
+    pub fn scope(&self, name: &str) -> Scope {
         let mut path = (*self.path).clone();
         path.push(name.to_string());
         Scope {
-            shared: self.shared.clone(),
             path: Arc::new(path),
-            providers: self.providers.clone(),
+            ..self.clone()
         }
     }
 
-    /// The root of this scope's stack, whatever namespace `self` is in.
-    pub fn root(&self) -> Scope<P> {
+    /// The root of this stack, without local bindings or policy overrides.
+    pub fn root(&self) -> Scope {
         Scope {
             shared: self.shared.clone(),
             path: Arc::new(Vec::new()),
-            providers: self.providers.clone(),
+            bindings: Arc::default(),
+            removal: None,
+            local: self.shared.default_local,
+            adopt: None,
         }
+    }
+
+    /// Prefer local providers in this scope and its descendants.
+    #[must_use]
+    pub fn local(&self) -> Self {
+        Self {
+            local: true,
+            ..self.clone()
+        }
+    }
+
+    /// Set the default for this scope and its children. Each resource
+    /// can select a more specific policy.
+    #[must_use]
+    pub fn with_removal_policy(&self, policy: RemovalPolicy) -> Scope {
+        Scope {
+            removal: Some(policy),
+            ..self.clone()
+        }
+    }
+
+    /// Override the deploy's adoption flag for this scope and its children.
+    /// Individual resource declarations take precedence.
+    #[must_use]
+    pub fn with_adoption(&self, adopt: bool) -> Scope {
+        Scope {
+            adopt: Some(adopt),
+            ..self.clone()
+        }
+    }
+
+    /// Return a scope where capabilities naming `D` use this particular
+    /// handle. Child scopes inherit the choice. Sibling scopes are unchanged.
+    ///
+    /// For example, `cx.scope("api").bind::<Photos>(&shared).add(api())`
+    /// lets that API use a bucket declared elsewhere in this stack.
+    #[must_use]
+    pub fn bind<D: Declare + Default + 'static>(&self, target: &Handle<D::Resource>) -> Scope {
+        #[cfg(not(spelter_function))]
+        if !Arc::ptr_eq(&self.shared.owner, &target.owner) {
+            locked(&self.shared.declared).errors.push(format!(
+                "cannot bind {:?} from a different stack evaluation",
+                target.id()
+            ));
+        }
+        let mut scope = self.clone();
+        Arc::make_mut(&mut scope.bindings).insert(TypeId::of::<D>(), target.id().to_owned());
+        scope
+    }
+
+    /// Resolve a capability's target. A binding can select an existing
+    /// handle with [`Scope::bind`]. Otherwise declare it in the host's scope.
+    pub fn resolve<D: Declare + Default + 'static>(&self) -> Handle<D::Resource> {
+        match self.bindings.get(&TypeId::of::<D>()) {
+            Some(id) => Handle::new(id, &self.shared.owner),
+            None => self.add(D::default()),
+        }
+    }
+
+    /// Refer to a resource declared elsewhere in this scope, even when
+    /// that declaration comes later. The complete document must contain a
+    /// resource of this type. A leading slash starts at the stack root.
+    pub fn reference<R: Resource>(&self, name: &str) -> Handle<R> {
+        let id = name
+            .strip_prefix('/')
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.qualify(name));
+        #[cfg(not(spelter_function))]
+        if !self.is_runtime() {
+            locked(&self.shared.declared)
+                .references
+                .push((id.clone(), R::TYPE));
+        }
+        Handle::new(&id, &self.shared.owner)
+    }
+
+    fn qualify(&self, name: &str) -> String {
+        self.path
+            .iter()
+            .map(String::as_str)
+            .chain([name])
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    #[cfg(not(spelter_function))]
+    pub(crate) fn check_action(
+        &self,
+        name: &str,
+        check: impl Fn(&serde_json::Value) -> crate::Result<bool> + Send + Sync + 'static,
+    ) {
+        locked(&self.shared.declared).check(self.qualify(name), Box::new(check));
+    }
+
+    /// Run an async operation on deploy, saving its output until its resolved
+    /// input changes. Include every dependency in the input. A crash can
+    /// interrupt saving the result, so the operation must be safe to repeat.
+    pub fn action<I, O, F, Fut>(
+        &self,
+        name: &str,
+        input: impl Into<crate::Input<I>>,
+        run: F,
+    ) -> crate::Output<O>
+    where
+        I: serde::de::DeserializeOwned + Send + 'static,
+        O: serde::Serialize + 'static,
+        F: Fn(I) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::Result<O>> + Send + 'static,
+    {
+        let id = self.qualify(name);
+        #[cfg(not(spelter_function))]
+        if !self.is_runtime() {
+            let mut declared = locked(&self.shared.declared);
+            if name.contains('/') || invalid_id(name).is_some() {
+                declared.errors.push(format!("invalid action ID {name:?}"));
+            }
+            let run = Arc::new(run);
+            declared.action(
+                id.clone(),
+                input.into().pending,
+                Arc::new(move |mut args| {
+                    let run = run.clone();
+                    Box::pin(async move {
+                        let argument = args
+                            .pop()
+                            .ok_or_else(|| crate::Error::invalid("missing action input"))?;
+                        let output = run(argument.into_typed()?).await?;
+                        Ok(spelter_core::Tree::from(serde_json::to_value(output)?))
+                    })
+                }),
+            );
+        }
+        #[cfg(spelter_function)]
+        let _ = (input, run);
+        crate::Output::reference(&id)
+    }
+
+    /// Read an existing object through its provider. Its attributes and
+    /// bindings work like any handle. The stack never adopts or deletes it.
+    pub fn lookup<D: Declare>(&self, declaration: D) -> Handle<D::Resource> {
+        let mut resource = declaration.declare(self.info());
+        resource.declaration_mut().lookup = true;
+        self.add(resource)
     }
 
     /// Declare that a resource should exist and get a typed handle to it.
@@ -157,170 +287,119 @@ impl<P> Scope<P> {
     /// Nothing is created here. The engine compares everything declared with
     /// the last deploy and applies the difference. Declaring the same
     /// resource twice is the same as declaring it once.
-    ///
-    /// It only compiles if the stack holds the provider of everything the
-    /// declaration needs.
-    pub fn add<D: Declaration<P>>(&self, declaration: D) -> Handle<D::Resource> {
-        // Runs before the registry is locked: a declaration may declare
-        // other resources while it turns itself into one.
-        let declaration = declaration.into_resource(self);
-        let id = declaration.meta().id.clone();
-        let mut segments = (*self.path).clone();
-        segments.push(id.clone());
-        let fqn = segments.join("/");
-        let handle = Handle::new(&fqn);
-        let resource_type = <D::Resource as Resource>::TYPE;
-
-        let mut registry = self.registry();
-        if let Err(reason) = validate_id(&id) {
-            registry
-                .errors
-                .push(format!("{resource_type} {fqn:?}: {reason}"));
-            return handle;
+    pub fn add<D: Declare>(&self, declaration: D) -> Handle<D::Resource> {
+        let mut resource = declaration.declare(self.info());
+        let declaration = resource.declaration_mut();
+        declaration.local.get_or_insert(self.local);
+        if !declaration.lookup {
+            declaration.removal = declaration.removal.or(self.removal);
+            declaration.adopt = declaration.adopt.or(self.adopt);
         }
-
+        let local = declaration.id.clone();
+        let mut segments = (*self.path).clone();
+        segments.push(local.clone());
+        let id = segments.join("/");
+        let handle = Handle::new(&id, &self.shared.owner);
         match &self.shared.phase {
             Phase::Runtime { function } => {
-                if *function == fqn
-                    && registry.runtime_hook.is_none()
-                    && let Some(hook) = declaration.hooks().runtime
-                {
-                    registry.runtime_hook = Some((fqn, hook));
+                let mut run = locked(&self.shared.run);
+                if !resource.declaration().lookup && *function == id && run.is_none() {
+                    *run = resource.run();
                 }
             }
-            Phase::Plan => {
-                let props = match Template::capture(&declaration) {
-                    Ok(props) => props,
-                    Err(error) => {
-                        registry.errors.push(format!(
-                            "{resource_type} {fqn:?}: props cannot be serialized: {error}"
-                        ));
-                        return handle;
-                    }
-                };
-                if let Some(&existing) = registry.index.get(&fqn) {
-                    let existing = &registry.nodes[existing];
-                    if existing.resource_type != resource_type {
-                        let message = format!(
-                            "{fqn:?} is declared twice, as {} and as {resource_type}",
-                            existing.resource_type
-                        );
-                        registry.errors.push(message);
-                    } else if existing.props.json != props.json {
-                        let message = format!(
-                            "{resource_type} {fqn:?} is declared twice with different props"
-                        );
-                        registry.errors.push(message);
-                    }
-                    return handle;
-                }
-                if !registry.providers.contains(resource_type) {
-                    registry
-                        .providers
-                        .insert::<D::Resource>(D::provider(&self.providers));
-                }
-                let index = registry.nodes.len();
-                registry.index.insert(fqn.clone(), index);
-                registry.nodes.push(Declared {
-                    fqn: fqn.clone(),
-                    id,
-                    resource_type,
-                    props,
-                    bindings: Vec::new(),
-                    retain: declaration.meta().retain,
-                    immutable: <D::Resource as Resource>::immutable_props(),
-                });
-                if let Some(hook) = declaration.hooks().plan {
-                    registry.plan_hooks.push_back((fqn, hook));
-                }
-            }
+            Phase::Plan => self.record(id, &local, resource),
         }
         handle
     }
 
-    fn registry(&self) -> MutexGuard<'_, Registry> {
-        self.shared
-            .registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// A program built to run as a function has nothing to record.
+    #[cfg(spelter_function)]
+    fn record<R: Resource>(&self, _: String, _: &str, _: R) {
+        let _ = invalid_id;
     }
 
-    /// Run the plan hook of every function declared so far, and of any
-    /// they declare in turn, recording the bindings each one makes.
-    pub(crate) async fn run_plan_hooks(&self) -> Result<()> {
-        loop {
-            let next = self.registry().plan_hooks.pop_front();
-            let Some((fqn, hook)) = next else {
-                return Ok(());
-            };
-            let bindings = hook()
-                .await
-                .map_err(|error| error.context(format!("preparing {fqn}")))?;
-            let mut registry = self.registry();
-            if let Some(&index) = registry.index.get(&fqn) {
-                registry.nodes[index].bindings = bindings.into_iter().map(|b| b.0).collect();
-            }
+    /// Record a declaration for the document.
+    #[cfg(not(spelter_function))]
+    fn record<R: Resource>(&self, id: String, local: &str, resource: R) {
+        let kind = R::TYPE;
+        let problem = if local.contains('/') {
+            Some("an ID may not contain '/'; use `Scope::scope` for a namespace".to_string())
+        } else {
+            invalid_id(local)
+        };
+        if let Some(problem) = problem {
+            locked(&self.shared.declared)
+                .errors
+                .push(format!("{kind} {id:?}: {problem}"));
+            return;
+        }
+        // Asked before anything is locked: what a resource's code is given
+        // may declare other resources.
+        let given = if resource.declaration().lookup {
+            Ok(crate::Given::default())
+        } else {
+            resource.given(self)
+        };
+        locked(&self.shared.registry).ensure::<R>();
+        let mut declared = locked(&self.shared.declared);
+        match given {
+            Ok(given) => declared.record(id, kind, resource.declaration(), &given),
+            Err(error) => declared.errors.push(format!("{kind} {id:?}: {error}")),
         }
     }
 
-    /// Everything declared, in declaration order, and the providers the
-    /// declarations brought with them.
-    pub(crate) fn take_declared(&self) -> Result<(Vec<Declared>, Providers)> {
-        let mut registry = self.registry();
-        if !registry.errors.is_empty() {
-            return Err(Error::msg(registry.errors.join("\n")));
-        }
-        registry.index.clear();
-        Ok((
-            std::mem::take(&mut registry.nodes),
-            std::mem::take(&mut registry.providers),
-        ))
+    /// Use this provider for the resource types it manages, in place of
+    /// the one spelter would build.
+    #[cfg(not(spelter_function))]
+    pub(crate) fn provide<P: Manages>(&self, provider: P) {
+        locked(&self.shared.registry).provide(provider);
+    }
+
+    #[cfg(not(spelter_function))]
+    pub(crate) fn provide_local<P: Manages>(&self, provider: P) {
+        let mut local = Registry::default();
+        local.provide(provider);
+        locked(&self.shared.registry)
+            .by_kind
+            .add_local(local.by_kind);
+    }
+
+    #[cfg(not(spelter_function))]
+    pub(crate) fn ensure_provider<R: Resource>(&self) {
+        locked(&self.shared.registry).ensure::<R>();
+    }
+
+    #[cfg(not(spelter_function))]
+    pub(crate) fn ensure_kind(&self, kind: &str, local: bool) -> spelter_core::Result<()> {
+        locked(&self.shared.registry).ensure_kind(kind, local)
+    }
+
+    #[cfg(not(spelter_function))]
+    pub(crate) fn recover_providers(&self, rows: &[spelter_core::Row]) -> spelter_core::Result<()> {
+        locked(&self.shared.registry).for_state(rows)
+    }
+
+    /// Everything declared, as a document, with what the program keeps for
+    /// the engine and the providers of what it declared.
+    #[cfg(not(spelter_function))]
+    pub(crate) fn collect(
+        &self,
+        outputs: Vec<(String, Pending)>,
+    ) -> spelter_core::Result<Collected> {
+        let (document, kept) = locked(&self.shared.declared).finish(
+            &self.shared.info.name,
+            &self.shared.info.stage,
+            outputs,
+        )?;
+        Ok(Collected {
+            document,
+            kept,
+            providers: locked(&self.shared.registry).by_kind.clone(),
+        })
     }
 
     /// The code of the function this process is, if the program declared it.
-    pub(crate) fn take_runtime_hook(&self) -> Option<(String, RuntimeHook)> {
-        self.registry().runtime_hook.take()
+    pub(crate) fn take_run(&self) -> Option<Run> {
+        locked(&self.shared.run).take()
     }
-}
-
-fn validate_id(id: &str) -> Result<(), String> {
-    if id.is_empty() {
-        return Err("the logical ID is empty".to_string());
-    }
-    let valid = id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !valid {
-        return Err(format!(
-            "the logical ID {id:?} may only contain letters, digits, '-', '_' and '.'"
-        ));
-    }
-    if id.contains("__") {
-        return Err(format!("the logical ID {id:?} may not contain \"__\""));
-    }
-    Ok(())
-}
-
-/// The key under which a resource's bindings name it, for example in
-/// environment variables: `Uploads` becomes `UPLOADS`, `Api/Jobs` becomes
-/// `API_JOBS`. It depends only on the fully qualified name, so the plan
-/// phase and the runtime phase agree on it without sharing any state.
-pub fn binding_key(fqn: &str) -> String {
-    let mut key = String::with_capacity(fqn.len());
-    let mut previous_lower = false;
-    for c in fqn.chars() {
-        if c.is_ascii_alphanumeric() {
-            if c.is_ascii_uppercase() && previous_lower {
-                key.push('_');
-            }
-            key.push(c.to_ascii_uppercase());
-            previous_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-        } else {
-            if !key.ends_with('_') {
-                key.push('_');
-            }
-            previous_lower = false;
-        }
-    }
-    key
 }

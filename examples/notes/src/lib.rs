@@ -38,7 +38,15 @@ pub fn api() -> lambda::Function<Api> {
 }
 
 fn respond(status: u16, body: impl Into<Body>) -> Result<Response<Body>, lambda::Error> {
-    Ok(Response::builder().status(status).body(body.into())?)
+    let body = body.into();
+    let content_type = match &body {
+        Body::Binary(bytes) if std::str::from_utf8(bytes).is_err() => "application/octet-stream",
+        _ => "text/plain; charset=utf-8",
+    };
+    Ok(Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .body(body)?)
 }
 
 /// Compare without stopping at the first difference, so the time taken
@@ -64,7 +72,7 @@ async fn serve(api: &Api, request: Request) -> Result<Response<Body>, lambda::Er
         return respond(400, "name a note in the path, for example /shopping-list\n");
     }
     match request.method().as_str() {
-        "GET" => match api.read.get_string(&name).await? {
+        "GET" => match api.read.get(&name).await? {
             Some(note) => respond(200, note),
             None => respond(404, format!("there is no note called {name}\n")),
         },
@@ -75,4 +83,13 @@ async fn serve(api: &Api, request: Request) -> Result<Response<Body>, lambda::Er
         }
         _ => respond(405, "use GET or PUT\n"),
     }
+}
+
+/// The same declarations serve the normal deployer and local development.
+pub fn stack() -> spelter::App {
+    Stack::new("notes").program(|cx| async move {
+        let api = cx.add(api());
+        let bucket = cx.add(Notes);
+        Ok(outputs! { url: api.url, bucket: bucket.name })
+    })
 }

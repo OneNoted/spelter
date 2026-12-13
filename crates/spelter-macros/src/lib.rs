@@ -6,17 +6,15 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::{
-    Attribute, DeriveInput, Error, Field, Fields, GenericArgument, Ident, ItemStruct, LitStr, Path,
+    Attribute, DeriveInput, Error, Field, Fields, GenericArgument, Ident, ItemStruct, LitStr,
     PathArguments, Result, Token, Type, parse_macro_input,
 };
 
-/// The arguments of `#[resource("Type.Name", attrs = Attrs, binding = Binding, hooks = path)]`.
+/// The arguments of `#[resource("Type.Name", attrs = Attrs, provider = Provider)]`.
 struct ResourceArgs {
     type_name: LitStr,
     attrs: Type,
     provider: Type,
-    binding: Option<Type>,
-    hooks: Option<Path>,
 }
 
 impl Parse for ResourceArgs {
@@ -24,13 +22,11 @@ impl Parse for ResourceArgs {
         let type_name: LitStr = input.parse().map_err(|error| {
             Error::new(
                 error.span(),
-                "expected the resource type name first, for example #[resource(\"AWS.S3.Bucket\", attrs = BucketAttrs)]",
+                "expected the resource type name first, for example #[resource(\"AWS.S3.Bucket\", attrs = BucketAttrs, provider = Aws)]",
             )
         })?;
         let mut attrs = None;
         let mut provider = None;
-        let mut binding = None;
-        let mut hooks = None;
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
@@ -41,14 +37,10 @@ impl Parse for ResourceArgs {
             match key.to_string().as_str() {
                 "attrs" => attrs = Some(input.parse()?),
                 "provider" => provider = Some(input.parse()?),
-                "binding" => binding = Some(input.parse()?),
-                "hooks" => hooks = Some(input.parse()?),
                 other => {
                     return Err(Error::new(
                         key.span(),
-                        format!(
-                            "unknown option `{other}`; expected `attrs`, `provider`, `binding` or `hooks`"
-                        ),
+                        format!("unknown option `{other}`; expected `attrs` or `provider`"),
                     ));
                 }
             }
@@ -69,8 +61,6 @@ impl Parse for ResourceArgs {
             type_name,
             attrs,
             provider,
-            binding,
-            hooks,
         })
     }
 }
@@ -80,7 +70,6 @@ impl Parse for ResourceArgs {
 struct PropFlags {
     required: bool,
     immutable: bool,
-    skip: bool,
 }
 
 fn take_prop_flags(field: &mut Field) -> Result<PropFlags> {
@@ -96,10 +85,8 @@ fn take_prop_flags(field: &mut Field) -> Result<PropFlags> {
                 flags.required = true;
             } else if meta.path.is_ident("immutable") {
                 flags.immutable = true;
-            } else if meta.path.is_ident("skip") {
-                flags.skip = true;
             } else {
-                return Err(meta.error("expected `required`, `immutable` or `skip`"));
+                return Err(meta.error("expected `required` or `immutable`"));
             }
             Ok(())
         })?;
@@ -140,6 +127,17 @@ fn generic_arguments<'a>(ty: &'a Type, names: &[&str]) -> Option<Vec<&'a Type>> 
     )
 }
 
+/// True for `Secret` and `Secret<T>`.
+fn is_secret(ty: &Type) -> bool {
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    path.path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "Secret")
+}
+
 fn named_fields<'a>(
     item: &'a mut ItemStruct,
     macro_name: &str,
@@ -168,33 +166,37 @@ fn named_fields<'a>(
 /// pub struct Widget {
 ///     /// Changing the region replaces the widget.
 ///     #[prop(required, immutable)]
-///     pub region: Input<String>,
-///     pub size: Option<Input<u32>>,
+///     pub region: String,
+///     pub size: Option<u32>,
+///     pub token: Option<Secret>,
 /// }
 /// ```
 ///
-/// The struct's fields are the input props. The macro derives `Clone`,
-/// `Debug`, `Serialize` and `Deserialize`, implements `spelter::Resource`,
-/// and generates `Widget::new(id, region)` plus one setter per optional
-/// prop, so a declaration reads `Widget::new("Main", "eu").size(3)`.
+/// Write the fields as the provider reads them: plain values. The macro
+/// turns the struct into three things.
+///
+/// - `Widget`, what a program declares: `Widget::new("Main", "eu").size(3)`.
+///   `new` takes the ID and the required props, and there is one setter
+///   per other prop. Every one accepts a plain value or an output of
+///   another resource.
+/// - `WidgetProps`, what the provider reads: the fields as written, every
+///   value filled in. It never holds a secret, so it is the same in a
+///   plan, in a deploy and when read back from state.
+/// - `WidgetSecrets`, if any field is a `Secret`: those fields. A provider
+///   is handed them only while applying.
 ///
 /// Field flags, written `#[prop(...)]`:
 ///
 /// - `required`: an argument of `new` instead of a setter.
 /// - `immutable`: a change replaces the resource instead of updating it.
-/// - `skip`: not a prop; left out of state and diffs. The type needs
-///   `Default`.
 ///
 /// Options after the type name:
 ///
 /// - `attrs = Type` (required): the output attributes, declared with
 ///   `#[spelter::attrs]`.
 /// - `provider = Type` (required): the type that implements
-///   `spelter::Provider` for this resource. A stack must hold one to
-///   declare the resource, and the compiler checks that it does.
-/// - `binding = Type`: what other resources may attach to this one.
-/// - `hooks = path`: a `fn(&Self) -> spelter::Hooks`, for resources that
-///   carry code.
+///   `spelter::Provider` for this resource. The resource must be in that
+///   provider's `spelter::manages!` list.
 #[proc_macro_attribute]
 pub fn resource(arguments: TokenStream, input: TokenStream) -> TokenStream {
     let arguments = parse_macro_input!(arguments as ResourceArgs);
@@ -206,83 +208,128 @@ pub fn resource(arguments: TokenStream, input: TokenStream) -> TokenStream {
 
 fn expand_resource(arguments: ResourceArgs, mut item: ItemStruct) -> Result<TokenStream2> {
     let name = item.ident.clone();
+    let visibility = item.vis.clone();
+    let struct_docs = doc_attributes(&item.attrs);
+    let props_name = format_ident!("{}Props", name);
+    let secrets_name = format_ident!("{}Secrets", name);
     let fields = named_fields(&mut item, "resource")?;
 
     let mut constructor_parameters = Vec::new();
-    let mut constructor_fields = Vec::new();
+    let mut constructor_sets = Vec::new();
     let mut setters = Vec::new();
     let mut immutable = Vec::new();
+    let mut prop_fields = Vec::new();
+    let mut secret_fields = Vec::new();
 
     for field in fields.named.iter_mut() {
         let flags = take_prop_flags(field)?;
         let ident = field.ident.clone().expect("named field");
+        let key = ident.to_string();
+        let key = key.strip_prefix("r#").unwrap_or(&key).to_string();
         let ty = field.ty.clone();
+        let field_visibility = field.vis.clone();
         let docs = doc_attributes(&field.attrs);
+        let optional = generic_arguments(&ty, &["Option"]).map(|inner| inner[0].clone());
+        let secret = is_secret(optional.as_ref().unwrap_or(&ty));
 
-        if flags.skip {
-            field.attrs.push(syn::parse_quote!(#[serde(skip)]));
-            constructor_fields.push(quote!(#ident: ::core::default::Default::default()));
-            continue;
-        }
         if flags.immutable {
-            immutable.push(ident.to_string());
+            if secret {
+                return Err(Error::new(
+                    ident.span(),
+                    "a secret cannot be `immutable`: state does not hold it, so a replacement could not be told from an update",
+                ));
+            }
+            immutable.push(key.clone());
         }
+
         if flags.required {
-            constructor_parameters.push(quote!(#ident: impl ::core::convert::Into<#ty>));
-            constructor_fields.push(quote!(#ident: #ident.into()));
+            if optional.is_some() {
+                return Err(Error::new(
+                    ident.span(),
+                    "a `required` prop cannot be an `Option`",
+                ));
+            }
+            constructor_parameters
+                .push(quote!(#ident: impl ::core::convert::Into<::spelter::Input<#ty>>));
+            constructor_sets.push(quote!(declaration.set::<#ty>(#key, #ident);));
+            let stored = quote!(#(#docs)* #field_visibility #ident: #ty);
+            if secret {
+                secret_fields.push(stored);
+            } else {
+                prop_fields.push(stored);
+            }
             continue;
         }
 
-        constructor_fields.push(quote!(#ident: ::core::default::Default::default()));
-        let setter = if let Some(inner) = generic_arguments(&ty, &["Option"]) {
-            let inner = inner[0];
-            field
-                .attrs
-                .push(syn::parse_quote!(#[serde(default, skip_serializing_if = "::core::option::Option::is_none")]));
+        if secret {
+            let Some(inner) = &optional else {
+                return Err(Error::new(
+                    ident.span(),
+                    "a secret prop must be `Option<Secret<..>>`, or `#[prop(required)]`",
+                ));
+            };
+            secret_fields.push(quote! {
+                #(#docs)*
+                #[serde(default)]
+                #field_visibility #ident: #ty
+            });
+            setters.push(quote! {
+                #(#docs)*
+                pub fn #ident(mut self, value: impl ::core::convert::Into<::spelter::Input<#inner>>) -> Self {
+                    self.declaration.set::<#inner>(#key, value);
+                    self
+                }
+            });
+            continue;
+        }
+
+        prop_fields.push(quote! {
+            #(#docs)*
+            #[serde(default)]
+            #field_visibility #ident: #ty
+        });
+        let setter = if let Some(inner) = &optional {
             quote! {
                 #(#docs)*
-                pub fn #ident(mut self, value: impl ::core::convert::Into<#inner>) -> Self {
-                    self.#ident = ::core::option::Option::Some(value.into());
+                pub fn #ident(mut self, value: impl ::core::convert::Into<::spelter::Input<#inner>>) -> Self {
+                    self.declaration.set::<#inner>(#key, value);
                     self
                 }
             }
         } else if let Some(inner) = generic_arguments(&ty, &["Vec"]) {
             let inner = inner[0];
-            field.attrs.push(syn::parse_quote!(#[serde(default)]));
             quote! {
                 #(#docs)*
-                pub fn #ident<Item: ::core::convert::Into<#inner>>(
+                pub fn #ident<Item: ::core::convert::Into<::spelter::Input<#inner>>>(
                     mut self,
                     values: impl ::core::iter::IntoIterator<Item = Item>,
                 ) -> Self {
-                    self.#ident = values.into_iter().map(::core::convert::Into::into).collect();
+                    self.declaration.set(#key, ::spelter::Input::<::std::vec::Vec<#inner>>::list(values));
                     self
                 }
             }
         } else if let Some(inner) =
             generic_arguments(&ty, &["BTreeMap", "HashMap"]).filter(|inner| inner.len() == 2)
         {
-            let (key, value) = (inner[0], inner[1]);
-            field.attrs.push(syn::parse_quote!(#[serde(default)]));
+            let value = inner[1];
             quote! {
                 #(#docs)*
-                pub fn #ident<Key: ::core::convert::Into<#key>, Value: ::core::convert::Into<#value>>(
+                pub fn #ident<Key: ::core::convert::Into<::std::string::String>, Value: ::core::convert::Into<::spelter::Input<#value>>>(
                     mut self,
                     entries: impl ::core::iter::IntoIterator<Item = (Key, Value)>,
                 ) -> Self {
-                    self.#ident = entries
-                        .into_iter()
-                        .map(|(key, value)| (key.into(), value.into()))
-                        .collect();
+                    self.declaration.set(
+                        #key,
+                        ::spelter::Input::<::std::collections::BTreeMap<::std::string::String, #value>>::map(entries),
+                    );
                     self
                 }
             }
         } else {
-            field.attrs.push(syn::parse_quote!(#[serde(default)]));
             quote! {
                 #(#docs)*
-                pub fn #ident(mut self, value: impl ::core::convert::Into<#ty>) -> Self {
-                    self.#ident = value.into();
+                pub fn #ident(mut self, value: impl ::core::convert::Into<::spelter::Input<#ty>>) -> Self {
+                    self.declaration.set::<#ty>(#key, value);
                     self
                 }
             }
@@ -290,46 +337,64 @@ fn expand_resource(arguments: ResourceArgs, mut item: ItemStruct) -> Result<Toke
         setters.push(setter);
     }
 
-    fields.named.insert(
-        0,
-        syn::parse_quote! {
-            #[doc(hidden)]
-            #[serde(skip)]
-            pub __meta: ::spelter::Meta
-        },
-    );
-
     let type_name = &arguments.type_name;
     let attrs = &arguments.attrs;
     let provider = &arguments.provider;
-    let binding = match &arguments.binding {
-        Some(binding) => quote!(#binding),
-        None => quote!(::spelter::NoBinding),
-    };
-    let hooks = arguments.hooks.as_ref().map(|path| {
-        quote! {
-            fn hooks(&self) -> ::spelter::Hooks {
-                #path(self)
-            }
-        }
-    });
     let new_doc = format!(
-        "Declare a `{}` with this logical ID: its name within the stack.",
+        "Declare a `{}` with this ID: its name within the stack.",
         type_name.value()
     );
+    let props_doc = format!("The props of a [`{name}`] as its provider reads them.");
+    let secrets_doc = format!(
+        "The secret props of a [`{name}`]. Its provider is handed them only while applying."
+    );
+    let (secrets_struct, secrets_type, secrets_body) = if secret_fields.is_empty() {
+        (
+            quote!(),
+            quote!(()),
+            quote! {
+                let _ = props;
+                ::core::result::Result::Ok(())
+            },
+        )
+    } else {
+        (
+            quote! {
+                #[doc = #secrets_doc]
+                #[derive(Clone, Debug, ::spelter::serde::Deserialize)]
+                #[serde(crate = "::spelter::serde")]
+                #visibility struct #secrets_name {
+                    #(#secret_fields,)*
+                }
+            },
+            quote!(#secrets_name),
+            quote!(props.into_typed()),
+        )
+    };
 
     Ok(quote! {
-        #[derive(Clone, Debug, ::spelter::serde::Serialize, ::spelter::serde::Deserialize)]
+        #(#struct_docs)*
+        #[derive(Clone, Debug)]
+        #visibility struct #name {
+            declaration: ::spelter::Declaration,
+        }
+
+        #[doc = #props_doc]
+        #[derive(Clone, Debug, ::spelter::serde::Deserialize)]
         #[serde(crate = "::spelter::serde")]
-        #item
+        #visibility struct #props_name {
+            #(#prop_fields,)*
+        }
+
+        #secrets_struct
 
         impl #name {
             #[doc = #new_doc]
             pub fn new(id: impl ::core::convert::Into<::std::string::String> #(, #constructor_parameters)*) -> Self {
-                Self {
-                    __meta: ::spelter::Meta::new(id),
-                    #(#constructor_fields,)*
-                }
+                #[allow(unused_mut)]
+                let mut declaration = ::spelter::Declaration::new(id);
+                #(#constructor_sets)*
+                Self { declaration }
             }
 
             #(#setters)*
@@ -337,24 +402,30 @@ fn expand_resource(arguments: ResourceArgs, mut item: ItemStruct) -> Result<Toke
 
         impl ::spelter::Resource for #name {
             const TYPE: &'static str = #type_name;
+            const ORIGIN: &'static str = ::core::env!("CARGO_PKG_NAME");
+            type Props = #props_name;
+            type Secrets = #secrets_type;
             type Attrs = #attrs;
-            type Binding = #binding;
             type Provider = #provider;
 
-            fn meta(&self) -> &::spelter::Meta {
-                &self.__meta
+            fn declaration(&self) -> &::spelter::Declaration {
+                &self.declaration
             }
 
-            fn meta_mut(&mut self) -> &mut ::spelter::Meta {
-                &mut self.__meta
+            fn declaration_mut(&mut self) -> &mut ::spelter::Declaration {
+                &mut self.declaration
+            }
+
+            fn secrets(props: ::spelter::Data) -> ::spelter::Result<Self::Secrets> {
+                #secrets_body
             }
 
             fn immutable_props() -> &'static [&'static str] {
                 &[#(#immutable),*]
             }
-
-            #hooks
         }
+
+        ::spelter::__listed!(#name);
     })
 }
 
@@ -399,11 +470,36 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
 
     let mut output_fields = Vec::new();
     let mut output_values = Vec::new();
-    for field in fields.named.iter() {
+    let mut names = Vec::new();
+    let mut private = Vec::new();
+    let mut inserts = Vec::new();
+    for field in fields.named.iter_mut() {
         let ident = field.ident.clone().expect("named field");
         let key = ident.to_string();
         let key = key.strip_prefix("r#").unwrap_or(&key).to_string();
         let ty = &field.ty;
+        names.push(key.clone());
+        let opt = generic_arguments(ty, &["Option"]).map(|inner| inner[0].clone());
+        if is_secret(opt.as_ref().unwrap_or(ty)) {
+            field
+                .attrs
+                .push(syn::parse_quote!(#[serde(skip_serializing)]));
+            private.push(key.clone());
+            let wrapped = quote! {
+                ::spelter::Data::Leaf(::spelter::Hidden::new(
+                    ::spelter::serde_json::to_value(secret.into_exposed())?
+                ))
+            };
+            let leaf = if opt.is_some() {
+                quote! { match self.#ident {
+                    Some(secret) => #wrapped,
+                    None => ::spelter::Data::Null,
+                } }
+            } else {
+                quote! {{ let secret = self.#ident; #wrapped }}
+            };
+            inserts.push(quote! { fields.insert(#key.to_owned(), #leaf); });
+        }
         let field_visibility = &field.vis;
         let docs = doc_attributes(&field.attrs);
         output_fields.push(quote! {
@@ -413,6 +509,19 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
         output_values.push(quote!(#ident: attrs.field(#key)));
     }
 
+    let private_data = (!private.is_empty()).then(|| {
+        quote! {
+            const PRIVATE: &'static [&'static str] = &[#(#private),*];
+            fn into_data(self) -> ::spelter::Result<::spelter::Data> {
+                let mut data = ::spelter::Data::from(::spelter::serde_json::to_value(&self)?);
+                let ::spelter::Data::Map(fields) = &mut data else {
+                    return Err(::spelter::Error::invalid("generated attributes must be an object"));
+                };
+                #(#inserts)*
+                Ok(data)
+            }
+        }
+    });
     let outputs_doc = format!("The fields of [`{name}`], each as an output.");
     Ok(quote! {
         #[derive(Clone, Debug, ::spelter::serde::Serialize, ::spelter::serde::Deserialize)]
@@ -427,6 +536,8 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
 
         impl ::spelter::Attrs for #name {
             type Outputs = #outputs_name;
+            const FIELDS: &'static [&'static str] = &[#(#names),*];
+            #private_data
 
             fn outputs(attrs: &::spelter::Output<Self>) -> Self::Outputs {
                 #outputs_name {
@@ -450,10 +561,10 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
 /// Every field must implement `spelter::Bindings`: a single capability, a
 /// tuple of them, or another struct that derives it. A field may also be a
 /// type parameter, so a function can be written against a trait and given
-/// any service that implements it. The struct is then
-/// everything a function is given. While the stack is planned its fields
-/// say what the function needs; inside the deployed function it is built,
-/// one client per field, and passed to the handler.
+/// any service that implements it. The struct is then everything a
+/// function is given. While the stack is planned its fields say what the
+/// function needs; inside the deployed function it is built, one client per
+/// field, and passed to the handler.
 #[proc_macro_derive(Bindings)]
 pub fn derive_bindings(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -482,6 +593,13 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         .iter()
         .map(|field| field.ident.as_ref().expect("named field"))
         .collect();
+    let names: Vec<String> = idents
+        .iter()
+        .map(|ident| {
+            let name = ident.to_string();
+            name.strip_prefix("r#").unwrap_or(&name).to_string()
+        })
+        .collect();
 
     // The struct's own parameters come first, so a function can be generic
     // over a service: `struct Api<S> { stock: S }`.
@@ -489,26 +607,32 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
     generics
         .params
         .push(syn::parse_quote!(__Host: ::spelter::Host));
-    generics.params.push(syn::parse_quote!(__Providers));
     let predicates = &mut generics.make_where_clause().predicates;
     for ty in &types {
-        predicates.push(syn::parse_quote!(#ty: ::spelter::Bindings<__Host, __Providers>));
+        predicates.push(syn::parse_quote!(#ty: ::spelter::Bindings<__Host>));
     }
     let (impl_generics, _, where_clause) = generics.split_for_impl();
     let (_, ty_generics, _) = input.generics.split_for_impl();
 
     Ok(quote! {
-        impl #impl_generics ::spelter::Bindings<__Host, __Providers> for #name #ty_generics
+        impl #impl_generics ::spelter::Bindings<__Host> for #name #ty_generics
         #where_clause
         {
-            fn attach(cx: &::spelter::Attach<'_, __Host, __Providers>) -> ::spelter::Result<()> {
-                #(<#types as ::spelter::Bindings<__Host, __Providers>>::attach(cx)?;)*
-                ::core::result::Result::Ok(())
+            type Wiring = ::spelter::Group;
+
+            fn grant(cx: &::spelter::Scope) -> ::spelter::Result<::spelter::Grant<__Host, ::spelter::Group>> {
+                ::core::result::Result::Ok(
+                    ::spelter::Grant::group()
+                        #(.field(#names, <#types as ::spelter::Bindings<__Host>>::grant(cx)?))*
+                )
             }
 
-            async fn connect(cx: &::spelter::Connect<'_, __Host>) -> ::spelter::Result<Self> {
+            async fn connect(
+                mut wiring: ::spelter::Group,
+                env: &<__Host as ::spelter::Host>::Env,
+            ) -> ::spelter::Result<Self> {
                 ::core::result::Result::Ok(Self {
-                    #(#idents: <#types as ::spelter::Bindings<__Host, __Providers>>::connect(cx).await?,)*
+                    #(#idents: <#types as ::spelter::Bindings<__Host>>::connect(wiring.take(#names)?, env).await?,)*
                 })
             }
         }

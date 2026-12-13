@@ -1,0 +1,18 @@
+[package]
+name = "edge-notes"
+description = "A Rust Worker with KV storage and a queue consumer, running locally."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = { version = "0.9.0", features = ["queue"] }
+serde = { version = "1.0", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+spelter.workspace = true
+spelter-cloudflare.workspace = true

@@ -1,0 +1,1408 @@
+//! Where the engine remembers what it deployed, and the lifecycle of a
+//! resource as a state machine.
+//!
+//! State is kept per stack and stage, one [`Row`] per resource. The engine
+//! never changes the cloud without first saving the row that says what it
+//! is about to do, so a deploy that dies at any point leaves a record the
+//! next one can finish from.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::document::Inputs;
+use crate::error::{Error, Result, ResultExt};
+use crate::provider::BoxFuture;
+use crate::seal::{Seal, Sealed};
+
+/// What was in progress when a row was last saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Step {
+    /// The current generation is being created.
+    Create,
+    /// The current generation is being created to replace the retired ones.
+    Replace,
+    /// The current generation is being updated. Its recorded inputs and
+    /// attributes are those of the last confirmed deploy.
+    Update,
+    /// The resource is being deleted.
+    Delete,
+}
+
+/// Where a resource is in its lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// It exists and matches its recorded inputs.
+    Live,
+    /// A step started and was never confirmed.
+    Pending(Step),
+}
+
+fn unversioned(version: &u32) -> bool {
+    *version == 0
+}
+
+/// One instance of a resource in the cloud.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Generation {
+    /// Authenticated ciphertext for a provider's generated secret attributes.
+    /// The public attributes beside it remain redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_attrs: Option<Vec<u8>>,
+    /// Provider version last applied to this object.
+    #[serde(default, skip_serializing_if = "unversioned")]
+    pub version: u32,
+    /// Identifies the instance. A replacement gets a new one.
+    pub instance: String,
+    /// Original logical ID, when an in-place rename preserved the physical name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naming_id: Option<String>,
+    /// Select the provider that created this generation for cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+    /// The inputs of the last confirmed deploy, or of the create in
+    /// progress. Secrets are fingerprints.
+    pub inputs: Inputs<Seal>,
+    /// The attributes the provider last reported, if it ever did.
+    pub attrs: Option<Value>,
+    /// The resources this generation depends on. While an update is in
+    /// progress this also names what the update will depend on.
+    #[serde(default)]
+    pub upstream: Vec<String>,
+}
+
+/// A generation that has been replaced and still has to be deleted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Retired {
+    /// The instance.
+    pub instance: String,
+    /// Original logical ID, when an in-place rename preserved the physical name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naming_id: Option<String>,
+    /// Select the provider that created this generation for cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+    /// The props it was deployed with.
+    pub props: Sealed,
+    /// The attributes the provider last reported for it, if it ever did.
+    pub attrs: Option<Value>,
+    /// The resources it depended on.
+    #[serde(default)]
+    pub upstream: Vec<String>,
+    /// It cannot exist beside its replacement, so it is deleted before the
+    /// replacement is created.
+    #[serde(default)]
+    pub delete_first: bool,
+}
+
+/// What the engine knows about one resource.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Row {
+    /// A linked default provider can recover this type without a declaration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_provider: bool,
+    /// Where direct and computed resource outputs entered the deployed inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<InputLink>,
+    /// The resource's ID.
+    pub id: String,
+    /// Its type, for example `AWS.S3.Bucket`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The package that provides the type, when the program said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Where it is in its lifecycle.
+    pub status: Status,
+    /// Keep the cloud object when the resource leaves the stack.
+    #[serde(default)]
+    pub retain: bool,
+    /// A protected resource cannot be replaced or removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protect: bool,
+    /// The instance the stack uses.
+    pub current: Generation,
+    /// Replaced instances that still have to be deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<Retired>,
+}
+
+/// One resource attribute that supplied a deployed input. No closures or
+/// secret values are retained.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputLink {
+    /// JSON pointer into the serialized inputs.
+    pub pointer: String,
+    /// Where the value came from.
+    pub source: crate::Ref,
+    /// Recomputing this input requires the program.
+    pub computed: bool,
+}
+
+impl Row {
+    /// Index a store's rows without silently discarding duplicate identities.
+    pub fn index(rows: Vec<Self>) -> Result<BTreeMap<String, Self>> {
+        let mut indexed = BTreeMap::new();
+        for row in rows {
+            if let Some(previous) = indexed.insert(row.id.clone(), row) {
+                return Err(Error::conflict(format!(
+                    "multiple state rows for resource {:?} in the same stage",
+                    previous.id
+                )));
+            }
+        }
+        Ok(indexed)
+    }
+
+    /// Switch the current generation and its cleanup list in a single write.
+    /// A rollback can bring back a retired object. A superseded attempt may
+    /// already have created its object even if the answer never arrived.
+    fn start_attempt(
+        &self,
+        status: Status,
+        generation: Generation,
+        retain: bool,
+        delete_first: bool,
+    ) -> Row {
+        let mut next = self.clone();
+        next.status = status;
+        next.retain = retain;
+        next.retired
+            .retain(|old| old.instance != generation.instance);
+        let previous = std::mem::replace(&mut next.current, generation);
+        if previous.instance != next.current.instance {
+            next.retired.push(Retired {
+                instance: previous.instance,
+                naming_id: previous.naming_id,
+                local: previous.local,
+                props: previous.inputs.props,
+                attrs: previous.attrs,
+                upstream: previous.upstream,
+                delete_first,
+            });
+        }
+        next
+    }
+}
+
+/// A change to a row. The engine saves the result before it does what the
+/// change stands for.
+#[derive(Clone, Debug)]
+pub enum Transition {
+    /// Start creating a resource that has no row.
+    Create {
+        /// Its ID.
+        id: String,
+        /// Its type.
+        kind: String,
+        /// The package that provides the type.
+        origin: Option<String>,
+        /// Keep the cloud object when the resource leaves the stack.
+        retain: bool,
+        /// Whether the resource is protected against deletion and replacement.
+        protect: bool,
+        /// The generation being created.
+        generation: Generation,
+    },
+    /// Restart an interrupted attempt, possibly targeting a different object.
+    Resume {
+        /// The attempt to make current, including its physical identity.
+        generation: Generation,
+        /// Keep the cloud object when the resource leaves the stack.
+        retain: bool,
+        /// Protection requested by the retry.
+        protect: bool,
+    },
+    /// Start updating the current generation.
+    Update {
+        /// What the new inputs depend on.
+        upstream: Vec<String>,
+        /// Protection requested by the update.
+        protect: bool,
+    },
+    /// Retire the current generation and start creating its replacement.
+    Replace {
+        /// The generation being created.
+        generation: Generation,
+        /// Delete the retired generation before creating this one.
+        delete_first: bool,
+        /// Keep the cloud object when the resource leaves the stack.
+        retain: bool,
+    },
+    /// The step in progress finished.
+    Confirm {
+        /// The inputs that were applied.
+        inputs: Inputs<Seal>,
+        /// Authenticated private attributes, if present.
+        encrypted_attrs: Option<Vec<u8>>,
+        /// What the provider reported, with secrets redacted.
+        attrs: Value,
+        /// What the inputs depend on.
+        upstream: Vec<String>,
+        /// Keep the cloud object when the resource leaves the stack.
+        retain: bool,
+        /// Whether the resource is protected against deletion and replacement.
+        protect: bool,
+    },
+    /// Nothing in the cloud changes; record what the program now says.
+    Record {
+        /// The inputs, equal to the recorded ones.
+        inputs: Inputs<Seal>,
+        /// What they depend on.
+        upstream: Vec<String>,
+        /// Keep the cloud object when the resource leaves the stack.
+        retain: bool,
+        /// Whether the resource is protected against deletion and replacement.
+        protect: bool,
+    },
+    /// A retired generation is gone from the cloud, or is being left there.
+    Drop {
+        /// Its instance.
+        instance: String,
+    },
+    /// Start deleting the resource.
+    Delete,
+    /// The resource is gone from the cloud, or is being left there.
+    Forget,
+}
+
+fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
+    let name = match transition {
+        Transition::Create { .. } => "create",
+        Transition::Resume { .. } => "resume",
+        Transition::Update { .. } => "update",
+        Transition::Replace { .. } => "replace",
+        Transition::Confirm { .. } => "confirm",
+        Transition::Record { .. } => "record",
+        Transition::Drop { .. } => "drop",
+        Transition::Delete => "delete",
+        Transition::Forget => "forget",
+    };
+    match row {
+        Some(row) => Error::msg(format!(
+            "spelter bug: `{name}` is not a step {} can take from {:?}",
+            row.id, row.status
+        )),
+        None => Error::msg(format!(
+            "spelter bug: `{name}` needs a resource that is in state"
+        )),
+    }
+}
+
+/// The row after `transition`, or `None` if the transition removes it.
+/// Fails for a transition the lifecycle does not allow.
+pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
+    use Status::{Live, Pending};
+    let row = match (row, transition) {
+        (
+            None,
+            Transition::Create {
+                id,
+                kind,
+                origin,
+                retain,
+                protect,
+                generation,
+            },
+        ) => Row {
+            id,
+            kind,
+            origin,
+            status: Pending(Step::Create),
+            retain,
+            protect,
+            current: generation,
+            links: Vec::new(),
+            default_provider: false,
+            retired: Vec::new(),
+        },
+        (
+            Some(row),
+            Transition::Resume {
+                generation,
+                retain,
+                protect,
+            },
+        ) if (!row.protect || row.current.instance == generation.instance)
+            && matches!(
+                row.status,
+                Pending(Step::Create | Step::Replace | Step::Delete)
+            ) =>
+        {
+            let status = match row.status {
+                Pending(Step::Replace) => Pending(Step::Replace),
+                _ => Pending(Step::Create),
+            };
+            let mut next = row.start_attempt(status, generation, retain, false);
+            next.protect |= protect;
+            next
+        }
+        (Some(row), Transition::Update { upstream, protect })
+            if matches!(row.status, Live | Pending(Step::Update)) =>
+        {
+            let mut next = row.clone();
+            next.status = Pending(Step::Update);
+            // Either the previous or the requested policy protects a
+            // pending write. Only confirmation can lift that protection.
+            next.protect |= protect;
+            for id in upstream {
+                if !next.current.upstream.contains(&id) {
+                    next.current.upstream.push(id);
+                }
+            }
+            next
+        }
+        (
+            Some(row),
+            Transition::Replace {
+                generation,
+                delete_first,
+                retain,
+            },
+        ) if !row.protect && matches!(row.status, Live | Pending(Step::Update)) => {
+            row.start_attempt(Pending(Step::Replace), generation, retain, delete_first)
+        }
+        (
+            Some(row),
+            Transition::Confirm {
+                inputs,
+                encrypted_attrs,
+                attrs,
+                upstream,
+                retain,
+                protect,
+            },
+        ) if matches!(
+            row.status,
+            Pending(Step::Create | Step::Replace | Step::Update)
+        ) =>
+        {
+            Row {
+                status: Live,
+                retain,
+                protect,
+                current: Generation {
+                    instance: row.current.instance.clone(),
+                    naming_id: row.current.naming_id.clone(),
+                    local: row.current.local,
+                    version: row.current.version,
+                    inputs,
+                    attrs: Some(attrs),
+                    encrypted_attrs,
+                    upstream,
+                },
+                ..row.clone()
+            }
+        }
+        (
+            Some(row),
+            Transition::Record {
+                inputs,
+                upstream,
+                retain,
+                protect,
+            },
+        ) if row.status == Live => Row {
+            retain,
+            protect,
+            current: Generation {
+                inputs,
+                upstream,
+                ..row.current.clone()
+            },
+            ..row.clone()
+        },
+        (Some(row), Transition::Drop { instance })
+            if row.retired.iter().any(|old| old.instance == instance) =>
+        {
+            let mut next = row.clone();
+            next.retired.retain(|old| old.instance != instance);
+            next
+        }
+        (Some(row), Transition::Delete) if !row.protect => Row {
+            status: Pending(Step::Delete),
+            ..row.clone()
+        },
+        (Some(row), Transition::Forget) if !row.protect && row.retired.is_empty() => {
+            return Ok(None);
+        }
+        (row, transition) => return Err(illegal(row, &transition)),
+    };
+    Ok(Some(row))
+}
+
+/// Held while a deploy runs. Dropping it lets the next one start.
+pub struct Lock {
+    _held: Box<dyn Send>,
+}
+
+impl Lock {
+    /// A lock that is released when `held` is dropped.
+    pub fn new(held: impl Send + 'static) -> Self {
+        Lock {
+            _held: Box::new(held),
+        }
+    }
+}
+
+/// A portable copy of a single stage. Only restore trusted snapshots, as
+/// the rows tell the next deploy which cloud resources it owns.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StateArchive {
+    pub format: u32,
+    pub stack: String,
+    pub stage: String,
+    pub rows: BTreeMap<String, Row>,
+    pub outputs: Option<Sealed>,
+}
+
+impl StateArchive {
+    const FORMAT: u32 = 1;
+
+    pub fn empty(stack: &str, stage: &str) -> Self {
+        Self {
+            format: Self::FORMAT,
+            stack: stack.into(),
+            stage: stage.into(),
+            rows: BTreeMap::new(),
+            outputs: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.outputs.is_none()
+    }
+
+    pub fn check(&self, stack: &str, stage: &str) -> Result<()> {
+        if self.format != Self::FORMAT || self.stack != stack || self.stage != stage {
+            return Err(Error::invalid(
+                "the archive format, stack or stage does not match",
+            ));
+        }
+        crate::Document::empty(stack, stage).check()?;
+        Self::check_rows(&self.rows)
+    }
+
+    /// Check all identities before making a replacement durable.
+    pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
+        for (id, row) in rows {
+            if id != &row.id
+                || crate::invalid_id(id).is_some()
+                || row.current.instance.is_empty()
+                || row.kind.is_empty()
+                || (row.status == Status::Live && row.current.attrs.is_none())
+            {
+                return Err(Error::invalid(format!("invalid archive row {id:?}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A place to keep state. Implement it to store state somewhere shared, so
+/// a team and its CI deploy from the same record.
+pub trait StateStore: Send + Sync + 'static {
+    /// Prepare a stage removal under the source lock. Reject unsupported
+    /// transfers now. Only remove the rows and outputs when the caller
+    /// awaits the future after verifying the destination.
+    fn prepare_clear<'a>(
+        &'a self,
+        _stack: &'a str,
+        _stage: &'a str,
+    ) -> Result<BoxFuture<'a, Result<()>>> {
+        Err(Error::invalid("this store cannot clear a migrated stage"))
+    }
+
+    /// Atomically install an archive in an empty stage under its lock.
+    fn restore<'a>(&'a self, _archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this state store does not support importing an archive",
+            ))
+        })
+    }
+
+    /// Take the stage for one deploy. Fails at once if another deploy holds
+    /// it: two deploys of one stage must not run at the same time.
+    fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>>;
+
+    /// Every row of a stage.
+    fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>>;
+
+    /// Atomically replace a stage's rows under its lock. Renames can move
+    /// several identities and their dependencies in one operation.
+    fn replace_rows<'a>(
+        &'a self,
+        _stack: &'a str,
+        _stage: &'a str,
+        _rows: &'a BTreeMap<String, Row>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this state store does not support atomic resource renames",
+            ))
+        })
+    }
+
+    /// Write one row, replacing any earlier one.
+    fn put<'a>(&'a self, stack: &'a str, stage: &'a str, row: &'a Row)
+    -> BoxFuture<'a, Result<()>>;
+
+    /// Remove one row. Removing a missing row succeeds.
+    fn remove<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// The outputs the program reported on the last deploy. Secrets are
+    /// fingerprints.
+    fn outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Sealed>>>;
+
+    /// Record the outputs, or clear them with `None`.
+    fn put_outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        outputs: Option<&'a Sealed>,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// The stages of a stack that have state.
+    fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>>;
+}
+
+fn busy(stack: &str, stage: &str) -> Error {
+    Error::conflict(format!(
+        "another deploy of {stack} stage {stage} is running; wait for it to finish"
+    ))
+}
+
+/// State on the local disk, one JSON file per resource:
+/// `.spelter/state/{stack}/{stage}/resources/{id}.json`.
+///
+/// This is the default. It suits one person; a team needs a shared store.
+pub struct LocalState {
+    root: PathBuf,
+}
+
+impl LocalState {
+    /// State under `root`.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        LocalState { root: root.into() }
+    }
+
+    /// State under `$SPELTER_DIR/state`, or `.spelter/state` in the working
+    /// directory.
+    pub fn from_env() -> Self {
+        let directory = std::env::var_os("SPELTER_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".spelter"));
+        LocalState::new(directory.join("state"))
+    }
+
+    fn stage_directory(&self, stack: &str, stage: &str) -> PathBuf {
+        self.root.join(stack).join(stage)
+    }
+
+    fn restoring(&self, stack: &str, stage: &str) -> Result<Option<StateArchive>> {
+        let path = self.stage_directory(stack, stage).join("restore.json");
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let archive: StateArchive = serde_json::from_slice(&bytes)?;
+                archive.check(stack, stage)?;
+                Ok(Some(archive))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn has_state(&self, stack: &str, stage: &str) -> Result<bool> {
+        if let Some(archive) = self.restoring(stack, stage)? {
+            return Ok(!archive.is_empty());
+        }
+        let directory = self.stage_directory(stack, stage);
+        if directory.join("outputs.json").try_exists()? {
+            return Ok(true);
+        }
+        if let Some(rows) = self.snapshot(stack, stage)? {
+            return Ok(!rows.is_empty());
+        }
+        Ok(read_directory(&directory.join("resources"))?
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "json")))
+    }
+
+    async fn write_archive(&self, archive: &StateArchive) -> Result<()> {
+        let path = self
+            .stage_directory(&archive.stack, &archive.stage)
+            .join("restore.json");
+        write_atomically(&path, &serde_json::to_vec(archive)?)?;
+        self.finish_restore(archive).await
+    }
+
+    async fn finish_restore(&self, archive: &StateArchive) -> Result<()> {
+        let (stack, stage) = (&archive.stack, &archive.stage);
+        self.install(stack, stage, &archive.rows)?;
+        self.put_outputs(stack, stage, archive.outputs.as_ref())
+            .await?;
+        remove_if_present(&self.stage_directory(stack, stage).join("restore.json"))
+    }
+
+    fn snapshot(&self, stack: &str, stage: &str) -> Result<Option<BTreeMap<String, Row>>> {
+        let path = self.stage_directory(stack, stage).join("migration.json");
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let rows = serde_json::from_slice(&bytes)?;
+                StateArchive::check_rows(&rows)?;
+                Ok(Some(rows))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    // The snapshot is authoritative from its atomic rename until the last
+    // file has been installed. Replaying under the stage lock is idempotent.
+    fn install(&self, stack: &str, stage: &str, rows: &BTreeMap<String, Row>) -> Result<()> {
+        let directory = self.stage_directory(stack, stage);
+        let mut keep = std::collections::BTreeSet::new();
+        for (id, row) in rows {
+            let path = self.row_path(stack, stage, id);
+            write_atomically(&path, &serde_json::to_vec_pretty(row)?)?;
+            keep.insert(path);
+        }
+        for path in read_directory(&directory.join("resources"))? {
+            if path.extension().is_some_and(|ext| ext == "json") && !keep.contains(&path) {
+                remove_if_present(&path)?;
+            }
+        }
+        remove_if_present(&directory.join("migration.json"))
+    }
+
+    fn row_path(&self, stack: &str, stage: &str, id: &str) -> PathBuf {
+        self.stage_directory(stack, stage)
+            .join("resources")
+            .join(row_filename(id))
+    }
+
+    fn migrate_filenames(&self, stack: &str, stage: &str) -> Result<()> {
+        for path in read_directory(&self.stage_directory(stack, stage).join("resources"))? {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".json") || !name.contains("___") {
+                continue;
+            }
+            let row: Row = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let next = self.row_path(stack, stage, &row.id);
+            if crate::invalid_id(&row.id).is_some()
+                || name != format!("{}.json", row.id.replace('/', "__"))
+                || next.try_exists()?
+            {
+                return Err(Error::conflict(format!(
+                    "cannot resolve the state file {} for {}",
+                    path.display(),
+                    row.id
+                )));
+            }
+            std::fs::rename(path, next)?;
+        }
+        Ok(())
+    }
+}
+
+fn row_filename(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    const MAX_FILENAME_BYTES: usize = 255;
+    let flat = id.replace('/', "__");
+    let ambiguous = id.contains("__") || flat.contains("___");
+    if !ambiguous && flat.len() + ".json.tmp".len() <= MAX_FILENAME_BYTES {
+        return format!("{flat}.json");
+    }
+    let digest = crate::naming::base32(&Sha256::digest(id.as_bytes()));
+    format!("~{digest}.json")
+}
+
+fn write_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, contents)?;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_directory(path: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        paths.push(entry?.path());
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+impl StateStore for LocalState {
+    fn prepare_clear<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> Result<BoxFuture<'a, Result<()>>> {
+        Ok(Box::pin(async move {
+            self.write_archive(&StateArchive::empty(stack, stage)).await
+        }))
+    }
+
+    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let (stack, stage) = (&archive.stack, &archive.stage);
+            archive.check(stack, stage)?;
+            if self.has_state(stack, stage)? {
+                return Err(Error::conflict("the destination stage already has state"));
+            }
+            self.write_archive(archive).await
+        })
+    }
+
+    fn replace_rows<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        rows: &'a BTreeMap<String, Row>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            StateArchive::check_rows(rows)?;
+            let path = self.stage_directory(stack, stage).join("migration.json");
+            write_atomically(&path, &serde_json::to_vec(rows)?)?;
+            self.install(stack, stage, rows)
+        })
+    }
+
+    fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
+        Box::pin(async move {
+            let directory = self.stage_directory(stack, stage);
+            std::fs::create_dir_all(&directory)?;
+            let path = directory.join("lock");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("opening the lock file {}", path.display()))?;
+            // The operating system releases the lock when the file is
+            // closed, which also happens when the process dies. A deploy
+            // that crashed never blocks the next one.
+            match file.try_lock() {
+                Ok(()) => {
+                    if let Some(archive) = self.restoring(stack, stage)? {
+                        self.finish_restore(&archive).await?;
+                    }
+                    if let Some(rows) = self.snapshot(stack, stage)? {
+                        self.install(stack, stage, &rows)?;
+                    }
+                    self.migrate_filenames(stack, stage)?;
+                    Ok(Lock::new(file))
+                }
+                Err(std::fs::TryLockError::WouldBlock) => Err(busy(stack, stage)),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    Err(Error::from(error).context(format!("locking {}", path.display())))
+                }
+            }
+        })
+    }
+
+    fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
+        Box::pin(async move {
+            if let Some(archive) = self.restoring(stack, stage)? {
+                return Ok(archive.rows.into_values().collect());
+            }
+            if let Some(rows) = self.snapshot(stack, stage)? {
+                return Ok(rows.into_values().collect());
+            }
+            let directory = self.stage_directory(stack, stage).join("resources");
+            let mut rows = Vec::new();
+            for path in read_directory(&directory)? {
+                if path.extension().is_none_or(|extension| extension != "json") {
+                    continue;
+                }
+                let contents = std::fs::read(&path)?;
+                let row: Row = serde_json::from_slice(&contents)
+                    .with_context(|| format!("reading state file {}", path.display()))?;
+                rows.push(row);
+            }
+            Ok(rows)
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        row: &'a Row,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let path = self.row_path(stack, stage, &row.id);
+            let contents = serde_json::to_vec_pretty(row)?;
+            write_atomically(&path, &contents)
+                .with_context(|| format!("writing state file {}", path.display()))
+        })
+    }
+
+    fn remove<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { remove_if_present(&self.row_path(stack, stage, id)) })
+    }
+
+    fn outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Sealed>>> {
+        Box::pin(async move {
+            if let Some(archive) = self.restoring(stack, stage)? {
+                return Ok(archive.outputs);
+            }
+            let path = self.stage_directory(stack, stage).join("outputs.json");
+            match std::fs::read(&path) {
+                Ok(contents) => Ok(Some(serde_json::from_slice(&contents)?)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+
+    fn put_outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        outputs: Option<&'a Sealed>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let path = self.stage_directory(stack, stage).join("outputs.json");
+            match outputs {
+                Some(outputs) => write_atomically(&path, &serde_json::to_vec_pretty(outputs)?),
+                None => remove_if_present(&path),
+            }
+        })
+    }
+
+    fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let mut stages = Vec::new();
+            for path in read_directory(&self.root.join(stack))? {
+                if path.is_dir()
+                    && let Some(stage) = path.file_name().and_then(|name| name.to_str())
+                    && self.has_state(stack, stage)?
+                {
+                    stages.push(stage.to_owned());
+                }
+            }
+            Ok(stages)
+        })
+    }
+}
+
+type StageKey = (String, String);
+
+#[derive(Default)]
+struct Memory {
+    rows: BTreeMap<StageKey, BTreeMap<String, Row>>,
+    outputs: BTreeMap<StageKey, Sealed>,
+    locked: Vec<StageKey>,
+}
+
+/// State held in memory, for tests.
+#[derive(Clone, Default)]
+pub struct MemoryState {
+    memory: Arc<Mutex<Memory>>,
+}
+
+impl MemoryState {
+    /// An empty store.
+    pub fn new() -> Self {
+        MemoryState::default()
+    }
+
+    fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
+        self.memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct MemoryLock {
+    memory: Arc<Mutex<Memory>>,
+    key: StageKey,
+}
+
+impl Drop for MemoryLock {
+    fn drop(&mut self) {
+        let mut memory = self
+            .memory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        memory.locked.retain(|key| *key != self.key);
+    }
+}
+
+fn key(stack: &str, stage: &str) -> StageKey {
+    (stack.to_string(), stage.to_string())
+}
+
+impl StateStore for MemoryState {
+    fn prepare_clear<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> Result<BoxFuture<'a, Result<()>>> {
+        Ok(Box::pin(async move {
+            let mut store = self.memory();
+            let key = key(stack, stage);
+            store.rows.remove(&key);
+            store.outputs.remove(&key);
+            Ok(())
+        }))
+    }
+
+    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            archive.check(&archive.stack, &archive.stage)?;
+            let key = key(&archive.stack, &archive.stage);
+            let mut store = self.memory();
+            if store.outputs.contains_key(&key)
+                || store.rows.get(&key).is_some_and(|rows| !rows.is_empty())
+            {
+                return Err(Error::conflict("the destination stage already has state"));
+            }
+            store.rows.insert(key.clone(), archive.rows.clone());
+            if let Some(outputs) = &archive.outputs {
+                store.outputs.insert(key, outputs.clone());
+            }
+            Ok(())
+        })
+    }
+
+    fn replace_rows<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        rows: &'a BTreeMap<String, Row>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            StateArchive::check_rows(rows)?;
+            self.memory().rows.insert(key(stack, stage), rows.clone());
+            Ok(())
+        })
+    }
+
+    fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
+        Box::pin(async move {
+            let key = key(stack, stage);
+            let mut memory = self.memory();
+            if memory.locked.contains(&key) {
+                return Err(busy(stack, stage));
+            }
+            memory.locked.push(key.clone());
+            Ok(Lock::new(MemoryLock {
+                memory: self.memory.clone(),
+                key,
+            }))
+        })
+    }
+
+    fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
+        Box::pin(async move {
+            Ok(self
+                .memory()
+                .rows
+                .get(&key(stack, stage))
+                .map(|rows| rows.values().cloned().collect())
+                .unwrap_or_default())
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        row: &'a Row,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.memory()
+                .rows
+                .entry(key(stack, stage))
+                .or_default()
+                .insert(row.id.clone(), row.clone());
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if let Some(rows) = self.memory().rows.get_mut(&key(stack, stage)) {
+                rows.remove(id);
+            }
+            Ok(())
+        })
+    }
+
+    fn outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Sealed>>> {
+        Box::pin(async move { Ok(self.memory().outputs.get(&key(stack, stage)).cloned()) })
+    }
+
+    fn put_outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        outputs: Option<&'a Sealed>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut memory = self.memory();
+            match outputs {
+                Some(outputs) => {
+                    memory.outputs.insert(key(stack, stage), outputs.clone());
+                }
+                None => {
+                    memory.outputs.remove(&key(stack, stage));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            let store = self.memory();
+            let stages: std::collections::BTreeSet<_> = store
+                .rows
+                .iter()
+                .filter(|(_, rows)| !rows.is_empty())
+                .map(|(key, _)| key)
+                .chain(store.outputs.keys())
+                .filter(|(name, _)| name == stack)
+                .map(|(_, stage)| stage.clone())
+                .collect();
+            Ok(stages.into_iter().collect())
+        })
+    }
+}
+
+impl<S: StateStore + ?Sized> StateStore for Arc<S> {
+    fn prepare_clear<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> Result<BoxFuture<'a, Result<()>>> {
+        (**self).prepare_clear(stack, stage)
+    }
+
+    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        (**self).restore(archive)
+    }
+
+    fn replace_rows<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        rows: &'a BTreeMap<String, Row>,
+    ) -> BoxFuture<'a, Result<()>> {
+        (**self).replace_rows(stack, stage, rows)
+    }
+
+    fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
+        (**self).lock(stack, stage)
+    }
+
+    fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
+        (**self).list(stack, stage)
+    }
+
+    fn put<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        row: &'a Row,
+    ) -> BoxFuture<'a, Result<()>> {
+        (**self).put(stack, stage, row)
+    }
+
+    fn remove<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        (**self).remove(stack, stage, id)
+    }
+
+    fn outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Sealed>>> {
+        (**self).outputs(stack, stage)
+    }
+
+    fn put_outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        outputs: Option<&'a Sealed>,
+    ) -> BoxFuture<'a, Result<()>> {
+        (**self).put_outputs(stack, stage, outputs)
+    }
+
+    fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        (**self).stages(stack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::Tree;
+    use serde_json::json;
+
+    fn generation(instance: &str) -> Generation {
+        Generation {
+            instance: instance.to_string(),
+            naming_id: None,
+            local: false,
+            version: 0,
+            encrypted_attrs: None,
+            inputs: Inputs::default(),
+            attrs: None,
+            upstream: Vec::new(),
+        }
+    }
+
+    fn created() -> Row {
+        step(
+            None,
+            Transition::Create {
+                id: "Main".to_string(),
+                kind: "Test.Thing".to_string(),
+                origin: None,
+                retain: false,
+                protect: false,
+                generation: generation("one"),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn confirm() -> Transition {
+        Transition::Confirm {
+            encrypted_attrs: None,
+            inputs: Inputs::default(),
+            attrs: json!({ "name": "main" }),
+            upstream: vec!["Base".to_string()],
+            retain: false,
+            protect: false,
+        }
+    }
+
+    #[test]
+    fn a_resource_goes_from_nothing_to_live_and_back() {
+        let row = created();
+        assert_eq!(row.status, Status::Pending(Step::Create));
+        let row = step(Some(&row), confirm()).unwrap().unwrap();
+        assert_eq!(row.status, Status::Live);
+        assert_eq!(row.current.attrs, Some(json!({ "name": "main" })));
+
+        let row = step(Some(&row), Transition::Delete).unwrap().unwrap();
+        assert_eq!(row.status, Status::Pending(Step::Delete));
+        assert_eq!(step(Some(&row), Transition::Forget).unwrap(), None);
+    }
+
+    #[test]
+    fn an_update_keeps_the_last_confirmed_record_and_adds_what_it_will_depend_on() {
+        let row = step(Some(&created()), confirm()).unwrap().unwrap();
+        let updating = step(
+            Some(&row),
+            Transition::Update {
+                protect: false,
+                upstream: vec!["Other".to_string()],
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updating.status, Status::Pending(Step::Update));
+        assert_eq!(updating.current.inputs, row.current.inputs);
+        assert_eq!(updating.current.attrs, row.current.attrs);
+        assert_eq!(updating.current.upstream, ["Base", "Other"]);
+    }
+
+    #[test]
+    fn a_replacement_retires_the_current_generation_until_it_is_dropped() {
+        let row = step(Some(&created()), confirm()).unwrap().unwrap();
+        let replacing = step(
+            Some(&row),
+            Transition::Replace {
+                generation: generation("two"),
+                delete_first: false,
+                retain: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(replacing.status, Status::Pending(Step::Replace));
+        assert_eq!(replacing.current.instance, "two");
+        assert_eq!(replacing.retired.len(), 1);
+        assert_eq!(replacing.retired[0].instance, "one");
+        assert_eq!(replacing.retired[0].upstream, ["Base"]);
+
+        // A resource with retired generations cannot be forgotten.
+        let deleting = step(Some(&replacing), Transition::Delete).unwrap().unwrap();
+        assert!(step(Some(&deleting), Transition::Forget).is_err());
+        let dropped = step(
+            Some(&deleting),
+            Transition::Drop {
+                instance: "one".to_string(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(step(Some(&dropped), Transition::Forget).unwrap(), None);
+    }
+
+    #[test]
+    fn steps_the_lifecycle_does_not_allow_are_refused() {
+        let pending = created();
+        let live = step(Some(&pending), confirm()).unwrap().unwrap();
+        // Nothing to confirm.
+        assert!(step(Some(&live), confirm()).is_err());
+        // A create that was never confirmed cannot be updated or replaced.
+        let update = Transition::Update {
+            protect: false,
+            upstream: Vec::new(),
+        };
+        assert!(step(Some(&pending), update).is_err());
+        let replace = Transition::Replace {
+            generation: generation("two"),
+            delete_first: false,
+            retain: false,
+        };
+        assert!(step(Some(&pending), replace).is_err());
+        // A row cannot be created twice, and a missing row cannot move.
+        let create = Transition::Create {
+            id: "Main".to_string(),
+            kind: "Test.Thing".to_string(),
+            origin: None,
+            retain: false,
+            protect: false,
+            generation: generation("three"),
+        };
+        assert!(step(Some(&live), create).is_err());
+        let error = step(None, Transition::Delete).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "spelter bug: `delete` needs a resource that is in state"
+        );
+        let drop = Transition::Drop {
+            instance: "nine".to_string(),
+        };
+        assert!(step(Some(&live), drop).is_err());
+    }
+
+    #[test]
+    fn a_row_reads_back_from_its_written_form() {
+        let mut row = step(Some(&created()), confirm()).unwrap().unwrap();
+        row.current.inputs.props = Tree::from(json!({ "size": 3 }));
+        let written = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            written,
+            json!({
+                "id": "Main",
+                "type": "Test.Thing",
+                "status": "live",
+                "retain": false,
+                "current": {
+                    "instance": "one",
+                    "inputs": { "props": { "size": 3 } },
+                    "attrs": { "name": "main" },
+                    "upstream": ["Base"],
+                },
+            })
+        );
+        assert_eq!(serde_json::from_value::<Row>(written).unwrap(), row);
+        let pending = serde_json::to_value(created()).unwrap();
+        assert_eq!(pending["status"], json!({ "pending": "create" }));
+    }
+
+    /// These stores answer at once, so one poll is enough.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("the store did not answer at once"),
+        }
+    }
+
+    #[test]
+    fn only_one_deploy_holds_a_stage_at_a_time() {
+        let directory =
+            std::env::temp_dir().join(format!("spelter-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let stores: [Box<dyn StateStore>; 2] = [
+            Box::new(MemoryState::new()),
+            Box::new(LocalState::new(&directory)),
+        ];
+        for store in stores {
+            block_on(async {
+                let held = store.lock("app", "prod").await.unwrap();
+                let error = store.lock("app", "prod").await.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "another deploy of app stage prod is running; wait for it to finish"
+                );
+                assert_eq!(error.kind(), crate::ErrorKind::Conflict);
+                // Another stage is free.
+                store.lock("app", "dev").await.unwrap();
+                drop(held);
+                store.lock("app", "prod").await.unwrap();
+            });
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}

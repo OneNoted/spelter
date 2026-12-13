@@ -1,146 +1,174 @@
 //! Functions and bindings: one type says what a function is given. It is
-//! read at plan time and built inside the deployed process.
+//! read while the stack is planned and built inside the deployed process.
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use common::{Cloud, Widget, options};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use spelter::prelude::*;
+use spelter::serde_json::{Value, json};
 use spelter::{
-    Action, Attach, Captured, Connect, Declaration, Delete, Has, Hooks, Host, LocalBoxFuture,
-    MemoryState, Options, Provider, Reconcile, binding_key, connect_bindings, plan_bindings,
+    Action, Apply, Data, Declaration, Delete, Forecast, Found, Given, Grant, Host, MemoryState,
+    Observe, Options, Planning, Provider, Run,
 };
 
-type PlanFn = Arc<dyn Fn() -> Result<Vec<Captured>> + Send + Sync>;
-type RunFn = Arc<dyn Fn() -> LocalBoxFuture<Result<()>> + Send + Sync>;
-
-/// The code a `Func` carries, with the types of its bindings erased.
+/// What the pretend platform hands a running function: what was wired, by
+/// field.
 #[derive(Clone, Default)]
-struct Code {
-    plan: Option<PlanFn>,
-    run: Option<RunFn>,
-}
-
-impl std::fmt::Debug for Code {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.run.is_some() {
-            "Code(..)"
-        } else {
-            "Code(none)"
-        })
-    }
-}
-
-/// What a binding may attach to a `Func`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct FuncBinding {
-    env: BTreeMap<String, Input<String>>,
-}
-
-#[spelter::attrs]
-struct FuncAttrs {
-    name: String,
-    /// The environment the function was deployed with.
-    env: BTreeMap<String, String>,
-}
-
-/// A pretend function: text in, text out.
-#[spelter::resource("Test.Func", attrs = FuncAttrs, provider = Cloud, binding = FuncBinding, hooks = Func::hooks)]
-struct Func {
-    memory: Option<u32>,
-    #[prop(skip)]
-    code: Code,
+struct PlatformEnv {
+    wiring: BTreeMap<String, Value>,
 }
 
 thread_local! {
-    /// The environment the pretend platform hands a running function.
-    static PLATFORM_ENV: Mutex<BTreeMap<String, String>> = const { Mutex::new(BTreeMap::new()) };
+    /// The environment the pretend platform starts a function with.
+    static PLATFORM_ENV: Mutex<PlatformEnv> = Mutex::new(PlatformEnv::default());
     /// What the function answered when the pretend platform invoked it.
     static REPLIES: Mutex<Vec<String>> = const { Mutex::new(Vec::new()) };
 }
 
-impl Host for Func {
-    type Env = BTreeMap<String, String>;
+/// The pretend platform that runs functions.
+#[derive(Clone, Default)]
+struct Platform;
+
+spelter::manages!(Platform: Func<()>);
+
+#[spelter::attrs]
+struct FuncAttrs {
+    name: String,
+    /// What the function may do, as the platform was told.
+    allowed: Vec<String>,
+    /// What the function's code is handed, by field.
+    wiring: BTreeMap<String, Value>,
+}
+
+/// The bindings type of a function that has no handler yet. It is not a
+/// set of bindings, which is why such a function cannot be declared.
+struct NoHandler;
+
+/// A pretend function: text in, text out. `B` is everything its handler is
+/// given.
+struct Func<B = NoHandler> {
+    declaration: Declaration,
+    handler: Option<fn(&B, &str) -> String>,
+}
+
+#[derive(Deserialize)]
+struct FuncProps {
+    #[serde(default)]
+    memory: Option<u32>,
 }
 
 impl Func {
-    /// Give the function a handler. `B` is everything the handler is given.
-    fn serve<B>(self, handler: fn(&B, &str) -> String) -> Served<B> {
-        Served {
-            func: self,
-            handler,
-        }
-    }
-
-    fn hooks(&self) -> Hooks {
-        let plan = self.code.plan.clone();
-        let run = self.code.run.clone();
-        Hooks {
-            plan: plan.map(|plan| -> spelter::PlanHook {
-                Box::new(move || Box::pin(async move { plan() }))
-            }),
-            runtime: run.map(|run| -> spelter::RuntimeHook { Box::new(move || run()) }),
+    fn new(id: &str) -> Self {
+        Func {
+            declaration: Declaration::new(id),
+            handler: None,
         }
     }
 }
 
-/// A function with its handler: the only form that can be declared.
-struct Served<B> {
-    func: Func,
-    handler: fn(&B, &str) -> String,
-}
-
-impl<B, P> Declaration<P> for Served<B>
-where
-    B: Bindings<Func, P>,
-    P: Has<Cloud> + Send + Sync + 'static,
-{
-    type Resource = Func;
-
-    fn provider(providers: &P) -> Cloud {
-        providers.get().clone()
+impl<B> Func<B> {
+    fn memory(mut self, megabytes: u32) -> Self {
+        self.declaration.set::<u32>("memory", megabytes);
+        self
     }
 
-    fn into_resource(self, cx: &Scope<P>) -> Func {
-        let (at_plan, at_runtime) = (cx.clone(), cx.clone());
-        let handler = self.handler;
-        let mut func = self.func;
-        func.code = Code {
-            plan: Some(Arc::new(move || plan_bindings::<Func, P, B>(&at_plan))),
-            run: Some(Arc::new(move || {
-                let scope = at_runtime.clone();
-                Box::pin(async move {
-                    let env = PLATFORM_ENV.with(|env| env.lock().unwrap().clone());
-                    let given: B = connect_bindings::<Func, P, B>(&scope, &env).await?;
-                    // The pretend platform invokes the function once.
-                    REPLIES.with(|replies| replies.lock().unwrap().push(handler(&given, "ping")));
-                    Ok(())
-                })
-            })),
-        };
-        func
-    }
-}
-
-impl Provider<Func> for Cloud {
-    async fn reconcile(&self, request: Reconcile<'_, Func>) -> Result<FuncAttrs> {
-        let mut env = BTreeMap::new();
-        for binding in request.bindings {
-            for (key, value) in &binding.env {
-                env.insert(key.clone(), (**value).clone());
-            }
+    /// Give the function a handler.
+    fn serve<B2>(self, handler: fn(&B2, &str) -> String) -> Func<B2> {
+        Func {
+            declaration: self.declaration,
+            handler: Some(handler),
         }
+    }
+}
+
+/// A capability asks a function's platform to allow things. Here, a line
+/// of text.
+impl Host for Func {
+    type Allow = String;
+    type Env = PlatformEnv;
+}
+
+/// Everything it takes to be a resource that runs code: say what the code
+/// is given, and build that inside the running process.
+impl<B: Bindings<Func>> Resource for Func<B> {
+    const TYPE: &'static str = "Test.Func";
+    const ORIGIN: &'static str = "tests";
+    type Props = FuncProps;
+    type Secrets = ();
+    type Attrs = FuncAttrs;
+    type Provider = Platform;
+
+    fn declaration(&self) -> &Declaration {
+        &self.declaration
+    }
+
+    fn declaration_mut(&mut self) -> &mut Declaration {
+        &mut self.declaration
+    }
+
+    fn secrets(_: Data) -> Result<()> {
+        Ok(())
+    }
+
+    fn given(&self, cx: &Scope) -> Result<Given> {
+        Given::of::<Func, B>(cx)
+    }
+
+    fn run(self) -> Option<Run> {
+        let handler = self.handler?;
+        Some(Box::new(move || {
+            Box::pin(async move {
+                let env = PLATFORM_ENV.with(|env| env.lock().unwrap().clone());
+                let wiring = env
+                    .wiring
+                    .iter()
+                    .map(|(field, value)| (field.clone(), Data::from(value.clone())))
+                    .collect();
+                let given: B = spelter::connect::<Func, B>(wiring, &env).await?;
+                // The pretend platform invokes the function once.
+                REPLIES.with(|replies| replies.lock().unwrap().push(handler(&given, "ping")));
+                Ok(())
+            })
+        }))
+    }
+}
+
+impl<B: Bindings<Func>> Provider<Func<B>> for Platform {
+    fn stable_identity(&self, identity: spelter::Identity<'_>) -> Option<Forecast<Func<B>>> {
+        Some(Forecast::<Func<B>>::update().know(|f| &f.name, &identity.physical_name()))
+    }
+
+    async fn observe(&self, _: Observe<'_, Func<B>>) -> Result<Option<Found<FuncAttrs>>> {
+        Ok(None)
+    }
+
+    async fn plan(&self, request: Planning<'_, Func<B>>) -> Result<Forecast<Func<B>>> {
+        Ok(request
+            .forecast()
+            .know(|function| &function.name, &request.identity.physical_name()))
+    }
+
+    /// The platform's whole part in bindings: allow what was asked, and
+    /// hand the code what was wired.
+    async fn apply(&self, request: Apply<'_, Func<B>>) -> Result<FuncAttrs> {
+        let _ = request.props.memory;
+        let (allowed, wiring) = spelter::allowed::<Func>(request.given)?;
         Ok(FuncAttrs {
-            name: request.cx.physical_name(),
-            env,
+            name: request.identity.physical_name(),
+            allowed,
+            wiring: wiring
+                .into_iter()
+                .map(|(field, data)| (field, data.expose()))
+                .collect(),
         })
     }
 
-    async fn delete(&self, _: Delete<'_, Func>) -> Result<()> {
+    async fn delete(&self, _: Delete<'_, Func<B>>) -> Result<()> {
         Ok(())
     }
 }
@@ -158,27 +186,19 @@ impl<D> ReadWidget<D> {
     }
 }
 
-impl<D, P> Bindings<Func, P> for ReadWidget<D>
-where
-    D: Declare<Resource = Widget>,
-    P: Has<Cloud>,
-{
-    fn attach(cx: &Attach<'_, Func, P>) -> Result<()> {
-        let widget = cx.declare::<D>();
-        let variable = format!("{}_NAME", binding_key(widget.fqn()));
-        cx.attach(FuncBinding {
-            env: BTreeMap::from([(variable, Input::from(&widget.name))]),
-        });
-        Ok(())
+/// Both halves of the capability, in one place.
+impl<D: Declare<Resource = Widget> + Default + 'static> Bindings<Func> for ReadWidget<D> {
+    /// The running code needs the widget's name.
+    type Wiring = String;
+
+    fn grant(cx: &Scope) -> Result<Grant<Func, String>> {
+        let widget = cx.resolve::<D>();
+        Ok(Grant::new("Test.ReadWidget", &widget.name)
+            .may("read", &widget)
+            .allow(interpolate!("read {}", widget.name)))
     }
 
-    async fn connect(cx: &Connect<'_, Func>) -> Result<Self> {
-        let variable = format!("{}_NAME", binding_key(&cx.id_of::<D>()));
-        let name = cx
-            .env()
-            .get(&variable)
-            .cloned()
-            .ok_or_else(|| spelter::Error::msg(format!("{variable} is not set")))?;
+    async fn connect(name: String, _: &PlatformEnv) -> Result<Self> {
         Ok(ReadWidget {
             name,
             widget: PhantomData,
@@ -188,27 +208,34 @@ where
 
 static GREETING: Mutex<String> = Mutex::new(String::new());
 
-/// Sets `GREETING` in the function's environment to a value the test
-/// controls.
-struct Greeting;
+/// Hands the function a greeting the test controls. It allows nothing.
+struct Greeting(String);
 
-impl<P> Bindings<Func, P> for Greeting {
-    fn attach(cx: &Attach<'_, Func, P>) -> Result<()> {
-        let greeting = GREETING.lock().unwrap().clone();
-        cx.attach(FuncBinding {
-            env: BTreeMap::from([("GREETING".to_string(), Input::from(greeting))]),
-        });
-        Ok(())
+impl Bindings<Func> for Greeting {
+    type Wiring = String;
+
+    fn grant(_: &Scope) -> Result<Grant<Func, String>> {
+        Ok(Grant::new(
+            "Test.Greeting",
+            GREETING.lock().unwrap().clone(),
+        ))
     }
 
-    async fn connect(_: &Connect<'_, Func>) -> Result<Self> {
-        Ok(Greeting)
+    async fn connect(greeting: String, _: &PlatformEnv) -> Result<Self> {
+        Ok(Greeting(greeting))
     }
 }
 
-declare! {
-    /// What the API reads from.
-    Inventory: Widget = Widget::new("Inventory").size(2u32);
+/// What the API reads from.
+#[derive(Default)]
+struct Inventory;
+
+impl Declare for Inventory {
+    type Resource = Widget;
+
+    fn declare(self, _: &StackInfo) -> Widget {
+        Widget::new("Inventory").size(2u32)
+    }
 }
 
 /// Everything the API is given.
@@ -221,57 +248,96 @@ fn handle(api: &Api, request: &str) -> String {
     format!("{request}: {}", api.inventory.describe())
 }
 
-fn api() -> Served<Api> {
-    Func::new("Api").serve(handle)
+fn api() -> Func<Api> {
+    Func::new("Api").memory(128).serve(handle)
 }
 
-fn app(cloud: &Cloud, state: &Arc<MemoryState>) -> spelter::App<Cloud> {
+fn stack(cloud: &Cloud, state: &MemoryState) -> Stack {
     Stack::new("test")
-        .providers(cloud.clone())
+        .provide(cloud.clone())
         .state(state.clone())
-        .program(|cx| async move {
-            let api = cx.add(api());
-            Ok(outputs! { function: api.name, env: api.env })
-        })
+}
+
+fn app(cloud: &Cloud, state: &MemoryState) -> spelter::App {
+    stack(cloud, state).program(|cx| async move {
+        let api = cx.add(api());
+        Ok(outputs! { function: api.name, wiring: api.wiring, allowed: api.allowed })
+    })
+}
+
+/// Become the deployed function: the same program, started the way the
+/// platform starts it, with what the deploy wired.
+async fn run(app: &spelter::App, function: &str, wiring: &BTreeMap<String, Value>) -> Vec<String> {
+    PLATFORM_ENV.with(|platform| platform.lock().unwrap().wiring = wiring.clone());
+    REPLIES.with(|replies| replies.lock().unwrap().clear());
+    app.serve(function).await.unwrap();
+    REPLIES.with(|replies| replies.lock().unwrap().clone())
 }
 
 #[tokio::test]
-async fn a_binding_declares_the_resource_orders_the_deploy_and_configures_the_function() {
+async fn a_binding_declares_the_resource_orders_the_deploy_and_wires_the_function() {
     let cloud = Cloud::default();
-    let state = Arc::new(MemoryState::new());
+    let state = MemoryState::new();
     let app = app(&cloud, &state);
 
     // The program never mentions Inventory. The type of what the function
-    // is given names it, and that is enough to deploy it.
+    // is given names it, and that is enough to deploy it. The plan says in
+    // words what the function may do.
     let plan = app.plan(&options()).await.unwrap();
-    assert_eq!(plan.change("Inventory").unwrap().action, Action::Create);
-    assert_eq!(plan.change("Api").unwrap().action, Action::Create);
+    assert_eq!(
+        plan.to_string(),
+        "Plan: 2 to create\n\n+ Inventory (Test.Widget)\n+ Api (Test.Func)\n    + may read Inventory\n"
+    );
 
     let deployment = app.deploy(&options()).await.unwrap();
-    let widget_name = cloud.names().remove(0);
-    let env: BTreeMap<String, String> = deployment.output("env").unwrap();
+    let widget = cloud.names().remove(0);
+    let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();
     assert_eq!(
-        env,
-        BTreeMap::from([("INVENTORY_NAME".to_string(), widget_name)])
+        wiring,
+        BTreeMap::from([("inventory".to_string(), json!(widget))])
     );
+    let allowed: Vec<String> = deployment.output("allowed").unwrap();
+    assert_eq!(allowed, [format!("read {widget}")]);
     assert!(app.plan(&options()).await.unwrap().is_noop());
+
+    // The document holds both halves of the capability as data, under the
+    // name of the field that holds the client.
+    let document = app.document(&options()).await.unwrap().write();
+    assert_eq!(
+        document["resources"][1],
+        json!({
+            "id": "Api",
+            "type": "Test.Func",
+            "props": { "memory": 128 },
+            "given": {
+                "inventory": {
+                    "capability": "Test.ReadWidget",
+                    "may": "read",
+                    "on": ["Inventory"],
+                    "allow": [{ "$concat": ["read ", { "$ref": ["Inventory", "name"] }] }],
+                    "wiring": { "$ref": ["Inventory", "name"] },
+                },
+            },
+        })
+    );
 }
 
 #[tokio::test]
 async fn inside_the_function_the_same_type_is_built_with_working_clients() {
     let cloud = Cloud::default();
-    let state = Arc::new(MemoryState::new());
+    let state = MemoryState::new();
     let app = app(&cloud, &state);
     let deployment = app.deploy(&Options::default()).await.unwrap();
-    let env: BTreeMap<String, String> = deployment.output("env").unwrap();
+    let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();
 
-    // Become the deployed function: same program, runtime phase, with the
-    // environment the deploy produced.
-    PLATFORM_ENV.with(|platform| *platform.lock().unwrap() = env.clone());
-    app.serve("Api").await.unwrap();
-
-    let replies = REPLIES.with(|replies| replies.lock().unwrap().clone());
-    assert_eq!(replies, [format!("ping: widget {}", env["INVENTORY_NAME"])]);
+    let replies = run(&app, "Api", &wiring).await;
+    assert_eq!(
+        replies,
+        [format!(
+            "ping: widget {}",
+            wiring["inventory"].as_str().unwrap()
+        )]
+    );
     assert_eq!(
         cloud.names().len(),
         1,
@@ -280,9 +346,22 @@ async fn inside_the_function_the_same_type_is_built_with_working_clients() {
 }
 
 #[tokio::test]
+async fn a_function_started_without_its_wiring_says_what_is_missing() {
+    let cloud = Cloud::default();
+    let state = MemoryState::new();
+    let app = app(&cloud, &state);
+    PLATFORM_ENV.with(|platform| platform.lock().unwrap().wiring.clear());
+    let error = app.serve("Api").await.unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "nothing was wired for `inventory`; was this code deployed by the program that is running?"
+    );
+}
+
+#[tokio::test]
 async fn serving_a_function_the_program_does_not_declare_is_an_error() {
     let cloud = Cloud::default();
-    let state = Arc::new(MemoryState::new());
+    let state = MemoryState::new();
     let error = app(&cloud, &state)
         .serve("Missing")
         .await
@@ -295,22 +374,23 @@ async fn serving_a_function_the_program_does_not_declare_is_an_error() {
 }
 
 #[tokio::test]
-async fn a_declared_type_added_by_the_program_is_the_one_the_binding_names() {
+async fn a_scope_can_bind_a_capability_to_an_existing_resource() {
     let cloud = Cloud::default();
-    let state = Arc::new(MemoryState::new());
-    let app = Stack::new("test")
-        .providers(cloud.clone())
-        .state(state)
-        .program(|cx| async move {
-            let inventory = cx.add(Inventory);
-            let api = cx.add(api());
-            Ok(outputs! { inventory: inventory.name, env: api.env })
-        });
+    let state = MemoryState::new();
+    let app = stack(&cloud, &state).program(|cx| async move {
+        let inventory = cx.add(Widget::new("Warehouse").size(8u32));
+        let api = cx.bind::<Inventory>(&inventory).scope("backend").add(api());
+        Ok(outputs! { inventory: inventory.name, wiring: api.wiring })
+    });
     let deployment = app.deploy(&options()).await.unwrap();
-    assert_eq!(cloud.names().len(), 1, "one widget, declared twice");
+    assert_eq!(
+        cloud.names().len(),
+        1,
+        "the function uses the supplied widget"
+    );
     let inventory: String = deployment.output("inventory").unwrap();
-    let env: BTreeMap<String, String> = deployment.output("env").unwrap();
-    assert_eq!(env["INVENTORY_NAME"], inventory);
+    let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();
+    assert_eq!(wiring["inventory"], json!(inventory));
 }
 
 #[tokio::test]
@@ -321,35 +401,36 @@ async fn tuples_and_nested_structs_of_bindings_compose() {
     }
 
     fn handle(given: &(Storage, Greeting), request: &str) -> String {
-        format!("{request}: {}", given.0.inventory.describe())
+        format!("{}, {request}: {}", given.1.0, given.0.inventory.describe())
     }
 
     *GREETING.lock().unwrap() = "hi".to_string();
     let cloud = Cloud::default();
-    let state = Arc::new(MemoryState::new());
-    let app = Stack::new("test")
-        .providers(cloud.clone())
-        .state(state)
-        .program(|cx| async move {
-            let function = cx.add(Func::new("Composed").serve(handle));
-            Ok(outputs! { env: function.env })
-        });
+    let state = MemoryState::new();
+    let app = stack(&cloud, &state).program(|cx| async move {
+        let function = cx.add(Func::new("Composed").serve(handle));
+        Ok(outputs! { wiring: function.wiring })
+    });
     let deployment = app.deploy(&options()).await.unwrap();
-    let env: BTreeMap<String, String> = deployment.output("env").unwrap();
-    assert_eq!(env.len(), 2);
-    assert_eq!(env["GREETING"], "hi");
-    assert!(env.contains_key("INVENTORY_NAME"));
+    let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();
+    // Each capability is wired under the path of the field that holds it.
+    assert_eq!(wiring.keys().collect::<Vec<_>>(), ["0.inventory", "1"]);
+    assert_eq!(wiring["1"], "hi");
+    let replies = run(&app, "Composed", &wiring).await;
+    assert_eq!(
+        replies,
+        [format!(
+            "hi, ping: widget {}",
+            wiring["0.inventory"].as_str().unwrap()
+        )]
+    );
 
-    // The plan says which binding changed.
+    // The plan says which capability changed.
     *GREETING.lock().unwrap() = "hello".to_string();
     let plan = app.plan(&options()).await.unwrap();
     assert_eq!(
-        plan.change("Composed").unwrap().props,
-        [spelter::PropChange {
-            path: "bindings[1].env.GREETING".to_string(),
-            before: Some("hi".into()),
-            after: Some("hello".into()),
-        }]
+        plan.to_string(),
+        "Plan: 1 to update\n\n• Inventory (Test.Widget)\n~ Composed (Test.Func)\n    ~ is given a different 1 (Test.Greeting)\n"
     );
 }
 
@@ -359,9 +440,26 @@ trait Stock: Sized + 'static {
     fn describe(&self) -> String;
 }
 
-declare! {
-    Shelf: Widget = Widget::new("Shelf");
-    Cellar: Widget = Widget::new("Cellar");
+#[derive(Default)]
+struct Shelf;
+
+impl Declare for Shelf {
+    type Resource = Widget;
+
+    fn declare(self, _: &StackInfo) -> Widget {
+        Widget::new("Shelf")
+    }
+}
+
+#[derive(Default)]
+struct Cellar;
+
+impl Declare for Cellar {
+    type Resource = Widget;
+
+    fn declare(self, _: &StackInfo) -> Widget {
+        Widget::new("Cellar")
+    }
 }
 
 /// Stock kept on the shelf. The type owns the shelf and the right to read
@@ -390,36 +488,48 @@ impl Stock for InTheCellar {
     }
 }
 
+/// Hands the function the shop's motto. It allows nothing.
+struct Motto(String);
+
+impl Bindings<Func> for Motto {
+    type Wiring = String;
+
+    fn grant(_: &Scope) -> Result<Grant<Func, String>> {
+        Ok(Grant::new("Test.Motto", "always open"))
+    }
+
+    async fn connect(motto: String, _: &PlatformEnv) -> Result<Self> {
+        Ok(Motto(motto))
+    }
+}
+
 /// Everything the shop is given: some stock, wherever it is kept, and a
-/// greeting.
+/// motto.
 #[derive(Bindings)]
 struct Shop<S> {
     stock: S,
-    _greeting: Greeting,
+    motto: Motto,
 }
 
 /// Written once, against the contract.
 fn sell<S: Stock>(shop: &Shop<S>, request: &str) -> String {
-    format!("{request}: {}", shop.stock.describe())
+    format!("{request}: {}, {}", shop.stock.describe(), shop.motto.0)
 }
 
-fn shop<S>(cloud: &Cloud, state: &Arc<MemoryState>) -> spelter::App<Cloud>
+fn shop<S>(cloud: &Cloud, state: &MemoryState) -> spelter::App
 where
-    S: Stock + Bindings<Func, Cloud>,
+    S: Stock + Bindings<Func>,
 {
-    Stack::new("test")
-        .providers(cloud.clone())
-        .state(state.clone())
-        .program(|cx| async move {
-            let shop = cx.add(Func::new("Shop").serve(sell::<S>));
-            Ok(outputs! { env: shop.env })
-        })
+    stack(cloud, state).program(|cx| async move {
+        let shop = cx.add(Func::new("Shop").serve(sell::<S>));
+        Ok(outputs! { wiring: shop.wiring, allowed: shop.allowed })
+    })
 }
 
 #[tokio::test]
 async fn a_service_carries_its_resources_and_swapping_it_swaps_them() {
     let cloud = Cloud::default();
-    let state = Arc::new(MemoryState::new());
+    let state = MemoryState::new();
 
     // Using the service is what brings its resource and its grant in.
     let on_the_shelf = shop::<OnTheShelf>(&cloud, &state);
@@ -427,29 +537,117 @@ async fn a_service_carries_its_resources_and_swapping_it_swaps_them() {
     assert_eq!(plan.change("Shelf").unwrap().action, Action::Create);
     assert!(plan.change("Cellar").is_none());
     let deployment = on_the_shelf.deploy(&options()).await.unwrap();
-    let env: BTreeMap<String, String> = deployment.output("env").unwrap();
-    assert_eq!(env.keys().collect::<Vec<_>>(), ["GREETING", "SHELF_NAME"]);
+    let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();
+    assert_eq!(wiring.keys().collect::<Vec<_>>(), ["motto", "stock.widget"]);
+    let shelf = wiring["stock.widget"].as_str().unwrap().to_string();
+    assert_eq!(
+        deployment.output::<Vec<String>>("allowed").unwrap(),
+        [format!("read {shelf}")]
+    );
 
     // One type changes. The handler does not. The old resource and the old
-    // grant go, and the new ones come.
+    // grant go, and the new ones come, and the plan says so in words.
     let in_the_cellar = shop::<InTheCellar>(&cloud, &state);
     let plan = in_the_cellar.plan(&options()).await.unwrap();
-    assert_eq!(plan.change("Cellar").unwrap().action, Action::Create);
-    assert_eq!(plan.change("Shelf").unwrap().action, Action::Delete);
-    assert_eq!(plan.change("Shop").unwrap().action, Action::Update);
+    assert_eq!(
+        plan.to_string(),
+        "Plan: 1 to create, 1 to update, 1 to delete\n\n+ Cellar (Test.Widget)\n~ Shop (Test.Func)\n    - may no longer read Shelf\n    + may read Cellar\n- Shelf (Test.Widget)\n"
+    );
     let deployment = in_the_cellar.deploy(&options()).await.unwrap();
-    let env: BTreeMap<String, String> = deployment.output("env").unwrap();
-    assert_eq!(env.keys().collect::<Vec<_>>(), ["CELLAR_NAME", "GREETING"]);
-    assert_eq!(cloud.names().len(), 1, "the shelf is gone");
+    let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();
+    let cellar = wiring["stock.widget"].as_str().unwrap().to_string();
+    assert_ne!(shelf, cellar);
+    assert_eq!(
+        cloud.names(),
+        std::slice::from_ref(&cellar),
+        "the shelf is gone"
+    );
+    assert_eq!(
+        deployment.output::<Vec<String>>("allowed").unwrap(),
+        [format!("read {cellar}")]
+    );
 
-    PLATFORM_ENV.with(|platform| *platform.lock().unwrap() = env.clone());
-    in_the_cellar.serve("Shop").await.unwrap();
-    let replies = REPLIES.with(|replies| replies.lock().unwrap().clone());
+    let replies = run(&in_the_cellar, "Shop", &wiring).await;
     assert_eq!(
         replies,
-        [format!(
-            "ping: in the cellar, widget {}",
-            env["CELLAR_NAME"]
-        )]
+        [format!("ping: in the cellar, widget {cellar}, always open")]
     );
+}
+
+#[tokio::test]
+async fn a_binding_cannot_use_a_handle_from_another_evaluation() {
+    let saved = std::cell::RefCell::new(None);
+    let app = Stack::new("test").program(move |cx| {
+        let current = cx.add(Inventory);
+        if let Some(previous) = saved.replace(Some(current)) {
+            cx.bind::<Inventory>(&previous).add(api());
+        }
+        async { Ok(()) }
+    });
+    app.document(&options()).await.unwrap();
+    let error = app.document(&options()).await.unwrap_err();
+    assert!(error.to_string().contains("different stack evaluation"));
+}
+
+#[tokio::test]
+async fn scoped_policies_cover_implicit_resources_and_allow_explicit_overrides() {
+    let app = Stack::new("test").program(|cx| async move {
+        let local = cx
+            .with_removal_policy(RemovalPolicy::Protect)
+            .with_adoption(false)
+            .scope("local");
+        local.add(api().retain());
+        local.add(Widget::new("Inherited").protect_if(false));
+        local.add(Widget::new("ShortLived").destroy().adopt());
+        cx.add(Widget::new("Outside"));
+        Ok(())
+    });
+    let doc = app.document(&options()).await.unwrap();
+    let policy = |id| {
+        let resource = doc.resource(id).unwrap();
+        (resource.protect, resource.retain, resource.adopt)
+    };
+    assert_eq!(policy("local/Inventory"), (true, false, Some(false)));
+    assert_eq!(policy("local/Api"), (false, true, Some(false)));
+    assert_eq!(policy("local/Inherited"), (true, false, Some(false)));
+    assert_eq!(policy("local/ShortLived"), (false, false, Some(true)));
+    assert_eq!(policy("Outside"), (false, false, None));
+}
+
+struct Peer<const LEFT: bool>(String);
+
+impl<const LEFT: bool> Bindings<Func> for Peer<LEFT> {
+    type Wiring = String;
+    fn grant(cx: &Scope) -> Result<Grant<Func, String>> {
+        let peer = cx.reference::<Func<()>>(if LEFT { "Right" } else { "Left" });
+        Ok(Grant::new("Test.Peer", &peer.name).may("call", &peer))
+    }
+    async fn connect(name: String, _: &PlatformEnv) -> Result<Self> {
+        Ok(Self(name))
+    }
+}
+
+#[tokio::test]
+async fn functions_can_bind_each_other_by_stable_name() {
+    let app = Stack::new("peers")
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            let left = cx.add(Func::new("Left").serve(|peer: &Peer<true>, _| peer.0.clone()));
+            let right = cx.add(Func::new("Right").serve(|peer: &Peer<false>, _| peer.0.clone()));
+            Ok(outputs! {left:left.name,right:right.name})
+        });
+    let deployed = app.deploy(&options()).await.unwrap();
+    for (id, other) in [("Left", "right"), ("Right", "left")] {
+        let other_name = deployed.output::<String>(other).unwrap();
+        assert_eq!(
+            deployed.resources[id]["wiring"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap(),
+            &json!(other_name)
+        );
+    }
+    assert!(app.plan(&options()).await.unwrap().is_noop());
 }

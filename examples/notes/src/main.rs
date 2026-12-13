@@ -6,16 +6,6 @@
 
 use std::process::ExitCode;
 
-use spelter::prelude::*;
-use spelter_aws::Aws;
-
 fn main() -> ExitCode {
-    Stack::new("notes")
-        .providers(Aws::from_env())
-        .program(|cx| async move {
-            let api = cx.add(notes::api());
-            let bucket = cx.add(notes::Notes);
-            Ok(outputs! { url: api.url, bucket: bucket.name })
-        })
-        .main()
+    notes::stack().main()
 }

@@ -1,0 +1,90 @@
+//! Sealing: what state holds in place of a secret.
+//!
+//! Inputs and stack outputs hold salted fingerprints for detecting changes.
+//! Generated private attributes live in a separate encrypted record.
+
+use pbkdf2::pbkdf2_hmac;
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+use crate::data::Hidden;
+use crate::error::{Error, Result};
+use crate::tree::{Marked, Tree, Written};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// How many PBKDF2 rounds a fingerprint costs. It makes guessing a
+/// low-entropy secret from leaked state this many times slower, and each
+/// secret costs a few milliseconds per plan.
+const ROUNDS: u32 = 10_000;
+
+/// The fingerprint of a secret: `v1:<salt>:<hash>`. It can be compared and
+/// cannot be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seal(String);
+
+impl Seal {
+    /// The fingerprint of `value` under `salt`.
+    pub fn of(salt: &str, value: &Value) -> Seal {
+        let mut hash = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(
+            value.to_string().as_bytes(),
+            salt.as_bytes(),
+            ROUNDS,
+            &mut hash,
+        );
+        Seal(format!("v1:{salt}:{}", hex(&hash)))
+    }
+
+    /// True if this is the fingerprint of `value`.
+    pub fn matches(&self, value: &Value) -> bool {
+        let salt = self
+            .0
+            .strip_prefix("v1:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(salt, _)| salt);
+        salt.is_some_and(|salt| Seal::of(salt, value) == *self)
+    }
+}
+
+impl Written for Seal {
+    fn write(&self) -> (&'static str, Value) {
+        ("$sealed", json!(self.0))
+    }
+
+    fn read(key: &str, value: &Value) -> Result<Self> {
+        match (key, value.as_str()) {
+            ("$sealed", Some(seal)) => Ok(Seal(seal.to_string())),
+            ("$sealed", None) => Err(Error::invalid("a sealed secret holds text")),
+            _ => Err(Error::invalid(format!("unknown expression `{key}`"))),
+        }
+    }
+}
+
+impl Marked for Seal {
+    const MARKER: &'static str = "$spelter::Sealed";
+    const ACCEPTS_PLAIN: bool = false;
+    const MISPLACED: &'static str =
+        "state holds a secret here, and a secret cannot be read back from state";
+
+    fn reveal(self) -> Value {
+        Value::Null
+    }
+}
+
+/// A value as state records it: secrets are fingerprints.
+pub type Sealed = Tree<Seal>;
+
+/// A leaf of a value that is not readable while planning.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Opaque {
+    /// A secret.
+    Secret(Hidden),
+    /// Not known until something else has been deployed.
+    Unknown,
+}
+
+/// A value as far as it is known before a deploy.
+pub type Partial = Tree<Opaque>;

@@ -1,0 +1,274 @@
+use spelter::{MemoryState, Options, Stack, serde_json::json};
+use spelter_aws::lambda::{Build, testing::LocalLambda};
+use std::time::Duration;
+
+#[tokio::test]
+async fn lambda_returns_only_failed_ids_and_accepts_a_retry() {
+    let local = LocalLambda::start().await.unwrap();
+    let mut handler = tokio::process::Command::new(env!("CARGO_BIN_EXE_jobs"))
+        .envs(local.env("Consume", "test"))
+        .envs(local.wiring(&json!({"":"arn:local:queue"})))
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_REGION", "us-east-1")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let exchange = async {
+        let batch = json!({"Records": [
+            {"messageId": "one", "body": "hello"},
+            {"messageId": "two", "body": "retry-once", "attributes": {"ApproximateReceiveCount": "1"}},
+            {"messageId": "three", "body": "world"}
+        ]});
+        let response = local.invoke(&batch).await.unwrap();
+        assert_eq!(
+            response,
+            json!({"batchItemFailures": [{"itemIdentifier": "two"}]})
+        );
+        let retry = json!({"Records": [
+            {"messageId": "two", "body": "retry-once", "attributes": {"ApproximateReceiveCount": "2"}}
+        ]});
+        assert_eq!(
+            local.invoke(&retry).await.unwrap(),
+            json!({"batchItemFailures": []})
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(15), exchange)
+        .await
+        .unwrap();
+    handler.kill().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_queue_binds_both_lambdas_and_owns_its_mapping() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let sqs = aws_sdk_sqs::Client::new(&config);
+    let placeholder = std::env::temp_dir().join(format!("jobs-bootstrap-{}", std::process::id()));
+    std::fs::write(&placeholder, b"#!/bin/sh\nexit 0\n").unwrap();
+    let build = Build::new().prebuilt(&placeholder);
+    let app = Stack::new("jobs")
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let build = build.clone();
+            async move { jobs::declare(&cx, build) }
+        });
+    let options = Options::stage("test");
+    let deployment = app.deploy(&options).await.unwrap();
+    let arn: String = deployment.output("arn").unwrap();
+    let url: String = deployment.output("url").unwrap();
+    let listed = app.list::<spelter_aws::sqs::Queue>(&options).await.unwrap();
+    assert!(listed.iter().any(|q| q.arn == arn && q.url == url));
+    let mappings = lambda
+        .list_event_source_mappings()
+        .event_source_arn(&arn)
+        .send()
+        .await
+        .unwrap();
+    let mapping = &mappings.event_source_mappings()[0];
+    assert_eq!(
+        mapping.uuid(),
+        deployment.resources["Delivery"]["uuid"].as_str()
+    );
+    assert_eq!(
+        mapping.function_response_types()[0].as_str(),
+        "ReportBatchItemFailures"
+    );
+    let subscriptions = app
+        .list::<spelter_aws::sqs::Subscription>(&options)
+        .await
+        .unwrap();
+    assert!(
+        subscriptions
+            .iter()
+            .any(|m| Some(m.uuid.as_str()) == mapping.uuid() && m.partial_failures)
+    );
+    let functions = app
+        .list_kind("AWS.Lambda.Function", &options)
+        .await
+        .unwrap();
+    let name = deployment.output::<String>("consume").unwrap();
+    let handler = functions.iter().find(|f| f["name"] == name).unwrap();
+    assert_eq!(
+        handler["code_sha256"],
+        deployment.resources["Consume"]["code_sha256"]
+    );
+    let drift = app.drift(&options).await.unwrap();
+    assert_eq!(drift.exit_code(), 0, "{drift:?}");
+    let edit = || lambda.update_function_configuration().function_name(&name);
+    let environment = aws_sdk_lambda::types::Environment::builder()
+        .variables("EXTERNAL", "transient")
+        .build();
+    let independent_changes = [
+        edit().memory_size(512),
+        edit().timeout(17),
+        edit().environment(environment),
+    ];
+    for change in independent_changes {
+        change.send().await.unwrap();
+        let drift = app.drift(&options).await.unwrap();
+        assert_eq!(drift.resources["Consume"], spelter::Drift::Changed);
+        app.repair(&options).await.unwrap();
+        assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
+    }
+    let live = lambda
+        .get_function_configuration()
+        .function_name(&name)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live.memory_size(), Some(256));
+    assert_eq!(live.timeout(), Some(10));
+    assert!(
+        !live
+            .environment()
+            .unwrap()
+            .variables()
+            .unwrap()
+            .contains_key("EXTERNAL")
+    );
+    lambda
+        .update_event_source_mapping()
+        .uuid(mapping.uuid().unwrap())
+        .batch_size(2)
+        .send()
+        .await
+        .unwrap();
+    sqs.set_queue_attributes()
+        .queue_url(&url)
+        .attributes(
+            aws_sdk_sqs::types::QueueAttributeName::VisibilityTimeout,
+            "210",
+        )
+        .send()
+        .await
+        .unwrap();
+    let drift = app.drift(&options).await.unwrap();
+    assert_eq!(drift.resources["Jobs"], spelter::Drift::Changed);
+    assert_eq!(drift.resources["Delivery"], spelter::Drift::Changed);
+    app.repair(&options).await.unwrap();
+    assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
+    let role: String = deployment.output("role").unwrap();
+    let policy = aws_sdk_iam::Client::new(&config)
+        .get_role_policy()
+        .role_name(role)
+        .policy_name("spelter-bindings")
+        .send()
+        .await
+        .unwrap();
+    assert!(policy.policy_document().contains("ReceiveMessage"));
+    assert!(!policy.policy_document().contains("SendMessage"));
+    assert!(app.plan(&options).await.unwrap().is_noop());
+    let local = LocalLambda::start().await.unwrap();
+    let mut publisher = tokio::process::Command::new(env!("CARGO_BIN_EXE_jobs"))
+        .envs(local.env("Publish", "test"))
+        .envs(local.wiring(&json!({"":url})))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(15), local.invoke(&json!("first")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sent.is_string());
+    publisher.kill().await.unwrap();
+    app.destroy(&options).await.unwrap();
+    assert!(
+        lambda
+            .list_event_source_mappings()
+            .event_source_arn(&arn)
+            .send()
+            .await
+            .unwrap()
+            .event_source_mappings()
+            .is_empty()
+    );
+    assert!(
+        sqs.get_queue_attributes()
+            .queue_url(url)
+            .send()
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(placeholder).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
+    use aws_sdk_sqs::types::QueueAttributeName as Attr;
+    use spelter_aws::lambda::testing::LocalStack;
+
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let sqs = aws_sdk_sqs::Client::new(&config);
+    let app = Stack::new("jobs").program(|cx| async move { jobs::declare(&cx, Build::default()) });
+    let mut local = LocalStack::start(&app, "test_dev", env!("CARGO_BIN_EXE_jobs"))
+        .await
+        .unwrap();
+    let url = local.deployment.output::<String>("url").unwrap();
+    let mut logs = local.logs();
+    let submit = local.function("Submit").unwrap();
+    assert_eq!(submit.http("GET", "/", "").await.unwrap().status, 405);
+    sqs.set_queue_attributes()
+        .queue_url(&url)
+        .attributes(Attr::VisibilityTimeout, "3")
+        .send()
+        .await
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for job in ["first", "retry-once"] {
+        let response = submit.http("POST", "/", job).await.unwrap();
+        assert_eq!(response.status, 202, "{}", response.text());
+        assert!(!response.body.is_empty());
+        ids.push(response.text());
+    }
+    assert_ne!(ids[0], ids[1]);
+    let counts = async || {
+        let attrs = sqs
+            .get_queue_attributes()
+            .queue_url(&url)
+            .attribute_names(Attr::ApproximateNumberOfMessages)
+            .attribute_names(Attr::ApproximateNumberOfMessagesNotVisible)
+            .send()
+            .await
+            .unwrap()
+            .attributes
+            .unwrap();
+        (
+            attrs[&Attr::ApproximateNumberOfMessages]
+                .parse::<u32>()
+                .unwrap(),
+            attrs[&Attr::ApproximateNumberOfMessagesNotVisible]
+                .parse::<u32>()
+                .unwrap(),
+        )
+    };
+    let verify = async {
+        let mut seen = Vec::new();
+        while seen.len() < 3 {
+            let line = logs.recv().await.unwrap();
+            if line.function == "Consume"
+                && line.stream == spelter_aws::lambda::testing::Stream::Stdout
+            {
+                seen.push(line.message);
+            }
+        }
+        seen.sort();
+        let mut expected = [
+            format!("processed {} attempt 1", ids[0]),
+            format!("retry {}", ids[1]),
+            format!("processed {} attempt 2", ids[1]),
+        ];
+        expected.sort();
+        assert_eq!(seen, expected);
+        while counts().await != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        () = verify => (),
+        stopped = local.wait() => panic!("a dev service exited: {stopped:?}"),
+        () = tokio::time::sleep(Duration::from_secs(12)) => panic!("undelivered jobs: {:?}", counts().await),
+    }
+}

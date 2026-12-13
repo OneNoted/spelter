@@ -1,11 +1,10 @@
 # The foundation
 
-A review of spelter's primitives and a proposal for the core they should
-rest on. Written 2026-12-11 and revised the same day, after checking the
-first draft against what Alchemy's author says Alchemy is for. The proposal
-is not built. Three things are: the engine simulation, a throwaway
-three-language prototype, and tests that pin the properties listed under
-[What must not be lost](#what-must-not-be-lost).
+Why spelter's core is shaped the way it is, what was measured, and what is
+left. First written 2026-12-11 as a review and a proposal. The same day the
+proposal was checked against what Alchemy's author says Alchemy is for, cut
+down, and then built. The [original milestones](#order-of-work) record that work.
+The [Alchemy parity checklist](parity.md) sets the current priorities.
 
 ## The short version
 
@@ -15,19 +14,12 @@ three-language prototype, and tests that pin the properties listed under
 - **What a program declares is a stack document** with a written format. In
   Rust it is a value passed in memory. For Go and TypeScript later it is the
   seam: their SDKs produce the same document for the same engine.
-- **A capability is ordinary code in the program.** One definition holds
-  both halves: what to grant at deploy time and the client to build at run
-  time.
+- **A capability is ordinary code in the program.** One `impl` holds both
+  halves: what to grant at deploy time and the client to build at run time.
 
 **Existing code has no vote.** Every design choice below is argued from
-what the result should be. Each piece of today's code is rebuilt to the
-model or deleted. The tests pin behaviour, not code.
-
-The first draft said something else: move the engine into a separate
-`spelter` command and turn capabilities into data the engine resolves. That
-made other languages cheap and gave up part of what makes Alchemy worth
-copying. [What the first draft got wrong](#what-the-first-draft-got-wrong)
-says what and why.
+what the result should be. Each piece of the first version was rebuilt to
+the model or deleted. The tests pin behaviour, not code.
 
 ## What must not be lost
 
@@ -40,23 +32,26 @@ docs at 2.0.0-beta.88.
 | 1 | The code is the system | "You're not thinking about I'm writing code and then I'm deploying it to a system ... The code represents the whole thing." (06:05) | Yes. One Rust program |
 | 2 | One line is the permission, the configuration and the client | "The binding is all three." (docs, Bindings) | Yes. One field of a struct |
 | 3 | Least privilege falls out of the shape | "We guarantee you least privilege policies by combining the runtime code and the infrastructure code." (05:04) | Yes, and the compiler flags a grant no code uses |
-| 4 | If it compiles, the infrastructure is sound | "There's no such thing as a missing IAM policy, a missing environment variable." (05:04) | Yes, for grants, configuration, handlers, providers and secrets |
+| 4 | If it compiles, the infrastructure is sound | "There's no such thing as a missing IAM policy, a missing environment variable." (05:04) | Grants, wiring, handlers and secrets are typed. The last deletion of a resource type can require an explicit provider |
 | 5 | A service carries its own infrastructure, and can be swapped | "Providing the Layer is what brings the infrastructure in." (docs, Layers) | Yes. A trait and a type |
 | 6 | Clients exist only at run time | Runtime code requires `RuntimeContext` (docs, Phases) | Yes. No value of the struct exists while planning |
 | 7 | Take the code and deploy it yourself | "The only thing that should exist would be the code." (50:35) | Yes. Clone and run |
-| 8 | The same program on your machine, in a preview, in production | "There's no difference between your local version and your deployed version." (07:06) | **No.** The pieces exist. The product does not |
-| 9 | The function does not carry the deployer | "The provisioning lives behind the guard, never on the runtime path." (docs, Phases) | **No.** The function binary holds the engine |
-| 10 | Anything with an API | "We're targeting anything with an API." (08:06) | Open to it. Two AWS resource types exist |
+| 8 | The same program on your machine, in a preview, in production | "There's no difference between your local version and your deployed version." (07:06) | Notes runs locally with AWS Emulator. Two Workers run in local Wrangler. Preview and live checks remain |
+| 9 | The function does not carry the deployer | "The provisioning lives behind the guard, never on the runtime path." (docs, Phases) | Yes. The function is built without it, and the build checks |
+| 10 | Anything with an API | "We're targeting anything with an API." (08:06) | S3, Lambda, SQS, event source mappings and local Workers. See the [provider inventory](provider-inventory.md) |
 
-Rows 2 to 6 are held by tests, named under [Evidence](#the-properties-pinned).
-Rows 1 and 7 hold because the engine is a library the program links. Rows 8
-and 9 are work, and both are in the [order of work](#order-of-work).
+Rows 2 to 6 and 9 are held by tests, named under
+[Evidence](#the-properties-pinned). Rows 1 and 7 hold because the engine is
+a library the program links. Row 8 is covered locally by [the two example launchers](../README.md#try-it).
 
 Alchemy also has layers above infrastructure: a domain model, AI processes,
 one program on several clouds. Those are out of scope for the foundation.
 Nothing here is meant to block them.
 
 ## What the first draft got wrong
+
+The first draft of the proposal moved the engine into a separate `spelter`
+command and turned capabilities into data the engine resolves.
 
 **It moved the engine out of the program.** Three costs. There would be
 something outside the code to install and keep in step with it, which
@@ -80,71 +75,23 @@ small: Alchemy's own `S3.GetObject` is one call that names a tag, an
 operation and two IAM actions. Writing that once per language, or
 generating it, costs little.
 
-## What is wrong today
+## What was wrong, and what became of it
 
-Each item names what bothers, where to see it, and what it costs.
+The first version had these problems. Each line says what was done.
 
-**1. One struct plays four roles.** A `#[spelter::resource]` struct is the
-props schema, the declaration (a hidden `__meta` field holds the ID,
-`spelter-macros/src/lib.rs:298`), a carrier for erased code
-(`FunctionResource.code`), and what the provider receives. So a provider
-sees `Input<T>` for values that are always resolved, and reading one that is
-not panics (`output.rs:445`). Old props arrive as the same type with sealed
-secrets, and `expose()` on those panics too (`output.rs:555`). Providers
-write `(**value).clone()` to get a string out. The types allow states that
-cannot happen and hide the ones that can.
-
-**2. Two ways to declare a resource.** A value (`cx.add(s3::Bucket::new("Logs"))`)
-or a type (`declare! { pub Notes: s3::Bucket = s3::Bucket::new("Notes"); }`).
-Only the type form can be bound. The macro is custom syntax, repeats the
-name, and its traits are called `Declare` and `Declaration<P>`
-(`resource.rs:137,172`). A newcomer has to learn which is which.
-
-**3. Five concepts answer "is the provider there".** `Scope<P>`, `Has`,
-`ProviderSet`, `provider_set!`, `providers!`. The `P` leaks into every
-helper that takes a scope. `provider_set!(Aws: s3::Bucket, lambda::FunctionResource)`
-(`spelter-aws/src/lib.rs:61`) lists types by hand; leave one out and
-deleting a resource of that type fails once nothing declares it.
-
-**4. A binding derives the same name twice.** `s3.rs:261` names the
-environment variable from the bucket's qualified name. `s3.rs:273` names it
-from the bucket's ID. They agree only because bound resources are always
-declared at the root. Every binding author must keep two derivations in
-step.
-
-**5. A function host is 80 lines of plumbing.** `lambda/function.rs` has
-`Code`, `PlanFn`, `RunFn`, `Hooks`, and two types for one thing
-(`Function<B>` and `FunctionResource`). The test host repeats all of it.
-Core exports seven pieces of plumbing to make this possible.
-
-**6. The function carries the deployer.** The binary Lambda runs contains
-the command line, the engine and the IAM, Lambda, SSM and STS control-plane
-SDKs. The first build of the example was 23.9 MB, 9.4 MB zipped. Every
-function build compiles SDKs the function never calls.
-
-**7. The internals are JSON with magic keys.** `$spelter.output`,
-`$spelter.secret`, `$spelter.sealed`, found by a thread-local during
-serialization (`output.rs:253`). It works. It is an accidental interchange
-format that nobody specified.
-
-**8. The plan is a preview, not a promise.** See the findings below. The
-lifecycle is a status and some flags changed inside one 190-line function
-(`engine.rs:601`). Errors are strings, so the Lambda provider detects a
-role that is not ready by searching a message for "cannot be assumed"
-(`lambda/function.rs:923`). There is no lock and no limit on concurrent
-calls.
-
-**9. Deleting needs what a crash loses.** See the findings below.
-
-**10. There is no local loop.** The emulator is fetched by hand each
-session. A function can run in-process against a stand-in for the Lambda
-runtime, and four tests deploy to the emulator, but nothing ties them into
-one command. A plan waits a minute for a cross-build before it shows
-anything.
-
-**11. How we work.** 11,000 lines of Rust and one commit. No checkpoints,
-no diffs to review, no CI. The compile-fail tests compare compiler output
-word for word.
+| # | Problem | Now |
+| --- | --- | --- |
+| 1 | One struct played four roles: props schema, declaration, carrier of code, and what the provider received. Providers saw `Input<T>` for values that were always resolved, and reading one that was not panicked | Fixed. You write the props as the provider reads them. The macro makes the declaration (`Bucket`) and the resolved props (`BucketProps`) from that. Nothing panics on a read |
+| 2 | Two ways to declare a resource, with custom syntax for one | One trait, `Declare`. A resource declares itself; a type of yours can declare one, and then other types can name it. `declare!` is three lines of sugar for that impl |
+| 3 | Five concepts answered "is the provider there": `Scope<P>`, `Has`, `ProviderSet`, `provider_set!`, `providers!` | Gone. A stack builds a provider with `Default` when one of its resources is first declared. `Stack::provide` overrides it. One list per provider, `manages!`, says which types it manages, and a type left off the list does not compile |
+| 4 | A binding derived the same environment variable name twice | Gone. Wiring travels under the path of the field that holds the capability. Its type is the same on both sides, by the trait's signature |
+| 5 | A function host was 80 lines of plumbing, and core exported seven pieces to make it possible | Two methods on `Resource`: `given`, which is one line, and `run`. Core exports two helpers for them |
+| 6 | The function carried the deployer | Fixed and measured, below |
+| 7 | The internals were JSON with magic keys, found by a thread-local | Replaced by the document format. No thread-local, no magic keys |
+| 8 | The plan was a preview, not a promise. Lifecycle was flags in one long function. Errors were strings. No lock, no limit | Rebuilt. See [The engine](#the-engine) |
+| 9 | Deleting needed what a crash loses | Fixed. A provider must be able to find a resource from its identity and props. Delete is handed the attributes only as a hint that may be missing |
+| 10 | No local loop | **Open.** Step 5 |
+| 11 | One commit, no checkpoints, no CI | A baseline commit on the `foundation` branch. Still no CI |
 
 ## Evidence
 
@@ -152,12 +99,13 @@ word for word.
 
 | Row | Test | What it shows |
 | --- | --- | --- |
-| 2, 6 | `spelter/tests/functions.rs`, `notes/tests/emulator.rs` | A field declares the resource, grants it, configures the function and becomes a client inside it |
+| 2, 6 | `spelter/tests/functions.rs`, `notes/tests/emulator.rs` | A field declares the resource, grants it, wires the function and becomes a client inside it |
 | 3 | `spelter-aws/tests/ui/operation_not_granted.rs` | Calling an operation that was not granted does not compile |
 | 3 | `spelter-aws/tests/ui/grant_never_used.rs` | Rust's unused-field lint names a grant no code uses. With the lint denied, the build fails |
-| 4 | `tests/ui` in both crates, nine cases in all | Missing provider, missing handler, a secret printed or passed as a plain value, a handler given something that is not a binding |
-| 5 | `a_service_carries_its_resources_and_swapping_it_swaps_them` | One type changes. The old resource and grant go, the new ones come, the handler is untouched |
+| 4 | `tests/ui` in both crates, nine cases in all | Missing handler, a handler given something that is not a binding, a secret printed, serialized, passed as a plain prop or read by a provider outside `apply`, a resource type its provider does not list |
+| 5 | `a_service_carries_its_resources_and_swapping_it_swaps_them` | One type changes. The old resource and grant go, the new ones come, the handler is untouched, and the plan says so in words |
 | 5 | `spelter-aws/tests/services.rs` | The same shape compiles with real Lambda and S3 types and a plain `async fn` in the trait, and the handler runs against a store held in memory |
+| 9 | `a_binary_that_can_deploy_is_told_from_one_that_cannot`, and the build itself | The build of a function refuses a binary with the deployer in it |
 
 Two limits. The unused-grant lint only sees private fields; a `pub` field
 in a library is never reported. And the service test deploys to the pretend
@@ -165,50 +113,54 @@ cloud; the AWS form is checked to compile, not deployed.
 
 ### The engine, killed at every point
 
-`crates/spelter/tests/simulation.rs` generates random stacks and random
-edits. For each edit it kills the deploy after every durable effect in turn,
-then deploys again, and separately rolls the program back and deploys that.
-60 seeds give 360 edits and 1,778 crash points.
+`crates/spelter-engine/tests/simulation.rs` generates random documents and
+random edits. For each edit it kills the deploy after every durable effect
+in turn, then deploys again, and separately puts the old document back and
+deploys that. The default run covers 9,889 crash points across the cases below.
 
-- **Convergence holds.** No leak, no duplicate, no dangling reference, no
-  unfinished state, in any of them, and planning again after each recovery
-  finds nothing to do. The check can fail: removing the state write that
-  precedes the first create in `engine.rs` produced 244 findings.
-- **The plan disagrees with the deploy** in 9 cases. Twice the plan said "no
-  change" for a resource the deploy then updated. Seven times it said
-  "update" for one the deploy left alone. The plan compares a resource
-  against its dependencies as they were, and the provider has no say in
-  what an update changes. `SIM_SEED=6` and `SIM_SEED=10` reproduce them.
-- **A provider that cannot look a resource up leaks it.** Kill a deploy
-  after a create, roll back, deploy: 222 cases with objects left behind and
-  22 with a reference to a deleted object. This was measured in the pretend
-  cloud. The Lambda provider has no `read` either, so I expect the same for
-  functions, their roles and their secrets, but that was not run.
+| Provider | Seeds | Edits | Crash points | Result |
+| --- | --- | --- | --- | --- |
+| Names its objects from the engine's identity and foresees everything | 60 | 360 | 1,580 | Converges. Every plan exact: no "may update", nothing asked |
+| Foresees nothing | 60 | 360 | 1,580 | Converges. 17 plan entries said "may update", and the deploy stayed within each |
+| Objects named by the cloud, found by a tag | 60 | 360 | 1,580 | Converges. Deleted without ever reading the attributes it is handed |
+| User-selected region determines the name, so a rollback can reuse an earlier address | 60 | 360 | 1,580 | Converges. The live instance and name match state |
+| Wrong forecast: says an update changes nothing | 60 | 360 | 1,580 | Converges. Caught 4 times: the deploy stopped before doing more than its plan showed |
+| Stalls every third call and loses every fifth answer, all three naming schemes | 30 each | 180 each | 663 each | Converges |
 
-The second and third are recorded as ignored tests that name the defect.
+What is checked after every recovery: the next deploy succeeds; the cloud
+holds exactly what the document declares; state records exactly that with
+nothing half-finished; planning again finds nothing to do; and nothing was
+ever deleted while something still pointed at it. Without a crash, the
+deploy did to each resource what the plan said.
 
-What the simulation does not cover: it uses one in-memory provider whose
-writes are visible at once, which creates by a deterministic name and
-reports everything it finds as owned. It does not run two deploys at the
-same time, a provider call that half succeeds, a response that is lost, or
-a cloud that takes time to show a write. The plan test compares the action
-per resource, not the values.
+The check can fail. Three deliberate breakages of the engine were each
+caught: an update not recorded before it is applied (179 to 408 findings
+per provider), a deploy that follows its plan even when the inputs are not
+the ones it was made for (32 findings, only under the wrong forecast), and
+deletes in the wrong order (152 to 263 findings).
+
+The first version had two known defects, kept as ignored tests. Both are
+gone and no test is ignored. The plan disagreed with the deploy in 9 cases;
+now a plan is exact where the provider foresees and says "may update" where
+it cannot. And a provider that could not look a resource up leaked it in
+222 cases. Providers now have to find resources by identity and props.
+An unconfirmed attempt is checked again before cleanup, so a later object
+owned by someone else is left alone.
+
+What the simulation does not cover: two deploys at the same time (the lock
+has its own test), a cloud that takes time to show a write, secrets, and
+what a function is given.
 
 ### One document, three languages
 
 `.audit/prototype` holds the notes app written three times against
-hand-made sketches of an SDK. It is throwaway. `check.py` passes 13 checks:
-Rust, Go and TypeScript emit the same document, answer a call for a
-closure, run their handler from wiring alone, and reject an ungranted
-operation at compile time. The apps are 42, 45 and 27 lines.
+hand-made sketches of an SDK. It is throwaway and predates the engine.
+`check.py` passes 13 checks: Rust, Go and TypeScript emit the same document,
+answer a call for a closure, run their handler from wiring alone, and
+reject an ungranted operation at compile time.
 
-What it does not prove: the three SDKs are written by hand. No engine plans
-or applies from the document; the check script plays the engine. The
-clients are stubs. The one closure captures nothing. The Go sketch decodes a
-callback argument by asserting its Go type, which fails for numbers.
-
-It was built for the first draft. What still stands is that one document
-can be produced from idiomatic code in all three languages.
+It shows that one document can be produced from idiomatic code in all three
+languages. Running another SDK against the engine remains an open question.
 
 ## The model
 
@@ -223,7 +175,7 @@ The same in every language and in the command line.
 | Output | A value that exists once a resource does |
 | Function | A resource that runs your code |
 | Capability | One operation on one resource, given to a function |
-| Secret | A named value read at deploy time and never stored |
+| Secret | A private value. State fingerprints supplied inputs and encrypts generated attributes |
 | Provider | What manages a kind of resource |
 
 A service needs no noun. It is a struct of capabilities with methods, and a
@@ -231,73 +183,110 @@ trait when there is more than one way to provide it.
 
 ### Who owns what
 
-| | Owns |
+| Crate | Owns |
 | --- | --- |
-| Program | Declarations, capabilities, handlers, closures. It links everything below |
-| SDK, one per language | Typed declarations, capabilities, the function runtime, producing the document |
-| Engine, a library | Plan, apply, state, locking, retries, sealing secrets |
-| Provider, a library | For each resource type: observe, plan, apply, delete. For each kind of function: turning grants and wiring into a role and configuration |
+| The program | Declarations, capabilities, handlers, closures. It links everything below |
+| `spelter-core` | The document. Values: expressions, resolved data, what state holds. Errors with kinds. The contracts around the engine: what it asks of a provider, of the program and of a state store, and the row it keeps per resource |
+| `spelter-engine` | Plan, apply, sealing secrets, retries. It is given a document, providers, a state store and a way to call the program back. It knows no language and no cloud |
+| `spelter` | The Rust SDK: typed declarations, capabilities, the function runtime, producing the document, the command line |
+| A provider crate | For each resource type: observe, plan, apply, delete. For each kind of function: turning what was granted into permissions and delivering what was wired |
 
-In Rust the engine and the providers are crates in `Cargo.lock`. For
-another language they are the same code, packaged inside that language's
-SDK so there is still nothing to install.
+The contracts live apart from the engine so that a program built to run as
+a function knows them without carrying the engine.
 
-### What linking the engine costs
+### What it costs
 
 Measured on the notes example, which uses two resource types, on a 32-core
-machine:
+machine.
 
-| | Today |
-| --- | --- |
-| Build from nothing | 41 s. 302 crates. Four AWS SDK crates are 79 of 178 CPU-seconds |
-| Rebuild after a one-line edit | 1.7 s |
-| Debug binary | 550 MB |
+| | First version | Now |
+| --- | --- | --- |
+| Build from nothing | 41.2 s | 40.7 s |
+| Rebuild after a one-line edit | 1.6 to 1.9 s | 1.2 to 1.3 s |
+| Debug binary | 550 MB | 567 MB |
+| Function binary, built for Lambda | 23.9 MB | 17.0 MB |
+| Function zip | 9.4 MB | 6.8 MB |
 
-Every cloud service a stack uses adds a crate of that weight to the user's
-build. So a provider must be lean: it needs a handful of operations per
-resource type, not a whole SDK. And the build is the first thing a user
-feels, so it gets a budget: a one-line edit to a plan on screen in under two
-seconds.
+The `files` example has no cloud SDK in it: a one-line edit rebuilds in
+0.2 s and its plan takes 3 ms.
 
-If linking cannot hold that budget as providers grow, the Rust SDK loads
-the same packaged engine the other languages use. Programs do not change,
-because the engine only ever sees the document. That is a measured decision
-for later, not a second mode to build now.
+So the cloud SDK crates are the cost, not spelter. Four of them were 79 of
+178 CPU-seconds in the first measurement, and that has not changed. Every
+cloud service a stack uses adds a crate of that weight to the user's build.
+A provider should be lean: it needs a handful of operations per resource
+type, not a whole SDK. That is the part of step 4 that is not done.
+
+The budget is: a one-line edit to a plan on screen in under two seconds.
+The rebuild fits. The plan does not yet, for a stack with a function: a
+plan builds the function, the first build for Lambda took 43 to 47 s, and
+a plan with nothing to build took 3 s.
+
+If linking cannot hold the budget as providers grow, the Rust SDK loads the
+same packaged engine the other languages will use. Programs do not change,
+because the engine only ever sees the document.
+
+### The function does not carry the deployer
+
+The build of a function's code sets `--cfg spelter_function`. Under that
+flag `spelter` is compiled without the engine and the command line, and
+`spelter-aws` without its providers, build code or IAM client. A function
+that invokes other functions enables the `invoke` feature for the Lambda
+client. [The workspace checks](../scripts/check) inspect the normal
+dependency trees of Notes and Jobs separately. Only Jobs uses that client.
+
+No program mentions the flag. A program's own providers still compile
+under it and are dropped by the linker.
+
+cargo takes compiler flags from one place only, so the flag could fail to
+arrive, for example in a project that sets flags for the function's target.
+The build therefore checks what it built: a binary that can deploy contains
+one known line of text, and a function binary with that line is refused
+with the reason.
+
+Checked through the real path: `cargo run -p notes -- plan` cross-built the
+function with `cargo zigbuild`, and the result has no deployer text, no IAM
+client, no Lambda control-plane client and no single sign-on client. What
+is left in it is the S3 client, the Parameter Store client for one call,
+STS through the credentials crate, and the Lambda runtime.
 
 ### A capability, defined once
 
-Today a capability author writes `attach` and `connect` and must make both
-invent the same environment variable name. In the model there is one
-definition and no name to invent:
+This is the shape of every capability. `s3::GetObject` is this plus a
+second statement for listing:
 
 ```rust
-impl<B: Declare<Resource = Bucket>> Capability<lambda::Function> for GetObject<B> {
-    /// What the client needs at run time.
-    type Wiring = BucketRef;
+impl<B: Declare<Resource = Bucket> + Default + 'static> Bindings<lambda::Function> for GetObject<B> {
+    /// What the client needs at run time: the bucket's name.
+    type Wiring = String;
 
-    /// At deploy time: what to allow, and the wiring to hand over.
-    fn grant(bucket: &Handle<Bucket>) -> Grant<BucketRef> {
-        Grant::allow(["s3:GetObject"], bucket.objects())
-            .wire(BucketRef::of(bucket))
+    /// While the stack is planned: what to allow, and what to pass on.
+    fn grant(cx: &Scope) -> Result<Grant<lambda::Function, String>> {
+        let bucket = cx.resolve::<B>();
+        Ok(Grant::new("AWS.S3.GetObject", &bucket.name)
+            .may("read", &bucket)
+            .allow(Statement::allow(["s3:GetObject"], [interpolate!("{}/*", bucket.arn)])))
     }
 
-    /// Inside the function: the same wiring comes back.
-    async fn connect(wiring: BucketRef, env: &lambda::Env) -> Result<Self> {
-        Ok(GetObject::new(env.s3(), wiring))
-    }
+    /// Inside the function: the same value comes back.
+    async fn connect(bucket: String, env: &lambda::Env) -> Result<Self> { /* build the client */ }
 }
 ```
 
-spelter stores the wiring under the path of the field that holds the
-capability and reads it back from there. This is a sketch, not built.
+`Grant::new` takes the wiring, so it cannot be forgotten, and `connect` is
+handed the type `grant` wired. A struct of capabilities gets the same trait
+from `#[derive(Bindings)]`; its wiring is a group, by field.
+
+`cx.resolve::<B>()` declares the resource in the host's scope unless a
+`cx.bind::<B>(&handle)` override selects a resource from the same stack
+evaluation. Children inherit the override. Sibling scopes are independent.
+A scope can also supply adoption and removal defaults for the resources
+it declares, including those brought in by capabilities.
 
 Both halves stay in the program, so anyone can write a capability in their
 own crate, and a library can ship a service with the infrastructure and
 permissions it needs.
 
 ### A service that carries its infrastructure
-
-This compiles today (`spelter-aws/tests/services.rs`):
 
 ```rust
 /// The contract. It says nothing about where notes are kept.
@@ -334,134 +323,219 @@ and never touches a cloud.
 
 ### The stack document
 
-What the notes app declares, in any language:
+What the notes app declares. `cargo run -p notes -- document` prints it,
+without reading a secret, calling a function or building anything.
 
 ```json
 {
   "spelter": 1,
   "stack": "notes",
+  "stage": "prod",
   "resources": [
-    { "id": "Notes", "type": "AWS.S3.Bucket", "props": { "forceDestroy": true } },
-    { "id": "Api", "type": "AWS.Lambda.Function", "props": { "url": true },
+    { "id": "Notes", "type": "AWS.S3.Bucket", "props": { "force_destroy": true } },
+    { "id": "Api", "type": "AWS.Lambda.Function",
+      "props": { "url": true, "code": { "$call": { "closure": 0, "args": [] } } },
       "given": {
         "read": {
-          "capability": "AWS.S3.GetObject", "on": ["Notes"],
-          "allow": [{ "actions": ["s3:GetObject"], "resources": [{ "$ref": ["Notes", "objects"] }] }],
-          "wiring": { "bucket": { "$ref": ["Notes", "name"] } }
+          "capability": "AWS.S3.GetObject", "may": "read", "on": ["Notes"],
+          "allow": [
+            { "effect": "Allow", "actions": ["s3:GetObject", "s3:GetObjectVersion"],
+              "resources": [{ "$concat": [{ "$ref": ["Notes", "arn"] }, "/*"] }] },
+            { "effect": "Allow", "actions": ["s3:ListBucket"],
+              "resources": [{ "$ref": ["Notes", "arn"] }] }
+          ],
+          "wiring": { "$ref": ["Notes", "name"] }
         },
-        "token": { "capability": "AWS.Lambda.Secret", "secret": "NOTES_WRITE_TOKEN" }
+        "token": {
+          "capability": "AWS.Lambda.Secret", "on": [], "allow": [],
+          "wiring": { "$secret": "NOTES_WRITE_TOKEN" }
+        }
       } }
   ],
-  "outputs": { "url": { "$ref": ["Api", "url"] } }
+  "outputs": { "url": { "$ref": ["Api", "url"] }, "bucket": { "$ref": ["Notes", "name"] } }
 }
 ```
 
-`$ref` is an attribute of another resource. What a function is given is
-keyed by the field that will hold the client. The program has already
-worked out the grant and the wiring. The engine does not know what
-`GetObject` means; the function's provider turns `allow` into a role and
-`wiring` into configuration. The capability's name is kept so a plan can
-say "Api may now read Notes" instead of printing a policy diff.
+An object with exactly one key that starts with `$` is an expression;
+everything else is data. There are four: `$ref`, an attribute of another
+resource; `$concat`, parts joined as text; `$call`, a function the program
+keeps, applied to arguments; and `$secret`, a secret by name, or by number
+for one the program holds. Data that happens to have that shape is written
+inside `$literal`.
 
-The format replaces the magic keys. It is also everything the engine
-receives from a program, besides a way to call it back for a closure, a
-build, or a provider the program defines itself. In Rust those calls are
-function calls. For another language they are messages.
+What a function is given is keyed by the field that will hold the client.
+The program has already worked out the grant and the wiring. The engine
+fills in the values and does not know what `GetObject` means; the
+function's provider turns `allow` into a role and delivers `wiring`. The
+capability's name, the verb and the resource are kept so a plan can say
+"may read Notes" instead of printing a policy diff.
+
+A bad document is refused with every reason, before anything is planned:
+an unknown expression, a reference to a resource that is not declared, an
+ID used twice, a bad name.
+
+The document is everything the engine receives from a program, besides a
+way to call it back for a `$call` or a `$secret`. In Rust those are
+function calls. For another language they will be messages.
 
 ### The compile-time guarantees
 
-| Guarantee | Today | In the model |
-| --- | --- | --- |
-| Ungranted operation | Compile error | Compile error |
-| Function without a handler | Compile error | Compile error |
-| Secret printed or passed as a plain prop | Compile error | Compile error |
-| Client used while planning | Impossible | Impossible |
-| Capability on a host that cannot hold it | Compile error | Compile error |
-| Missing provider | Compile error | Cannot happen for what the program declares |
-| Grant no code uses | Lint | Lint |
+| Guarantee | How |
+| --- | --- |
+| Ungranted operation | Compile error |
+| Function without a handler | Compile error |
+| Capability on a host that cannot hold it | Compile error |
+| Secret printed, serialized, or passed as a plain prop | Compile error |
+| Secret read by a provider while it plans, observes or deletes | Compile error. It is handed secrets only in `apply` |
+| Wiring read as another type than it was written | Compile error. One associated type, both sides |
+| Client used while planning | Cannot happen. No value of the struct exists |
+| Missing provider | Cannot happen for what the program declares |
+| Resource type missing from its provider's list | Compile error |
+| Grant no code uses | Lint |
 
-On the provider row. A resource type names its provider, and depending on
-the crate links it. So the plan is to build a provider from the environment
-the first time one of its resources is declared, and let a program replace
-it with `stack.provide(...)`. Then there is nothing to hand over and nothing
-to forget, and the five concepts in problem 3 go away. One case remains: a
-type that only state knows, because the program stopped depending on its
-crate. The engine checks for that before any write and names the crate to
-add back.
+On the provider row. One case remains: a type that only state knows,
+because nothing in the program declares it any more and the program never
+handed its provider over. The engine checks for that before any write and
+names the package the type came from. A program that still declares any
+resource of that provider is fine, because the provider lists every type
+it manages.
 
 ### Closures
 
-In Rust a closure runs in the process that holds the engine, as today.
-There is no boundary to cross. For another language the engine asks the
-program for a closure's value, and that needs rules: the same process and
-the same run, a pure function, and state that stores the value, never the
-closure. Those rules are untested and belong to the first step that adds a
-second language.
+In Rust a closure runs in the process that holds the engine. There is no
+boundary to cross. The document refers to it by number, and the number
+means something only within one run. State stores the value a closure
+returned, never the closure. What is made from a secret is a secret.
 
-### An engine better than Alchemy's
+For another language the engine will ask the program over a wire, and that
+needs rules: the same process and the same run, and a pure function. Those
+rules remain untested across a process boundary.
 
-1. **The plan is a promise.** A value that will only exist after the apply
-   is marked unknown and shown as such. The provider says what an update
-   changes. Approval covers the actions shown. If an unknown value turns
-   out to need more, for example an update that must become a replacement,
-   the engine stops before that resource and asks again. The ignored test
-   `the_deploy_does_what_the_plan_said` becomes a permanent one.
-2. **The plan shows permissions in words.** Grants are data in the
-   document, so a change reads "Api may now write Notes".
-3. **The lifecycle is a state machine.** Every transition is data, recorded
-   before its effect. The simulation runs it at every crash point for every
-   provider shape.
-4. **Observing is required.** A provider can always find a resource from
-   its identity. Deleting and adopting never depend on attributes a crash
-   can lose.
-5. **Errors have kinds.** Not found, conflict, not ready yet, invalid. The
-   engine retries by kind. No provider searches a message.
+### The engine
+
+1. **The plan is a promise.** A provider says what a resource's attributes
+   will be, as far as it can. A value nobody can know is marked unknown and
+   shown as such, and a resource that depends on one is planned as "may
+   update". A deploy made from a plan does what the plan decided wherever
+   the inputs turn out to be the ones it was made for. Where they are not,
+   it decides again, and if that needs more than was shown, it stops before
+   that resource and asks. A plan is not applied to state it was not made
+   for.
+2. **The plan shows permissions in words.** "may read Notes", "may no
+   longer write to Notes".
+3. **The lifecycle is a state machine.** Every step is data, checked for
+   being a legal step, and saved before it is taken.
+4. **Observing is required.** A provider finds a resource from its identity
+   and props. The engine checks ownership when planning a known target and
+   again before a create or replacement. A late name is checked once it
+   resolves, before the old object can be deleted. A provider with explicit
+   names implements `physical_key` so rollback can reactivate an old object.
+5. **Errors have kinds.** Not found, conflict, not ready, invalid. The
+   engine retries what is not ready and treats a missing thing as deleted.
 6. **A lock and a limit.** One deploy per stage at a time, and a bound on
    concurrent calls.
-7. **Secrets.** Fingerprints in state exist. Encrypted state for secrets a
-   provider generates does not.
+7. **Time and randomness are passed in.** That is what lets the simulation
+   run thousands of deploys in a second with the same instance IDs every
+   time.
+8. **Secrets.** State fingerprints supplied inputs and stack outputs.
+   Missing secrets are reported together before apply. Generated private
+   attributes use a separate authenticated record per generation. The
+   [state key](../crates/spelter-engine/src/encrypted.rs) stays outside the store.
 
-### What gets deleted
+One place a provider still reads a message: AWS reports a role that Lambda
+cannot assume yet with the same code as every invalid parameter. The Lambda
+provider tells them apart by the wording, in one place, and reports "not
+ready". Everything else goes by the code.
+
+### What was deleted
 
 `Scope<P>`, `Has`, `ProviderSet`, `provider_set!`, `providers!`,
-`Declaration`, `Hooks`, `PlanHook`, `RuntimeHook`, `Captured`,
-`plan_bindings`, `connect_bindings`, `Input`'s panicking deref, the sealed
-variant of `Secret` in what a program handles, the thread-local capture,
-the split between `Function<B>` and `FunctionResource`, the environment
-variable names inside every capability, and the engine inside the function
-binary.
+`Declaration<P>`, `Hooks`, `PlanHook`, `RuntimeHook`, `Captured`,
+`plan_bindings`, `connect_bindings`, `Attach`, `Connect`, `Input`'s
+panicking deref, the sealed variant of `Secret`, `Secret`'s `Serialize`,
+the thread-local capture, the magic keys, the split between `Function<B>`
+and `FunctionResource`, `FunctionBinding`, the environment variable names
+inside every capability, `Reconcile`, `Diff`, `Read`, the provider's retry
+helper, and the engine inside the function binary.
+
+## Recovering a deployment
+
+[Renames](../crates/spelter-engine/src/rename.rs) project the new rows and
+dependency edges together. The local store journals the projected rows before
+installing them. A generation remembers the ID that produced its physical
+name and whether it used the local provider. A binding cycle can start once
+every peer has a reserved stable attribute. The planner repeats the group
+when a replacement changes an identity. It checks every target again at
+apply time and saves the group's reservations together before the first
+provider write. [Cycle tests](../crates/spelter-engine/tests/cycles.rs)
+exercise both replacement orders and a competing owner.
+
+The [drift command](../crates/spelter-engine/src/drift.rs) reads the deployed
+rows without invoking the stack program. A direct reference records its
+source path and the input it supplied. Computed inputs need the program
+if the source changes. A repair takes the stage lock and repeats the
+ownership check. It marks affected consumers pending before confirming
+a changed address. A later repair cannot replay a stale input if execution
+stops between those writes. For a group of circular bindings, repair checks
+the recorded reference paths against each provider's stable attributes.
+Stack outputs stay at their last deployed values.
+
+The [PostgreSQL store](../crates/spelter-postgres/src/lib.rs) holds an
+advisory lock on a dedicated session per active stage and uses transactions
+for restores and renames. The [shared store test](../crates/spelter-postgres/tests/shared.rs)
+uses two separate connections. A [migration](../crates/spelter/src/stack/deploy.rs)
+holds locks on the source and destination, reads the installed snapshot
+back and checks equality before clearing the source. These are separate
+writes. If the process stops between them, the exact same snapshot is
+accepted again. A conflicting snapshot is refused. The source must
+support clearing the stage before copying starts. The file store checks
+every row before publishing its recovery record.
+
+The engine checks a dev session's local-only constraint against the
+locked rows, including generations awaiting cleanup. A deployment returns
+the declared types alongside the resolved attributes.
+`Deployment::resources_of::<R>()` reads instances from that snapshot.
+Local handlers and their event sources use those same identities even if
+a later deployment has already changed the state store.
 
 ## Order of work
 
-Each step ends in a check that can fail.
+These are the original milestones. The [current plan](parity.md) prioritises
+Rust behaviour against Alchemy before a second language SDK.
 
-| # | Step | Check |
-| --- | --- | --- |
-| 0 | Commit what exists as a baseline, on a branch | `git log` shows it |
-| 1 | The document as types, replacing the magic keys. The engine takes a document and a way to call the program back | Every existing test passes through it; a bad document is rejected with a reason |
-| 2 | The engine: state machine, plan as a promise, error kinds, lock | The simulation passes with no ignored test |
-| 3 | The primitives: one way to declare, honest prop types, a capability defined once, providers built from the environment | The property tests above pass unchanged; the notes example loses its plumbing |
-| 4 | The function build leaves the deployer out. Providers move to lean clients | The function binary links no control-plane SDK, and its size is measured against 23.9 MB. Build from nothing is measured against 41 s, a rebuild against 1.7 s |
-| 5 | The local loop: one command starts the emulator, deploys into it and serves the functions; one flag points the same tests at a deployed stage | The notes tests pass both ways from a clean checkout |
-| 6 | A Go SDK for one bucket, one function, one capability, with the engine packaged inside it | The Go and Rust programs emit the same document and both deploy to the emulator; the closure rules pass through the real boundary |
-| 7 | Encrypted state for generated secrets | A provider that returns a secret deploys, and state does not contain it |
+| # | Step | Check | State |
+| --- | --- | --- | --- |
+| 0 | Commit what exists as a baseline, on a branch | `git log` shows it | Done |
+| 1 | The document as types, replacing the magic keys. The engine takes a document and a way to call the program back | Every test passes through it; a bad document is rejected with a reason | Done |
+| 2 | The engine: state machine, plan as a promise, error kinds, lock | The simulation passes with no ignored test | Done |
+| 3 | The primitives: one way to declare, honest prop types, a capability defined once, providers built from the environment | The property tests pass; the notes example loses its plumbing | Done. The tests were rewritten to the new shapes, so "unchanged" did not hold |
+| 4 | The function build leaves the deployer out. Providers move to lean clients | The function binary links no control-plane SDK, and its size is measured | Half done. 17.0 MB against 23.9 MB, no IAM or Lambda client. STS is still in it through the credentials crate, and providers still use whole SDKs |
+| 5 | Start an emulator, deploy and serve a function. Point the same checks at a deployed stage | The same tests pass locally and in a deployed stage | The Rust [dev service](../crates/spelter-aws/src/emulator.rs), watcher and [HTTP checks](../scripts/notes-check) work locally. Live stage pending |
+| 6 | A Go SDK for one bucket, one function, one capability, with the engine packaged inside it | The Go and Rust programs emit the same document and both deploy to the emulator; the closure rules pass through the real boundary | Deferred |
+| 7 | Encrypted state for generated secrets | Copied state restores the secret with the correct key and rejects tampering | [Tested](../crates/spelter/tests/encrypted.rs) |
 
-Step 6 is the first real test that other languages cost nothing. The
-prototype only shows it is plausible.
+Also not done: a deploy to a real AWS account, and CI.
 
 ## Open questions
 
-1. **Declaring a resource as a type in Rust.** A trait impl is eight lines
-   and plain Rust. A macro is three and is custom syntax. I lean towards the
-   trait, with a derive for the case with no props.
-2. **Providers from the environment.** It removes a whole layer of types.
-   The cost is that configuration becomes implicit unless a program
-   overrides it.
+1. **How the plan handles a function's code.** A plan should not wait for a
+   cross-build. Hashing the sources for the plan and building at apply would
+   make the plan instant. It needs a kind of value the engine fills in only
+   when applying.
+2. **Lean clients.** Write the handful of operations each resource type
+   needs by hand, or generate them from the service models. The second is
+   the flywheel Alchemy describes and is a project of its own.
 3. **How the engine reaches another language.** A binary the SDK starts, or
    WebAssembly the SDK loads. Try both in step 6.
-4. **How the plan handles a function's code.** A plan should not wait for a
-   cross-build. Hashing the sources for the plan and building at apply would
-   make it instant.
+4. **The typed forecast.** A provider says what an attribute will be with
+   `.know(|bucket| &bucket.name, &name)`. It is typed and reuses the handle's
+   fields, and it is unusual. A generated struct of optional fields is the
+   plainer alternative.
 5. **Nothing to register.** spelter could discover functions and resources
    from attributes, so a small app has no stack program at all. I would keep
    the explicit program until an example shows the need.
+
+Answered since the first draft: a resource is declared as a type with one
+trait and a three-line macro for the common case; providers are built from
+the environment with `Default`, and the cost is one checked list per
+provider.

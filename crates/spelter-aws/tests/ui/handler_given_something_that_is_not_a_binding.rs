@@ -2,7 +2,7 @@
 //! what the function may touch, so it cannot be declared.
 
 use spelter::prelude::*;
-use spelter_aws::{Aws, lambda};
+use spelter_aws::lambda;
 
 struct Settings {
     greeting: String,
@@ -13,10 +13,8 @@ async fn serve(settings: &Settings, _request: lambda::Request) -> Result<String,
 }
 
 fn main() {
-    let _ = Stack::new("app")
-        .providers(Aws::from_env())
-        .program(|cx| async move {
-            cx.add(lambda::Function::new("Api").http(serve));
-            Ok(())
-        });
+    let _ = Stack::new("app").program(|cx| async move {
+        cx.add(lambda::Function::new("Api").http(serve));
+        Ok(())
+    });
 }

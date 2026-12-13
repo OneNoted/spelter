@@ -1,0 +1,352 @@
+//! Shared PostgreSQL state. Every active stage gets its own database session.
+//! An advisory lock held on that session protects its writes. Losing the
+//! connection releases the lock and prevents further writes from that run.
+//!
+//! Use a database with direct connections or session pooling. Transaction
+//! pooling cannot keep a session lock across provider calls.
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use spelter_core::{BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_postgres::{Client, Socket, tls::MakeTlsConnect, types::Json};
+pub use tokio_postgres::{Config, NoTls};
+
+type Key = (String, String);
+type Session = Arc<AsyncMutex<Client>>;
+type Sessions = Arc<Mutex<BTreeMap<Key, Session>>>;
+type Connect = dyn Fn() -> BoxFuture<'static, Result<Client>> + Send + Sync;
+
+#[derive(Clone)]
+pub struct PostgresState {
+    connect: Arc<Connect>,
+    reader: Arc<Client>,
+    writers: Sessions,
+}
+
+struct Guard {
+    key: Key,
+    sessions: Sessions,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // Closing the dedicated session releases only this stage's lock.
+        self.sessions.lock().unwrap().remove(&self.key);
+    }
+}
+
+fn db(error: tokio_postgres::Error) -> Error {
+    let detail = error
+        .as_db_error()
+        .map(|e| e.message().to_owned())
+        .unwrap_or_else(|| error.to_string());
+    Error::msg(format!("PostgreSQL state: {detail}"))
+}
+
+// An empty ID cannot be a resource ID. It holds the stage's outputs.
+const WRITE: &str = "INSERT INTO spelter_state (stack,stage,id,payload) VALUES ($1,$2,$3,$4)
+    ON CONFLICT(stack,stage,id) DO UPDATE SET payload=EXCLUDED.payload";
+
+impl PostgresState {
+    /// Connect using the caller's TLS connector and create the table if
+    /// absent. Supply a fresh database connection per concurrent deploy.
+    pub async fn connect<T>(config: Config, tls: T) -> Result<Self>
+    where
+        T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
+        T::Stream: Send + 'static,
+        T::TlsConnect: Send,
+        <T::TlsConnect as tokio_postgres::tls::TlsConnect<Socket>>::Future: Send,
+    {
+        let connect: Arc<Connect> = Arc::new(move || {
+            let config = config.clone();
+            let tls = tls.clone();
+            Box::pin(async move {
+                let (client, connection) = config.connect(tls).await.map_err(db)?;
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                Ok(client)
+            })
+        });
+        let reader = connect().await?;
+        // Serialize first-use schema creation across processes.
+        reader
+            .batch_execute(
+                "BEGIN;
+            SELECT pg_advisory_xact_lock(1799712294,1);
+            CREATE TABLE IF NOT EXISTS spelter_state (
+                stack text NOT NULL, stage text NOT NULL, id text NOT NULL,
+                payload jsonb NOT NULL, PRIMARY KEY(stack,stage,id)
+            );
+            COMMIT;",
+            )
+            .await
+            .map_err(db)?;
+        Ok(Self {
+            connect,
+            reader: Arc::new(reader),
+            writers: Sessions::default(),
+        })
+    }
+
+    fn session(&self, stack: &str, stage: &str) -> Result<Session> {
+        self.writers
+            .lock()
+            .unwrap()
+            .get(&(stack.into(), stage.into()))
+            .cloned()
+            .ok_or_else(|| Error::conflict("a PostgreSQL write requires the stage lock"))
+    }
+
+    async fn install(
+        &self,
+        stack: &str,
+        stage: &str,
+        rows: &BTreeMap<String, Row>,
+        restore: Option<&StateArchive>,
+    ) -> Result<()> {
+        match restore {
+            Some(archive) => archive.check(stack, stage)?,
+            None => StateArchive::check_rows(rows)?,
+        }
+        let client = self.session(stack, stage)?;
+        let mut client = client.lock().await;
+        let tx = client.transaction().await.map_err(db)?;
+        if let Some(archive) = restore {
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM spelter_state WHERE stack=$1 AND stage=$2 LIMIT 1",
+                    &[&stack, &stage],
+                )
+                .await
+                .map_err(db)?
+                .is_some()
+            {
+                return Err(Error::conflict("the destination stage already has state"));
+            }
+            if let Some(outputs) = &archive.outputs {
+                tx.execute(WRITE, &[&stack, &stage, &"", &Json(outputs)])
+                    .await
+                    .map_err(db)?;
+            }
+        } else {
+            tx.execute(
+                "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id<>''",
+                &[&stack, &stage],
+            )
+            .await
+            .map_err(db)?;
+        }
+        let write = tx.prepare(WRITE).await.map_err(db)?;
+        for (id, row) in rows {
+            tx.execute(&write, &[&stack, &stage, &id, &Json(row)])
+                .await
+                .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)
+    }
+}
+
+impl StateStore for PostgresState {
+    fn prepare_clear<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> Result<BoxFuture<'a, Result<()>>> {
+        let client = self.session(stack, stage)?;
+        Ok(Box::pin(async move {
+            client
+                .lock()
+                .await
+                .execute(
+                    "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2",
+                    &[&stack, &stage],
+                )
+                .await
+                .map_err(db)?;
+            Ok(())
+        }))
+    }
+
+    fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
+        Box::pin(async move {
+            let client = (self.connect)().await?;
+            let locked: bool = client
+                .query_one(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                    &[&format!("spelter/{stack}/{stage}")],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            let key = (stack.to_owned(), stage.to_owned());
+            let mut sessions = self.writers.lock().unwrap();
+            if !locked || sessions.contains_key(&key) {
+                return Err(Error::conflict(format!(
+                    "another deploy holds {stack}/{stage}"
+                )));
+            }
+            sessions.insert(key.clone(), Arc::new(AsyncMutex::new(client)));
+            Ok(Lock::new(Guard {
+                key,
+                sessions: self.writers.clone(),
+            }))
+        })
+    }
+
+    fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
+        Box::pin(async move {
+            self.reader.query("SELECT payload FROM spelter_state WHERE stack=$1 AND stage=$2 AND id<>'' ORDER BY id",&[&stack,&stage])
+                .await.map_err(db)?.into_iter().map(|r|r.try_get::<_,Json<Row>>(0).map(|j|j.0).map_err(db)).collect()
+        })
+    }
+
+    fn put<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        row: &'a Row,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if let Some(reason) = spelter_core::invalid_id(&row.id) {
+                return Err(Error::invalid(reason));
+            }
+            self.session(stack, stage)?
+                .lock()
+                .await
+                .execute(WRITE, &[&stack, &stage, &row.id, &Json(row)])
+                .await
+                .map_err(db)?;
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if id.is_empty() {
+                return Err(Error::invalid("empty resource ID"));
+            }
+            self.session(stack, stage)?
+                .lock()
+                .await
+                .execute(
+                    "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id=$3",
+                    &[&stack, &stage, &id],
+                )
+                .await
+                .map_err(db)?;
+            Ok(())
+        })
+    }
+
+    fn replace_rows<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        rows: &'a BTreeMap<String, Row>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.install(stack, stage, rows, None))
+    }
+
+    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.install(&archive.stack, &archive.stage, &archive.rows, Some(archive)))
+    }
+
+    fn outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Sealed>>> {
+        Box::pin(async move {
+            self.reader
+                .query_opt(
+                    "SELECT payload FROM spelter_state WHERE stack=$1 AND stage=$2 AND id=''",
+                    &[&stack, &stage],
+                )
+                .await
+                .map_err(db)?
+                .map(|r| r.try_get::<_, Json<Sealed>>(0).map(|j| j.0).map_err(db))
+                .transpose()
+        })
+    }
+
+    fn put_outputs<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        outputs: Option<&'a Sealed>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let session = self.session(stack, stage)?;
+            let client = session.lock().await;
+            if let Some(outputs) = outputs {
+                client
+                    .execute(WRITE, &[&stack, &stage, &"", &Json(outputs)])
+                    .await
+                    .map_err(db)?;
+            } else {
+                client
+                    .execute(
+                        "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id=''",
+                        &[&stack, &stage],
+                    )
+                    .await
+                    .map_err(db)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move {
+            Ok(self
+                .reader
+                .query(
+                    "SELECT DISTINCT stage FROM spelter_state WHERE stack=$1 ORDER BY stage",
+                    &[&stack],
+                )
+                .await
+                .map_err(db)?
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect())
+        })
+    }
+}
+
+/// Linking this crate supplies a local Unix socket backend to the CLI.
+/// For network connections use `PostgresState::connect` with a TLS connector.
+#[cfg(all(unix, not(spelter_function)))]
+mod cli {
+    use super::*;
+    spelter::contribute!(spelter::Contribution {
+        name: "postgres",
+        commands: &[],
+        dev: None,
+        backends: &[spelter::StateBackend {
+            name: "postgres",
+            description: "PostgreSQL over a Unix socket in SPELTER_POSTGRES_SOCKET",
+            connect: || Box::pin(async {
+                let socket = spelter::lookup_secret("SPELTER_POSTGRES_SOCKET")?;
+                let socket = std::path::Path::new(socket.expose());
+                if !socket.is_absolute() {
+                    return Err(Error::invalid(
+                        "SPELTER_POSTGRES_SOCKET must be an absolute directory",
+                    ));
+                }
+                let mut config = Config::new();
+                config.host_path(socket).dbname(
+                    std::env::var("SPELTER_POSTGRES_DATABASE")
+                        .unwrap_or_else(|_| "postgres".to_string()),
+                );
+                Ok(Arc::new(PostgresState::connect(config, NoTls).await?) as Arc<dyn StateStore>)
+            }),
+        }],
+    });
+}

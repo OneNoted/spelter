@@ -1,0 +1,21 @@
+[package]
+name = "spelter-postgres"
+description = "Shared PostgreSQL state and stage locks for Spelter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spelter-core.workspace = true
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tokio = { version = "1.54.1", features = ["sync"] }
+
+[target.'cfg(all(unix, not(spelter_function)))'.dependencies]
+spelter.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(spelter_function)'] }
+
+[dev-dependencies]
+spelter.workspace = true
+tokio = { version = "1.54.1", features = ["rt", "macros"] }

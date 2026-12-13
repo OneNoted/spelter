@@ -1,8 +1,7 @@
 //! AWS for [spelter].
 //!
-//! [`Aws`] is the provider of everything here. Pass one to
-//! `Stack::providers`; without it, declaring an AWS resource does not
-//! compile.
+//! [`Aws`] is the provider of everything here. A stack builds one from the
+//! standard AWS configuration the first time an AWS resource is declared.
 //!
 //! Resources:
 //!
@@ -20,11 +19,18 @@
 //! ```ignore
 //! use std::process::ExitCode;
 //! use spelter::prelude::*;
-//! use spelter_aws::{Aws, lambda, s3};
+//! use spelter_aws::{lambda, s3};
 //!
-//! spelter::declare! {
-//!     /// Where notes are stored.
-//!     pub Notes: s3::Bucket = s3::Bucket::new("Notes");
+//! /// Where notes are stored.
+//! #[derive(Default)]
+//! pub struct Notes;
+//!
+//! impl Declare for Notes {
+//!     type Resource = s3::Bucket;
+//!
+//!     fn declare(self, _: &StackInfo) -> s3::Bucket {
+//!         s3::Bucket::new("Notes")
+//!     }
 //! }
 //!
 //! #[derive(Bindings)]
@@ -39,7 +45,6 @@
 //!
 //! fn main() -> ExitCode {
 //!     Stack::new("notes")
-//!         .providers(Aws::from_env())
 //!         .program(|cx| async move {
 //!             let api = cx.add(lambda::Function::new("Api").url(true).http(serve));
 //!             Ok(outputs! { url: api.url })
@@ -52,10 +57,13 @@
 //! `AWS_PROFILE`, `AWS_REGION`, SSO, and so on.
 
 mod aws;
+#[cfg(not(spelter_function))]
+pub mod emulator;
 pub mod iam;
 pub mod lambda;
 pub mod s3;
+pub mod sqs;
 
 pub use aws::Aws;
 
-spelter::provider_set!(Aws: s3::Bucket, lambda::FunctionResource);
+spelter::manages!(Aws: s3::Bucket, lambda::Function<()>, sqs::Queue, sqs::Subscription);

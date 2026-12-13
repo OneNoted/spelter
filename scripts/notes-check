@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Check an explicitly selected notes deployment with one new test note."""
+import argparse
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def check(url, token):
+    root = urllib.parse.urlsplit(url)
+    local = root.hostname in ("localhost", "127.0.0.1", "::1")
+    if not root.hostname or root.username or root.password or root.query or root.fragment:
+        raise SystemExit("Supply the base URL of a notes API.")
+    if not (root.scheme == "https" or (local and root.scheme == "http")):
+        raise SystemExit("Use HTTPS for a deployed stage.")
+    if not token:
+        raise SystemExit("Set NOTES_WRITE_TOKEN for the selected stage.")
+    endpoint = url.rstrip("/") + "/check-" + uuid.uuid4().hex
+    http = urllib.request.build_opener(NoRedirect)
+    payload = b"milk, tea and coffee\x00\xff"
+
+    def request(method, authorized=False):
+        headers = {"Authorization": "Bearer " + token} if authorized else {}
+        data = payload if method == "PUT" else None
+        if data is not None:
+            headers["Content-Type"] = "application/octet-stream"
+        req = urllib.request.Request(endpoint, data=data, headers=headers, method=method)
+        try:
+            with http.open(req, timeout=5) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, b""
+
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            status, _ = request("GET")
+        except OSError:
+            status = None
+        if status == 404:
+            break
+        if time.monotonic() >= deadline or (status is not None and status < 500):
+            raise SystemExit(f"Expected a new note to be absent, got {status}.")
+        time.sleep(0.25)
+    for authorized, expected in ((False, 401), (True, 200)):
+        status, _ = request("PUT", authorized)
+        if status != expected:
+            raise SystemExit(f"Expected HTTP {expected} for PUT, got {status}.")
+    if request("GET") != (200, payload):
+        raise SystemExit("The saved note did not match the authorized write.")
+    print("Verified missing note, rejected write, authorized write and readback.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url")
+    args = parser.parse_args()
+    check(args.url, os.environ.get("NOTES_WRITE_TOKEN"))

@@ -1,0 +1,75 @@
+//! What the engine needs from its surroundings: time and randomness.
+//!
+//! Both are passed in, so a test can run thousands of deploys without
+//! waiting and get the same instance IDs every time.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use spelter_core::{Error, Result};
+
+type Sleep = dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync;
+type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
+
+/// How the engine waits and where it gets random bytes.
+#[derive(Clone)]
+pub struct Runtime {
+    pub(crate) key: Option<Arc<ring::aead::LessSafeKey>>,
+    sleep: Arc<Sleep>,
+    entropy: Arc<Entropy>,
+}
+
+impl Runtime {
+    /// Wait with `sleep`, and take random bytes from the operating system.
+    pub fn new(sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
+        Runtime {
+            key: None,
+            sleep: Arc::new(sleep),
+            entropy: Arc::new(|bytes| {
+                getrandom::fill(bytes)
+                    .map_err(|error| Error::msg(format!("could not read random bytes: {error}")))
+            }),
+        }
+    }
+
+    /// Enable authenticated storage for generated secret attributes. Use
+    /// the same independent random key for every deploy of this state.
+    pub fn state_key(mut self, bytes: [u8; 32]) -> Self {
+        self.key = Some(Arc::new(crate::encrypted::key(bytes)));
+        self
+    }
+
+    /// Never wait. For tests, where a retry should happen at once.
+    pub fn instant() -> Self {
+        Runtime::new(|_| Box::pin(async {}))
+    }
+
+    /// Take random bytes from `entropy` instead of the operating system.
+    pub fn entropy(
+        mut self,
+        entropy: impl Fn(&mut [u8]) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.entropy = Arc::new(entropy);
+        self
+    }
+
+    pub(crate) async fn sleep(&self, duration: Duration) {
+        (self.sleep)(duration).await;
+    }
+
+    pub(crate) fn random(&self, bytes: &mut [u8]) -> Result<()> {
+        (self.entropy)(bytes)
+    }
+
+    /// Random bytes as lowercase hex.
+    pub(crate) fn random_hex(&self, length: usize) -> Result<String> {
+        let mut bytes = vec![0u8; length];
+        self.random(&mut bytes)?;
+        Ok(hex(&bytes))
+    }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

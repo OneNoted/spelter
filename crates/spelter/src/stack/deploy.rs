@@ -1,0 +1,417 @@
+//! Planning, deploying and destroying a stack.
+//!
+//! This is the deploying half of an [`App`]. A program built to run as a
+//! function does not have it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+use serde_json::Value as Json;
+use spelter_core::{Data, Document, Error, LocalState, Result, ResultExt, Row, Sealed, StateStore};
+use spelter_engine::{Action, ApproveAll, Approver, Engine, Plan, Reporter, Runtime, Silent};
+
+use super::{App, Options, Provide};
+use crate::collect::Collected;
+use crate::scope::{Phase, Scope};
+
+/// What an app needs to deploy, besides its program.
+pub(super) struct Deploy {
+    provide: Vec<Provide>,
+    state: Arc<dyn StateStore>,
+    runtime: Runtime,
+}
+
+impl Deploy {
+    pub(super) fn new(
+        provide: Vec<Provide>,
+        state: Option<Arc<dyn StateStore>>,
+        key: Option<crate::Secret<[u8; 32]>>,
+    ) -> Self {
+        let mut runtime = Runtime::new(|duration| Box::pin(tokio::time::sleep(duration)));
+        if let Some(key) = key {
+            runtime = runtime.state_key(key.into_exposed());
+        }
+        Deploy {
+            provide,
+            state: state.unwrap_or_else(|| Arc::new(LocalState::from_env())),
+            runtime,
+        }
+    }
+}
+
+/// What a deploy or destroy did.
+#[derive(Clone, Debug)]
+pub struct Deployment {
+    /// The stage that was deployed.
+    pub stage: String,
+    /// The outputs the program returned, resolved. Secrets do not print.
+    pub outputs: Data,
+    /// The attributes of every declared resource, by ID.
+    pub resources: BTreeMap<String, Json>,
+    resource_types: BTreeMap<String, String>,
+    /// What was done to each resource, in the order it finished.
+    pub changes: Vec<(String, Action)>,
+}
+
+impl Deployment {
+    /// One stack output. Ask for a `Secret<T>` to read an output that is
+    /// one.
+    pub fn output<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
+        let value = self
+            .outputs
+            .get(name)
+            .ok_or_else(|| Error::msg(format!("the stack has no output named {name:?}")))?;
+        value
+            .clone()
+            .into_typed()
+            .with_context(|| format!("reading the stack output {name:?}"))
+    }
+
+    /// Read all instances of a resource type from this deployment, by logical ID.
+    pub fn resources_of<R: crate::Resource>(&self) -> Result<BTreeMap<&str, R::Attrs>> {
+        self.resource_types
+            .iter()
+            .filter(|(_, kind)| kind.as_str() == R::TYPE)
+            .map(|(id, _)| {
+                let value = self
+                    .resources
+                    .get(id)
+                    .ok_or_else(|| Error::msg(format!("missing deployed attributes for {id}")))?;
+                let attrs = serde_json::from_value(value.clone())
+                    .with_context(|| format!("reading deployed attributes for {id}"))?;
+                Ok((id.as_str(), attrs))
+            })
+            .collect()
+    }
+
+    /// What was done to one resource. `None` if it was not touched.
+    pub fn action(&self, id: &str) -> Option<Action> {
+        self.changes
+            .iter()
+            .find(|(name, _)| name == id)
+            .map(|(_, action)| *action)
+    }
+}
+
+impl From<spelter_engine::Deployment> for Deployment {
+    fn from(deployment: spelter_engine::Deployment) -> Self {
+        Deployment {
+            stage: deployment.stage,
+            outputs: deployment.outputs,
+            resources: deployment.resources,
+            resource_types: deployment.resource_types,
+            changes: deployment.changes,
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn use_backend(&mut self, store: Arc<dyn StateStore>) {
+        self.deploy.state = store;
+    }
+
+    /// Run a dev session with private state and a provider connected to its
+    /// local service. Reject explicit remote resources before any provider writes.
+    pub async fn deploy_dev<P: crate::Manages>(
+        &self,
+        stage: &str,
+        provider: P,
+        state: &dyn StateStore,
+    ) -> Result<Deployment> {
+        let options = Options {
+            local: true,
+            ..Options::stage(stage)
+        };
+        let stage = self.stage(&options)?;
+        let scope = self.configured_scope(&stage, &options);
+        scope.provide_local(provider);
+        let outputs = (self.program)(scope.clone()).await?;
+        let collected = scope.collect(outputs.0)?;
+        let mut engine = self.engine(&collected, &options, &Silent);
+        engine.state = state;
+        engine.options.local_only = true;
+        engine
+            .deploy(&collected.document, &ApproveAll)
+            .await
+            .map(Into::into)
+    }
+
+    /// List public attributes by linked resource type without evaluating
+    /// the program. Provider configuration on the stack takes precedence.
+    pub async fn list_kind(&self, kind: &str, options: &Options) -> Result<Vec<Json>> {
+        let scope = self.configured_scope(&self.stage(options)?, options);
+        scope.ensure_kind(kind, options.local)?;
+        scope
+            .collect(Vec::new())?
+            .providers
+            .list(kind, options.local)
+            .await
+    }
+
+    fn configured_scope(&self, stage: &str, options: &Options) -> Scope {
+        let scope = Scope::new(&self.name, stage, Phase::Plan, options.local);
+        for provide in &self.deploy.provide {
+            provide(&scope);
+        }
+        scope
+    }
+
+    async fn scope(&self, stage: &str, options: &Options) -> Result<Scope> {
+        let scope = self.configured_scope(stage, options);
+        let rows = self.deploy.state.list(&self.name, stage).await?;
+        scope.recover_providers(&rows)?;
+        Ok(scope)
+    }
+
+    pub(super) async fn collect(&self, stage: &str, options: &Options) -> Result<Collected> {
+        let scope = self.scope(stage, options).await?;
+        let outputs = (self.program)(scope.clone()).await?;
+        scope.collect(outputs.0)
+    }
+
+    pub(super) fn engine<'a>(
+        &'a self,
+        collected: &'a Collected,
+        options: &Options,
+        reporter: &'a dyn Reporter,
+    ) -> Engine<'a> {
+        Engine {
+            providers: &collected.providers,
+            state: &*self.deploy.state,
+            program: &collected.kept,
+            reporter,
+            runtime: &self.deploy.runtime,
+            options: spelter_engine::Options {
+                adopt: options.adopt,
+                force: options.force,
+                ..spelter_engine::Options::default()
+            },
+        }
+    }
+
+    /// The stack document: what the program declares, as data.
+    pub async fn document(&self, options: &Options) -> Result<Document> {
+        let stage = self.stage(options)?;
+        let scope = self.configured_scope(&stage, options);
+        let outputs = (self.program)(scope.clone()).await?;
+        Ok(scope.collect(outputs.0)?.document)
+    }
+
+    /// What a deploy would change.
+    pub async fn plan(&self, options: &Options) -> Result<Plan> {
+        let stage = self.stage(options)?;
+        let collected = self.collect(&stage, options).await?;
+        self.engine(&collected, options, &Silent)
+            .plan(&collected.document)
+            .await
+    }
+
+    /// Make the cloud match the program, without asking.
+    pub async fn deploy(&self, options: &Options) -> Result<Deployment> {
+        self.deploy_with(options, &Silent, &ApproveAll).await
+    }
+
+    /// [`App::deploy`], reporting progress as it goes and asking
+    /// `approver` before anything is changed.
+    pub async fn deploy_with(
+        &self,
+        options: &Options,
+        reporter: &dyn Reporter,
+        approver: &dyn Approver,
+    ) -> Result<Deployment> {
+        let stage = self.stage(options)?;
+        let collected = self.collect(&stage, options).await?;
+        self.engine(&collected, options, reporter)
+            .deploy(&collected.document, approver)
+            .await
+            .map(Into::into)
+    }
+
+    /// What a destroy would delete.
+    pub async fn plan_destroy(&self, options: &Options) -> Result<Plan> {
+        let stage = self.stage(options)?;
+        let collected = self.collect(&stage, options).await?;
+        self.engine(&collected, options, &Silent)
+            .plan(&Document::empty(&self.name, &stage))
+            .await
+    }
+
+    /// Delete every resource of the stage, dependents first. Resources
+    /// marked `retain` are forgotten and left in the cloud.
+    pub async fn destroy(&self, options: &Options) -> Result<Deployment> {
+        self.destroy_with(options, &Silent, &ApproveAll).await
+    }
+
+    /// [`App::destroy`], reporting progress as it goes and asking
+    /// `approver` before anything is deleted.
+    pub async fn destroy_with(
+        &self,
+        options: &Options,
+        reporter: &dyn Reporter,
+        approver: &dyn Approver,
+    ) -> Result<Deployment> {
+        let stage = self.stage(options)?;
+        // The program is run for its providers: they are what knows how to
+        // delete what state records.
+        let collected = self.collect(&stage, options).await?;
+        self.engine(&collected, options, reporter)
+            .destroy(&self.name, &stage, approver)
+            .await
+            .map(Into::into)
+    }
+
+    /// List the objects visible in this provider's account and region.
+    /// Includes objects outside this stack. Takes no ownership.
+    pub async fn list<R: crate::Resource>(&self, options: &Options) -> Result<Vec<R::Attrs>> {
+        let stage = self.stage(options)?;
+        let scope = self.configured_scope(&stage, options);
+        scope.ensure_provider::<R>();
+        let providers = scope.collect(Vec::new())?.providers;
+        providers
+            .list(R::TYPE, options.local)
+            .await?
+            .into_iter()
+            .map(|v| serde_json::from_value(v).map_err(Into::into))
+            .collect()
+    }
+
+    /// Compare live objects to recorded attributes without running the stack program.
+    pub async fn drift(&self, options: &Options) -> Result<crate::DriftReport> {
+        let stage = self.stage(options)?;
+        let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
+        self.engine(&collected, options, &Silent)
+            .drift(&self.name, &stage)
+            .await
+    }
+
+    /// Restore the last deployed inputs, keeping the recorded stack outputs.
+    pub async fn repair(&self, options: &Options) -> Result<crate::DriftReport> {
+        let stage = self.stage(options)?;
+        let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
+        self.engine(&collected, options, &Silent)
+            .repair(&self.name, &stage)
+            .await
+    }
+
+    async fn snapshot(&self, store: &dyn StateStore, stage: &str) -> Result<crate::StateArchive> {
+        Ok(crate::StateArchive {
+            rows: Row::index(store.list(&self.name, stage).await?)?,
+            outputs: store.outputs(&self.name, stage).await?,
+            ..crate::StateArchive::empty(&self.name, stage)
+        })
+    }
+
+    /// Export a consistent stage snapshot. This does not evaluate the program.
+    pub async fn export_state(&self, options: &Options) -> Result<crate::StateArchive> {
+        let stage = self.stage(options)?;
+        let state = &self.deploy.state;
+        let _lock = state.lock(&self.name, &stage).await?;
+        self.snapshot(state.as_ref(), &stage).await
+    }
+
+    async fn install(&self, store: &dyn StateStore, archive: &crate::StateArchive) -> Result<()> {
+        self.deploy.runtime.verify_archive(archive)?;
+        let current = self.snapshot(store, &archive.stage).await?;
+        if &current == archive {
+            return Ok(());
+        }
+        if !current.is_empty() {
+            return Err(Error::conflict("the destination stage already has state"));
+        }
+        store.restore(archive).await?;
+        if &self.snapshot(store, &archive.stage).await? != archive {
+            return Err(Error::conflict(
+                "the restored stage does not match the source",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Import a trusted snapshot into an empty stage. Never replace different state.
+    pub async fn import_state(
+        &self,
+        options: &Options,
+        archive: &crate::StateArchive,
+    ) -> Result<()> {
+        let stage = self.stage(options)?;
+        archive.check(&self.name, &stage)?;
+        let state = &self.deploy.state;
+        let _lock = state.lock(&self.name, &stage).await?;
+        self.install(state.as_ref(), archive).await
+    }
+
+    /// Transfer the selected stage to another store without running any providers.
+    /// Both stages are locked. If interrupted after copying, repeat the same
+    /// transfer before resuming deployments. A different destination is refused.
+    pub async fn migrate_state(
+        &self,
+        options: &Options,
+        destination: &dyn StateStore,
+    ) -> Result<()> {
+        let stage = self.stage(options)?;
+        let source = self.deploy.state.as_ref();
+        let _source = source.lock(&self.name, &stage).await?;
+        let _destination = destination.lock(&self.name, &stage).await?;
+        let archive = self.snapshot(source, &stage).await?;
+        if archive.is_empty() {
+            return Ok(());
+        }
+        archive.check(&self.name, &stage)?;
+        let clear = source.prepare_clear(&self.name, &stage)?;
+        self.install(destination, &archive).await?;
+        clear.await
+            .context("the destination was verified but the source could not be cleared. Retry the migration before deploying")
+    }
+
+    /// Forget a resource without touching its cloud object or stack outputs.
+    /// Refuse to strand active consumers or pending cleanup.
+    pub async fn forget_state(&self, options: &Options, id: &str) -> Result<()> {
+        if let Some(reason) = spelter_core::invalid_id(id) {
+            return Err(Error::invalid(reason));
+        }
+        let stage = self.stage(options)?;
+        let state = &self.deploy.state;
+        let _lock = state.lock(&self.name, &stage).await?;
+        let rows = state.list(&self.name, &stage).await?;
+        let Some(row) = rows.iter().find(|row| row.id == id) else {
+            return Ok(());
+        };
+        if row.protect || row.status != spelter_core::Status::Live || !row.retired.is_empty() {
+            return Err(Error::conflict(format!(
+                "cannot forget protected or unfinished resource {id}"
+            )));
+        }
+        for other in &rows {
+            let uses = |deps: &[String]| deps.iter().any(|dep| dep == id);
+            if other.id != id
+                && (uses(&other.current.upstream)
+                    || other.retired.iter().any(|g| uses(&g.upstream)))
+            {
+                return Err(Error::conflict(format!(
+                    "{} still depends on {id}",
+                    other.id
+                )));
+            }
+        }
+        state.remove(&self.name, &stage, id).await
+    }
+
+    /// The state rows of a stage.
+    pub async fn resources(&self, options: &Options) -> Result<Vec<Row>> {
+        let stage = self.stage(options)?;
+        self.deploy.state.list(&self.name, &stage).await
+    }
+
+    /// The outputs recorded by the last deploy of a stage. Secret outputs
+    /// are sealed: the record holds a fingerprint, not the value.
+    pub async fn outputs(&self, options: &Options) -> Result<Option<Sealed>> {
+        let stage = self.stage(options)?;
+        self.deploy.state.outputs(&self.name, &stage).await
+    }
+
+    /// The stages of this stack that have state.
+    pub async fn stages(&self) -> Result<Vec<String>> {
+        self.deploy.state.stages(&self.name).await
+    }
+}

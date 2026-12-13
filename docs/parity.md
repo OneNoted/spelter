@@ -1,0 +1,214 @@
+# Alchemy parity in Rust
+
+The target is the behaviour of [Alchemy 2.0.0-beta.88 at 7a86ccea][baseline].
+Start with a user program and compare what gets declared, the plan, the
+provider calls, the resulting state and the next deploy. Repeat with a
+failure between writes. Use Rust traits, structs, handles and async functions
+to express those behaviours. Keep the document and provider interfaces open
+to change until the corresponding examples work.
+
+This is a working checklist. A checked box covers the scenario described.
+A provider name alone says little about which operations and options work.
+
+## First checks
+
+- [x] [Ownership before replacement][replacement]. Check a known target
+  while planning and again before applying. For a name resolved during
+  deploy, check it before touching the old object. Cover both replacement
+  orders, a name taken since planning, and a failed adoption. Check every
+  target in a binding cycle before writing the first peer.
+- [x] [Adoption overrides][adopt]. An owned object can be recovered. An
+  unowned one requires permission. A resource's explicit choice overrides
+  the scope, which overrides the deploy flag. Preserve the difference
+  between omitted and false in a round trip through the document.
+- [x] [Removal policies][policy] and [protection][protect]. Persist changes
+  even on a no-op. Refuse deletion, destroy and replacement while protected.
+  A failed update cannot lift protection. Finishing cleanup of an older
+  generation can proceed while the current one is protected.
+- [x] [Namespaced bindings][namespaces]. Instantiate the notes application
+  twice. Each API reads and writes its own bucket. Bind both to an explicit
+  handle and verify that another sibling still gets its own bucket.
+- [x] **Spelter recovery check.** Deploy A, attempt B, then request A again.
+  Keep A's original identity, remove B if owned, and get an empty next plan.
+  Exercise failure both before B exists and after B has been created.
+- [x] **Spelter declaration rule.** Refuse duplicate declarations with
+  conflicting removal or adoption policies. This is a local safety decision.
+  Accept identical declarations in either order.
+
+The tests live in [engine lifecycle](../crates/spelter-engine/tests/lifecycle.rs),
+[crash simulation](../crates/spelter-engine/tests/simulation.rs),
+[stack](../crates/spelter/tests/stack.rs),
+[functions](../crates/spelter/tests/functions.rs) and
+[notes scopes](../examples/notes/tests/scopes.rs). Run these without a cloud account.
+
+```sh
+cargo test --locked -p spelter-engine --test lifecycle
+cargo test --locked -p spelter-engine --test simulation -- --nocapture
+cargo test --locked -p spelter --test stack --test functions
+cargo test --locked -p notes --test scopes
+```
+
+These checks use Rust providers and local state. The notes scope tests
+inspect the real S3 grants without provisioning AWS. The simulation tests
+recovery from durable writes in a model. It cannot prove how quickly
+a cloud reports a write or whether IAM accepts a policy.
+
+## Implementation checks
+
+### 1. Resource model
+
+- [x] **[Rename][rename].** Move a resource, keep its physical identity and
+  update every consumer. Reuse its old ID for a different object in the same
+  deploy. Test chains, conflicts, protected resources and interrupted moves.
+- [x] **[References](https://alchemy.run/infrastructure-as-code/references/) and
+  [outputs](https://alchemy.run/infrastructure-as-code/outputs/).** Consume
+  typed outputs across stages and stacks. Read an external object. Destroy
+  the consumer and leave the owner untouched.
+- [x] **[Actions][actions].** Run a migration at apply time, persist its
+  result, skip it on identical inputs, and rerun it on change. Its dependents
+  must wait and must stop on failure. Extend this to builds and commands.
+- [x] **[Circular bindings][cycles].** Reserve stable identities where the
+  provider supports it, wire the peers, then reconcile. Interrupt and resume.
+  Refuse unsatisfiable cycles before mutation. The supported cycles use
+  bindings with stable attributes and inputs known at plan time. Replace
+  one peer in either order, recover its reserved identity after failure
+  and rewire the other peer. When both peers change, hold back the
+  downstream consumer until the whole cycle recovers.
+- [x] **[Provider contract][providers].** Type aliases, version upgrades,
+  stable attributes and local overrides. Linked default providers can clean
+  up the last declaration. Explicitly configured providers still need their
+  configuration. Reject downgrades.
+- [x] List managed and unmanaged objects through `App::list`. Verify queue
+  enumeration with the AWS emulator. Pass protection through to provider
+  planning and apply so a provider can reject a destructive in-place update.
+- [x] **[Provider contributions][contributions].** Discover linked CLI
+  commands, resource types and state stores. Open only the selected store.
+  Enumerate buckets, queues, functions and event source mappings without
+  evaluating the stack. Verify the AWS account through a provider command.
+- [ ] Cover authentication contributions, combining multiple dev services
+  in one session and resource-specific searches.
+- [x] **[Drift](https://alchemy.run/cli/drift/).** Detect missing, modified,
+  foreign and interrupted resources. Repair from recorded inputs without
+  evaluating the program or refreshing outputs. Rewire direct references
+  after recreation even if the consumer still exists. Skip actions and
+  private generators. A fingerprinted secret, a changed input to a closure
+  or an interrupted repair requires a deploy.
+- [x] **[State](https://alchemy.run/state-store/).** Bootstrap a PostgreSQL
+  store, exclude a second writer, deploy to another stage and roll back a
+  failed migration. Move the same stage between stores via a trusted archive.
+  Restore encrypted generated attributes with the right key. Reject a
+  missing key, wrong key and damaged ciphertext.
+- [x] Keep scoped IDs distinct across restart, transfer and removal. Reject
+  invalid rows before journalling. Refuse an unsupported move before
+  copying and reject a restore over different state. Ignore unfinished
+  temporary files when listing stages.
+- [x] Recover one missing peer or a whole stable binding cycle from state.
+  Repair changes to Lambda memory, timeout and environment, SQS visibility,
+  subscription batch size and the local Worker configuration.
+- [ ] Test drift across the remaining provider fields and support cycles
+  whose inputs depend on values first produced during apply.
+
+See [renames](../crates/spelter-engine/tests/rename.rs),
+[references](../crates/spelter/tests/references.rs),
+[actions and builds](../crates/spelter/tests/actions.rs),
+[cycles](../crates/spelter-engine/tests/cycles.rs),
+[provider changes](../crates/spelter/tests/providers.rs),
+[contributions](../crates/spelter/src/contributions.rs),
+[drift](../crates/spelter/tests/drift.rs), [archives](../crates/spelter/tests/archive.rs),
+[encrypted attributes](../crates/spelter/tests/encrypted.rs) and
+[shared state](../crates/spelter-postgres/tests/shared.rs).
+
+```sh
+cargo test --locked -p spelter-engine --test rename --test cycles
+cargo test --locked -p spelter --test references --test actions --test providers --test drift
+cargo test --locked -p spelter --test archive --test encrypted
+scripts/check postgres
+```
+
+### 2. Prove a whole AWS application
+
+- [x] **[Local development](https://alchemy.run/environments/local-development/).**
+  [Start the notes API](../scripts/aws-local) with a loopback emulator,
+  wait for readiness and restart on Rust source changes. Check an unauthorized
+  and authorized write and read the note after restarting.
+- [x] The [AWS dev service](../crates/spelter-aws/src/emulator.rs) starts
+  and stops a private emulator. With `dev -- COMMAND`, pass SDK settings,
+  the stage and a private state directory to tests or other commands.
+  With `dev Api`, serve a named Rust function through the
+  [local HTTP bridge](../crates/spelter-aws/src/lambda/testing/http.rs).
+  Run the [same HTTP checks](../scripts/notes-check) on an isolated local
+  stage with `scripts/aws-local --stage preview_42 --check`.
+- [x] [Serve a stack](../crates/spelter-aws/src/lambda/testing/session.rs)
+  with one Rust process per function. Route synchronous [Lambda calls][invoke]
+  by ARN. Forward binary HTTP requests and responses. Report readiness,
+  init errors, timeouts and tagged logs. Check for remote resources while
+  holding the stage lock. Use the same deployment for handler discovery.
+- [ ] Verify those HTTP checks on a deployed stage.
+- [x] Mix local and remote resources, switch providers and remember each
+  generation's provider through failed replacement and cleanup.
+- [x] **[Bindings](https://alchemy.run/infrastructure-as-effects/binding/) and
+  [runtime](https://alchemy.run/infrastructure-as-effects/runtime/).**
+  [Jobs](../examples/jobs/tests/queue.rs) creates a queue, three functions
+  and an event source mapping. Check the [publisher grant](../examples/jobs/tests/calls.rs).
+  Send jobs from the HTTP handler through the publisher to SQS. A local
+  poller invokes the consumer and acknowledges successful receipts.
+  Match message IDs with handler logs, verify the failed job's second
+  attempt and check visible and in-flight counts. Separately send a mixed
+  batch and verify [partial batch responses][batches].
+- [ ] Verify actual SQS delivery and retries on AWS. Exercise service
+  substitution, deploy-time clients, traced calls between functions,
+  additional sources, sinks and RPC.
+- [x] [AWS emulator](../examples/notes/tests/emulator.rs). Exercise the
+  notes runtime and secret rotation. Enable S3 versioning, repair a suspended
+  bucket and delete all versions and delete markers when force destroy is set.
+- [ ] **[AWS](https://alchemy.run/aws/).** Verify least privilege, role
+  propagation and secret rotation on AWS. Expand S3 and Lambda options,
+  including notifications, aliases and networking. Track IAM,
+  messaging, storage, compute, networking, DNS and observability separately.
+- [x] **[CLI](https://alchemy.run/cli/).** [Exercise](../examples/files/tests/cli.rs)
+  the `live_$USER` default, stage overrides, `--env-file`, JSON plans and
+  drift, exit codes, repair, state export and import. Select an existing
+  AWS profile. Forget an unprotected leaf in state. Migrate a stage
+  between local files and PostgreSQL and verify the copy before removal.
+- [x] **[Test harness](https://alchemy.run/testing/test-harness/).**
+  [Reuse a shared test stage](../crates/spelter/tests/testing.rs) and run
+  isolated copies concurrently. Check teardown after failure and panic.
+  Support local defaults with explicit remote overrides. Use `dev_$USER`
+  for `--local` and `test_$USER` for the harness.
+- [ ] Add profile creation and login, external secret services, remote
+  log streaming and hosted CI previews.
+
+Run `scripts/check aws` with AWS Emulator installed. See the
+[local setup](../README.md#try-it) for prerequisites.
+
+### 3. Repeat on Cloudflare, then expand coverage
+
+- [x] Run [two Rust Workers](../examples/edge) with Wrangler. Verify a
+  service call, KV persistence, a queue receipt and an unchanged second
+  plan with `scripts/edge-local --test`. Repair a modified configuration
+  and a deleted one. The provider manages local
+  configuration. Wrangler supplies the KV and queue bindings.
+- [ ] Provision remote Workers, namespaces and queues. Check permissions,
+  real service calls and cleanup against Cloudflare.
+- [x] Index the 48 pinned [packages][packages] by direct declarations,
+  exports and test files. See the [reproducible inventory](provider-inventory.md).
+- [ ] Review indirect factories and map individual operations, bindings
+  and tests to Rust. Cover other clouds, websites, containers, Kubernetes,
+  databases, GitHub, SaaS and workload identity. Track [Domain](https://alchemy.run/domain/),
+  [AI](https://alchemy.run/ai/), [Cluster](https://alchemy.run/cluster/),
+  durable actors and workflows as separate public APIs.
+
+[baseline]: https://github.com/alchemy-run/alchemy/tree/7a86cceafbaecf9837326e7d4c06f10772e851fc
+[replacement]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/test/apply.test.ts#L10712-L10859
+[adopt]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/src/AdoptPolicy.ts#L6-L33
+[policy]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/src/RemovalPolicy.ts
+[protect]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/test/apply.test.ts#L3371-L3594
+[namespaces]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/test/apply.test.ts#L882-L908
+[rename]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/test/apply.test.ts#L8486-L8622
+[actions]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/test/apply.test.ts#L196-L260
+[cycles]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/test/apply.test.ts#L2242-L2310
+[providers]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/src/Provider.ts
+[contributions]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/src/Contributions.ts
+[packages]: https://github.com/alchemy-run/alchemy/tree/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages
+[invoke]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/aws/src/Lambda/InvokeFunctionHttp.ts
+[batches]: https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html

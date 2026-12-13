@@ -1,13 +1,11 @@
 //! A function that was never given a handler.
 
 use spelter::prelude::*;
-use spelter_aws::{Aws, lambda};
+use spelter_aws::lambda;
 
 fn main() {
-    let _ = Stack::new("app")
-        .providers(Aws::from_env())
-        .program(|cx| async move {
-            cx.add(lambda::Function::new("Api").url(true));
-            Ok(())
-        });
+    let _ = Stack::new("app").program(|cx| async move {
+        cx.add(lambda::Function::new("Api").url(true));
+        Ok(())
+    });
 }

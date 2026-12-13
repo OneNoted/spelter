@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Check Spelter with private local services. Select a suite to run it alone."""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*command, env=None):
+    print("+", *command, flush=True)
+    subprocess.run(command, cwd=ROOT, env=env, check=True)
+
+
+def core():
+    run("cargo", "fmt", "--all", "--", "--check")
+    run("cargo", "clippy", "--locked", "--workspace", "--all-features", "--all-targets", "--", "-D", "warnings")
+    run("cargo", "test", "--locked", "--workspace", "--all-features")
+    runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function")
+    for package in ("notes", "jobs"):
+        run("cargo", "check", "--locked", "-p", package, "--bin", package, env=runtime)
+        tree = subprocess.check_output(
+            ["cargo", "tree", "--locked", "-p", package, "--edges", "normal", "--prefix", "none"],
+            cwd=ROOT, env=runtime, text=True,
+        )
+        crates = {line.split()[0] for line in tree.splitlines() if line}
+        unexpected = crates & {"aws-sdk-iam", "spelter-engine"}
+        if unexpected:
+            raise SystemExit(f"{package} includes deploy dependencies {sorted(unexpected)}")
+        if ("aws-sdk-lambda" in crates) != (package == "jobs"):
+            raise SystemExit(f"{package} has the wrong Lambda client dependencies")
+
+
+def postgres():
+    def pg(name):
+        return str(Path(os.environ.get("PG_BIN", "")) / name)
+
+    with tempfile.TemporaryDirectory(prefix="spelter-pg-") as directory:
+        base = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+        db = Path(directory) / "db"
+        run(pg("initdb"), "-D", db, "--auth-local=trust", "--auth-host=reject", "--no-locale", env=base)
+        ctl = (pg("pg_ctl"), "-D", db, "-w")
+        run(*ctl, "start", "-o", shlex.join(["-k", directory, "-h", ""]), env=base)
+        try:
+            run("cargo", "test", "--locked", "-p", "spelter-postgres", "--test", "shared",
+                "-p", "files", "--features", "files/postgres", "--test", "cli", "--", "--ignored",
+                env=dict(base, SPELTER_TEST_PG_SOCKET=directory))
+        finally:
+            run(*ctl, "stop", "-m", "fast", env=base)
+
+
+def aws():
+    run("scripts/aws-local", "--test")
+    run("scripts/aws-local", "--stage", "preview_42", "--check")
+
+
+def edge():
+    run("scripts/edge-local", "--test")
+
+
+if __name__ == "__main__":
+    suites = {fn.__name__: fn for fn in (core, postgres, aws, edge)}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", nargs="?", choices=[*suites, "all"], default="all")
+    args = parser.parse_args()
+    try:
+        for name, check in suites.items():
+            if args.suite in ("all", name):
+                check()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode)
+    except FileNotFoundError as error:
+        raise SystemExit(f"Missing executable: {error.filename}")

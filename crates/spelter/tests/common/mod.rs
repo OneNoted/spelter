@@ -7,7 +7,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use spelter::prelude::*;
-use spelter::{App, Delete, Found, MemoryState, Provider, Read, Reconcile};
+use spelter::{
+    App, Apply, Delete, Forecast, Found, Identity, MemoryState, Observe, Outputs, Planning,
+    Provider,
+};
 
 /// One widget as the pretend cloud stores it.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,15 +27,14 @@ pub struct Stored {
 #[derive(Default)]
 pub struct CloudState {
     pub widgets: BTreeMap<String, Stored>,
-    /// Every provider call, in order: `create Name`, `update Name`,
-    /// `delete Name`.
+    /// Every provider call that changes or checks a widget, in order:
+    /// `create Name`, `update Name`, `delete Name`.
     pub log: Vec<String>,
-    /// Logical IDs whose reconcile fails.
+    /// IDs whose apply fails.
     pub fail: Vec<String>,
 }
 
-/// The pretend cloud. It is also the provider of everything in it, so a
-/// stack must hold one to declare a widget.
+/// The pretend cloud. It is also the provider of everything in it.
 #[derive(Clone, Default)]
 pub struct Cloud(pub Arc<Mutex<CloudState>>);
 
@@ -80,6 +82,7 @@ pub struct WidgetAttrs {
     pub size: u32,
 }
 
+/// A thing in the pretend cloud.
 #[spelter::resource("Test.Widget", attrs = WidgetAttrs, provider = Cloud)]
 pub struct Widget {
     /// An explicit name. Generated from the stack, stage and ID if omitted.
@@ -88,97 +91,139 @@ pub struct Widget {
     /// Changing the region replaces the widget.
     #[prop(immutable)]
     pub region: Option<String>,
-    pub size: Option<Input<u32>>,
-    pub label: Option<Input<String>>,
+    pub size: Option<u32>,
+    pub label: Option<String>,
     pub token: Option<Secret>,
 }
 
-spelter::provider_set!(Cloud: Widget);
+spelter::manages!(Cloud: Widget);
 
-fn physical_name(explicit: Option<&String>, cx: &spelter::Context<'_>) -> String {
-    explicit.cloned().unwrap_or_else(|| cx.physical_name())
+fn name_of(props: &WidgetProps, identity: &Identity<'_>) -> String {
+    props
+        .name
+        .clone()
+        .unwrap_or_else(|| identity.physical_name())
+}
+
+fn attrs(name: &str, size: u32) -> WidgetAttrs {
+    WidgetAttrs {
+        arn: format!("arn:test:widget/{name}"),
+        name: name.to_string(),
+        size,
+    }
 }
 
 impl Provider<Widget> for Cloud {
-    async fn reconcile(&self, request: Reconcile<'_, Widget>) -> Result<WidgetAttrs> {
-        let name = physical_name(request.news.name.as_ref(), &request.cx);
-        let mut cloud = self.0.lock().unwrap();
-        if cloud.fail.iter().any(|id| id == request.cx.id) {
-            bail!("the pretend cloud refused {}", request.cx.id);
-        }
-        // The old props come from state, so a secret in them is sealed:
-        // it can be compared with the new one but not read.
-        if let Some(olds) = request.olds {
-            let sealed = olds.token.as_ref().is_some_and(|token| token.is_sealed());
-            let had_token = olds.token.is_some();
-            assert_eq!(sealed, had_token, "a secret read from state must be sealed");
-            if olds.token != request.news.token {
-                cloud.log.push(format!("rotate {}", request.cx.fqn));
+    async fn list(&self) -> Result<Vec<WidgetAttrs>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .widgets
+            .iter()
+            .map(|(name, w)| attrs(name, w.size))
+            .collect())
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &["Legacy.Widget"]
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn physical_key(&self, identity: Identity<'_>, props: &WidgetProps) -> Result<String> {
+        Ok(name_of(props, &identity))
+    }
+
+    async fn observe(&self, request: Observe<'_, Widget>) -> Result<Option<Found<WidgetAttrs>>> {
+        let name = name_of(request.props, &request.identity);
+        let cloud = self.0.lock().unwrap();
+        Ok(cloud.widgets.get(&name).map(|live| {
+            if live.owner.as_deref() == Some(request.identity.stack) {
+                Found::Owned(attrs(&name, live.size))
+            } else {
+                Found::Unowned(attrs(&name, live.size))
             }
-        }
-        let desired = Stored {
-            region: request
-                .news
-                .region
-                .clone()
-                .unwrap_or_else(|| "eu".to_string()),
-            size: request.news.size.as_deref().copied().unwrap_or(1),
-            label: request.news.label.as_deref().cloned().unwrap_or_default(),
-            token: request
-                .news
-                .token
-                .as_ref()
-                .map(|token| token.expose().clone()),
-            owner: Some(request.cx.stack.to_string()),
-        };
-        match cloud.widgets.get(&name) {
-            None => cloud.log.push(format!("create {}", request.cx.fqn)),
-            Some(live) if *live != desired => cloud.log.push(format!("update {}", request.cx.fqn)),
-            Some(_) => cloud.log.push(format!("observe {}", request.cx.fqn)),
-        }
-        let size = desired.size;
-        cloud.widgets.insert(name.clone(), desired);
-        Ok(WidgetAttrs {
-            arn: format!("arn:test:widget/{name}"),
-            name,
-            size,
+        }))
+    }
+
+    /// A widget's name, ARN and size follow from its identity and props, so
+    /// a plan can say what they will be before anything exists.
+    async fn plan(&self, request: Planning<'_, Widget>) -> Result<Forecast<Widget>> {
+        let forecast = request.forecast();
+        Ok(match request.props {
+            Some(props) => forecast.attrs(&attrs(
+                &name_of(props, &request.identity),
+                props.size.unwrap_or(1),
+            )),
+            None => forecast,
         })
     }
 
-    async fn delete(&self, request: Delete<'_, Widget>) -> Result<()> {
+    async fn apply(&self, request: Apply<'_, Widget>) -> Result<WidgetAttrs> {
+        let id = request.identity.id;
+        let name = name_of(request.props, &request.identity);
         let mut cloud = self.0.lock().unwrap();
-        cloud.log.push(format!("delete {}", request.cx.fqn));
-        cloud.widgets.remove(&request.output.name);
-        Ok(())
+        if cloud.fail.iter().any(|failing| failing == id) {
+            bail!("the pretend cloud refused {id}");
+        }
+        // State holds a fingerprint of the old token: enough for spelter
+        // to say that it changed.
+        if request.prior.is_some() && request.changes.prop("token") {
+            cloud.log.push(format!("rotate {id}"));
+        }
+        let size = request.props.size.unwrap_or(1);
+        if request.protected
+            && cloud
+                .widgets
+                .get(&name)
+                .is_some_and(|live| live.size > size)
+        {
+            bail!("cannot shrink a protected widget");
+        }
+        let desired = Stored {
+            region: request
+                .props
+                .region
+                .clone()
+                .unwrap_or_else(|| "eu".to_string()),
+            size,
+            label: request.props.label.clone().unwrap_or_default(),
+            token: request
+                .secrets
+                .token
+                .as_ref()
+                .map(|token| token.expose().clone()),
+            owner: Some(request.identity.stack.to_string()),
+        };
+        match cloud.widgets.get(&name) {
+            None => cloud.log.push(format!("create {id}")),
+            Some(live) if *live != desired => cloud.log.push(format!("update {id}")),
+            Some(_) => cloud.log.push(format!("observe {id}")),
+        }
+        cloud.widgets.insert(name.clone(), desired);
+        Ok(attrs(&name, size))
     }
 
-    async fn read(&self, request: Read<'_, Widget>) -> Result<Option<Found<WidgetAttrs>>> {
-        let name = physical_name(request.news.name.as_ref(), &request.cx);
-        let cloud = self.0.lock().unwrap();
-        Ok(cloud.widgets.get(&name).map(|live| {
-            let attrs = WidgetAttrs {
-                arn: format!("arn:test:widget/{name}"),
-                name: name.clone(),
-                size: live.size,
-            };
-            if live.owner.as_deref() == Some(request.cx.stack) {
-                Found::Owned(attrs)
-            } else {
-                Found::Unowned(attrs)
-            }
-        }))
+    async fn delete(&self, request: Delete<'_, Widget>) -> Result<()> {
+        let name = name_of(request.props, &request.identity);
+        let mut cloud = self.0.lock().unwrap();
+        cloud.log.push(format!("delete {}", request.identity.id));
+        cloud.widgets.remove(&name);
+        Ok(())
     }
 }
 
 /// A stack named `test` that deploys to the pretend cloud.
-pub fn app<F, Fut, O>(cloud: &Cloud, state: &Arc<MemoryState>, program: F) -> App<Cloud>
+pub fn app<F, Fut, O>(cloud: &Cloud, state: &MemoryState, program: F) -> App
 where
-    F: Fn(Scope<Cloud>) -> Fut + 'static,
+    F: Fn(Scope) -> Fut + 'static,
     Fut: Future<Output = Result<O>> + 'static,
-    O: spelter::serde::Serialize + 'static,
+    O: Into<Outputs> + 'static,
 {
     Stack::new("test")
-        .providers(cloud.clone())
+        .provide(cloud.clone())
         .state(state.clone())
         .program(program)
 }

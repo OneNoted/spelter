@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Build both Rust Workers, then serve them locally or run a KV and queue smoke test."""
+import argparse
+import os
+from pathlib import Path
+import json
+import re
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def smoke(worker, log):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and worker.poll() is None:
+        match = re.search(r"Ready on (http://127\.0\.0\.1:\d+)", log.read_text())
+        if match:
+            break
+        time.sleep(0.2)
+    else:
+        raise SystemExit("Wrangler did not become ready.\n" + log.read_text()[-1600:])
+    url = match.group(1)
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(path, data=None):
+        req = urllib.request.Request(url + path, data=data, method="PUT" if data else "GET")
+        with http.open(req, timeout=5) as response:
+            return response.read()
+
+    if request("/shopping", b"milk") != b"saved" or request("/shopping") != b"milk":
+        raise SystemExit("The Worker service call or KV round trip failed.")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            if request("/processed/shopping") == b"yes":
+                print("Verified the gateway, service binding, KV write and queue receipt.")
+                return
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+        time.sleep(0.25)
+    raise SystemExit("The queue consumer did not write the receipt.")
+
+
+def run(args, temp):
+    env = dict(os.environ, WRANGLER_SEND_METRICS="false", NO_COLOR="1")
+    env.setdefault("SPELTER_STAGE", "local")
+    env["SPELTER_DIR"] = str(temp if args.test else Path(env.get("SPELTER_DIR", ROOT / ".spelter")).absolute())
+    env.pop("SPELTER_FUNCTION", None)
+
+    def cli(*command, capture=False):
+        result = subprocess.run(
+            ["cargo", "run", "--quiet", "--locked", "-p", "edge-notes", "--", *command],
+            env=env, cwd=ROOT, check=True, stdout=subprocess.PIPE if capture else None,
+        )
+        return json.loads(result.stdout) if capture else None
+
+    cli("deploy", "--yes")
+    outputs = cli("outputs", capture=True)
+    port = "0" if args.test else env.get("PORT", "8788")
+    cmd = ["wrangler", "dev", "--local", "--ip", "127.0.0.1", "--port", port,
+           "--config", outputs["config"], "--config", outputs["api"]]
+    cwd = Path(outputs["config"]).parent
+    if not args.test:
+        os.chdir(cwd)
+        os.execvpe(cmd[0], cmd, env)
+    try:
+        log = temp / "wrangler.log"
+        with log.open("w") as out:
+            server = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=out, start_new_session=True)
+            try:
+                smoke(server, log)
+            finally:
+                if server.poll() is None:
+                    os.killpg(server.pid, signal.SIGTERM)
+                try:
+                    server.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    os.killpg(server.pid, signal.SIGKILL)
+                    server.wait()
+        if any(c["action"] != "noop" for c in cli("plan", "--json", capture=True)["changes"]):
+            raise SystemExit("The second plan should be empty.")
+        cli("drift", "--json", capture=True)
+        config = Path(outputs["config"])
+        original = config.read_bytes()
+        config.write_bytes(original + b"\n")
+        report = cli("drift", "--repair", "--json", capture=True)
+        if report["resources"]["Gateway"] != "repaired" or config.read_bytes() != original:
+            raise SystemExit("Failed to repair a modified Worker configuration.")
+        config.unlink()
+        report = cli("drift", "--repair", "--json", capture=True)
+        if report["resources"]["Gateway"] != "repaired" or config.read_bytes() != original:
+            raise SystemExit("Failed to restore a missing Worker configuration.")
+        print("Verified repair of both changed and missing Worker configurations.")
+    finally:
+        cli("destroy", "--yes")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test", action="store_true", help="use temporary state and stop after verification")
+    args = parser.parse_args()
+    if args.test:
+        with tempfile.TemporaryDirectory(prefix="spelter-workers-") as directory:
+            run(args, Path(directory))
+    else:
+        run(args, None)

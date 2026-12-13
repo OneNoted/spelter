@@ -1,0 +1,531 @@
+//! A pretend cloud that holds widgets and functions, its provider, and a
+//! program that answers the engine. Nothing here knows about Rust types:
+//! the engine is driven by documents alone.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures::executor::block_on;
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use spelter_core::{Data, Document, Error, Result, SecretRef, Tree};
+use spelter_engine::{
+    Apply, ApproveAll, Approver, Delete, Deployment, Effect, Engine, Event, Identity, MemoryState,
+    Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest, Planned, Program, Provider,
+    Providers, Reporter, Row, Runtime, StateStore,
+};
+
+/// One widget as the pretend cloud stores it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stored {
+    pub region: String,
+    pub size: u64,
+    pub label: String,
+    /// The widget's access token, as the cloud was told it.
+    pub token: Option<String>,
+    /// The stack that created it. `None` for a widget made by hand.
+    pub owner: Option<String>,
+}
+
+#[derive(Default)]
+pub struct CloudState {
+    pub widgets: BTreeMap<String, Stored>,
+    /// Every provider call that changes or checks a widget, in order.
+    pub log: Vec<String>,
+    /// IDs whose apply fails.
+    pub fail: Vec<String>,
+    /// How many more times an ID's apply says it is not ready.
+    pub not_ready: HashMap<String, u32>,
+    /// Say nothing about what the attributes will be.
+    pub foresees_nothing: bool,
+    pub delete_first: bool,
+    pub applied_with_attrs: Vec<String>,
+    pub in_flight: usize,
+    pub most_in_flight: usize,
+}
+
+/// The pretend cloud, and the provider of everything in it.
+#[derive(Clone, Default)]
+pub struct Cloud(pub Arc<Mutex<CloudState>>);
+
+impl Cloud {
+    pub fn state(&self) -> std::sync::MutexGuard<'_, CloudState> {
+        self.0.lock().unwrap()
+    }
+
+    pub fn log(&self) -> Vec<String> {
+        self.state().log.clone()
+    }
+
+    pub fn clear_log(&self) {
+        self.state().log.clear();
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.state().widgets.keys().cloned().collect()
+    }
+
+    pub fn get(&self, name: &str) -> Option<Stored> {
+        self.state().widgets.get(name).cloned()
+    }
+
+    pub fn fail(&self, ids: &[&str]) {
+        self.state().fail = ids.iter().map(|id| id.to_string()).collect();
+    }
+
+    /// Put a widget in the cloud that no stack created.
+    pub fn insert_foreign(&self, name: &str) {
+        self.state().widgets.insert(
+            name.to_string(),
+            Stored {
+                region: "eu".to_string(),
+                size: 1,
+                label: "made by hand".to_string(),
+                token: None,
+                owner: None,
+            },
+        );
+    }
+}
+
+/// Lets other futures run once.
+struct Pause(bool);
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            context.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+fn text<L>(tree: Option<&Tree<L>>) -> Option<String> {
+    tree.and_then(Tree::as_str).map(str::to_string)
+}
+
+fn name_of<L>(props: &Tree<L>, identity: &Identity<'_>) -> String {
+    text(props.get("name")).unwrap_or_else(|| identity.physical_name())
+}
+
+fn attrs(name: &str, size: u64) -> Value {
+    json!({ "name": name, "arn": format!("arn:test:widget/{name}"), "size": size })
+}
+
+fn unknown() -> Partial {
+    Tree::Leaf(Opaque::Unknown)
+}
+
+impl Provider for Cloud {
+    fn physical_key(&self, identity: Identity<'_>, props: &spelter_core::Sealed) -> Result<String> {
+        Ok(name_of(props, &identity))
+    }
+
+    fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
+        Box::pin(async move {
+            let name = name_of(request.props, &request.identity);
+            let cloud = self.state();
+            Ok(cloud.widgets.get(&name).map(|live| Observed {
+                attrs: attrs(&name, live.size),
+                owned: live.owner.as_deref() == Some(request.identity.stack),
+            }))
+        })
+    }
+
+    fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
+        Box::pin(async move {
+            // A widget is replaced when its name or its region changes.
+            let replaced = request.differences.iter().any(|difference| {
+                difference.known
+                    && matches!(difference.path.as_str(), "props.name" | "props.region")
+            });
+            let effect = if replaced {
+                Effect::Replace {
+                    delete_first: self.state().delete_first,
+                }
+            } else {
+                Effect::Update
+            };
+            if self.state().foresees_nothing {
+                return Ok(Planned {
+                    effect,
+                    attrs: unknown(),
+                });
+            }
+            let props = &request.inputs.props;
+            let name = match props.get("name") {
+                Some(Tree::Leaf(Opaque::Unknown)) => unknown(),
+                Some(Tree::String(name)) => Tree::from(name.as_str()),
+                _ => Tree::from(request.identity.physical_name()),
+            };
+            let arn = match &name {
+                Tree::String(name) => Tree::from(format!("arn:test:widget/{name}")),
+                _ => unknown(),
+            };
+            let size = match props.get("size") {
+                Some(Tree::Number(size)) => Tree::Number(size.clone()),
+                Some(Tree::Leaf(Opaque::Unknown)) => unknown(),
+                _ => Tree::from(json!(1)),
+            };
+            Ok(Planned {
+                effect,
+                attrs: Tree::Map(BTreeMap::from([
+                    ("name".to_string(), name),
+                    ("arn".to_string(), arn),
+                    ("size".to_string(), size),
+                ])),
+            })
+        })
+    }
+
+    fn apply<'a>(&'a self, request: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
+        Box::pin(async move {
+            let id = request.identity.id;
+            {
+                let mut cloud = self.state();
+                cloud.in_flight += 1;
+                cloud.most_in_flight = cloud.most_in_flight.max(cloud.in_flight);
+            }
+            Pause(false).await;
+            let mut cloud = self.state();
+            cloud.in_flight -= 1;
+            if request.attrs.is_some() {
+                cloud.applied_with_attrs.push(id.to_owned());
+            }
+            if let Some(left) = cloud.not_ready.get_mut(id)
+                && *left > 0
+            {
+                *left -= 1;
+                return Err(Error::not_ready(format!("{id} is not ready yet")));
+            }
+            if cloud.fail.iter().any(|failing| failing == id) {
+                return Err(Error::msg(format!("the pretend cloud refused {id}")));
+            }
+            let props = &request.inputs.props;
+            let name = name_of(props, &request.identity);
+            let token = match props.get("token") {
+                Some(Tree::Leaf(hidden)) => hidden.expose().as_str().map(str::to_string),
+                Some(Tree::String(_)) => {
+                    return Err(Error::invalid("the token must be a secret"));
+                }
+                _ => None,
+            };
+            // The record of the last deploy holds a fingerprint of the
+            // token: enough to tell that it changed.
+            if let Some(prior) = request.prior {
+                let rotated = match (prior.inputs.props.get("token"), &token) {
+                    (Some(Tree::Leaf(seal)), Some(token)) => !seal.matches(&json!(token)),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if rotated {
+                    cloud.log.push(format!("rotate {id}"));
+                }
+            }
+            let size = match props.get("size") {
+                Some(Tree::Number(size)) => size.as_u64().unwrap_or(1),
+                _ => 1,
+            };
+            let desired = Stored {
+                region: text(props.get("region")).unwrap_or_else(|| "eu".to_string()),
+                size,
+                label: text(props.get("label")).unwrap_or_default(),
+                token,
+                owner: Some(request.identity.stack.to_string()),
+            };
+            match cloud.widgets.get(&name) {
+                None => cloud.log.push(format!("create {id}")),
+                Some(live) if *live != desired => cloud.log.push(format!("update {id}")),
+                Some(_) => cloud.log.push(format!("observe {id}")),
+            }
+            cloud.widgets.insert(name.clone(), desired);
+            Ok(Tree::from(attrs(&name, size)))
+        })
+    }
+
+    fn delete<'a>(&'a self, request: Delete<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let name = name_of(request.props, &request.identity);
+            let mut cloud = self.state();
+            cloud.log.push(format!("delete {}", request.identity.id));
+            cloud.widgets.remove(&name);
+            Ok(())
+        })
+    }
+}
+
+/// A pretend function. It reports what it was given, so a test can see
+/// what a provider is handed.
+pub struct Functions;
+
+impl Provider for Functions {
+    fn stable_identity(&self, identity: Identity<'_>) -> Option<Value> {
+        Some(json!({"name":identity.physical_name()}))
+    }
+
+    fn observe<'a>(&'a self, _: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
+        Box::pin(async move {
+            Ok(Planned {
+                effect: Effect::Update,
+                attrs: Tree::Map(BTreeMap::from([
+                    (
+                        "name".to_string(),
+                        Tree::from(request.identity.physical_name()),
+                    ),
+                    ("given".to_string(), unknown()),
+                ])),
+            })
+        })
+    }
+
+    fn apply<'a>(&'a self, request: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
+        Box::pin(async move {
+            if matches!(request.inputs.props.get("fail"), Some(Tree::Bool(true))) {
+                return Err(Error::msg("interrupted function deploy"));
+            }
+            let given: BTreeMap<&String, Value> = request
+                .inputs
+                .given
+                .iter()
+                .map(|(field, given)| {
+                    (
+                        field,
+                        json!({ "allow": given.allow.redacted(), "wiring": given.wiring.redacted() }),
+                    )
+                })
+                .collect();
+            Ok(Tree::from(json!({
+                "name": request.identity.physical_name(),
+                "given": given,
+            })))
+        })
+    }
+
+    fn delete<'a>(&'a self, _: Delete<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The program side: one function and a table of secrets.
+#[derive(Default)]
+pub struct Answers {
+    pub secrets: Mutex<BTreeMap<String, String>>,
+}
+
+impl Program for Answers {
+    /// Function 0 adds one to a number. Function 1 says `size N`.
+    fn call<'a>(&'a self, closure: u32, args: Vec<Data>) -> BoxFuture<'a, Result<Data>> {
+        Box::pin(async move {
+            let number = args
+                .first()
+                .and_then(|arg| arg.expose().as_u64())
+                .ok_or_else(|| Error::invalid("expected a number"))?;
+            match closure {
+                0 => Ok(Tree::from(json!(number + 1))),
+                1 => Ok(Tree::from(json!(format!("size {number}")))),
+                other => Err(Error::invalid(format!("no function {other}"))),
+            }
+        })
+    }
+
+    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            let SecretRef::Named(name) = secret else {
+                return Err(Error::invalid("this program holds no secrets"));
+            };
+            self.secrets
+                .lock()
+                .unwrap()
+                .get(name)
+                .map(|value| json!(value))
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "the secret {name} is not set; export it or add it to .env"
+                    ))
+                })
+        })
+    }
+}
+
+/// Records what the engine reports.
+#[derive(Default)]
+pub struct Recorder(pub Mutex<Vec<String>>);
+
+impl Reporter for Recorder {
+    fn event(&self, event: Event<'_>) {
+        let line = match event {
+            Event::Started { id, action, .. } => format!("started {id} {action:?}"),
+            Event::Finished { id, action, .. } => format!("finished {id} {action:?}"),
+            Event::Waiting { id, reason } => format!("waiting {id}: {reason}"),
+            Event::Failed { id, error, .. } => format!("failed {id}: {error}"),
+            Event::Skipped { id, because, .. } => format!("skipped {id} because of {because}"),
+        };
+        self.0.lock().unwrap().push(line);
+    }
+}
+
+/// Everything a test needs to drive the engine.
+pub struct World {
+    pub cloud: Cloud,
+    pub state: MemoryState,
+    pub providers: Providers,
+    pub answers: Answers,
+    pub recorder: Recorder,
+    pub runtime: Runtime,
+    pub slept: Arc<Mutex<Vec<Duration>>>,
+    pub options: Options,
+}
+
+impl World {
+    pub fn new() -> World {
+        World::on(Cloud::default(), MemoryState::new())
+    }
+
+    /// A world on an existing cloud and state store.
+    pub fn on(cloud: Cloud, state: MemoryState) -> World {
+        let mut providers = Providers::new();
+        providers.insert("Test.Widget", Some("test-cloud"), Arc::new(cloud.clone()));
+        providers.insert("Test.Func", Some("test-cloud"), Arc::new(Functions));
+        let slept = Arc::new(Mutex::new(Vec::new()));
+        let record = slept.clone();
+        // Random bytes come from a counter, so every run names things the
+        // same way.
+        let counter = AtomicU64::new(1);
+        let runtime = Runtime::new(move |duration| {
+            record.lock().unwrap().push(duration);
+            Box::pin(async {})
+        })
+        .entropy(move |bytes| {
+            for chunk in bytes.chunks_mut(8) {
+                let mut mixed = counter
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                mixed ^= mixed >> 30;
+                mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                mixed ^= mixed >> 27;
+                for (byte, value) in chunk.iter_mut().zip(mixed.to_be_bytes()) {
+                    *byte = value;
+                }
+            }
+            Ok(())
+        });
+        World {
+            cloud,
+            state,
+            providers,
+            answers: Answers::default(),
+            recorder: Recorder::default(),
+            runtime,
+            slept,
+            options: Options::default(),
+        }
+    }
+
+    pub fn engine(&self) -> Engine<'_> {
+        Engine {
+            providers: &self.providers,
+            state: &self.state,
+            program: &self.answers,
+            reporter: &self.recorder,
+            runtime: &self.runtime,
+            options: self.options.clone(),
+        }
+    }
+
+    pub fn plan(&self, document: &Value) -> Result<Plan> {
+        let document = Document::read(document)?;
+        block_on(self.engine().plan(&document))
+    }
+
+    pub fn deploy(&self, document: &Value) -> Result<Deployment> {
+        self.deploy_with(document, &ApproveAll)
+    }
+
+    pub fn deploy_with(&self, document: &Value, approver: &dyn Approver) -> Result<Deployment> {
+        let document = Document::read(document)?;
+        block_on(self.engine().deploy(&document, approver))
+    }
+
+    pub fn destroy(&self, stage: &str) -> Result<Deployment> {
+        block_on(self.engine().destroy("test", stage, &ApproveAll))
+    }
+
+    pub fn rows(&self, stage: &str) -> Vec<Row> {
+        block_on(self.state.list("test", stage)).unwrap()
+    }
+
+    pub fn row(&self, id: &str) -> Option<Row> {
+        self.rows("unit").into_iter().find(|row| row.id == id)
+    }
+
+    pub fn events(&self) -> Vec<String> {
+        self.recorder.0.lock().unwrap().clone()
+    }
+
+    pub fn secret(&self, name: &str, value: &str) {
+        self.answers
+            .secrets
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), value.to_string());
+    }
+}
+
+/// A document for the stack `test`, stage `unit`.
+pub fn document(resources: Value) -> Value {
+    stage_document("unit", resources, json!({}))
+}
+
+/// A document with outputs.
+pub fn document_with(resources: Value, outputs: Value) -> Value {
+    stage_document("unit", resources, outputs)
+}
+
+pub fn stage_document(stage: &str, resources: Value, outputs: Value) -> Value {
+    json!({
+        "spelter": 1,
+        "stack": "test",
+        "stage": stage,
+        "resources": resources,
+        "outputs": outputs,
+    })
+}
+
+/// A widget with these props.
+pub fn widget(id: &str, props: Value) -> Value {
+    json!({ "id": id, "type": "Test.Widget", "props": props })
+}
+
+/// `{"$ref": [id, attribute]}`.
+pub fn reference(id: &str, attribute: &str) -> Value {
+    json!({ "$ref": [id, attribute] })
+}
+
+/// One output of a deployment, as plain JSON.
+pub fn output(deployment: &Deployment, name: &str) -> Value {
+    deployment
+        .outputs
+        .get(name)
+        .unwrap_or_else(|| panic!("no output named {name}"))
+        .expose()
+}
+
+pub fn output_text(deployment: &Deployment, name: &str) -> String {
+    output(deployment, name).as_str().unwrap().to_string()
+}

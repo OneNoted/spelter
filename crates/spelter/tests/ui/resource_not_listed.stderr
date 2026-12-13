@@ -1,0 +1,25 @@
+error[E0277]: `Pencil` is not in the list of resource types its provider manages
+  --> tests/ui/resource_not_listed.rs:16:8
+   |
+16 | struct Pencil {}
+   |        ^^^^^^ missing from the provider's `spelter::manages!` list
+   |
+   = help: the trait `spelter::Listed<Pencil, _>` is not implemented for `()`
+   = note: add `Pencil` to the `spelter::manages!` list of its provider; without it, the last resource of this type could not be deleted
+help: the following other types implement trait `spelter::Listed<T, Position>`
+  --> src/registry.rs
+   |
+   | impl<T, Rest> Listed<T, Here> for (T, Rest) {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(T, Rest)` implements `spelter::Listed<T, spelter::registry::Here>`
+   |
+   | impl<T, Head, Rest: Listed<T, Position>, Position> Listed<T, Further<Position>> for (Head, Rest) {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(Head, Rest)` implements `spelter::Listed<T, spelter::registry::Further<Position>>`
+   = note: required for `(Note, ())` to implement `spelter::Listed<Pencil, spelter::registry::Further<_>>`
+note: required by a bound in `spelter::listed`
+  --> src/registry.rs
+   |
+   | pub const fn listed<R, Position>()
+   |              ------ required by a bound in this function
+...
+   |     <R::Provider as Manages>::Kinds: Listed<R, Position>,
+   |                                      ^^^^^^^^^^^^^^^^^^^ required by this bound in `listed`

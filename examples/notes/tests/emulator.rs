@@ -1,13 +1,4 @@
-//! The example, end to end, against a local AWS emulator.
-//!
-//! These tests create real resources wherever the AWS SDK is pointed, so
-//! they only run when `AWS_ENDPOINT_URL` names this machine. Start the
-//! [AWS Emulator](https://github.com/aws/aws-emulator), set the variables
-//! from its documentation, and run:
-//!
-//! ```sh
-//! NOTES_WRITE_TOKEN=some-token cargo test -p notes
-//! ```
+//! Run with `scripts/aws-local --test` against a private AWS Emulator.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,28 +8,9 @@ use aws_sdk_ssm::types::ParameterType;
 use spelter::prelude::*;
 use spelter::serde_json::{Value, json};
 use spelter::{Action, MemoryState, Options, SecretSource};
-use spelter_aws::Aws;
 use spelter_aws::lambda::testing::LocalLambda;
 use spelter_aws::lambda::{self, Build, Function};
 use spelter_aws::s3;
-
-/// The SDK configuration, or `None` unless it targets a local emulator.
-async fn emulator() -> Option<aws_config::SdkConfig> {
-    let endpoint = std::env::var("AWS_ENDPOINT_URL").unwrap_or_default();
-    let local = [
-        "https://127.0.0.1",
-        "http://127.0.0.1",
-        "http://localhost",
-        "https://localhost",
-    ]
-    .iter()
-    .any(|prefix| endpoint.starts_with(prefix));
-    if !local {
-        eprintln!("skipped: AWS_ENDPOINT_URL does not point at a local emulator");
-        return None;
-    }
-    Some(aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await)
-}
 
 fn unique(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
@@ -110,10 +82,7 @@ async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, String)>
 }
 
 /// Everything a stage has in state, as text.
-async fn everything_recorded<P: spelter::ProviderSet>(
-    app: &spelter::App<P>,
-    options: &Options,
-) -> String {
+async fn everything_recorded(app: &spelter::App, options: &Options) -> String {
     let rows = app.resources(options).await.unwrap();
     let outputs = app.outputs(options).await.unwrap();
     format!(
@@ -124,16 +93,11 @@ async fn everything_recorded<P: spelter::ProviderSet>(
 }
 
 #[tokio::test]
+#[ignore = "scripts/aws-local --test"]
 async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
-    let Some(config) = emulator().await else {
-        return;
-    };
-    let Ok(token) = std::env::var("NOTES_WRITE_TOKEN") else {
-        eprintln!(
-            "skipped: the example reads NOTES_WRITE_TOKEN when it is planned; set it to run this test"
-        );
-        return;
-    };
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let token = std::env::var("NOTES_WRITE_TOKEN")
+        .expect("scripts/aws-local --test sets NOTES_WRITE_TOKEN");
     let s3_client = aws_sdk_s3::Client::new(&config);
     let lambda_client = aws_sdk_lambda::Client::new(&config);
     let iam = aws_sdk_iam::Client::new(&config);
@@ -143,7 +107,6 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
     let memory = Arc::new(std::sync::atomic::AtomicU32::new(256));
     let program_memory = memory.clone();
     let app = Stack::new(stack.as_str())
-        .providers(Aws::from_env())
         .state(MemoryState::new())
         .program(move |cx| {
             let memory = program_memory.load(std::sync::atomic::Ordering::SeqCst);
@@ -180,6 +143,15 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
         .await
         .expect("the bucket exists");
 
+    // The plan said what the function may do, in words, before anything
+    // existed.
+    assert!(
+        plan.to_string().contains(
+            "+ Api (AWS.Lambda.Function)\n    + may read Notes\n    + is given token (AWS.Lambda.Secret)\n    + may write to Notes\n"
+        ),
+        "{plan}"
+    );
+
     // The function was told where its bucket and its secrets are. The
     // secret itself is nowhere in its configuration.
     let live = lambda_client
@@ -189,7 +161,8 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
         .await
         .unwrap();
     let variables = live.environment().and_then(|env| env.variables()).unwrap();
-    assert_eq!(variables.get("NOTES_BUCKET_NAME"), Some(&bucket));
+    let wiring: Value = spelter::serde_json::from_str(&variables["SPELTER_WIRING"]).unwrap();
+    assert_eq!(wiring, json!({ "read": bucket, "write": bucket }));
     assert_eq!(
         variables.get("SPELTER_FUNCTION").map(String::as_str),
         Some("Api")
@@ -213,7 +186,7 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
     assert_eq!(stored.r#type(), Some(&ParameterType::SecureString));
     assert_eq!(
         spelter::serde_json::from_str::<Value>(stored.value().unwrap()).unwrap(),
-        json!({ "NOTES_WRITE_TOKEN": token })
+        json!({ "token": token })
     );
 
     // The role may do what `Api` names, on what it names, and nothing else.
@@ -237,7 +210,7 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
     // State knows a secret was deployed, and does not know the secret.
     let recorded = everything_recorded(&app, &options).await;
     assert!(!recorded.contains(&token), "state holds the secret");
-    assert!(recorded.contains("$spelter.sealed"));
+    assert!(recorded.contains("$sealed"));
 
     // Nothing changed, so nothing is planned.
     assert!(app.plan(&options).await.unwrap().is_noop());
@@ -290,10 +263,9 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
 }
 
 #[tokio::test]
+#[ignore = "scripts/aws-local --test"]
 async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was_given() {
-    let Some(config) = emulator().await else {
-        return;
-    };
+    let config = spelter_aws::emulator::config().await.unwrap();
     let s3_client = aws_sdk_s3::Client::new(&config);
     let ssm = aws_sdk_ssm::Client::new(&config);
     let bucket = unique("notes-runtime");
@@ -306,20 +278,20 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
         .unwrap();
     ssm.put_parameter()
         .name(&parameter)
-        .value(json!({ "NOTES_WRITE_TOKEN": "open sesame" }).to_string())
+        .value(json!({ "token": "open sesame" }).to_string())
         .r#type(ParameterType::SecureString)
         .send()
         .await
         .unwrap();
 
     // Start the program the way Lambda does: the same binary, told which
-    // function it is and where its bucket and secrets are. The secret is
-    // not in its environment; it fetches it.
+    // function it is and what a deploy would have wired to each field of
+    // `Api`. The secret is not in its environment; it fetches it.
     let local = LocalLambda::start().await.unwrap();
     let mut function = tokio::process::Command::new(env!("CARGO_BIN_EXE_notes"))
         .envs(local.env("Api", "test"))
-        .env("NOTES_BUCKET_NAME", &bucket)
-        .env("SPELTER_SECRETS", &parameter)
+        .envs(local.wiring(&json!({ "read": bucket, "write": bucket })))
+        .envs(local.secret_wiring(&parameter))
         .env_remove("NOTES_WRITE_TOKEN")
         .kill_on_drop(true)
         .spawn()
@@ -425,17 +397,15 @@ async fn open(_: &Vault, _: lambda::Event<Value>) -> Result<Value, lambda::Error
 }
 
 #[tokio::test]
+#[ignore = "scripts/aws-local --test"]
 async fn rotating_a_secret_updates_the_parameter_and_restarts_the_function() {
-    let Some(config) = emulator().await else {
-        return;
-    };
+    let config = spelter_aws::emulator::config().await.unwrap();
     let lambda_client = aws_sdk_lambda::Client::new(&config);
     let ssm = aws_sdk_ssm::Client::new(&config);
     *ROTATING.lock().unwrap() = "first value".to_string();
 
     let stack = unique("notes-rotate");
     let app = Stack::new(stack.as_str())
-        .providers(Aws::from_env())
         .state(MemoryState::new())
         .program(|cx| async move {
             let vault = cx.add(Function::new("Vault").build(placeholder()).events(open));
@@ -469,7 +439,7 @@ async fn rotating_a_secret_updates_the_parameter_and_restarts_the_function() {
     };
     assert_eq!(
         value_in_parameter().await,
-        json!({ "ROTATING_SECRET": "first value" })
+        json!({ "secret": "first value" })
     );
     let first_version = version_in_function().await;
 
@@ -486,7 +456,7 @@ async fn rotating_a_secret_updates_the_parameter_and_restarts_the_function() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("secrets.ROTATING_SECRET: \"<secret>\" → \"<secret>\""),
+        rendered.contains("~ is given a different secret (AWS.Lambda.Secret)"),
         "{rendered}"
     );
     assert!(
@@ -497,7 +467,7 @@ async fn rotating_a_secret_updates_the_parameter_and_restarts_the_function() {
     app.deploy(&options).await.unwrap();
     assert_eq!(
         value_in_parameter().await,
-        json!({ "ROTATING_SECRET": "second value" })
+        json!({ "secret": "second value" })
     );
     assert_ne!(
         version_in_function().await,
@@ -515,10 +485,9 @@ async fn rotating_a_secret_updates_the_parameter_and_restarts_the_function() {
 }
 
 #[tokio::test]
+#[ignore = "scripts/aws-local --test"]
 async fn a_bucket_made_by_someone_else_is_not_taken_over_without_asking() {
-    let Some(config) = emulator().await else {
-        return;
-    };
+    let config = spelter_aws::emulator::config().await.unwrap();
     let s3_client = aws_sdk_s3::Client::new(&config);
     let name = unique("notes-foreign");
     s3_client
@@ -531,7 +500,6 @@ async fn a_bucket_made_by_someone_else_is_not_taken_over_without_asking() {
     let stack = unique("notes-adopt");
     let bucket_name = name.clone();
     let app = Stack::new(stack.as_str())
-        .providers(Aws::from_env())
         .state(MemoryState::new())
         .program(move |cx| {
             let name = bucket_name.clone();
@@ -575,4 +543,101 @@ async fn a_bucket_made_by_someone_else_is_not_taken_over_without_asking() {
 
     app.destroy(&options).await.unwrap();
     assert!(s3_client.head_bucket().bucket(&name).send().await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn bucket_versioning_drift_repair_and_last_declaration_cleanup() {
+    use aws_sdk_s3::types::{BucketVersioningStatus, VersioningConfiguration};
+    use spelter::Drift;
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let client = aws_sdk_s3::Client::new(&config);
+    let stack = unique("versions");
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = Stack::new(&stack)
+        .state(state.clone())
+        .program(|cx| async move {
+            let bucket = cx.add(
+                s3::Bucket::new("Data")
+                    .versioning(true)
+                    .force_destroy(true)
+                    .tags([("team", "notes")]),
+            );
+            Ok(outputs! { name:bucket.name })
+        });
+    let name: String = app.deploy(&options).await.unwrap().output("name").unwrap();
+    let buckets = app.list::<s3::Bucket>(&options).await.unwrap();
+    let item = buckets.iter().find(|b| b.name == name).unwrap();
+    assert_eq!(item.versioning, Some(true));
+    assert_eq!(item.tags.get("team").unwrap(), "notes");
+    let cli = |args: &[&str]| {
+        let reply = std::process::Command::new(env!("CARGO_BIN_EXE_notes"))
+            .env_remove("NOTES_WRITE_TOKEN")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            reply.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        spelter::serde_json::from_slice::<Value>(&reply.stdout).unwrap()
+    };
+    let metadata = cli(&["providers"]);
+    assert!(metadata["commands"]["aws"]["whoami"].is_string());
+    let identity = cli(&["--profile", "default", "provider", "aws", "whoami"]);
+    assert_eq!(identity["region"], "us-east-1");
+    assert!(identity["account"].is_string());
+    let listed = cli(&["list", "AWS.S3.Bucket"]);
+    assert!(listed.as_array().unwrap().iter().any(|b| b["name"] == name));
+    for data in ["first", "second"] {
+        client
+            .put_object()
+            .bucket(&name)
+            .key("key")
+            .body(ByteStream::from_static(data.as_bytes()))
+            .send()
+            .await
+            .unwrap();
+    }
+    client
+        .delete_object()
+        .bucket(&name)
+        .key("key")
+        .send()
+        .await
+        .unwrap();
+    let versions = client
+        .list_object_versions()
+        .bucket(&name)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(versions.versions().len(), 2);
+    assert_eq!(versions.delete_markers().len(), 1);
+    assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
+    client
+        .put_bucket_versioning()
+        .bucket(&name)
+        .versioning_configuration(
+            VersioningConfiguration::builder()
+                .status(BucketVersioningStatus::Suspended)
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        app.drift(&options).await.unwrap().resources["Data"],
+        Drift::Changed
+    );
+    app.repair(&options).await.unwrap();
+    assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
+    assert!(app.plan(&options).await.unwrap().is_noop());
+    let empty = Stack::new(&stack)
+        .state(state)
+        .program(|_| async { Ok(()) });
+    empty.deploy(&options).await.unwrap();
+    assert!(client.head_bucket().bucket(name).send().await.is_err());
 }
