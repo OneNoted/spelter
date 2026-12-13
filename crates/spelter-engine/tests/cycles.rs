@@ -275,3 +275,97 @@ fn an_explicit_adoption_can_take_over_a_newly_occupied_peer() {
     );
     assert!(world.plan(&next).unwrap().is_noop());
 }
+
+#[test]
+fn a_stable_peer_attribute_can_be_used_in_props_as_well_as_grants() {
+    let world = World::new();
+    let mut a = peer("A", "B", "name", false);
+    a["props"]["target"] = reference("B", "name");
+    a["given"] = json!({});
+    let app = document(json!([a, peer("B", "A", "name", false)]));
+    let deployed = world.deploy(&app).unwrap();
+    assert_eq!(
+        serde_json::to_value(&world.row("A").unwrap().current.inputs.props).unwrap()["target"],
+        deployed.resources["B"]["name"]
+    );
+    assert!(world.plan(&app).unwrap().is_noop());
+    world.destroy("unit").unwrap();
+}
+
+#[test]
+fn a_cycle_waits_for_an_unpredictable_external_output_and_resumes_both_peers() {
+    for concurrency in [1, 8] {
+        let mut world = World::new();
+        world.options.concurrency = concurrency;
+        world.cloud.state().foresees_nothing = true;
+        let app = |fail, size| {
+            let mut a = peer("A", "B", "name", fail);
+            a["props"]["size"] = reference("Source", "size");
+            document(json!([
+                a,
+                peer("B", "A", "name", false),
+                widget("Source", json!({"size":size})),
+                widget("Unrelated", json!({})),
+                widget("Client", json!({"label":reference("B","name")}))
+            ]))
+        };
+        world.plan(&app(true, 3)).unwrap();
+        assert!(world.rows("unit").is_empty());
+        let err = world.deploy(&app(true, 3)).unwrap_err().to_string();
+        assert!(err.contains("interrupted function"), "{err}");
+        let a = world.row("A").unwrap();
+        let b = world.row("B").unwrap();
+        assert_eq!(
+            serde_json::to_value(&a.current.inputs.props).unwrap()["size"],
+            3
+        );
+        assert!(world.row("Unrelated").is_some());
+        assert!(world.row("Client").is_none());
+        world.deploy(&app(false, 3)).unwrap();
+        world.deploy(&app(false, 8)).unwrap();
+        let updated = world.row("A").unwrap();
+        assert_eq!(updated.current.instance, a.current.instance);
+        assert_eq!(
+            serde_json::to_value(&updated.current.inputs.props).unwrap()["size"],
+            8
+        );
+        assert_eq!(world.row("B").unwrap().current.instance, b.current.instance);
+        assert!(world.plan(&app(false, 8)).unwrap().is_noop());
+        world.destroy("unit").unwrap();
+    }
+}
+
+#[test]
+fn a_failed_external_dependency_cannot_leave_half_a_cycle_reserved() {
+    let world = World::new();
+    let mut a = peer("A", "B", "name", false);
+    a["props"]["input"] = reference("Source", "given");
+    let app = document(json!([a, peer("B","A","name",false),
+        {"id":"Source","type":"Test.Func","props":{"fail":true}}]));
+    let err = world.deploy(&app).unwrap_err().to_string();
+    assert!(err.contains("interrupted function"), "{err}");
+    assert!(world.row("A").is_none());
+    assert!(world.row("B").is_none());
+}
+
+#[test]
+fn a_late_replacement_requires_a_new_plan_before_either_peer_changes() {
+    let (world, _) = nodes();
+    world.cloud.state().foresees_nothing = true;
+    let app = |name| {
+        let mut app = pair("eu");
+        app["resources"][1]["props"]["region"] = reference("Source", "name");
+        app["resources"]
+            .as_array_mut()
+            .unwrap()
+            .push(widget("Source", json!({"name": name})));
+        app
+    };
+    world.deploy(&app("eu")).unwrap();
+    let before = [world.row("A"), world.row("B")];
+    let err = world.deploy(&app("west")).unwrap_err().to_string();
+    assert!(err.contains("Plan again"), "{err}");
+    assert_eq!(before, [world.row("A"), world.row("B")]);
+    world.deploy(&app("west")).unwrap();
+    assert!(world.plan(&app("west")).unwrap().is_noop());
+}

@@ -92,22 +92,8 @@ impl Graph {
         let mut upstream = vec![vec![]; n];
         let mut downstream = vec![vec![]; n];
         for group in &groups {
-            let peers = group
-                .iter()
-                .map(|&i| document.resources[i].id.as_str())
-                .collect::<BTreeSet<_>>();
             let mut required = BTreeSet::new();
             for &i in group {
-                if group.len() > 1 {
-                    let mut props = BTreeSet::new();
-                    document.resources[i].inputs.props.references(&mut props);
-                    if props.iter().any(|id| peers.contains(id.as_str())) {
-                        return Err(Error::invalid(format!(
-                            "these resources depend on each other in a cycle: {}",
-                            peers.into_iter().collect::<Vec<_>>().join(", ")
-                        )));
-                    }
-                }
                 for &j in &edges[i] {
                     if component[i] != component[j] {
                         required.extend(groups[component[j]].iter().copied());
@@ -134,6 +120,26 @@ impl Graph {
 
     pub fn group(&self, index: usize) -> &[usize] {
         &self.groups[self.component[index]]
+    }
+
+    /// Add a single checkpoint between a cycle's external prerequisites and
+    /// its members. Only cycles with unresolved inputs need this extra step.
+    pub fn defer_cycle(&mut self, leader: usize) {
+        let checkpoint = self.upstream.len();
+        let peers = self.group(leader).to_vec();
+        let prerequisites = self.upstream[leader].clone();
+        for &dependency in &prerequisites {
+            self.downstream[dependency].push(checkpoint);
+        }
+        for &peer in &peers {
+            self.upstream[peer].push(checkpoint);
+        }
+        self.upstream.push(prerequisites);
+        self.downstream.push(peers);
+    }
+
+    pub fn checkpoint(&self, index: usize) -> Option<&[usize]> {
+        (index >= self.component.len()).then(|| self.downstream[index].as_slice())
     }
 
     pub fn reserve(
@@ -175,7 +181,9 @@ impl Graph {
                 reserved.insert(r.id.clone(), reservation);
             }
             for &i in group {
-                for grant in doc.resources[i].inputs.given.values() {
+                let inputs = &doc.resources[i].inputs;
+                check_refs(&inputs.props, &peers, &reserved)?;
+                for grant in inputs.given.values() {
                     check_refs(&grant.allow, &peers, &reserved)?;
                     check_refs(&grant.wiring, &peers, &reserved)?;
                 }

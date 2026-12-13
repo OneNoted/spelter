@@ -843,7 +843,7 @@ fn mistakes_in_a_document_are_reported_while_planning() {
     ]));
     assert_eq!(
         world.plan(&cycle).unwrap_err().to_string(),
-        "these resources depend on each other in a cycle: A, B"
+        "A (Test.Widget) cannot reserve a stable identity for a binding cycle"
     );
 }
 

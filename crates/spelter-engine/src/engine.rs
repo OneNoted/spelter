@@ -258,8 +258,18 @@ async fn walk<'a>(
                 }
                 continue;
             }
+            // A checkpoint atomically replaces the whole stage. Drain in-flight
+            // writes first, then hold new ones until the checkpoint finishes.
+            let exclusive = graph.checkpoint(i).is_some();
+            if exclusive && !running.is_empty() {
+                ready.push_front(i);
+                break;
+            }
             let future = visit(i);
             running.push(Box::pin(async move { (i, future.await) }));
+            if exclusive {
+                break;
+            }
         }
         let Some((i, succeeded)) = running.next().await else {
             break;
@@ -297,6 +307,14 @@ struct Planned {
     change: Change,
     decided: Decided,
     attrs: Partial,
+}
+
+/// The approved decisions that constrain a cycle when its external inputs arrive.
+struct CyclePlan<'a> {
+    document: &'a Document,
+    changes: &'a [Change],
+    decisions: &'a [Decided],
+    reserved: &'a Reservations,
 }
 
 /// A physical object admitted for creation, recovery or replacement.
@@ -1125,9 +1143,9 @@ impl<'e> Engine<'e> {
                     .await
                     .with_context(|| resource.id.clone())?;
                 if let Some(slot) = reserved.get_mut(&resource.id) {
-                    if plan.decided.expect.is_none() || resource.lookup {
+                    if resource.lookup {
                         return Err(Error::invalid(format!(
-                            "{}: binding cycles require stable inputs and managed resources",
+                            "{}: binding cycles require managed resources",
                             resource.id
                         )));
                     }
@@ -1332,6 +1350,152 @@ impl<'e> Engine<'e> {
         self.deploy(&Document::empty(stack, stage), approver).await
     }
 
+    /// Probe a peer before any member changes its wiring or deletes a generation.
+    /// The caller checkpoints the entire group together before the first write.
+    async fn reserve_peer(
+        &self,
+        document: &Document,
+        resource: &Resource,
+        decision: &Decided,
+        action: Action,
+        prior: Option<&Row>,
+    ) -> Result<Option<Row>> {
+        if !matches!(action, Action::Create | Action::Adopt | Action::Replace) {
+            return Ok(None);
+        }
+        let identity = Identity {
+            stack: &document.stack,
+            stage: &document.stage,
+            id: &resource.id,
+            instance: &decision.instance,
+            naming_id: naming_id(prior, &decision.instance),
+        };
+        let inputs = decision
+            .expect
+            .as_ref()
+            .ok_or_else(|| Error::invalid("unknown inputs in binding cycle"))?;
+        let provider = self.provider(&resource.kind, resource.local)?;
+        // Probe every target before even one peer can change its wiring
+        // or delete an old generation. Keep the per-write check as well.
+        let target = self
+            .target(
+                provider,
+                identity,
+                resource,
+                &inputs.props,
+                prior,
+                decision.delete_first,
+            )
+            .await?;
+        if target.instance != decision.instance {
+            return Err(Error::conflict(
+                "a reserved identity changed after planning",
+            ));
+        }
+        if prior.is_some_and(|row| row.current.instance == decision.instance) {
+            return Ok(None);
+        }
+        let generation = Generation {
+            encrypted_attrs: None,
+            instance: decision.instance.clone(),
+            naming_id: identity.naming_id.map(str::to_owned),
+            local: resource.local,
+            version: provider.version(),
+            inputs: inputs.clone(),
+            attrs: None,
+            upstream: resource.upstream().into_iter().collect(),
+        };
+        let retain = resource.retain;
+        let protect = resource.protect;
+        let intent = match prior {
+            None => Transition::Create {
+                id: resource.id.clone(),
+                kind: resource.kind.clone(),
+                origin: self.providers.origin(&resource.kind).map(str::to_owned),
+                retain,
+                protect,
+                generation,
+            },
+            Some(row) if interrupted(row) => Transition::Resume {
+                generation,
+                retain,
+                protect,
+            },
+            Some(_) => Transition::Replace {
+                generation,
+                delete_first: decision.delete_first,
+                retain,
+            },
+        };
+        let mut row = step(prior, intent)?.unwrap();
+        row.default_provider = self.providers.is_default(&resource.kind);
+        Ok(Some(row))
+    }
+
+    /// Re-evaluate only decisions that depended on late outputs. A change of
+    /// identity would invalidate the other peers' plans, so stop the whole
+    /// group before recording even one intent in that case.
+    async fn checkpoint_cycle(
+        &self,
+        group: &[usize],
+        plan: &CyclePlan<'_>,
+        rows: &Rows<'_>,
+        resolver: &Resolver<'_>,
+        attrs: &RefCell<Attrs>,
+    ) -> Result<BTreeMap<usize, Planned>> {
+        let mut snapshot = rows.rows.borrow().clone();
+        let mut resolved = BTreeMap::new();
+        let mut changed = false;
+        for &i in group {
+            let resource = &plan.document.resources[i];
+            let prior = snapshot.get(&resource.id);
+            let decision = &plan.decisions[i];
+            let action = plan.changes[i].action;
+            let (decision, action) = if decision.expect.is_some() {
+                (decision, action)
+            } else {
+                let known = known_inputs(resource, &attrs.borrow(), plan.reserved);
+                let result = self
+                    .plan_resource(
+                        plan.document,
+                        resource,
+                        prior,
+                        resolver,
+                        &known,
+                        plan.reserved.get(&resource.id),
+                    )
+                    .await
+                    .with_context(|| resource.id.clone())?;
+                if result.decided.instance != decision.instance
+                    || result.decided.delete_first != decision.delete_first
+                    || !(action == result.change.action || result.change.action == Action::Noop)
+                    || result.decided.expect.is_none()
+                {
+                    return Err(Error::conflict(format!(
+                        "{}: resolved inputs changed the binding cycle. Plan again",
+                        resource.id
+                    )));
+                }
+                let settled = resolved.entry(i).or_insert(result);
+                (&settled.decided, settled.change.action)
+            };
+            if let Some(row) = self
+                .reserve_peer(plan.document, resource, decision, action, prior)
+                .await?
+            {
+                snapshot.insert(resource.id.clone(), row);
+                changed = true;
+            }
+        }
+        if changed {
+            self.state
+                .replace_rows(rows.stack, rows.stage, &snapshot)
+                .await?;
+            rows.rows.replace(snapshot);
+        }
+        Ok(resolved)
+    }
+
     async fn execute(&self, plan: Plan, approver: &dyn Approver) -> Result<Deployment> {
         let Plan {
             stack,
@@ -1340,7 +1504,7 @@ impl<'e> Engine<'e> {
             work,
         } = plan;
         let document = &work.document;
-        let graph = Graph::new(document)?;
+        let mut graph = Graph::new(document)?;
         let resolver = Resolver {
             program: self.program,
             imports: &work.imports,
@@ -1348,88 +1512,32 @@ impl<'e> Engine<'e> {
         };
         let mut checkpoint = work.migration.is_some();
         let mut initial = work.migration.map_or(work.rows, |m| m.rows);
-        // Persist every reserved peer before the first provider write.
-        // On restart even a peer we never reached has the same identity.
-        for ((resource, decision), change) in
-            document.resources.iter().zip(&work.decided).zip(&planned)
-        {
-            if !work.reserved.contains_key(&resource.id)
-                || !matches!(
-                    change.action,
-                    Action::Create | Action::Adopt | Action::Replace
-                )
-            {
+        let mut deferred = BTreeSet::new();
+        for (i, decision) in work.decided.iter().enumerate() {
+            if decision.expect.is_none() && graph.group(i).len() > 1 {
+                deferred.insert(graph.group(i)[0]);
+            }
+        }
+        for &leader in &deferred {
+            graph.defer_cycle(leader);
+        }
+        for (i, resource) in document.resources.iter().enumerate() {
+            if !work.reserved.contains_key(&resource.id) || deferred.contains(&graph.group(i)[0]) {
                 continue;
             }
-            let prior = initial.get(&resource.id);
-            let identity = Identity {
-                stack: &stack,
-                stage: &stage,
-                id: &resource.id,
-                instance: &decision.instance,
-                naming_id: naming_id(prior, &decision.instance),
-            };
-            let inputs = decision
-                .expect
-                .as_ref()
-                .ok_or_else(|| Error::invalid("unknown inputs in binding cycle"))?;
-            let provider = self.provider(&resource.kind, resource.local)?;
-            // Probe every target before even one peer can change its wiring
-            // or delete an old generation. Keep the per-write check as well.
-            let target = self
-                .target(
-                    provider,
-                    identity,
+            if let Some(row) = self
+                .reserve_peer(
+                    document,
                     resource,
-                    &inputs.props,
-                    prior,
-                    decision.delete_first,
+                    &work.decided[i],
+                    planned[i].action,
+                    initial.get(&resource.id),
                 )
-                .await?;
-            if target.instance != decision.instance {
-                return Err(Error::conflict(
-                    "a reserved identity changed after planning",
-                ));
+                .await?
+            {
+                initial.insert(resource.id.clone(), row);
+                checkpoint = true;
             }
-            if prior.is_some_and(|row| row.current.instance == decision.instance) {
-                continue;
-            }
-            let generation = Generation {
-                encrypted_attrs: None,
-                instance: decision.instance.clone(),
-                naming_id: identity.naming_id.map(str::to_owned),
-                local: resource.local,
-                version: provider.version(),
-                inputs: inputs.clone(),
-                attrs: None,
-                upstream: resource.upstream().into_iter().collect(),
-            };
-            let retain = resource.retain;
-            let protect = resource.protect;
-            let intent = match prior {
-                None => Transition::Create {
-                    id: resource.id.clone(),
-                    kind: resource.kind.clone(),
-                    origin: self.providers.origin(&resource.kind).map(str::to_owned),
-                    retain,
-                    protect,
-                    generation,
-                },
-                Some(row) if interrupted(row) => Transition::Resume {
-                    generation,
-                    retain,
-                    protect,
-                },
-                Some(_) => Transition::Replace {
-                    generation,
-                    delete_first: decision.delete_first,
-                    retain,
-                },
-            };
-            let mut row = step(prior, intent)?.unwrap();
-            row.default_provider = self.providers.is_default(&resource.kind);
-            initial.insert(resource.id.clone(), row);
-            checkpoint = true;
         }
         if checkpoint {
             self.state.replace_rows(&stack, &stage, &initial).await?;
@@ -1451,8 +1559,32 @@ impl<'e> Engine<'e> {
         let done: RefCell<Vec<(String, Action)>> = RefCell::new(Vec::new());
         let failures: RefCell<Vec<String>> = RefCell::new(Vec::new());
 
+        let cycles = CyclePlan {
+            document,
+            changes: &planned,
+            decisions: &work.decided,
+            reserved: &work.reserved,
+        };
+        let resolved = RefCell::new(BTreeMap::<usize, Planned>::new());
         let visit = |i: usize| -> LocalBoxFuture<'_, bool> {
+            if let Some(group) = graph.checkpoint(i) {
+                let prepare = self.checkpoint_cycle(group, &cycles, &rows, &resolver, &attrs);
+                let (resolved, failures) = (&resolved, &failures);
+                return Box::pin(async move {
+                    match prepare.await {
+                        Ok(results) => {
+                            resolved.borrow_mut().extend(results);
+                            true
+                        }
+                        Err(error) => {
+                            failures.borrow_mut().push(error.to_string());
+                            false
+                        }
+                    }
+                });
+            }
             let resource = &document.resources[i];
+            let settled = resolved.borrow_mut().remove(&i);
             let reserved = &work.reserved;
             let (rows, resolver, attrs, reported, done, failures, planned, decided) = (
                 &rows,
@@ -1467,6 +1599,9 @@ impl<'e> Engine<'e> {
             Box::pin(async move {
                 let known = known_inputs(resource, &attrs.borrow(), reserved);
                 let reservation = reserved.get(&resource.id);
+                let (planned, decided) = settled
+                    .as_ref()
+                    .map_or((planned, decided), |p| (&p.change, &p.decided));
                 let outcome = self
                     .apply_resource(
                         document,
@@ -1507,10 +1642,18 @@ impl<'e> Engine<'e> {
             })
         };
         let skipped = |i: usize, because: usize| {
+            if graph.checkpoint(i).is_some() {
+                return;
+            }
+            let blocker = if graph.checkpoint(because).is_some() {
+                "unresolved cycle"
+            } else {
+                &document.resources[because].id
+            };
             self.reporter.event(Event::Skipped {
                 id: &document.resources[i].id,
                 kind: &document.resources[i].kind,
-                because: &document.resources[because].id,
+                because: blocker,
             });
         };
         walk(&graph, self.options.concurrency, visit, skipped).await;
