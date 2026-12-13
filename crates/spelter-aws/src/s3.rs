@@ -102,6 +102,14 @@ macro_rules! bucket_capability {
             declared: PhantomData<fn() -> B>,
         }
 
+        #[cfg(not(spelter_function))]
+        impl<B: Declare<Resource = Bucket> + Default + 'static> crate::DeploymentClient for $name<B> {
+            type Target = Bucket;
+            fn wiring(attrs: BucketAttrs) -> String {
+                attrs.name
+            }
+        }
+
         impl<B> Clone for $name<B> {
             fn clone(&self) -> Self {
                 $name {

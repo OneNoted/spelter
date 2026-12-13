@@ -1800,6 +1800,7 @@ dependencies = [
  "aws-sdk-iam",
  "aws-sdk-lambda",
  "aws-sdk-sqs",
+ "serde",
  "spelter",
  "spelter-aws",
  "tokio",

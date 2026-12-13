@@ -1,4 +1,4 @@
-use spelter::{MemoryState, Options, Stack, serde_json::json};
+use spelter::{EventSink, MemoryState, Options, Stack, serde_json::json};
 use spelter_aws::lambda::{Build, testing::LocalLambda};
 use std::time::Duration;
 
@@ -14,18 +14,20 @@ async fn lambda_returns_only_failed_ids_and_accepts_a_retry() {
         .spawn()
         .unwrap();
     let exchange = async {
+        let job = |body: &str| json!({"body": body}).to_string();
         let batch = json!({"Records": [
-            {"messageId": "one", "body": "hello"},
-            {"messageId": "two", "body": "retry-once", "attributes": {"ApproximateReceiveCount": "1"}},
-            {"messageId": "three", "body": "world"}
+            {"messageId": "one", "body": job("hello")},
+            {"messageId": "two", "body": job("retry-once"), "attributes": {"ApproximateReceiveCount": "1"}},
+            {"messageId": "three", "body": job("world")},
+            {"messageId": "four", "body": "not-json"}
         ]});
         let response = local.invoke(&batch).await.unwrap();
         assert_eq!(
             response,
-            json!({"batchItemFailures": [{"itemIdentifier": "two"}]})
+            json!({"batchItemFailures": [{"itemIdentifier": "two"}, {"itemIdentifier": "four"}]})
         );
         let retry = json!({"Records": [
-            {"messageId": "two", "body": "retry-once", "attributes": {"ApproximateReceiveCount": "2"}}
+            {"messageId": "two", "body": job("retry-once"), "attributes": {"ApproximateReceiveCount": "2"}}
         ]});
         assert_eq!(
             local.invoke(&retry).await.unwrap(),
@@ -166,10 +168,13 @@ async fn a_queue_binds_both_lambdas_and_owns_its_mapping() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let sent = tokio::time::timeout(Duration::from_secs(15), local.invoke(&json!("first")))
-        .await
-        .unwrap()
-        .unwrap();
+    let sent = tokio::time::timeout(
+        Duration::from_secs(15),
+        local.invoke(&json!({"body":"first"})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(sent.is_string());
     publisher.kill().await.unwrap();
     app.destroy(&options).await.unwrap();
@@ -202,9 +207,9 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let sqs = aws_sdk_sqs::Client::new(&config);
     let app = Stack::new("jobs").program(|cx| async move { jobs::declare(&cx, Build::default()) });
-    let mut local = LocalStack::start(&app, "test_dev", env!("CARGO_BIN_EXE_jobs"))
-        .await
-        .unwrap();
+    let binary = std::env::var_os("SPELTER_TEST_BOOTSTRAP")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_jobs").into());
+    let mut local = LocalStack::start(&app, "test_dev", binary).await.unwrap();
     let url = local.deployment.output::<String>("url").unwrap();
     let mut logs = local.logs();
     let submit = local.function("Submit").unwrap();
@@ -224,6 +229,18 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
         ids.push(response.text());
     }
     assert_ne!(ids[0], ids[1]);
+    let aws = spelter_aws::Aws::from_config(config);
+    let sender = aws
+        .client::<spelter_aws::sqs::SendMessage<jobs::Jobs>>(&local.deployment, "Jobs")
+        .await
+        .unwrap();
+    let direct = sender
+        .emit(jobs::Job {
+            body: "from deploy".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!ids.contains(&direct));
     let counts = async || {
         let attrs = sqs
             .get_queue_attributes()
@@ -246,7 +263,7 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
     };
     let verify = async {
         let mut seen = Vec::new();
-        while seen.len() < 3 {
+        while seen.len() < 4 {
             let line = logs.recv().await.unwrap();
             if line.function == "Consume"
                 && line.stream == spelter_aws::lambda::testing::Stream::Stdout
@@ -259,6 +276,7 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
             format!("processed {} attempt 1", ids[0]),
             format!("retry {}", ids[1]),
             format!("processed {} attempt 2", ids[1]),
+            format!("processed {direct} attempt 1"),
         ];
         expected.sort();
         assert_eq!(seen, expected);

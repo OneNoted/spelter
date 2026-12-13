@@ -73,7 +73,9 @@ mod secret;
 mod stack;
 mod value;
 
-pub use binding::{Bindings, Given, Grant, Group, Host, Wired, Wiring, allowed, connect};
+pub use binding::{
+    Bindings, EventSink, Given, Grant, Group, Host, Wired, Wiring, allowed, connect,
+};
 pub use command::{Artifact, Command};
 pub use provider::{Apply, Changes, Delete, Forecast, Found, Observe, Planning, Prior, Provider};
 pub use reference::StackRef;
@@ -122,8 +124,8 @@ pub use serde_json;
 /// What a spelter program usually needs in scope.
 pub mod prelude {
     pub use crate::{
-        Bindings, Declare, Handle, Input, Output, RemovalPolicy, Resource, ResourceExt, Result,
-        ResultExt, Scope, Secret, Stack, StackInfo, StackRef, bail, declare, interpolate, outputs,
-        secret,
+        Bindings, Declare, EventSink, Handle, Input, Output, RemovalPolicy, Resource, ResourceExt,
+        Result, ResultExt, Scope, Secret, Stack, StackInfo, StackRef, bail, declare, interpolate,
+        outputs, secret,
     };
 }

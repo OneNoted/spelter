@@ -26,9 +26,8 @@
 //!
 //! - A client only has the operations its field was granted.
 //!   `api.read.put(...)` does not compile.
-//! - Clients exist only inside the deployed function. Nothing can call a
-//!   cloud through one while the stack is being planned, because at that
-//!   point there is no value of the struct.
+//! - Planning a host records the grant without constructing a client.
+//!   A caller connecting separately to a deployment uses its own credentials.
 //! - A grant no code uses is an unused field, and the compiler says so.
 
 use std::collections::BTreeMap;
@@ -42,6 +41,14 @@ use spelter_core::{Data, Error, Hidden, Result, Tree};
 use crate::resource::{Handle, Resource};
 use crate::scope::Scope;
 use crate::value::{Input, Pending};
+
+/// Accept one event and return the destination's receipt. A caller can
+/// choose an implementation through its bindings or supply one in a test.
+/// Only acknowledge the source after the destination accepts the event.
+pub trait EventSink<T>: Sync {
+    type Receipt;
+    fn emit(&self, event: T) -> impl Future<Output = Result<Self::Receipt>> + Send;
+}
 
 /// A kind of resource that runs code: a Lambda function, a Worker, a
 /// container.

@@ -129,6 +129,28 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
     assert_eq!(plan.count(Action::Create), 2, "{plan}");
 
     let deployment = app.deploy(&options).await.unwrap();
+    let aws = spelter_aws::Aws::from_config(config.clone());
+    let write = aws
+        .client::<s3::PutObject<notes::Notes>>(&deployment, "Notes")
+        .await
+        .unwrap();
+    let read = aws
+        .client::<s3::GetObject<notes::Notes>>(&deployment, "Notes")
+        .await
+        .unwrap();
+    let delete = aws
+        .client::<s3::DeleteObject<notes::Notes>>(&deployment, "Notes")
+        .await
+        .unwrap();
+    write.put("seed", [0, 255]).await.unwrap();
+    assert_eq!(read.get("seed").await.unwrap().unwrap(), [0, 255]);
+    delete.delete("seed").await.unwrap();
+    assert_eq!(read.get("seed").await.unwrap(), None);
+    assert!(
+        aws.client::<s3::GetObject<notes::Notes>>(&deployment, "Api")
+            .await
+            .is_err()
+    );
     let bucket: String = deployment.output("bucket").unwrap();
     let bucket_arn: String = deployment.output("bucket_arn").unwrap();
     let function: String = deployment.output("function").unwrap();
@@ -288,14 +310,17 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
     // function it is and what a deploy would have wired to each field of
     // `Api`. The secret is not in its environment; it fetches it.
     let local = LocalLambda::start().await.unwrap();
-    let mut function = tokio::process::Command::new(env!("CARGO_BIN_EXE_notes"))
-        .envs(local.env("Api", "test"))
-        .envs(local.wiring(&json!({ "read": bucket, "write": bucket })))
-        .envs(local.secret_wiring(&parameter))
-        .env_remove("NOTES_WRITE_TOKEN")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut function = tokio::process::Command::new(
+        std::env::var_os("SPELTER_TEST_BOOTSTRAP")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_notes").into()),
+    )
+    .envs(local.env("Api", "test"))
+    .envs(local.wiring(&json!({ "read": bucket, "write": bucket })))
+    .envs(local.secret_wiring(&parameter))
+    .env_remove("NOTES_WRITE_TOKEN")
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
 
     let exchange = async {
         let refused = local.http("PUT", "/shopping", "milk").await.unwrap();

@@ -16,12 +16,18 @@ impl Declare for Jobs {
     }
 }
 
-spelter::declare! {
-    pub Publish: Function<sqs::SendMessage<Jobs>> = Function::new("Publish").events(publish);
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Job {
+    pub body: String,
 }
 
-async fn submit(
-    publisher: &lambda::InvokeFunction<Publish>,
+lambda::rpc! {
+    pub Publish: sqs::SendMessage<Jobs> = publish(Job) -> String;
+}
+
+/// The stack chooses whether a job goes through the publisher or straight to SQS.
+pub async fn submit<P: EventSink<Job, Receipt = String>>(
+    publisher: &P,
     request: lambda::Request,
 ) -> Result<lambda::Response<String>, lambda::Error> {
     if request.method() != "POST" {
@@ -29,16 +35,18 @@ async fn submit(
             .status(405)
             .body("use POST".into())?);
     }
-    let job = std::str::from_utf8(request.body())?;
-    let id: String = publisher.invoke(job).await?;
+    let job = Job {
+        body: std::str::from_utf8(request.body())?.to_owned(),
+    };
+    let id = publisher.emit(job).await?;
     Ok(lambda::Response::builder().status(202).body(id)?)
 }
 
 async fn publish(
     sender: &sqs::SendMessage<Jobs>,
-    event: lambda::Event<String>,
+    event: lambda::Event<Job>,
 ) -> Result<String, lambda::Error> {
-    Ok(sender.send(event.payload).await?)
+    Ok(sender.emit(event.payload).await?)
 }
 
 async fn consume(
@@ -48,12 +56,13 @@ async fn consume(
     Ok(event
         .payload
         .process(|message| async move {
+            let job: Job = message.json().map_err(|_| ())?;
             let attempt = message
                 .attributes
                 .get("ApproximateReceiveCount")
                 .map(String::as_str)
                 .unwrap_or("1");
-            if message.body == "retry-once" && attempt == "1" {
+            if job.body == "retry-once" && attempt == "1" {
                 println!("retry {}", message.message_id);
                 return Err(());
             }
@@ -66,8 +75,11 @@ async fn consume(
 pub fn declare(cx: &Scope, build: Build) -> Result<spelter::Outputs> {
     let queue = cx.add(Jobs);
     let producer = cx.add(Publish.declare(cx.info()).build(build.clone()));
-    cx.bind::<Publish>(&producer)
-        .add(Function::new("Submit").build(build.clone()).http(submit));
+    cx.bind::<Publish>(&producer).add(
+        Function::new("Submit")
+            .build(build.clone())
+            .http(submit::<lambda::InvokeFunction<Publish>>),
+    );
     let consumer = sqs::QueueEventSource::<Jobs>::subscribe(
         cx,
         "Delivery",

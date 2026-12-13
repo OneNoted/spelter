@@ -46,8 +46,9 @@
 //!
 //! The types rule out three mistakes. `api.photos.put(...)` does not
 //! compile, because reading was all that was granted. A function without a
-//! handler cannot be declared. And no client exists while the stack is
-//! planned, so nothing can call AWS through one from your machine.
+//! handler cannot be declared. Planning a function records its grants
+//! without connecting its clients. After deployment, [`crate::Aws::client`]
+//! connects a separate client using the caller's credentials.
 
 mod build;
 #[cfg(not(spelter_function))]
@@ -58,7 +59,9 @@ mod function;
 #[cfg(feature = "invoke")]
 mod invoke;
 #[cfg(feature = "invoke")]
-pub use invoke::InvokeFunction;
+pub use crate::rpc;
+#[cfg(feature = "invoke")]
+pub use invoke::{InvokeFunction, Rpc};
 #[cfg(not(spelter_function))]
 pub mod testing;
 

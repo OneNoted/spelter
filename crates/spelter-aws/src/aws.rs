@@ -40,6 +40,13 @@ pub struct Aws {
     pub(crate) local_delivery: bool,
 }
 
+/// A runtime capability that can also connect to the result of a deployment.
+#[cfg(not(spelter_function))]
+pub trait DeploymentClient: spelter::Bindings<crate::lambda::Function> {
+    type Target: spelter::Resource;
+    fn wiring(attrs: <Self::Target as spelter::Resource>::Attrs) -> Self::Wiring;
+}
+
 impl Default for Aws {
     /// [`Aws::from_env`].
     fn default() -> Self {
@@ -79,6 +86,19 @@ impl Aws {
                 identity: OnceCell::new(),
             }),
         }
+    }
+
+    /// Connect to a deployed resource using this provider's credentials.
+    /// This does not assume the deployed function's role.
+    #[cfg(not(spelter_function))]
+    pub async fn client<C: DeploymentClient>(
+        &self,
+        deployment: &spelter::Deployment,
+        id: &str,
+    ) -> Result<C> {
+        let attrs = deployment.resource::<C::Target>(id)?;
+        let env = crate::lambda::Env::new(self.config().await.clone());
+        C::connect(C::wiring(attrs), &env).await
     }
 
     /// The SDK configuration, loaded on first use.

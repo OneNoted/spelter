@@ -6,6 +6,7 @@
 //! Resources:
 //!
 //! - [`s3::Bucket`]
+//! - [`sqs::Queue`] and [`sqs::Subscription`]
 //! - [`lambda::Function`], a Lambda function whose code is your Rust
 //!   program
 //!
@@ -13,6 +14,8 @@
 //!
 //! - [`s3::GetObject`], [`s3::PutObject`], [`s3::DeleteObject`],
 //!   [`s3::ListObjects`]
+//! - [`sqs::SendMessage`] and [`sqs::QueueEventSource`]
+//! - `lambda::InvokeFunction` and `lambda::rpc!` with the `invoke` feature
 //! - [`lambda::SecretValue`], a secret read at start from an encrypted
 //!   parameter only that function may read
 //!
@@ -65,5 +68,7 @@ pub mod s3;
 pub mod sqs;
 
 pub use aws::Aws;
+#[cfg(not(spelter_function))]
+pub use aws::DeploymentClient;
 
 spelter::manages!(Aws: s3::Bucket, lambda::Function<()>, sqs::Queue, sqs::Subscription);

@@ -28,7 +28,8 @@ pub struct Queue {
     pub visibility_timeout: Option<u32>,
 }
 
-/// The ability to publish a message to exactly one queue.
+/// The ability to publish a message to exactly one queue. Use
+/// [`EventSink::emit`] for JSON or [`Self::send`] for an unencoded body.
 pub struct SendMessage<Q> {
     client: aws_sdk_sqs::Client,
     url: String,
@@ -49,6 +50,21 @@ impl<Q: Declare<Resource = Queue> + Default + 'static> Bindings<Function> for Se
             url,
             marker: PhantomData,
         })
+    }
+}
+
+#[cfg(not(spelter_function))]
+impl<Q: Declare<Resource = Queue> + Default + 'static> crate::DeploymentClient for SendMessage<Q> {
+    type Target = Queue;
+    fn wiring(attrs: QueueAttrs) -> String {
+        attrs.url
+    }
+}
+
+impl<Q, T: Serialize + Send> EventSink<T> for SendMessage<Q> {
+    type Receipt = String;
+    async fn emit(&self, event: T) -> Result<String> {
+        self.send(serde_json::to_string(&event)?).await
     }
 }
 
@@ -93,9 +109,38 @@ impl<Q: Declare<Resource = Queue> + Default + 'static> Bindings<Function> for Qu
 }
 
 impl<Q: Declare<Resource = Queue> + Default + 'static> QueueEventSource<Q> {
+    /// Forward each JSON message to a bound destination. The function can
+    /// poll this queue and gets only the additional grants requested by S.
+    /// Decoding or delivery errors fail just that record.
+    pub fn pipe<T, S>(cx: &Scope, id: &str, function: Function) -> Handle<Function<(Self, S)>>
+    where
+        T: serde::de::DeserializeOwned + Send + 'static,
+        S: Bindings<Function> + EventSink<T> + Send,
+    {
+        async fn forward<T, S, Q>(
+            (_, sink): &(QueueEventSource<Q>, S),
+            event: lambda::Event<Batch>,
+        ) -> Result<BatchResponse, lambda::Error>
+        where
+            T: serde::de::DeserializeOwned + Send,
+            S: EventSink<T>,
+        {
+            Ok(event.payload.forward::<T>(sink).await)
+        }
+        Self::attach(cx, id, function.events(forward::<T, S, Q>))
+    }
+
     /// Declare the queue, the consumer with its poll permissions and the
     /// mapping which enables partial batch responses.
     pub fn subscribe(cx: &Scope, id: &str, function: Function<Self>) -> Handle<Function<Self>> {
+        Self::attach(cx, id, function)
+    }
+
+    fn attach<B: Bindings<Function> + Send + Sync>(
+        cx: &Scope,
+        id: &str,
+        function: Function<B>,
+    ) -> Handle<Function<B>> {
         let queue = cx.resolve::<Q>();
         let handler = cx.add(function);
         cx.add(Subscription::new(id, &queue.arn, &handler.arn));
@@ -134,6 +179,14 @@ pub struct Message {
     pub attributes: std::collections::BTreeMap<String, String>,
 }
 
+impl Message {
+    /// Decode this record inside the batch callback so a malformed body retries independently.
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_str(&self.body)
+            .with_context(|| format!("decoding SQS message {}", self.message_id))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Batch {
     #[serde(rename = "Records")]
@@ -153,6 +206,18 @@ pub struct Failure {
 }
 
 impl Batch {
+    /// Forward decoded records, retrying malformed bodies and rejected sends.
+    pub async fn forward<T: serde::de::DeserializeOwned>(
+        self,
+        sink: &impl EventSink<T>,
+    ) -> BatchResponse {
+        self.process(|message| async move {
+            let value: T = message.json()?;
+            sink.emit(value).await.map(|_| ())
+        })
+        .await
+    }
+
     /// Process every standard-queue record. Lambda retries only the IDs
     /// returned here when the mapping enables partial batch responses.
     pub async fn process<F, Fut, E>(self, mut run: F) -> BatchResponse

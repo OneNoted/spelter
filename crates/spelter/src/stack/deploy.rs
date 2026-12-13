@@ -68,20 +68,31 @@ impl Deployment {
             .with_context(|| format!("reading the stack output {name:?}"))
     }
 
+    /// Look up the attributes of one resource by ID, checking its declared type first.
+    pub fn resource<R: crate::Resource>(&self, id: &str) -> Result<R::Attrs> {
+        let kind = self.resource_types.get(id).ok_or_else(|| {
+            Error::invalid(format!("no resource named {id:?} in this deployment"))
+        })?;
+        if kind != R::TYPE {
+            return Err(Error::invalid(format!(
+                "{id} is {kind}, expected {}",
+                R::TYPE
+            )));
+        }
+        let value = self
+            .resources
+            .get(id)
+            .ok_or_else(|| Error::msg(format!("missing deployed attributes for {id}")))?;
+        serde_json::from_value(value.clone())
+            .with_context(|| format!("reading deployed attributes for {id}"))
+    }
+
     /// Read all instances of a resource type from this deployment, by logical ID.
     pub fn resources_of<R: crate::Resource>(&self) -> Result<BTreeMap<&str, R::Attrs>> {
         self.resource_types
             .iter()
             .filter(|(_, kind)| kind.as_str() == R::TYPE)
-            .map(|(id, _)| {
-                let value = self
-                    .resources
-                    .get(id)
-                    .ok_or_else(|| Error::msg(format!("missing deployed attributes for {id}")))?;
-                let attrs = serde_json::from_value(value.clone())
-                    .with_context(|| format!("reading deployed attributes for {id}"))?;
-                Ok((id.as_str(), attrs))
-            })
+            .map(|(id, _)| Ok((id.as_str(), self.resource::<R>(id)?)))
             .collect()
     }
 

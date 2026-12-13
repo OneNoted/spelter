@@ -71,6 +71,10 @@ pub struct Env {
 }
 
 impl Env {
+    pub(crate) fn new(config: SdkConfig) -> Self {
+        Self { config }
+    }
+
     /// The SDK configuration of the running function: its role's
     /// credentials and its region. Build service clients from it.
     pub fn config(&self) -> &SdkConfig {
@@ -387,9 +391,7 @@ impl<B: Bindings<Function> + Send + Sync> Resource for Function<B> {
         let serve = self.serve?;
         Some(Box::new(move || {
             Box::pin(async move {
-                let env = Env {
-                    config: aws_config::load_defaults(BehaviorVersion::latest()).await,
-                };
+                let env = Env::new(aws_config::load_defaults(BehaviorVersion::latest()).await);
                 let wiring = wiring(&env.config).await?;
                 let given: B = spelter::connect::<Function, B>(wiring, &env).await?;
                 serve(given).await

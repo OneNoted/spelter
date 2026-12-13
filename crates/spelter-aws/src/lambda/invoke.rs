@@ -39,6 +39,56 @@ where
     }
 }
 
+#[cfg(not(spelter_function))]
+impl<F> crate::DeploymentClient for InvokeFunction<F>
+where
+    F: Declare + Default + 'static,
+    F::Resource: Resource<Attrs = FunctionAttrs>,
+{
+    type Target = F::Resource;
+    fn wiring(attrs: FunctionAttrs) -> String {
+        attrs.arn
+    }
+}
+
+/// A JSON method whose declaration fixes the request and response types.
+pub trait Rpc: Declare {
+    type Request: Serialize + DeserializeOwned + Send + 'static;
+    type Response: Serialize + DeserializeOwned + 'static;
+}
+
+impl<F: Rpc> EventSink<F::Request> for InvokeFunction<F> {
+    type Receipt = F::Response;
+    async fn emit(&self, event: F::Request) -> Result<Self::Receipt> {
+        self.call(event).await
+    }
+}
+
+impl<F: Rpc> InvokeFunction<F> {
+    /// Call the declared method. The callee and caller share one signature.
+    pub async fn call(&self, request: F::Request) -> Result<F::Response> {
+        self.invoke(request).await
+    }
+}
+
+/// Declare a Lambda function and check its event handler against the RPC signature.
+#[macro_export]
+macro_rules! rpc {
+    ($(#[$meta:meta])* $vis:vis $name:ident : $bindings:ty = $handler:ident($input:ty) -> $output:ty $(;)?) => {
+        ::spelter::declare! {
+            $(#[$meta])*
+            $vis $name: $crate::lambda::Function<$bindings> =
+                $crate::lambda::Function::new(stringify!($name))
+                    .events::<$bindings, $input, _, $output, _>($handler);
+        }
+
+        impl $crate::lambda::Rpc for $name {
+            type Request = $input;
+            type Response = $output;
+        }
+    };
+}
+
 impl<F> InvokeFunction<F> {
     /// Wait for a JSON response. A function error fails the call even when
     /// the Lambda service accepted the request.
