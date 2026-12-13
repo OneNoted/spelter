@@ -34,15 +34,16 @@ docs at 2.0.0-beta.88.
 | 3 | Least privilege falls out of the shape | "We guarantee you least privilege policies by combining the runtime code and the infrastructure code." (05:04) | Yes, and the compiler flags a grant no code uses |
 | 4 | If it compiles, the infrastructure is sound | "There's no such thing as a missing IAM policy, a missing environment variable." (05:04) | Grants, wiring, handlers and secrets are typed. The last deletion of a resource type can require an explicit provider |
 | 5 | A service carries its own infrastructure, and can be swapped | "Providing the Layer is what brings the infrastructure in." (docs, Layers) | Yes. A trait and a type |
-| 6 | Clients exist only at run time | Runtime code requires `RuntimeContext` (docs, Phases) | Yes. No value of the struct exists while planning |
+| 6 | Clients exist only at run time | Runtime code requires `RuntimeContext` (docs, Phases) | Planning records grants. The handler gets clients at startup. A separate client can connect to a completed deployment with the caller's credentials |
 | 7 | Take the code and deploy it yourself | "The only thing that should exist would be the code." (50:35) | Yes. Clone and run |
-| 8 | The same program on your machine, in a preview, in production | "There's no difference between your local version and your deployed version." (07:06) | Notes runs locally with AWS Emulator. Two Workers run in local Wrangler. Preview and live checks remain |
+| 8 | The same program on your machine, in a preview, in production | "There's no difference between your local version and your deployed version." (07:06) | Notes passed the same HTTP checks locally and on AWS. Two Workers run in local Wrangler. Hosted previews and live Workers remain open |
 | 9 | The function does not carry the deployer | "The provisioning lives behind the guard, never on the runtime path." (docs, Phases) | Yes. The function is built without it, and the build checks |
 | 10 | Anything with an API | "We're targeting anything with an API." (08:06) | S3, Lambda, SQS, event source mappings and local Workers. See the [provider inventory](provider-inventory.md) |
 
 Rows 2 to 6 and 9 are held by tests, named under
 [Evidence](#the-properties-pinned). Rows 1 and 7 hold because the engine is
-a library the program links. Row 8 is covered locally by [the two example launchers](../README.md#try-it).
+a library the program links. Row 8 is covered by the [local examples](../README.md#try-it)
+and the [disposable AWS stage](../scripts/verify-aws).
 
 Alchemy also has layers above infrastructure: a domain model, AI processes,
 one program on several clouds. Those are out of scope for the foundation.
@@ -90,8 +91,8 @@ The first version had these problems. Each line says what was done.
 | 7 | The internals were JSON with magic keys, found by a thread-local | Replaced by the document format. No thread-local, no magic keys |
 | 8 | The plan was a preview, not a promise. Lifecycle was flags in one long function. Errors were strings. No lock, no limit | Rebuilt. See [The engine](#the-engine) |
 | 9 | Deleting needed what a crash loses | Fixed. A provider must be able to find a resource from its identity and props. Delete is handed the attributes only as a hint that may be missing |
-| 10 | No local loop | **Open.** Step 5 |
-| 11 | One commit, no checkpoints, no CI | A baseline commit on the `foundation` branch. Still no CI |
+| 10 | No local loop | [Local development](parity.md#2-prove-a-whole-aws-application) includes HTTP requests, queue delivery and restarts |
+| 11 | One commit, no checkpoints, no CI | Checkpoints on the `foundation` branch and a [CI workflow](../.github/workflows/check.yml) for the local suites |
 
 ## Evidence
 
@@ -102,14 +103,14 @@ The first version had these problems. Each line says what was done.
 | 2, 6 | `spelter/tests/functions.rs`, `notes/tests/emulator.rs` | A field declares the resource, grants it, wires the function and becomes a client inside it |
 | 3 | `spelter-aws/tests/ui/operation_not_granted.rs` | Calling an operation that was not granted does not compile |
 | 3 | `spelter-aws/tests/ui/grant_never_used.rs` | Rust's unused-field lint names a grant no code uses. With the lint denied, the build fails |
-| 4 | `tests/ui` in both crates, nine cases in all | Missing handler, a handler given something that is not a binding, a secret printed, serialized, passed as a plain prop or read by a provider outside `apply`, a resource type its provider does not list |
+| 4 | [Core](../crates/spelter/tests/ui) and [AWS](../crates/spelter-aws/tests/ui) compile-fail tests | Reject missing handlers, invalid bindings, mismatched RPC signatures, unsafe uses of secrets and resources missing from the provider's list |
 | 5 | `a_service_carries_its_resources_and_swapping_it_swaps_them` | One type changes. The old resource and grant go, the new ones come, the handler is untouched, and the plan says so in words |
 | 5 | `spelter-aws/tests/services.rs` | The same shape compiles with real Lambda and S3 types and a plain `async fn` in the trait, and the handler runs against a store held in memory |
 | 9 | `a_binary_that_can_deploy_is_told_from_one_that_cannot`, and the build itself | The build of a function refuses a binary with the deployer in it |
 
-Two limits. The unused-grant lint only sees private fields; a `pub` field
-in a library is never reported. And the service test deploys to the pretend
-cloud; the AWS form is checked to compile, not deployed.
+The unused-grant lint only sees private fields. The service substitution
+test compares two plans. The live Jobs deployment exercises the version
+that calls a publisher through Lambda.
 
 ### The engine, killed at every point
 
@@ -510,11 +511,9 @@ Rust behaviour against Alchemy before a second language SDK.
 | 2 | The engine: state machine, plan as a promise, error kinds, lock | The simulation passes with no ignored test | Done |
 | 3 | The primitives: one way to declare, honest prop types, a capability defined once, providers built from the environment | The property tests pass; the notes example loses its plumbing | Done. The tests were rewritten to the new shapes, so "unchanged" did not hold |
 | 4 | The function build leaves the deployer out. Providers move to lean clients | The function binary links no control-plane SDK, and its size is measured | Half done. 17.0 MB against 23.9 MB, no IAM or Lambda client. STS is still in it through the credentials crate, and providers still use whole SDKs |
-| 5 | Start an emulator, deploy and serve a function. Point the same checks at a deployed stage | The same tests pass locally and in a deployed stage | The Rust [dev service](../crates/spelter-aws/src/emulator.rs), watcher and [HTTP checks](../scripts/notes-check) work locally. Live stage pending |
+| 5 | Start an emulator, deploy and serve a function. Point the same checks at a deployed stage | The same tests pass locally and in a deployed stage | [HTTP checks](../scripts/notes-check) passed with the [dev service](../crates/spelter-aws/src/emulator.rs) and a [disposable stage on AWS](../scripts/verify-aws) |
 | 6 | A Go SDK for one bucket, one function, one capability, with the engine packaged inside it | The Go and Rust programs emit the same document and both deploy to the emulator; the closure rules pass through the real boundary | Deferred |
 | 7 | Encrypted state for generated secrets | Copied state restores the secret with the correct key and rejects tampering | [Tested](../crates/spelter/tests/encrypted.rs) |
-
-Also not done: a deploy to a real AWS account, and CI.
 
 ## Open questions
 

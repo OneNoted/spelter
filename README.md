@@ -100,6 +100,7 @@ small program under `tests/ui` with the error the compiler must give.
 | Declaring a function that has no handler | `` `NoHandler` is not something a `Function` can be given `` |
 | A handler whose first parameter is not a set of bindings | `` `Settings` is not something a `Function` can be given `` |
 | Calling an operation that was not granted, such as `put` on a `GetObject` | ``no method named `put` found for struct `GetObject<B>` `` |
+| [Calling a typed Lambda method with the wrong argument or result type](crates/spelter-aws/tests/ui/rpc_signature.rs) | ``expected `String`, found integer`` or ``expected `bool`, found `String` `` |
 | Granting something no code uses, with `#![deny(dead_code)]` | ``field `uploads` is never read`` |
 | Printing a secret | `` `spelter::Secret` doesn't implement `std::fmt::Display` `` |
 | Writing a secret out as JSON | ``the trait bound `spelter::Secret: serde::Serialize` is not satisfied`` |
@@ -109,9 +110,9 @@ small program under `tests/ui` with the error the compiler must give.
 
 Two more hold by construction and need no error.
 
-- **No client exists while the stack is planned.** A client is a field of the
-  bindings struct, and that struct is only ever built inside the deployed
-  function. Nothing can call AWS through one from your machine.
+- **Planning a function records its grants.** The handler receives its
+  clients at startup. After a deploy, `Aws::client` can also connect to a
+  resource from your machine using your own AWS credentials.
 - **Each declared resource names its provider.** The stack builds it from
   the environment. If you remove the last declaration of a type, keep its
   provider available through `Stack::provide` until cleanup finishes.
@@ -255,27 +256,28 @@ to the upstream behaviours they cover and tracks the remaining work.
 | Plans, dependency order, replacement, recovery, adoption, removal policies, stages, sealed secrets, retries and locking | [Lifecycle tests](crates/spelter-engine/tests/lifecycle.rs) driven by documents against an in-memory cloud |
 | Retry and rollback after interrupted deployments | [Simulation](crates/spelter-engine/tests/simulation.rs) across engine, cloud and user-selected names, including stalls and lost replies |
 | Typed props, outputs, secrets, resources as types, scoped bindings and services | [Stacks](crates/spelter/tests/stack.rs), [functions](crates/spelter/tests/functions.rs) and [notes scopes](examples/notes/tests/scopes.rs) |
-| The compile-time guarantees above | 9 programs that must fail to compile |
-| `AWS.S3.Bucket` and `AWS.Lambda.Function` lifecycles, the role and policy a function's bindings add up to, function URLs, secrets in Parameter Store and their rotation | Tests against the [AWS Emulator](https://github.com/aws/aws-emulator), and the commands above run by hand against it |
-| The runtime half: the deployed program serving requests with the clients and the secret it was given | The real binary, started the way Lambda starts it, against the emulator |
-| Lambda calls, SQS subscriptions and partial retries | [Jobs](examples/jobs/tests/queue.rs) matches HTTP response IDs to the consumer's logs and checks that the queue drains |
+| The compile-time guarantees above | [Core](crates/spelter/tests/ui) and [AWS](crates/spelter-aws/tests/ui) programs that must fail to compile |
+| S3 and Lambda lifecycles, execution roles, function URLs and Parameter Store | [Emulator tests](examples/notes/tests/emulator.rs) and a [live deployment](scripts/verify-aws) in `eu-north-1` |
+| Deployed Notes API | [HTTP checks](scripts/notes-check) verified binary readback, rejected unauthorized writes and confirmed the previous token stopped working after rotation |
+| Lambda calls, SQS subscriptions and partial retries | [Local Jobs tests](examples/jobs/tests/queue.rs) check mixed batches and queue drain. The [live AWS check](scripts/verify-aws) matched both message IDs in CloudWatch and saw the failed job succeed on its second delivery |
 | Workers, service bindings, KV and queue delivery | [Two Rust Workers](examples/edge) running together in local Wrangler |
 | Shared state and migration | [Separate PostgreSQL sessions](crates/spelter-postgres/tests/shared.rs) test locking and rollback. [CLI tests](examples/files/tests/cli.rs) move a stage between stores |
 
 ### Remaining gaps
 
-The AWS tests use an emulator and a local Rust runtime. A live deployment
-still needs to verify IAM enforcement, role propagation and Lambda event
-delivery. The Cloudflare provider writes local Wrangler configurations.
+The live AWS checks compare inline grants and exercise the allowed operations.
+Testing denied AWS calls under each execution role remains open.
+The Cloudflare provider writes local Wrangler configurations.
 KV and queues are local bindings. Remote provisioning remains open.
 
 The engine can [replace and repair peers](crates/spelter-engine/tests/cycles.rs)
 in cycles that use stable peer attributes, including references in resource
 properties. External inputs can arrive during deployment. A cycle that needs
-a value produced by applying one of its own peers still fails at plan time. A local Lambda runs one request at a
-time. The caller observes a deadline, but a timeout cannot interrupt code
-in a separate process. Profile creation, external secret services, remote
-log streaming and hosted per-PR previews remain open.
+a value produced by applying one of its own peers still fails at plan time.
+A local Lambda runs one request at a time. The caller observes a deadline,
+but a timeout cannot interrupt code in a separate process.
+Profile creation, external secret services, remote log streaming and hosted
+per-PR previews remain open.
 
 Lambda plans build the function. Direct uploads must fit the 50 MB limit
 and `.spelter/artifacts` retains builds. The [upstream inventory](docs/provider-inventory.md)
@@ -491,11 +493,6 @@ versions implicitly used the root bucket. Keep the original root declaration
 and bind it as above if you want to keep sharing. Otherwise the old bucket
 can appear as a deletion. Binding a handle does not move data.
 
-**Upgrading local state.** Older versions could write two scoped IDs such as
-`A_/B` and `A/_B` to the same file. Spelter migrates surviving rows to
-distinct paths. If one row was already overwritten, restore it from a backup
-or reconcile the affected resource before deploying.
-
 **A capability is ordinary code.** Both halves are one `impl`. This is
 `s3::GetObject`, shortened:
 
@@ -648,7 +645,7 @@ has succeeded.
 | A binding's contract and its implementation Layer | One `impl Bindings<Host>` with `grant` and `connect` |
 | A Layer that owns its resources | A struct that derives `Bindings`, used as a field; a trait when there is more than one way to provide it |
 | Constructor Effect returning `{ fetch }` | `.http(serve)` with `async fn serve(api: &Api, request)` |
-| `RuntimeContext` marks what only works inside a handler | Clients exist only inside the deployed function |
+| `RuntimeContext` marks what only works inside a handler | The host connects the handler's bindings at startup. A deployment client uses the caller's credentials |
 | A missing provider is a type error | Each resource type names its provider |
 | `RemovalPolicy.protect()`, `RemovalPolicy.retain()` | `.protect()`, `.retain()` |
 | `adopt(true)`, `adopt(false)` | `.adopt()`, `.adopt_if(false)` |

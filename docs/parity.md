@@ -146,7 +146,11 @@ scripts/check postgres
   by ARN. Forward binary HTTP requests and responses. Report readiness,
   init errors, timeouts and tagged logs. Check for remote resources while
   holding the stage lock. Use the same deployment for handler discovery.
-- [ ] Verify those HTTP checks on a deployed stage.
+- [x] Run the [same HTTP checks](../scripts/notes-check) against a live
+  Notes function URL in `eu-north-1`. Verify binary readback, rotate the
+  Parameter Store secret and confirm the old token receives HTTP 401.
+  Check for an empty next plan and no drift, then verify resource deletion
+  through the AWS APIs.
 - [x] Mix local and remote resources, switch providers and remember each
   generation's provider through failed replacement and cleanup.
 - [x] **[Bindings](https://alchemy.run/infrastructure-as-effects/binding/) and
@@ -169,13 +173,21 @@ scripts/check postgres
   uploaded bytes and inline IAM grants with the expected values, run the
   packaged binaries locally, rotate the Notes token, check the next plan
   and drift, destroy and verify absence through the emulator APIs.
-- [ ] Verify actual SQS delivery and retries on AWS. Trace calls across
-  functions and extend event sources and sinks beyond the queue example.
+- [x] [Live Jobs deployment](../scripts/verify-aws) in `eu-north-1`. Invoke
+  the private Submit function and match the SQS message IDs returned by
+  Publish to the Consume logs in CloudWatch. The first job succeeded on
+  its first delivery. AWS redelivered the failed job with the same ID
+  after the queue's 180-second visibility timeout. It succeeded on attempt two.
+- [ ] Trace calls across functions and extend event sources and sinks
+  beyond the queue example.
 - [x] [AWS emulator](../examples/notes/tests/emulator.rs). Exercise the
   notes runtime and secret rotation. Enable S3 versioning, repair a suspended
   bucket and delete all versions and delete markers when force destroy is set.
-- [ ] **[AWS](https://alchemy.run/aws/).** Verify least privilege, role
-  propagation and secret rotation on AWS. Expand S3 and Lambda options,
+- [x] Deploy new execution roles on AWS, compare the action and resource
+  pairs in the inline policies with each handler's declared permissions,
+  and exercise the handlers under those roles.
+- [ ] **[AWS](https://alchemy.run/aws/).** Test that AWS denies operations
+  outside each role's grants. Expand S3 and Lambda options,
   including notifications, aliases and networking. Track IAM,
   messaging, storage, compute, networking, DNS and observability separately.
 - [x] **[CLI](https://alchemy.run/cli/).** [Exercise](../examples/files/tests/cli.rs)
@@ -191,8 +203,10 @@ scripts/check postgres
 - [ ] Add profile creation and login, external secret services, remote
   log streaming and hosted CI previews.
 
-Run `scripts/check aws` with AWS Emulator installed. See the
-[local setup](../README.md#try-it) for prerequisites.
+Run `scripts/check aws` and `scripts/check lambda` with AWS Emulator installed.
+The [live check](../scripts/verify-aws) requires an explicit profile and region,
+creates billable resources and exposes a public Notes URL. See the
+[setup and cleanup instructions](../README.md#try-it).
 
 ### 3. Repeat on Cloudflare, then expand coverage
 
