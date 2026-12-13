@@ -69,8 +69,10 @@ a cloud reports a write or whether IAM accepts a policy.
   must wait and must stop on failure. Extend this to builds and commands.
 - [x] **[Circular bindings][cycles].** Reserve stable identities where the
   provider supports it, wire the peers, then reconcile. Interrupt and resume.
-  Refuse unsatisfiable cycles before mutation. The supported cycles use
-  bindings with stable attributes and inputs known at plan time. Replace
+  Accept stable peer attributes in properties and grants. Reject peer
+  references to unknown attributes before mutation. Wait for external
+  inputs at apply time, then checkpoint all peers together. Stop for a
+  new plan if a late input changes an approved peer identity. Replace
   one peer in either order, recover its reserved identity after failure
   and rewire the other peer. When both peers change, hold back the
   downstream consumer until the whole cycle recovers.
@@ -105,8 +107,9 @@ a cloud reports a write or whether IAM accepts a policy.
 - [x] Recover one missing peer or a whole stable binding cycle from state.
   Repair changes to Lambda memory, timeout and environment, SQS visibility,
   subscription batch size and the local Worker configuration.
-- [ ] Test drift across the remaining provider fields and support cycles
-  whose inputs depend on values first produced during apply.
+- [ ] Test drift across the remaining provider fields. Cycles that require
+  late outputs from their own members need provider support for a separate
+  creation and wiring step.
 
 See [renames](../crates/spelter-engine/tests/rename.rs),
 [references](../crates/spelter/tests/references.rs),
@@ -155,9 +158,19 @@ scripts/check postgres
   Match message IDs with handler logs, verify the failed job's second
   attempt and check visible and in-flight counts. Separately send a mixed
   batch and verify [partial batch responses][batches].
-- [ ] Verify actual SQS delivery and retries on AWS. Exercise service
-  substitution, deploy-time clients, traced calls between functions,
-  additional sources, sinks and RPC.
+- [x] [Typed RPC](../crates/spelter-aws/tests/ui/rpc_signature.rs) rejects
+  mismatched arguments and results. [Swap the HTTP handler's destination](../examples/jobs/tests/calls.rs)
+  between Lambda and SQS. Check both plans, the input and output grants of
+  a queue pipe, and partial retries for malformed JSON or a failed sink.
+- [x] Connect S3 and SQS clients to a deployment with the caller's credentials.
+  Read and write binary data, reject an incompatible resource kind and trace
+  a directly submitted message through the local consumer.
+- [x] [Release builds](../scripts/verify-aws) on Linux x86-64. Compare the
+  uploaded bytes and inline IAM grants with the expected values, run the
+  packaged binaries locally, rotate the Notes token, check the next plan
+  and drift, destroy and verify absence through the emulator APIs.
+- [ ] Verify actual SQS delivery and retries on AWS. Trace calls across
+  functions and extend event sources and sinks beyond the queue example.
 - [x] [AWS emulator](../examples/notes/tests/emulator.rs). Exercise the
   notes runtime and secret rotation. Enable S3 versioning, repair a suspended
   bucket and delete all versions and delete markers when force destroy is set.

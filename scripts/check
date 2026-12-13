@@ -57,12 +57,16 @@ def aws():
     run("scripts/aws-local", "--stage", "preview_42", "--check")
 
 
+def packages():
+    run("scripts/aws-local", "--", "scripts/verify-aws", "--emulator")
+
+
 def edge():
     run("scripts/edge-local", "--test")
 
 
 if __name__ == "__main__":
-    suites = {fn.__name__: fn for fn in (core, postgres, aws, edge)}
+    suites = {"core": core, "postgres": postgres, "aws": aws, "edge": edge, "lambda": packages}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="?", choices=[*suites, "all"], default="all")
     args = parser.parse_args()

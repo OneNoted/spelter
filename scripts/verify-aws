@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Exercise the release builds in a fresh stage, then destroy that stage."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import platform
+import runpy
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+notes_check = runpy.run_path(str(ROOT / "scripts/notes-check"))["check"]
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def aws(*args, missing=None):
+    command = ["aws", "--output", "json", "--no-cli-pager", *args]
+    result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=90)
+    if result.returncode:
+        expected = (missing,) if isinstance(missing, str) else missing or ()
+        if any(f"({code})" in result.stderr for code in expected):
+            return None
+        raise RuntimeError(f"AWS {args[0]} {args[1]} failed. {result.stderr.strip()}")
+    return json.loads(result.stdout or "{}")
+
+
+def policy(function, expected):
+    def values(value):
+        return value if isinstance(value, list) else [value]
+
+    result = aws(
+        "iam",
+        "get-role-policy",
+        "--role-name",
+        function["role_name"],
+        "--policy-name",
+        "spelter-bindings",
+    )
+    statements = result["PolicyDocument"]["Statement"]
+    actual = {
+        (action, resource)
+        for rule in statements
+        if rule["Effect"] == "Allow"
+        for action in values(rule["Action"])
+        for resource in values(rule["Resource"])
+    }
+    require(actual == expected, f"Grant mismatch for {function['name']} {actual ^ expected}")
+
+
+def verify_package(function):
+    digest = function["code_sha256"]
+    path = Path(os.environ["SPELTER_DIR"]) / "artifacts" / (digest + ".zip")
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == digest, "Lambda archive hash mismatch")
+    with zipfile.ZipFile(path) as archive:
+        entry = archive.getinfo("bootstrap")
+        require(entry.external_attr >> 16 & 0o111, "Lambda bootstrap is not executable")
+        require(
+            archive.read(entry).startswith(b"\x7fELF"), "Lambda bootstrap is not a Linux binary"
+        )
+    remote = aws("lambda", "get-function-configuration", "--function-name", function["name"])
+    require(
+        base64.b64decode(remote["CodeSha256"]).hex() == digest, "Lambda uploaded different code"
+    )
+
+
+def exercise_bootstrap(package, resources):
+    if (sys.platform, platform.machine()) != ("linux", "x86_64"):
+        print("Local bootstrap execution requires Linux x86_64. Checked archive only.", flush=True)
+        return
+    target, test, entry = {
+        "notes": (
+            "emulator",
+            "the_deployed_program_serves_requests_with_the_clients_and_secret_it_was_given",
+            "Api",
+        ),
+        "jobs": (
+            "queue",
+            "http_calls_the_publisher_and_the_queue_retries_only_the_failed_job",
+            "Submit",
+        ),
+    }[package]
+    digest = resources[entry]["code_sha256"]
+    if package == "jobs":
+        require(
+            all(resources[name]["code_sha256"] == digest for name in ("Publish", "Consume")),
+            "Jobs functions should use the same binary",
+        )
+    with tempfile.TemporaryDirectory() as folder:
+        binary = Path(folder) / "bootstrap"
+        path = Path(os.environ["SPELTER_DIR"]) / "artifacts" / (digest + ".zip")
+        with zipfile.ZipFile(path) as archive:
+            binary.write_bytes(archive.read("bootstrap"))
+        binary.chmod(0o700)
+        result = subprocess.run(
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                package,
+                "--test",
+                target,
+                test,
+                "--",
+                "--ignored",
+                "--exact",
+            ],
+            check=True,
+            env=dict(os.environ, SPELTER_TEST_BOOTSTRAP=str(binary)),
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        print(result.stdout, flush=True)
+        require("1 passed" in result.stdout, "No test ran against the release binary")
+
+
+def check_notes(resources, live, cli):
+    api = resources["Api"]
+    objects = resources["Notes"]["arn"] + "/*"
+    region, account = api["arn"].split(":")[3:5]
+    parameter = f"arn:aws:ssm:{region}:{account}:parameter{api['secrets_parameter']}"
+    policy(
+        api,
+        {
+            ("s3:ListBucket", resources["Notes"]["arn"]),
+            ("s3:GetObject", objects),
+            ("s3:GetObjectVersion", objects),
+            ("s3:PutObject", objects),
+            ("ssm:GetParameter", parameter),
+        },
+    )
+    original = os.environ["NOTES_WRITE_TOKEN"]
+    if live:
+        url = urlsplit(api["url"])
+        require(
+            url.scheme == "https" and url.hostname.endswith(f".lambda-url.{region}.on.aws"),
+            "Unexpected Notes URL",
+        )
+        notes_check(api["url"], original)
+    os.environ["NOTES_WRITE_TOKEN"] = secrets.token_urlsafe(32)
+    plan = cli("plan", "--json")
+    require(
+        [(c["id"], c["action"]) for c in plan["changes"] if c["action"] != "noop"]
+        == [("Api", "update")],
+        "Rotating the token should update only Api",
+    )
+    cli("deploy", "--yes")
+    if live:
+        notes_check(api["url"], os.environ["NOTES_WRITE_TOKEN"], previous=original)
+
+
+def submit(function, job):
+    event = {
+        "version": "2.0",
+        "routeKey": "$default",
+        "rawPath": "/",
+        "rawQueryString": "",
+        "headers": {"content-type": "text/plain", "host": "localhost"},
+        "requestContext": {
+            "accountId": "anonymous",
+            "apiId": "check",
+            "requestId": "check",
+            "stage": "$default",
+            "routeKey": "$default",
+            "timeEpoch": 0,
+            "http": {
+                "method": "POST",
+                "path": "/",
+                "protocol": "HTTP/1.1",
+                "sourceIp": "127.0.0.1",
+                "userAgent": "spelter",
+            },
+        },
+        "body": job,
+        "isBase64Encoded": False,
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "reply"
+        result = aws(
+            "lambda",
+            "invoke",
+            "--function-name",
+            function["name"],
+            "--payload",
+            base64.b64encode(json.dumps(event).encode()).decode(),
+            "--cli-binary-format",
+            "base64",
+            str(path),
+        )
+        require("FunctionError" not in result, "The submitted job failed")
+        reply = json.loads(path.read_bytes())
+        require(reply["statusCode"] == 202 and reply["body"], "Missing SQS message ID")
+        return reply["body"]
+
+
+def check_jobs(resources, live):
+    queue = resources["Jobs"]
+    policy(resources["Submit"], {("lambda:InvokeFunction", resources["Publish"]["arn"])})
+    policy(resources["Publish"], {("sqs:SendMessage", queue["arn"])})
+    policy(
+        resources["Consume"],
+        {
+            ("sqs:" + action, queue["arn"])
+            for action in ("ReceiveMessage", "DeleteMessage", "GetQueueAttributes")
+        },
+    )
+    mapping = aws("lambda", "get-event-source-mapping", "--uuid", resources["Delivery"]["uuid"])
+    require(
+        mapping["EventSourceArn"] == queue["arn"]
+        and mapping["FunctionArn"] == resources["Consume"]["arn"]
+        and "ReportBatchItemFailures" in mapping["FunctionResponseTypes"],
+        "Invalid mapping",
+    )
+    if not live:
+        return
+    first = submit(resources["Submit"], "first")
+    retry = submit(resources["Submit"], "retry-once")
+    require(first != retry, "Reused job ID")
+    group = "/aws/lambda/" + resources["Consume"]["name"]
+    deadline = time.monotonic() + queue["visibility_timeout"] + 150
+    while time.monotonic() < deadline:
+        result = aws(
+            "logs",
+            "filter-log-events",
+            "--log-group-name",
+            group,
+            missing="ResourceNotFoundException",
+        )
+        lines = [entry["message"].strip() for entry in (result or {}).get("events", [])]
+        expected = [
+            f"processed {first} attempt 1",
+            f"retry {retry}",
+            f"processed {retry} attempt 2",
+        ]
+        if all(line in lines for line in expected):
+            require(
+                not any(f"processed {first} attempt 2" in line for line in lines),
+                "The acknowledged message was redelivered",
+            )
+            print("Matched both message IDs and the retry in the AWS consumer logs.", flush=True)
+            return
+        time.sleep(5)
+    raise RuntimeError("Missing delivery or retry in the AWS consumer logs")
+
+
+def verify_absent(resources):
+    # A missing state row alone does not establish that the service deleted the object.
+    def gone(*args, missing="ResourceNotFoundException"):
+        deadline = time.monotonic() + 90
+        while aws(*args, missing=missing) is not None:
+            require(time.monotonic() < deadline, f"Still present after destroy: {args[:2]}")
+            time.sleep(2)
+
+    for name in ("Api", "Submit", "Publish", "Consume"):
+        if name in resources:
+            function = resources[name]
+            gone("lambda", "get-function-configuration", "--function-name", function["name"])
+            gone("iam", "get-role", "--role-name", function["role_name"], missing="NoSuchEntity")
+            if function.get("secrets_parameter"):
+                gone(
+                    "ssm",
+                    "get-parameter",
+                    "--name",
+                    function["secrets_parameter"],
+                    "--query",
+                    "Parameter.Name",
+                    missing="ParameterNotFound",
+                )
+    if "Delivery" in resources:
+        gone("lambda", "get-event-source-mapping", "--uuid", resources["Delivery"]["uuid"])
+    if "Jobs" in resources:
+        gone(
+            "sqs",
+            "get-queue-url",
+            "--queue-name",
+            resources["Jobs"]["name"],
+            missing=("AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist"),
+        )
+    if "Notes" in resources:
+        gone(
+            "s3api",
+            "head-bucket",
+            "--bucket",
+            resources["Notes"]["name"],
+            missing=("404", "NoSuchBucket", "NotFound"),
+        )
+
+
+def exercise(package, live):
+    def cli(*command):
+        env = dict(os.environ, CARGO_MANIFEST_DIR=str(ROOT / "examples" / package))
+        result = subprocess.run(
+            [binary, *command], env=env, check=True, text=True, stdout=subprocess.PIPE
+        )
+        if command[0] in ("state", "plan", "drift"):
+            return json.loads(result.stdout)
+
+    target = json.loads(
+        subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
+    )["target_directory"]
+    binary = Path(target) / "debug" / package
+    require(not cli("state", "export")["rows"], "Stage must be empty")
+    resources = {}
+    log_groups = []
+    try:
+        cli("deploy", "--yes")
+        rows = cli("state", "export")["rows"]
+        resources = {name: row["current"]["attrs"] for name, row in rows.items()}
+        for name, row in rows.items():
+            if row["type"] == "AWS.Lambda.Function":
+                function = resources[name]
+                verify_package(function)
+                if live:
+                    group = "/aws/lambda/" + function["name"]
+                    if not has_group(group):
+                        log_groups.append(group)
+        if not live:
+            exercise_bootstrap(package, resources)
+        if package == "notes":
+            check_notes(resources, live, cli)
+        else:
+            check_jobs(resources, live)
+        changes = cli("plan", "--json")["changes"]
+        pending = [
+            (c["id"], c["action"], c["leftovers"])
+            for c in changes
+            if c["action"] != "noop" or c["leftovers"]
+        ]
+        require(changes and not pending, f"{package} did not converge. Pending changes {pending}")
+        cli("drift", "--json")
+    finally:
+        cli("destroy", "--yes")
+        require(not cli("state", "export")["rows"], f"{package} still has state")
+        for group in log_groups:
+            if has_group(group):
+                aws("logs", "delete-log-group", "--log-group-name", group)
+                require(not has_group(group), f"Log group remains: {group}")
+        verify_absent(resources)
+    print(f"Verified {package} package, grants, convergence, drift and teardown.", flush=True)
+
+
+def has_group(group):
+    response = aws("logs", "describe-log-groups", "--log-group-name-prefix", group)
+    return any(g["logGroupName"] == group for g in response["logGroups"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--emulator", action="store_true")
+    target.add_argument("--profile", help="AWS profile for a disposable live deployment")
+    parser.add_argument("--region")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    if args.emulator:
+        endpoint = urlsplit(os.environ.get("AWS_ENDPOINT_URL", ""))
+        require(
+            endpoint.scheme == "https"
+            and endpoint.hostname == "127.0.0.1"
+            and endpoint.port
+            and "SPELTER_DEV_BOOTSTRAP" in os.environ,
+            "Run this with scripts/check lambda",
+        )
+    else:
+        require(args.region and args.profile, "Specify the AWS profile and region")
+        for key in list(os.environ):
+            if key.startswith(("AWS_", "SPELTER_")):
+                del os.environ[key]
+        os.environ.update(
+            AWS_PROFILE=args.profile,
+            AWS_REGION=args.region,
+            AWS_DEFAULT_REGION=args.region,
+            AWS_IGNORE_CONFIGURED_ENDPOINT_URLS="true",
+            AWS_EC2_METADATA_DISABLED="true",
+        )
+        aws("sts", "get-caller-identity")
+    stage = "verify_" + secrets.token_hex(6)
+    root = Path(os.environ["SPELTER_DIR"]) if args.emulator else ROOT / ".spelter" / stage
+    os.environ.update(
+        SPELTER_DIR=str(root), SPELTER_STAGE=stage, NOTES_WRITE_TOKEN=secrets.token_urlsafe(32)
+    )
+    print(
+        "Testing", "private emulator" if args.emulator else args.profile, "stage", stage, flush=True
+    )
+    subprocess.run(["cargo", "build", "--locked", "-p", "notes", "-p", "jobs"], check=True)
+    for package in ("notes", "jobs"):
+        exercise(package, not args.emulator)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    main()

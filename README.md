@@ -270,8 +270,9 @@ delivery. The Cloudflare provider writes local Wrangler configurations.
 KV and queues are local bindings. Remote provisioning remains open.
 
 The engine can [replace and repair peers](crates/spelter-engine/tests/cycles.rs)
-in circular bindings with stable attributes. It rejects cycles that need
-values first produced during apply. A local Lambda runs one request at a
+in cycles that use stable peer attributes, including references in resource
+properties. External inputs can arrive during deployment. A cycle that needs
+a value produced by applying one of its own peers still fails at plan time. A local Lambda runs one request at a
 time. The caller observes a deadline, but a timeout cannot interrupt code
 in a separate process. Profile creation, external secret services, remote
 log streaming and hosted per-PR previews remain open.
@@ -345,6 +346,22 @@ Only `Publish` gets the send grant. To call another Lambda from your own
 handler, enable the `invoke` feature on `spelter-aws` and bind
 [`InvokeFunction<F>`](crates/spelter-aws/src/lambda/invoke.rs) to its declaration.
 
+[Jobs](examples/jobs/src/lib.rs) gives callers and the handler a shared
+request and response type.
+
+```rust
+lambda::rpc! {
+    pub Publish: sqs::SendMessage<Jobs> = publish(Job) -> String;
+}
+```
+
+A client bound to `Publish` can call `publisher.call(job).await?` and get a
+`String` back. The HTTP handler accepts any `EventSink<Job, Receipt = String>`.
+Choose `InvokeFunction<Publish>` to go through the publisher, or
+`SendMessage<Jobs>` to send directly. The [two plans](examples/jobs/tests/calls.rs)
+give the handler different permissions. `QueueEventSource::pipe` forwards
+JSON records to a sink and retries only failed deliveries or invalid bodies.
+
 `dev` starts every function and gives each public function URL a local
 listener. Naming a function also exposes that handler locally on the
 requested port. Other listeners get free ports. Subscription handlers
@@ -379,6 +396,22 @@ To run the same HTTP checks against this stage, export `NOTES_WRITE_TOKEN`
 and run `scripts/notes-check "$NOTES_URL"` with the deployed HTTPS URL.
 This writes one new note under a random key. Run `cargo run -p notes -- destroy`
 to remove the demo stage and its notes.
+
+To test **both examples in a disposable AWS stage**, use a dedicated test
+profile and an explicit region. This creates billable resources and a public
+Notes URL. Jobs stays private. The runner rotates a random write token,
+checks the old token is rejected, invokes Jobs and waits for the consumer's
+retry in CloudWatch. It destroys the stage on exit and checks the AWS APIs
+for leftover resources. Allow several minutes for the queue visibility timeout.
+
+```sh
+scripts/verify-aws --profile my-test-profile --region eu-north-1
+```
+
+If interrupted during cleanup, keep the printed `verify_…` stage and the
+matching `.spelter/<stage>` directory. To resume, set `AWS_PROFILE`,
+`AWS_REGION`, `SPELTER_STAGE` and `SPELTER_DIR` to those same values and
+run `cargo run --locked -p <example> -- destroy` for the interrupted example.
 
 Every program has `deploy`, `plan`, `drift`, `destroy`, `outputs`, `document`,
 `state`, `list` and `providers`. Linked providers supply the implementations
@@ -432,6 +465,16 @@ capability passes from the deploy to the running code travels under the
 name of the field that holds it, so there is no environment variable to
 name twice.
 
+**Using a deployed resource from your Rust program.** After a successful
+deploy, `deployment.resource::<s3::Bucket>("Notes")?` reads the typed
+attributes. To read a note with your own AWS credentials, connect a client
+to that deployment. Spelter checks the resource kind before connecting.
+
+```rust
+let read = aws.client::<s3::GetObject<notes::Notes>>(&deployment, "Notes").await?;
+let note = read.get("shopping").await?;
+```
+
 **Bindings use the function's scope.** Adding `notes::api()` in scopes
 `Alice` and `Bob` gives each its own bucket, `Alice/Notes` and `Bob/Notes`.
 To share a bucket, bind its handle explicitly.
@@ -447,6 +490,11 @@ public.scope("Bob").add(notes::api());
 versions implicitly used the root bucket. Keep the original root declaration
 and bind it as above if you want to keep sharing. Otherwise the old bucket
 can appear as a deletion. Binding a handle does not move data.
+
+**Upgrading local state.** Older versions could write two scoped IDs such as
+`A_/B` and `A/_B` to the same file. Spelter migrates surviving rows to
+distinct paths. If one row was already overwritten, restore it from a backup
+or reconcile the affected resource before deploying.
 
 **A capability is ordinary code.** Both halves are one `impl`. This is
 `s3::GetObject`, shortened:
@@ -635,12 +683,15 @@ providers. The default uses the same providers as a normal deploy.
 Run `scripts/check core` with Python 3 and Rust. It checks formatting,
 Clippy, the workspace tests and each example's Lambda build separately.
 Service tests are marked ignored in a regular Cargo run. Run
-[`scripts/check`](scripts/check) for the full suite, or choose one service.
+[`scripts/check`](scripts/check) for the full suite. [CI](.github/workflows/check.yml)
+runs the same suites separately. All service checks use isolated local services.
+The live AWS command above is opt-in.
 
 | Command | Requirements and checks |
 | --- | --- |
 | `scripts/check postgres` | `initdb` and `pg_ctl` on PATH or in `PG_BIN`. Starts a temporary server on a private Unix socket for locking, rollback and CLI migration. |
 | `scripts/check aws` | AWS Emulator on PATH or at `AWS_EMULATOR_BIN`. Exercises Notes and Jobs, including the HTTP listener, S3, SQS and Lambda calls. |
+| `scripts/check lambda` | AWS Emulator, AWS CLI v2 and Cargo Lambda or cargo-zigbuild with Zig. Checks uploaded release packages, grants, updates, drift and teardown. On Linux x86-64 it runs both packaged binaries against the local runtime. |
 | `scripts/check edge` | Wrangler, `worker-build` and the Wasm target described above. Checks the gateway, Worker binding, KV, queue delivery, drift and cleanup. |
 
 The simulation prints a seed when it fails. Run one case again with
