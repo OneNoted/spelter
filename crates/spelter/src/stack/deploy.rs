@@ -140,7 +140,7 @@ impl App {
             ..Options::stage(stage)
         };
         let stage = self.stage(&options)?;
-        let scope = self.configured_scope(&stage, &options);
+        let scope = self.configured_scope(&stage, &options, Phase::Dev);
         scope.provide_local(provider);
         let outputs = (self.program)(scope.clone()).await?;
         let collected = scope.collect(outputs.0)?;
@@ -156,7 +156,7 @@ impl App {
     /// List public attributes by linked resource type without evaluating
     /// the program. Provider configuration on the stack takes precedence.
     pub async fn list_kind(&self, kind: &str, options: &Options) -> Result<Vec<Json>> {
-        let scope = self.configured_scope(&self.stage(options)?, options);
+        let scope = self.configured_scope(&self.stage(options)?, options, Phase::Plan);
         scope.ensure_kind(kind, options.local)?;
         scope
             .collect(Vec::new())?
@@ -165,8 +165,8 @@ impl App {
             .await
     }
 
-    fn configured_scope(&self, stage: &str, options: &Options) -> Scope {
-        let scope = Scope::new(&self.name, stage, Phase::Plan, options.local);
+    fn configured_scope(&self, stage: &str, options: &Options, phase: Phase) -> Scope {
+        let scope = Scope::new(&self.name, stage, phase, options.local);
         for provide in &self.deploy.provide {
             provide(&scope);
         }
@@ -174,7 +174,7 @@ impl App {
     }
 
     async fn scope(&self, stage: &str, options: &Options) -> Result<Scope> {
-        let scope = self.configured_scope(stage, options);
+        let scope = self.configured_scope(stage, options, Phase::Plan);
         let rows = self.deploy.state.list(&self.name, stage).await?;
         scope.recover_providers(&rows)?;
         Ok(scope)
@@ -209,7 +209,7 @@ impl App {
     /// The stack document: what the program declares, as data.
     pub async fn document(&self, options: &Options) -> Result<Document> {
         let stage = self.stage(options)?;
-        let scope = self.configured_scope(&stage, options);
+        let scope = self.configured_scope(&stage, options, Phase::Plan);
         let outputs = (self.program)(scope.clone()).await?;
         Ok(scope.collect(outputs.0)?.document)
     }
@@ -281,7 +281,7 @@ impl App {
     /// Includes objects outside this stack. Takes no ownership.
     pub async fn list<R: crate::Resource>(&self, options: &Options) -> Result<Vec<R::Attrs>> {
         let stage = self.stage(options)?;
-        let scope = self.configured_scope(&stage, options);
+        let scope = self.configured_scope(&stage, options, Phase::Plan);
         scope.ensure_provider::<R>();
         let providers = scope.collect(Vec::new())?.providers;
         providers

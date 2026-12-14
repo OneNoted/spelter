@@ -159,6 +159,8 @@ fn run() -> io::Result<ExitCode> {
     stack
         .current_dir(dir)
         .args(args)
+        // Dev can rebuild this exact stack, including its features and SDK.
+        .env("SPELTER_CARGO_LAUNCHER", env::current_exe()?)
         .env_remove("SPELTER_FUNCTION");
     #[cfg(unix)]
     {

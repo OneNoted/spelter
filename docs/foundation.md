@@ -214,15 +214,26 @@ A Cargo target at the project root can import application types directly.
 A standalone entry uses the bundled SDK. Both paths run native Rust with
 the caller’s filesystem access. They make no promise of pure declaration.
 
-For Workers, `cargo spelter build --stage prod --out release` creates a
-portable artifact. The release contains public settings and content
-digests. Paths, build steps, provider credentials and the state backend
-stay outside it. A fresh runner links a pinned publisher and consumes only
-data from the build. It checks the destination, permits updates to an
-existing Worker and rejects changes to the domain or resource bindings.
-The build can still supply arbitrary application code. The workflow,
-its maintainers, the publisher and the code running with granted bindings
-are part of the trust boundary.
+For Workers, the application type itself is the interface. A
+[derive](../crates/spelter-macros/src/worker.rs) builds a native declaration
+and a Wasm entry point. The handler receives its dependencies as fields on
+`&self`. Features own groups of fields and can be composed by value. The
+final Wasm carries the handler identity, names and types. Comparing it to
+the native declaration catches target-specific changes even when both
+targets compile. A custom section identifies what the module declares.
+It cannot attest to the behaviour of its code.
+
+`cargo spelter build --stage prod --out release` creates a portable
+artifact with public settings and content digests. Paths, build steps,
+provider credentials and the state backend stay outside it. A fresh
+runner links a pinned publisher and consumes only data from the build.
+The [executable Lean policy](../crates/spelter-cloudflare/proof) checks the
+binding contract and decides whether to approve the plan under the stage
+lock. Before an upload it checks that the actual Worker address, digest,
+variables and URL settings satisfy that same review. An unchanged decision
+authorises no provider writes.
+The application can still supply arbitrary code. The workflow, toolchain,
+publisher, Rust projection and provider implementation remain trusted.
 
 The [state Worker](../state-worker) verifies a GitHub job identity for one
 stage. Each state update is fenced by a random owner ID. Remote lock

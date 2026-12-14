@@ -118,6 +118,7 @@ fn identifier(s: &str) -> bool {
 pub struct WorkerBuild {
     cwd: PathBuf,
     profile: String,
+    optimize: bool,
     command: Option<(String, Vec<String>)>,
     assets: Option<PathBuf>,
     browser: Vec<BrowserWasm>,
@@ -135,6 +136,7 @@ impl WorkerBuild {
         Self {
             cwd: ".".into(),
             profile: "release".into(),
+            optimize: true,
             command: None,
             browser: Vec::new(),
             assets: None,
@@ -187,11 +189,19 @@ impl WorkerBuild {
         name: impl Into<Input<String>>,
         compatibility_date: &str,
     ) -> WorkerScript {
+        self.script_checked(id, account_id, name, compatibility_date, |_| Ok(()))
+    }
+
+    pub(super) fn script_checked(
+        self,
+        id: &str,
+        account_id: impl Into<Input<String>>,
+        name: impl Into<Input<String>>,
+        compatibility_date: &str,
+        check: impl Fn(&Artifact) -> Result<()> + Clone + Send + Sync + 'static,
+    ) -> WorkerScript {
         let has_assets = self.assets.is_some();
-        let package = Output::compute(move || {
-            let build = self.clone();
-            async move { tokio::task::spawn_blocking(move || build.prepare()).await? }
-        });
+        let package = self.output(check);
         let script = WorkerScript::new(
             id,
             account_id,
@@ -209,7 +219,31 @@ impl WorkerBuild {
         }
     }
 
-    pub(super) fn prepare(&self) -> Result<Package> {
+    pub(super) fn has_assets(&self) -> bool {
+        self.assets.is_some()
+    }
+
+    pub(crate) fn local(mut self) -> Self {
+        self.optimize = false;
+        self
+    }
+
+    pub(crate) fn modules(self) -> Result<Artifact> {
+        Ok(self.prepare(|_| Ok(()))?.modules)
+    }
+
+    pub(super) fn output(
+        self,
+        check: impl Fn(&Artifact) -> Result<()> + Clone + Send + Sync + 'static,
+    ) -> Output<Package> {
+        Output::compute(move || {
+            let build = self.clone();
+            let check = check.clone();
+            async move { tokio::task::spawn_blocking(move || build.prepare(check)).await? }
+        })
+    }
+
+    pub(super) fn prepare(&self, check: impl FnOnce(&Artifact) -> Result<()>) -> Result<Package> {
         let cache = self.cwd.join("target/spelter/workers");
         fs::create_dir_all(&cache)?;
         let lock = fs::File::options()
@@ -217,10 +251,24 @@ impl WorkerBuild {
             .append(true)
             .open(cache.join("build.lock"))?;
         lock.lock()?;
+        // A dev build must never overwrite the pair used by a release.
+        let mut output = "build";
         match &self.command {
             Some((program, args)) => self.run(program, args)?,
-            None => self.run("worker-build", ["--profile", &self.profile, "--locked"])?,
+            None if self.optimize => {
+                self.run("worker-build", ["--profile", &self.profile, "--locked"])?
+            }
+            None => {
+                output = "target/spelter/dev-build";
+                self.run(
+                    "worker-build",
+                    ["--dev", "--no-opt", "--locked", "--out-dir", output],
+                )?;
+            }
         }
+        let modules = pin_modules(&self.cwd.join(output), &cache)?;
+        // A rejected Worker must leave the last browser build alone.
+        check(&modules)?;
         for browser in &self.browser {
             browser.build(
                 self,
@@ -230,7 +278,7 @@ impl WorkerBuild {
             )?;
         }
         Ok(Package {
-            modules: pin_modules(&self.cwd.join("build"), &cache)?,
+            modules,
             assets: self
                 .assets
                 .as_ref()
@@ -239,13 +287,9 @@ impl WorkerBuild {
         })
     }
 
-    fn run(
-        &self,
-        program: &str,
-        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
-    ) -> Result<()> {
+    pub(crate) fn tool(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
-        command.args(args).current_dir(&self.cwd).env_clear();
+        command.current_dir(&self.cwd).env_clear();
         // A build has no use for a Cloudflare token or runtime secrets.
         // As with Cargo itself the local toolchain and build code are trusted.
         for key in [
@@ -266,6 +310,40 @@ impl WorkerBuild {
                 command.env(key, value);
             }
         }
+        command
+    }
+
+    // Use one set of rustc flags for all Worker crates in a workspace.
+    // Switching the remap prefix per package invalidates all dependencies.
+    fn workspace_root(&self) -> Result<PathBuf> {
+        #[derive(Deserialize)]
+        struct Workspace {
+            root: PathBuf,
+        }
+        let output = self
+            .tool("cargo")
+            .args(["locate-project", "--workspace"])
+            .output()?;
+        if !output.status.success() {
+            return Err(Error::invalid(
+                "could not locate the Cargo workspace for the Worker",
+            ));
+        }
+        let workspace: Workspace = serde_json::from_slice(&output.stdout)?;
+        Ok(workspace
+            .root
+            .parent()
+            .ok_or_else(|| Error::invalid("Cargo returned an invalid workspace path"))?
+            .canonicalize()?)
+    }
+
+    fn run(
+        &self,
+        program: &str,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    ) -> Result<()> {
+        let mut command = self.tool(program);
+        command.args(args);
         // A panic location can embed the entire checkout or Cargo registry
         // path in public Wasm. Give native builds stable source names across
         // developer machines and CI, including paths that contain spaces.
@@ -275,12 +353,15 @@ impl WorkerBuild {
                 .or_else(|| {
                     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo"))
                 });
-            let root = self.cwd.canonicalize()?;
+            let root = self.workspace_root()?;
             let mut flags = vec![format!("--remap-path-prefix={}=/app", root.display())];
             if let Some(cargo) = cargo {
                 flags.push(format!("--remap-path-prefix={}=/cargo", cargo.display()));
             }
             command.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+            if !self.optimize {
+                command.env("CARGO_PROFILE_DEV_DEBUG", "0");
+            }
         }
         // Keep stdout reserved for the CLI's JSON result.
         let status = command

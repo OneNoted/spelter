@@ -14,7 +14,7 @@ use crate::resource::{Declare, Handle, RemovalPolicy, Resource, Run, StackInfo};
 #[cfg(not(spelter_function))]
 use crate::value::Pending;
 
-/// Which of its two lives a spelter program is living.
+/// Why Spelter is evaluating the program.
 ///
 /// The same program runs when you deploy and again inside every function it
 /// deployed. Declaring resources means "record what should exist" in the
@@ -23,6 +23,8 @@ use crate::value::Pending;
 pub enum Phase {
     /// Deploying, planning or destroying: declarations are collected.
     Plan,
+    /// Declaring an isolated local session with a local-only engine.
+    Dev,
     /// Running inside the deployed function with this ID.
     Runtime {
         /// The function this process is.
@@ -307,7 +309,7 @@ impl Scope {
                     *run = resource.run();
                 }
             }
-            Phase::Plan => self.record(id, &local, resource),
+            Phase::Plan | Phase::Dev => self.record(id, &local, resource),
         }
         handle
     }

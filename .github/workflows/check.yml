@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, postgres, aws, edge]
+        suite: [core, postgres, aws, edge, proof]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -35,6 +35,9 @@ jobs:
         run: |
           rustup toolchain install 1.96.1 --profile minimal --component rustfmt,clippy
           rustup default 1.96.1
+      - name: Install Lean for the production policy
+        if: matrix.suite == 'proof'
+        run: scripts/ci-lean
       - name: Locate PostgreSQL tools
         if: matrix.suite == 'postgres'
         run: |

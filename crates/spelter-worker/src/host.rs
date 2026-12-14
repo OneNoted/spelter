@@ -28,3 +28,13 @@ pub enum Binding {
         secret_name: String,
     },
 }
+
+/// Native metadata for a Worker crate. Service links point at other Workers
+/// directly, so the stack only needs to name its public entry point.
+#[derive(Clone, Copy)]
+pub struct Source {
+    pub name: &'static str,
+    pub directory: &'static str,
+    pub contract: &'static str,
+    pub services: &'static [(&'static str, &'static Source)],
+}

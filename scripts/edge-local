@@ -4,27 +4,20 @@ import argparse
 import os
 from pathlib import Path
 import json
-import re
-import signal
+import socket
+import sys
 import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def smoke(worker, log):
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline and worker.poll() is None:
-        match = re.search(r"Ready on (http://127\.0\.0\.1:\d+)", log.read_text())
-        if match:
-            break
-        time.sleep(0.2)
-    else:
-        raise SystemExit("Wrangler did not become ready.\n" + log.read_text()[-1600:])
-    url = match.group(1)
+def smoke():
+    url = os.environ["SPELTER_URL"]
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def request(path, data=None):
@@ -38,13 +31,29 @@ def smoke(worker, log):
     while time.monotonic() < deadline:
         try:
             if request("/processed/shopping") == b"yes":
-                print("Verified the gateway, service binding, KV write and queue receipt.")
+                print(json.dumps(urllib.parse.urlparse(url).port))
                 return
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 raise
         time.sleep(0.25)
     raise SystemExit("The queue consumer did not write the receipt.")
+
+
+def check_bindings(gateway, api):
+    public, backend = (json.loads(path.read_text()) for path in (gateway, api))
+    if public["main"] == backend["main"]:
+        raise SystemExit("The gateway and API must be different builds.")
+    if (public["kv_namespaces"] or any(public["queues"].values())
+            or public["services"] != [{"binding": "API", "service": backend["name"]}]):
+        raise SystemExit("The gateway should only have the API service binding.")
+    if backend["services"] or sorted(kv["binding"] for kv in backend["kv_namespaces"]) != ["NOTES", "RECEIPTS"]:
+        raise SystemExit("The private API should own both KV stores.")
+    producer, = backend["queues"]["producers"]
+    consumer, = backend["queues"]["consumers"]
+    if producer["binding"] != "CHANGES" or producer["queue"] != consumer["queue"]:
+        raise SystemExit("The API should receive its own change messages.")
+    print("Verified the exact binding set for each compiled Worker.")
 
 
 def run(args, temp):
@@ -60,33 +69,24 @@ def run(args, temp):
         )
         return json.loads(result.stdout) if capture else None
 
-    cli("deploy", "--yes")
-    outputs = cli("outputs", capture=True)
-    port = "0" if args.test else env.get("PORT", "8788")
-    cmd = ["wrangler", "dev", "--local", "--ip", "127.0.0.1", "--port", port,
-           "--config", outputs["config"], "--config", outputs["api"]]
-    cwd = Path(outputs["config"]).parent
     if not args.test:
-        os.chdir(cwd)
-        os.execvpe(cmd[0], cmd, env)
+        return cli("dev", "--port", env.get("PORT", "8788"))
+    cli("deploy", "--yes")
     try:
-        log = temp / "wrangler.log"
-        with log.open("w") as out:
-            server = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=out, start_new_session=True)
-            try:
-                smoke(server, log)
-            finally:
-                if server.poll() is None:
-                    os.killpg(server.pid, signal.SIGTERM)
-                try:
-                    server.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    os.killpg(server.pid, signal.SIGKILL)
-                    server.wait()
+        gateway, api = map(Path, cli("outputs", capture=True)["configs"])
+        check_bindings(gateway, api)
+        backend, public = map(Path, cli("dev", "--prepare", "Api", capture=True))
+        check_bindings(public, backend)
+        port = cli("dev", "--", sys.executable, __file__, "--probe", capture=True)
+        with socket.socket() as sock:
+            sock.settimeout(1)
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                raise SystemExit("Wrangler is still listening after the test command exited.")
+        print("Verified the gateway, service binding, KV write, queue receipt and listener cleanup.")
         if any(c["action"] != "noop" for c in cli("plan", "--json", capture=True)["changes"]):
             raise SystemExit("The second plan should be empty.")
         cli("drift", "--json", capture=True)
-        config = Path(outputs["config"])
+        config = gateway
         original = config.read_bytes()
         config.write_bytes(original + b"\n")
         report = cli("drift", "--repair", "--json", capture=True)
@@ -104,8 +104,11 @@ def run(args, temp):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", action="store_true", help="use temporary state and stop after verification")
+    parser.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.test:
+    if args.probe:
+        smoke()
+    elif args.test:
         with tempfile.TemporaryDirectory(prefix="spelter-workers-") as directory:
             run(args, Path(directory))
     else:

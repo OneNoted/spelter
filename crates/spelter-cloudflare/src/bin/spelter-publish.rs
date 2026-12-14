@@ -55,19 +55,34 @@ async fn identity(audience: &str) -> Result<String> {
 
 async fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let (Some(dir), None) = (args.next(), args.next()) else {
-        return Err(Error::invalid("usage: spelter-publish <release-directory>"));
+    let first = args.next();
+    let offline = first.as_deref() == Some(std::ffi::OsStr::new("--check"));
+    let dir = if offline { args.next() } else { first };
+    let (Some(dir), None) = (dir, args.next()) else {
+        return Err(Error::invalid(
+            "usage: spelter-publish [--check] <release-directory>",
+        ));
     };
     let stack = required("SPELTER_STACK")?;
     let domain = required("SPELTER_DOMAIN")?;
+    let release = Release::load(&PathBuf::from(dir), &stack, &domain)?;
+    let receipt = release.verify()?;
+    if offline {
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        return Ok(());
+    }
+    println!(
+        "Lean verified the {stack} binding contract with policy {}",
+        receipt["policy"]
+    );
     let account = required("CLOUDFLARE_ACCOUNT_ID")?;
     required("CLOUDFLARE_ZONE_ID")?;
-    let release = Release::load(&PathBuf::from(dir), &stack, &domain)?;
     let origin = required("SPELTER_STATE_URL")?;
     let state = D1State::github(&origin, identity(&origin).await?)?;
     let result = release
         .publish(Cloudflare::default(), state, &account)
         .await?;
+    println!("Lean approved the locked production plan");
     for (resource, action) in &result.changes {
         println!("{resource} {}", action.done());
     }

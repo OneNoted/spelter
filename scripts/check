@@ -2,6 +2,7 @@
 """Check Spelter with private local services. Select a suite to run it alone."""
 import argparse
 import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -61,16 +62,40 @@ def packages():
     run("scripts/aws-local", "--", "scripts/verify-aws", "--emulator")
 
 
+def proof():
+    root = ROOT / "crates/spelter-cloudflare/proof"
+    with tempfile.TemporaryDirectory(prefix="spelter-lean-") as directory:
+        env = dict(os.environ, LEAN_PATH=directory, ELAN_TOOLCHAIN=(root / "lean-toolchain").read_text().strip())
+        run("lean", "-R", root, "-o", Path(directory) / "Worker.olean", root / "Worker.lean", env=env)
+        checks = subprocess.run(["lean", root / "Checks.lean"], env=env, text=True, stdout=subprocess.PIPE)
+        print(checks.stdout, end="", flush=True)
+        checks.check_returncode()
+        reports = re.findall(r"'Spelter\.(\w+)' depends on axioms: \[(.*?)\]", checks.stdout)
+        expected = {
+            "exactBindings", "confinedWrites", "unchangedDomain", "noSideEffects",
+            "updateAuthorized", "unchangedIsReadOnly", "uploadMatchesPlan",
+        }
+        actual = {name for name, _ in reports}
+        if actual != expected:
+            raise SystemExit(f"Lean reports missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}")
+        for name, axioms in reports:
+            if set(axioms.split(", ")) - {"propext", "Quot.sound"}:
+                raise SystemExit(f"Unexpected axiom in {name}")
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
+        "remote::website::", "--", "--ignored")
+
+
 def edge():
     run("python3", "scripts/test_verify_worker.py")
     run("cargo", "check", "--locked", "-p", "spelter-worker", "--target", "wasm32-unknown-unknown", "--tests")
     run("npm", "--prefix", "state-worker", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
     run("npm", "--prefix", "state-worker", "test")
     run("scripts/edge-local", "--test")
+    run("python3", "scripts/test_worker_reload.py")
 
 
 if __name__ == "__main__":
-    suites = {"core": core, "postgres": postgres, "aws": aws, "edge": edge, "lambda": packages}
+    suites = {"core": core, "postgres": postgres, "aws": aws, "edge": edge, "proof": proof, "lambda": packages}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="?", choices=[*suites, "all"], default="all")
     args = parser.parse_args()

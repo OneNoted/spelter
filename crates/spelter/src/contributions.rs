@@ -32,6 +32,10 @@ pub struct Dev {
 
 /// Serve the stack or start a command inside the provider environment.
 pub enum DevTarget {
+    /// Build the local configuration without starting a listener.
+    Prepare {
+        function: Option<String>,
+    },
     Stack {
         function: Option<String>,
         port: u16,

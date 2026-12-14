@@ -139,6 +139,7 @@ impl Provider<CustomDomain> for Cloudflare {
     }
 
     async fn apply(&self, req: Apply<'_, CustomDomain>) -> Result<DomainAttrs> {
+        self.require_general_deploy()?;
         let api = self.api().await?;
         let p = req.props;
         match p.observe(api, req.attrs).await? {
@@ -171,6 +172,7 @@ impl Provider<CustomDomain> for Cloudflare {
     }
 
     async fn delete(&self, req: Delete<'_, CustomDomain>) -> Result<()> {
+        self.require_general_deploy()?;
         let api = self.api().await?;
         let p = req.props;
         let attrs = match p.observe(api, req.attrs).await? {

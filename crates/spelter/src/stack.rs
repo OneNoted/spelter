@@ -311,3 +311,9 @@ impl App {
         ExitCode::FAILURE
     }
 }
+
+impl std::process::Termination for App {
+    fn report(self) -> ExitCode {
+        self.main()
+    }
+}

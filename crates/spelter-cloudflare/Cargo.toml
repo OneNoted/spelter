@@ -16,8 +16,14 @@ base64 = "0.22"
 blake3 = "1"
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
-tokio = { version = "1", features = ["sync", "rt", "macros"] }
+tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util", "time", "signal"] }
 tempfile = "3"
+notify = "8.2"
+wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]
 wiremock = "0.6"
+wasm-encoder = { version = "0.245", default-features = false }

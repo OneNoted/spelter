@@ -211,31 +211,37 @@ async fn shutdown() -> Result<()> {
 }
 
 pub(crate) async fn dev(app: &App, dev: Dev) -> Result<()> {
-    if let DevTarget::Stack { function, port } = &dev.target
-        && env::var_os("SPELTER_DEV_BOOTSTRAP").is_some()
-    {
-        return crate::lambda::testing::serve_stack(app, function.as_deref(), &dev.stage, *port)
-            .await
-            .map_err(|error| Error::msg(error.to_string()));
-    }
+    let (program, args) = match dev.target {
+        DevTarget::Prepare { .. } => {
+            return Err(Error::invalid(
+                "--prepare is only available for local Workers",
+            ));
+        }
+        DevTarget::Stack { function, port } => {
+            if env::var_os("SPELTER_DEV_BOOTSTRAP").is_some() {
+                return crate::lambda::testing::serve_stack(
+                    app,
+                    function.as_deref(),
+                    &dev.stage,
+                    port,
+                )
+                .await
+                .map_err(|error| Error::msg(error.to_string()));
+            }
+            // Re-enter the CLI under the emulator's SDK and trust settings.
+            (
+                env::current_exe()?.into_os_string(),
+                env::args_os().skip(1).collect(),
+            )
+        }
+        DevTarget::Command { program, args } => (program, args),
+    };
     let mut emulator = tokio::select! {
         result = Emulator::start() => result?,
         signal = shutdown() => return signal,
     };
-    let mut command = match dev.target {
-        DevTarget::Stack { .. } => {
-            // Re-enter the CLI under the emulator's SDK and trust settings.
-            // Rebuilding the app here also isolates provider initialization.
-            let mut child = emulator.command(env::current_exe()?);
-            child.args(env::args_os().skip(1));
-            child
-        }
-        DevTarget::Command { program, args } => {
-            let mut child = emulator.command(program);
-            child.args(args);
-            child
-        }
-    };
+    let mut command = emulator.command(program);
+    command.args(args);
     command
         .env("SPELTER_STAGE", &dev.stage)
         .env("SPELTER_TEST_STAGE", &dev.stage);

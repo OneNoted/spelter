@@ -228,9 +228,18 @@ creates billable resources and exposes a public Notes URL. See the
   from the app during planning. Share the build across modules and assets.
   [Check](../crates/spelter-cloudflare/src/remote/tests.rs) that a move between
   checkouts with identical bytes produces no writes and a code edit plans an update.
-- [x] Compile a [shared binding struct](../crates/spelter-worker/tests/contract.rs)
-  for both Rust targets. Use the same typed boolean in a live app's
-  declaration and Wasm handler. Check the browser Wasm build without a shell script.
+- [x] Derive [typed Worker entry points](../crates/spelter-worker/tests/contract.rs)
+  and compare the final Wasm with the native declaration. Put a preview
+  flag in the feature that uses it. Build the browser Wasm without a shell script.
+- [x] Follow typed service references from a local root. Run separate
+  builds for the gateway and API, consume a typed queue and use
+  `dev -- COMMAND` to exercise the handler over HTTP.
+- [x] Decide production Worker updates with an [executable Lean 4 policy](../crates/spelter-cloudflare/proof).
+  Prove exact public binding names and kinds, the allowed write, the
+  absence of cleanup and the match between a proposed upload and the
+  approved plan. Check with `scripts/check proof`.
+- [ ] Extend the proof beyond this publisher. The projection from Rust
+  plans and the provider effects still rely on implementation and tests.
 - [x] Migrate a production stage from disk to [D1](../state-worker).
   Compare full archives, plans and drift. Test concurrent writers and stale locks.
 - [x] Separate the [publisher](../crates/spelter-cloudflare/src/remote/website/release.rs)

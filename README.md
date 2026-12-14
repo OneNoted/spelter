@@ -385,85 +385,133 @@ requested port. Other listeners get free ports. Subscription handlers
 receive messages from the emulator. Failed messages become available
 again after the queue's visibility timeout.
 
-**With local Workers.** Install Wrangler and `worker-build` 0.9, then run
+**With local Workers.** In [Edge Notes](examples/edge), the gateway
+forwards requests to an API. Only the API has KV and queue bindings.
+Each Worker gets its own Wasm module.
+
+```rust
+// Gateway
+#[derive(spelter_worker::Worker)]
+pub struct Gateway {
+    #[binding(service = edge_api::Api)]
+    pub api: spelter_worker::Service,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl spelter_worker::Fetch for Gateway {
+    async fn fetch(&self, req: worker::Request, _: worker::Context) -> worker::Result<worker::Response> {
+        self.api.fetch_request(req).await
+    }
+}
+```
+
+```rust
+// API
+use spelter_worker::{Kv, Queue, Worker};
+
+#[derive(Worker)]
+pub struct Api {
+    pub notes: Kv,
+    pub receipts: Kv,
+    #[binding(consumer)]
+    pub changes: Queue<Change>,
+}
+```
+
+The [API handler](examples/edge/api/src/lib.rs) calls
+`self.changes.send(Change { key }).await?`. Its `Consume<Change>` implementation
+writes a receipt and acknowledges the message. The [entry point](examples/edge/src/main.rs)
+selects the root with `Wrangler::app::<Gateway>("edge-notes")`.
+Spelter follows the service references, builds both Workers and supplies
+their bindings to local Wrangler.
+
+Install Wrangler and `worker-build` 0.9, then run
 
 ```sh
 rustup target add wasm32-unknown-unknown
-scripts/edge-local
+cargo run --locked -p edge-notes -- dev --port 8788
 ```
 
-The gateway at `http://127.0.0.1:8788` passes requests to a second Worker.
-`PUT /shopping` stores a note. `GET /processed/shopping` returns `yes` after the
-queue consumer writes its receipt. Deleting a Worker configuration leaves
-Wrangler's local storage alone.
+At `http://127.0.0.1:8788`, `PUT /shopping` stores a note. Once the queue
+consumer runs, `GET /processed/shopping` returns `yes`. On Rust edits,
+`dev` rebuilds the native stack and the Wasm handlers. It keeps the old
+handler running through compilation and restarts Wrangler on the same
+port if the checked configuration changes. A failed build leaves the
+previous handler available. The built-in dev build has its own output
+directory under `target/spelter`.
 
-**On Cloudflare.** [Sharing’s Worker module](https://github.com/notes-supply/sharing-is-caring/blob/main/src/edge.rs)
-owns the declaration, [typed bindings](crates/spelter-worker) and `fetch`
-handler. The native build sets the values. The Wasm handler reads the same
-type with `Settings::from_env(&env)?`.
+For tests, `dev -- COMMAND` chooses a free port, sets `SPELTER_URL`
+and `SPELTER_STAGE`, and stops Wrangler when the command exits.
+`dev --prepare` writes local configurations and prints their paths as
+a JSON array, with the public Worker first. `dev --prepare Api` selects
+the API as the entry point. Run `scripts/edge-local --test` for the whole
+round trip.
+
+**On Cloudflare.** In [Sharing](https://github.com/notes-supply/sharing-is-caring/blob/main/src/edge.rs),
+the [X preview code](https://github.com/notes-supply/sharing-is-caring/blob/main/src/providers/x.rs)
+owns the setting it uses. The same Rust types supply the deployment values
+and receive the decoded bindings on each request.
 
 ```rust
-// src/edge.rs
-#[derive(spelter_worker::WorkerBindings)]
-pub struct Settings {
+// src/providers/x.rs
+#[derive(Default, spelter_worker::WorkerBindings)]
+pub struct X {
     pub fxtwitter_counts: bool,
 }
 
-#[cfg(all(feature = "deploy", not(target_arch = "wasm32")))]
-pub fn site(stack: &str, domain: &str) -> spelter_cloudflare::Website {
-    use spelter_cloudflare::{BrowserWasm, Website, WorkerBuild};
-
-    let worker = WorkerBuild::rust()
-        .profile("worker")
-        .assets("assets")
-        .browser(BrowserWasm::new("sharing-links", "pkg/links").feature("browser"));
-
-    Website::new(stack, domain)
-        .build(worker)
-        .bindings(Settings {
-            fxtwitter_counts: false,
-        })
-        .cpu_ms(20)
-        .subrequests(8)
+// src/edge.rs
+#[derive(Default, spelter_worker::Worker)]
+pub struct Sharing {
+    #[binding(flatten)]
+    pub x: X,
 }
 ```
 
-The [stack entry point](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs)
-selects the application, hostname and state store. Only `prod` attaches
-the hostname. A preview gets a separate Worker.
+`Sharing` implements `Fetch`. Its `site` method passes `self` to
+`Website::new(stack, domain, self)`, selects the browser Wasm build, assets
+and limits. The [stack entry point](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs)
+only selects the app, destination and state.
 
 ```rust
-// spelter.rs
-use sharing_is_caring::edge;
+use sharing_is_caring::Sharing;
 use spelter_cloudflare::Website;
 
 fn main() -> Website {
-    edge::site("sharing-is-caring", "sharing.sh").state_d1("spelter-sharing-is-caring")
+    Sharing::default()
+        .site("sharing-is-caring", "sharing.sh")
+        .state_d1("spelter-sharing-is-caring")
 }
 ```
 
-The [Cargo manifest](https://github.com/notes-supply/sharing-is-caring/blob/main/Cargo.toml)
-enables the `deploy` feature for the stack binary. The provider stays out
-of the Wasm build. A [composition test](https://github.com/notes-supply/sharing-is-caring/blob/main/tests/site.rs)
-imports that same Worker into a second stack without connecting to Cloudflare.
+`cargo spelter dev` serves the site locally without D1 or Cloudflare
+credentials. Only `prod` attaches the hostname. Deploying a preview
+creates a separate Worker. The [Cargo manifest](https://github.com/notes-supply/sharing-is-caring/blob/main/Cargo.toml)
+keeps the deployment provider out of the Wasm build.
 
-Use text and integer fields for public values. A `spelter_worker::Secret`
-binds a Secrets Store entry by store ID and name. KV, D1, R2, queue and service references become
-workers-rs clients. These bindings select existing resources.
+Text, numbers and booleans are public. Use `spelter_worker::Secret` for a
+Secrets Store reference. KV, D1, R2, queue and service references can
+select existing resources for a direct deployment. Remote provisioning
+for the local example's service graph is still open.
 
-`WorkerBuild::rust()` runs `worker-build`. Add `.browser(...)` to run Cargo
-and wasm-bindgen for a second crate. Use `.command(...)` for a custom
-bundler. `cargo spelter build --stage prod --out release` creates a new
-directory containing the module pair, assets, public settings and digests.
-It needs no cloud credentials. The [publisher](crates/spelter-cloudflare/src/remote/website/release.rs)
-checks the target and digests, permits only updates to the existing Worker
-and refuses domain changes and resource grants. Verify the live code and
-asset bytes with [scripts/verify-worker](scripts/verify-worker). Its default
-is byte-for-byte equality. For zones with automatic [Web Analytics](https://developers.cloudflare.com/web-analytics/get-started/),
-pass `--web-analytics` to allow a single Cloudflare beacon before `</body>`.
-The verifier still compares every byte of the original HTML. Use
-`--assets-only` for a public check without Cloudflare credentials.
-See [shared D1 state and GitHub deployment](state-worker) for setup and recovery.
+`cargo spelter build --stage prod --out release` runs `worker-build` and
+the optional browser build, then compares the native binding declaration
+with the contract embedded in the final Wasm. Missing, extra or mistyped
+bindings stop the build. The new directory contains the module pair,
+assets, public settings and digests. Rebuild older releases for format 2.
+
+The [protected publisher](crates/spelter-cloudflare/proof) checks the
+release and the locked production plan with Lean 4. It can update the
+existing Worker with public settings while leaving the domain unchanged.
+It refuses new resource access. Direct deployments use the regular
+Spelter approval path. See [shared D1 state and GitHub deployment](state-worker)
+for setup and recovery.
+
+Compare live code and assets with [scripts/verify-worker](scripts/verify-worker).
+Its default is byte-for-byte equality. For zones with automatic
+[Web Analytics](https://developers.cloudflare.com/web-analytics/get-started/),
+`--web-analytics` allows a single Cloudflare beacon before `</body>`.
+The verifier still compares every original HTML byte. Use `--assets-only`
+for a public check without Cloudflare credentials.
 
 **On AWS.** The `notes` example is a fuller version of the program above:
 `PUT` stores a note if the request carries the write token. It needs AWS
@@ -814,7 +862,8 @@ The live AWS command above is opt-in.
 | `scripts/check postgres` | `initdb` and `pg_ctl` on PATH or in `PG_BIN`. Starts a temporary server on a private Unix socket for locking, rollback and CLI migration. |
 | `scripts/check aws` | AWS Emulator on PATH or at `AWS_EMULATOR_BIN`. Exercises Notes and Jobs, including the HTTP listener, S3, SQS and Lambda calls. |
 | `scripts/check lambda` | AWS Emulator, AWS CLI v2 and Cargo Lambda or cargo-zigbuild with Zig. Checks uploaded release packages, grants, updates, drift and teardown. On Linux x86-64 it runs both packaged binaries against the local runtime. |
-| `scripts/check edge` | Node.js 24, npm, Wrangler, `worker-build` and the Wasm target. Checks typed bindings, GitHub identity, conditional SQL, the gateway, KV, queue delivery, drift and cleanup. |
+| `scripts/check proof` | Lean 4.35.0 on PATH or installed with elan. Checks the [production policy](crates/spelter-cloudflare/proof), theorem dependencies, refusals and publisher against a simulated API. |
+| `scripts/check edge` | Node.js 24, npm, Wrangler, `worker-build` and the Wasm target. Checks typed bindings, GitHub identity, conditional SQL, the gateway, KV, queue delivery, native and Wasm reload, drift and listener cleanup. |
 
 The simulation prints a seed when it fails. Run one case again with
 `SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`.

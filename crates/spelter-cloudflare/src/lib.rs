@@ -2,6 +2,9 @@
 //! local configurations. [`WorkerScript`] and [`CustomDomain`] use the
 //! Cloudflare API to publish a pinned build and attach an exact hostname.
 
+mod contract;
+mod dev;
+mod local;
 mod remote;
 pub use remote::*;
 
@@ -38,6 +41,11 @@ pub struct Worker {
     pub queues: Vec<String>,
     /// Other local Workers, by binding name.
     pub services: BTreeMap<String, String>,
+    /// Public variables, static assets and execution limits used by a Website.
+    pub vars: BTreeMap<String, String>,
+    pub assets: Option<Artifact>,
+    pub cpu_ms: Option<u32>,
+    pub subrequests: Option<u32>,
     /// Wrangler compatibility date.
     #[prop(required)]
     pub compatibility_date: String,
@@ -48,11 +56,14 @@ fn name(id: Identity<'_>) -> String {
     id.physical_name_with(&NameOptions::default().lowercase().max_length(60))
 }
 
-fn config_path(id: Identity<'_>) -> Result<PathBuf> {
-    let base = std::env::var_os("SPELTER_DIR")
+fn local_dir() -> PathBuf {
+    std::env::var_os("SPELTER_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".spelter"));
-    Ok(std::path::absolute(base)?
+        .unwrap_or_else(|| PathBuf::from(".spelter"))
+}
+
+fn config_path(id: Identity<'_>) -> Result<PathBuf> {
+    Ok(std::path::absolute(local_dir())?
         .join("workers")
         .join(name(id))
         .join("wrangler.json"))
@@ -65,6 +76,7 @@ fn validate(props: &WorkerProps) -> Result<()> {
         .iter()
         .chain(&props.queues)
         .chain(props.services.keys())
+        .chain(props.vars.keys())
     {
         if key.is_empty()
             || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -99,14 +111,25 @@ fn config(id: Identity<'_>, props: &WorkerProps) -> Result<Vec<u8>> {
         .iter()
         .map(|(binding, service)| json!({"binding":binding,"service":service}))
         .collect();
-    Ok(serde_json::to_vec_pretty(&json!({
+    let mut config = json!({
         "name":worker,
         "main":std::path::absolute(props.bundle.path.join("index.js"))?,
         "compatibility_date":props.compatibility_date,
         "kv_namespaces":kv,
         "queues":{"producers":producers,"consumers":consumers},
         "services":services,
-    }))?)
+        "vars":props.vars,
+    });
+    if let Some(assets) = &props.assets {
+        config["assets"] = json!({"directory": std::path::absolute(&assets.path)?});
+    }
+    if let Some(ms) = props.cpu_ms {
+        config["limits"]["cpu_ms"] = json!(ms);
+    }
+    if let Some(count) = props.subrequests {
+        config["limits"]["subrequests"] = json!(count);
+    }
+    Ok(serde_json::to_vec_pretty(&config)?)
 }
 
 fn attrs(id: Identity<'_>, props: &WorkerProps, bytes: &[u8]) -> Result<WorkerAttrs> {
@@ -161,6 +184,13 @@ impl Provider<Worker> for Wrangler {
         if !props.bundle.path.join("index.js").is_file() || !props.bundle.is_current()? {
             return Err(Error::invalid(
                 "Worker bundle is missing or changed. Run the build action again",
+            ));
+        }
+        if let Some(assets) = &props.assets
+            && !assets.is_current()?
+        {
+            return Err(Error::invalid(
+                "the local Worker assets changed during the build",
             ));
         }
         let bytes = config(request.identity, props)?;

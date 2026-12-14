@@ -65,6 +65,9 @@ enum Command {
         /// Choose a service when more than one provider supports dev.
         #[arg(long)]
         provider: Option<String>,
+        /// Build local Worker configurations and print their paths as JSON.
+        #[arg(long, conflicts_with_all = ["command", "port"])]
+        prepare: bool,
         /// Loopback port for HTTP, or 0 to choose a free port.
         #[arg(long, conflicts_with = "command")]
         port: Option<u16>,
@@ -378,6 +381,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         Command::Dev {
             function,
             provider,
+            prepare,
             port,
             command,
         } => {
@@ -390,6 +394,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                     program,
                     args: args.collect(),
                 },
+                None if prepare => crate::DevTarget::Prepare { function },
                 None => crate::DevTarget::Stack {
                     function,
                     port: port.unwrap_or(8787),
@@ -648,9 +653,12 @@ mod tests {
         assert!(function.is_none());
         assert_eq!(command, ["cargo", "test", "--", "--stage", "inside"]);
         assert!(Cli::try_parse_from(["app", "dev"]).is_ok());
+        assert!(Cli::try_parse_from(["app", "dev", "--prepare", "Api"]).is_ok());
         for args in [
             &["app", "dev", "Api", "--", "cargo"][..],
             &["app", "dev", "--port", "80", "--", "cargo"],
+            &["app", "dev", "--prepare", "--", "cargo"],
+            &["app", "dev", "--prepare", "--port", "0"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }

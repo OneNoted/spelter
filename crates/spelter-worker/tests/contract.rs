@@ -51,3 +51,67 @@ fn values_and_references_are_the_only_supported_wire_forms() {
         .is_err()
     );
 }
+
+type Toggle = bool;
+
+#[derive(WorkerBindings)]
+pub struct Previews {
+    pub counts: Toggle,
+}
+
+#[derive(spelter_worker::Worker)]
+pub struct Search {
+    #[binding(flatten)]
+    pub previews: Previews,
+    pub index: Kv,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl spelter_worker::Fetch for Search {
+    async fn fetch(
+        &self,
+        req: worker::Request,
+        _: worker::Context,
+    ) -> worker::Result<worker::Response> {
+        let value = self.index.get(&req.path()).text().await?;
+        worker::Response::ok(value.unwrap_or_default())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_handler_and_its_nested_bindings_share_one_contract() {
+    use spelter_worker::Worker;
+    let worker = Search {
+        previews: Previews { counts: true },
+        index: Kv::new("index-id"),
+    };
+    assert_eq!(
+        Search::CONTRACT,
+        "contract::Search\nCOUNTS=bool\nINDEX=Kv\n"
+    );
+    let bindings = worker.into_bindings();
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(
+        bindings["COUNTS"],
+        spelter_worker::Binding::PlainText {
+            text: "true".into()
+        }
+    );
+    assert_eq!(
+        bindings["INDEX"],
+        spelter_worker::Binding::KvNamespace {
+            namespace_id: "index-id".into()
+        }
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_empty_worker_still_has_a_unique_entry_point() {
+    use spelter_worker::Worker;
+    #[derive(Worker)]
+    struct Empty {}
+    assert!(Empty::CONTRACT.ends_with("::Empty\n"));
+    assert!(Empty {}.into_bindings().is_empty());
+}

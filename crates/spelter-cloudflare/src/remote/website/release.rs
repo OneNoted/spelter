@@ -2,11 +2,10 @@
 //! destination, state and credentials independently of the artifact.
 use std::{fs, path::Path};
 
+use super::super::{WorkerScriptProps, split_bindings};
+use super::proof::{Evidence, UpdateSite};
 use serde::{Deserialize, Serialize};
-use spelter::{
-    Action, Amendment, Approver, Artifact, Deployment, Error, Options, Plan, Result, Silent,
-};
-use spelter_core::BoxFuture;
+use spelter::{Artifact, Deployment, Error, Options, Result, Silent};
 use spelter_worker::Binding;
 
 use super::{Cloudflare, Package, Site, Source};
@@ -27,6 +26,7 @@ struct Manifest {
 pub struct Release {
     site: Site,
     package: Package,
+    evidence: Evidence,
 }
 
 fn copy(artifact: &Artifact, dir: &Path) -> Result<()> {
@@ -60,7 +60,7 @@ impl Release {
             copy(assets, &temp.path().join("assets"))?;
         }
         let manifest = Manifest {
-            format: 1,
+            format: 2,
             stage: stage.to_owned(),
             site: site.clone(),
             modules: package.modules.digest.clone(),
@@ -84,7 +84,7 @@ impl Release {
         let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)
             .map_err(|_| Error::invalid("invalid Worker release manifest"))?;
         let site = manifest.site;
-        if manifest.format != 1
+        if manifest.format != 2
             || manifest.stage != "prod"
             || site.stack != stack
             || site.domain != domain
@@ -128,10 +128,27 @@ impl Release {
         if let Some(assets) = &assets {
             super::super::assets::Assets::read(assets)?;
         }
+        let required = crate::contract::Contract::from_wasm(&files[Path::new("index_bg.wasm")])?;
+        let evidence = Evidence::new(&site, site.check_contract(required)?);
         Ok(Self {
+            evidence,
             site,
             package: Package { modules, assets },
         })
+    }
+
+    /// Run the Lean binding policy offline. Publication independently checks
+    /// the same inputs together with the live plan under the state lock.
+    /// The receipt includes the exact replayable Lean input, with no values.
+    pub fn verify(&self) -> Result<serde_json::Value> {
+        self.evidence.verify()?;
+        Ok(serde_json::json!({
+            "decision": "verified",
+            "policy": Artifact::content_digest(super::proof::CHECKER),
+            "modules": self.package.modules.digest,
+            "assets": self.package.assets.as_ref().map(|assets| &assets.digest),
+            "input": self.evidence,
+        }))
     }
 
     /// Update an existing Worker using a separate state session. An unknown
@@ -143,72 +160,51 @@ impl Release {
         account: &str,
     ) -> Result<Deployment> {
         super::super::validate_id(account)?;
-        let policy = UpdateSite {
-            stack: self.site.stack.clone(),
-            target: format!("/accounts/{account}/workers/scripts/{}", self.site.stack),
-            domain: self.site.domain.clone(),
+        let (vars, resources) = split_bindings(self.site.bindings.clone());
+        let expected = WorkerScriptProps {
+            account_id: account.into(),
+            name: self.site.stack.clone(),
+            compatibility_date: self.site.compatibility_date.clone(),
+            bundle: self.package.modules.clone(),
+            assets: self.package.assets.clone(),
+            cpu_ms: self.site.cpu_ms,
+            subrequests: self.site.subrequests,
+            vars,
+            resources,
         };
-        cloud.updates_only = true;
+        let policy = UpdateSite {
+            account: account.into(),
+            stack: self.site.stack.clone(),
+            domain: self.site.domain.clone(),
+            release: self.evidence,
+            digest: expected.digest(),
+            permit: Default::default(),
+            failure: Default::default(),
+        };
+        cloud.publication = Some(policy.permit.clone());
         let app = self
             .site
             .app(cloud.clone(), Some(state), Source::Pinned(self.package));
         let result = app
             .deploy_with(&Options::stage("prod"), &Silent, &policy)
-            .await?;
+            .await
+            .map_err(|error| policy.failure.into_inner().unwrap_or(error))?;
         let expected = result.resource::<super::WorkerScript>("Site")?;
         let live = expected.service.managed(cloud.api().await?).await?;
-        if !live.is_some_and(|a| {
-            a.version.is_some()
-                && a.version == expected.version
-                && a.digest.is_some()
-                && a.digest == expected.digest
-                && !a.workers_dev
-                && !a.preview_urls
-        }) {
+        if expected.digest.as_deref() != Some(&policy.digest)
+            || !live.is_some_and(|a| {
+                a.version.is_some()
+                    && a.version == expected.version
+                    && a.digest.is_some()
+                    && a.digest == expected.digest
+                    && !a.workers_dev
+                    && !a.preview_urls
+            })
+        {
             return Err(Error::conflict(
                 "the live Worker does not match the saved release",
             ));
         }
         Ok(result)
-    }
-}
-
-struct UpdateSite {
-    stack: String,
-    target: String,
-    domain: String,
-}
-
-impl Approver for UpdateSite {
-    fn plan<'a>(&'a self, plan: &'a Plan) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            plan.stack == self.stack
-                && plan.stage == "prod"
-                && plan.changes.len() == 2
-                && plan.changes.iter().all(|c| {
-                    !c.conditional
-                        && c.leftovers == 0
-                        && c.renamed_from.is_none()
-                        && c.grants.is_empty()
-                })
-                && plan.change("Site").is_some_and(|c| {
-                    c.kind == "Cloudflare.WorkerScript"
-                        && c.target.as_ref() == Some(&self.target)
-                        && matches!(c.action, Action::Update | Action::Noop)
-                        && !c
-                            .props
-                            .iter()
-                            .any(|p| p.path == "resources" || p.path.starts_with("resources."))
-                })
-                && plan.change("Apex").is_some_and(|c| {
-                    c.kind == "Cloudflare.CustomDomain"
-                        && c.target.as_ref() == Some(&self.domain)
-                        && c.action == Action::Noop
-                })
-        })
-    }
-
-    fn amendment<'a>(&'a self, _: Amendment<'a>) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
     }
 }

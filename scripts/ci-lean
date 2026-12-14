@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Install the pinned Lean release for the Linux GitHub Actions runner.
+set -euo pipefail
+version=4.35.0
+archive="lean-$version-linux.tar.zst"
+: "${RUNNER_TEMP:?}" "${GITHUB_PATH:?}"
+cd "$RUNNER_TEMP"
+curl --retry 3 -fsSL "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$archive"
+echo "7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d  $archive" | sha256sum --check
+tar --zstd -xf "$archive"
+echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"

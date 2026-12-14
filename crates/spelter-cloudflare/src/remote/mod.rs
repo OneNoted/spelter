@@ -23,6 +23,7 @@ pub use build::{BrowserWasm, WorkerBuild};
 pub use d1::D1State;
 pub use domain::*;
 use spelter_worker::{Binding, WorkerBindings};
+use website::Permit;
 pub use website::{Release, Website};
 pub use zone::Zone;
 
@@ -126,24 +127,42 @@ impl WorkerScript {
     }
 
     fn with_bindings(self, bindings: BTreeMap<String, Binding>) -> Self {
-        let mut vars = BTreeMap::new();
-        let mut resources = BTreeMap::new();
-        for (name, value) in bindings {
-            match value {
-                Binding::PlainText { text } => {
-                    vars.insert(name, text);
-                }
-                value => {
-                    resources.insert(name, value);
-                }
-            }
-        }
+        let (vars, resources) = split_bindings(bindings);
         let script = self.vars(vars);
         if resources.is_empty() {
             script
         } else {
             script.resources(resources)
         }
+    }
+}
+
+fn split_bindings(
+    bindings: BTreeMap<String, Binding>,
+) -> (BTreeMap<String, String>, BTreeMap<String, Binding>) {
+    let mut vars = BTreeMap::new();
+    let mut resources = BTreeMap::new();
+    for (name, value) in bindings {
+        match value {
+            Binding::PlainText { text } => {
+                vars.insert(name, text);
+            }
+            value => {
+                resources.insert(name, value);
+            }
+        }
+    }
+    (vars, resources)
+}
+
+impl Cloudflare {
+    fn require_general_deploy(&self) -> Result<()> {
+        if self.publication.is_some() {
+            return Err(Error::conflict(
+                "the publisher cannot delete a Worker or change domains",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -327,8 +346,14 @@ impl Provider<WorkerScript> for Cloudflare {
         let service = p.service(req.identity);
         let digest = p.digest();
         let current = service.managed(api).await?;
-        if self.updates_only && current.is_none() {
-            return Err(Error::conflict("the production Worker no longer exists"));
+        if let Some(slot) = &self.publication {
+            let permit = slot
+                .get()
+                .ok_or_else(|| Error::conflict("no approved Worker update"))?;
+            let active = current
+                .as_ref()
+                .ok_or_else(|| Error::conflict("the production Worker no longer exists"))?;
+            permit.check_upload(&service, p, &digest, active).await?;
         }
         if current
             .as_ref()
@@ -339,7 +364,7 @@ impl Provider<WorkerScript> for Cloudflare {
             metadata["annotations"] = json!({"workers/message":format!("spelter:{digest}")});
             let form = assets::modules(&p.bundle)?;
             let assets = p.assets.as_ref().map(Assets::read).transpose()?;
-            if current.is_none() {
+            if self.publication.is_none() && current.is_none() {
                 // Starting an asset session implicitly creates an untagged Worker.
                 // Reserve the name first so a crash leaves a recoverable owner.
                 let url = format!("/accounts/{}/workers/workers", service.account_id);
@@ -360,7 +385,9 @@ impl Provider<WorkerScript> for Cloudflare {
                     .managed(api)
                     .await?
                     .ok_or_else(|| Error::conflict("Worker disappeared during asset upload"))?;
-                if latest.version.as_ref() != current.as_ref().and_then(|w| w.version.as_ref()) {
+                if latest.version.as_ref() != current.as_ref().and_then(|w| w.version.as_ref())
+                    || (self.publication.is_some() && (latest.workers_dev || latest.preview_urls))
+                {
                     return Err(Error::conflict(
                         "Worker changed during asset upload. Plan again",
                     ));
@@ -374,9 +401,10 @@ impl Provider<WorkerScript> for Cloudflare {
                 .send(api.request(Method::PUT, &service.path()).multipart(form))
                 .await?;
         }
-        if current
-            .as_ref()
-            .is_none_or(|a| a.workers_dev || a.preview_urls)
+        if self.publication.is_none()
+            && current
+                .as_ref()
+                .is_none_or(|a| a.workers_dev || a.preview_urls)
         {
             let url = format!("{}/subdomain", service.path());
             let _: Value = api
@@ -401,6 +429,7 @@ impl Provider<WorkerScript> for Cloudflare {
     }
 
     async fn delete(&self, req: Delete<'_, WorkerScript>) -> Result<()> {
+        self.require_general_deploy()?;
         let api = self.api().await?;
         let service = req.props.service(req.identity);
         if service.managed(api).await?.is_none() {

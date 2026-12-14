@@ -34,7 +34,11 @@ used directly by the Rust client when a maintainer signs in to Cloudflare.
    account administration or DNS.
 
 [Sharing's workflow](https://github.com/notes-supply/sharing-is-caring/blob/main/.github/workflows/deploy.yml)
-is a complete example. The job needs `id-token: write`. The publisher gets a
+is a complete example. Use the same pinned SDK revision for the app
+and the publisher. On the trusted Linux runner, run
+[`scripts/ci-lean`](../scripts/ci-lean) before the publisher step to install
+the [Worker policy’s Lean toolchain](../crates/spelter-cloudflare/proof).
+The job needs `id-token: write`. The publisher gets a
 short-lived token with the state Worker's origin as audience. The Worker
 checks [GitHub's signing keys and identity claims](https://docs.github.com/en/actions/reference/security/oidc)
 including the immutable repository and owner IDs, workflow path, branch,

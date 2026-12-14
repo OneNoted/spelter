@@ -37,7 +37,7 @@ pub(super) struct Cloud {
     pub(super) writes: Vec<String>,
     take_name_during_upload: bool,
     lose_reservation_reply: bool,
-    public_dev_url: bool,
+    pub(super) public_dev_url: bool,
 }
 
 impl Cloud {

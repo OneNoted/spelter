@@ -11,7 +11,7 @@ use tokio::sync::OnceCell;
 pub struct Cloudflare {
     api: Arc<OnceCell<Api>>,
     wrangler: bool,
-    pub(super) updates_only: bool,
+    pub(super) publication: Option<Arc<std::sync::OnceLock<super::Permit>>>,
 }
 
 impl Cloudflare {
@@ -77,7 +77,7 @@ impl Cloudflare {
                 Api::new(base, "test-credential".to_owned()).unwrap(),
             ))),
             wrangler: false,
-            updates_only: false,
+            publication: None,
         }
     }
 }

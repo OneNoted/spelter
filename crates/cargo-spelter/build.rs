@@ -1,6 +1,6 @@
 //! A standalone stack uses exactly the Rust SDK this command was built with.
-//! Only library sources and manifests go into the executable. Never include a
-//! checkout, a compiled rlib tied to a particular rustc, or a project's state.
+//! Embed the SDK, its Worker policy and the manifests. Keep application state
+//! and compiler-specific artifacts out of the executable.
 use std::fmt::Write;
 use std::path::Path;
 use std::{env, fs, io};
@@ -40,6 +40,9 @@ fn main() -> io::Result<()> {
         files.push(dir.join("Cargo.toml"));
         sources(&dir.join("src"), &mut files)?;
     }
+    let proof = root.join("crates/spelter-cloudflare/proof");
+    files.push(proof.join("Worker.lean"));
+    files.push(proof.join("lean-toolchain"));
     files.sort();
     let mut list = String::from("&[\n");
     for path in files {

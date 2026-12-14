@@ -4,24 +4,35 @@
 use std::collections::BTreeMap;
 use std::process::{ExitCode, Termination};
 
+use crate::contract::Contract;
 use serde::{Deserialize, Serialize};
-use spelter::{App, ResourceExt, Stack, outputs};
-use spelter_worker::{Binding, WorkerBindings};
+use spelter::{App, Error, Input, Outputs, Phase, ResourceExt, Scope, Stack, outputs};
+use spelter_worker::{Binding, Worker};
 
 use super::{Cloudflare, D1State, WorkerBuild, WorkerScript, Zone, build::Package};
 
+mod proof;
 mod release;
+pub(super) use proof::Permit;
 pub use release::Release;
 
 /// A Rust Worker with a production domain and optional shared D1 state.
 ///
 /// ```no_run
-/// use spelter_cloudflare::{Website, WorkerBuild};
+/// use spelter_cloudflare::Website;
+/// #[derive(spelter_worker::Worker)]
+/// struct Blog { show_dates: bool }
 /// fn main() -> Website {
-///     Website::new("blog", "example.org")
+///     Website::new("blog", "example.org", Blog { show_dates: true })
 ///         .state_d1("blog-state")
-///         .build(WorkerBuild::rust().assets("public"))
+///         .assets("public")
 /// }
+/// ```
+///
+/// ```compile_fail
+/// use spelter_cloudflare::Website;
+/// // A website always requires a handler, even if it has no bindings.
+/// let site = Website::new("blog", "example.org");
 /// ```
 pub struct Website {
     site: Site,
@@ -35,25 +46,56 @@ struct Site {
     stack: String,
     domain: String,
     compatibility_date: String,
+    contract: String,
+    #[serde(deserialize_with = "unique_bindings")]
     bindings: BTreeMap<String, Binding>,
     cpu_ms: Option<u32>,
     subrequests: Option<u32>,
 }
 
+// Serde's default map deserializer silently keeps the last duplicate.
+fn unique_bindings<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, Binding>, D::Error> {
+    struct Bindings;
+    impl<'de> serde::de::Visitor<'de> for Bindings {
+        type Value = BTreeMap<String, Binding>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("distinct Worker bindings")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut bindings = BTreeMap::new();
+            while let Some((name, value)) = map.next_entry()? {
+                if bindings.insert(name, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate Worker binding"));
+                }
+            }
+            Ok(bindings)
+        }
+    }
+    de.deserialize_map(Bindings)
+}
+
 impl Website {
     /// The stack name doubles as the production Worker name. The domain
     /// must be the apex of an existing Cloudflare zone.
-    pub fn new(stack: &str, domain: &str) -> Self {
+    pub fn new<W: Worker>(stack: &str, domain: &str, worker: W) -> Self {
         Self {
             site: Site {
                 stack: stack.into(),
                 domain: domain.into(),
                 compatibility_date: "2026-10-01".into(),
-                bindings: BTreeMap::new(),
+                contract: W::CONTRACT.into(),
+                bindings: worker.into_bindings(),
                 cpu_ms: None,
                 subrequests: None,
             },
-            build: WorkerBuild::rust(),
+            build: WorkerBuild::rust().cwd(W::SOURCE.directory),
             database: None,
         }
     }
@@ -64,18 +106,32 @@ impl Website {
         self
     }
 
+    /// Override the default Rust build, including the directory it runs in.
     pub fn build(mut self, build: WorkerBuild) -> Self {
         self.build = build;
         self
     }
 
-    pub fn compatibility_date(mut self, date: &str) -> Self {
-        self.site.compatibility_date = date.into();
+    /// Compile the handler and any browser crates with this Cargo profile.
+    pub fn profile(mut self, profile: &str) -> Self {
+        self.build = self.build.profile(profile);
         self
     }
 
-    pub fn bindings(mut self, bindings: impl WorkerBindings) -> Self {
-        self.site.bindings = bindings.into_bindings();
+    /// Serve public files relative to the Worker crate.
+    pub fn assets(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.build = self.build.assets(path);
+        self
+    }
+
+    /// Build a separate Rust crate for the browser into the public assets.
+    pub fn browser(mut self, browser: super::BrowserWasm) -> Self {
+        self.build = self.build.browser(browser);
+        self
+    }
+
+    pub fn compatibility_date(mut self, date: &str) -> Self {
+        self.site.compatibility_date = date.into();
         self
     }
 
@@ -100,7 +156,9 @@ impl Website {
             .clone()
             .app(cloud, state, source)
             .on_build(move |stage, out| {
-                let package = self.build.prepare()?;
+                let package = self
+                    .build
+                    .prepare(|modules| self.site.check(modules).map(drop))?;
                 if let Some(dir) = out {
                     Release::save(dir, stage, &self.site, &package)?;
                 }
@@ -121,9 +179,17 @@ enum Source {
 }
 
 impl Source {
-    fn script(&self, zone: &Zone, name: &str, date: &str) -> WorkerScript {
+    fn script(&self, zone: &Zone, name: &str, site: &Site) -> WorkerScript {
+        let date = &site.compatibility_date;
         match self {
-            Self::Build(build) => build.clone().script("Site", &zone.account_id, name, date),
+            Self::Build(build) => {
+                let expected = site.clone();
+                build
+                    .clone()
+                    .script_checked("Site", &zone.account_id, name, date, move |modules| {
+                        expected.check(modules).map(|_| ())
+                    })
+            }
             Self::Pinned(package) => {
                 let script = WorkerScript::new(
                     "Site",
@@ -142,6 +208,17 @@ impl Source {
 }
 
 impl Site {
+    fn check(&self, modules: &spelter::Artifact) -> spelter::Result<(Contract, Contract)> {
+        self.check_contract(Contract::read(modules)?)
+    }
+
+    fn check_contract(&self, required: Contract) -> spelter::Result<(Contract, Contract)> {
+        let declared = Contract::parse(&self.contract)?;
+        required.check(&declared)?;
+        declared.validate(&self.bindings)?;
+        Ok((required, declared))
+    }
+
     fn worker_name(&self, stage: &str) -> String {
         if stage == "prod" {
             return self.stack.clone();
@@ -172,6 +249,41 @@ impl Site {
         format!("{}-{}", prefix.trim_end_matches('-'), &digest[..12])
     }
 
+    fn local(&self, cx: &Scope, source: &Source) -> spelter::Result<Outputs> {
+        let Source::Build(build) = source else {
+            return Err(Error::invalid(
+                "a pinned production release cannot run in dev",
+            ));
+        };
+        let (vars, resources) = super::split_bindings(self.bindings.clone());
+        if !resources.is_empty() {
+            return Err(Error::invalid(
+                "dev cannot use production resource bindings",
+            ));
+        }
+        let expected = self.clone();
+        let package = build
+            .clone()
+            .local()
+            .output(move |modules| expected.check(modules).map(drop));
+        let bundle = package.map(|p| p.modules);
+        let mut script = crate::Worker::new("Site", bundle, &self.compatibility_date).vars(vars);
+        if build.has_assets() {
+            script = script.assets(package.try_map(|p| {
+                p.assets
+                    .ok_or_else(|| Error::invalid("missing Worker assets"))
+            }));
+        }
+        if let Some(ms) = self.cpu_ms {
+            script = script.cpu_ms(ms);
+        }
+        if let Some(count) = self.subrequests {
+            script = script.subrequests(count);
+        }
+        let worker = cx.local().add(script);
+        Ok(outputs! { configs: Input::list([&worker.config]) })
+    }
+
     fn app(
         self,
         cloud: Cloudflare,
@@ -184,9 +296,12 @@ impl Site {
             stack = stack.state(state);
         }
         stack.program(move |cx| {
+            if cx.phase() == &Phase::Dev {
+                return std::future::ready(self.local(&cx, &source));
+            }
             let name = self.worker_name(cx.stage());
             let mut script = source
-                .script(&zone, &name, &self.compatibility_date)
+                .script(&zone, &name, &self)
                 .with_bindings(self.bindings.clone());
             if let Some(ms) = self.cpu_ms {
                 script = script.cpu_ms(ms);
@@ -200,7 +315,7 @@ impl Site {
                 let apex = cx.add(zone.apex("Apex", &worker).adopt_if(false));
                 out = out.with("url", &apex.url);
             }
-            async move { Ok(out) }
+            std::future::ready(Ok(out))
         })
     }
 }
@@ -212,9 +327,28 @@ mod tests {
     use spelter::{Action, Artifact, MemoryState, Options};
     use std::fs;
 
+    #[derive(Worker)]
+    struct App {
+        flag: bool,
+    }
+
+    fn demo() -> Website {
+        Website::new("demo", HOST, App { flag: false })
+    }
+
+    fn built() -> tempfile::TempDir {
+        let modules = bundle();
+        fs::write(
+            modules.path().join("index_bg.wasm"),
+            crate::contract::module(&[App::CONTRACT]),
+        )
+        .unwrap();
+        modules
+    }
+
     #[test]
     fn names_for_distinct_previews_do_not_collide_after_normalization() {
-        let site = Website::new("demo", HOST).site;
+        let site = demo().site;
         assert_eq!(site.worker_name("prod"), "demo");
         assert_eq!(site.worker_name("feature-1"), "demo-feature-1");
         assert_ne!(site.worker_name("feature-1"), site.worker_name("feature_1"));
@@ -224,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn graph_is_available_without_credentials_or_build_tools() {
-        let app = Website::new("demo", HOST)
+        let app = demo()
             .state_d1("state")
             .build(WorkerBuild::rust().command("must-not-run", ["build"]))
             .app();
@@ -237,8 +371,8 @@ mod tests {
 
     #[test]
     fn releases_are_data_only_and_reject_wrong_targets_and_changed_files() {
-        let mut site = Website::new("demo", HOST).site;
-        let modules = bundle();
+        let mut site = demo().site;
+        let modules = built();
         let package = Package {
             modules: Artifact::from_path(modules.path()).unwrap(),
             assets: None,
@@ -273,22 +407,78 @@ mod tests {
         assert!(Release::load(&added, "demo", HOST).is_err());
     }
 
+    #[test]
+    fn release_checks_the_manifest_against_the_actual_handler() {
+        let modules = built();
+        let package = Package {
+            modules: Artifact::from_path(modules.path()).unwrap(),
+            assets: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        Release::save(&release, "prod", &demo().site, &package).unwrap();
+        let path = release.join("release.json");
+        let text = fs::read_to_string(&path).unwrap();
+        for change in [
+            text.replace("FLAG=bool", "FLAG=String"),
+            text.replace("::App", "::Other"),
+            text.replace(
+                r#""FLAG":"#,
+                r#""FLAG":{"type":"plain_text","text":"true"},"FLAG":"#,
+            ),
+            text.replace("false", "invalid-bool"),
+            text.replace(
+                r#""FLAG":"#,
+                r#""EXTRA":{"type":"plain_text","text":"true"},"FLAG":"#,
+            ),
+            text.replace(r#""FLAG":"#, r#""OTHER":"#),
+        ] {
+            assert_ne!(change, text);
+            fs::write(&path, change).unwrap();
+            assert!(Release::load(&release, "demo", HOST).is_err());
+        }
+        let mut manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+        manifest["site"]["bindings"] = serde_json::json!({});
+        fs::write(&path, manifest.to_string()).unwrap();
+        assert!(Release::load(&release, "demo", HOST).is_err());
+        // Even editing both the host schema and its values cannot erase
+        // the field the Wasm handler reads.
+        manifest["site"]["contract"] = App::CONTRACT.replace("FLAG=bool\n", "").into();
+        fs::write(&path, manifest.to_string()).unwrap();
+        assert!(Release::load(&release, "demo", HOST).is_err());
+    }
+
+    #[test]
+    #[ignore = "runs the Lean policy. Use scripts/check proof"]
+    fn verification_receipt_binds_the_input_to_the_exact_checker_and_modules() {
+        let modules = built();
+        let package = Package {
+            modules: Artifact::from_path(modules.path()).unwrap(),
+            assets: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("release");
+        Release::save(&path, "prod", &demo().site, &package).unwrap();
+        let release = Release::load(&path, "demo", HOST).unwrap();
+        let receipt = release.verify().unwrap();
+        assert_eq!(receipt["modules"], package.modules.digest);
+        assert_eq!(receipt["policy"], Artifact::content_digest(proof::CHECKER));
+        assert_eq!(receipt["input"]["required"], receipt["input"]["declared"]);
+        assert_eq!(receipt["input"]["variables"], serde_json::json!(["FLAG"]));
+        assert!(!receipt.to_string().contains("false"));
+    }
+
     #[tokio::test]
+    #[ignore = "runs the Lean policy. Use scripts/check proof"]
     async fn a_production_release_only_updates_an_existing_worker_and_is_repeatable() {
         let (server, live) = mock_cloud().await;
         let cloud = Cloudflare::mock(server.uri());
         let state = MemoryState::new();
-        let modules = bundle();
+        let modules = built();
         let assets = tempfile::tempdir().unwrap();
         fs::create_dir(assets.path().join("pkg")).unwrap();
         fs::write(assets.path().join("pkg/browser.wasm"), b"\0asm").unwrap();
-        let mut site = Website::new("demo", HOST).cpu_ms(20).subrequests(8).site;
-        site.bindings.insert(
-            "FLAG".into(),
-            Binding::PlainText {
-                text: "false".into(),
-            },
-        );
+        let site = demo().cpu_ms(20).subrequests(8).site;
         let package = || Package {
             modules: Artifact::from_path(modules.path()).unwrap(),
             assets: Some(Artifact::from_path(assets.path()).unwrap()),
@@ -331,6 +521,19 @@ mod tests {
             .await;
         assert!(publish("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await.is_err());
         assert!(live.lock().unwrap().writes.is_empty());
+        // The locked plan still describes a code-only update. An independent
+        // change to the live URL settings must stop the actual upload, including
+        // creation of the asset upload session, without silently repairing it.
+        live.lock().unwrap().public_dev_url = true;
+        let error = publish(ACCOUNT).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("refused this production Worker upload"),
+            "{error}"
+        );
+        assert!(live.lock().unwrap().writes.is_empty());
+        live.lock().unwrap().public_dev_url = false;
         let result = publish(ACCOUNT).await.unwrap();
         assert_eq!(result.action("Site"), Some(Action::Update));
         assert_eq!(result.action("Apex"), Some(Action::Noop));
