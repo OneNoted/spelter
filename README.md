@@ -397,36 +397,58 @@ The gateway at `http://127.0.0.1:8788` passes requests to a second Worker.
 queue consumer writes its receipt. Deleting a Worker configuration leaves
 Wrangler's local storage alone.
 
-**On Cloudflare.** [Sharing](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs)
-builds a Worker and a browser Wasm module from one Rust declaration.
-Only `prod` attaches the hostname. A preview gets a separate Worker.
-The stack and the handler use the same [typed bindings](crates/spelter-worker).
+**On Cloudflare.** [Sharing’s Worker module](https://github.com/notes-supply/sharing-is-caring/blob/main/src/edge.rs)
+owns the declaration, [typed bindings](crates/spelter-worker) and `fetch`
+handler. The native build sets the values. The Wasm handler reads the same
+type with `Settings::from_env(&env)?`.
 
 ```rust
-use spelter_cloudflare::{BrowserWasm, Website, WorkerBuild};
-use spelter_worker::WorkerBindings;
-
-#[derive(WorkerBindings)]
+// src/edge.rs
+#[derive(spelter_worker::WorkerBindings)]
 pub struct Settings {
-    pub show_counts: bool,
+    pub fxtwitter_counts: bool,
 }
 
-fn main() -> Website {
-    let worker = WorkerBuild::rust()
-        .assets("public")
-        .browser(BrowserWasm::new("links", "pkg/links"));
+#[cfg(all(feature = "deploy", not(target_arch = "wasm32")))]
+pub fn site(stack: &str, domain: &str) -> spelter_cloudflare::Website {
+    use spelter_cloudflare::{BrowserWasm, Website, WorkerBuild};
 
-    Website::new("website", "example.org")
-        .state_d1("website-state")
+    let worker = WorkerBuild::rust()
+        .profile("worker")
+        .assets("assets")
+        .browser(BrowserWasm::new("sharing-links", "pkg/links").feature("browser"));
+
+    Website::new(stack, domain)
         .build(worker)
-        .bindings(Settings { show_counts: false })
+        .bindings(Settings {
+            fxtwitter_counts: false,
+        })
+        .cpu_ms(20)
+        .subrequests(8)
 }
 ```
 
-In a real app, put `Settings` in the library shared by both targets.
-Call `Settings::from_env(&env)?` in the Worker. Use text and integer fields
-for public values. A `spelter_worker::Secret` binds a Secrets Store entry
-by store ID and name. KV, D1, R2, queue and service references become
+The [stack entry point](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs)
+selects the application, hostname and state store. Only `prod` attaches
+the hostname. A preview gets a separate Worker.
+
+```rust
+// spelter.rs
+use sharing_is_caring::edge;
+use spelter_cloudflare::Website;
+
+fn main() -> Website {
+    edge::site("sharing-is-caring", "sharing.sh").state_d1("spelter-sharing-is-caring")
+}
+```
+
+The [Cargo manifest](https://github.com/notes-supply/sharing-is-caring/blob/main/Cargo.toml)
+enables the `deploy` feature for the stack binary. The provider stays out
+of the Wasm build. A [composition test](https://github.com/notes-supply/sharing-is-caring/blob/main/tests/site.rs)
+imports that same Worker into a second stack without connecting to Cloudflare.
+
+Use text and integer fields for public values. A `spelter_worker::Secret`
+binds a Secrets Store entry by store ID and name. KV, D1, R2, queue and service references become
 workers-rs clients. These bindings select existing resources.
 
 `WorkerBuild::rust()` runs `worker-build`. Add `.browser(...)` to run Cargo
