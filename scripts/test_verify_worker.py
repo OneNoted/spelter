@@ -11,9 +11,9 @@ from unittest.mock import patch
 verify_assets = runpy.run_path(str(Path(__file__).with_name("verify-worker")))["verify_assets"]
 PAGE = b"<body>Original text.\n</body>\n</html>\n"
 BEACON = (
-    b'<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v' + b"a" * 45 +
+    b'<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v' + b"a" * 45 +
     b'" integrity="sha512-' + b"A" * 86 + b'==" '
-    b"""data-cf-beacon='{"version":"2024.11.0","token":"0123456789abcdef0123456789abcdef","r":1}' """
+    b"""data-cf-beacon='{"version":"2024.11.0","token":"0123456789abcdef0123456789abcdef","r":1,"spa":2}' """
     b'crossorigin="anonymous"></script>\n'
 )
 
@@ -41,6 +41,8 @@ class PublicAssets(unittest.TestCase):
 
     def test_one_beacon_only_when_enabled_for_html(self):
         self.assertIn("insertions: 1", self.verify(insert(BEACON)))
+        deferred = BEACON.replace(b'type="module"', b'defer').replace(b',"spa":2', b'')
+        self.assertIn("insertions: 1", self.verify(insert(deferred)))
         for options in ({"opt_in": False}, {"name": "script.js"}, {"status": 404}):
             with self.subTest(options=options), self.assertRaises(SystemExit):
                 self.verify(insert(BEACON), **options)
@@ -52,11 +54,12 @@ class PublicAssets(unittest.TestCase):
             PAGE + BEACON,
             insert(BEACON * 2),
             insert(BEACON.replace(b".com/", b".com.example.org/")),
-            insert(BEACON.replace(b"defer", b'defer src="/other"')),
-            insert(BEACON.replace(b"defer", b'defer onload="alert()"')),
+            insert(BEACON.replace(b'type="module"', b'defer src="/other"')),
+            insert(BEACON.replace(b'type="module"', b'defer onload="alert()"')),
             insert(BEACON.replace(b"</script>", b"alert()</script>")),
             insert(BEACON.replace(b"sha512-", b"sha256-")),
             insert(BEACON.replace(b"012345", b"")),
+            insert(BEACON.replace(b'"spa":2', b'"spa":"other"')),
             insert(BEACON.replace(b'"r":1', b'"send":{"to":"https://example.org"}')),
         ):
             with self.subTest(change=change), self.assertRaises(SystemExit):

@@ -47,7 +47,8 @@ def verify_modules(build, worker, account):
 # Cloudflare may insert a Web Analytics beacon outside the EU. Match only a
 # single external script at the end of the body. Never reserialize the page.
 BEACON = re.compile(
-    rb'<script defer src="https://static\.cloudflareinsights\.com/beacon\.min\.js/v[0-9a-f]+" '
+    rb'<script (?:type="module"|defer) '
+    rb'src="https://static\.cloudflareinsights\.com/beacon\.min\.js/v[0-9a-f]+" '
     rb'integrity="sha512-[a-zA-Z0-9+/]{86}==" '
     rb"""data-cf-beacon='([^'<>&]+)' crossorigin="anonymous"></script>\n?"""
 )
@@ -68,9 +69,13 @@ def has_web_analytics(expected, actual):
     except (ValueError, RecursionError):
         return False
     return (isinstance(config, dict)
+            and config.keys() <= {"version", "token", "r", "spa"}
+            and isinstance(config.get("version"), str)
+            and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", config["version"]) is not None
             and isinstance(config.get("token"), str)
             and re.fullmatch("[0-9a-f]{32}", config["token"]) is not None
-            and "send" not in config)
+            and config.get("r", 0) in (0, 1)
+            and config.get("spa", 0) in (0, 1, 2))
 
 
 def verify_assets(build, domain, web_analytics=False):
