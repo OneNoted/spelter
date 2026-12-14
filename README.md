@@ -436,7 +436,11 @@ directory containing the module pair, assets, public settings and digests.
 It needs no cloud credentials. The [publisher](crates/spelter-cloudflare/src/remote/website/release.rs)
 checks the target and digests, permits only updates to the existing Worker
 and refuses domain changes and resource grants. Verify the live code and
-asset bytes with [scripts/verify-worker](scripts/verify-worker).
+asset bytes with [scripts/verify-worker](scripts/verify-worker). Its default
+is byte-for-byte equality. For zones with automatic [Web Analytics](https://developers.cloudflare.com/web-analytics/get-started/),
+pass `--web-analytics` to allow a single Cloudflare beacon before `</body>`.
+The verifier still compares every byte of the original HTML. Use
+`--assets-only` for a public check without Cloudflare credentials.
 See [shared D1 state and GitHub deployment](state-worker) for setup and recovery.
 
 **On AWS.** The `notes` example is a fuller version of the program above:

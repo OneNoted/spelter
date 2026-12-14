@@ -62,6 +62,7 @@ def packages():
 
 
 def edge():
+    run("python3", "scripts/test_verify_worker.py")
     run("cargo", "check", "--locked", "-p", "spelter-worker", "--target", "wasm32-unknown-unknown", "--tests")
     run("npm", "--prefix", "state-worker", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
     run("npm", "--prefix", "state-worker", "test")

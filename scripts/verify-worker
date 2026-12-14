@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Read back the Worker and its public assets without running application code."""
+import argparse
 import email.parser
 import email.policy
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
-import sys
 from urllib.parse import quote
 
 
@@ -42,10 +44,40 @@ def verify_modules(build, worker, account):
     print("Verified both deployed Worker modules against the local build.")
 
 
-def verify_assets(build, domain):
+# Cloudflare may insert a Web Analytics beacon outside the EU. Match only a
+# single external script at the end of the body. Never reserialize the page.
+BEACON = re.compile(
+    rb'<script defer src="https://static\.cloudflareinsights\.com/beacon\.min\.js/v[0-9a-f]+" '
+    rb'integrity="sha512-[a-zA-Z0-9+/]{86}==" '
+    rb"""data-cf-beacon='([^'<>&]+)' crossorigin="anonymous"></script>\n?"""
+)
+
+
+def has_web_analytics(expected, actual):
+    head, end, tail = expected.rpartition(b"</body>")
+    if not end or len(actual) <= len(expected):
+        return False
+    if not actual.startswith(head) or not actual.endswith(end + tail):
+        return False
+    added = actual[len(head):len(head) + len(actual) - len(expected)]
+    match = BEACON.fullmatch(added)
+    if not match:
+        return False
+    try:
+        config = json.loads(match[1])
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(config, dict)
+            and isinstance(config.get("token"), str)
+            and re.fullmatch("[0-9a-f]{32}", config["token"]) is not None
+            and "send" not in config)
+
+
+def verify_assets(build, domain, web_analytics=False):
     assets = build / "assets"
     client = http.client.HTTPSConnection(domain, timeout=30)
     count = 0
+    beacons = 0
     try:
         for path in sorted(assets.rglob("*")):
             if not path.is_file():
@@ -59,22 +91,36 @@ def verify_assets(build, domain):
                 url = "/" + quote(name.removesuffix(".html"))
             client.request("GET", url, headers={"Accept-Encoding": "identity", "Cache-Control": "no-cache"})
             response = client.getresponse()
-            if response.status != 200 or response.read() != path.read_bytes():
-                raise SystemExit(f"Public asset does not match the release at {url}")
+            actual, expected = response.read(), path.read_bytes()
+            if response.status != 200:
+                raise SystemExit(f"HTTP {response.status} for public asset at {url}")
+            if actual != expected:
+                if web_analytics and path.suffix == ".html" and has_web_analytics(expected, actual):
+                    beacons += 1
+                else:
+                    raise SystemExit(f"Public asset does not match the release at {url}. "
+                                     f"Expected {len(expected)} bytes ({hashlib.sha256(expected).hexdigest()}), "
+                                     f"got {len(actual)} ({hashlib.sha256(actual).hexdigest()})")
             if path.suffix == ".wasm" and response.headers.get_content_type() != "application/wasm":
                 raise SystemExit(f"Incorrect Wasm MIME type at {url}")
             count += 1
     finally:
         client.close()
-    print(f"Verified {count} published assets over HTTPS.")
+    if not count:
+        raise SystemExit("No public assets to verify")
+    print(f"Verified {count} published assets over HTTPS. Cloudflare Web Analytics insertions: {beacons}.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: scripts/verify-worker RELEASE_DIR")
-    release = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("release", type=Path)
+    parser.add_argument("--assets-only", action="store_true", help="check public files without credentials")
+    parser.add_argument("--web-analytics", action="store_true",
+                        help="allow one Cloudflare Web Analytics script before </body> in HTML")
+    args = parser.parse_args()
     try:
-        verify_modules(release, os.environ["SPELTER_STACK"], os.environ["CLOUDFLARE_ACCOUNT_ID"])
-        verify_assets(release, os.environ["SPELTER_DOMAIN"])
+        if not args.assets_only:
+            verify_modules(args.release, os.environ["SPELTER_STACK"], os.environ["CLOUDFLARE_ACCOUNT_ID"])
+        verify_assets(args.release, os.environ["SPELTER_DOMAIN"], args.web_analytics)
     except (OSError, http.client.HTTPException, KeyError) as error:
         raise SystemExit(f"Worker verification failed. {error}")
