@@ -355,7 +355,10 @@ impl<B> Function<B> {
                     let (given, handler) = (given.clone(), handler.clone());
                     async move { (*handler)(&given, event).await }
                 });
-                lambda_runtime::run(service).await.map_err(serve_failed)
+                // Keep the runtime and a deeply nested user future out of
+                // the enclosing future's layout. Allocate once per service.
+                let runtime: LocalBoxFuture<'_, _> = Box::pin(lambda_runtime::run(service));
+                runtime.await.map_err(serve_failed)
             })
         }))
     }

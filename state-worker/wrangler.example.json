@@ -1,0 +1,22 @@
+{
+  "name": "example-spelter-state",
+  "main": "index.js",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "account_id": "replace-with-account-id",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "website-state",
+      "database_id": "replace-with-database-id"
+    }
+  ],
+  "vars": {
+    "REPOSITORY": "owner/website",
+    "REPOSITORY_ID": "123",
+    "OWNER_ID": "456",
+    "STACK": "website",
+    "STAGE": "prod"
+  }
+}

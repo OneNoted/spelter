@@ -1,0 +1,55 @@
+//! A standalone stack uses exactly the Rust SDK this command was built with.
+//! Only library sources and manifests go into the executable. Never include a
+//! checkout, a compiled rlib tied to a particular rustc, or a project's state.
+use std::fmt::Write;
+use std::path::Path;
+use std::{env, fs, io};
+
+fn sources(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sources(&entry.path(), files)?;
+        } else if entry.file_type()?.is_file()
+            && (entry.path().extension().is_some_and(|s| s == "rs")
+                || entry.file_name() == "queries.json")
+        {
+            files.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let mut files = Vec::new();
+    for name in [
+        "spelter",
+        "spelter-core",
+        "spelter-engine",
+        "spelter-macros",
+        "spelter-cloudflare",
+        "spelter-worker",
+    ] {
+        let dir = root.join("crates").join(name);
+        println!("cargo:rerun-if-changed={}/src", dir.display());
+        files.push(dir.join("Cargo.toml"));
+        sources(&dir.join("src"), &mut files)?;
+    }
+    files.sort();
+    let mut list = String::from("&[\n");
+    for path in files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let name = path.strip_prefix(root).unwrap();
+        writeln!(list, "({name:?}, include_bytes!({path:?}).as_slice()),").unwrap();
+    }
+    list.push(']');
+    fs::write(
+        Path::new(&env::var_os("OUT_DIR").unwrap()).join("sdk.rs"),
+        list,
+    )
+}

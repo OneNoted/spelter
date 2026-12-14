@@ -1,0 +1,88 @@
+//! Trusted GitHub Actions entry point. Run from a pinned Spelter checkout
+//! with a release directory as the sole input from the application build.
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
+
+use reqwest::{Client, Url, redirect};
+use serde::Deserialize;
+use spelter::{Error, Result};
+use spelter_cloudflare::{Cloudflare, D1State, Release};
+
+fn required(name: &str) -> Result<String> {
+    env::var(name)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::invalid(format!("missing {name}")))
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    value: String,
+}
+
+async fn identity(audience: &str) -> Result<String> {
+    let url = Url::parse(&required("ACTIONS_ID_TOKEN_REQUEST_URL")?)?;
+    if url.scheme() != "https"
+        || !url
+            .host_str()
+            .is_some_and(|host| host.ends_with(".actions.githubusercontent.com"))
+    {
+        return Err(Error::invalid(
+            "expected a GitHub Actions identity endpoint",
+        ));
+    }
+    let response = Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?
+        .get(url)
+        .query(&[("audience", audience)])
+        .bearer_auth(required("ACTIONS_ID_TOKEN_REQUEST_TOKEN")?)
+        .send()
+        .await
+        .map_err(|_| Error::msg("could not reach GitHub Actions for a state token"))?;
+    if !response.status().is_success() {
+        return Err(Error::msg(format!(
+            "GitHub Actions refused the state token ({})",
+            response.status()
+        )));
+    }
+    let token: Identity = response
+        .json()
+        .await
+        .map_err(|_| Error::msg("invalid identity response"))?;
+    Ok(token.value)
+}
+
+async fn run() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let (Some(dir), None) = (args.next(), args.next()) else {
+        return Err(Error::invalid("usage: spelter-publish <release-directory>"));
+    };
+    let stack = required("SPELTER_STACK")?;
+    let domain = required("SPELTER_DOMAIN")?;
+    let account = required("CLOUDFLARE_ACCOUNT_ID")?;
+    required("CLOUDFLARE_ZONE_ID")?;
+    let release = Release::load(&PathBuf::from(dir), &stack, &domain)?;
+    let origin = required("SPELTER_STATE_URL")?;
+    let state = D1State::github(&origin, identity(&origin).await?)?;
+    let result = release
+        .publish(Cloudflare::default(), state, &account)
+        .await?;
+    for (resource, action) in &result.changes {
+        println!("{resource} {}", action.done());
+    }
+    println!("Worker version {}", result.output::<String>("version")?);
+    println!("Deployment digest {}", result.output::<String>("digest")?);
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("publish failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

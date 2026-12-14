@@ -20,6 +20,35 @@ fn setup() -> (Cloud, MemoryState) {
 }
 
 #[tokio::test]
+async fn one_computation_feeds_all_consumers_and_is_fresh_on_each_run() {
+    let (cloud, state) = setup();
+    let calls = Arc::new(AtomicU32::new(0));
+    let counter = calls.clone();
+    let build = spelter::Output::compute(move || {
+        let version = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        async move { Ok(version) }
+    });
+    let app = app(&cloud, &state, move |cx| {
+        let build = build.clone();
+        async move {
+            let a = cx.add(Widget::new("Site").size(&build));
+            let b = cx.add(Widget::new("Assets").size(build.map(|n| n * 2)));
+            Ok(outputs! { site:a.size, assets:b.size })
+        }
+    });
+    app.document(&options()).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    app.plan(&options()).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let deployed = app.deploy(&options()).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(deployed.output::<u32>("site").unwrap(), 2);
+    assert_eq!(deployed.output::<u32>("assets").unwrap(), 4);
+    app.destroy(&options()).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn first_deploy_creates_and_returns_outputs() {
     let (cloud, state) = setup();
     let app = app(&cloud, &state, |cx| async move {
@@ -445,7 +474,7 @@ async fn an_existing_foreign_resource_is_refused_while_planning_unless_adopted()
     };
     assert_eq!(
         app.plan(&adopt).await.unwrap().to_string(),
-        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n"
+        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n    target \"legacy-widget\"\n    + name: \"legacy-widget\"\n    + size: 9\n"
     );
     app.deploy(&adopt).await.unwrap();
     let adopted = cloud.get("legacy-widget").unwrap();
@@ -501,7 +530,9 @@ async fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
     let plan = app.plan(&options()).await.unwrap();
     assert_eq!(
         plan.to_string(),
-        "Plan: 1 to update\n\n~ Main (Test.Widget)\n    ~ token: <secret> → <secret>\n"
+        format!(
+            "Plan: 1 to update\n\n~ Main (Test.Widget)\n    target {name:?}\n    ~ token: <secret> → <secret>\n"
+        )
     );
     app.deploy(&options()).await.unwrap();
     assert_eq!(cloud.log(), ["rotate Main", "update Main"]);
@@ -671,9 +702,10 @@ async fn the_plan_reads_like_the_documentation() {
         Ok(())
     });
     let plan = app.plan(&options()).await.unwrap();
+    let name = plan.change("Main").unwrap().target.as_ref().unwrap();
     assert_eq!(
         plan.to_string(),
-        "Plan: 1 to create\n\n+ Main (Test.Widget)\n"
+        format!("Plan: 1 to create\n\n+ Main (Test.Widget)\n    target {name:?}\n    + size: 3\n")
     );
     app.deploy(&options()).await.unwrap();
     let plan = app.plan(&options()).await.unwrap();

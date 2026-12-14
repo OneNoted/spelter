@@ -52,6 +52,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Build artifacts without accessing state or provider credentials.
+    Build {
+        /// Save a portable release in a new directory.
+        #[arg(long, value_name = "DIRECTORY")]
+        out: Option<std::path::PathBuf>,
+    },
     /// Run the stack or a command with local provider services.
     Dev {
         /// Serve this function on the chosen port. Defaults to the first public HTTP function.
@@ -79,7 +85,7 @@ enum Command {
     List { kind: String },
     /// Show the plan, ask for approval, then do what it shows.
     Deploy {
-        /// Apply without asking.
+        /// Approve the displayed plan. Stop if a resource later needs a larger change.
         #[arg(long, short)]
         yes: bool,
         /// Show the plan and stop.
@@ -136,8 +142,19 @@ enum StateCommand {
     Backends,
     /// Transfer this stage to another backend after verifying its contents.
     Migrate {
-        #[arg(long)]
-        to: String,
+        /// Move from this backend into the store configured by the stack.
+        #[arg(long, required_unless_present = "to", conflicts_with_all = ["to","backend"])]
+        from: Option<String>,
+        /// Move the current store's state into this backend.
+        #[arg(long, required_unless_present = "from")]
+        to: Option<String>,
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Release a remote stage lock after confirming its owner stopped.
+    Unlock {
+        /// The exact lock ID reported by the backend.
+        owner: String,
         #[arg(long, short)]
         yes: bool,
     },
@@ -284,7 +301,9 @@ impl Approver for Terminal<'_> {
             print!("{}", amendment.now.render(self.color));
             println!();
             if self.yes {
-                return true;
+                // Noninteractive approval covers the original plan only.
+                // Propagate the engine's conflict so the caller sees a failure.
+                return false;
             }
             let approved = ask("Go on?");
             self.declined.store(!approved, Ordering::SeqCst);
@@ -330,6 +349,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             Command::Providers
                 | Command::Provider { .. }
                 | Command::List { .. }
+                | Command::Build { .. }
                 | Command::Document
                 | Command::State {
                     command: StateCommand::Backends
@@ -354,6 +374,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         other => other.map(Some),
     };
     match cli.command {
+        Command::Build { out } => app.build(&options, out.as_deref())?,
         Command::Dev {
             function,
             provider,
@@ -478,17 +499,32 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         Command::Document => print_json(&app.document(&options).await?.write())?,
         Command::State { command } => match command {
             StateCommand::Backends => print_json(&serde_json::to_value(catalog.backends())?)?,
-            StateCommand::Migrate { to, yes } => {
+            StateCommand::Migrate { from, to, yes } => {
                 let stage = app.stage(&options)?;
+                let target = to.as_deref().unwrap_or("the stack's configured store");
                 if !yes
                     && !ask(&format!(
-                        "Move stage {stage} to {to} and remove its source state?"
+                        "Move stage {stage} to {target} and remove its source state?"
                     ))
                 {
                     return Ok(ExitCode::FAILURE);
                 }
-                let destination = catalog.connect(&to).await?;
+                let destination = match from {
+                    Some(source) => app.use_backend(catalog.connect(&source).await?),
+                    None => catalog.connect(target).await?,
+                };
                 app.migrate_state(&options, destination.as_ref()).await?;
+            }
+            StateCommand::Unlock { owner, yes } => {
+                let stage = app.stage(&options)?;
+                if !yes
+                    && !ask(&format!(
+                        "Confirm the process holding {stage} has stopped and release lock {owner}?"
+                    ))
+                {
+                    return Ok(ExitCode::FAILURE);
+                }
+                app.unlock_state(&options, &owner).await?;
             }
             StateCommand::Delete { id, yes } => {
                 let stage = app.stage(&options)?;
@@ -559,6 +595,42 @@ pub(crate) async fn run(app: &mut App) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn yes_does_not_authorize_an_unplanned_replacement() {
+        let terminal = Terminal {
+            stack: "test",
+            color: false,
+            yes: true,
+            question: "Proceed?",
+            declined: AtomicBool::new(false),
+        };
+        let planned = spelter_engine::Change {
+            id: "Site".into(),
+            kind: "Test.Site".into(),
+            target: None,
+            action: Action::Update,
+            conditional: true,
+            renamed_from: None,
+            leftovers: 0,
+            props: vec![],
+            grants: vec![],
+        };
+        let now = spelter_engine::Change {
+            action: Action::Replace,
+            conditional: false,
+            ..planned.clone()
+        };
+        assert!(
+            !terminal
+                .amendment(Amendment {
+                    planned: &planned,
+                    now: &now
+                })
+                .await
+        );
+        assert!(!terminal.declined.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn dev_keeps_the_childs_flags_separate_from_the_parent() {

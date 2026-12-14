@@ -439,6 +439,7 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
 /// Held while a deploy runs. Dropping it lets the next one start.
 pub struct Lock {
     _held: Box<dyn Send>,
+    release: Option<BoxFuture<'static, Result<()>>>,
 }
 
 impl Lock {
@@ -446,7 +447,32 @@ impl Lock {
     pub fn new(held: impl Send + 'static) -> Self {
         Lock {
             _held: Box::new(held),
+            release: None,
         }
+    }
+
+    /// Remote guards can require a network round trip to release ownership.
+    /// Keep a drop guard in the future as a fallback on cancellation.
+    pub fn remote(release: impl Future<Output = Result<()>> + Send + 'static) -> Self {
+        Lock {
+            _held: Box::new(()),
+            release: Some(Box::pin(release)),
+        }
+    }
+
+    /// Finish releasing the stage on both success and failure, while the
+    /// command still has a running executor to drive the remote request.
+    pub async fn run<T>(mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let result = work.await;
+        if let Some(release) = self.release.take()
+            && let Err(error) = release.await
+        {
+            return Err(match result {
+                Ok(_) => error.context("operation completed but unlocking the stage failed"),
+                Err(original) => original.context(format!("stage unlock also failed: {error}")),
+            });
+        }
+        result
     }
 }
 
@@ -531,6 +557,21 @@ pub trait StateStore: Send + Sync + 'static {
     /// it: two deploys of one stage must not run at the same time.
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>>;
 
+    /// Release a lock abandoned by a dead process. Only stores with an
+    /// explicit, checkable ownership token can support this.
+    fn unlock<'a>(
+        &'a self,
+        _stack: &'a str,
+        _stage: &'a str,
+        _owner: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this store does not support manual unlocking",
+            ))
+        })
+    }
+
     /// Every row of a stage.
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>>;
 
@@ -585,6 +626,27 @@ fn busy(stack: &str, stage: &str) -> Error {
     Error::conflict(format!(
         "another deploy of {stack} stage {stage} is running; wait for it to finish"
     ))
+}
+
+struct StageFileLock(std::fs::File);
+
+impl Drop for StageFileLock {
+    fn drop(&mut self) {
+        // A fork on another thread can briefly keep a copy of the open file.
+        // Unlock on scope exit even while that child is waiting to exec.
+        // Closing the last descriptor still releases the lock after a crash.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_file(file: std::fs::File, stack: &str, stage: &str) -> Result<Lock> {
+    match file.try_lock() {
+        Ok(()) => Ok(Lock::new(StageFileLock(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Err(busy(stack, stage)),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(Error::from(error).context(format!("locking {stack} stage {stage}")))
+        }
+    }
 }
 
 /// State on the local disk, one JSON file per resource:
@@ -814,25 +876,15 @@ impl StateStore for LocalState {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("opening the lock file {}", path.display()))?;
-            // The operating system releases the lock when the file is
-            // closed, which also happens when the process dies. A deploy
-            // that crashed never blocks the next one.
-            match file.try_lock() {
-                Ok(()) => {
-                    if let Some(archive) = self.restoring(stack, stage)? {
-                        self.finish_restore(&archive).await?;
-                    }
-                    if let Some(rows) = self.snapshot(stack, stage)? {
-                        self.install(stack, stage, &rows)?;
-                    }
-                    self.migrate_filenames(stack, stage)?;
-                    Ok(Lock::new(file))
-                }
-                Err(std::fs::TryLockError::WouldBlock) => Err(busy(stack, stage)),
-                Err(std::fs::TryLockError::Error(error)) => {
-                    Err(Error::from(error).context(format!("locking {}", path.display())))
-                }
+            let held = lock_file(file, stack, stage)?;
+            if let Some(archive) = self.restoring(stack, stage)? {
+                self.finish_restore(&archive).await?;
             }
+            if let Some(rows) = self.snapshot(stack, stage)? {
+                self.install(stack, stage, &rows)?;
+            }
+            self.migrate_filenames(stack, stage)?;
+            Ok(held)
         })
     }
 
@@ -1151,6 +1203,15 @@ impl<S: StateStore + ?Sized> StateStore for Arc<S> {
         (**self).lock(stack, stage)
     }
 
+    fn unlock<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+        owner: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        (**self).unlock(stack, stage, owner)
+    }
+
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
         (**self).list(stack, stage)
     }
@@ -1377,6 +1438,25 @@ mod tests {
             std::task::Poll::Ready(output) => output,
             std::task::Poll::Pending => panic!("the store did not answer at once"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicated_descriptor_does_not_extend_a_finished_deploy() {
+        let path = std::env::temp_dir().join(format!("spelter-lock-dup-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        let next = std::fs::File::options().write(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        // A concurrent child process holds such a reference between fork and exec.
+        let child = file.try_clone().unwrap();
+        let held = lock_file(file, "app", "prod").unwrap();
+        assert!(matches!(
+            next.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        next.try_lock().unwrap();
+        drop(child);
     }
 
     #[test]

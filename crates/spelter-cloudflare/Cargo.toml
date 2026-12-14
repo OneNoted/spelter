@@ -1,10 +1,23 @@
 [package]
 name = "spelter-cloudflare"
-description = "Cloudflare Workers local development with Spelter and Wrangler."
+description = "Local development and deployment of Rust Workers with Spelter."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 spelter.workspace = true
+spelter-core.workspace = true
+spelter-worker.workspace = true
+getrandom = "0.4"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+base64 = "0.22"
+blake3 = "1"
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+tokio = { version = "1", features = ["sync", "rt", "macros"] }
+tempfile = "3"
+
+[dev-dependencies]
+wiremock = "0.6"

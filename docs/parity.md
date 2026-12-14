@@ -195,6 +195,9 @@ scripts/check postgres
   drift, exit codes, repair, state export and import. Select an existing
   AWS profile. Forget an unprotected leaf in state. Migrate a stage
   between local files and PostgreSQL and verify the copy before removal.
+- [x] Find one [application entry point](../crates/cargo-spelter/tests/entry.rs)
+  with `cargo spelter`. Select resources in Rust, keep unused declarations out
+  of the graph and compile the Cloudflare stack independently of the Wasm app.
 - [x] **[Test harness](https://alchemy.run/testing/test-harness/).**
   [Reuse a shared test stage](../crates/spelter/tests/testing.rs) and run
   isolated copies concurrently. Check teardown after failure and panic.
@@ -215,8 +218,26 @@ creates billable resources and exposes a public Notes URL. See the
   plan with `scripts/edge-local --test`. Repair a modified configuration
   and a deleted one. The provider manages local
   configuration. Wrangler supplies the KV and queue bindings.
-- [ ] Provision remote Workers, namespaces and queues. Check permissions,
-  real service calls and cleanup against Cloudflare.
+- [x] Deploy [Sharing](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs) on Cloudflare with pinned Worker
+  modules, static assets, limits, a public text binding and an exact custom
+  domain. Check HTTPS responses, public assets and both deployed modules
+  with `scripts/verify-worker` and Sharing’s `scripts/verify.py --previews`. Exercise update,
+  rollback, no-op deploy and deletion on an unrouted stage. Domain deletion
+  is covered by a simulated API, with the production hostname left attached.
+- [x] [Build a Rust Worker](../crates/spelter-cloudflare/src/remote/build.rs)
+  from the app during planning. Share the build across modules and assets.
+  [Check](../crates/spelter-cloudflare/src/remote/tests.rs) that a move between
+  checkouts with identical bytes produces no writes and a code edit plans an update.
+- [x] Compile a [shared binding struct](../crates/spelter-worker/tests/contract.rs)
+  for both Rust targets. Use the same typed boolean in a live app's
+  declaration and Wasm handler. Check the browser Wasm build without a shell script.
+- [x] Migrate a production stage from disk to [D1](../state-worker).
+  Compare full archives, plans and drift. Test concurrent writers and stale locks.
+- [x] Separate the [publisher](../crates/spelter-cloudflare/src/remote/website/release.rs)
+  from the build. Reject an incorrect account or domain, altered bytes,
+  a new grant, a creation and changes outside the approved plan.
+- [ ] Provision remote KV namespaces, queues and service bindings. Check
+  permissions, real service calls, delivery and cleanup against Cloudflare.
 - [x] Index the 48 pinned [packages][packages] by direct declarations,
   exports and test files. See the [reproducible inventory](provider-inventory.md).
 - [ ] Review indirect factories and map individual operations, bindings

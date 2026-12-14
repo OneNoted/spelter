@@ -95,6 +95,58 @@ fn a_reference_orders_the_deploy_and_carries_the_value() {
 }
 
 #[test]
+fn a_changed_physical_target_stops_create_update_and_delete_before_writing() {
+    let world = World::new();
+    let app = |size| document(json!([widget("Main", json!({"size":size,"name":"file"}))]));
+    world.cloud.state().namespace = "/one/".into();
+    let attempt = |doc: Value| {
+        let rows = world.rows("unit");
+        let plan = world.plan(&doc).unwrap();
+        assert_eq!(
+            plan.change("Main").unwrap().target.as_deref(),
+            Some("/one/file")
+        );
+        world.cloud.clear_log();
+        world.cloud.state().namespace = "/two/".into();
+        let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Conflict);
+        assert!(error.to_string().contains("physical targets changed"));
+        assert!(world.cloud.log().is_empty());
+        assert_eq!(world.rows("unit"), rows);
+        world.cloud.state().namespace = "/one/".into();
+    };
+    attempt(app(1));
+    world.deploy(&app(1)).unwrap();
+    attempt(app(2));
+    attempt(document(json!([])));
+    assert_eq!(world.cloud.get("file").unwrap().size, 1);
+}
+
+#[test]
+fn create_plans_show_requested_permissions_and_redact_secrets_and_wiring() {
+    let world = World::new();
+    world.secret("TOKEN", "never-print-me");
+    let doc = function(json!({
+        "read": {
+            "capability":"Test.Read", "may":"read", "on":["Notes"],
+            "allow":[{"actions":["Put"],"resources":[{"$secret":"TOKEN"}]}],
+            "wiring":"never-print-wiring"
+        }
+    }));
+    let plan = world.plan(&doc).unwrap();
+    let grant = &plan.change("Api").unwrap().grants[0];
+    assert_eq!(
+        grant.allow,
+        json!([{"actions":["Put"],"resources":["<secret>"]}])
+    );
+    for view in [plan.to_string(), serde_json::to_string(&plan).unwrap()] {
+        assert!(view.contains("Put"));
+        assert!(!view.contains("never-print"));
+        assert!(!view.contains("$sealed"));
+    }
+}
+
+#[test]
 fn a_changed_prop_updates_in_place() {
     let world = World::new();
     let app = |size: u32| {
@@ -113,7 +165,9 @@ fn a_changed_prop_updates_in_place() {
     assert_eq!(change.props[0].path, "size");
     assert_eq!(
         plan.to_string(),
-        "Plan: 1 to update\n\n~ Main (Test.Widget)\n    ~ size: 1 → 5\n"
+        format!(
+            "Plan: 1 to update\n\n~ Main (Test.Widget)\n    target {before:?}\n    ~ size: 1 → 5\n"
+        )
     );
 
     let after = output_text(&world.deploy(&app(5)).unwrap(), "name");
@@ -192,6 +246,10 @@ fn what_is_not_known_yet_is_shown_as_such_and_the_deploy_stays_within_the_plan()
         plan.to_string().lines().skip(2).collect::<Vec<_>>(),
         [
             "± Base (Test.Widget)",
+            &format!(
+                "    target {:?}",
+                plan.change("Base").unwrap().target.as_ref().unwrap()
+            ),
             "    ~ region: \"eu\" → \"us\"",
             "~ User (Test.Widget) if what it depends on changes",
             &format!(
@@ -489,7 +547,10 @@ fn retained_resources_are_forgotten_but_stay_in_the_cloud() {
     assert_eq!(plan.change("Precious").unwrap().action, Action::Forget);
     assert_eq!(
         plan.to_string(),
-        "Plan: 1 to forget\n\n- Precious (Test.Widget) retained\n"
+        format!(
+            "Plan: 1 to forget\n\n- Precious (Test.Widget) retained\n    target {:?}\n",
+            world.cloud.names()[0]
+        )
     );
     let deployment = world.deploy(&empty).unwrap();
 
@@ -522,7 +583,7 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
     let plan = world.plan(&app).unwrap();
     assert_eq!(
         plan.to_string(),
-        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n"
+        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n    target \"legacy-widget\"\n    + name: \"legacy-widget\"\n    + size: 9\n"
     );
     let deployment = world.deploy(&app).unwrap();
     assert_eq!(deployment.action("Legacy"), Some(Action::Adopt));
@@ -591,7 +652,9 @@ fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
     let plan = world.plan(&app).unwrap();
     assert_eq!(
         plan.to_string(),
-        "Plan: 1 to update\n\n~ Main (Test.Widget)\n    ~ token: <secret> → <secret>\n"
+        format!(
+            "Plan: 1 to update\n\n~ Main (Test.Widget)\n    target {name:?}\n    ~ token: <secret> → <secret>\n"
+        )
     );
     assert!(!format!("{plan:?}").contains("second-token"));
     world.deploy(&app).unwrap();
@@ -649,9 +712,13 @@ fn a_resource_in_state_whose_provider_is_gone_is_reported_not_ignored() {
 fn the_plan_reads_like_the_documentation() {
     let world = World::new();
     let app = document(json!([widget("Main", json!({ "size": 3 }))]));
+    let plan = world.plan(&app).unwrap();
+    let target = plan.change("Main").unwrap().target.as_ref().unwrap();
     assert_eq!(
-        world.plan(&app).unwrap().to_string(),
-        "Plan: 1 to create\n\n+ Main (Test.Widget)\n"
+        plan.to_string(),
+        format!(
+            "Plan: 1 to create\n\n+ Main (Test.Widget)\n    target {target:?}\n    + size: 3\n"
+        )
     );
     world.deploy(&app).unwrap();
     assert_eq!(
@@ -688,9 +755,14 @@ fn the_plan_says_what_a_function_may_do_in_words() {
         "read": capability("read", "Get"),
         "token": { "capability": "Test.Secret", "wiring": { "$secret": "TOKEN" } },
     }));
+    let plan = world.plan(&first).unwrap();
+    let target = plan.change("Notes").unwrap().target.as_ref().unwrap();
+    let policy = json!([{"actions":["Get"], "resources":[format!("arn:test:widget/{target}")]}]);
     assert_eq!(
-        world.plan(&first).unwrap().to_string(),
-        "Plan: 2 to create\n\n+ Notes (Test.Widget)\n+ Api (Test.Func)\n    + may read Notes\n    + is given token (Test.Secret)\n"
+        plan.to_string(),
+        format!(
+            "Plan: 2 to create\n\n+ Notes (Test.Widget)\n    target {target:?}\n+ Api (Test.Func)\n    + may read Notes\n      {policy}\n    + is given token (Test.Secret)\n"
+        )
     );
     let deployment = world.deploy(&first).unwrap();
 
@@ -714,9 +786,13 @@ fn the_plan_says_what_a_function_may_do_in_words() {
         "write": capability("write", "Put"),
         "token": { "capability": "Test.Secret", "wiring": { "$secret": "TOKEN" } },
     }));
+    let read = json!([{"actions":["Get"], "resources":[notes["arn"]]}]);
+    let write = json!([{"actions":["Put"], "resources":[notes["arn"]]}]);
     assert_eq!(
         world.plan(&second).unwrap().to_string(),
-        "Plan: 1 to update\n\n• Notes (Test.Widget)\n~ Api (Test.Func)\n    - may no longer read Notes\n    + may write Notes\n"
+        format!(
+            "Plan: 1 to update\n\n• Notes (Test.Widget)\n~ Api (Test.Func)\n    - may no longer read Notes\n      {read}\n    + may write Notes\n      {write}\n"
+        )
     );
     world.deploy(&second).unwrap();
     assert!(world.plan(&second).unwrap().is_noop());

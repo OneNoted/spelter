@@ -288,6 +288,7 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     /// The default suits objects identified by the instance ID. If props
     /// select a physical name or path, return that address here, using
     /// the same normalization as the other provider methods.
+    /// The key is visible in plans and must be safe to display.
     fn physical_key(&self, identity: Identity<'_>, _props: &R::Props) -> Result<String> {
         Ok(identity.instance.to_owned())
     }

@@ -125,6 +125,12 @@ pub struct GrantChange {
     pub on: Vec<String>,
     /// What happens to it.
     pub kind: GrantKind,
+    /// Permissions the binding requests from the host, or the ones being
+    /// revoked. Public statements only. Wiring is never part of a grant diff.
+    pub allow: Value,
+    /// For an in-place policy change, the permissions it replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_allow: Option<Value>,
 }
 
 impl fmt::Display for GrantChange {
@@ -160,6 +166,10 @@ pub struct Change {
     pub id: String,
     /// Its type, for example `AWS.S3.Bucket`.
     pub kind: String,
+    /// The provider's public physical address, when known. Opaque engine
+    /// instance IDs are omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Previous logical ID when this deploy moves the object.
     pub renamed_from: Option<String>,
     /// What happens to it.
@@ -197,6 +207,14 @@ impl Change {
         if let Some(old) = &self.renamed_from {
             text.push_str(&format!("    renamed from {old}\n"));
         }
+        if self.action != Action::Noop
+            && let Some(target) = &self.target
+        {
+            text.push_str(&format!(
+                "    {}\n",
+                paint.dim(&format!("target {target:?}"))
+            ));
+        }
         for prop in &self.props {
             let before = prop.before.as_ref().map(compact);
             let after = prop.after.as_ref().map(compact);
@@ -222,6 +240,11 @@ impl Change {
                 GrantKind::Changed => ("~", Action::Update),
             };
             text.push_str(&format!("    {} {grant}\n", paint.action(action, mark)));
+            if let Some(previous) = &grant.previous_allow {
+                text.push_str(&format!("      {previous} → {}\n", grant.allow));
+            } else if !grant.allow.is_null() && !grant.allow.as_array().is_some_and(Vec::is_empty) {
+                text.push_str(&format!("      {}\n", grant.allow));
+            }
         }
         text
     }
@@ -355,7 +378,7 @@ impl fmt::Display for Plan {
 }
 
 fn compact(value: &Value) -> String {
-    const LONGEST: usize = 48;
+    const LONGEST: usize = 80;
     let shorten = |text: &str| -> String {
         if text.chars().count() > LONGEST {
             let head: String = text.chars().take(LONGEST - 1).collect();
@@ -368,6 +391,15 @@ fn compact(value: &Value) -> String {
         Value::String(text) if text == SECRET || text == UNKNOWN => text.clone(),
         // Shortened inside its quotes, so it still reads as text.
         Value::String(text) => Value::String(shorten(text)).to_string(),
+        // Keep small structured values such as artifact descriptors intact.
+        Value::Array(_) | Value::Object(_) => {
+            let json = value.to_string();
+            if json.chars().count() > 256 {
+                "<see plan --json>".to_owned()
+            } else {
+                json
+            }
+        }
         other => shorten(&other.to_string()),
     }
 }
@@ -499,13 +531,38 @@ fn collect(before: Option<&Veiled>, after: Option<&Veiled>, path: String, out: &
     }
 }
 
-fn grant<L>(field: &str, given: &Given<L>, kind: GrantKind) -> GrantChange {
+fn grant(field: &str, before: Option<&Given<Seal>>, after: Option<&Given<Veil>>) -> GrantChange {
+    let (capability, may, on, kind, allow) = match (before, after) {
+        (old, Some(new)) => (
+            &new.capability,
+            &new.may,
+            &new.on,
+            if old.is_some() {
+                GrantKind::Changed
+            } else {
+                GrantKind::Granted
+            },
+            show(&new.allow),
+        ),
+        (Some(old), None) => (
+            &old.capability,
+            &old.may,
+            &old.on,
+            GrantKind::Revoked,
+            show(&lift(&old.allow)),
+        ),
+        (None, None) => unreachable!("a grant diff must have a source or destination"),
+    };
     GrantChange {
         field: field.to_string(),
-        capability: given.capability.clone(),
-        may: given.may.clone(),
-        on: given.on.clone(),
+        capability: capability.clone(),
+        may: may.clone(),
+        on: on.clone(),
         kind,
+        previous_allow: before
+            .map(|old| show(&lift(&old.allow)))
+            .filter(|old| old != &allow),
+        allow,
     }
 }
 
@@ -536,11 +593,11 @@ pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
     for field in fields {
         let (kind, known) = match (before.given.get(field), after.given.get(field)) {
             (None, Some(new)) => {
-                diff.grants.push(grant(field, new, GrantKind::Granted));
+                diff.grants.push(grant(field, None, Some(new)));
                 (GrantKind::Granted, true)
             }
             (Some(old), None) => {
-                diff.grants.push(grant(field, old, GrantKind::Revoked));
+                diff.grants.push(grant(field, Some(old), None));
                 (GrantKind::Revoked, true)
             }
             (Some(old), Some(new)) => {
@@ -560,8 +617,8 @@ pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
                 // The same field now holds another capability, or the same
                 // one on another resource: one grant goes and one comes.
                 if old.capability != new.capability || old.on != new.on {
-                    diff.grants.push(grant(field, old, GrantKind::Revoked));
-                    diff.grants.push(grant(field, new, GrantKind::Granted));
+                    diff.grants.push(grant(field, Some(old), None));
+                    diff.grants.push(grant(field, None, Some(new)));
                     (GrantKind::Changed, true)
                 } else if leaves.is_empty() {
                     continue;
@@ -571,7 +628,7 @@ pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
                     // shown as changed; the resource is planned as "may
                     // update".
                     if known {
-                        diff.grants.push(grant(field, new, GrantKind::Changed));
+                        diff.grants.push(grant(field, Some(old), Some(new)));
                     }
                     (GrantKind::Changed, known)
                 }
@@ -585,15 +642,6 @@ pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
         });
     }
     diff
-}
-
-/// What creating a resource with these inputs grants it.
-pub(crate) fn grants_of(inputs: &Inputs<Veil>) -> Vec<GrantChange> {
-    inputs
-        .given
-        .iter()
-        .map(|(field, given)| grant(field, given, GrantKind::Granted))
-        .collect()
 }
 
 #[cfg(test)]

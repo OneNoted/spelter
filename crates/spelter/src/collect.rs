@@ -17,11 +17,18 @@ use crate::value::{Function, Later, Pending, SecretReader};
 
 type Check = dyn Fn(&Json) -> Result<bool> + Send + Sync;
 
+struct Callback {
+    function: Arc<Function>,
+    // Zero-argument computations belong to this evaluation, even if the
+    // caller constructed the Output once and reuses it across deploys.
+    result: tokio::sync::OnceCell<Data>,
+}
+
 /// What the program keeps for the engine to ask about: its functions and
 /// its secrets. The document refers to them by number.
 #[derive(Default)]
 pub(crate) struct Kept {
-    closures: Vec<Arc<Function>>,
+    closures: Vec<Callback>,
     actions: BTreeMap<String, Arc<Function>>,
     checks: BTreeMap<String, Box<Check>>,
     held: Vec<Arc<Json>>,
@@ -42,9 +49,12 @@ impl Kept {
                 let known = self
                     .closures
                     .iter()
-                    .position(|kept| Arc::ptr_eq(kept, function));
+                    .position(|kept| Arc::ptr_eq(&kept.function, function));
                 let closure = known.unwrap_or_else(|| {
-                    self.closures.push(function.clone());
+                    self.closures.push(Callback {
+                        function: function.clone(),
+                        result: tokio::sync::OnceCell::new(),
+                    });
                     self.closures.len() - 1
                 });
                 Tree::Leaf(Hole::Call(Call {
@@ -89,7 +99,13 @@ impl Program for Kept {
 
     fn call<'a>(&'a self, closure: u32, args: Vec<Data>) -> BoxFuture<'a, Result<Data>> {
         match self.closures.get(closure as usize) {
-            Some(function) => function(args),
+            Some(call) if args.is_empty() => Box::pin(async move {
+                call.result
+                    .get_or_try_init(|| (call.function)(args))
+                    .await
+                    .cloned()
+            }),
+            Some(call) => (call.function)(args),
             None => Box::pin(async move {
                 Err(Error::msg(format!(
                     "spelter bug: the document calls function {closure}, which the program does not hold"

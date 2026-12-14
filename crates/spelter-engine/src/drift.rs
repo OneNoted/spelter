@@ -296,7 +296,11 @@ impl Engine<'_> {
     /// inputs. Never evaluate new declarations, rerun actions, or rewrite
     /// stack outputs. Interrupted rows must be recovered by a deploy.
     pub async fn repair(&self, stack: &str, stage: &str) -> Result<DriftReport> {
-        let _lock = self.state.lock(stack, stage).await?;
+        let lock = self.state.lock(stack, stage).await?;
+        lock.run(self.repair_locked(stack, stage)).await
+    }
+
+    async fn repair_locked(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let rows = self.rows(stack, stage).await?;
         let mut report = self.inspect_rows(stack, stage, &rows).await?;
         // An interrupted repair may have changed a dependency without

@@ -1,6 +1,10 @@
-//! Local Workers development. The provider materializes the configuration
-//! that Wrangler uses to run a built Rust Worker, KV and queue consumers.
-//! It never publishes to a Cloudflare account.
+//! Rust Workers on Cloudflare. [`Wrangler`] and [`Worker`] only write
+//! local configurations. [`WorkerScript`] and [`CustomDomain`] use the
+//! Cloudflare API to publish a pinned build and attach an exact hostname.
+
+mod remote;
+pub use remote::*;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

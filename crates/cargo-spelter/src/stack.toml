@@ -1,0 +1,18 @@
+[package]
+name = "spelter-entry"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "spelter"
+path = "../../spelter.rs"
+
+[dependencies]
+spelter.workspace = true
+spelter-cloudflare.workspace = true
+spelter-worker.workspace = true
+
+[profile.dev]
+debug = 0

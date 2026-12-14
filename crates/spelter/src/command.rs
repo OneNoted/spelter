@@ -28,6 +28,39 @@ pub struct Artifact {
 
 #[cfg(not(spelter_function))]
 impl Artifact {
+    /// Pin an existing build output, including its location, before planning.
+    pub fn from_path(path: impl AsRef<std::path::Path>) -> crate::Result<Self> {
+        let path = std::path::absolute(path)?;
+        Ok(Self {
+            digest: digest(&path)?,
+            path,
+        })
+    }
+
+    /// Read a directory as relative paths and bytes. Only release the bytes
+    /// that actually passed the digest check, even if a build runs concurrently.
+    pub fn read_dir(&self) -> crate::Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+        if !self.path.is_dir() {
+            return Err(crate::Error::invalid(format!(
+                "expected an artifact directory at {}",
+                self.path.display()
+            )));
+        }
+        let mut files = std::collections::BTreeMap::new();
+        let actual = hash_tree(&self.path, |file, bytes| {
+            let path = file.strip_prefix(&self.path).expect("inside artifact");
+            let contents: &mut Vec<u8> = files.entry(path.to_owned()).or_default();
+            contents.extend_from_slice(bytes);
+        })?;
+        if actual != self.digest {
+            return Err(crate::Error::conflict(format!(
+                "artifact changed since it was pinned at {}",
+                self.path.display()
+            )));
+        }
+        Ok(files)
+    }
+
     /// SHA-256 of a byte sequence, for providers that compare file contents.
     pub fn content_digest(bytes: impl AsRef<[u8]>) -> String {
         use sha2::{Digest, Sha256};
@@ -233,9 +266,21 @@ impl Command {
 
 #[cfg(not(spelter_function))]
 fn digest(path: &std::path::Path) -> crate::Result<String> {
+    hash_tree(path, |_, _| {})
+}
+
+#[cfg(not(spelter_function))]
+fn hash_tree(
+    path: &std::path::Path,
+    mut capture: impl FnMut(&std::path::Path, &[u8]),
+) -> crate::Result<String> {
     use sha2::{Digest, Sha256};
     use std::{fs, io::Read, path::Path};
-    fn walk(path: &Path, hasher: &mut Sha256) -> crate::Result<()> {
+    fn walk(
+        path: &Path,
+        hasher: &mut Sha256,
+        capture: &mut impl FnMut(&Path, &[u8]),
+    ) -> crate::Result<()> {
         let meta = fs::symlink_metadata(path)
             .map_err(|e| crate::Error::msg(format!("reading {}: {e}", path.display())))?;
         if meta.is_dir() {
@@ -248,7 +293,7 @@ fn digest(path: &std::path::Path) -> crate::Result<String> {
                 let bytes = name.as_encoded_bytes();
                 hasher.update((bytes.len() as u64).to_le_bytes());
                 hasher.update(bytes);
-                walk(&path.join(name), hasher)?;
+                walk(&path.join(name), hasher, capture)?;
             }
             hasher.update(0u64.to_le_bytes());
         } else if meta.is_file() {
@@ -256,12 +301,14 @@ fn digest(path: &std::path::Path) -> crate::Result<String> {
             hasher.update(meta.len().to_le_bytes());
             let mut file = fs::File::open(path)?;
             let mut buffer = [0; 8192];
+            capture(path, &[]);
             loop {
                 let len = file.read(&mut buffer)?;
                 if len == 0 {
                     break;
                 }
                 hasher.update(&buffer[..len]);
+                capture(path, &buffer[..len]);
             }
         } else {
             return Err(crate::Error::invalid(format!(
@@ -272,7 +319,7 @@ fn digest(path: &std::path::Path) -> crate::Result<String> {
         Ok(())
     }
     let mut hasher = Sha256::new();
-    walk(path, &mut hasher)?;
+    walk(path, &mut hasher, &mut capture)?;
     Ok(hasher
         .finalize()
         .iter()

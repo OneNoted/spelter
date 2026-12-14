@@ -53,6 +53,11 @@ jobs:
           tar -xJf zig.tar.xz -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
           cargo install --locked cargo-zigbuild --version 0.24.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.suite == 'edge'
+        with:
+          node-version: "24"
+          package-manager-cache: false
       - name: Set up Workers
         if: matrix.suite == 'edge'
         run: |

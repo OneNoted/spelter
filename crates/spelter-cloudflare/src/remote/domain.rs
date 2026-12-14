@@ -1,0 +1,186 @@
+use reqwest::Method;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use spelter::{
+    Apply, Delete, Error, Forecast, Found, Identity, Observe, Planning, Provider, Result,
+};
+
+use super::{Cloudflare, Service, api::Api, validate_id};
+
+/// A single Worker custom domain. Cloudflare manages its DNS and certificate.
+/// No zone-wide route replacement or DNS override is performed.
+#[spelter::resource("Cloudflare.CustomDomain", attrs=DomainAttrs, provider=Cloudflare)]
+pub struct CustomDomain {
+    #[prop(required, immutable)]
+    pub service: Service,
+    #[prop(required, immutable)]
+    pub zone_id: String,
+    #[prop(required, immutable)]
+    pub hostname: String,
+}
+
+#[spelter::attrs]
+pub struct DomainAttrs {
+    pub id: String,
+    pub url: String,
+    pub enabled: bool,
+    pub previews_enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    id: String,
+    hostname: String,
+    service: String,
+    zone_id: String,
+    environment: String,
+    enabled: bool,
+    #[serde(default)]
+    previews_enabled: bool,
+}
+
+impl CustomDomainProps {
+    fn path(&self) -> String {
+        format!("/accounts/{}/workers/domains", self.service.account_id)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.service.validate()?;
+        validate_id(&self.zone_id)?;
+        if self.hostname.len() > 253
+            || !self.hostname.contains('.')
+            || self.hostname.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            })
+        {
+            return Err(Error::invalid("expected an exact lowercase DNS hostname"));
+        }
+        Ok(())
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}", self.hostname)
+    }
+
+    async fn observe(
+        &self,
+        api: &Api,
+        saved: Option<&DomainAttrs>,
+    ) -> Result<Option<Found<DomainAttrs>>> {
+        self.validate()?;
+        let records: Vec<Record> = api
+            .get(&format!("{}?hostname={}", self.path(), self.hostname))
+            .await?;
+        let mut records = records
+            .into_iter()
+            .filter(|record| record.hostname == self.hostname);
+        let Some(record) = records.next() else {
+            return Ok(None);
+        };
+        if records.next().is_some() {
+            return Err(Error::conflict("multiple Workers match this hostname"));
+        }
+        // Worker domain IDs are opaque and can differ in length from zone IDs.
+        if record.id.is_empty() || !record.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::invalid("invalid Worker domain ID"));
+        }
+        let owned = record.service == self.service.name
+            && record.environment == "production"
+            && record.zone_id == self.zone_id
+            && saved.is_none_or(|a| a.id == record.id)
+            && self.service.owned(api).await?;
+        let attrs = DomainAttrs {
+            id: record.id,
+            url: self.url(),
+            enabled: record.enabled,
+            previews_enabled: record.previews_enabled,
+        };
+        Ok(Some(if owned {
+            Found::Owned(attrs)
+        } else {
+            Found::Unowned(attrs)
+        }))
+    }
+
+    fn conflict(&self) -> Error {
+        Error::conflict(format!(
+            "refusing to change an existing binding for {}",
+            self.hostname
+        ))
+    }
+}
+
+impl Provider<CustomDomain> for Cloudflare {
+    fn physical_key(&self, _: Identity<'_>, props: &CustomDomainProps) -> Result<String> {
+        props.validate()?;
+        Ok(props.hostname.clone())
+    }
+
+    async fn plan(&self, req: Planning<'_, CustomDomain>) -> Result<Forecast<CustomDomain>> {
+        let mut forecast = req.forecast();
+        if let Some(p) = req.props {
+            p.validate()?;
+            forecast = forecast
+                .know(|d| &d.url, &p.url())
+                .know(|d| &d.enabled, &true)
+                .know(|d| &d.previews_enabled, &false);
+        }
+        Ok(forecast)
+    }
+
+    async fn observe(&self, req: Observe<'_, CustomDomain>) -> Result<Option<Found<DomainAttrs>>> {
+        req.props.observe(self.api().await?, req.attrs).await
+    }
+
+    async fn apply(&self, req: Apply<'_, CustomDomain>) -> Result<DomainAttrs> {
+        let api = self.api().await?;
+        let p = req.props;
+        match p.observe(api, req.attrs).await? {
+            Some(Found::Unowned(_)) => return Err(p.conflict()),
+            Some(Found::Owned(attrs)) if attrs.enabled && !attrs.previews_enabled => {
+                return Ok(attrs);
+            }
+            _ => {}
+        }
+        if !p.service.owned(api).await? {
+            return Err(p.service.conflict());
+        }
+        let _: Value = api
+            .send(api.request(Method::PUT, &p.path()).json(&json!({
+                "hostname":p.hostname,
+                "service":p.service.name,
+                "zone_id":p.zone_id,
+                "environment":"production",
+                "enabled":true,
+                "previews_enabled":false,
+            })))
+            .await?;
+        match p.observe(api, req.attrs).await? {
+            Some(Found::Owned(attrs)) if attrs.enabled && !attrs.previews_enabled => Ok(attrs),
+            Some(Found::Unowned(_)) => Err(p.conflict()),
+            _ => Err(Error::not_ready(
+                "waiting for Cloudflare to confirm the custom domain",
+            )),
+        }
+    }
+
+    async fn delete(&self, req: Delete<'_, CustomDomain>) -> Result<()> {
+        let api = self.api().await?;
+        let p = req.props;
+        let attrs = match p.observe(api, req.attrs).await? {
+            None => return Ok(()),
+            Some(Found::Unowned(_)) => return Err(p.conflict()),
+            Some(Found::Owned(attrs)) => attrs,
+        };
+        let _: Value = api
+            .send(api.request(Method::DELETE, &format!("{}/{}", p.path(), attrs.id)))
+            .await?;
+        Ok(())
+    }
+}

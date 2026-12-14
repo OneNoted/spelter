@@ -118,8 +118,13 @@ impl From<spelter_engine::Deployment> for Deployment {
 }
 
 impl App {
-    pub(crate) fn use_backend(&mut self, store: Arc<dyn StateStore>) {
-        self.deploy.state = store;
+    pub(crate) fn use_backend(&mut self, store: Arc<dyn StateStore>) -> Arc<dyn StateStore> {
+        std::mem::replace(&mut self.deploy.state, store)
+    }
+
+    pub(crate) async fn unlock_state(&self, options: &Options, owner: &str) -> Result<()> {
+        let stage = self.stage(options)?;
+        self.deploy.state.unlock(&self.name, &stage, owner).await
     }
 
     /// Run a dev session with private state and a provider connected to its
@@ -317,8 +322,8 @@ impl App {
     pub async fn export_state(&self, options: &Options) -> Result<crate::StateArchive> {
         let stage = self.stage(options)?;
         let state = &self.deploy.state;
-        let _lock = state.lock(&self.name, &stage).await?;
-        self.snapshot(state.as_ref(), &stage).await
+        let lock = state.lock(&self.name, &stage).await?;
+        lock.run(self.snapshot(state.as_ref(), &stage)).await
     }
 
     async fn install(&self, store: &dyn StateStore, archive: &crate::StateArchive) -> Result<()> {
@@ -348,8 +353,8 @@ impl App {
         let stage = self.stage(options)?;
         archive.check(&self.name, &stage)?;
         let state = &self.deploy.state;
-        let _lock = state.lock(&self.name, &stage).await?;
-        self.install(state.as_ref(), archive).await
+        let lock = state.lock(&self.name, &stage).await?;
+        lock.run(self.install(state.as_ref(), archive)).await
     }
 
     /// Transfer the selected stage to another store without running any providers.
@@ -362,14 +367,28 @@ impl App {
     ) -> Result<()> {
         let stage = self.stage(options)?;
         let source = self.deploy.state.as_ref();
-        let _source = source.lock(&self.name, &stage).await?;
-        let _destination = destination.lock(&self.name, &stage).await?;
-        let archive = self.snapshot(source, &stage).await?;
+        let held = source.lock(&self.name, &stage).await?;
+        held.run(async {
+            let target = destination.lock(&self.name, &stage).await?;
+            target
+                .run(self.transfer_locked(&stage, source, destination))
+                .await
+        })
+        .await
+    }
+
+    async fn transfer_locked(
+        &self,
+        stage: &str,
+        source: &dyn StateStore,
+        destination: &dyn StateStore,
+    ) -> Result<()> {
+        let archive = self.snapshot(source, stage).await?;
         if archive.is_empty() {
             return Ok(());
         }
-        archive.check(&self.name, &stage)?;
-        let clear = source.prepare_clear(&self.name, &stage)?;
+        archive.check(&self.name, stage)?;
+        let clear = source.prepare_clear(&self.name, stage)?;
         self.install(destination, &archive).await?;
         clear.await
             .context("the destination was verified but the source could not be cleared. Retry the migration before deploying")
@@ -383,8 +402,13 @@ impl App {
         }
         let stage = self.stage(options)?;
         let state = &self.deploy.state;
-        let _lock = state.lock(&self.name, &stage).await?;
-        let rows = state.list(&self.name, &stage).await?;
+        let lock = state.lock(&self.name, &stage).await?;
+        lock.run(self.forget_locked(&stage, id)).await
+    }
+
+    async fn forget_locked(&self, stage: &str, id: &str) -> Result<()> {
+        let state = &self.deploy.state;
+        let rows = state.list(&self.name, stage).await?;
         let Some(row) = rows.iter().find(|row| row.id == id) else {
             return Ok(());
         };
@@ -405,7 +429,7 @@ impl App {
                 )));
             }
         }
-        state.remove(&self.name, &stage, id).await
+        state.remove(&self.name, stage, id).await
     }
 
     /// The state rows of a stage.

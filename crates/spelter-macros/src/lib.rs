@@ -638,3 +638,78 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         }
     })
 }
+
+/// Supply the same field names and types to Spelter and the deployed Worker.
+#[proc_macro_derive(WorkerBindings, attributes(binding))]
+pub fn derive_worker_bindings(input: TokenStream) -> TokenStream {
+    worker_bindings(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+fn worker_bindings(input: DeriveInput) -> Result<TokenStream2> {
+    let name = &input.ident;
+    let syn::Data::Struct(syn::DataStruct {
+        fields: Fields::Named(fields),
+        ..
+    }) = &input.data
+    else {
+        return Err(Error::new(
+            name.span(),
+            "WorkerBindings requires a struct with named fields",
+        ));
+    };
+    let mut keys = std::collections::BTreeSet::new();
+    let mut writes = Vec::new();
+    let mut reads = Vec::new();
+    for field in &fields.named {
+        let ident = field.ident.as_ref().unwrap();
+        let ty = &field.ty;
+        let mut rename = None;
+        for attr in field.attrs.iter().filter(|a| a.path().is_ident("binding")) {
+            attr.parse_nested_meta(|meta| {
+                if !meta.path.is_ident("name") || rename.is_some() {
+                    return Err(meta.error("expected a single binding name"));
+                }
+                rename = Some(meta.value()?.parse::<LitStr>()?.value());
+                Ok(())
+            })?;
+        }
+        let key = rename.unwrap_or_else(|| {
+            ident
+                .to_string()
+                .trim_start_matches("r#")
+                .to_ascii_uppercase()
+        });
+        if key.is_empty()
+            || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || !keys.insert(key.clone())
+        {
+            return Err(Error::new(
+                ident.span(),
+                format!("invalid or repeated Worker binding {key:?}"),
+            ));
+        }
+        writes.push(quote! {
+            bindings.insert(#key.to_owned(), <#ty as ::spelter_worker::Field>::bind(self.#ident));
+        });
+        reads.push(quote! {
+            #ident: <#ty as ::spelter_worker::Field>::read(env, #key)?
+        });
+    }
+    let (generics, args, constraint) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #generics ::spelter_worker::WorkerBindings for #name #args #constraint {
+            #[cfg(not(target_arch = "wasm32"))]
+            fn into_bindings(self) -> ::std::collections::BTreeMap<::std::string::String, ::spelter_worker::Binding> {
+                let mut bindings = ::std::collections::BTreeMap::new();
+                #(#writes)*
+                bindings
+            }
+            #[cfg(target_arch = "wasm32")]
+            fn from_env(env: &::spelter_worker::Env) -> ::spelter_worker::Result<Self> {
+                Ok(Self { #(#reads),* })
+            }
+        }
+    })
+}

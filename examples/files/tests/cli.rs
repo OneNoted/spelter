@@ -26,6 +26,12 @@ fn plans_snapshots_repairs_and_exit_codes_work_from_the_command_line() {
         |text: &str| spelter::serde_json::from_str::<spelter::serde_json::Value>(text).unwrap();
     let plan = json(&run("a", &["plan", "--json"], 0));
     assert_eq!(plan["changes"][0]["action"], "create");
+    let greeting = root.join("target/files-example/test/greeting.txt");
+    assert_eq!(plan["changes"][0]["target"], greeting.to_str().unwrap());
+    assert_eq!(
+        plan["changes"][0]["props"][0]["after"],
+        "Hello from the test stage.\n"
+    );
     assert!(plan.get("work").is_none());
     run("a", &["deploy", "--yes"], 0);
     let snapshot = run("a", &["state", "export"], 0);

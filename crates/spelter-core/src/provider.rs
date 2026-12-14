@@ -204,6 +204,7 @@ pub trait Provider: Send + Sync + 'static {
     /// Which physical object would these inputs address? Two generations
     /// of the same logical resource with equal keys cannot coexist.
     /// Override this for providers whose names can be chosen by the user.
+    /// This address is public in plans. Do not include credentials or secret fingerprints.
     fn physical_key(&self, identity: Identity<'_>, _props: &Sealed) -> Result<String> {
         Ok(identity.instance.to_owned())
     }

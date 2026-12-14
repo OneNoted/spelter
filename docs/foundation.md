@@ -36,9 +36,9 @@ docs at 2.0.0-beta.88.
 | 5 | A service carries its own infrastructure, and can be swapped | "Providing the Layer is what brings the infrastructure in." (docs, Layers) | Yes. A trait and a type |
 | 6 | Clients exist only at run time | Runtime code requires `RuntimeContext` (docs, Phases) | Planning records grants. The handler gets clients at startup. A separate client can connect to a completed deployment with the caller's credentials |
 | 7 | Take the code and deploy it yourself | "The only thing that should exist would be the code." (50:35) | Yes. Clone and run |
-| 8 | The same program on your machine, in a preview, in production | "There's no difference between your local version and your deployed version." (07:06) | Notes passed the same HTTP checks locally and on AWS. Two Workers run in local Wrangler. Hosted previews and live Workers remain open |
+| 8 | The same program on your machine, in a preview, in production | "There's no difference between your local version and your deployed version." (07:06) | Notes passed the same HTTP checks locally and on AWS. Two Workers run in local Wrangler. Sharing runs on a live Worker. Hosted previews remain open |
 | 9 | The function does not carry the deployer | "The provisioning lives behind the guard, never on the runtime path." (docs, Phases) | Yes. The function is built without it, and the build checks |
-| 10 | Anything with an API | "We're targeting anything with an API." (08:06) | S3, Lambda, SQS, event source mappings and local Workers. See the [provider inventory](provider-inventory.md) |
+| 10 | Anything with an API | "We're targeting anything with an API." (08:06) | S3, Lambda, SQS, event source mappings, Workers, assets and custom domains. See the [provider inventory](provider-inventory.md) |
 
 Rows 2 to 6 and 9 are held by tests, named under
 [Evidence](#the-properties-pinned). Rows 1 and 7 hold because the engine is
@@ -187,6 +187,7 @@ trait when there is more than one way to provide it.
 | Crate | Owns |
 | --- | --- |
 | The program | Declarations, capabilities, handlers, closures. It links everything below |
+| `cargo-spelter` | Finds the project's entry point, compiles it with Cargo and forwards the command |
 | `spelter-core` | The document. Values: expressions, resolved data, what state holds. Errors with kinds. The contracts around the engine: what it asks of a provider, of the program and of a state store, and the row it keeps per resource |
 | `spelter-engine` | Plan, apply, sealing secrets, retries. It is given a document, providers, a state store and a way to call the program back. It knows no language and no cloud |
 | `spelter` | The Rust SDK: typed declarations, capabilities, the function runtime, producing the document, the command line |
@@ -194,6 +195,41 @@ trait when there is more than one way to provide it.
 
 The contracts live apart from the engine so that a program built to run as
 a function knows them without carrying the engine.
+
+### What the CLI discovers
+
+The [launcher](../crates/cargo-spelter/src/main.rs) finds one stack by
+convention. The stack selects resources explicitly. A module can expose
+several Workers and a stage can deploy just one. A typed reference to
+that Worker lets the stack attach a domain without spelling its service
+name a second time.
+
+A registry can tell us which providers are linked. It cannot tell us which
+instances the operator wants in production. Cargo features and target
+selection can also change the linked set. A handler compiled only for
+Wasm is invisible to a native registry. We keep the graph rooted in
+the entry point and [test that unused declarations stay out](../crates/cargo-spelter/tests/entry.rs).
+
+A Cargo target at the project root can import application types directly.
+A standalone entry uses the bundled SDK. Both paths run native Rust with
+the caller’s filesystem access. They make no promise of pure declaration.
+
+For Workers, `cargo spelter build --stage prod --out release` creates a
+portable artifact. The release contains public settings and content
+digests. Paths, build steps, provider credentials and the state backend
+stay outside it. A fresh runner links a pinned publisher and consumes only
+data from the build. It checks the destination, permits updates to an
+existing Worker and rejects changes to the domain or resource bindings.
+The build can still supply arbitrary application code. The workflow,
+its maintainers, the publisher and the code running with granted bindings
+are part of the trust boundary.
+
+The [state Worker](../state-worker) verifies a GitHub job identity for one
+stage. Each state update is fenced by a random owner ID. Remote lock
+release is awaited on both success and failure. A killed process leaves
+the stage blocked until an operator verifies that the process is gone and
+releases that particular lock. The application never receives a binding
+to its deployment database.
 
 ### What it costs
 
@@ -530,9 +566,6 @@ Rust behaviour against Alchemy before a second language SDK.
    `.know(|bucket| &bucket.name, &name)`. It is typed and reuses the handle's
    fields, and it is unusual. A generated struct of optional fields is the
    plainer alternative.
-5. **Nothing to register.** spelter could discover functions and resources
-   from attributes, so a small app has no stack program at all. I would keep
-   the explicit program until an example shows the need.
 
 Answered since the first draft: a resource is declared as a type with one
 trait and a three-line macro for the common case; providers are built from

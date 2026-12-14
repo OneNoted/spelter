@@ -64,8 +64,8 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-This is a deploy of that program to a local AWS emulator, which is why the
-URL is on `127.0.0.1`:
+Here is an abbreviated deploy to a local AWS emulator. The complete plan
+also prints the function settings, build digest and permission statements.
 
 ```console
 $ cargo run -p notes -- deploy --stage demo --yes
@@ -73,10 +73,15 @@ notes stage demo
 Plan: 2 to create
 
 + Notes (AWS.S3.Bucket)
+    target "notes-notes-demo-adnrbe36pyt4"
+    …
 + Api (AWS.Lambda.Function)
+    …
     + may read Notes
+      …
     + is given token (AWS.Lambda.Secret)
     + may write to Notes
+      …
 
 ✓ Notes (AWS.S3.Bucket) created 0.1s
 ✓ Api (AWS.Lambda.Function) created 0.9s
@@ -127,8 +132,12 @@ A deploy does what its plan shows.
 - A value nobody can know yet is shown as `<known after deploy>`. A resource
   that depends on one is planned as "may update": the deploy then updates it
   or leaves it alone.
-- If such a resource turns out to need more than that, say a replacement,
-  the deploy stops before it and asks.
+- If a resource needs a larger action, such as a replacement, interactive
+  deploys stop before it and ask. `deploy --yes` stops with an error.
+  Earlier changes remain recorded. Review a new plan before continuing.
+- For known targets, the engine checks the provider's physical addresses
+  again before writing. Changing the directory that resolves a relative
+  path can invalidate a plan even when the declaration is identical.
 
 ## Secrets
 
@@ -173,13 +182,18 @@ are reused until inputs change or you pass `--force`. An interrupted action
 can run again. [Command and build examples](crates/spelter/tests/actions.rs)
 show how to include file contents and verify the resulting artifact.
 
-Use `plan --json` for a machine-readable plan. Both plan and deploy accept
-`--adopt` and `--force`. Run `drift --json` to compare observed attributes
-with the deployed state. Exit 2 means drift, 3 means an interrupted deploy
-and 1 means the check failed. `drift --repair` uses the last deployed inputs,
-checks ownership and leaves stack outputs alone. It skips actions and private
-generators. Use `deploy` to supply missing secrets, recompute mapped outputs
-or finish interrupted work.
+Use `plan --json` for a machine-readable review. Inspect `target` for known
+physical addresses, `props` for new or changed inputs and `grants[].allow`
+for the statements bindings request. The provider may add its own baseline
+permissions. The JSON omits executable work and secret values. A separate
+`deploy` invocation plans again.
+
+Both plan and deploy accept `--adopt` and `--force`. Run `drift --json` to
+compare observed attributes with the deployed state. Exit 2 means drift,
+3 means an interrupted deploy and 1 means the check failed. `drift --repair`
+uses the last deployed inputs, checks ownership and leaves stack outputs
+alone. It skips actions and private generators. Use `deploy` to supply
+missing secrets, recompute mapped outputs or finish interrupted work.
 
 ### Inspecting providers and state
 
@@ -261,14 +275,15 @@ to the upstream behaviours they cover and tracks the remaining work.
 | Deployed Notes API | [HTTP checks](scripts/notes-check) verified binary readback, rejected unauthorized writes and confirmed the previous token stopped working after rotation |
 | Lambda calls, SQS subscriptions and partial retries | [Local Jobs tests](examples/jobs/tests/queue.rs) check mixed batches and queue drain. The [live AWS check](scripts/verify-aws) matched both message IDs in CloudWatch and saw the failed job succeed on its second delivery |
 | Workers, service bindings, KV and queue delivery | [Two Rust Workers](examples/edge) running together in local Wrangler |
+| Deployed Rust Worker, static assets and custom domain | [Sharing](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs) on Cloudflare. [Provider tests](crates/spelter-cloudflare/src/remote/tests.rs) cover lost replies and ownership changes |
 | Shared state and migration | [Separate PostgreSQL sessions](crates/spelter-postgres/tests/shared.rs) test locking and rollback. [CLI tests](examples/files/tests/cli.rs) move a stage between stores |
 
 ### Remaining gaps
 
 The live AWS checks compare inline grants and exercise the allowed operations.
 Testing denied AWS calls under each execution role remains open.
-The Cloudflare provider writes local Wrangler configurations.
-KV and queues are local bindings. Remote provisioning remains open.
+The Cloudflare provider deploys Rust Workers and exact custom domains.
+KV, queues and Worker-to-Worker service bindings still use local Wrangler.
 
 The engine can [replace and repair peers](crates/spelter-engine/tests/cycles.rs)
 in cycles that use stable peer attributes, including references in resource
@@ -381,6 +396,48 @@ The gateway at `http://127.0.0.1:8788` passes requests to a second Worker.
 `PUT /shopping` stores a note. `GET /processed/shopping` returns `yes` after the
 queue consumer writes its receipt. Deleting a Worker configuration leaves
 Wrangler's local storage alone.
+
+**On Cloudflare.** [Sharing](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs)
+builds a Worker and a browser Wasm module from one Rust declaration.
+Only `prod` attaches the hostname. A preview gets a separate Worker.
+The stack and the handler use the same [typed bindings](crates/spelter-worker).
+
+```rust
+use spelter_cloudflare::{BrowserWasm, Website, WorkerBuild};
+use spelter_worker::WorkerBindings;
+
+#[derive(WorkerBindings)]
+pub struct Settings {
+    pub show_counts: bool,
+}
+
+fn main() -> Website {
+    let worker = WorkerBuild::rust()
+        .assets("public")
+        .browser(BrowserWasm::new("links", "pkg/links"));
+
+    Website::new("website", "example.org")
+        .state_d1("website-state")
+        .build(worker)
+        .bindings(Settings { show_counts: false })
+}
+```
+
+In a real app, put `Settings` in the library shared by both targets.
+Call `Settings::from_env(&env)?` in the Worker. Use text and integer fields
+for public values. A `spelter_worker::Secret` binds a Secrets Store entry
+by store ID and name. KV, D1, R2, queue and service references become
+workers-rs clients. These bindings select existing resources.
+
+`WorkerBuild::rust()` runs `worker-build`. Add `.browser(...)` to run Cargo
+and wasm-bindgen for a second crate. Use `.command(...)` for a custom
+bundler. `cargo spelter build --stage prod --out release` creates a new
+directory containing the module pair, assets, public settings and digests.
+It needs no cloud credentials. The [publisher](crates/spelter-cloudflare/src/remote/website/release.rs)
+checks the target and digests, permits only updates to the existing Worker
+and refuses domain changes and resource grants. Verify the live code and
+asset bytes with [scripts/verify-worker](scripts/verify-worker).
+See [shared D1 state and GitHub deployment](state-worker) for setup and recovery.
 
 **On AWS.** The `notes` example is a fuller version of the program above:
 `PUT` stores a note if the request carries the write token. It needs AWS
@@ -652,7 +709,49 @@ has succeeded.
 | `Config.Redacted("API_KEY")` bound as a secret | `secret! { pub ApiKey = "API_KEY"; }` and a `lambda::SecretValue<ApiKey>` field |
 | Secrets in state are encrypted if you configure it | Supplied values are fingerprinted. Generated private attributes require a state key |
 | The bundler ships the same file to the function | Cargo builds the same program for the function, without the deployer |
-| `alchemy deploy --stage prod` | `cargo run -- deploy --stage prod` |
+| `alchemy deploy --stage prod` | [`cargo spelter deploy --stage prod`](#run-a-stack-from-the-app) or `cargo run -- deploy --stage prod` |
+
+## Run a stack from the app
+
+Install the Cargo command once from this checkout.
+
+```sh
+cargo install --locked --path crates/cargo-spelter
+```
+
+In the app, put the resource declarations in ordinary Rust modules. Give
+one entry point responsibility for selecting them, configuring providers
+and state, and returning outputs. Choose one layout.
+
+- Use a Cargo target named `spelter` to import application types. Either put it
+  in `src/bin/spelter.rs` or declare a `[[bin]]` pointing to `spelter.rs` at
+  the root. The launcher passes the target's `required-features`, which
+  lets the application keep deployment dependencies optional.
+- A standalone `spelter.rs` with no Cargo target can use the installed
+  command's SDK and Cloudflare provider. Cargo compiles these sources
+  under `target/spelter`, leaving the app's manifest and lockfile alone.
+
+From the app or any subdirectory, run
+
+```sh
+cargo spelter document --stage prod
+cargo spelter plan --stage prod
+cargo spelter deploy --stage prod
+cargo spelter drift --stage prod --json
+```
+
+The command finds the nearest entry point and runs it from that project
+root. Cargo builds the stack for the host even when the app targets Wasm.
+Each project keeps the executable and build records under
+`target/spelter/host`, including when Cargo normally shares a target
+directory. Only resources selected by the stack and their dependencies enter
+the graph. Adding an unrelated module cannot register another deployment.
+The [CLI tests](crates/cargo-spelter/tests/entry.rs) exercise both layouts.
+
+The stack and build scripts run as your user. Review them before running
+any command, including `document`. Ignore `target/` and `.spelter/` in Git.
+Use the existing state for a deployed stage, via `SPELTER_DIR` or a shared
+backend. A fresh checkout alone cannot establish ownership.
 
 ## Testing
 
@@ -689,7 +788,7 @@ The live AWS command above is opt-in.
 | `scripts/check postgres` | `initdb` and `pg_ctl` on PATH or in `PG_BIN`. Starts a temporary server on a private Unix socket for locking, rollback and CLI migration. |
 | `scripts/check aws` | AWS Emulator on PATH or at `AWS_EMULATOR_BIN`. Exercises Notes and Jobs, including the HTTP listener, S3, SQS and Lambda calls. |
 | `scripts/check lambda` | AWS Emulator, AWS CLI v2 and Cargo Lambda or cargo-zigbuild with Zig. Checks uploaded release packages, grants, updates, drift and teardown. On Linux x86-64 it runs both packaged binaries against the local runtime. |
-| `scripts/check edge` | Wrangler, `worker-build` and the Wasm target described above. Checks the gateway, Worker binding, KV, queue delivery, drift and cleanup. |
+| `scripts/check edge` | Node.js 24, npm, Wrangler, `worker-build` and the Wasm target. Checks typed bindings, GitHub identity, conditional SQL, the gateway, KV, queue delivery, drift and cleanup. |
 
 The simulation prints a seed when it fails. Run one case again with
 `SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`.
@@ -713,9 +812,12 @@ follows both attempts of one job.
 | `crates/spelter-core` | The stack document, values and errors, and the contracts around the engine: what it asks of a provider, of a program and of a state store |
 | `crates/spelter-engine` | The engine: plans and applies a document. It knows no language and no cloud |
 | `crates/spelter` | The Rust SDK: typed resources, outputs, bindings, secrets, the function runtime and the command line |
+| `crates/cargo-spelter` | Project discovery and the `cargo spelter` launcher |
 | `crates/spelter-macros` | `#[spelter::resource]`, `#[spelter::attrs]` and `#[derive(Bindings)]` |
 | `crates/spelter-aws` | S3, Lambda, SQS, subscriptions and runtime bindings |
-| `crates/spelter-cloudflare` | Local Wrangler configuration and Worker bindings |
+| `crates/spelter-cloudflare` | Local Wrangler configuration, Rust builds, Workers, assets, custom domains and D1 state |
+| `crates/spelter-worker` | One typed environment for native deployments and Wasm handlers |
+| `state-worker` | Stage-scoped access to state for GitHub Actions |
 | `crates/spelter-postgres` | Shared state with stage locking |
 | `examples/files` | A provider from scratch; runs without an account |
 | `examples/notes` | A bucket, a Lambda function with a URL, and a secret |

@@ -284,9 +284,12 @@ async fn a_binding_declares_the_resource_orders_the_deploy_and_wires_the_functio
     // is given names it, and that is enough to deploy it. The plan says in
     // words what the function may do.
     let plan = app.plan(&options()).await.unwrap();
+    let target = plan.change("Inventory").unwrap().target.as_ref().unwrap();
     assert_eq!(
         plan.to_string(),
-        "Plan: 2 to create\n\n+ Inventory (Test.Widget)\n+ Api (Test.Func)\n    + may read Inventory\n"
+        format!(
+            "Plan: 2 to create\n\n+ Inventory (Test.Widget)\n    target {target:?}\n    + size: 2\n+ Api (Test.Func)\n    + memory: 128\n    + may read Inventory\n      [\"read {target}\"]\n"
+        )
     );
 
     let deployment = app.deploy(&options()).await.unwrap();
@@ -549,9 +552,12 @@ async fn a_service_carries_its_resources_and_swapping_it_swaps_them() {
     // grant go, and the new ones come, and the plan says so in words.
     let in_the_cellar = shop::<InTheCellar>(&cloud, &state);
     let plan = in_the_cellar.plan(&options()).await.unwrap();
+    let target = plan.change("Cellar").unwrap().target.as_ref().unwrap();
     assert_eq!(
         plan.to_string(),
-        "Plan: 1 to create, 1 to update, 1 to delete\n\n+ Cellar (Test.Widget)\n~ Shop (Test.Func)\n    - may no longer read Shelf\n    + may read Cellar\n- Shelf (Test.Widget)\n"
+        format!(
+            "Plan: 1 to create, 1 to update, 1 to delete\n\n+ Cellar (Test.Widget)\n    target {target:?}\n~ Shop (Test.Func)\n    - may no longer read Shelf\n      [\"read {shelf}\"]\n    + may read Cellar\n      [\"read {target}\"]\n- Shelf (Test.Widget)\n    target {shelf:?}\n"
+        )
     );
     let deployment = in_the_cellar.deploy(&options()).await.unwrap();
     let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();

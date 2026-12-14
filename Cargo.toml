@@ -14,6 +14,7 @@ spelter-engine = { path = "crates/spelter-engine", version = "0.1.0" }
 spelter-macros = { path = "crates/spelter-macros", version = "0.1.0" }
 spelter-aws = { path = "crates/spelter-aws", version = "0.1.0" }
 spelter-cloudflare = { path = "crates/spelter-cloudflare", version = "0.1.0" }
+spelter-worker = { path = "crates/spelter-worker", version = "0.1.0" }
 
 [profile.release]
 strip = "debuginfo"

@@ -29,6 +29,8 @@ pub const STAGE_ENV: &str = "SPELTER_STAGE";
 type Program = Box<dyn Fn(Scope) -> LocalBoxFuture<'static, Result<Outputs>>>;
 #[cfg(not(spelter_function))]
 type Provide = Box<dyn Fn(&Scope)>;
+#[cfg(not(spelter_function))]
+type Build = Box<dyn Fn(&str, Option<&std::path::Path>) -> Result<()>>;
 
 /// The starting point of every spelter program.
 ///
@@ -154,6 +156,8 @@ impl Stack {
             program,
             #[cfg(not(spelter_function))]
             deploy: deploy::Deploy::new(self.provide, self.state, self.key),
+            #[cfg(not(spelter_function))]
+            build: None,
         }
     }
 }
@@ -187,6 +191,8 @@ pub struct App {
     program: Program,
     #[cfg(not(spelter_function))]
     deploy: deploy::Deploy,
+    #[cfg(not(spelter_function))]
+    build: Option<Build>,
 }
 
 fn default_stage(variable: &str, kind: &str) -> String {
@@ -206,6 +212,26 @@ fn default_stage(variable: &str, kind: &str) -> String {
 }
 
 impl App {
+    /// Register a standalone build. It must not need provider credentials.
+    #[cfg(not(spelter_function))]
+    pub fn on_build(
+        mut self,
+        build: impl Fn(&str, Option<&std::path::Path>) -> Result<()> + 'static,
+    ) -> Self {
+        self.build = Some(Box::new(build));
+        self
+    }
+
+    /// Produce artifacts without planning or touching state.
+    #[cfg(not(spelter_function))]
+    pub fn build(&self, options: &Options, out: Option<&std::path::Path>) -> Result<()> {
+        let build = self
+            .build
+            .as_ref()
+            .ok_or_else(|| Error::invalid("this stack has no standalone build"))?;
+        build(&self.stage(options)?, out)
+    }
+
     /// The name of the stack.
     pub fn name(&self) -> &str {
         &self.name

@@ -22,7 +22,7 @@ inventory = "0.3"
 ignore = "0.4"
 clap = { version = "4.6.10", features = ["derive"] }
 spelter-engine.workspace = true
-tokio = { version = "1.54.1", features = ["time"] }
+tokio = { version = "1.54.1", features = ["time", "sync"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros"] }

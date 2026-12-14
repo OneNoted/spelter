@@ -165,13 +165,30 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
         .await
         .expect("the bucket exists");
 
-    // The plan said what the function may do, in words, before anything
-    // existed.
+    // Review the actual requests alongside the human-readable descriptions.
+    let grants = &plan.change("Api").unwrap().grants;
+    assert_eq!(
+        grants.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "may read Notes",
+            "is given token (AWS.Lambda.Secret)",
+            "may write to Notes"
+        ]
+    );
+    let planned_bucket = plan.change("Notes").unwrap().target.as_ref().unwrap();
+    let object = format!("arn:aws:s3:::{planned_bucket}/*");
+    assert_eq!(
+        grants[0].allow[0]["actions"],
+        json!(["s3:GetObject", "s3:GetObjectVersion"])
+    );
+    assert_eq!(grants[0].allow[0]["resources"], json!([object]));
+    assert_eq!(grants[0].allow[1]["actions"], json!(["s3:ListBucket"]));
+    assert_eq!(grants[2].allow[0]["actions"], json!(["s3:PutObject"]));
+    assert_eq!(grants[2].allow[0]["resources"], json!([object]));
     assert!(
-        plan.to_string().contains(
-            "+ Api (AWS.Lambda.Function)\n    + may read Notes\n    + is given token (AWS.Lambda.Secret)\n    + may write to Notes\n"
-        ),
-        "{plan}"
+        !spelter::serde_json::to_string(&plan)
+            .unwrap()
+            .contains(&token)
     );
 
     // The function was told where its bucket and its secrets are. The

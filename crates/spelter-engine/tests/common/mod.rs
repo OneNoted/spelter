@@ -36,6 +36,8 @@ pub struct Stored {
 
 #[derive(Default)]
 pub struct CloudState {
+    /// External context used to resolve the same props in different locations.
+    pub namespace: String,
     pub widgets: BTreeMap<String, Stored>,
     /// Every provider call that changes or checks a widget, in order.
     pub log: Vec<String>,
@@ -130,7 +132,11 @@ fn unknown() -> Partial {
 
 impl Provider for Cloud {
     fn physical_key(&self, identity: Identity<'_>, props: &spelter_core::Sealed) -> Result<String> {
-        Ok(name_of(props, &identity))
+        Ok(format!(
+            "{}{}",
+            self.state().namespace,
+            name_of(props, &identity)
+        ))
     }
 
     fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {

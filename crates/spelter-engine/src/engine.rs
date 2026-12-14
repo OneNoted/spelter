@@ -17,7 +17,7 @@ use spelter_core::{
 };
 
 use crate::graph::{Graph, Reservation, Reservations};
-use crate::plan::{Action, Change, Decided, Diff, Plan, Work, diff, grants_of};
+use crate::plan::{Action, Change, Decided, Diff, Plan, Work, diff};
 use crate::provider::Providers;
 use crate::resolve::{Attrs, Resolver, agree, complete_inputs, secret_key, secrets_of};
 use crate::runtime::Runtime;
@@ -395,13 +395,17 @@ pub fn wording(action: Action) -> &'static str {
 /// A rename can free a logical ID while its physical object still belongs
 /// to the moved generation. Ownership tags alone cannot distinguish this
 /// case. Keep claims for retired objects until cleanup has finished too.
-#[derive(Default)]
-pub(crate) struct Claims(BTreeMap<(String, bool, String), String>);
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct Claims {
+    owners: BTreeMap<(String, bool, String), String>,
+    current: BTreeMap<String, String>,
+    planned: BTreeMap<String, String>,
+}
 
 impl Claims {
     fn claim(&mut self, kind: &str, local: bool, key: String, id: &str) -> Result<()> {
         let owner = self
-            .0
+            .owners
             .entry((kind.to_owned(), local, key))
             .or_insert_with(|| id.to_owned());
         if owner != id {
@@ -439,12 +443,11 @@ impl Claims {
                     instance,
                     naming_id: original.as_deref(),
                 };
-                claims.claim(
-                    &row.kind,
-                    local,
-                    provider.physical_key(identity, props)?,
-                    &row.id,
-                )?;
+                let key = provider.physical_key(identity, props)?;
+                if instance == &cur.instance && &key != instance {
+                    claims.current.insert(row.id.clone(), key.clone());
+                }
+                claims.claim(&row.kind, local, key, &row.id)?;
             }
         }
         for (resource, decision) in doc.resources.iter().zip(decisions) {
@@ -462,12 +465,11 @@ impl Claims {
                 naming_id: naming_id(rows.get(&resource.id), &decision.instance),
             };
             let provider = engine.provider(&resource.kind, resource.local)?;
-            claims.claim(
-                &resource.kind,
-                resource.local,
-                provider.physical_key(identity, &inputs.props)?,
-                &resource.id,
-            )?;
+            let key = provider.physical_key(identity, &inputs.props)?;
+            if key != identity.instance {
+                claims.planned.insert(resource.id.clone(), key.clone());
+            }
+            claims.claim(&resource.kind, resource.local, key, &resource.id)?;
         }
         Ok(claims)
     }
@@ -939,6 +941,7 @@ impl<'e> Engine<'e> {
         let change = |action, conditional, diff: Diff, leftovers| Change {
             id: resource.id.clone(),
             kind: resource.kind.clone(),
+            target: None,
             renamed_from: None,
             action,
             conditional,
@@ -946,15 +949,13 @@ impl<'e> Engine<'e> {
             grants: diff.grants,
             leftovers,
         };
-        let fresh = |action| Change {
-            id: resource.id.clone(),
-            kind: resource.kind.clone(),
-            renamed_from: None,
-            action,
-            conditional: false,
-            props: Vec::new(),
-            grants: grants_of(&veiled),
-            leftovers: 0,
+        let fresh = |action| {
+            let initial = if action == Action::Run {
+                Diff::default()
+            } else {
+                diff(&Inputs::default(), &veiled)
+            };
+            change(action, false, initial, 0)
         };
 
         if resource.kind == spelter_core::ACTION {
@@ -1278,6 +1279,7 @@ impl<'e> Engine<'e> {
             changes.push(Change {
                 id: id.clone(),
                 kind: row.kind.clone(),
+                target: None,
                 renamed_from: None,
                 action: if row.retain {
                     Action::Forget
@@ -1293,12 +1295,20 @@ impl<'e> Engine<'e> {
         if !problems.is_empty() {
             return Err(Error::invalid(problems.join("\n")));
         }
+        let claims = Claims::collect(self, document, rows, &decided)?;
+        for change in &mut changes {
+            let targets = match change.action {
+                Action::Delete | Action::Forget => &claims.current,
+                _ => &claims.planned,
+            };
+            change.target = targets.get(&change.id).cloned();
+        }
         Ok(Plan {
             stack: document.stack.clone(),
             stage: document.stage.clone(),
             changes,
             work: Work {
-                claims: Claims::collect(self, document, rows, &decided)?,
+                claims,
                 document: document.clone(),
                 rows: saved,
                 migration,
@@ -1314,29 +1324,35 @@ impl<'e> Engine<'e> {
     /// stage is held for the whole of it, so no other deploy can run in
     /// between.
     pub async fn deploy(&self, document: &Document, approver: &dyn Approver) -> Result<Deployment> {
-        let _lock = self.state.lock(&document.stack, &document.stage).await?;
-        let plan = self.plan(document).await?;
-        if !approver.plan(&plan).await {
-            return Err(Error::conflict(
-                "the plan was not approved; nothing was changed",
-            ));
-        }
-        self.execute(plan, approver).await
+        let lock = self.state.lock(&document.stack, &document.stage).await?;
+        lock.run(async {
+            let plan = self.plan(document).await?;
+            if !approver.plan(&plan).await {
+                return Err(Error::conflict(
+                    "the plan was not approved; nothing was changed",
+                ));
+            }
+            self.execute(plan, approver).await
+        })
+        .await
     }
 
-    /// Do what `plan` shows. Fails without changing anything if state has
-    /// changed since the plan was made.
+    /// Do what `plan` shows. Fails without changing anything if state or a
+    /// known physical target has changed since the plan was made.
     pub async fn apply(&self, plan: Plan, approver: &dyn Approver) -> Result<Deployment> {
-        let _lock = self.state.lock(&plan.stack, &plan.stage).await?;
-        self.check_targets(&plan.work.document)?;
-        if self.rows(&plan.stack, &plan.stage).await? != plan.work.rows
-            || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
-        {
-            return Err(Error::conflict(
-                "state has changed since this plan was made; plan again",
-            ));
-        }
-        self.execute(plan, approver).await
+        let lock = self.state.lock(&plan.stack, &plan.stage).await?;
+        lock.run(async {
+            self.check_targets(&plan.work.document)?;
+            if self.rows(&plan.stack, &plan.stage).await? != plan.work.rows
+                || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
+            {
+                return Err(Error::conflict(
+                    "state has changed since this plan was made; plan again",
+                ));
+            }
+            self.execute(plan, approver).await
+        })
+        .await
     }
 
     /// Delete everything a stage holds. Resources marked `retain` are
@@ -1512,6 +1528,13 @@ impl<'e> Engine<'e> {
         };
         let mut checkpoint = work.migration.is_some();
         let mut initial = work.migration.map_or(work.rows, |m| m.rows);
+        // A provider can resolve identical props differently, for example
+        // after changing directories. Check before even a migration writes.
+        if Claims::collect(self, document, &initial, &work.decided)? != work.claims {
+            return Err(Error::conflict(
+                "physical targets changed since planning. Plan again before applying",
+            ));
+        }
         let mut deferred = BTreeSet::new();
         for (i, decision) in work.decided.iter().enumerate() {
             if decision.expect.is_none() && graph.group(i).len() > 1 {
@@ -1948,6 +1971,7 @@ impl<'e> Engine<'e> {
                 let now = Change {
                     id: resource.id.clone(),
                     kind: resource.kind.clone(),
+                    target: None,
                     renamed_from: planned.renamed_from.clone(),
                     action: settled.action,
                     conditional: false,
