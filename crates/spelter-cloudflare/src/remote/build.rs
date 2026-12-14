@@ -94,6 +94,9 @@ impl BrowserWasm {
                 "--target".as_ref(),
                 "web".as_ref(),
                 "--no-typescript".as_ref(),
+                // A source install and an official binary can stamp different
+                // build IDs even when the bindgen version and code match.
+                "--remove-producers-section".as_ref(),
                 "--out-dir".as_ref(),
                 dir.as_os_str(),
                 "--out-name".as_ref(),
