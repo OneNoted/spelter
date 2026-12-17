@@ -20,7 +20,8 @@ spelter::secret! {
     pub WriteToken = "NOTES_WRITE_TOKEN";
 }
 
-/// The handlers use these bindings. The provider also requests logging rights.
+/// The handlers use these bindings. The provider also lets the function
+/// write to its own log group, and no other.
 #[derive(Bindings)]
 pub struct Api {
     read: s3::GetObject<Notes>,
@@ -202,12 +203,19 @@ source again, including in a long-lived Rust host. An edit that changes a
 shared binary updates every function using it. To ship functions
 independently, give them separate binaries with `lambda::Build::bin`.
 
-A Lambda function, its execution role and its optional SecureString each
-receive a `spelter:instance` tag. Spelter checks all three before writing
-or deleting, including after an interrupted deployment. The deployer needs
-permission to tag at creation and read the tags, including
-[Lambda tags](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html)
-and [parameter tags](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ListTagsForResource.html).
+A Lambda function, its execution role, its optional SecureString and the
+log group it created each receive a `spelter:instance` tag. Spelter checks
+all four before writing or deleting, including after an interrupted
+deployment. The deployer needs permission to tag at creation and read the
+tags, including
+[Lambda tags](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html),
+[parameter tags](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ListTagsForResource.html)
+and log group tags (`logs:CreateLogGroup` with `logs:TagResource`,
+`logs:DescribeLogGroups`, `logs:ListTagsForResource`, `logs:DeleteLogGroup`).
+For versions and the alias it also needs `lambda:PublishVersion`,
+`lambda:ListVersionsByFunction`, `lambda:GetAlias`, `lambda:CreateAlias`,
+`lambda:UpdateAlias` and `lambda:GetPolicy`, and for roles deployed by an
+earlier version `iam:GetRolePolicy` and `iam:ListAttachedRolePolicies`.
 A matching name alone cannot authorize adoption of a Lambda function or
 its supporting resources.
 
@@ -258,12 +266,23 @@ mapping reach `$LATEST` while it changes, as before.
 
 ## Lambda logs
 
+A function's role may write to its own log group, `/aws/lambda/FUNCTION`,
+and no other: `logs:CreateLogStream` and `logs:PutLogEvents` on that group.
+The deploy creates the group, tagged as the function's, before the function
+can run, so the role needs no `logs:CreateLogGroup`. The group belongs to
+the function: it goes when the function is destroyed. Its retention is
+Lambda's own default, never expire. A group Lambda made for a function
+deployed before this, untagged, is written to but never changed or
+deleted. The first deploy after upgrading gives the role its own statement
+before it detaches the managed `AWSLambdaBasicExecutionRole`, which allowed
+every log group in the account.
+
 Run `cargo spelter logs --stage NAME -r Api --since 15m --limit 50` in
 `examples/notes`. Spelter checks the recorded function, then reads its
 `/aws/lambda/FUNCTION` log group using
 [FilterLogEvents](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_FilterLogEvents.html).
-History defaults to the last hour. A function without a log group returns
-no entries. The log group can include earlier versions of that function.
+History defaults to the last hour. The log group includes earlier versions
+of that function.
 `--tail` polls every five seconds and deduplicates event IDs in a 30-second
 overlap. Late arrivals outside the overlap can be missed.
 

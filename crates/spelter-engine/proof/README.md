@@ -82,12 +82,14 @@ grant has action `.deliver` with target `.delivery "Jobs" "Consume"`
 (logical IDs on declarations, the two ARNs on saved plans). The mapping
 does not by itself grant a role permission to receive messages.
 
-The managed policy is opaque in the report. We assume the published
-[AWSLambdaBasicExecutionRole v1](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AWSLambdaBasicExecutionRole.html)
-document. It grants CreateLogGroup, CreateLogStream and PutLogEvents on
-`*`, including unrelated log groups. AWS can change the policy independently.
-The provider's Parameter Store read targets `.parameter "Api"`, the
-function's own secrets parameter.
+A Lambda function's logging statement is CreateLogStream and PutLogEvents
+on its own log group, `.logGroup "Api"`; the provider creates the group, so
+no function may create one. `stack.confined p a` checks that no grant lets
+`p` do `a` to another log group, and `confinedLogs` proves that this is
+what it means. A report that still names the managed
+`AWSLambdaBasicExecutionRole`, which allows every log group, is not
+decoded and so may do anything. The provider's Parameter Store read
+targets `.parameter "Api"`, the function's own secrets parameter.
 
 ### Kubernetes and Cloudflare
 

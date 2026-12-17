@@ -98,8 +98,14 @@ def global := iam r#"[{"actions":["sqs:*Message"],"effect":"Allow","resources":[
 #guard global.mayDo "App" .deleteMessage (.resource "Any")
 #guard !(global.mayDo "App" .getQueueAttributes (.resource "Any"))
 
-def basic := provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole","publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#
-#guard basic.mayDo "App" .putLogEvents (.logGroup "unrelated")
+def basic := provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"]},"publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#
+-- A function writes its own log group, and creates none.
+#guard basic.mayDo "App" .putLogEvents (.logGroup "App")
+#guard basic.mayDo "App" .createLogStream (.logGroup "App")
+#guard !(basic.mayDo "App" .putLogEvents (.logGroup "unrelated"))
+#guard !(basic.mayDo "App" .createLogGroup (.logGroup "App"))
+#guard [.createLogGroup, .createLogStream, .putLogEvents].all (basic.confined "App")
+#guard !((provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"}"#).confined "App" .putLogEvents)
 #guard !(basic.mayDo "App" .deleteMessage (.resource "Queue"))
 #guard basic.mayDo "stranger" .invokeFunctionUrl (.resource "App")
 #guard basic.mayDo "stranger" .invokeFunction (.resource "App")
@@ -114,8 +120,11 @@ def basic := provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/s
   iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":["arn:aws:s3:::data/*"]}]"#,
   iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":["*"],"condition":{}}]"#,
   iam r#"[{"actions":["s3:GetObject"],"effect":"Deny","resources":["*"]}]"#,
-  provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/Other"}"#,
-  provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole","extra":{}}"#,
+  provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"}"#,
+  provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"]},"extra":{}}"#,
+  provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["*"]}}"#,
+  provider lambda.kind r#"{"logs":{"actions":["logs:*"],"effect":"Allow","resources":["arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"]}}"#,
+  provider lambda.kind r#"{"publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#,
   stackFor {lambda with additional := none}
 ].all fun s => s.mayDo "App" .deleteMessage (.resource "Queue") &&
                s.mayDo "App" .deleteObject (.objects "Elsewhere")
@@ -128,7 +137,7 @@ def resolved : Policy :=
   let app := {lambda with
     target := some "demo-app"
     destination := some "aws:123:west"
-    additional := some r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole","parameter":{"actions":["ssm:GetParameter"],"effect":"Allow","resources":["arn:aws:ssm:west:123:parameter/spelter/demo-app/secrets"]}}"#}
+    additional := some r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["arn:aws:logs:west:123:log-group:/aws/lambda/demo-app:*"]},"parameter":{"actions":["ssm:GetParameter"],"effect":"Allow","resources":["arn:aws:ssm:west:123:parameter/spelter/demo-app/secrets"]}}"#}
   let get : Binding := ⟨"read", r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":["arn:aws:s3:::physical/*"]}]"#⟩
   ⟨"spelter.permissions.v1", "test", "dev", true, [
     ⟨app, [get], [], []⟩, ⟨bucket, [], [], []⟩,
@@ -150,6 +159,8 @@ def invoker : Policy :=
 #guard !((resolved.interpret decode).mayDo "App" .getObject (.resource "Data"))
 #guard !((resolved.interpret decode).mayDo "App" .getObject (.objects "Other"))
 #guard (resolved.interpret decode).mayDo "App" .getParameter (.parameter "App")
+#guard (resolved.interpret decode).mayDo "App" .putLogEvents (.logGroup "App")
+#guard (resolved.interpret decode).confined "App" .putLogEvents
 #guard !((resolved.interpret decode).mayDo "App" .getParameter (.parameter "Other"))
 
 def role := provider "Kubernetes.Object" r#"{"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["secrets"],"resourceNames":["db"]}]}"#

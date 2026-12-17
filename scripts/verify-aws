@@ -39,8 +39,15 @@ def aws(*args, missing=None):
 
 
 def policy(function, expected):
+    """The role allows exactly `expected`, and writing to its own log group."""
     def values(value):
         return value if isinstance(value, list) else [value]
+
+    region, account = function["arn"].split(":")[3:5]
+    group = f"arn:aws:logs:{region}:{account}:log-group:/aws/lambda/{function['name']}:*"
+    expected = expected | {("logs:CreateLogStream", group), ("logs:PutLogEvents", group)}
+    attached = aws("iam", "list-attached-role-policies", "--role-name", function["role_name"])
+    require(not attached["AttachedPolicies"], f"Managed policies on {function['name']}: {attached}")
 
     result = aws(
         "iam",
@@ -286,6 +293,11 @@ def verify_absent(resources):
         if name in resources:
             function = resources[name]
             gone("lambda", "get-function-configuration", "--function-name", function["name"])
+            group = "/aws/lambda/" + function["name"]
+            deadline = time.monotonic() + 90
+            while has_group(group):
+                require(time.monotonic() < deadline, f"Log group remains: {group}")
+                time.sleep(2)
             gone("iam", "get-role", "--role-name", function["role_name"], missing="NoSuchEntity")
             if function.get("secrets_parameter"):
                 gone(
@@ -389,7 +401,6 @@ def exercise(package, live):
     binary = Path(target) / "debug" / package
     require(not cli("state", "export")["rows"], "Stage must be empty")
     resources = {}
-    log_groups = []
     try:
         if live:
             cli("deploy", "--yes")
@@ -401,10 +412,9 @@ def exercise(package, live):
             if row["type"] == "AWS.Lambda.Function":
                 function = resources[name]
                 verify_package(function)
-                if live:
-                    group = "/aws/lambda/" + function["name"]
-                    if not has_group(group):
-                        log_groups.append(group)
+                # The deploy made the function's log group, before the
+                # function could run.
+                require(has_group("/aws/lambda/" + function["name"]), "Missing log group")
         if not live:
             exercise_bootstrap(package, resources)
         if package == "notes":
@@ -422,10 +432,6 @@ def exercise(package, live):
     finally:
         cli("destroy", "--yes")
         require(not cli("state", "export")["rows"], f"{package} still has state")
-        for group in log_groups:
-            if has_group(group):
-                aws("logs", "delete-log-group", "--log-group-name", group)
-                require(not has_group(group), f"Log group remains: {group}")
         verify_absent(resources)
     print(f"Verified {package} package, grants, convergence, drift and teardown.", flush=True)
 

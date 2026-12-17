@@ -10,7 +10,7 @@ mod release;
 pub(crate) use release::ALIAS;
 
 use crate::ownership::INSTANCE;
-use components::Components;
+use components::{Components, LogGroup};
 use std::collections::{BTreeMap, HashMap};
 
 use aws_sdk_lambda::primitives::Blob;
@@ -57,8 +57,95 @@ const URL_INVOKE_ACTION: &str = "lambda:InvokeFunction";
 const URL_STATEMENT: &str = "FunctionURLAllowPublicAccess";
 const URL_INVOKE_STATEMENT: &str = "FunctionURLInvokeAllowPublicAccess";
 
-fn logging_policy(partition: &str) -> String {
+/// What every role was given to log before this provider created log
+/// groups: `logs:*` actions on every log group in the account. A role that
+/// still has it loses it once its function's own statement is in place.
+fn basic_execution_role(partition: &str) -> String {
     format!("arn:{partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole")
+}
+
+/// The function may write to its own log group and no other. It cannot
+/// create one: the provider does, so a group deleted by hand is not
+/// silently recreated without its tag. See
+/// <https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs.html>.
+fn logging_policy(partition: &str, region: &str, account: &str, function: &str) -> Statement {
+    Statement {
+        effect: crate::iam::Effect::Allow,
+        actions: vec![
+            "logs:CreateLogStream".to_owned(),
+            "logs:PutLogEvents".to_owned(),
+        ],
+        resources: vec![format!(
+            "arn:{partition}:logs:{region}:{account}:log-group:{}:*",
+            components::log_group_name(function)
+        )],
+    }
+}
+
+/// Create the function's log group if it has none, tagged as this
+/// instance's.
+async fn ensure_log_group(
+    logs: &aws_sdk_cloudwatchlogs::Client,
+    function: &str,
+    instance: &str,
+    present: LogGroup,
+) -> Result<()> {
+    if present != LogGroup::Missing {
+        return Ok(());
+    }
+    let group = components::log_group_name(function);
+    match logs
+        .create_log_group()
+        .log_group_name(&group)
+        .tags(INSTANCE, instance)
+        .send()
+        .await
+    {
+        Ok(_) => Ok(()),
+        // Made since it was looked up: check whose it is again.
+        Err(error) if code(&error) == Some("ResourceAlreadyExistsException") => Err(
+            Error::not_ready(format!("log group {group} appeared while it was created")),
+        ),
+        Err(error) => Err(describe(&error).context(format!("creating log group {group}"))),
+    }
+}
+
+/// Detach the managed logging policy from a role given it by an earlier
+/// version of this provider, if it is attached.
+async fn detach_basic_execution_role(
+    iam: &aws_sdk_iam::Client,
+    role: &str,
+    partition: &str,
+) -> Result<()> {
+    let policy = basic_execution_role(partition);
+    let attached = iam
+        .list_attached_role_policies()
+        .role_name(role)
+        .send()
+        .await
+        .map_err(|error| {
+            describe(&error).context(format!("reading the policies of role {role}"))
+        })?;
+    if !attached
+        .attached_policies()
+        .iter()
+        .any(|p| p.policy_arn() == Some(policy.as_str()))
+    {
+        return Ok(());
+    }
+    match iam
+        .detach_role_policy()
+        .role_name(role)
+        .policy_arn(policy)
+        .send()
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) if is_missing(&error) => Ok(()),
+        Err(error) => Err(describe(&error).context(format!(
+            "detaching the managed logging policy from role {role}"
+        ))),
+    }
 }
 
 fn secrets_parameter(function: &str) -> String {
@@ -78,7 +165,6 @@ fn parameter_policy(partition: &str, region: &str, account: &str, parameter: &st
 async fn ensure_role(
     iam: &aws_sdk_iam::Client,
     name: &str,
-    partition: &str,
     instance: &str,
     arn: Option<String>,
 ) -> Result<String> {
@@ -107,15 +193,6 @@ async fn ensure_role(
                 })?
         }
     };
-    // Lets the function write its logs.
-    iam.attach_role_policy()
-        .role_name(name)
-        .policy_arn(logging_policy(partition))
-        .send()
-        .await
-        .map_err(|error| {
-            describe(&error).context(format!("attaching the logging policy to role {name}"))
-        })?;
     Ok(arn)
 }
 
@@ -670,7 +747,8 @@ where
         let partition = destination.next().unwrap_or("{partition}");
         let account = destination.next().unwrap_or("{account}");
         let region = destination.next().unwrap_or("{region}");
-        let mut access = json!({"managedPolicy":logging_policy(partition)});
+        let function = r.target.unwrap_or("{function}");
+        let mut access = json!({"logs":logging_policy(partition, region, account, function)});
         if r.private_wiring {
             let parameter = secrets_parameter(r.target.unwrap_or("{function}"));
             access["parameter"] = json!(parameter_policy(partition, region, account, &parameter));
@@ -694,9 +772,10 @@ where
         self.destination_id().await
     }
 
-    /// 2: callers reach the function through its alias.
+    /// 2: callers reach the function through its alias. 3: it logs to
+    /// its own log group only.
     fn version(&self) -> u32 {
-        2
+        3
     }
 
     async fn list(&self) -> Result<Vec<FunctionAttrs>> {
@@ -793,6 +872,7 @@ where
         let iam = aws_sdk_iam::Client::new(config);
         let lambda = aws_sdk_lambda::Client::new(config);
         let ssm = aws_sdk_ssm::Client::new(config);
+        let logs = aws_sdk_cloudwatchlogs::Client::new(config);
         let name = function_name(&request.identity);
         let props = request.props;
         validate_env(props)?;
@@ -838,6 +918,12 @@ where
             parts.parameter,
         )
         .await?;
+        statements.push(logging_policy(
+            &identity.partition,
+            &identity.region,
+            &identity.account_id,
+            &name,
+        ));
         if let Some((parameter, version)) = &parameter {
             env.insert(SECRETS_ENV.to_string(), parameter.clone());
             env.insert(SECRETS_VERSION_ENV.to_string(), version.to_string());
@@ -852,20 +938,14 @@ where
         // The role comes first: the function cannot be created without
         // one. Its policy grows to what the version callers reach now and
         // the new one both need; see `release` for the whole sequence.
-        let role_arn = ensure_role(
-            &iam,
-            &name,
-            &identity.partition,
-            request.identity.instance,
-            parts.role,
-        )
-        .await?;
+        let role_arn = ensure_role(&iam, &name, request.identity.instance, parts.role).await?;
         let granted = granted(&iam, &name).await?;
         let widened = Granted {
             statements: [granted.statements.as_slice(), &statements].concat(),
             foreign: false,
         };
         sync_policy(&iam, &name, &widened.statements, &granted).await?;
+        ensure_log_group(&logs, &name, request.identity.instance, parts.log_group).await?;
 
         let memory = props.memory.unwrap_or(256) as i32;
         let timeout = props.timeout.unwrap_or(10) as i32;
@@ -960,6 +1040,9 @@ where
             sync_policy(&iam, &name, &statements, &widened).await?;
         }
         release::prune(&lambda, &name, &versions, &kept).await?;
+        // The function's own logging statement has been in place since the
+        // start of this deploy, so it logs throughout.
+        detach_basic_execution_role(&iam, &name, &identity.partition).await?;
 
         let arn = format!(
             "{}:{ALIAS}",
@@ -1008,6 +1091,23 @@ where
         if parts.parameter {
             delete_secrets(&ssm, name).await?;
         }
+        // The function is gone, so nothing writes to its log group, and its
+        // role never could create another.
+        if parts.log_group == LogGroup::Owned {
+            let group = components::log_group_name(name);
+            match aws_sdk_cloudwatchlogs::Client::new(config)
+                .delete_log_group()
+                .log_group_name(&group)
+                .send()
+                .await
+            {
+                Ok(_) => {}
+                Err(error) if is_missing(&error) => {}
+                Err(error) => {
+                    return Err(describe(&error).context(format!("deleting log group {group}")));
+                }
+            }
+        }
         if parts.role.is_none() {
             return Ok(());
         }
@@ -1022,19 +1122,10 @@ where
             Err(error) if error.kind() == spelter::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        match iam
-            .detach_role_policy()
-            .role_name(role)
-            .policy_arn(logging_policy(&identity.partition))
-            .send()
-            .await
-        {
-            Ok(_) => {}
-            Err(error) if is_missing(&error) => {}
-            Err(error) => {
-                return Err(describe(&error)
-                    .context(format!("detaching the logging policy from role {role}")));
-            }
+        match detach_basic_execution_role(&iam, role, &identity.partition).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == spelter::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         match iam.delete_role().role_name(role).send().await {
             Ok(_) => Ok(()),

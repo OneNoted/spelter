@@ -20,3 +20,11 @@ theorem no_named_secrets :
     stack.secretRoutes = [] ∧ stack.report.secretOutputs = [] := by decide
 
 theorem no_public_urls : stack.public = [] := by decide
+
+theorem each_function_writes_only_its_own_log_group :
+    ∀ p ∈ stack.principals, ∀ a ∈ [Action.createLogGroup, .createLogStream, .putLogEvents],
+      ∀ group, stack.mayDo p a (.logGroup group) → group = p :=
+  fun p hp a ha _ may =>
+    confinedLogs (List.all_eq_true.mp (List.all_eq_true.mp (by decide :
+      stack.principals.all fun p =>
+        [Action.createLogGroup, .createLogStream, .putLogEvents].all (stack.confined p)) p hp) a ha) may

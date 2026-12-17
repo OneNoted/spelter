@@ -124,6 +124,14 @@ private def parameterArn (s : Subject) : Read String := do
     | throw "missing parameter destination"
   return s!"arn:{partition}:ssm:{region}:{account}:parameter/spelter/{name}/secrets"
 
+-- The function's own log group, which the provider creates.
+private def logGroupArn (s : Subject) : Read String := do
+  let some name := s.target
+    | return "arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"
+  let partition :: account :: region :: _ := (s.destination.getD "").splitOn ":"
+    | throw "missing log group destination"
+  return s!"arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{name}:*"
+
 def additional (s : Subject) (j : Json) : Read (List Statement) := do
   if s.kind == "AWS.Lambda.EventSourceMapping" then
     fields j ["source", "function"]
@@ -131,13 +139,14 @@ def additional (s : Subject) (j : Json) : Read (List Statement) := do
     let fn ← endpoint s "AWS.Lambda.Function" (← j.getObjVal? "function")
     return [.allow [.deliver] [.exact (.delivery queue fn)]]
   requireShape (s.kind == "AWS.Lambda.Function") "unsupported AWS resource"
-  fields j ["managedPolicy", "parameter", "publicUrl"]
-  let policy ← string j "managedPolicy"
-  let ["arn", partition, "iam", "", "aws", "policy/service-role/AWSLambdaBasicExecutionRole"] :=
-    policy.splitOn ":" | throw s!"unsupported managed policy {repr policy}"
-  requireShape (["{partition}", "aws", "aws-cn", "aws-us-gov"].contains partition)
-    s!"unsupported policy partition {repr partition}"
-  let mut result := [Statement.basicExecutionRole]
+  fields j ["logs", "parameter", "publicUrl"]
+  let logs ← j.getObjVal? "logs"
+  fields logs ["effect", "actions", "resources"]
+  requireShape ((← string logs "effect") == "Allow" &&
+    (← strings logs "actions") == ["logs:CreateLogStream", "logs:PutLogEvents"] &&
+    (← strings logs "resources") == [← logGroupArn s])
+    s!"unsupported logging grant {logs.compress}"
+  let mut result := [Statement.allow [.createLogStream, .putLogEvents] [.exact (.logGroup s.id)]]
   if let some p := optional j "parameter" then
     fields p ["effect", "actions", "resources"]
     requireShape ((← string p "effect") == "Allow" && (← strings p "actions") == ["ssm:GetParameter"] &&

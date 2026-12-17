@@ -92,12 +92,27 @@ async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_confi
     let client = Client::new(config);
     let group = format!("/aws/lambda/{function}");
     let options = Options::stage("test").include("Api");
-    client
-        .create_log_group()
-        .log_group_name(&group)
+    // The deploy made the group, tagged as the function's, with Lambda's
+    // own retention: none.
+    let groups = client
+        .describe_log_groups()
+        .log_group_name_prefix(&group)
         .send()
         .await
         .unwrap();
+    let made = groups
+        .log_groups()
+        .iter()
+        .find(|g| g.log_group_name() == Some(group.as_str()))
+        .expect("the deploy made the function's log group");
+    assert_eq!(made.retention_in_days(), None);
+    let tags = client
+        .list_tags_for_resource()
+        .resource_arn(made.log_group_arn().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert!(tags.tags().unwrap().contains_key("spelter:instance"));
     client
         .create_log_stream()
         .log_group_name(&group)
@@ -155,12 +170,6 @@ async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_confi
         lines.iter().map(|l| l.message.as_str()).collect::<Vec<_>>(),
         ["earlier", "latest"]
     );
-    client
-        .delete_log_group()
-        .log_group_name(&group)
-        .send()
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -330,19 +339,41 @@ async fn binding_lifecycle() {
         json!({ "token": token })
     );
 
-    // The inline policy covers current notes and the token parameter.
+    // The inline policy covers current notes, the token parameter and the
+    // function's own log group.
     let objects = format!("{bucket_arn}/*");
+    let account = deployment.resources["Api"]["role_arn"]
+        .as_str()
+        .unwrap()
+        .split(':')
+        .nth(4)
+        .unwrap()
+        .to_owned();
     let pairs = granted(&iam, &role).await;
-    assert_eq!(pairs.len(), 4, "{pairs:?}");
-    assert_eq!(pairs[0], ("s3:GetObject".to_string(), objects.clone()));
-    assert_eq!(pairs[1], ("s3:ListBucket".to_string(), bucket_arn.clone()));
-    assert_eq!(pairs[2], ("s3:PutObject".to_string(), objects));
-    assert_eq!(pairs[3].0, "ssm:GetParameter");
-    assert!(
-        pairs[3].1.ends_with(&format!(":parameter{parameter}")),
-        "{}",
-        pairs[3].1
+    let group = format!("arn:aws:logs:us-east-1:{account}:log-group:/aws/lambda/{function}:*");
+    assert_eq!(pairs.len(), 6, "{pairs:?}");
+    assert_eq!(
+        pairs[0],
+        ("logs:CreateLogStream".to_string(), group.clone())
     );
+    assert_eq!(pairs[1], ("logs:PutLogEvents".to_string(), group));
+    assert_eq!(pairs[2], ("s3:GetObject".to_string(), objects.clone()));
+    assert_eq!(pairs[3], ("s3:ListBucket".to_string(), bucket_arn.clone()));
+    assert_eq!(pairs[4], ("s3:PutObject".to_string(), objects));
+    assert_eq!(pairs[5].0, "ssm:GetParameter");
+    assert!(
+        pairs[5].1.ends_with(&format!(":parameter{parameter}")),
+        "{}",
+        pairs[5].1
+    );
+    // Nothing else: no managed policy that writes any log group.
+    let attached = iam
+        .list_attached_role_policies()
+        .role_name(&role)
+        .send()
+        .await
+        .unwrap();
+    assert!(attached.attached_policies().is_empty(), "{attached:?}");
 
     // State knows a secret was deployed, and does not know the secret.
     let recorded = everything_recorded(&app, &options).await;
@@ -396,6 +427,17 @@ async fn binding_lifecycle() {
     );
     assert!(iam.get_role().role_name(&role).send().await.is_err());
     assert!(ssm.get_parameter().name(&parameter).send().await.is_err());
+    let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let left = logs
+        .describe_log_groups()
+        .log_group_name_prefix(format!("/aws/lambda/{function}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        left.log_groups().is_empty(),
+        "the log group outlived its function"
+    );
     assert!(app.resources(&options).await.unwrap().is_empty());
 }
 
@@ -1366,4 +1408,162 @@ fn tempfile_folder() -> std::path::PathBuf {
     let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(unique("code"));
     std::fs::create_dir_all(&folder).unwrap();
     folder
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_function_deployed_with_the_managed_logging_policy_moves_off_it_and_logs_throughout()
+-> Result<()> {
+    with_local_bootstrap(move_off_managed_logging()).await?
+}
+
+/// A function deployed before the provider scoped logging has the managed
+/// `AWSLambdaBasicExecutionRole`, no logging statement of its own, and a
+/// log group Lambda made, untagged. Its next deploy gives it its own
+/// statement first and only then detaches the managed policy, so at no
+/// moment may it not log. The group, which spelter did not make, stays
+/// and stays unchanged.
+async fn move_off_managed_logging() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let iam = aws_sdk_iam::Client::new(&config);
+    let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let state = MemoryState::new();
+    let stack = unique("notes-logging");
+    let options = Options::stage("test");
+    let app = |memory: u32, config: aws_config::SdkConfig| {
+        Stack::new(stack.as_str())
+            .state(state.clone())
+            .provide(spelter_aws::Aws::from_config(config))
+            .program(move |cx| async move {
+                let logger = cx.add(Function::new("Logger").handler(ignore::<()>).memory(memory));
+                Ok(outputs! { role: logger.role_name, function: logger.name })
+            })
+    };
+    let deployed = app(256, config.clone()).deploy(&options).await?;
+    let role: String = deployed.output("role")?;
+    let function: String = deployed.output("function")?;
+    let group = format!("/aws/lambda/{function}");
+    let managed = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole";
+    let may_log = async || -> Result<bool> {
+        let attached = iam
+            .list_attached_role_policies()
+            .role_name(&role)
+            .send()
+            .await?;
+        let managed = attached
+            .attached_policies()
+            .iter()
+            .any(|p| p.policy_arn() == Some(managed));
+        let own = granted_or_none(&iam, &role)
+            .await
+            .iter()
+            .any(|(action, resource)| {
+                action == "logs:PutLogEvents" && resource.ends_with(&format!("{group}:*"))
+            });
+        Ok(managed || own)
+    };
+    logs.delete_log_group()
+        .log_group_name(&group)
+        .send()
+        .await?;
+    logs.create_log_group()
+        .log_group_name(&group)
+        .send()
+        .await?;
+
+    // Kill the upgrading deploy at each call that changes something, and
+    // check the role may log whatever it left.
+    let mut memory = 256;
+    for calls in 0.. {
+        // As an earlier version of the provider left it.
+        iam.attach_role_policy()
+            .role_name(&role)
+            .policy_arn(managed)
+            .send()
+            .await?;
+        let _ = iam
+            .delete_role_policy()
+            .role_name(&role)
+            .policy_name("spelter-bindings")
+            .send()
+            .await;
+        assert!(may_log().await?);
+        memory = if memory == 256 { 512 } else { 256 };
+        let (cut, hung) = killed::after(calls, &config);
+        let killable = app(memory, cut);
+        let finished = tokio::select! {
+            result = killable.deploy(&options) => { result?; true }
+            () = hung.notified() => false,
+        };
+        assert!(may_log().await?, "no logging after a kill at call {calls}");
+        if !finished {
+            app(memory, config.clone()).deploy(&options).await?;
+        }
+        let attached = iam
+            .list_attached_role_policies()
+            .role_name(&role)
+            .send()
+            .await?;
+        assert!(attached.attached_policies().is_empty(), "{attached:?}");
+        assert!(may_log().await?);
+        assert!(app(memory, config.clone()).plan(&options).await?.is_noop());
+        if finished {
+            assert!(calls > 3, "killed at {calls} points only");
+            break;
+        }
+    }
+
+    // The group Lambda made is written to, never taken: no tag, and it
+    // outlives the function.
+    let arn = format!(
+        "{}:log-group:{group}",
+        deployed_role_arn_prefix(&iam, &role).await?
+    );
+    let tags = logs
+        .list_tags_for_resource()
+        .resource_arn(&arn)
+        .send()
+        .await?;
+    assert!(tags.tags().is_none_or(|t| t.is_empty()), "{tags:?}");
+    app(memory, config.clone()).destroy(&options).await?;
+    let left = logs
+        .describe_log_groups()
+        .log_group_name_prefix(&group)
+        .send()
+        .await?;
+    assert_eq!(left.log_groups().len(), 1);
+    logs.delete_log_group()
+        .log_group_name(&group)
+        .send()
+        .await?;
+    Ok(())
+}
+
+/// The `arn:PARTITION:logs:REGION:ACCOUNT` prefix of the account a role is
+/// in, for the emulator's region.
+async fn deployed_role_arn_prefix(iam: &aws_sdk_iam::Client, role: &str) -> Result<String> {
+    let role = iam.get_role().role_name(role).send().await?;
+    let account = role
+        .role()
+        .unwrap()
+        .arn()
+        .split(':')
+        .nth(4)
+        .unwrap()
+        .to_owned();
+    Ok(format!("arn:aws:logs:us-east-1:{account}"))
+}
+
+/// [`granted`], or nothing when the role has no inline policy.
+async fn granted_or_none(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, String)> {
+    match iam
+        .get_role_policy()
+        .role_name(role)
+        .policy_name("spelter-bindings")
+        .send()
+        .await
+    {
+        Ok(_) => granted(iam, role).await,
+        Err(_) => Vec::new(),
+    }
 }

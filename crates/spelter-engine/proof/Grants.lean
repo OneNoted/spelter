@@ -41,7 +41,6 @@ inductive Pattern where
 
 inductive Statement where
   | allow (actions : List Action) (resources : List Pattern)
-  | basicExecutionRole
   | publicUrl
   | rule (verbs groups resources names : List String)
   | mount (action : Action) (source : String) (key : Option String)
@@ -71,9 +70,6 @@ def Statement.allows (st : Statement) (a : Action) (t : Target) : Bool :=
   | .allow actions resources => actions.contains a && resources.any fun
     | .any => true
     | .exact target => target == t
-  -- AWSLambdaBasicExecutionRole v1, Resource "*". The report supplies only its name.
-  -- https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AWSLambdaBasicExecutionRole.html
-  | .basicExecutionRole => [.createLogGroup, .createLogStream, Action.putLogEvents].contains a
   | .rule verbs groups resources names => match a, t with
     | .verb v, .api group resource name =>
       selects verbs v && selects groups group && selects resources resource &&
@@ -118,6 +114,58 @@ def Stack.readersOfSecret (s : Stack) (name : String) : List String :=
 /-- Lambda function URLs. An unknown provider addition could also expose its owner. -/
 def Stack.public (s : Stack) : List String :=
   s.grants.filterMap fun g => if g.statement.exposes then some g.id else none
+
+/-- No grant `who` holds lets it do `a` to a log group other than its own.
+    The claim it stands for ranges over every name; this check is decidable. -/
+def Stack.confined (s : Stack) (who : String) (a : Action) : Bool :=
+  s.grants.all fun g => !(decide (g.id = who)) || match g.statement with
+    | .allow actions resources => !(actions.contains a) || resources.all fun
+      | .any => false
+      | .exact (.logGroup name) => name == who
+      | .exact _ => true
+    | .unknown .. => false
+    | .publicUrl | .rule .. | .mount .. => true
+
+private theorem physicalLogGroup (r : Subject) (g : String) : r.physical (.logGroup g) = none := by
+  unfold Subject.physical
+  cases r.target <;> rfl
+
+private theorem anyFalse {α} (l : List α) : (l.any fun _ => false) = false := by
+  induction l <;> simp_all [List.any]
+
+/-- What `confined` checks is what it stands for: `who` may do `a` to its
+    own log group at most. -/
+theorem confinedLogs {s : Stack} {who : String} {a : Action} (h : s.confined who a = true)
+    {group : String} (may : s.mayDo who a (.logGroup group)) : group = who := by
+  obtain ⟨g, mem, yes⟩ := List.any_eq_true.mp may
+  have checked := List.all_eq_true.mp h g mem
+  have nope : (Target.logGroup group == Target.resource g.id) = false := rfl
+  simp only [physicalLogGroup, Option.any_none, anyFalse, Grant.allows, nope, Bool.and_false,
+    Bool.false_and, Bool.or_false, Bool.and_eq_true, decide_eq_true_eq] at yes
+  obtain ⟨same, allowed⟩ := yes
+  simp only [same, decide_true, Bool.not_true, Bool.false_or] at checked
+  generalize g.statement = st at checked allowed
+  cases st with
+  | allow actions resources =>
+    simp only [Statement.allows, Bool.and_eq_true, List.any_eq_true] at allowed
+    obtain ⟨contains, p, pmem, hit⟩ := allowed
+    simp only [contains, Bool.not_true, Bool.false_or, List.all_eq_true] at checked
+    have one := checked p pmem
+    cases p with
+    | any => exact absurd one Bool.false_ne_true
+    | exact t =>
+      cases t with
+      | logGroup name =>
+        have e : (name == group) = true := hit
+        have o : (name == who) = true := one
+        rw [beq_iff_eq] at e o
+        rw [← e, o]
+      | _ => exact absurd hit Bool.false_ne_true
+  | unknown field why => exact absurd checked Bool.false_ne_true
+  | publicUrl => exact absurd allowed Bool.false_ne_true
+  | rule verbs groups resources names =>
+    cases a <;> exact absurd allowed Bool.false_ne_true
+  | mount action source key => exact absurd allowed Bool.false_ne_true
 
 def Stack.holders (s : Stack) (a : Action) (t : Target) : List String :=
   s.principals.filter fun p => s.mayDo p a t
