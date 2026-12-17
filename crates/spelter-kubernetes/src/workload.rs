@@ -76,7 +76,8 @@ impl From<&Image> for Image {
 
 #[doc(hidden)]
 pub struct Server {
-    replicas: u32,
+    replicas: Option<u32>,
+    autoscaled: bool,
     port: Option<u16>,
     ready: Option<String>,
     progress_deadline_seconds: u32,
@@ -125,7 +126,8 @@ impl Deployment {
             id,
             image,
             Server {
-                replicas: 1,
+                replicas: None,
+                autoscaled: false,
                 port: None,
                 ready: None,
                 progress_deadline_seconds: 120,
@@ -133,8 +135,20 @@ impl Deployment {
             },
         )
     }
+    /// Own the replica count. Without this, Spelter never declares
+    /// `spec.replicas`: Kubernetes starts one pod and `kubectl scale` or
+    /// another controller may change the count without causing drift.
     pub fn replicas(mut self, count: u32) -> Self {
-        self.kind.replicas = count;
+        self.kind.replicas = Some(count);
+        self
+    }
+    /// Leave the replica count to a HorizontalPodAutoscaler or another
+    /// controller. This drops a count set earlier, for example by
+    /// [`Process::configure`](crate::Process::configure). A later
+    /// [`replicas`](Self::replicas) call is an error.
+    pub fn autoscaled(mut self) -> Self {
+        self.kind.replicas = None;
+        self.kind.autoscaled = true;
         self
     }
     /// Expose a private ClusterIP Service and check TCP readiness.
@@ -564,15 +578,22 @@ impl sealed::Spec for Server {
         } else {
             "RollingUpdate"
         };
-        Ok((
-            json!({
-                "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":name},
-                "spec":{"replicas":self.replicas,"strategy":{"type":strategy},
-                    "minReadySeconds":MIN_READY,"progressDeadlineSeconds":self.progress_deadline_seconds,
-                    "selector":{"matchLabels":labels(name)},"template":template}
-            }),
-            self.port,
-        ))
+        let mut deployment = json!({
+            "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":name},
+            "spec":{"strategy":{"type":strategy},
+                "minReadySeconds":MIN_READY,"progressDeadlineSeconds":self.progress_deadline_seconds,
+                "selector":{"matchLabels":labels(name)},"template":template}
+        });
+        // Declaring the field makes this stack its owner, and server-side
+        // apply then refuses every plan once kubectl or an autoscaler scales.
+        match (self.replicas, self.autoscaled) {
+            (Some(_), true) => {
+                bail!("autoscaled Deployment {name} cannot also declare replicas")
+            }
+            (Some(count), false) => deployment["spec"]["replicas"] = json!(count),
+            (None, _) => {}
+        }
+        Ok((deployment, self.port))
     }
 }
 

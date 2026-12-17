@@ -569,3 +569,23 @@ async fn key_rules_apply_to_raw_manifests_and_borrowed_sources() {
         .is_ok()
     );
 }
+
+#[tokio::test]
+async fn only_an_explicit_replica_count_is_declared() -> Result<()> {
+    async fn replicas(configure: fn(Deployment) -> Deployment) -> Result<Value> {
+        let app = Stack::new("web").program(move |cx| async move {
+            Namespace::existing(&cx, "demo").deploy(configure(Deployment::new("api", "api")))?;
+            Ok(())
+        });
+        let doc = app.document(&Options::stage("dev")).await?;
+        let props = doc.resource("api/Workload").unwrap().inputs.props.write();
+        Ok(props["manifest"]["spec"]["replicas"].clone())
+    }
+    assert_eq!(replicas(|d| d).await?, Value::Null);
+    assert_eq!(replicas(|d| d.replicas(3)).await?, 3);
+    // A default from Process::configure gives way to a stage's choice.
+    assert_eq!(replicas(|d| d.replicas(3).autoscaled()).await?, Value::Null);
+    let error = replicas(|d| d.autoscaled().replicas(3)).await.unwrap_err();
+    assert!(error.to_string().contains("autoscaled"), "{error}");
+    Ok(())
+}

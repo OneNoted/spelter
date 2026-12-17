@@ -247,6 +247,41 @@ fn project(shape: &Value, actual: &Value) -> Value {
     }
 }
 
+// Server-side apply names each contested field and its manager. Spelter
+// never forces, so say who holds the field and how to stop declaring it.
+fn manager_conflict(manifest: &Manifest, status: &kube::core::Status) -> Option<Error> {
+    let causes = status
+        .details
+        .as_ref()?
+        .causes
+        .iter()
+        .filter(|cause| cause.reason == "FieldManagerConflict")
+        .collect::<Vec<_>>();
+    if causes.is_empty() {
+        return None;
+    }
+    let fields = causes
+        .iter()
+        .map(|cause| {
+            let holder = cause
+                .message
+                .strip_prefix("conflict with ")
+                .unwrap_or(&cause.message);
+            format!("{} is managed by {holder}", cause.field)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let hint = if causes.iter().any(|c| c.field == ".spec.replicas") {
+        "Declare the workload autoscaled() instead of setting replicas to leave the count to that manager"
+    } else {
+        "Stop declaring the field, or have that manager release it"
+    };
+    Some(Error::conflict(format!(
+        "Kubernetes conflict on {}: {fields}. Spelter does not take fields from another manager. {hint}",
+        manifest.key()
+    )))
+}
+
 fn classify(error: kube::Error) -> Error {
     if let kube::Error::Api(status) = &error {
         match status.code {
@@ -435,7 +470,12 @@ async fn submit(
         params.dry_run = dry_run;
         api.patch(manifest.name(), &params, &Patch::Apply(desired))
             .await
-            .map_err(classify)
+            .map_err(|error| match &error {
+                kube::Error::Api(status) => {
+                    manager_conflict(manifest, status).unwrap_or_else(|| classify(error))
+                }
+                _ => classify(error),
+            })
     } else {
         // POST rather than an upsert. If someone occupied the target after
         // GET, creation must fail without modifying their object.

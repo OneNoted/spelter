@@ -727,6 +727,122 @@ async fn access_added_by_other_managers_is_visible_even_outside_declared_fields(
     Ok(())
 }
 
+const ALPINE: &str = "docker.io/library/alpine:3.23";
+const IDLE: &str = "trap 'exit 0' TERM; while :; do sleep 0.1; done";
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..240 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> Result<()> {
+    use spelter_kubernetes::Deployment;
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let ns = format!("scale-{}", std::process::id());
+    let app = |replicas: Option<u32>, autoscaled: bool| {
+        let name = ns.clone();
+        Stack::new("scale")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name)?;
+                    let mut api = Deployment::new("api", ALPINE)
+                        .cpu_millis(10)
+                        .command(["sh", "-c", IDLE]);
+                    if autoscaled {
+                        api = api.autoscaled();
+                    }
+                    if let Some(count) = replicas {
+                        api = api.replicas(count);
+                    }
+                    ns.deploy(api)?;
+                    Ok(())
+                }
+            })
+    };
+    let replicas = || {
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "deploy",
+            "api",
+            "-o",
+            "jsonpath={.spec.replicas}",
+        ])
+    };
+    let free = app(None, false);
+    free.deploy(&options).await?;
+    kubectl(&["-n", &ns, "scale", "deploy/api", "--replicas=2"]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "rollout",
+        "status",
+        "deploy/api",
+        "--timeout=60s",
+    ]);
+    assert!(free.plan(&options).await?.is_noop());
+    free.deploy(&options).await?;
+    assert_eq!(free.drift(&options).await?.exit_code(), 0);
+    assert_eq!(replicas(), "2");
+
+    let autoscaler = json!({
+        "apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler",
+        "metadata":{"name":"api","namespace":ns},
+        "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"api"},
+            "minReplicas":3,"maxReplicas":4,
+            "metrics":[{"type":"Resource","resource":{"name":"cpu",
+                "target":{"type":"Utilization","averageUtilization":80}}}]}
+    });
+    let file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(&file, &autoscaler)?;
+    kubectl(&["create", "-f", file.path().to_str().unwrap()]);
+    wait_for("the autoscaler", || replicas() == "3");
+    // Readiness is observed, so a scale-up in progress is reported as drift.
+    kubectl(&[
+        "-n",
+        &ns,
+        "rollout",
+        "status",
+        "deploy/api",
+        "--timeout=60s",
+    ]);
+    let scaled = app(None, true);
+    let plan = scaled.plan(&options).await?;
+    assert!(plan.is_noop(), "{}", plan.render(false));
+    scaled.deploy(&options).await?;
+    assert_eq!(scaled.drift(&options).await?.exit_code(), 0);
+    assert_eq!(replicas(), "3");
+
+    // An explicit count is a request to take the field from the autoscaler.
+    let error = app(Some(1), false)
+        .plan(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("spec.replicas")
+            && error.contains("kube-controller-manager")
+            && error.contains("autoscaled"),
+        "{error}"
+    );
+    assert_eq!(replicas(), "3");
+    scaled.destroy(&options).await?;
+    assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    Ok(())
+}
+
 // Use the same public fixture as an external provider. Inspect the live
 // objects independently through kubectl, including the superseded name.
 mod conformance {
