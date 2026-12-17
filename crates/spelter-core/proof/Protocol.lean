@@ -1,0 +1,427 @@
+import Lifecycle
+set_option warningAsError true
+namespace Spelter
+open Lean (FromJson)
+
+/- The single-resource projection keeps the plan's identity and policy.
+   Provider keys and instance ids are independently interned. Logical ids
+   survive for rename. Inputs, provider replies and random bytes are opaque.
+   Release is the Drop or Forget write itself. There is no separate provider
+   call and hence no crash between release and that write. -/
+structure Target where
+  address : Nat
+  owner : Nat
+  deriving DecidableEq, FromJson
+
+structure Old where
+  name : Target
+  first : Bool
+  deriving DecidableEq, FromJson
+
+structure Saved where
+  id : Nat
+  status : Status
+  current : Target
+  old : List Old
+  retain : Bool
+  protect : Bool
+  deriving DecidableEq, FromJson
+
+inductive Event where
+  | save (row : Option Saved)
+  | apply (name : Target)
+  | delete (name : Target)
+  | release (name : Target) (row : Option Saved)
+  deriving DecidableEq, FromJson
+
+inductive Kind where
+  | managed | released | foreign
+  deriving DecidableEq, FromJson
+
+structure Object where
+  name : Target
+  kind : Kind
+  deriving DecidableEq, FromJson
+
+-- A finite map. Every write shadows all objects at its physical address.
+abbrev Cloud := List Object
+
+structure World where
+  row : Option Saved
+  cloud : Cloud
+  -- Volatile evidence for the next checkpoint. Retry repeats a delete,
+  -- including when the previous delete succeeded and lost its reply.
+  deleted : Option Target := none
+  deriving DecidableEq, FromJson
+
+def names (r : Option Saved) : List Target :=
+  match r with
+  | none => []
+  | some s => s.current :: s.old.map Old.name
+
+def erase (c : Cloud) (x : Target) := c.filter (·.name.address != x.address)
+
+def leave (c : Cloud) (x : Target) :=
+  c.map fun o => if o.name = x ∧ o.kind = .managed then { o with kind := .released } else o
+
+def perform (w : World) : Event → World
+  | .save r => ⟨r, w.cloud, none⟩
+  | .apply x => ⟨w.row, ⟨x, .managed⟩ :: erase w.cloud x, none⟩
+  | .delete x => ⟨w.row, erase w.cloud x, some x⟩
+  | .release x r => ⟨r, leave w.cloud x, none⟩
+
+def run (w : World) (es : List Event) := es.foldl perform w
+
+def holds (w : World) (x : Target) := ⟨x, .managed⟩ ∈ w.cloud
+def kept (w : World) (x : Target) := ⟨x, .released⟩ ∈ w.cloud
+
+-- A checkpoint either rewrites the row (including restoring an older
+-- instance), drops one debt, or removes the last generation.
+def dropOld (s : Saved) (x : Target) : Saved :=
+  { s with old := s.old.filter (·.name != x) }
+
+def remove (r : Option Saved) (x : Target) (next : Option Saved) : Prop :=
+  ∃ s, r = some s ∧
+    ((x ∈ s.old.map Old.name ∧ x ≠ s.current ∧ next = some (dropOld s x)) ∨
+     (x = s.current ∧ s.protect = false ∧ s.old = [] ∧ next = none))
+
+def cleanup (r : Option Saved) (x : Target) (retain : Bool) : Prop :=
+  ∃ s, r = some s ∧ s.retain = retain ∧
+    ((x ∈ s.old.map Old.name ∧ x ≠ s.current) ∨
+     (x = s.current ∧ s.protect = false ∧ s.old = [] ∧ (retain = true ∨ s.status = .delete)))
+
+def protects (r : Option Saved) (x : Target) : Prop :=
+  ∃ s, r = some s ∧ s.protect = true ∧ s.current = x
+
+def retaining (r : Option Saved) : Prop := ∃ s, r = some s ∧ s.retain = true
+
+-- Address reservation on an intent. Only a delete-first candidate may
+-- share a slot. The intended ownership oracle distinguishes released
+-- objects from a lost reply. Stack-level ownership alone cannot do this.
+def exclusive (r : Option Saved) : Prop :=
+  ∀ x ∈ names r, ∀ y ∈ names r, x.address = y.address → x = y
+
+def layout (r : Option Saved) : Prop :=
+  ∀ s, r = some s → (s.retain = true → exclusive r) ∧
+    ∀ a ∈ s.old, a.name.address = s.current.address → a.first = true
+
+def reserve (c : Cloud) (s : Saved) : Prop :=
+  (∀ x ∈ names (some s), ∀ o ∈ c, o.kind = .released → x.address ≠ o.name.address) ∧
+  layout (some s)
+
+def writing (r : Option Saved) (x : Target) : Prop :=
+  ∃ s, r = some s ∧ s.current = x ∧ s.status ≠ .delete ∧ s.status ≠ .live ∧
+    ∀ a ∈ s.old, a.first = false
+
+-- The event language overapproximates scheduling and policy-only writes.
+-- The planner below generates actual ordered lists for each action.
+def allows (w : World) : Event → Prop
+  | .save next =>
+    ((∃ s, next = some s ∧ reserve w.cloud s ∧
+        (∀ x ∈ names w.row, x ∈ names next) ∧
+        (∀ x, protects w.row x → s.current = x ∧ s.status ≠ .delete ∧
+          (s.protect = true ∨ s.status = .live))) ∨
+     (∃ x, w.deleted = some x ∧ remove w.row x next))
+  | .apply x => writing w.row x
+  | .delete x => cleanup w.row x false ∧
+      (∀ o ∈ w.cloud, o.name.address = x.address → o.name = x)
+  | .release x r => cleanup w.row x true ∧ remove w.row x r
+
+-- All prefixes, with arbitrary restarts. A restart loses the volatile
+-- receipt. There is no restriction that a new program match an old one.
+inductive Path : World → List Event → World → Prop
+  | nil (w) : Path w [] w
+  | more {w v es e} : allows w e → Path (perform w e) es v → Path w (e :: es) v
+  | crash {w es v} : Path { w with deleted := none } es v → Path w es v
+
+structure Sound (w : World) : Prop where
+  named : ∀ x, holds w x → x ∈ names w.row
+  clear : ∀ x ∈ names w.row, ∀ y, kept w y → x.address ≠ y.address
+  slots : layout w.row
+  receipt : ∀ x, w.deleted = some x → ¬holds w x
+
+private theorem removed {r x n} (h : remove r x n) (y) :
+    y ∈ names n ↔ y ∈ names r ∧ y ≠ x := by
+  obtain ⟨s, rfl, h⟩ := h
+  rcases h with ⟨_, ne, rfl⟩ | ⟨rfl, _, no, rfl⟩
+  · have eq : ((s.old.filter (·.name != x)).map Old.name) =
+        (s.old.map Old.name).filter (· != x) := by rw [List.filter_map]; rfl
+    simp only [names, dropOld, eq, List.mem_cons, List.mem_filter, bne_iff_ne]
+    exact ⟨fun h => h.elim (fun e => ⟨.inl e, e ▸ Ne.symm ne⟩)
+        (fun a => ⟨.inr a.1, a.2⟩),
+      fun ⟨a,b⟩ => a.elim Or.inl (fun c => .inr ⟨c,b⟩)⟩
+  · simp [names, no]
+
+private theorem left {k x y c} :
+    ⟨y,k⟩ ∈ leave c x ↔
+      (⟨y,k⟩ ∈ c ∧ (y = x → k ≠ .managed)) ∨
+      (y = x ∧ k = .released ∧ ⟨x,Kind.managed⟩ ∈ c) := by
+  simp only [leave, List.mem_map]
+  constructor
+  · rintro ⟨⟨a, b⟩, h, e⟩
+    split at e
+    · rename_i eq
+      obtain ⟨rfl, rfl⟩ := eq
+      cases e
+      exact .inr ⟨rfl, rfl, h⟩
+    · rename_i bad; cases e
+      exact .inl ⟨h, fun a b => bad ⟨a,b⟩⟩
+  · rintro (⟨h, ne⟩ | ⟨rfl,rfl,h⟩)
+    · exact ⟨_,h, ite_eq_right (fun e => ne e.1 e.2)⟩
+    · exact ⟨_,h, ite_eq_left ⟨rfl,rfl⟩⟩
+
+private theorem afterRemove {r n x} (l : layout r) (rm : remove r x n) :
+    layout n := by
+  have sub (y) (h : y ∈ names n) := ((removed rm y).mp h).1
+  obtain ⟨s, rfl, h⟩ := rm
+  rcases h with ⟨_, _, rfl⟩ | ⟨_, _, _, rfl⟩
+  · intro t eq
+    cases eq
+    exact ⟨fun keep a ha b hb => (l s rfl).1 keep a (sub a ha) b (sub b hb),
+      fun a ha => (l s rfl).2 a (List.mem_filter.mp ha).1⟩
+  · intro t eq; contradiction
+
+private theorem cleanName {r x b} (h : cleanup r x b) : x ∈ names r := by
+  obtain ⟨s, rfl, _, h⟩ := h
+  exact List.mem_cons.mpr (h.elim (fun a => .inr a.1) (fun a => .inl a.1))
+
+private theorem preserved {w e} (h : Sound w) (a : allows w e) : Sound (perform w e) := by
+  cases e with
+  | save n =>
+    rcases a with ⟨s, rfl, ⟨clear, slots⟩, sub, _⟩ | ⟨x, d, rm⟩
+    · exact ⟨fun y p => sub y (h.named y p), fun x hx y hy => clear x hx _ hy rfl,
+        slots, by simp [perform]⟩
+    · exact ⟨fun y p => (removed rm y).mpr ⟨h.named y p, fun eq => h.receipt y (eq.symm ▸ d) p⟩,
+        fun y hy => h.clear y ((removed rm y).mp hy).1, afterRemove h.slots rm, by simp [perform]⟩
+  | apply x =>
+    obtain ⟨s, eq, rfl, _⟩ := a
+    refine ⟨?_, ?_, h.slots, by simp [perform]⟩
+    · intro y p
+      rcases List.mem_cons.mp p with e | old
+      · cases e; simp [perform, eq, names]
+      · exact h.named y (List.mem_filter.mp old).1
+    · intro y hy z p
+      rcases List.mem_cons.mp p with e | old
+      · cases e
+      · exact h.clear y hy z (List.mem_filter.mp old).1
+  | delete x =>
+    refine ⟨fun y p => h.named y (List.mem_filter.mp p).1,
+      fun y hy z p => h.clear y hy z (List.mem_filter.mp p).1, h.slots, ?_⟩
+    intro y eq p
+    cases eq
+    exact (bne_iff_ne.mp (List.mem_filter.mp p).2) rfl
+  | release x n =>
+    obtain ⟨c, rm⟩ := a
+    refine ⟨?_, ?_, afterRemove h.slots rm, by simp [perform]⟩
+    · intro y p
+      rcases left.mp p with ⟨m,ne⟩ | ⟨_,f,_⟩
+      · exact (removed rm y).mpr ⟨h.named y m, fun e => ne e rfl⟩
+      · contradiction
+    · intro y hy z p
+      obtain ⟨mem,ne⟩ := (removed rm y).mp hy
+      rcases left.mp p with ⟨m,_⟩ | ⟨rfl,_,_⟩
+      · exact h.clear y mem z m
+      · have hx := cleanName c
+        obtain ⟨s,eq,keep,_⟩ := c
+        exact fun e => ne ((h.slots s eq).1 keep y mem _ hx e)
+
+private theorem soundPath {w v es} (ok : Path w es v) (h : Sound w) : Sound v := by
+  induction ok with
+  | nil => exact h
+  | more a _ ih => exact ih (preserved h a)
+  | crash _ ih => exact ih ⟨h.named, h.clear, h.slots, by simp⟩
+
+theorem noOrphan {w v es x} (ok : Path w es v) (h : Sound w) (obj : holds v x) :
+    x ∈ names v.row := (soundPath ok h).named x obj
+
+private theorem releaseStep {w e x} (ok : allows w e)
+    (new : kept (perform w e) x) (old : ¬kept w x) :
+    retaining w.row ∧ holds w x ∧ ∃ n, e = .release x n := by
+  cases e with
+  | save => exact False.elim (old new)
+  | apply =>
+    rcases List.mem_cons.mp new with f | p
+    · cases f
+    · exact False.elim (old (List.mem_filter.mp p).1)
+  | delete => exact False.elim (old (List.mem_filter.mp new).1)
+  | release =>
+    obtain ⟨⟨s, eq, k, _⟩,_⟩ := ok
+    rcases left.mp new with ⟨p,_⟩ | ⟨rfl,_,h⟩
+    · exact False.elim (old p)
+    · exact ⟨⟨s,eq,k⟩, h, _, rfl⟩
+
+-- Exhibit the actual event and its preceding durable checkpoint.
+theorem releaseOnly {w v es x} (ok : Path w es v) (old : ¬kept w x) (new : kept v x) :
+    ∃ before after n u, es = before ++ .release x n :: after ∧ Path w before u ∧
+        retaining u.row ∧ holds u x := by
+  induction ok with
+  | nil => contradiction
+  | @more w v es e a _ ih =>
+    by_cases h : ⟨x,Kind.released⟩ ∈ (perform w e).cloud
+    · obtain ⟨k,m,n,rfl⟩ := releaseStep a h old
+      exact ⟨[],es,n,w,rfl,.nil _,k,m⟩
+    · obtain ⟨b,c,n,u,rfl,p,q⟩ := ih h new
+      exact ⟨e::b,c,n,u,rfl,.more a p,q⟩
+  | crash _ ih =>
+    obtain ⟨b,c,n,u,eq,p,q⟩ := ih old new
+    exact ⟨b,c,n,u,eq,.crash p,q⟩
+
+private theorem stays {w e x} (a : allows w e) (h : Sound w) (k : kept w x) :
+    kept (perform w e) x := by
+  have far (y) (m : y ∈ names w.row) : ⟨x,Kind.released⟩ ∈ erase w.cloud y :=
+    List.mem_filter.mpr ⟨k,bne_iff_ne.mpr (Ne.symm (h.clear y m x k))⟩
+  cases e with
+  | save => exact k
+  | release => exact left.mpr (.inl ⟨k,by simp⟩)
+  | delete => exact far _ (cleanName a.1)
+  | apply =>
+    obtain ⟨s,eq,rfl,_⟩ := a
+    exact List.mem_cons.mpr (.inr (far _ (by simp [eq,names])))
+
+theorem releasedSurvives {w v es x} (ok : Path w es v) (h : Sound w) (k : kept w x) :
+    kept v x := by
+  induction ok with
+  | nil => exact k
+  | more a _ ih => exact ih (preserved h a) (stays a h k)
+  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k
+
+-- A change to retain is effective when saved. In particular a retry can
+-- deliberately turn it off. A same-owner apply is an in-place write.
+def liftsRetention : Event → Prop
+  | .save (some s) => s.retain = false
+  | _ => False
+
+private theorem survives {w e x} (a : allows w e) (h : Sound w)
+    (k : retaining w.row) (m : holds w x) : holds (perform w e) x ∨ kept (perform w e) x := by
+  obtain ⟨s,eq,t⟩ := k
+  cases e with
+  | save => exact .inl m
+  | delete =>
+    obtain ⟨⟨b,p,f,_⟩,_⟩ := a
+    rw [eq] at p; cases p; simp [t] at f
+  | release y =>
+    by_cases hy : x = y
+    · subst y; exact .inr (left.mpr (.inr ⟨rfl,rfl,m⟩))
+    · exact .inl (left.mpr (.inl ⟨m,fun e => False.elim (hy e)⟩))
+  | apply y =>
+    obtain ⟨b,p,rfl,_⟩ := a
+    have mem : b.current ∈ names w.row := by simp [p,names]
+    left
+    by_cases near : x.address = b.current.address
+    · have e := (h.slots s eq).1 t _ (h.named x m) _ mem near
+      subst x; exact List.mem_cons.mpr (.inl rfl)
+    · exact List.mem_cons.mpr (.inr (List.mem_filter.mpr ⟨m,bne_iff_ne.mpr near⟩))
+
+private theorem removePolicy {r x n} (rm : remove r x n) (k : retaining r) (y)
+    (mem : y ∈ names n) : retaining n := by
+  obtain ⟨s,rfl,t⟩ := k
+  obtain ⟨b,eq,rest⟩ := rm
+  cases eq
+  rcases rest with ⟨_,_,rfl⟩ | ⟨_,_,_,rfl⟩
+  · exact ⟨_, rfl, t⟩
+  · contradiction
+
+theorem retainedSurvives {w v es x} (ok : Path w es v) (h : Sound w)
+    (k : retaining w.row) (m : holds w x) (no : ∀ e ∈ es, ¬liftsRetention e) :
+    holds v x ∨ kept v x := by
+  induction ok with
+  | nil => exact .inl m
+  | @more w v es e a p ih =>
+    have next := preserved h a
+    rcases survives a h k m with live | released
+    · apply ih next _ live (fun f mem => no f (by simp [mem]))
+      have mem := next.named x live
+      have nl := no e (by simp)
+      cases e with
+      | apply | delete => exact k
+      | save row =>
+        cases row with
+        | none => contradiction
+        | some s => exact ⟨s,rfl,by cases z : s.retain; exact False.elim (nl z); rfl⟩
+      | release => exact removePolicy a.2 k x mem
+    · exact .inr (releasedSurvives p next released)
+  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k m no
+
+def discharge (x : Target) (e : Event) : Prop :=
+  e = .delete x ∨ ∃ n, e = .release x n
+
+-- A promotion leaves the instance named. Disappearance from *both*
+-- positions consumes evidence of a cleanup, even across a crash.
+theorem retiredExit {w v es x} (ok : Path w es v) (old : x ∈ names w.row)
+    (gone : x ∉ names v.row) :
+    w.deleted = some x ∨ ∃ e ∈ es, discharge x e := by
+  induction ok with
+  | nil => contradiction
+  | @more w v es e a _ ih =>
+    by_cases mem : x ∈ names (perform w e).row
+    · rcases ih mem gone with d | ⟨f,inEs,done⟩
+      · cases e <;> simp [perform] at d
+        subst_vars; exact .inr ⟨_, .head _, .inl rfl⟩
+      · exact .inr ⟨f,by simp [inEs],done⟩
+    · cases e with
+      | apply | delete => exact False.elim (mem old)
+      | save =>
+        rcases a with ⟨_,_,_,sub,_⟩ | ⟨y,d,rm⟩
+        · exact False.elim (mem (sub x old))
+        · by_cases eq : x = y
+          · exact .inl (eq.symm ▸ d)
+          · exact False.elim (mem ((removed rm x).mpr ⟨old,eq⟩))
+      | release y n =>
+        by_cases eq : x = y
+        · subst y; exact .inr ⟨.release x n,by simp,.inr ⟨n,rfl⟩⟩
+        · exact False.elim (mem ((removed a.2 x).mpr ⟨old,eq⟩))
+  | crash _ ih =>
+    rcases ih old gone with f | h
+    · contradiction
+    · exact .inr h
+
+def liftsProtection : Event → Prop
+  | .save (some s) => s.status = .live ∧ s.protect = false
+  | _ => False
+
+private theorem protectedDrop {r x n y} (p : protects r x) (rm : remove r y n) :
+    protects n x ∧ y ≠ x := by
+  obtain ⟨s,rfl,t,rfl⟩ := p
+  obtain ⟨b,eq,h⟩ := rm
+  cases eq
+  rcases h with ⟨_,ne,rfl⟩ | ⟨_,f,_⟩
+  · exact ⟨⟨_,rfl,t,rfl⟩,ne⟩
+  · simp [t] at f
+
+private theorem protectedStep {w e x} (ok : allows w e) (p : protects w.row x)
+    (no : ¬liftsProtection e) : protects (perform w e).row x ∧ ¬discharge x e := by
+  cases e with
+  | apply => exact ⟨p, by simp [discharge]⟩
+  | delete =>
+    obtain ⟨s,eq,t,rfl⟩ := p
+    obtain ⟨⟨b,h,_,q⟩,_⟩ := ok
+    rw [eq] at h; cases h
+    rcases q with ⟨_,ne⟩ | ⟨_,f,_⟩
+    · exact ⟨⟨s,eq,t,rfl⟩,by simp [discharge,ne]⟩
+    · simp [t] at f
+  | save =>
+    refine ⟨?_, by simp [discharge]⟩
+    rcases ok with ⟨s,rfl,_,_,guard⟩ | ⟨_,_,rm⟩
+    · obtain ⟨m,_,keep⟩ := guard x p
+      refine ⟨s,rfl,?_,m⟩
+      rcases keep with keep | live
+      · exact keep
+      · cases z : s.protect
+        · exact False.elim (no ⟨live,z⟩)
+        · rfl
+    · exact (protectedDrop p rm).1
+  | release =>
+    obtain ⟨q,ne⟩ := protectedDrop p ok.2
+    exact ⟨q,by simp [discharge,ne]⟩
+
+theorem protectedCurrent {w v es x} (ok : Path w es v) (p : protects w.row x)
+    (no : ∀ e ∈ es, ¬liftsProtection e) : protects v.row x ∧ ∀ e ∈ es, ¬discharge x e := by
+  induction ok with
+  | nil => exact ⟨p,by simp⟩
+  | more a _ ih =>
+    obtain ⟨q,ne⟩ := protectedStep a p (no _ (.head _))
+    obtain ⟨last,all⟩ := ih q (fun e h => no e (.tail _ h))
+    exact ⟨last,by simp [ne]; exact all⟩
+  | crash _ ih => exact ih p no
+
+end Spelter
