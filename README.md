@@ -11,45 +11,59 @@ Here is the redirect service from [Links](examples/links), a URL shortener
 running on Kubernetes.
 
 ```rust
+spelter::declare! {
+    /// Follows a short link and queues the click.
+    pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").serve(serve);
+}
+
+/// What the service is given: a database login that may only read, the
+/// cache, and the right to queue clicks. Nothing else reaches its pod.
 #[derive(Bindings)]
 pub struct Redirect {
     database: Database<Reader>,
     cache: Cache,
-    events: ClickSender,
+    clicks: ClickSender,
 }
 
-impl Server for Redirect {
-    const SERVICE: &'static str = "redirect";
-    const PORT: u16 = 8080;
-    const READINESS: Option<&'static str> = Some(crate::READY);
+async fn serve(redirect: Redirect) -> Result<Router> {
+    Ok(Router::new()
+        .route("/ready", get(ready))
+        .route("/{slug}", get(follow))
+        .with_state(Arc::new(redirect)))
+}
 
-    async fn serve(self) -> Result<()> {
-        listen(Self::PORT, self.router()).await
-    }
+async fn follow(
+    State(redirect): State<Arc<Redirect>>,
+    Path(slug): Path<String>,
+) -> Result<Location, StatusCode> {
+    let target = redirect.target(&slug).await?;
+    redirect.queue(&slug).await?;
+    Ok(Location::temporary(&target))
 }
 ```
 
-The [handler](examples/links/src/redirect.rs) looks up a URL, caches it and
-publishes a click. Its pod receives the database reader, cache and publisher
-credentials. The [analytics worker](examples/links/src/analytics.rs) gets
-the consumer credential and a different database role.
+Each field is a typed binding: Spelter grants it when it deploys and
+connects it in the pod. The handler is a plain `async fn`. Spelter listens,
+answers the readiness probe and drains requests when the pod stops. The
+[analytics worker](examples/links/src/analytics.rs) gets the consumer
+credential and a different database role.
 
-The [gateway](examples/links/src/gateway.rs) only needs two addresses.
-Each server supplies its own name, port and readiness check.
+The [gateway](examples/links/src/gateway.rs) only needs two addresses. Each
+comes from the server's declaration, so a name and a port are stated once.
 
 ```rust
 #[derive(Bindings)]
 pub struct Gateway {
-    redirects: Service<Redirect>,
-    management: Service<Management>,
+    redirects: Service<RedirectService>,
+    management: Service<ManagementService>,
 }
 ```
 
 You can trace each dependency to its Rust field before starting a cluster.
 
-[The application](examples/links/src/lib.rs) chooses which services to run
-and how to order migrations. Its entire [`main`](examples/links/src/main.rs), which
-deploys the stack and runs in every pod, is
+[The application](examples/links/src/lib.rs) adds each workload to a
+namespace. Its whole [`main`](examples/links/src/main.rs), which deploys
+the stack and runs in every pod, is
 
 ```rust
 use spelter::{App, Stack};
@@ -123,8 +137,9 @@ cargo spelter dev --port 0
 ```
 
 Open the printed address. The [starter](crates/cargo-spelter/templates/kubernetes.rs)
-puts the Axum handler, its typed ConfigMap binding and its deployment in
-`src/main.rs`. Edit the greeting and save. Stop with Ctrl-C.
+puts the Axum handler, its typed ConfigMap binding, its Deployment and the
+one `main` that deploys it and runs in its pod in `src/main.rs`. Edit the
+greeting and save. Stop with Ctrl-C.
 
 For the full Links application, run these commands from the repository root.
 

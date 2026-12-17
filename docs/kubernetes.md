@@ -27,8 +27,8 @@ To check the whole build without a cluster, run
 `cargo spelter document --closed --stage preview` in the new project.
 Look for the image reference ending in `@sha256:…`. A manual
 `cargo build --target x86_64-unknown-linux-musl` keeps the deployment
-client enabled and can require a C cross-compiler. Spelter selects the
-runtime features and linker for you.
+client in and can require a C cross-compiler. Spelter sets the runtime
+flag and links with `rust-lld`, the linker bundled with Rust, for you.
 
 The starter uses the SDK checkout that built the launcher when available.
 Pass `--sdk /path/to/spelter` for another checkout or `--sdk bundled` to
@@ -120,58 +120,111 @@ its trust settings. A kubeconfig context name alone cannot authorize a move.
 
 ## Declare a workload
 
-One `main` deploys the stack and runs in every pod. The image build sets
-`--cfg spelter_function`, which leaves the Kubernetes client, image tools
-and cluster credentials out of the pod's binary. The provider tells each
-pod which workload it is through `SPELTER_FUNCTION`, and the program finds
-that workload's code the way it declared it.
+A workload is a `Deployment`, a `Job` or a `CronJob`, built from a handler
+or from an image. A handler is a plain `async fn` whose argument is what
+the workload is given: a struct of bindings, each field one capability.
+Declare a workload as a type when something else must name it, and add
+it to a namespace.
 
 ```rust
-use spelter::{Outputs, Result, Scope, outputs};
-use spelter_kubernetes::{Deployment, Namespace};
+use axum::{Router, routing::get};
+use spelter::prelude::*;
+use spelter_kubernetes::{Deployment, Job, Namespace, Service};
+
+declare! {
+    pub Api: Deployment<Store> = Deployment::new("api").serve(serve).replicas(2);
+    pub Migrate: Job<Store> = Job::new("migrate").run(migrate).runs_first();
+    pub Postgres: Deployment = Deployment::new("postgres").image(POSTGRES).port(5432);
+}
+
+#[derive(Bindings)]
+pub struct Store {
+    database: Service<Postgres>,
+}
+
+async fn serve(store: Store) -> Result<Router> {
+    let address = store.database.address().to_owned();
+    Ok(Router::new().route("/", get(async move || address)))
+}
+
+async fn migrate(store: Store) -> Result<()> {
+    println!("migrating {}", store.database.address());
+    Ok(())
+}
 
 async fn stack(cx: Scope) -> Result<Outputs> {
-    let ns = Namespace::existing(&cx, "shared");
-    let web = ns.deploy(
-        Deployment::new("web", "registry.example.org/team/web:1")
-            .port(8080)
-            .readiness("/ready")
-            .replicas(2)
-            .cpu_millis(250)
-            .memory_mib(128),
-    )?;
-    Ok(outputs! { service: web.name(), port: web.port() })
+    let ns = Namespace::stage(&cx)?;
+    ns.add(Postgres)?;
+    ns.add(Migrate)?;
+    let api = ns.add(Api)?;
+    Ok(outputs! { service: api.name(), port: api.port() })
 }
 ```
 
-The illustrative tag works for a regular plan. Use an actual
-`repository@sha256:…` digest for a [saved approval](approvals.md).
+- `.serve(handler)` serves HTTP. The handler returns its routes. Spelter
+  listens on port 8080 unless `.port(n)` says otherwise, answers the
+  readiness probe at `/ready` unless the routes answer it themselves, and
+  finishes the requests in flight when the pod is asked to stop. Use
+  `.readiness(path)` for another path.
+- `.run(handler)` runs a process that is not HTTP. A Deployment without a
+  port is ready once what it is given has connected and its own code has
+  started. The process owns its lifecycle: select on
+  `spelter_kubernetes::shutdown()` to stop cleanly on SIGTERM.
+- `.image(reference)` runs a container image built elsewhere. Only such a
+  workload has `command`, `args`, `run_as`, `writable_root`, `secret`,
+  `secret_key` and `config_key`, since a handler's command is this program.
+  A workload with neither a handler nor an image does not compile.
+- `Job::runs_first()` makes every other workload in the namespace that
+  runs this program wait until the Job has completed, as services wait
+  for their migration. `.after(&deployed)` orders one workload after
+  another.
+
+A workload's ID is its Kubernetes name. Its ServiceAccount, its Role and
+RoleBinding when it reads ConfigMaps through the API, and its Service when
+it has a port, go with it, with IDs below it such as `api/Service`. They
+follow its removal policy, protection, provider and renames.
+
+One `main` deploys the stack and runs in every pod.
+
+```rust
+fn main() -> App {
+    Stack::new("links").program(links::stack)
+}
+```
+
+The image build sets `--cfg spelter_function`, which leaves the Kubernetes
+client, image tools and cluster credentials out of the pod's binary. The
+provider tells each pod which workload it is through `SPELTER_FUNCTION`,
+and the program finds that workload's handler the way it declared it, so
+the pod's code and its declaration cannot disagree. The program also runs
+when a pod starts, and when kubelet asks a process whether it is ready.
+Keep its body declarative: read files and call services inside handlers.
+
+An image reference in the illustrative form works for a regular plan. Use
+an actual `repository@sha256:…` digest for a [saved approval](approvals.md).
 `Namespace::existing` borrows an existing namespace. `Namespace::stage`
 derives a dedicated name from the stack and stage. `Namespace::dedicated`
 takes a name directly. **Deleting a dedicated namespace also deletes
 objects added by others.** Never use it for a shared namespace.
 
-A typed workload gets its own ServiceAccount. The pod runs as non-root
-with a read-only root filesystem, a default seccomp profile, no added
+Every workload gets its own ServiceAccount. The pod runs as non-root with
+a read-only root filesystem, a default seccomp profile, no added
 capabilities and no API token. `read_config_map("settings")` opts into API
 access and generates a Role and RoleBinding limited to named ConfigMaps.
 Prefer a mounted `config_key!` field for simple configuration. It needs no
-API token. `.port(8080)` declares a ClusterIP Service and a TCP check.
-`.readiness("/ready")` switches the check to HTTP. `ns.ingress(...)` adds
-an explicit route through an existing ingress controller.
+API token. A port declares a ClusterIP Service. An image's port is checked
+with TCP unless `.readiness(path)` names an HTTP path. `ns.ingress(...)`
+adds an explicit route through an existing ingress controller.
 
 ### Application clients
 
-- A Rust server implements [`Server`](../crates/spelter-kubernetes/src/process.rs)
-  and supplies `SERVICE`, `PORT` and an optional HTTP `READINESS` path.
-  Deploy it with `ns.deploy(image.deployment::<Api>())?`. Put a
-  `Service<Api>` field on each caller. Spelter connects it to the private
-  address and keeps the server's own bindings on the server. Declarations
-  may come in any order. See the [Links gateway](../examples/links/src/gateway.rs).
-- For a third-party image, `service!(pub Api, "api", 8080)` declares a client type. Deploy the
-  Service in the same namespace. Use
-  `Deployment::service::<Api>(image)` to share the name and port, or
-  `ns.existing_service("api", 8080)?` to borrow it.
+- A Deployment that others call is declared as a type. A caller binds
+  `Service<Api>`, which reads the name and port from the declaration, so
+  each is stated once. The caller receives the private address and none
+  of the server's own bindings. Declarations may come in any order. See
+  the [Links gateway](../examples/links/src/gateway.rs).
+- `service!(pub Api, "api", 8080)` declares a client of a Service that
+  another owner manages. Borrow it with `ns.existing_service("api", 8080)?`.
 - `config_key!(Greeting, "settings", "message")` reads a public ConfigMap
   key. Changes to a managed ConfigMap update the pod template and roll the
   consumer. Borrow a ConfigMap that another owner manages with
@@ -185,11 +238,10 @@ an explicit route through an existing ingress controller.
   a Secret that a long-running workload reads rolls the workload on the
   next deploy. Kubernetes keeps no version of a Secret's data alone, so a
   write that changes only its labels or annotations rolls it too.
-- Derive `Bindings` on the workload. To turn several fields into one
-  ready client, implement `Connector` and use `Connected<T>`. See the
-  [database roles](../examples/links/src/database.rs) and
-  [Redis identities](../examples/links/src/storage.rs).
-- Third-party images can receive `.secret::<Token>("API_TOKEN")` or use
+- To turn several fields into one ready client, implement `Connector` and
+  use `Connected<T>`. See the [database roles](../examples/links/src/database.rs)
+  and [Redis identities](../examples/links/src/storage.rs).
+- An image can receive `.secret::<Token>("API_TOKEN")` or
   `.secret_key("API_TOKEN", "api-token", "token")`. Treat `.env`, command
   text, ConfigMaps, Helm values and arbitrary manifests as public.
 
@@ -198,62 +250,43 @@ Spelter cannot prevent that container, another privileged process or an
 administrator from reading or disclosing it. The API permission to get
 Secret metadata is also powerful. Scope provider credentials accordingly.
 
-### One Rust image, multiple processes
+### The image
 
-`RustImage::new("links").linker("rust-lld").build(&cx)?` declares one
-lazy build. Inspecting the graph does not compile the Linux binary.
-Planning finds the binary's Cargo package, builds only that package with
-its runtime features and records the executable digest. If several
-packages declare the same binary name, select one with `.package("name")`.
+Every handler runs in an image of this program. Inspecting the graph does
+not compile it. Planning finds the running binary's Cargo package, builds
+only that package for Linux musl with the runtime flag, links it with
+`rust-lld` and records the executable digest. Workloads that share an
+image share one build and one delivery. Give a workload another with
+`.build(RustImage::new()...)`: `.release()` for an optimized build,
+`.feature("name")` and `.no_default_features()` for features,
+`.linker(...)` and `.c_compiler(...)` for a dependency that compiles C,
+such as ring, and `.binary("other")` for another binary of the workspace
+whose `main` declares the same workloads. Two declarations of one image
+must agree on the build, including features and architecture.
 
 The provider constructs a deterministic single-binary OCI image. Kind
-needs no Dockerfile, shell build script or registry. Links uses the
-linker bundled with Rust. Omit `.linker(...)` to use Cargo's configured
-linker. Use `.no_default_features()` and `.feature("name")` to customize
-features and `.release()` for an optimized build. Architecture selection
-supports amd64 and arm64 with the corresponding Rust target and linker.
-The automated checks exercise amd64.
+needs no Dockerfile, shell build script or registry. Architecture
+selection supports amd64 and arm64 with the corresponding Rust target and
+linker. The automated checks exercise amd64.
 
 The image contains the binary, Mozilla's root certificates at
 `/etc/ssl/certs/ca-certificates.crt` as pinned by `Cargo.lock`, an
 `/etc/passwd` for UID 65532 and nothing else: no OS packages or shell.
 Add a private CA with `.ca_certificates("ca.pem")`. Every workload mounts
-an empty `/tmp`, and the root filesystem stays read-only. A dependency
-that compiles C, such as ring, needs a C compiler for the musl target.
-Select one with `.c_compiler(...)`.
-The provider verifies the executable before packing it. Because releases
-and stages can share the same bytes, image deliveries default to retention.
+an empty `/tmp`, and the root filesystem stays read-only.
+Planning checks that the built executable is static, targets the nodes
+and carries no deployer: a project whose cargo config keeps the runtime
+flag from the compiler is refused with the reason. Because releases and
+stages can share the same bytes, image deliveries default to retention.
 Replacing an image keeps the old digest. Stage teardown lists the delivery
 as `forget` and issues no image delete. The node or registry controls
 garbage collection. A scope with `RemovalPolicy::Protect` still blocks
 replacement and teardown.
 
-A `Server` is also a [`Process`](../crates/spelter-kubernetes/src/process.rs).
-Implement `Process` directly for jobs and background workers. Use
-`Process::configure` for defaults such as a single-writer rollout.
-`image.deployment::<Api>()`, `image.job::<Migration>()` and
-`image.cron_job::<Cleanup>("0 3 * * *")` run that type's code in the pod.
-Use `.after(&migration)` when startup must wait
-for a Job to complete. A changed Job template gets a new physical name.
-Write migrations so retries are safe.
-
 An edit that changes the Links executable changes one image digest. Every
-consumer then gets the new image, including a new migration Job. To
-release processes independently, declare different Cargo binaries and
-call `RustImage::new` for each. Two declarations of a single image ID
-must agree on the build, including features and architecture.
-
-For long-running HTTP services, pass `spelter_kubernetes::shutdown()` to
-Axum's `with_graceful_shutdown`. This lets a container running as PID 1
-drain requests on SIGTERM during rollout or deletion. The
-[starter](../crates/cargo-spelter/templates/kubernetes.rs) shows the whole
-service in one file.
-
-The program that declares a workload is the program its pod runs, so the
-pod's code and its declaration cannot disagree. Planning checks that the
-built executable is static, targets the nodes and carries no deployer: a
-project whose cargo config keeps the runtime flag from the compiler is
-refused with the reason. `.args(...)` passes arguments to the container.
+workload that runs it then gets the new image, including a new migration
+Job. A changed Job template gets a new physical name. Write migrations so
+retries are safe.
 
 ## Objects, custom resources and charts
 
@@ -326,7 +359,7 @@ to hand over a Deployment whose selector changes.
 
 ### Workload logs
 
-Use `cargo spelter logs --stage NAME -r redirect/Workload --since 10m`
+Use `cargo spelter logs --stage NAME -r redirect --since 10m`
 to read a deployed Links service. Add `--tail` to follow its current pods.
 The reader follows controller UIDs through ReplicaSets and Jobs. It selects
 the declared containers and checks each pod UID before opening the stream.

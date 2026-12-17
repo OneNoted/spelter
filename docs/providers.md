@@ -293,9 +293,10 @@ Implement [`Bindings<H>`](../crates/spelter/src/binding.rs) for a capability.
 The derive also builds a recursive `BindingContract`. At startup, Spelter
 checks for missing or unexpected fields in derived groups and tuples
 before opening any clients. A manual group can implement its own check.
-Hosts can compare `Bindings::CONTRACT` with a compiled artifact as the
-[Kubernetes dispatcher](../crates/spelter-kubernetes/src/process.rs) does.
-Use only public metadata in the contract.
+A host that runs a separately compiled artifact can compare
+`Bindings::CONTRACT` with it. Use only public metadata in the contract. A
+host whose artifact is the same program, as Lambda's and Kubernetes' are,
+needs no such comparison.
 
 If your provider compiles an application binary, discover the
 [`CargoWorkspace`](../crates/spelter/src/workspace.rs) in the application

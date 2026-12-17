@@ -456,7 +456,7 @@ destination and ownership of each source before it reads any log lines.
 
 ```sh
 cargo spelter logs --stage demo -r Api --since 30m --limit 20 --json
-cargo spelter logs --stage demo --resource '*/Workload' --tail
+cargo spelter logs --stage demo --resource 'redirect' --tail
 ```
 
 History returns the latest 100 lines by default, ordered by time across

@@ -2,17 +2,18 @@
 
 A URL shortener with an authenticated editor, public redirects and an
 asynchronous click counter. The application and its infrastructure share
-one Rust crate. Start at [`stack`](src/lib.rs) for deployment order or
-[`Redirect`](src/redirect.rs) for a request from beginning to end.
-The [runtime dispatcher](src/main.rs) lists all six processes. Planning
-checks that the compiled binary contains the process names, ports and
-nested binding declarations used in the stack.
+one Rust crate. Start at [`stack`](src/lib.rs) for what runs where, or
+[`Redirect`](src/redirect.rs) for a request from beginning to end. Each
+workload is declared beside its handler, a plain `async fn` of what it is
+given. The one [`main`](src/main.rs) deploys the stack and, built into the
+image, runs in every pod: the provider tells a pod which workload it is,
+and the program finds that workload's handler the way it declared it.
 
-All six processes ship in one image. Changing the compiled gateway
-therefore updates the other workloads and runs a new migration Job.
-[The migration](src/database.rs) can run repeatedly. Split processes into
-[separate binaries](../../docs/kubernetes.md#one-rust-image-multiple-processes)
-when they need independent releases.
+All six workloads that run Rust ship in one image. Changing the compiled
+gateway therefore updates the others and runs a new migration Job, which
+the services wait for. [The migration](src/database.rs) can run
+repeatedly. Give a workload [another binary](../../docs/kubernetes.md#the-image)
+when it needs independent releases.
 
 ## Run it
 
@@ -21,7 +22,7 @@ Install the [Cargo command](../../README.md#try-it) and the
 From this directory, inspect the application and run an HTTP test.
 
 ```sh
-cargo spelter explain redirect/Workload
+cargo spelter explain redirect
 cargo spelter explain management/Service --field name
 cargo spelter dev -- python3 ../../scripts/test_links.py
 ```
@@ -70,8 +71,9 @@ Ctrl-C. To explore the resource graph without starting a cluster, run
 
 ## What the types do
 
-The gateway asks for `Service<Redirect>` and `Service<Management>`.
-Each binding supplies the address defined by that Rust server. The gateway
+The gateway asks for `Service<RedirectService>` and
+`Service<ManagementService>`. Each binding reads the name and port from
+that server's declaration, so neither is stated twice. The gateway
 receives no database, Redis or editor credentials. Open `src/redirect.rs`
 to see what the receiving service actually uses.
 
@@ -80,7 +82,7 @@ to see what the receiving service actually uses.
 pub struct Redirect {
     database: Database<Reader>,
     cache: Cache,
-    events: ClickSender,
+    clicks: ClickSender,
 }
 ```
 
@@ -90,7 +92,7 @@ The same struct becomes the handler's state after Spelter connects the
 clients at runtime. The [database](src/database.rs) and [Redis](src/storage.rs)
 modules implement the connectors and declare the backing services.
 
-| Process | Credentials it receives |
+| Workload | Credentials it receives |
 | --- | --- |
 | Gateway | None. It receives two service addresses. |
 | Management | Writer and editor token |

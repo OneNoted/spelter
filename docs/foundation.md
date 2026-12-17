@@ -213,8 +213,7 @@ trait when there is more than one way to provide it.
 ### One shape on every host
 
 **This is the target. It was set on 2026-12-17 after a review found three
-authoring models.** Lambda and Workers are on it. Kubernetes is not there
-yet; the table at the end says what each still does differently.
+authoring models.** Lambda, Workers and Kubernetes are on it; the table at the end says what each still does differently.
 
 A program is written the same way whatever runs it. The reference is
 Alchemy, where every runtime is an ID, props, and a constructor that binds
@@ -268,7 +267,7 @@ provider and local mode, and its renames.
 ```rust
 cx.add(Worker::new("Api").handler(fetch).handler(consume));
 cx.add(lambda::Function::new("Consume").handler(work));
-ns.add(Deployment::new("redirect").port(8080).run(serve));
+ns.add(Deployment::new("redirect").serve(serve));
 ```
 
 **5. One `main`, and no `cfg`.**
@@ -318,11 +317,11 @@ What each host still does differently, as of 2026-12-17:
 | | Lambda | Workers | Kubernetes |
 | --- | --- | --- | --- |
 | Resources are created by the provider | Yes | Yes. KV namespaces, queues, R2 buckets, D1 databases and Vectorize indexes through the REST API, owned by their generated name and by state; AI Search instances and Secrets Store secrets are looked up | Yes |
-| A field is one `impl Bindings<Host>` | Yes | Yes. Named after the declaration it reaches | Yes, through four macros |
-| Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | Yes. `.handler(f)`, at most one per type of event and at least one, checked by the compiler; a handler per queue it consumes | No. A trait with consts on the struct |
+| A field is one `impl Bindings<Host>` | Yes | Yes. Named after the declaration it reaches | Yes. `Service<T>` names a declared Deployment; keys and configuration use three macros |
+| Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | Yes. `.handler(f)`, at most one per type of event and at least one, checked by the compiler; a handler per queue it consumes | Yes. `.serve(f)` for HTTP or `.run(f)` for a process is the only way to attach one |
 | The event type chooses the trigger | Yes, through `lambda::Trigger`. A function invoked with JSON names its reply as a third type parameter | Yes, through `worker::Trigger`: a request, `queues::Batch<Q>` (which declares `Q`'s consumer beside the Worker), or `cron::Tick` | Not applicable |
-| The four rules for a host that runs code | Yes | Yes. Domains and queue consumers are companions; a consumer's grant sits under `@trigger`; the module settles types as the deployer does; one handler per type of event | Not yet |
-| One `main`, no `cfg` | Yes | Yes. The binary itself is built for WebAssembly; one module serves every Worker of the stack | No. A `deploy` feature, two `main`s or `spelter.rs`, and `dispatch!` |
+| The four rules for a host that runs code | Yes | Yes. Domains and queue consumers are companions; a consumer's grant sits under `@trigger`; the module settles types as the deployer does; one handler per type of event | Yes |
+| One `main`, no `cfg` | Yes | Yes. The binary itself is built for WebAssembly; one module serves every Worker of the stack | Yes |
 
 ### Who owns what
 

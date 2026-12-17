@@ -22,11 +22,13 @@ spelter::declare! {
     pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").serve(serve);
 }
 
+/// What the service is given: a database login that may only read, the
+/// cache, and the right to queue clicks. Nothing else reaches its pod.
 #[derive(Bindings)]
 pub struct Redirect {
     database: Database<Reader>,
     cache: Cache,
-    events: ClickSender,
+    clicks: ClickSender,
 }
 
 async fn serve(redirect: Redirect) -> Result<Router> {
@@ -36,46 +38,57 @@ async fn serve(redirect: Redirect) -> Result<Router> {
         .with_state(Arc::new(redirect)))
 }
 
-async fn ready(State(state): State<Arc<Redirect>>) -> StatusCode {
-    if state.database.is_closed() {
+async fn follow(
+    State(redirect): State<Arc<Redirect>>,
+    Path(slug): Path<String>,
+) -> Result<Location, StatusCode> {
+    let target = redirect.target(&slug).await?;
+    redirect.queue(&slug).await?;
+    Ok(Location::temporary(&target))
+}
+
+async fn ready(State(redirect): State<Arc<Redirect>>) -> StatusCode {
+    if redirect.database.is_closed() {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
     }
 }
 
-async fn follow(
-    State(directory): State<Arc<Redirect>>,
-    Path(slug): Path<String>,
-) -> Result<Location, StatusCode> {
-    let key = format!("link:{slug}");
-    let mut cache = directory.cache.clone();
-    let target = match cache.get::<_, Option<String>>(&key).await {
-        Ok(Some(target)) => {
+impl Redirect {
+    /// Where `slug` leads: from the cache, otherwise from the database,
+    /// which the cache then keeps for five minutes.
+    async fn target(&self, slug: &str) -> Result<String, StatusCode> {
+        let key = format!("link:{slug}");
+        let mut cache = self.cache.clone();
+        if let Ok(Some(target)) = cache.get::<_, Option<String>>(&key).await {
             println!("cache hit");
-            target
+            return Ok(target);
         }
-        _ => {
-            let row = directory
-                .database
-                .query_opt("SELECT target FROM links WHERE slug = $1", &[&slug])
-                .await
-                .map_err(unavailable)?
-                .ok_or(StatusCode::NOT_FOUND)?;
-            let target: String = row.get(0);
-            let _: redis::RedisResult<()> = cache.set_ex(&key, &target, 300).await;
-            println!("cache miss");
-            target
-        }
-    };
-    let event: String = redis::cmd("XADD")
-        .arg("clicks")
-        .arg("*")
-        .arg("slug")
-        .arg(&slug)
-        .query_async(&mut directory.events.clone())
-        .await
-        .map_err(unavailable)?;
-    println!("click queued {event}");
-    Ok(Location::temporary(&target))
+        let row = self
+            .database
+            .query_opt("SELECT target FROM links WHERE slug = $1", &[&slug])
+            .await
+            .map_err(unavailable)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let target: String = row.get(0);
+        let _: redis::RedisResult<()> = cache.set_ex(&key, &target, 300).await;
+        println!("cache miss");
+        Ok(target)
+    }
+
+    /// Queue a click on `slug` for analytics. A click that cannot be
+    /// queued fails the redirect, so no visit goes uncounted.
+    async fn queue(&self, slug: &str) -> Result<(), StatusCode> {
+        let event: String = redis::cmd("XADD")
+            .arg("clicks")
+            .arg("*")
+            .arg("slug")
+            .arg(slug)
+            .query_async(&mut self.clicks.clone())
+            .await
+            .map_err(unavailable)?;
+        println!("click queued {event}");
+        Ok(())
+    }
 }

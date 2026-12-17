@@ -106,11 +106,11 @@ from 1.586 to 1.862 seconds. Debug information was off and incremental
 compilation was on. These times exclude the first build, cluster setup,
 rollout and Lean checks. A remote cluster will have different latency.
 
-The [runtime binary](../examples/links/src/main.rs)
-owns the dispatcher, so the stack binary avoids compiling its entry points.
-Links also selects `rust-lld` for the musl target. While building the new
-image, the planner checks the previous digest on the cluster. A subsequent
-plan checks the cluster again.
+These were measured before Links had one `main`. The image is now the same
+program built with `--cfg spelter_function`, so an edit to the stack
+program rebuilds the image too. The image links with `rust-lld` for the
+musl target. While building the new image, the planner checks the
+previous digest on the cluster. A subsequent plan checks the cluster again.
 
 ### Packaging Lambda functions
 
