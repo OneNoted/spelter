@@ -53,11 +53,11 @@ def intent (s : Saved) (d : Request) : Option Saved := do
   let retry := interrupted s
   let resumeHere := retry && same
   let replacing := if retry then !same else d.mode == .replace
-  if replacing && (s.protect || d.protect) then return ← none
-  if replacing && same && (!d.first || s.retain || d.retain) then return ← none
+  if replacing && (s.protect || d.protect) then failure
+  if replacing && same && (!d.first || s.retain || d.retain) then failure
   if resumeHere && (s.retain || d.retain) &&
-      s.old.any (fun a => a.first && a.name.address == s.current.address) then return ← none
-  if !retry && !replacing && !same then return ← none
+      s.old.any (fun a => a.first && a.name.address == s.current.address) then failure
+  if !retry && !replacing && !same then failure
   let restored := s.old.find? (fun o => o.name.address == d.target.address)
   let x := if replacing then (restored.map Old.name).getD d.target else s.current
   let old := s.old.filter (·.name != x) ++
@@ -78,8 +78,8 @@ def recover (w : World) (p : Program) : Option (List Event) := do
     let found := w.cloud.find? (·.name.address == d.target.address)
     -- Intended refusal for released names. A foreign object is a separate
     -- adoption case. A reappearing drift target invalidates recreation.
-    if found.any (·.kind == .released) then return ← none
-    if found.any (·.kind == .foreign) && d.mode != .adopt then return ← none
+    if found.any (·.kind == .released) then failure
+    if found.any (·.kind == .foreign) && d.mode != .adopt then failure
     match r with
     | none =>
       let s : Saved := ⟨d.id,d.revision,.create,d.target,[],d.retain,d.protect⟩
@@ -89,7 +89,7 @@ def recover (w : World) (p : Program) : Option (List Event) := do
           s.current.address == d.target.address && found.isSome then
         let live := {s with retain := d.retain, protect := d.protect}
         return (if s == live then [] else [.save (some live)]) ++ (drain live live.old).2
-      if d.mode == .recreate && !interrupted s && found.isSome then return ← none
+      if d.mode == .recreate && !interrupted s && found.isSome then failure
       let moved := if s.id == d.id then s else {s with id := d.id, status := reconcile s.status}
       let next ← intent moved d
       return (if moved == s then [] else [.save (some moved)]) ++
@@ -149,7 +149,7 @@ def restart (w : World) : World := { w with deleted := none }
 def completes (w : World) (p : Program) (v : World) : Bool :=
   match recover w p with
   | none => false
-  | some es => accepted w es && run w es == v
+  | some es => admissible w es && run w es == v
 
 def cuts (p : Program) (v w : World) : List Event → Bool
   | [] => completes (restart w) p v
@@ -160,7 +160,7 @@ def converges (w : World) (p : Program) : Bool :=
   | none => false
   | some es =>
     let v := run w es
-    accepted w es && settled v p && cuts p v w es
+    admissible w es && settled v p && cuts p v w es
 
 set_option maxRecDepth 8000 in
 set_option maxHeartbeats 4000000 in
@@ -191,15 +191,15 @@ theorem recoveryConverges (a : Action) (r b : Bool) (n : Nat) :
   split at h
   · contradiction
   · rename_i es plan
-    simp only [Bool.and_eq_true] at h
+    simp only [admissible, Bool.and_eq_true] at h
     have again := cutAt h.2 n
     unfold completes at again
     split at again
     · contradiction
     · rename_i retry resumed
       obtain ⟨ok,eq⟩ := Bool.and_eq_true_iff.mp again
-      exact ⟨es,retry,_,plan,acceptedPath h.1.1,h.1.2,resumed,
-        (eq_of_beq eq) ▸ acceptedPath ok⟩
+      exact ⟨es,retry,_,plan,acceptedPath h.1.1.1,h.1.2,resumed,
+        (eq_of_beq eq) ▸ (acceptedPath (Bool.and_eq_true_iff.mp ok).1)⟩
 
 def prefixes (w : World) (f : World → Bool) : List Event → Bool
   | [] => f w
@@ -260,6 +260,13 @@ def forgotten := run (initial .forget true false) [.release original none]
 #guard !present (perform forgotten (.apply shared)).cloud original
 def crashed := run (initial .reuse false false) ((replacement .sameAddress false).2.take 1)
 def retryKeeping : Program := some ⟨.replace,0,1,shared,true,true,false⟩
+-- Before the resumed-target guard, a retry saved retention, dropped
+-- the previous generation without deleting it, then applied the successor.
+def unsafeRetry : List Event :=
+  let s : Saved := ⟨0,1,.replace,shared,[⟨original,true⟩],true,false⟩
+  [.save (some s), .release original (some (dropOld s original)), .apply shared]
+#guard !present (run crashed unsafeRetry).cloud original
+#guard !admissible crashed unsafeRetry
 #guard (recover crashed retryKeeping).isNone
 #guard (recover crashed (program .reuse false false)).isSome
 #guard (recover forgotten (program .create false false)).isNone
@@ -270,16 +277,16 @@ inductive Edit where
 
 def edited (o : Order) (e : Edit) (retain protect : Bool) : Program :=
   let fixed := o == .sameAddress
-  let target := if fixed then shared else match e with
-    | .stay => successor
-    | .rollback => original
-    | _ => ⟨2,2⟩
+  -- Each plan proposes a fresh token. Only target selection can bring an
+  -- old token back. A rollback asks for the original inputs and address.
+  let rev := match e with | .stay => 1 | .rollback => 0 | _ => 2
+  let address := if fixed then 0 else rev
   if e == .remove then none else
-    some ⟨.replace,0,2,target,o != .createFirst,retain,protect⟩
+    some ⟨.replace,0,rev,⟨address,2⟩,o != .createFirst,retain,protect⟩
 
 def retrySafe (p : Program) (w : World) : Bool :=
   let u := restart w
-  accepted u ((recover u p).getD [])
+  admissible u ((recover u p).getD [])
 
 set_option maxHeartbeats 8000000 in
 set_option maxRecDepth 8000 in
@@ -321,10 +328,11 @@ theorem editedRetries (o : Order) (r : Bool) (e : Edit) (keep lock : Bool) (n m 
     · contradiction
     · rename_i es eq
       simp only [eq, Option.getD_some]
-      exact (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp h).1).1
+      simp only [admissible, Bool.and_eq_true] at h
+      exact h.1.1.1
   have second := eachPrefix (edits o r e keep lock) n
   exact combine (acceptedPath (acceptedTake first n))
-    (.crash (acceptedPath (acceptedTake second m)))
+    (.crash (acceptedPath (acceptedTake (Bool.and_eq_true_iff.mp second).1 m)))
 
 theorem initialSound (a : Action) (r b : Bool) : Sound (initial a r b) := by
   cases a <;> constructor <;>

@@ -114,12 +114,41 @@ def writing (r : Option Saved) (x : Target) : Prop :=
   ∃ s, r = some s ∧ s.current = x ∧ s.status ≠ .delete ∧ s.status ≠ .live ∧
     ∀ a ∈ s.old, a.first = false
 
+-- Every intent either keeps the generation or moves it to the back of
+-- cleanup, canceling a debt if the new target was previously retired.
+def switching (prior : Option Saved) (s : Saved) : Prop :=
+  match prior with
+  | none => s.status = .create ∧ s.old = []
+  | some r =>
+    if s.current = r.current then s.old = r.old
+    else (s.status = .replace ∨ s.status = .create) ∧ r.protect = false ∧
+      ∃ first : Bool, s.old = r.old.filter (·.name != s.current) ++ [⟨r.current, first⟩]
+
+private theorem carried {r s} (move : switching r s) (x : Target) (h : x ∈ names r) :
+    x ∈ names (some s) := by
+  cases r with
+  | none => contradiction
+  | some r =>
+    simp only [switching] at move
+    split at move
+    · rename_i eq; simpa only [names,eq,move] using h
+    · obtain ⟨_,_,first,e⟩ := move
+      simp only [names,List.mem_cons] at h ⊢
+      by_cases eq : x = s.current
+      · exact .inl eq
+      · right
+        rw [e, List.map_append,List.mem_append]
+        rcases h with cur | old
+        · exact .inr (by simp [cur])
+        · obtain ⟨a,m,rfl⟩ := List.mem_map.mp old
+          exact .inl (List.mem_map.mpr ⟨a,List.mem_filter.mpr ⟨m,bne_iff_ne.mpr eq⟩,rfl⟩)
+
 -- The event language overapproximates scheduling and policy-only writes.
 -- The planner below generates actual ordered lists for each action.
 def allows (w : World) : Event → Prop
   | .save next =>
     ((∃ s, next = some s ∧ reserve w.cloud s ∧
-        (∀ x ∈ names w.row, x ∈ names next) ∧
+        switching w.row s ∧
         (∀ prev ∈ w.row, prev.protect = true → s.current = prev.current ∧ s.status ≠ .delete ∧
           (s.protect = true ∨ s.status = .live))) ∨
      (∃ x, w.deleted = some x ∧ remove w.row x next))
@@ -190,7 +219,7 @@ private theorem preserved {w e} (h : Sound w) (a : allows w e) : Sound (perform 
   cases e with
   | save n =>
     rcases a with ⟨s, rfl, ⟨clear, slots⟩, sub, _⟩ | ⟨x, d, rm⟩
-    · exact ⟨fun y p => sub y (h.named y p), fun x hx y hy => clear x hx _ hy rfl,
+    · exact ⟨fun y p => carried sub y (h.named y p), fun x hx y hy => clear x hx _ hy rfl,
         slots, by simp [perform]⟩
     · exact ⟨fun y p => (removed rm y).mpr ⟨h.named y p, fun eq => h.receipt y (eq.symm ▸ d) p⟩,
         fun y hy => h.clear y ((removed rm y).mp hy).1, afterRemove h.slots rm, by simp [perform]⟩
@@ -322,6 +351,21 @@ private theorem removePolicy {r x n} (rm : remove r x n) (k : retaining r) (y)
   · exact ⟨_, rfl, t⟩
   · contradiction
 
+private theorem stillRetained {w e x} (a : allows w e) (k : retaining w.row)
+    (nl : ¬liftsRetention e) (mem : x ∈ names (perform w e).row) :
+    retaining (perform w e).row := by
+  cases e with
+  | apply | delete => exact k
+  | save row =>
+    cases row with
+    | none => contradiction
+    | some s =>
+      refine ⟨s,rfl,?_⟩
+      cases z : s.retain
+      · exact False.elim (nl z)
+      · rfl
+  | release => exact removePolicy a.2 k x mem
+
 theorem retainedSurvives {w v es x} (ok : Path w es v) (h : Sound w)
     (k : retaining w.row) (m : holds w x) (no : ∀ e ∈ es, ¬liftsRetention e) :
     holds v x ∨ kept v x := by
@@ -331,15 +375,7 @@ theorem retainedSurvives {w v es x} (ok : Path w es v) (h : Sound w)
     have next := preserved h a
     rcases survives a h k m with live | released
     · apply ih next _ live (fun f mem => no f (by simp [mem]))
-      have mem := next.named x live
-      have nl := no e (by simp)
-      cases e with
-      | apply | delete => exact k
-      | save row =>
-        cases row with
-        | none => contradiction
-        | some s => exact ⟨s,rfl,by cases z : s.retain; exact False.elim (nl z); rfl⟩
-      | release => exact removePolicy a.2 k x mem
+      exact stillRetained a k (no _ (.head _)) (next.named x live)
     · exact .inr (releasedSurvives p next released)
   | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k m no
 
@@ -362,8 +398,8 @@ theorem retiredExit {w v es x} (ok : Path w es v) (old : x ∈ names w.row)
     · cases e with
       | apply | delete => exact False.elim (mem old)
       | save =>
-        rcases a with ⟨_,_,_,sub,_⟩ | ⟨y,d,rm⟩
-        · exact False.elim (mem (sub x old))
+        rcases a with ⟨_,rfl,_,sub,_⟩ | ⟨y,d,rm⟩
+        · exact False.elim (mem (carried sub x old))
         · by_cases eq : x = y
           · exact .inl (eq.symm ▸ d)
           · exact False.elim (mem ((removed rm x).mpr ⟨old,eq⟩))
@@ -433,6 +469,8 @@ instance (r) : Decidable (exclusive r) := by unfold exclusive; infer_instance
 instance (r) : Decidable (layout r) := by unfold layout; infer_instance
 instance (c s) : Decidable (reserve c s) := by unfold reserve; infer_instance
 instance (r x) : Decidable (writing r x) := by unfold writing; infer_instance
+instance (r s) : Decidable (switching r s) := by
+  cases r <;> unfold switching <;> first | infer_instance | split <;> infer_instance
 instance (w e) : Decidable (allows w e) := by cases e <;> unfold allows <;> infer_instance
 
 def accepted (w : World) : List Event → Bool
@@ -445,5 +483,100 @@ theorem acceptedPath {w es} (ok : accepted w es = true) : Path w es (run w es) :
   | cons e es ih =>
     simp only [accepted, Bool.and_eq_true, decide_eq_true_eq] at ok
     exact .more ok.1 (ih ok.2)
+
+-- Observational constraints beyond safety. A retry can repeat a call.
+-- A pending row cannot turn live until apply returns. A delete of a
+-- retired object before confirmation requires the delete-first flag.
+def ordered (r : Option Saved) (applied : Option Target) : List Event → Bool
+  | [] => true
+  | .apply x :: es => ordered r (some x) es
+  | .delete x :: es =>
+    r.any (fun s => s.status == .delete || s.status == .live ||
+      s.old.any (fun a => a.name == x && a.first)) && ordered r none es
+  | .release _ n :: es => ordered n none es
+  | .save n :: es =>
+    (!n.any (fun s => s.status == .live && !r.any (·.status == .live) &&
+        applied != some s.current)) && ordered n none es
+
+def admissible (w : World) (es : List Event) : Bool :=
+  accepted w es && ordered w.row none es
+
+-- This is stronger than testing for the object's presence at the end.
+-- Even a transient overwrite followed by restoration counts as loss.
+def destroys (x : Target) : Event → Prop
+  | .delete y => y.address = x.address
+  | .apply y => y.address = x.address ∧ y.owner ≠ x.owner
+  | _ => False
+
+def guarded (w : World) (x : Target) := kept w x ∨ (retaining w.row ∧ holds w x)
+
+private theorem guardStep {w e x} (ok : allows w e) (h : Sound w)
+    (g : guarded w x) : ¬destroys x e := by
+  cases e with
+  | apply =>
+    obtain ⟨s,eq,rfl,_⟩ := ok
+    have mem : s.current ∈ names w.row := by simp [eq,names]
+    rintro ⟨same,diff⟩
+    rcases g with free | ⟨⟨b,hb,t⟩,m⟩
+    · exact h.clear _ mem x free same
+    · exact diff (congrArg Target.owner ((h.slots b hb).1 t _ mem _ (h.named x m) same))
+  | delete =>
+    rcases g with free | ⟨⟨b,hb,t⟩,_⟩
+    · exact h.clear _ (cleanName ok.1) x free
+    · obtain ⟨⟨a,ha,f,_⟩,_⟩ := ok
+      rw [hb] at ha; cases ha; simp [t] at f
+  | save | release => exact id
+
+theorem noDestruction {w v es x} (p : Path w es v) (h : Sound w) (g : guarded w x)
+    (policy : kept w x ∨ ∀ e ∈ es, ¬liftsRetention e) :
+    ∀ e ∈ es, ¬destroys x e := by
+  induction p with
+  | nil => simp
+  | @more w v es e a p ih =>
+    intro f hf
+    rcases List.mem_cons.mp hf with rfl | later
+    · exact guardStep a h g
+    have next := preserved h a
+    rcases g with k | ⟨t,m⟩
+    · exact ih next (.inl (stays a h k)) (.inl (stays a h k)) f later
+    rcases policy with k | no
+    · exact ih next (.inl (stays a h k)) (.inl (stays a h k)) f later
+    apply ih next _ (.inr (fun y hy => no y (.tail _ hy))) f later
+    rcases survives a h t m with live | released
+    · exact .inr ⟨stillRetained a t (no _ (.head _)) (next.named x live),live⟩
+    · exact .inl released
+  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ g policy
+
+-- A recorded trace starts on lock acquisition. Validate the starting
+-- assumptions too, including the absence of a cached delete receipt.
+def ready (w : World) : Prop :=
+  w.deleted = none ∧ layout w.row ∧
+  (∀ o ∈ w.cloud, o.kind = .managed → o.name ∈ names w.row) ∧
+  (∀ o ∈ w.cloud, o.kind = .released → ∀ x ∈ names w.row, x.address ≠ o.name.address)
+
+instance (w) : Decidable (ready w) := by unfold ready; infer_instance
+
+def checkTrace (w : World) (es : List Event) : Bool := decide (ready w) && admissible w es
+
+theorem traceSound {w es} (ok : checkTrace w es = true) : Sound w ∧ Path w es (run w es) := by
+  simp only [checkTrace, admissible, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨d,l,m,r⟩,a,_⟩ := ok
+  exact ⟨⟨fun _ h => m _ h rfl, fun x hx _ hy => r _ hy rfl x hx, l, by simp [d]⟩, acceptedPath a⟩
+
+-- Prefixes include the instant before anything was saved and the
+-- instant after the last reply. Crash steps emit no durable event.
+theorem splitPath {w v es} (ok : Path w es v) (n : Nat) :
+    ∃ u, Path w (es.take n) u ∧ Path u (es.drop n) v := by
+  induction ok generalizing n with
+  | nil => exact ⟨_, by rw [List.take_nil]; exact .nil _, by rw [List.drop_nil]; exact .nil _⟩
+  | more a p ih =>
+    cases n with
+    | zero => exact ⟨_,.nil _,.more a p⟩
+    | succ n =>
+      obtain ⟨u,b,c⟩ := ih n
+      exact ⟨u,.more a b,c⟩
+  | crash _ ih =>
+    obtain ⟨u,b,c⟩ := ih n
+    exact ⟨u,.crash b,c⟩
 
 end Spelter

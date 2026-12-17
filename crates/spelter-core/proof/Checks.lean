@@ -13,3 +13,7 @@ set_option warningAsError true
 #print axioms Spelter.availability
 #print axioms Spelter.editedRetries
 #print axioms Spelter.initialSound
+#print axioms Spelter.noDestruction
+#print axioms Spelter.traceSound
+#print axioms Spelter.protectedRow
+#print axioms Spelter.splitPath

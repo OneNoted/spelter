@@ -99,7 +99,8 @@ def check_lean(crate, module, expected, *, native=()):
         print(checks.stdout, end="", flush=True)
         checks.check_returncode()
         reports = re.findall(r"'Spelter\.(\w+)' depends on axioms: \[(.*?)\]", checks.stdout)
-        actual = {name for name, _ in reports}
+        independent = re.findall(r"'Spelter\.(\w+)' does not depend on any axioms", checks.stdout)
+        actual = {name for name, _ in reports} | set(independent)
         if actual != expected:
             raise SystemExit(f"Lean reports missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}")
         for name, axioms in reports:
@@ -134,7 +135,7 @@ def proof():
     check_lean("spelter-core", "Recovery", {
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
         "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "availability",
-        "editedRetries", "initialSound",
+        "editedRetries", "initialSound", "noDestruction", "traceSound", "protectedRow", "splitPath",
     }, native=("Lifecycle", "Protocol"))
     check_lean("spelter-engine", "Approval", {
         "exactAuthorization", "authorized", "composition", "noPermissionExpansion", "exactCompletion",

@@ -96,6 +96,8 @@ inductive Transition where
   | forget
   deriving FromJson, ToJson
 
+-- Compare UTF-8 bytes directly as Rust does. This also keeps String
+-- iteration and its dependency on Classical.choice out of the proof.
 def bytes (s : String) := s.toUTF8.data.toList.map UInt8.toNat
 
 def validId (s : String) : Bool :=
@@ -217,11 +219,12 @@ private theorem filtered (xs : List Retired) (k : String) :
     (xs.filter (·.key != k)).map Retired.key = (xs.map Retired.key).filter (· != k) := by
   rw [List.filter_map]; rfl
 
-private theorem started {r : Row} (h : WellFormed r) (s a b c d) :
-    WellFormed (start r s a b c d) := by
+private theorem started {r : Row} (h : WellFormed r) (a : Attempt) (first : Bool) :
+    (a.key :: ((r.retired.filter (·.key != a.key) ++
+      (if r.current.data.key == a.key then [] else [r.current.data.retire first])).map Retired.key)).Nodup := by
   simp only [WellFormed, List.nodup_cons] at h
   have hn := h.2.filter (fun x => x != a.key)
-  simp only [WellFormed, start, List.map_append, filtered, List.nodup_cons, List.nodup_append]
+  simp only [List.map_append, filtered, List.nodup_cons, List.nodup_append]
   split <;> simp_all [Attempt.retire, List.mem_filter]
   · exact hn
   · exact ⟨Ne.symm (by assumption), hn⟩
@@ -236,14 +239,15 @@ theorem wellFormed {row : Option Row} {t : Transition} {next : Row}
     have nd := (List.nodup_cons.mp hr).2
     cases t <;> simp only [step] at ok
     all_goals try split at ok
-    all_goals try exact (by contradiction)
+    all_goals try contradiction
     all_goals simp only [save, Result.saved.injEq] at ok
     all_goals subst next
     all_goals first
       | exact hr
-      | exact started hr .live _ false false _
+      | exact started hr _ _
       | simp only [WellFormed, List.map_map, Function.comp_def] at *; exact hr
-      | rw [WellFormed, filtered, List.nodup_cons]; exact ⟨by rw [List.mem_filter]; exact fun a => (List.nodup_cons.mp hr).1 a.1, nd.filter _⟩
+      | rw [WellFormed, filtered, List.nodup_cons]
+        exact ⟨fun a => (List.nodup_cons.mp hr).1 (List.mem_filter.mp a).1, nd.filter _⟩
       | rename_i e; rw [WellFormed, upgraded e]; exact hr
 
 end Spelter
@@ -252,3 +256,31 @@ end Spelter
 #guard !Spelter.validId "A//b"
 #guard !Spelter.validId "A/"
 #guard !Spelter.validId "Å"
+#guard !Spelter.validId ""
+
+namespace Spelter
+
+def policyWrite : Transition → Bool
+  | .record .. | .confirm .. => true
+  | _ => false
+
+-- Protection in the full row machine, independent of the executor
+-- projection. Even a failed creation cannot change identities on retry.
+theorem protectedRow {r : Row} (lock : r.protect = true) (t : Transition) :
+    match step (some r) t with
+    | .error => True
+    | .absent => False
+    | .saved n => n.current.data.key = r.current.data.key ∧
+        (n.protect = true ∨ policyWrite t = true) := by
+  generalize eq : step (some r) t = result
+  cases t <;> simp only [step] at eq
+  all_goals try split at eq
+  all_goals subst result
+  all_goals simp only [save, start, record, policyWrite, lock, Bool.true_or, true_or, or_true, and_true, and_self]
+  all_goals rename_i guard
+  all_goals simp only [lock, Bool.not_true, Bool.false_or, Bool.false_and, Bool.false_eq_true, Bool.and_eq_true] at guard
+  · exact (eq_of_beq guard.1).symm
+  · exact eq_of_beq guard.1.1.1.2
+  all_goals contradiction
+
+end Spelter
