@@ -56,8 +56,11 @@ pub trait Trigger<R = NoReply>: Sized + Send + 'static {
         Ok(Given::default())
     }
 
-    /// Declare what delivers the event, beside the function and in its
-    /// scope. Most events need nothing.
+    /// Declare what delivers the event, beside the function. What is
+    /// declared here follows the function: its policies, provider, local
+    /// mode and renames (see [`Resource::companions`](spelter::Resource::companions)).
+    /// Name it with the function's ID followed by what it is, as in
+    /// `ConsumeSubscription`. Most events need nothing.
     fn companions<B>(cx: &Scope, function: &Handle<Function<B, Self, R>>)
     where
         B: Bindings<Function> + Send + Sync,

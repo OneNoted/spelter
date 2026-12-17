@@ -10,7 +10,9 @@ use spelter_core::invalid_id;
 use crate::collect::{Collected, Declared};
 #[cfg(not(spelter_function))]
 use crate::registry::{Manages, Registry};
-use crate::resource::{Declare, Handle, RemovalPolicy, Resource, Run, StackInfo};
+use crate::resource::{
+    Declaration, Declare, Handle, RemovalPolicy, Resource, Run, StackInfo, former_id,
+};
 use crate::settle::{Settled, Targets};
 #[cfg(not(spelter_function))]
 use crate::value::Pending;
@@ -65,6 +67,106 @@ pub struct Scope {
     removal: Option<RemovalPolicy>,
     local: bool,
     adopt: Option<bool>,
+    /// Set while a resource declares its companions: what they follow.
+    parent: Option<Arc<Parent>>,
+}
+
+/// What a resource's companions follow: the resource as it was declared,
+/// once its scope's policies were applied to it.
+struct Parent {
+    /// Its ID in the stack.
+    id: String,
+    /// The IDs it had before, from the root of the stack.
+    former: Vec<String>,
+    removal: Option<RemovalPolicy>,
+    adopt: Option<bool>,
+    local: bool,
+    /// Its kind of provider and the configuration it selected, which a
+    /// companion managed by the same kind of provider selects too.
+    #[cfg(not(spelter_function))]
+    provider: (TypeId, Option<String>),
+}
+
+impl Parent {
+    fn of<R: Resource>(id: &str, declaration: &Declaration) -> Self {
+        Parent {
+            id: id.to_owned(),
+            former: declaration
+                .former
+                .iter()
+                .map(|old| former_id(id, old))
+                .collect(),
+            removal: declaration.removal,
+            adopt: declaration.adopt,
+            local: declaration.local.unwrap_or_default(),
+            #[cfg(not(spelter_function))]
+            provider: (TypeId::of::<R::Provider>(), declaration.provider.clone()),
+        }
+    }
+
+    /// Declare a companion the way its parent is declared. See
+    /// [`Resource::companions`] for the rules.
+    fn lend<R: Resource>(
+        &self,
+        id: &str,
+        declaration: &mut Declaration,
+        scope: &Scope,
+    ) -> std::result::Result<(), String> {
+        let Some(suffix) = id.strip_prefix(self.id.as_str()).filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "a companion's ID begins with the ID of the resource it goes with, {:?}, so that renaming that resource renames it too",
+                self.id
+            ));
+        };
+        let mut chosen = Vec::new();
+        if declaration.local.is_some_and(|local| local != self.local) {
+            chosen.push("local mode");
+        }
+        declaration.local = Some(self.local);
+        #[cfg(not(spelter_function))]
+        {
+            let (provider, name) = &self.provider;
+            if *provider == TypeId::of::<R::Provider>() {
+                if declaration
+                    .provider
+                    .as_ref()
+                    .is_some_and(|own| Some(own) != name.as_ref())
+                {
+                    chosen.push("provider");
+                }
+                declaration.provider.clone_from(name);
+            } else if declaration.provider.is_none() {
+                declaration.provider = scope.providers.get(&TypeId::of::<R::Provider>()).cloned();
+            }
+        }
+        #[cfg(spelter_function)]
+        let _ = scope;
+        if !declaration.lookup {
+            if declaration
+                .removal
+                .is_some_and(|removal| removal != self.removal.unwrap_or_default())
+            {
+                chosen.push("removal policy");
+            }
+            declaration.removal = self.removal;
+            if declaration.adopt.is_some() && declaration.adopt != self.adopt {
+                chosen.push("adoption");
+            }
+            declaration.adopt = self.adopt;
+        }
+        // A rename of the parent is a rename of the companion.
+        declaration
+            .former
+            .extend(self.former.iter().map(|old| format!("/{old}{suffix}")));
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "a companion follows {:?}, the resource it goes with, and cannot choose its own {}",
+            self.id,
+            chosen.join(" or ")
+        ))
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -99,6 +201,7 @@ impl Scope {
             removal: None,
             local: default_local,
             adopt: None,
+            parent: None,
         }
     }
 
@@ -162,6 +265,7 @@ impl Scope {
             removal: None,
             local: self.shared.default_local,
             adopt: None,
+            parent: None,
         }
     }
 
@@ -361,30 +465,49 @@ impl Scope {
 
     #[track_caller]
     fn insert<R: Resource>(&self, declared_as: TypeId, mut resource: R) -> Handle<R> {
-        let declaration = resource.declaration_mut();
-        declaration.local.get_or_insert(self.local);
-        #[cfg(not(spelter_function))]
-        if declaration.provider.is_none() {
-            declaration.provider = self.providers.get(&TypeId::of::<R::Provider>()).cloned();
-        }
-        if !declaration.lookup {
-            declaration.removal = declaration.removal.or(self.removal);
-            declaration.adopt = declaration.adopt.or(self.adopt);
-        }
-        let local = declaration.id.clone();
+        let local = resource.declaration().id.clone();
         let mut segments = (*self.path).clone();
         segments.push(local.clone());
         let id = segments.join("/");
+        let declaration = resource.declaration_mut();
+        match &self.parent {
+            Some(parent) => {
+                if let Err(problem) = parent.lend::<R>(&id, declaration, self) {
+                    self.refuse(format!("{} {id:?}: {problem}", R::TYPE));
+                }
+            }
+            None => {
+                declaration.local.get_or_insert(self.local);
+                #[cfg(not(spelter_function))]
+                if declaration.provider.is_none() {
+                    declaration.provider =
+                        self.providers.get(&TypeId::of::<R::Provider>()).cloned();
+                }
+                if !declaration.lookup {
+                    declaration.removal = declaration.removal.or(self.removal);
+                    declaration.adopt = declaration.adopt.or(self.adopt);
+                }
+            }
+        }
         let handle = Handle::new(&id, &self.shared.owner);
         let lookup = resource.declaration().lookup;
-        // What goes with the resource is declared from where it was added.
+        // Where the resource was added, for what its code is given.
         #[cfg(not(spelter_function))]
-        let companions = Scope {
+        let at = Scope {
             origin: Some(self.origin.unwrap_or(std::panic::Location::caller())),
+            parent: None,
             ..self.clone()
         };
         #[cfg(spelter_function)]
-        let companions = self;
+        let at = Scope {
+            parent: None,
+            ..self.clone()
+        };
+        // What goes with the resource is declared as the resource was.
+        let companions = Scope {
+            parent: Some(Arc::new(Parent::of::<R>(&id, resource.declaration()))),
+            ..at.clone()
+        };
         locked(&self.shared.targets).added(declared_as, &self.path, &id);
         match &self.shared.phase {
             Phase::Runtime { function } => {
@@ -392,7 +515,7 @@ impl Scope {
                     // What the code is given names declared types. The
                     // deployer declares those that nothing adds when it
                     // settles them, so the function must name them too.
-                    let _ = resource.given(&companions);
+                    let _ = resource.given(&at);
                     // A companion can be code that runs too.
                     resource.companions(&companions, &handle);
                 }
@@ -447,6 +570,7 @@ impl Scope {
         } else {
             let at = Scope {
                 origin: Some(caller),
+                parent: None,
                 ..self.clone()
             };
             resource.given(&at).and_then(|given| {

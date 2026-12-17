@@ -413,15 +413,7 @@ impl Declared {
         let former = declaration
             .former
             .iter()
-            .map(|old| {
-                if let Some(absolute) = old.strip_prefix('/') {
-                    absolute.to_string()
-                } else if let Some((parent, _)) = id.rsplit_once('/') {
-                    format!("{parent}/{old}")
-                } else {
-                    old.clone()
-                }
-            })
+            .map(|old| crate::resource::former_id(&id, old))
             .collect::<Vec<_>>();
         let retain = declaration.removal == Some(RemovalPolicy::Retain);
         let protect = declaration.removal == Some(RemovalPolicy::Protect);

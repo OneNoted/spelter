@@ -150,14 +150,47 @@ pub trait Resource: Sized + 'static {
         None
     }
 
-    /// Declare the resources that go with this one, on `cx`: the scope it
-    /// was added to, with that scope's policies. `this` is its handle.
+    /// Declare the resources that go with this one, on `cx`. `this` is its
+    /// handle.
     ///
     /// [`Scope::add`] calls this after declaring the resource itself. A
     /// Lambda function that consumes a queue declares its event source
     /// mapping here. Most resources have none.
+    ///
+    /// A companion follows the resource it goes with, its parent, as the
+    /// parent was declared once its scope's policies were applied:
+    ///
+    /// - It has the parent's removal policy, protection, adoption and local
+    ///   mode, and, when the same kind of provider manages both, the
+    ///   parent's provider configuration. A retained function keeps its
+    ///   mapping, and a function in another account or in local mode has
+    ///   its mapping there too. A companion may not choose any of these
+    ///   for itself: setting one to something else is an error.
+    /// - Its ID begins with the parent's ID, and the rest of it names the
+    ///   companion, as in `ConsumeSubscription` for `Consume`. Each former
+    ///   ID of the parent gives the companion the former ID with the same
+    ///   rest, so renaming the parent renames the companion and keeps its
+    ///   history. A companion may add former IDs of its own, for when only
+    ///   its own name changed.
+    ///
+    /// `cx` is otherwise the scope the parent was added to: a capability
+    /// that a companion names by type is settled from there, as the
+    /// parent's own capabilities are.
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
         let _ = (cx, this);
+    }
+}
+
+/// The ID in the stack that `old`, a former ID given to the resource
+/// `id`, names: relative to the resource's scope, or from the root of the
+/// stack after a leading slash.
+pub(crate) fn former_id(id: &str, old: &str) -> String {
+    if let Some(absolute) = old.strip_prefix('/') {
+        absolute.to_string()
+    } else if let Some((parent, _)) = id.rsplit_once('/') {
+        format!("{parent}/{old}")
+    } else {
+        old.to_string()
     }
 }
 

@@ -168,3 +168,37 @@ async fn a_batch_retries_only_the_messages_it_could_not_process() {
         ]})
     );
 }
+
+async fn drain(_: &(), batch: sqs::Batch<jobs::Jobs>) -> sqs::BatchResponse {
+    batch
+        .process(|_| async { Ok::<_, lambda::Error>(()) })
+        .await
+}
+
+/// A consumer's mapping is declared as the consumer is: with the same
+/// provider configuration, kept when the consumer is kept, and renamed
+/// when it is renamed.
+#[tokio::test]
+async fn a_consumers_mapping_follows_the_consumer() {
+    use spelter::ResourceExt;
+
+    let app = Stack::new("jobs")
+        .provide_as("west", spelter_aws::Aws::default())
+        .program(|cx| async move {
+            cx.add(
+                lambda::Function::new("Drain")
+                    .handler(drain)
+                    .provider("west")
+                    .retain()
+                    .renamed_from("Sink"),
+            );
+            Ok(spelter::outputs! {})
+        });
+    let doc = app.document(&Options::stage("test")).await.unwrap();
+    let mapping = doc.resource("DrainSubscription").unwrap();
+    assert_eq!(mapping.provider.name.as_deref(), Some("west"));
+    assert!(mapping.retain);
+    assert_eq!(mapping.former, ["SinkSubscription"]);
+    // The queue is not the consumer's companion: it keeps the default.
+    assert_eq!(doc.resource("Jobs").unwrap().provider.name, None);
+}

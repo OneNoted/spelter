@@ -1008,7 +1008,10 @@ async fn a_resource_declares_its_companions_in_the_scope_it_is_added_to() {
     let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, ["team/Inventory", "team/Clock", "team/ClockTimer"]);
     let timer = doc.resource("team/ClockTimer").unwrap();
-    assert!(timer.retain, "the companion has its scope's policies");
+    assert!(
+        timer.retain,
+        "the companion has the policies its function took from the scope"
+    );
     assert_eq!(
         timer.upstream().into_iter().collect::<Vec<_>>(),
         ["team/Clock"]
@@ -1051,4 +1054,189 @@ async fn a_companion_deploys_after_what_it_goes_with_and_leaves_with_it() {
     assert_eq!(plan.change("ClockTimer").unwrap().action, Action::Delete);
     gone.deploy(&options()).await.unwrap();
     assert!(cloud.names().is_empty());
+}
+
+/// A clock whose timer insists on being deleted.
+struct Stubborn;
+
+impl Event for Stubborn {
+    fn companions<B: Bindings<Func>>(cx: &Scope, function: &Handle<Func<B, Self>>) {
+        let id = function.id().rsplit('/').next().unwrap_or_default();
+        cx.add(Widget::new(format!("{id}Timer")).destroy());
+    }
+
+    fn deliver() -> Self {
+        Stubborn
+    }
+}
+
+/// A clock whose timer is not named after it.
+struct Stray;
+
+impl Event for Stray {
+    fn companions<B: Bindings<Func>>(cx: &Scope, _: &Handle<Func<B, Self>>) {
+        cx.add(Widget::new("Timer"));
+    }
+
+    fn deliver() -> Self {
+        Stray
+    }
+}
+
+/// A companion is declared as its function was: whatever the function
+/// chose, or took from its scope, the timer has too.
+#[tokio::test]
+async fn a_companion_follows_the_resource_it_goes_with() {
+    async fn tick(_: &(), _: Tick) -> String {
+        "tock".into()
+    }
+
+    let app = Stack::new("test").program(|cx| async move {
+        cx.add(Func::new("Kept").handler(tick).retain());
+        cx.add(Func::new("Guarded").handler(tick).protect());
+        cx.add(Func::new("Taken").handler(tick).adopt());
+        cx.add(Func::new("Nearby").handler(tick).local());
+        cx.local()
+            .scope("dev")
+            .add(Func::new("Remote").handler(tick).remote());
+        cx.with_removal_policy(RemovalPolicy::Retain)
+            .with_adoption(false)
+            .scope("team")
+            .add(
+                Func::new("Clock")
+                    .handler(tick)
+                    .renamed_from("/legacy/Clock")
+                    .renamed_from("Watch"),
+            );
+        Ok(())
+    });
+    let doc = app.document(&options()).await.unwrap();
+    let timer = |id: &str| doc.resource(&format!("{id}Timer")).unwrap();
+    assert!(timer("Kept").retain);
+    assert!(timer("Guarded").protect);
+    assert_eq!(timer("Taken").adopt, Some(true));
+    assert!(timer("Nearby").provider.local);
+    assert!(!timer("dev/Remote").provider.local);
+    let clock = timer("team/Clock");
+    assert_eq!((clock.retain, clock.adopt), (true, Some(false)));
+    assert_eq!(clock.former, ["legacy/ClockTimer", "team/WatchTimer"]);
+    for id in [
+        "Kept",
+        "Guarded",
+        "Taken",
+        "Nearby",
+        "dev/Remote",
+        "team/Clock",
+    ] {
+        let function = doc.resource(id).unwrap();
+        let timer = timer(id);
+        assert_eq!(
+            (function.retain, function.protect, function.adopt),
+            (timer.retain, timer.protect, timer.adopt),
+            "{id}"
+        );
+        assert_eq!(function.provider, timer.provider, "{id}");
+    }
+}
+
+/// Removing a retained function forgets its timer too: neither is deleted.
+#[tokio::test]
+async fn a_retained_resource_keeps_its_companions_when_it_is_removed() {
+    async fn tick(_: &(), _: Tick) -> String {
+        "tock".into()
+    }
+
+    let cloud = Cloud::default();
+    let state = MemoryState::new();
+    let clock = stack(&cloud, &state).program(|cx| async move {
+        cx.add(Func::new("Clock").handler(tick).retain());
+        Ok(())
+    });
+    clock.deploy(&options()).await.unwrap();
+    let timer = cloud.names();
+    assert_eq!(timer.len(), 1);
+    let gone = stack(&cloud, &state).program(|_| async move { Ok(()) });
+    let plan = gone.plan(&options()).await.unwrap();
+    assert_eq!(plan.change("Clock").unwrap().action, Action::Forget);
+    assert_eq!(plan.change("ClockTimer").unwrap().action, Action::Forget);
+    gone.deploy(&options()).await.unwrap();
+    assert_eq!(cloud.names(), timer, "the timer is still there");
+}
+
+/// Renaming a function renames its timer: the same widget, under the new
+/// ID, and nothing to do afterwards.
+#[tokio::test]
+async fn renaming_a_resource_renames_its_companions() {
+    async fn tick(_: &(), _: Tick) -> String {
+        "tock".into()
+    }
+
+    let cloud = Cloud::default();
+    let state = MemoryState::new();
+    let clock = stack(&cloud, &state).program(|cx| async move {
+        cx.add(Func::new("Clock").handler(tick));
+        Ok(())
+    });
+    clock.deploy(&options()).await.unwrap();
+    let timer = cloud.names();
+    let watch = stack(&cloud, &state).program(|cx| async move {
+        cx.add(Func::new("Watch").handler(tick).renamed_from("Clock"));
+        Ok(())
+    });
+    let plan = watch.plan(&options()).await.unwrap();
+    let renamed = |id: &str| plan.change(id).unwrap().renamed_from.clone();
+    assert_eq!(renamed("Watch").as_deref(), Some("Clock"), "{plan}");
+    assert_eq!(
+        renamed("WatchTimer").as_deref(),
+        Some("ClockTimer"),
+        "{plan}"
+    );
+    for change in &plan.changes {
+        assert!(
+            !matches!(
+                change.action,
+                Action::Create | Action::Delete | Action::Replace
+            ),
+            "{plan}"
+        );
+    }
+    watch.deploy(&options()).await.unwrap();
+    assert!(watch.plan(&options()).await.unwrap().is_noop());
+    assert_eq!(cloud.names(), timer, "the same timer");
+}
+
+#[tokio::test]
+async fn a_companion_cannot_choose_its_own_policies_or_a_name_of_its_own() {
+    async fn stubborn(_: &(), _: Stubborn) -> String {
+        "tock".into()
+    }
+    async fn stray(_: &(), _: Stray) -> String {
+        "tock".into()
+    }
+
+    let app = Stack::new("test").program(|cx| async move {
+        cx.add(Func::new("Clock").handler(stubborn).retain());
+        cx.add(Func::new("Lost").handler(stray));
+        Ok(())
+    });
+    let error = app.document(&options()).await.unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "Test.Widget \"ClockTimer\": a companion follows \"Clock\", the resource it goes with, and cannot choose its own removal policy"
+        ),
+        "{error}"
+    );
+    assert!(
+        error.contains(
+            "Test.Widget \"Timer\": a companion's ID begins with the ID of the resource it goes with, \"Lost\""
+        ),
+        "{error}"
+    );
+
+    // The same companion is accepted when it asks for what its function has.
+    let app = Stack::new("test").program(|cx| async move {
+        cx.add(Func::new("Clock").handler(stubborn));
+        Ok(())
+    });
+    app.document(&options()).await.unwrap();
 }

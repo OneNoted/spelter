@@ -261,7 +261,9 @@ function's declared type names its reply too, because Rust cannot infer a
 declared type from its value: `lambda::Function<Publisher, Job, String>`.
 What a trigger needs beside the function, such as an event source
 mapping, the function declares itself when it is added
-([`Resource::companions`](../crates/spelter/src/resource.rs)).
+([`Resource::companions`](../crates/spelter/src/resource.rs)). Such a
+companion follows the function: its removal policy, protection, adoption,
+provider and local mode, and its renames.
 
 ```rust
 cx.add(Worker::new("Api").handler(fetch).handler(consume));
