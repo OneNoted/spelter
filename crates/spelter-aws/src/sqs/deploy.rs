@@ -358,10 +358,24 @@ fn check(props: &SubscriptionProps) -> Result<()> {
     Ok(())
 }
 
+/// Whether a mapping in this state polls its queue, or `None` while it is
+/// being created or updated and Lambda does not say which it will be.
+/// The states are those of
+/// <https://docs.aws.amazon.com/lambda/latest/api/API_GetEventSourceMapping.html>.
+fn polls(state: Option<&str>) -> Option<bool> {
+    match state? {
+        "Enabled" | "Enabling" => Some(true),
+        "Disabled" | "Disabling" => Some(false),
+        _ => None,
+    }
+}
+
 fn subscription_attrs(
     mapping: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
 ) -> Result<SubscriptionAttrs> {
     Ok(SubscriptionAttrs {
+        // A listing does not wait for a mapping that is still changing.
+        enabled: polls(mapping.state()).unwrap_or(true),
         queue_arn: mapping
             .event_source_arn()
             .ok_or_else(|| Error::invalid("Lambda omitted the queue ARN"))?
@@ -437,6 +451,11 @@ impl Provider<Subscription> for Aws {
         let Some(m) = mapping(&client, request.props).await? else {
             return Ok(None);
         };
+        if polls(m.state()).is_none() {
+            return Err(Error::not_ready(
+                "the event source mapping is changing state",
+            ));
+        }
         let attrs = subscription_attrs(&m)?;
         let ours = owns_mapping(&client, &m, request.identity, request.attrs).await?;
         Ok(Some(if ours {
@@ -481,7 +500,9 @@ impl Provider<Subscription> for Aws {
             client
                 .update_event_source_mapping()
                 .uuid(&uuid)
-                .set_enabled(self.local_delivery.then_some(false))
+                // Always say it: a mapping that an earlier local deploy
+                // turned off is turned on again by a live one.
+                .enabled(!self.local_delivery)
                 .batch_size(batch_size as i32)
                 .maximum_batching_window_in_seconds(batch_window as i32)
                 // An empty configuration removes a limit set before.
@@ -508,7 +529,7 @@ impl Provider<Subscription> for Aws {
                 .create_event_source_mapping()
                 .event_source_arn(&props.queue_arn)
                 .function_name(&props.function_arn)
-                .set_enabled(self.local_delivery.then_some(false))
+                .enabled(!self.local_delivery)
                 .batch_size(batch_size as i32)
                 .maximum_batching_window_in_seconds(batch_window as i32)
                 .set_scaling_config(props.max_concurrency.is_some().then_some(scaling))
@@ -528,6 +549,7 @@ impl Provider<Subscription> for Aws {
             batch_window,
             max_concurrency: props.max_concurrency,
             partial_failures: true,
+            enabled: !self.local_delivery,
         })
     }
 

@@ -260,10 +260,19 @@ pub struct SubscriptionAttrs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<u32>,
     pub partial_failures: bool,
+    /// Whether Lambda polls the queue. Off only for a stage whose messages
+    /// `dev` delivers itself. Mappings recorded before it was reported were
+    /// on.
+    #[serde(default = "on")]
+    pub enabled: bool,
 }
 
 fn is_zero(seconds: &u32) -> bool {
     *seconds == 0
+}
+
+fn on() -> bool {
+    true
 }
 
 /// The event source mapping that delivers a queue's messages to a

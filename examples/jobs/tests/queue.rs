@@ -215,6 +215,16 @@ async fn queue_lifecycle() {
     );
     app.repair(&options).await.unwrap();
     assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
+    // A mapping that stops polling is drift, and repair turns it on again.
+    set_polling(&lambda, mapping.uuid().unwrap(), false).await;
+    let drift = app.drift(&options).await.unwrap();
+    assert_eq!(
+        drift.resources["ConsumeSubscription"],
+        spelter::Drift::Changed
+    );
+    app.repair(&options).await.unwrap();
+    settles(&lambda, mapping.uuid().unwrap(), "Enabled").await;
+    assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
     let role: String = deployment.output("role").unwrap();
     let policy = aws_sdk_iam::Client::new(&config)
         .get_role_policy()
@@ -457,6 +467,46 @@ async fn upgrade() {
     after.destroy(&options).await.unwrap();
 }
 
+/// Turn a mapping's polling on or off, as `dev` does for its own stage,
+/// and wait until Lambda has.
+async fn set_polling(lambda: &aws_sdk_lambda::Client, uuid: &str, enabled: bool) {
+    lambda
+        .update_event_source_mapping()
+        .uuid(uuid)
+        .enabled(enabled)
+        .send()
+        .await
+        .unwrap();
+    settles(lambda, uuid, if enabled { "Enabled" } else { "Disabled" }).await;
+}
+
+/// Wait up to half a minute for a mapping to reach `wanted`.
+async fn settles(lambda: &aws_sdk_lambda::Client, uuid: &str, wanted: &str) {
+    let state = async || {
+        lambda
+            .get_event_source_mapping()
+            .uuid(uuid)
+            .send()
+            .await
+            .unwrap()
+            .state()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = state().await;
+        if now == wanted {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the mapping stayed {now}, not {wanted}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 spelter::declare! {
     /// Hides a message for half a minute.
     Brief: sqs::Queue<jobs::Job> = sqs::Queue::new("Brief").visibility_timeout(30u32);
@@ -538,7 +588,10 @@ async fn batches() {
     // Raising the timeout later is refused too.
     refused(consumer(60, 20).plan(&options).await.unwrap_err());
 
-    // A new batch size updates the mapping in place.
+    // A new batch size updates the mapping in place, and an update turns
+    // on a mapping that an earlier local deploy left off.
+    let uuid = mapping.uuid().unwrap();
+    set_polling(&client, uuid, false).await;
     let plan = consumer(20, 40).plan(&options).await.unwrap();
     assert_eq!(
         plan.change("SkimSubscription").unwrap().action,
@@ -546,6 +599,7 @@ async fn batches() {
         "{plan}"
     );
     consumer(20, 40).deploy(&options).await.unwrap();
+    settles(&client, uuid, "Enabled").await;
     consumer(20, 40).destroy(&options).await.unwrap();
 }
 
