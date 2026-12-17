@@ -178,3 +178,34 @@ fn reusing_a_logical_id_cannot_steal_the_moved_physical_object() {
         assert_eq!(world.cloud.names(), ["fixed"]);
     }
 }
+
+#[test]
+fn declared_ids_cannot_alias_saved_rows_even_when_a_rename_would_vacate_them() {
+    let world = World::new();
+    let original = document(json!([
+        widget("Api", json!({})),
+        widget("Other", json!({}))
+    ]));
+    world.deploy(&original).unwrap();
+    let rows = world.rows("unit");
+    let names = world.cloud.names();
+    world.cloud.clear_log();
+    for resources in [
+        json!([widget("api", json!({}))]),
+        json!([moved("api", &["Api"])]),
+        json!([moved("api", &["Other"]), moved("Next", &["Api"])]),
+        json!([widget("API", json!({})), moved("Next", &["Api"])]),
+    ] {
+        let doc = document(resources);
+        let err = world.plan(&doc).unwrap_err().to_string();
+        assert!(
+            err.contains("Api") && err.contains("differ only in case"),
+            "{err}"
+        );
+        assert!(world.deploy(&doc).is_err());
+        assert_eq!(world.rows("unit"), rows);
+        assert!(world.cloud.log().is_empty());
+        assert_eq!(world.cloud.names(), names);
+    }
+    assert!(world.plan(&original).unwrap().is_noop());
+}

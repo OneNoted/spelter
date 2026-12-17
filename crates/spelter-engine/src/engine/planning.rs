@@ -430,6 +430,22 @@ impl Engine<'_> {
         self.check_targets(document)?;
         let graph = Graph::new(document)?;
         let saved = self.rows(&document.stack, &document.stage).await?;
+        // Compare with the original snapshot, before a rename or removal
+        // can vacate an address that aliases a declared ID on disk.
+        let declared: BTreeMap<_, _> = document
+            .resources
+            .iter()
+            .map(|r| (r.id.to_ascii_lowercase(), &r.id))
+            .collect();
+        for old in saved.keys() {
+            if let Some(&id) = declared.get(&old.to_ascii_lowercase())
+                && old != id
+            {
+                return Err(Error::conflict(format!(
+                    "declared ID {id:?} and saved ID {old:?} differ only in case"
+                )));
+            }
+        }
         let migration = crate::rename::resolve(document, &saved, self.providers)?;
         if migration.is_some() && self.options.selection.is_some() {
             return Err(Error::invalid(
