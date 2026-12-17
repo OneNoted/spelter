@@ -166,7 +166,10 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
   Its declared type names the reply: `lambda::Function<Publisher, Job,
   String>`. A caller holds `lambda::Invoke<Publish>`, whose `invoke` takes a
   `&Job` and returns a `String`; anything else does not compile. Enable the
-  `invoke` feature on `spelter-aws` for it.
+  `invoke` feature on `spelter-aws` for it. A failed call returns a
+  `lambda::InvokeError` that says why: the handler's error by name, a
+  timeout, a throttle (the only one worth repeating as it was), an event or
+  reply over Lambda's 6 MB, or a function Lambda could not run.
 
 A queue carries its message type, so `sqs::Send<Jobs>::send` takes a
 `&Job`. The consumer's bindings can hold anything; here it archives each

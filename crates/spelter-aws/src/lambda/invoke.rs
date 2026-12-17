@@ -48,6 +48,18 @@ where
     }
 }
 
+#[cfg(test)]
+impl<F> Invoke<F> {
+    /// A caller of `arn` through this client, for tests of what it is told.
+    pub(crate) fn through(client: Client, arn: &str) -> Self {
+        Self {
+            client,
+            arn: arn.to_owned(),
+            function: PhantomData,
+        }
+    }
+}
+
 #[cfg(not(spelter_function))]
 impl<F, B, E, R> crate::DeploymentClient for Invoke<F>
 where
@@ -70,16 +82,123 @@ struct Failure {
     error_message: Option<String>,
 }
 
+/// Why a call through [`Invoke`] did not return the function's reply.
+/// Match on it to decide what to do: only a throttled call is worth
+/// repeating as it was.
+///
+/// It converts into a `spelter::Error` or a `lambda::Error` with `?`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum InvokeError {
+    /// The handler returned an error. `kind` is the type it gave, or
+    /// [`HANDLER_ERROR`](crate::lambda::HANDLER_ERROR) when it gave none.
+    Handler { kind: String, message: String },
+    /// The function ran past its timeout (`Sandbox.Timedout`).
+    TimedOut { message: String },
+    /// Lambda refused to start another invocation now: the function's or
+    /// the account's concurrency, or the request rate, is at its limit
+    /// (`TooManyRequestsException`). The SDK has already retried.
+    Throttled { message: String },
+    /// The event is larger than Lambda takes from a synchronous call,
+    /// 6 MB (`RequestTooLargeException`).
+    RequestTooLarge { message: String },
+    /// The reply is larger than Lambda returns from a synchronous call,
+    /// 6 MB (`Function.ResponseSizeTooLarge`).
+    ResponseTooLarge { message: String },
+    /// Lambda could not run the function to an answer: its program did
+    /// not start or exited before it answered (`Runtime.ExitError` and the
+    /// other `Runtime.` errors), or Lambda could not start it at all, as for
+    /// a broken package or a function that is not active (`kind` is
+    /// Lambda's error code then).
+    CouldNotRun { kind: String, message: String },
+    /// Anything else: access was denied, the function does not exist, the
+    /// network failed, or the reply is not the declared type.
+    Other(Error),
+}
+
+impl std::fmt::Display for InvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InvokeError::Handler { kind, message } => {
+                write!(f, "the handler failed ({kind}): {message}")
+            }
+            InvokeError::TimedOut { message } => write!(f, "the function timed out: {message}"),
+            InvokeError::Throttled { message } => write!(f, "Lambda throttled the call: {message}"),
+            InvokeError::RequestTooLarge { message } => {
+                write!(f, "the event is larger than Lambda takes: {message}")
+            }
+            InvokeError::ResponseTooLarge { message } => {
+                write!(f, "the reply is larger than Lambda returns: {message}")
+            }
+            InvokeError::CouldNotRun { kind, message } => {
+                write!(f, "Lambda could not run the function ({kind}): {message}")
+            }
+            InvokeError::Other(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for InvokeError {}
+
+/// Lambda's error codes for a function it cannot start, from
+/// <https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html>.
+fn cannot_start(code: &str) -> bool {
+    matches!(
+        code,
+        "InvalidRuntimeException"
+            | "InvalidZipFileException"
+            | "ResourceNotReadyException"
+            | "InvalidSubnetIDException"
+            | "InvalidSecurityGroupIDException"
+            | "SubnetIPAddressLimitReachedException"
+            | "RuntimeVersionDeletedException"
+            | "RuntimeAliasDeletedException"
+    ) || [
+        "EC2",
+        "ENI",
+        "EFS",
+        "KMS",
+        "SnapStart",
+        "CodeArtifactUser",
+        "S3Files",
+    ]
+    .iter()
+    .any(|prefix| code.starts_with(prefix))
+}
+
+/// What a caller is told when Lambda refused the call.
+fn refused<E>(
+    error: &aws_sdk_lambda::error::SdkError<E, aws_sdk_lambda::config::http::HttpResponse>,
+) -> InvokeError
+where
+    E: aws_sdk_lambda::error::ProvideErrorMetadata + std::error::Error + 'static,
+{
+    let described = crate::aws::describe(error);
+    let message = described.message().to_owned();
+    match crate::aws::code(error) {
+        Some("TooManyRequestsException") => InvokeError::Throttled { message },
+        Some("RequestTooLargeException" | "SerializedRequestEntityTooLargeException") => {
+            InvokeError::RequestTooLarge { message }
+        }
+        Some(code) if cannot_start(code) => InvokeError::CouldNotRun {
+            kind: code.to_owned(),
+            message,
+        },
+        _ => InvokeError::Other(described),
+    }
+}
+
 impl<F, B, E, R> Invoke<F>
 where
     F: Declare<Resource = Function<B, E, R>>,
     E: Trigger<R> + Serialize,
     R: DeserializeOwned,
 {
-    /// Invoke the function with `event` and wait for its reply. A function
-    /// error fails the call with the message the function gave.
-    pub async fn invoke(&self, event: &E) -> Result<R> {
-        let payload = Blob::new(serde_json::to_vec(event)?);
+    /// Invoke the function with `event` and wait for its reply. A failure
+    /// says why, as an [`InvokeError`].
+    pub async fn invoke(&self, event: &E) -> Result<R, InvokeError> {
+        let payload =
+            Blob::new(serde_json::to_vec(event).map_err(|e| InvokeError::Other(e.into()))?);
         let response = self
             .client
             .invoke()
@@ -87,21 +206,25 @@ where
             .payload(payload)
             .send()
             .await
-            .map_err(|error| crate::aws::describe(&error))?;
+            .map_err(|error| refused(&error))?;
         let body = response.payload().map(Blob::as_ref).unwrap_or_default();
         if let Some(kind) = response.function_error() {
             return Err(failed(&self.arn, kind, body));
         }
         if response.payload().is_none() {
-            return Err(Error::msg("Lambda omitted the invocation response"));
+            return Err(InvokeError::Other(Error::msg(
+                "Lambda omitted the invocation response",
+            )));
         }
-        serde_json::from_slice(body).context("reading the Lambda response")
+        serde_json::from_slice(body)
+            .context("reading the Lambda response")
+            .map_err(InvokeError::Other)
     }
 }
 
-/// What a caller is told when the function failed: Lambda's kind of
-/// failure, and the error type and message the function gave.
-fn failed(function: &str, kind: &str, body: &[u8]) -> Error {
+/// What a caller is told when the function failed: by the error type
+/// Lambda or the function gave, with the message it gave.
+fn failed(function: &str, kind: &str, body: &[u8]) -> InvokeError {
     let Failure {
         error_type,
         error_message,
@@ -109,16 +232,27 @@ fn failed(function: &str, kind: &str, body: &[u8]) -> Error {
         error_type: None,
         error_message: None,
     });
-    Error::msg(format!(
-        "{function} failed ({kind}{}): {}",
-        error_type.map(|t| format!(", {t}")).unwrap_or_default(),
-        error_message.as_deref().unwrap_or("Lambda gave no message"),
-    ))
+    let message = format!(
+        "{function} failed ({kind}): {}",
+        error_message.as_deref().unwrap_or("Lambda gave no message")
+    );
+    match error_type.as_deref() {
+        Some("Sandbox.Timedout") => InvokeError::TimedOut { message },
+        Some("Function.ResponseSizeTooLarge") => InvokeError::ResponseTooLarge { message },
+        Some(runtime) if runtime.starts_with("Runtime.") => InvokeError::CouldNotRun {
+            kind: runtime.to_owned(),
+            message,
+        },
+        other => InvokeError::Handler {
+            kind: other.unwrap_or("Unknown").to_owned(),
+            message,
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::failed;
+    use super::{InvokeError, failed};
 
     #[test]
     fn a_handler_error_reaches_the_caller_with_its_type_and_message() {
@@ -126,27 +260,20 @@ mod tests {
             "the queue is full",
         )))
         .unwrap();
-        assert_eq!(
-            failed("publish", "Unhandled", &body).to_string(),
-            "publish failed (Unhandled, HandlerError): the queue is full"
-        );
-    }
-
-    #[test]
-    fn a_function_error_keeps_the_message_the_function_gave() {
-        let body = br#"{"errorType":"&alloc::string::String","errorMessage":"the queue is full"}"#;
-        assert_eq!(
-            failed(
-                "arn:aws:lambda:eu-north-1:1:function:publish",
-                "Unhandled",
-                body
-            )
-            .to_string(),
-            "arn:aws:lambda:eu-north-1:1:function:publish failed (Unhandled, &alloc::string::String): the queue is full"
+        let error = failed("publish", "Unhandled", &body);
+        assert!(
+            matches!(&error, InvokeError::Handler { kind, .. } if kind == "HandlerError"),
+            "{error:?}"
         );
         assert_eq!(
-            failed("publish", "Unhandled", b"not json").to_string(),
-            "publish failed (Unhandled): Lambda gave no message"
+            error.to_string(),
+            "the handler failed (HandlerError): publish failed (Unhandled): the queue is full"
+        );
+        let error = failed("publish", "Unhandled", b"not json");
+        assert!(matches!(&error, InvokeError::Handler { kind, .. } if kind == "Unknown"));
+        assert!(
+            error.to_string().ends_with("Lambda gave no message"),
+            "{error}"
         );
     }
 }

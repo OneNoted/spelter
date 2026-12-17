@@ -48,7 +48,7 @@ pub trait Outbox: Sync {
 
 impl Outbox for lambda::Invoke<Publish> {
     async fn put(&self, job: &Job) -> Result<String> {
-        self.invoke(job).await
+        Ok(self.invoke(job).await?)
     }
 }
 

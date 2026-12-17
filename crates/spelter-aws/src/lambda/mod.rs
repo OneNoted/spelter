@@ -60,7 +60,7 @@ mod function;
 mod invoke;
 mod ssm;
 #[cfg(feature = "invoke")]
-pub use invoke::Invoke;
+pub use invoke::{Invoke, InvokeError};
 #[cfg(not(spelter_function))]
 pub mod testing;
 mod trigger;

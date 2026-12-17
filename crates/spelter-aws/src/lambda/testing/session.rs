@@ -30,18 +30,68 @@ use crate::{
 type Runtimes = BTreeMap<String, Arc<LocalLambda>>;
 type Tasks = JoinSet<Result<(), Error>>;
 
+/// The local Invoke API: what Lambda answers for each outcome, as the AWS
+/// SDK reads it (<https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html>).
 async fn invoke(
     State(pool): State<Arc<Runtimes>>,
     Path(arn): Path<String>,
     body: Bytes,
 ) -> Response {
     let Some(runtime) = pool.get(&arn) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return refusal(
+            StatusCode::NOT_FOUND,
+            "ResourceNotFoundException",
+            format!("Function not found: {arn}"),
+        );
     };
-    match runtime.dispatch(body.to_vec()).await {
+    if body.len() > super::url::REQUEST_LIMIT {
+        return refusal(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "RequestTooLargeException",
+            format!(
+                "Request must be smaller than {} bytes for the InvokeFunction operation",
+                super::url::REQUEST_LIMIT
+            ),
+        );
+    }
+    answer(runtime.dispatch(body.to_vec()).await, runtime.timeout)
+}
+
+/// An Invoke the service refused, with its error code where the SDK reads
+/// it.
+fn refusal(status: StatusCode, code: &str, message: String) -> Response {
+    (
+        status,
+        [("x-amzn-errortype", code)],
+        serde_json::json!({ "Type": "User", "message": message }).to_string(),
+    )
+        .into_response()
+}
+
+/// What Lambda answers an invocation that ran: the reply, or the error the
+/// function or Lambda gave, marked as a function error.
+fn answer(
+    outcome: Result<std::result::Result<Bytes, Bytes>, spelter::Error>,
+    timeout: Duration,
+) -> Response {
+    let unhandled = |body: Bytes| ([("x-amz-function-error", "Unhandled")], body).into_response();
+    match outcome {
         Ok(Ok(reply)) => reply.into_response(),
-        Ok(Err(reply)) => ([("x-amz-function-error", "Unhandled")], reply).into_response(),
-        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Ok(Err(reply)) => unhandled(reply),
+        Err(error) if error.kind() == spelter::ErrorKind::NotReady => unhandled(Bytes::from(
+            serde_json::json!({
+                "errorType": "Sandbox.Timedout",
+                "errorMessage": format!("Task timed out after {:.2} seconds", timeout.as_secs_f64()),
+            })
+            .to_string(),
+        )),
+        Err(error) => unhandled(Bytes::from(
+            serde_json::json!({
+                "errorType": "Runtime.ExitError",
+                "errorMessage": format!("Runtime exited with error: {error}"),
+            })
+            .to_string(),
+        )),
     }
 }
 
@@ -318,7 +368,8 @@ impl Handlers {
         let pool = Arc::new(pool);
         let routes = Router::new()
             .route("/2015-03-31/functions/{arn}/invocations", post(invoke))
-            .layer(DefaultBodyLimit::max(6 * 1024 * 1024))
+            // `invoke` refuses an event over Lambda's limit as Lambda does.
+            .layer(DefaultBodyLimit::disable())
             .with_state(pool.clone());
         let endpoint = listen(&mut tasks, 0, routes).await?;
         let client = aws_sdk_lambda::Client::new(&config);
@@ -377,4 +428,155 @@ pub(crate) async fn serve_stack(
         return Ok(());
     }
     reload::serve(launch, selected, port).await
+}
+
+#[cfg(all(test, feature = "invoke"))]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::{DefaultBodyLimit, Path, State},
+        http::StatusCode,
+        response::Response,
+        routing::post,
+    };
+
+    use super::{LocalLambda, Runtimes, answer, invoke, refusal};
+    use crate::lambda::{Function, Invoke, InvokeError};
+
+    async fn echo(_: &(), text: String) -> Result<String, crate::lambda::Error> {
+        Ok(text)
+    }
+
+    spelter::declare! {
+        Echo: Function<(), String, String> = Function::new("Echo").handler(echo);
+    }
+
+    /// The local Invoke API, and Lambda's answers that cannot happen
+    /// locally, for the functions named after them.
+    async fn lambda(
+        State(pool): State<Arc<Runtimes>>,
+        Path(arn): Path<String>,
+        body: Bytes,
+    ) -> Response {
+        let error = |kind: &str, message: &str| {
+            Ok(Err(Bytes::from(
+                serde_json::json!({ "errorType": kind, "errorMessage": message }).to_string(),
+            )))
+        };
+        let second = Duration::from_secs(1);
+        match arn.as_str() {
+            "throttled" => refusal(
+                StatusCode::TOO_MANY_REQUESTS,
+                "TooManyRequestsException",
+                "Rate Exceeded.".into(),
+            ),
+            "broken" => refusal(
+                StatusCode::BAD_GATEWAY,
+                "InvalidZipFileException",
+                "Lambda was unable to unzip the deployment package.".into(),
+            ),
+            "refusing" => answer(error("HandlerError", "tea is out of stock"), second),
+            "chatty" => answer(
+                error(
+                    "Function.ResponseSizeTooLarge",
+                    "Response payload size exceeded maximum allowed payload size (6291556 bytes).",
+                ),
+                second,
+            ),
+            _ => invoke(State(pool), Path(arn), body).await,
+        }
+    }
+
+    /// Ask the runtime API at `address` to report that the function's
+    /// program failed to start.
+    async fn init_failed(address: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let body = r#"{"errorType":"Runtime.ExitError","errorMessage":"exit status 1"}"#;
+        let request = format!(
+            "POST /2018-06-01/runtime/init/error HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+    }
+
+    #[tokio::test]
+    async fn a_caller_can_tell_why_an_invocation_failed() {
+        let quick = Duration::from_millis(300);
+        let idle = Arc::new(
+            LocalLambda::for_function("idle".into(), quick)
+                .await
+                .unwrap(),
+        );
+        let failed = Arc::new(
+            LocalLambda::for_function("failed".into(), quick)
+                .await
+                .unwrap(),
+        );
+        init_failed(&failed.address).await;
+        let pool = Arc::new(Runtimes::from([
+            ("idle".to_owned(), idle),
+            ("failed".to_owned(), failed),
+        ]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new()
+            .route("/2015-03-31/functions/{arn}/invocations", post(lambda))
+            .layer(DefaultBodyLimit::disable())
+            .with_state(pool);
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let config = aws_sdk_lambda::Config::builder()
+            .behavior_version(aws_sdk_lambda::config::BehaviorVersion::latest())
+            .region(aws_sdk_lambda::config::Region::new("us-east-1"))
+            .endpoint_url(&endpoint)
+            .credentials_provider(aws_credential_types::Credentials::new(
+                "local", "local", None, None, "test",
+            ))
+            .retry_config(aws_sdk_lambda::config::retry::RetryConfig::disabled())
+            .build();
+        let client = aws_sdk_lambda::Client::from_conf(config);
+        let call = async |name: &str, event: String| {
+            Invoke::<Echo>::through(client.clone(), name)
+                .invoke(&event)
+                .await
+                .unwrap_err()
+        };
+        let small = || "tea".to_owned();
+        let error = call("refusing", small()).await;
+        assert!(
+            matches!(&error, InvokeError::Handler { kind, message } if kind == "HandlerError" && message.contains("tea is out of stock")),
+            "{error:?}"
+        );
+        let error = call("idle", small()).await;
+        assert!(matches!(error, InvokeError::TimedOut { .. }), "{error:?}");
+        let error = call("throttled", small()).await;
+        assert!(matches!(error, InvokeError::Throttled { .. }), "{error:?}");
+        let error = call("idle", "x".repeat(7 * 1024 * 1024)).await;
+        assert!(
+            matches!(error, InvokeError::RequestTooLarge { .. }),
+            "{error:?}"
+        );
+        let error = call("chatty", small()).await;
+        assert!(
+            matches!(error, InvokeError::ResponseTooLarge { .. }),
+            "{error:?}"
+        );
+        let error = call("failed", small()).await;
+        assert!(
+            matches!(&error, InvokeError::CouldNotRun { kind, .. } if kind == "Runtime.ExitError"),
+            "{error:?}"
+        );
+        let error = call("broken", small()).await;
+        assert!(
+            matches!(&error, InvokeError::CouldNotRun { kind, .. } if kind == "InvalidZipFileException"),
+            "{error:?}"
+        );
+        let error = call("missing", small()).await;
+        assert!(matches!(error, InvokeError::Other(_)), "{error:?}");
+        server.abort();
+    }
 }
