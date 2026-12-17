@@ -551,7 +551,8 @@ async fn a_failed_rollout_can_be_corrected_in_place() -> Result<()> {
     let Err(error) = failed.deploy(&options).await else {
         panic!("a failed rollout was confirmed")
     };
-    assert!(error.to_string().contains("progress deadline"), "{error}");
+    // The crash check reports the exit long before the progress deadline.
+    assert!(error.to_string().contains("exit code 2"), "{error}");
     let uid = || {
         kubectl(&[
             "-n",
