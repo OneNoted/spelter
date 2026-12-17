@@ -134,7 +134,12 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
   that is not a `Job` is retried on its own. A consumer deployed when the
   program named its mapping, as in `.subscribe(&cx, "Delivery")`, keeps it
   with `.subscription_renamed_from("Delivery")`: the next deploy renames
-  the mapping instead of creating it again.
+  the mapping instead of creating it again. Only a consumer has
+  `.batch_size(n)`, `.batch_window(seconds)` and `.max_concurrency(n)`, and
+  its mapping always reports partial batch failures. Planning refuses a
+  consumer whose timeout exceeds its queue's visibility timeout, also when
+  the timeout is raised later, which Lambda does not check; AWS recommends
+  six times the timeout, plus the batch window.
 - A handler that takes anything else that deserializes is invoked with it.
   Its declared type names the reply: `lambda::Function<Publisher, Job,
   String>`. A caller holds `lambda::Invoke<Publish>`, whose `invoke` takes a

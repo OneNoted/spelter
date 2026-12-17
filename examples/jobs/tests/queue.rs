@@ -457,6 +457,98 @@ async fn upgrade() {
     after.destroy(&options).await.unwrap();
 }
 
+spelter::declare! {
+    /// Hides a message for half a minute.
+    Brief: sqs::Queue<jobs::Job> = sqs::Queue::new("Brief").visibility_timeout(30u32);
+}
+
+async fn brief(_: &(), batch: sqs::Batch<Brief>) -> sqs::BatchResponse {
+    batch
+        .process(|_| async { Ok::<_, lambda::Error>(()) })
+        .await
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_consumer_cannot_outlast_its_queue_and_batches_as_it_says() {
+    with_local_bootstrap(batches()).await.unwrap();
+}
+
+/// Planning refuses a consumer whose timeout exceeds its queue's
+/// visibility timeout, when it is first deployed and when its timeout is
+/// raised later, which Lambda itself does not check. What the consumer
+/// says about batches reaches the mapping and stays put.
+async fn batches() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let client = aws_sdk_lambda::Client::new(&config);
+    let state = MemoryState::new();
+    let options = Options::stage("batches");
+    let consumer = |timeout: u32, size: u32| {
+        Stack::new("jobs")
+            .state(state.clone())
+            .program(move |cx| async move {
+                let queue = cx.add(Brief);
+                cx.add(
+                    lambda::Function::new("Skim")
+                        .handler(brief)
+                        .timeout(timeout)
+                        .batch_size(size)
+                        .batch_window(2u32)
+                        .max_concurrency(3u32),
+                );
+                Ok(spelter::outputs! { arn: queue.arn })
+            })
+    };
+    let refused = |error: spelter::Error| {
+        let error = error.to_string();
+        assert!(
+            error.contains("the consumer may run for 60 seconds, longer than its queue hides a message it hands out (30 seconds)"),
+            "{error}"
+        );
+    };
+    refused(consumer(60, 20).plan(&options).await.unwrap_err());
+
+    let deployment = consumer(20, 20).deploy(&options).await.unwrap();
+    let arn: String = deployment.output("arn").unwrap();
+    let mappings = client
+        .list_event_source_mappings()
+        .event_source_arn(&arn)
+        .send()
+        .await
+        .unwrap();
+    let mapping = &mappings.event_source_mappings()[0];
+    assert_eq!(mapping.batch_size(), Some(20));
+    assert_eq!(mapping.maximum_batching_window_in_seconds(), Some(2));
+    assert_eq!(
+        mapping
+            .scaling_config()
+            .and_then(|c| c.maximum_concurrency()),
+        Some(3)
+    );
+    assert_eq!(
+        mapping.function_response_types()[0].as_str(),
+        "ReportBatchItemFailures"
+    );
+    assert!(consumer(20, 20).plan(&options).await.unwrap().is_noop());
+    assert_eq!(
+        consumer(20, 20).drift(&options).await.unwrap().exit_code(),
+        0
+    );
+
+    // Raising the timeout later is refused too.
+    refused(consumer(60, 20).plan(&options).await.unwrap_err());
+
+    // A new batch size updates the mapping in place.
+    let plan = consumer(20, 40).plan(&options).await.unwrap();
+    assert_eq!(
+        plan.change("SkimSubscription").unwrap().action,
+        Action::Update,
+        "{plan}"
+    );
+    consumer(20, 40).deploy(&options).await.unwrap();
+    consumer(20, 40).destroy(&options).await.unwrap();
+}
+
 // The SDK contract is shared with external providers. Use SQS operations
 // directly to inspect the actual objects in the test's private emulator.
 mod conformance {

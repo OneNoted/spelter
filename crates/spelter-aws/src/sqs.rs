@@ -252,19 +252,41 @@ pub struct SubscriptionAttrs {
     pub function_arn: String,
     pub uuid: String,
     pub batch_size: u32,
+    /// Seconds Lambda gathers messages for. Left out at Lambda's default,
+    /// 0, so mappings recorded before it was reported still match.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub batch_window: u32,
+    /// The most invocations the queue may run at once, if limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
     pub partial_failures: bool,
 }
 
+fn is_zero(seconds: &u32) -> bool {
+    *seconds == 0
+}
+
 /// The event source mapping that delivers a queue's messages to a
-/// function. A function whose handler takes a [`Batch`] declares its own.
+/// function. A function whose handler takes a [`Batch`] declares its own,
+/// and its methods set what is optional here.
 #[spelter::resource("AWS.Lambda.EventSourceMapping", attrs=SubscriptionAttrs, provider=Aws)]
 pub struct Subscription {
     #[prop(required, immutable)]
     pub queue_arn: String,
     #[prop(required, immutable)]
     pub function_arn: String,
-    /// Number of messages per invocation, from 1 through 10.
+    /// The most messages one invocation is handed, from 1 through 10,000.
+    /// Lambda's default is 10.
     pub batch_size: Option<u32>,
+    /// Seconds to gather messages before invoking, from 0 through 300.
+    pub batch_window: Option<u32>,
+    /// The most invocations the queue may run at once, from 2 through
+    /// 1,000.
+    pub max_concurrency: Option<u32>,
+    /// The function's timeout in seconds, checked against the queue's.
+    pub function_timeout: Option<u32>,
+    /// The queue's visibility timeout in seconds.
+    pub visibility_timeout: Option<u32>,
 }
 
 /// One SQS record as Lambda delivers it.
@@ -392,6 +414,9 @@ where
 #[derive(Default)]
 pub struct Delivery {
     former: Vec<String>,
+    batch_size: Option<Input<u32>>,
+    batch_window: Option<Input<u32>>,
+    max_concurrency: Option<Input<u32>>,
 }
 
 impl<B, Q, T> Function<B, Batch<Q>>
@@ -413,10 +438,37 @@ where
         self.options_mut().former.push(previous.into());
         self
     }
+
+    /// The most messages one invocation is handed, from 1 through 10,000.
+    /// Lambda's default is 10. Above 10, Lambda also needs a
+    /// [`batch_window`](Self::batch_window) of at least a second.
+    pub fn batch_size(mut self, messages: impl Into<Input<u32>>) -> Self {
+        self.options_mut().batch_size = Some(messages.into());
+        self
+    }
+
+    /// How long Lambda gathers messages before it invokes the function, in
+    /// seconds, from 0 through 300. Lambda's default is 0. AWS recommends
+    /// adding it to the queue's visibility timeout.
+    pub fn batch_window(mut self, seconds: impl Into<Input<u32>>) -> Self {
+        self.options_mut().batch_window = Some(seconds.into());
+        self
+    }
+
+    /// The most invocations this queue may run at once, from 2 through
+    /// 1,000. Without it, Lambda scales up to its own limit.
+    pub fn max_concurrency(mut self, invocations: impl Into<Input<u32>>) -> Self {
+        self.options_mut().max_concurrency = Some(invocations.into());
+        self
+    }
 }
 
 /// A consumer of `Q` may poll and delete from it, and has an event source
-/// mapping that reports partial batch failures.
+/// mapping that always reports partial batch failures.
+///
+/// The mapping is given the function's timeout and the queue's visibility
+/// timeout, so that planning refuses a consumer that may run longer than
+/// the queue hides a message it hands out, whichever of the two changed.
 impl<Q, T> Trigger for Batch<Q>
 where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
@@ -436,7 +488,18 @@ where
         let queue = cx.resolve::<Q>();
         let id = function.id().rsplit('/').next().unwrap_or_default();
         let mut subscription =
-            Subscription::new(format!("{id}Subscription"), &queue.arn, &function.arn);
+            Subscription::new(format!("{id}Subscription"), &queue.arn, &function.arn)
+                .function_timeout(&function.timeout)
+                .visibility_timeout(&queue.visibility_timeout);
+        if let Some(messages) = &delivery.batch_size {
+            subscription = subscription.batch_size(messages.clone());
+        }
+        if let Some(seconds) = &delivery.batch_window {
+            subscription = subscription.batch_window(seconds.clone());
+        }
+        if let Some(invocations) = &delivery.max_concurrency {
+            subscription = subscription.max_concurrency(invocations.clone());
+        }
         for previous in &delivery.former {
             subscription = subscription.renamed_from(previous.clone());
         }

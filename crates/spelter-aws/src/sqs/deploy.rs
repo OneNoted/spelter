@@ -1,4 +1,5 @@
 use aws_sdk_lambda::types::FunctionResponseType::ReportBatchItemFailures;
+use aws_sdk_lambda::types::ScalingConfig;
 use aws_sdk_sqs::types::QueueAttributeName as Attribute;
 use spelter::{
     Apply, Delete, Error, Forecast, Found, Identity, NameOptions, Observe, Planning, Provider,
@@ -155,7 +156,13 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
                 "arn:{}:sqs:{}:{}:{name}",
                 aws.partition, aws.region, aws.account_id
             );
-            forecast = forecast.know(|q| &q.name, &name).know(|q| &q.arn, &arn);
+            forecast = forecast
+                .know(|q| &q.name, &name)
+                .know(|q| &q.arn, &arn)
+                .know(
+                    |q| &q.visibility_timeout,
+                    &props.visibility_timeout.unwrap_or(30),
+                );
             if let Some(prior) = request.prior.filter(|prior| prior.attrs.arn == arn) {
                 forecast = forecast.know(|q| &q.url, &prior.attrs.url);
             } else {
@@ -298,6 +305,59 @@ async fn mapping(
     Ok(None)
 }
 
+/// Where the rules below come from.
+const SQS_EVENT_SOURCE: &str =
+    "https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html";
+
+/// Refuse a subscription Lambda would refuse, or one that would deliver a
+/// message twice.
+///
+/// Lambda refuses to create or update a mapping when the function's
+/// timeout exceeds the queue's visibility timeout, and does not check
+/// again when the function's timeout changes later. A message can then
+/// become visible while the function still processes it, and be processed
+/// twice. AWS recommends a visibility timeout of at least six times the
+/// function's timeout, plus the batch window. A batch size above 10 needs
+/// a batch window of at least a second; the window is at most 300 seconds.
+/// See <https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html>,
+/// and for maximum concurrency, from 2 through 1,000,
+/// <https://docs.aws.amazon.com/lambda/latest/api/API_ScalingConfig.html>.
+fn check(props: &SubscriptionProps) -> Result<()> {
+    let batch_size = props.batch_size.unwrap_or(10);
+    let window = props.batch_window.unwrap_or(0);
+    if !(1..=10_000).contains(&batch_size) {
+        return Err(Error::invalid(format!(
+            "the batch size of a queue consumer is from 1 through 10000, not {batch_size}"
+        )));
+    }
+    if window > 300 {
+        return Err(Error::invalid(format!(
+            "the batch window of a queue consumer is at most 300 seconds, not {window}"
+        )));
+    }
+    if batch_size > 10 && window == 0 {
+        return Err(Error::invalid(format!(
+            "Lambda hands a consumer more than 10 messages at once only with a batch window. Set `batch_window` on the consumer to at least 1 second, or its `batch_size` to at most 10 (see {SQS_EVENT_SOURCE})"
+        )));
+    }
+    if let Some(limit) = props.max_concurrency
+        && !(2..=1000).contains(&limit)
+    {
+        return Err(Error::invalid(format!(
+            "the maximum concurrency of a queue consumer is from 2 through 1000, not {limit}"
+        )));
+    }
+    if let (Some(timeout), Some(visibility)) = (props.function_timeout, props.visibility_timeout)
+        && timeout > visibility
+    {
+        let recommended = 6 * timeout + window;
+        return Err(Error::invalid(format!(
+            "the consumer may run for {timeout} seconds, longer than its queue hides a message it hands out ({visibility} seconds), so a message could be delivered again while it is still being processed. Raise `visibility_timeout` on the queue to at least {timeout}, and AWS recommends {recommended}: six times the timeout, plus the batch window. Or lower `timeout` on the function to at most {visibility} (see {SQS_EVENT_SOURCE})"
+        )));
+    }
+    Ok(())
+}
+
 fn subscription_attrs(
     mapping: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
 ) -> Result<SubscriptionAttrs> {
@@ -315,6 +375,11 @@ fn subscription_attrs(
             .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?
             .to_owned(),
         batch_size: mapping.batch_size().unwrap_or(10) as u32,
+        batch_window: mapping.maximum_batching_window_in_seconds().unwrap_or(0) as u32,
+        max_concurrency: mapping
+            .scaling_config()
+            .and_then(|config| config.maximum_concurrency())
+            .map(|limit| limit as u32),
         partial_failures: mapping
             .function_response_types()
             .contains(&ReportBatchItemFailures),
@@ -358,10 +423,8 @@ impl Provider<Subscription> for Aws {
     }
 
     async fn plan(&self, request: Planning<'_, Subscription>) -> Result<Forecast<Subscription>> {
-        if let Some(n) = request.props.and_then(|p| p.batch_size)
-            && !(1..=10).contains(&n)
-        {
-            return Err(Error::invalid("SQS batch size must be between 1 and 10"));
+        if let Some(props) = request.props {
+            check(props)?;
         }
         Ok(request.forecast())
     }
@@ -386,10 +449,12 @@ impl Provider<Subscription> for Aws {
     async fn apply(&self, request: Apply<'_, Subscription>) -> Result<SubscriptionAttrs> {
         let client = aws_sdk_lambda::Client::new(self.config().await);
         let props = request.props;
+        check(props)?;
         let batch_size = props.batch_size.unwrap_or(10);
-        if !(1..=10).contains(&batch_size) {
-            return Err(Error::invalid("SQS batch size must be between 1 and 10"));
-        }
+        let batch_window = props.batch_window.unwrap_or(0);
+        let scaling = ScalingConfig::builder()
+            .set_maximum_concurrency(props.max_concurrency.map(|limit| limit as i32))
+            .build();
         let uuid = if let Some(existing) = mapping(&client, props).await? {
             let uuid = existing
                 .uuid()
@@ -418,10 +483,20 @@ impl Provider<Subscription> for Aws {
                 .uuid(&uuid)
                 .set_enabled(self.local_delivery.then_some(false))
                 .batch_size(batch_size as i32)
+                .maximum_batching_window_in_seconds(batch_window as i32)
+                // An empty configuration removes a limit set before.
+                .scaling_config(scaling)
                 .function_response_types(ReportBatchItemFailures)
                 .send()
                 .await
-                .map_err(|e| describe(&e))?;
+                .map_err(|e| match crate::aws::code(&e) {
+                    // A mapping that is still being created or enabled
+                    // cannot be updated yet.
+                    Some("ResourceInUseException") => {
+                        Error::not_ready("the event source mapping is changing state")
+                    }
+                    _ => describe(&e),
+                })?;
             uuid
         } else {
             if request.prior.is_some() {
@@ -435,6 +510,8 @@ impl Provider<Subscription> for Aws {
                 .function_name(&props.function_arn)
                 .set_enabled(self.local_delivery.then_some(false))
                 .batch_size(batch_size as i32)
+                .maximum_batching_window_in_seconds(batch_window as i32)
+                .set_scaling_config(props.max_concurrency.is_some().then_some(scaling))
                 .function_response_types(ReportBatchItemFailures)
                 .set_tags(Some(tags(request.identity)))
                 .send()
@@ -448,6 +525,8 @@ impl Provider<Subscription> for Aws {
             function_arn: props.function_arn.clone(),
             uuid,
             batch_size,
+            batch_window,
+            max_concurrency: props.max_concurrency,
             partial_failures: true,
         })
     }
@@ -478,5 +557,58 @@ impl Provider<Subscription> for Aws {
             return Err(Error::not_ready("waiting for Lambda to detach the queue"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SubscriptionProps, check};
+
+    fn props(timeout: u32, visibility: u32) -> SubscriptionProps {
+        serde_json::from_value(serde_json::json!({
+            "queue_arn": "arn:aws:sqs:eu-north-1:1:jobs",
+            "function_arn": "arn:aws:lambda:eu-north-1:1:function:consume",
+            "function_timeout": timeout,
+            "visibility_timeout": visibility,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_consumer_may_run_as_long_as_its_queue_hides_a_message_and_no_longer() {
+        check(&props(30, 30)).unwrap();
+        check(&props(10, 180)).unwrap();
+        let mut slow = props(60, 30);
+        slow.batch_window = Some(20);
+        let error = check(&slow).unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "the consumer may run for 60 seconds, longer than its queue hides a message it hands out (30 seconds), so a message could be delivered again while it is still being processed. Raise `visibility_timeout` on the queue to at least 60, and AWS recommends 380: six times the timeout, plus the batch window. Or lower `timeout` on the function to at most 30"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn batches_follow_lambdas_limits() {
+        let with = |size, window, concurrency| {
+            let mut props = props(10, 60);
+            props.batch_size = size;
+            props.batch_window = window;
+            props.max_concurrency = concurrency;
+            check(&props).map_err(|e| e.to_string())
+        };
+        assert!(with(Some(10), None, None).is_ok());
+        assert!(with(Some(10_000), Some(1), Some(2)).is_ok());
+        assert!(with(Some(0), None, None).is_err());
+        assert!(with(Some(10_001), Some(1), None).is_err());
+        assert!(
+            with(Some(11), None, None)
+                .unwrap_err()
+                .contains("Set `batch_window` on the consumer to at least 1 second")
+        );
+        assert!(with(None, Some(301), None).is_err());
+        assert!(with(None, None, Some(1)).is_err());
+        assert!(with(None, None, Some(1001)).is_err());
     }
 }

@@ -220,3 +220,39 @@ async fn a_consumer_names_what_its_mapping_was_called() {
         ["team/Delivery"]
     );
 }
+
+/// How messages are batched is said on the consumer, and its mapping is
+/// handed both timeouts so that planning can compare them.
+#[tokio::test]
+async fn a_consumer_says_how_its_queue_delivers() {
+    let app = Stack::new("jobs").program(|cx| async move {
+        cx.add(
+            lambda::Function::new("Drain")
+                .handler(drain)
+                .timeout(20u32)
+                .batch_size(50u32)
+                .batch_window(5u32)
+                .max_concurrency(4u32),
+        );
+        Ok(spelter::outputs! {})
+    });
+    let doc = app.document(&Options::stage("test")).await.unwrap().write();
+    let mapping = doc["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "DrainSubscription")
+        .unwrap();
+    assert_eq!(
+        mapping["props"],
+        json!({
+            "queue_arn": {"$ref": ["Jobs", "arn"]},
+            "function_arn": {"$ref": ["Drain", "arn"]},
+            "function_timeout": {"$ref": ["Drain", "timeout"]},
+            "visibility_timeout": {"$ref": ["Jobs", "visibility_timeout"]},
+            "batch_size": 50,
+            "batch_window": 5,
+            "max_concurrency": 4,
+        })
+    );
+}
