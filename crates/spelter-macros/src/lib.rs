@@ -6,8 +6,8 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::{
-    Attribute, DeriveInput, Error, Field, Fields, GenericArgument, Ident, ItemStruct, LitStr,
-    PathArguments, Result, Token, Type, parse_macro_input,
+    Attribute, DeriveInput, Error, Field, Fields, GenericArgument, Ident, LitStr, PathArguments,
+    Result, Token, Type, parse_macro_input,
 };
 
 /// The arguments of `#[resource("Type.Name", attrs = Attrs, provider = Provider)]`.
@@ -139,7 +139,7 @@ fn is_secret(ty: &Type) -> bool {
 }
 
 fn named_fields<'a>(
-    item: &'a mut ItemStruct,
+    item: &'a mut DeriveInput,
     macro_name: &str,
 ) -> Result<&'a mut syn::FieldsNamed> {
     if !item.generics.params.is_empty() {
@@ -148,7 +148,16 @@ fn named_fields<'a>(
             format!("#[{macro_name}] does not support generic structs"),
         ));
     }
-    match &mut item.fields {
+    let span = item.span();
+    let syn::Data::Struct(data) = &mut item.data else {
+        return Err(Error::new(
+            span,
+            format!(
+                "#[{macro_name}] needs a struct with named fields, for example `struct Bucket {{}}`"
+            ),
+        ));
+    };
+    match &mut data.fields {
         Fields::Named(fields) => Ok(fields),
         other => Err(Error::new(
             other.span(),
@@ -200,13 +209,13 @@ fn named_fields<'a>(
 #[proc_macro_attribute]
 pub fn resource(arguments: TokenStream, input: TokenStream) -> TokenStream {
     let arguments = parse_macro_input!(arguments as ResourceArgs);
-    let item = parse_macro_input!(input as ItemStruct);
+    let item = parse_macro_input!(input as DeriveInput);
     expand_resource(arguments, item)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
 
-fn expand_resource(arguments: ResourceArgs, mut item: ItemStruct) -> Result<TokenStream2> {
+fn expand_resource(arguments: ResourceArgs, mut item: DeriveInput) -> Result<TokenStream2> {
     let name = item.ident.clone();
     let visibility = item.vis.clone();
     let struct_docs = doc_attributes(&item.attrs);
@@ -460,13 +469,13 @@ pub fn attrs(arguments: TokenStream, input: TokenStream) -> TokenStream {
         .into_compile_error()
         .into();
     }
-    let item = parse_macro_input!(input as ItemStruct);
+    let item = parse_macro_input!(input as DeriveInput);
     expand_attrs(item)
         .unwrap_or_else(Error::into_compile_error)
         .into()
 }
 
-fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
+fn expand_attrs(mut item: DeriveInput) -> Result<TokenStream2> {
     let name = item.ident.clone();
     let visibility = item.vis.clone();
     let outputs_name = format_ident!("{}Outputs", name);
