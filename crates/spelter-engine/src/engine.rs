@@ -352,6 +352,14 @@ fn protected(action: &str) -> Error {
     ))
 }
 
+/// A replacement at the address of the object it replaces must delete that
+/// object first. That cannot be done for an object that is to be kept.
+fn overwrites_what_it_replaces() -> Error {
+    Error::conflict(
+        "the replacement would overwrite its current physical object; choose a different name",
+    )
+}
+
 fn already_exists() -> Error {
     Error::conflict(
         "it already exists and was not created by this stack; deploy with --adopt to take it over",
@@ -878,6 +886,12 @@ impl<'e> Engine<'e> {
                         ..candidate
                     };
                     if provider.physical_key(previous, old.props())? == current_key {
+                        // Resuming is held to the rule a fresh replacement
+                        // meets below. Retention may have been turned on
+                        // since the crash, and the old object is still there.
+                        if row.retain() || resource.retain {
+                            return Err(overwrites_what_it_replaces());
+                        }
                         retiring = Some(Observe {
                             identity: previous,
                             props: old.props(),
@@ -892,9 +906,7 @@ impl<'e> Engine<'e> {
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
                     if !delete_first || row.retain() || resource.retain {
-                        return Err(Error::conflict(
-                            "the replacement would overwrite its current physical object; choose a different name",
-                        ));
+                        return Err(overwrites_what_it_replaces());
                     }
                     retiring = Some(Observe {
                         identity: current,
