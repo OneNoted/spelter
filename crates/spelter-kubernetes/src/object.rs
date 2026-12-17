@@ -501,13 +501,19 @@ fn in_place(manifest: &Manifest, status: &Status, advice: &str) -> Error {
     ))
 }
 
+/// Whether the controller has acted on the latest spec. Until then a
+/// Deployment's status and revision describe the previous one.
+fn observed(object: &DynamicObject) -> bool {
+    object.data["status"]["observedGeneration"]
+        .as_i64()
+        .unwrap_or_default()
+        >= object.metadata.generation.unwrap_or_default()
+}
+
 fn readiness(manifest: &Manifest, object: &DynamicObject) -> Result<bool> {
     let status = &object.data["status"];
     let condition = |kind: &str, truth: &str| condition(status, kind, truth);
-    let observed = || {
-        status["observedGeneration"].as_i64().unwrap_or_default()
-            >= object.metadata.generation.unwrap_or_default()
-    };
+    let observed = || observed(object);
     let replicas = || object.data["spec"]["replicas"].as_u64().unwrap_or(1);
     let count = |field: &str| status[field].as_u64().unwrap_or(0);
     let ready = match (manifest.group_version().0, manifest.kind()) {
@@ -944,7 +950,10 @@ impl Kubernetes {
                 )));
             }
             let ready = readiness(manifest, &object);
-            if let Some(restarts) = restarts {
+            // Never blame the new revision for the crashes of the one before.
+            if let Some(restarts) = restarts
+                && observed(&object)
+            {
                 self.check_containers(manifest, &object, restarts).await?;
             }
             if ready? {
