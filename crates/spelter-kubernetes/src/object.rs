@@ -663,29 +663,38 @@ async fn submit(
         }
         // Never take a field from another manager. The resourceVersion
         // turns a race between our ownership check and the PATCH into 409.
-        let (Some(version), Some(uid)) =
-            (&current.metadata.resource_version, &current.metadata.uid)
+        let (Some(mut version), Some(uid)) = (current.resource_version(), &current.metadata.uid)
         else {
             bail!("{} has no resourceVersion or UID", manifest.key());
         };
-        desired["metadata"]["resourceVersion"] = json!(version);
         desired["metadata"]["uid"] = json!(uid);
         let mut params = PatchParams::apply(&manager).validation_strict();
         params.dry_run = dry_run;
-        match api
-            .patch(manifest.name(), &params, &Patch::Apply(desired))
-            .await
-        {
-            Err(kube::Error::Api(status)) => {
-                if let Some(conflict) = manager_conflict(manifest, &status) {
-                    return Err(conflict);
-                }
-                if status.code == 422 {
-                    return Ok(Err(status));
-                }
-                Err(classify(kube::Error::Api(status)))
+        let mut attempts = 0..8;
+        loop {
+            if attempts.next().is_none() {
+                bail!("{} kept changing during the update", manifest.key());
             }
-            result => result.map_err(classify),
+            desired["metadata"]["resourceVersion"] = json!(version);
+            let patch = Patch::Apply(desired.clone());
+            match api.patch(manifest.name(), &params, &patch).await {
+                Err(kube::Error::Api(status)) => {
+                    if let Some(conflict) = manager_conflict(manifest, &status) {
+                        return Err(conflict);
+                    }
+                    if status.code == 422 {
+                        return Ok(Err(status));
+                    }
+                    match status_only(api, current, status, &version).await? {
+                        Some(next) => version = next,
+                        None => bail!(
+                            "{} disappeared during an update. Plan again",
+                            manifest.key()
+                        ),
+                    }
+                }
+                result => break result.map_err(classify),
+            }
         }
     } else {
         // POST rather than an upsert. If someone occupied the target after
@@ -808,6 +817,29 @@ fn without_status(mut object: DynamicObject) -> DynamicObject {
     object
 }
 
+/// A write pinned to a revision of `seen` was refused. Controllers report
+/// status in between, particularly while pods start or crash. If only that
+/// changed, the revision to pin next, or none if the object has gone.
+/// Anything else is the refusal.
+async fn status_only(
+    api: &Api<DynamicObject>,
+    seen: &DynamicObject,
+    refusal: Box<Status>,
+    pinned: &str,
+) -> Result<Option<String>> {
+    let Some(fresh) = api.get_opt(&seen.name_any()).await.map_err(classify)? else {
+        return Ok(None);
+    };
+    let version = fresh.resource_version();
+    if refusal.code != 409
+        || version.as_deref() == Some(pinned)
+        || without_status(fresh) != without_status(seen.clone())
+    {
+        return Err(classify(kube::Error::Api(refusal)));
+    }
+    Ok(version)
+}
+
 /// Delete exactly this revision. Orphaning leaves a Deployment's
 /// ReplicaSets and pods running for its successor to retire.
 async fn delete_revision(
@@ -815,11 +847,10 @@ async fn delete_revision(
     object: &DynamicObject,
     orphan: bool,
 ) -> Result<()> {
-    let uid = object.uid().ok_or_else(|| Error::invalid("missing UID"))?;
-    let name = object.name_any();
-    let mut revision = object.resource_version();
+    let (Some(uid), Some(mut version)) = (object.uid(), object.resource_version()) else {
+        bail!("{} has no resourceVersion or UID", object.name_any());
+    };
     for _ in 0..8 {
-        let version = revision.ok_or_else(|| Error::invalid("missing resourceVersion"))?;
         let params = DeleteParams {
             preconditions: Some(Preconditions {
                 resource_version: Some(version.clone()),
@@ -831,28 +862,19 @@ async fn delete_revision(
                 DeleteParams::foreground()
             }
         };
-        match api.delete(&name, &params).await {
+        match api.delete(&object.name_any(), &params).await {
             Ok(_) => return Ok(()),
             Err(kube::Error::Api(status)) if status.code == 404 => return Ok(()),
-            Err(kube::Error::Api(status)) if status.code == 409 => {
-                // Controllers can report status between GET and DELETE.
-                // Pin each attempt to a revision of the same reviewed object.
-                let Some(fresh) = api.get_opt(&name).await.map_err(classify)? else {
-                    return Ok(());
-                };
-                revision = fresh.resource_version();
-                if revision.as_ref() == Some(&version)
-                    || without_status(fresh) != without_status(object.clone())
-                {
-                    return Err(classify(kube::Error::Api(status)));
+            Err(kube::Error::Api(status)) => {
+                match status_only(api, object, status, &version).await? {
+                    Some(next) => version = next,
+                    None => return Ok(()),
                 }
             }
             Err(error) => return Err(classify(error)),
         }
     }
-    Err(Error::conflict(format!(
-        "{name} kept changing during deletion"
-    )))
+    bail!("{} kept changing during deletion", object.name_any())
 }
 
 impl Kubernetes {
@@ -1185,7 +1207,7 @@ mod admission {
     use super::*;
 
     #[tokio::test]
-    async fn delete_retries_only_if_the_controller_updated_status() -> Result<()> {
+    async fn writes_retry_only_if_the_controller_updated_status() -> Result<()> {
         use k8s_openapi::api::apps::v1::Deployment;
         use kube::{Client, Config, api::ApiResource};
         use wiremock::{
@@ -1199,7 +1221,12 @@ mod admission {
                 "annotations":{OWNER:"mine"}},
             "spec":{"replicas":2}, "status":{"readyReplicas":1}
         });
-        for change in ["status", "uid", "owner", "spec", "unchanged"] {
+        let manifest = Manifest::new(json!({"apiVersion":"apps/v1","kind":"Deployment",
+            "metadata":{"name":"api"},"spec":{"replicas":2}}))?;
+        for (change, write) in ["status", "uid", "owner", "spec", "unchanged"]
+            .into_iter()
+            .flat_map(|change| [(change, "DELETE"), (change, "PATCH")])
+        {
             let server = MockServer::start().await;
             let api = Api::namespaced_with(
                 Client::try_from(Config::new(server.uri().parse().unwrap()))?,
@@ -1219,12 +1246,14 @@ mod admission {
                 _ => {}
             }
             let revision = |version| {
-                body_partial_json(json!({
-                    "preconditions":{"uid":"original","resourceVersion":version},
-                    "propagationPolicy":"Foreground"
-                }))
+                body_partial_json(if write == "DELETE" {
+                    json!({"preconditions":{"uid":"original","resourceVersion":version},
+                        "propagationPolicy":"Foreground"})
+                } else {
+                    json!({"metadata":{"uid":"original","resourceVersion":version}})
+                })
             };
-            Mock::given(method("DELETE"))
+            Mock::given(method(write))
                 .and(revision("11"))
                 .respond_with(ResponseTemplate::new(409).set_body_json(json!({
                     "apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict",
@@ -1238,15 +1267,25 @@ mod admission {
                 .expect(1)
                 .mount(&server)
                 .await;
-            Mock::given(method("DELETE"))
+            Mock::given(method(write))
                 .and(revision("12"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(&next))
                 .expect(u64::from(change == "status"))
                 .mount(&server)
                 .await;
-            let result =
-                delete_revision(&api, &serde_json::from_value(current.clone())?, false).await;
-            assert_eq!(result.is_ok(), change == "status", "{change} {result:?}");
+            let seen = serde_json::from_value(current.clone())?;
+            let result = if write == "DELETE" {
+                delete_revision(&api, &seen, false).await
+            } else {
+                submit(&api, &manifest, "mine", Some(&seen), false, None)
+                    .await
+                    .map(|_| ())
+            };
+            assert_eq!(
+                result.is_ok(),
+                change == "status",
+                "{change} {write} {result:?}"
+            );
             server.verify().await;
         }
         Ok(())
