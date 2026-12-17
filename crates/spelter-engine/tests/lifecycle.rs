@@ -553,7 +553,8 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
     world.deploy(&archive("eu")).unwrap();
     let loss = "    this also deletes every record in it";
 
-    // Replaced: the line sits under the generation that goes.
+    // Replaced: the line sits under the generation that goes, and says
+    // that the replacement does not inherit what it held.
     let plan = world.plan(&archive("us")).unwrap();
     let text = plan.to_string();
     let lines: Vec<&str> = text.lines().collect();
@@ -561,7 +562,11 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
         .iter()
         .position(|line| line.starts_with("    delete after deployment"))
         .unwrap_or_else(|| panic!("{text}"));
-    assert_eq!(lines[at + 1], loss, "{text}");
+    assert_eq!(
+        lines[at + 1],
+        format!("{loss}; none of it is copied to the replacement"),
+        "{text}"
+    );
     assert_eq!(
         plan.change("Archive").unwrap().removals[0].loses.as_deref(),
         Some("every record in it")

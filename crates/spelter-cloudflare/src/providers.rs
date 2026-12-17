@@ -166,9 +166,14 @@ fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<PublicAttrs<R>> {
 }
 
 /// A resource the provider creates: a local stand-in, or the REST API.
+/// `holds` finishes a plan's "this also deletes ..." for one it deletes.
 macro_rules! managed_provider {
-    ($resource:ty $(, $generic:ident)?) => {
+    ($resource:ty $(, $generic:ident)?; $holds:expr) => {
         impl$(<$generic: 'static>)? Provider<$resource> for Cloudflare {
+            fn holds(&self, _: &<$resource as spelter::Resource>::Props) -> Option<String> {
+                $holds.map(str::to_owned)
+            }
+
             /// The provider needs to create, change and delete exactly what
             /// the props describe, and nothing else in the account.
             fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
@@ -228,12 +233,14 @@ macro_rules! managed_provider {
     };
 }
 
-managed_provider!(Namespace);
-managed_provider!(Queue<T>, T);
-managed_provider!(Bucket);
-managed_provider!(Database);
-managed_provider!(Index);
-managed_provider!(crate::worker::Domain);
+managed_provider!(Namespace; Some("every key and value in it"));
+managed_provider!(Queue<T>, T; Some("every message in it not yet delivered"));
+// Cloudflare refuses to delete a bucket that holds objects, and Spelter
+// never empties one, so deleting a bucket cannot take an object with it.
+managed_provider!(Bucket; None::<&str>);
+managed_provider!(Database; Some("every table and row in it"));
+managed_provider!(Index; Some("every vector in it"));
+managed_provider!(crate::worker::Domain; None::<&str>);
 
 /// Something outside the stack that the program looks up: never created,
 /// changed or deleted.

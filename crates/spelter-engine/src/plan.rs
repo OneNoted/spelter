@@ -339,7 +339,14 @@ impl Change {
             }
             text.push_str(&format!("    {line}\n"));
             if let Some(loses) = &removal.loses {
-                let line = format!("this also deletes {loses}");
+                // The engine never carries anything from one generation to
+                // the next, whatever the provider: say so, so a reviewer
+                // does not take a replacement for a move.
+                let line = if self.action == Action::Replace {
+                    format!("this also deletes {loses}; none of it is copied to the replacement")
+                } else {
+                    format!("this also deletes {loses}")
+                };
                 text.push_str(&format!("    {}\n", paint.red(&line)));
             }
         }

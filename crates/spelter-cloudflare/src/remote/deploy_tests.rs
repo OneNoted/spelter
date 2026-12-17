@@ -724,3 +724,95 @@ mod consumers {
         assert_eq!(account.scripts.len(), 1);
     }
 }
+
+/// A plan says what replacing or deleting a store deletes with it, under
+/// the generation that goes, and nothing for an R2 bucket, which
+/// Cloudflare refuses to delete while it holds an object.
+#[tokio::test]
+async fn a_plan_says_what_deleting_a_store_loses() {
+    use crate::{d1, kv, queues, r2, vectorize};
+
+    let (server, _account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |second: bool| {
+        Stack::new("stores")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let notes = kv::Namespace::new("Notes");
+                cx.add(if second {
+                    notes.jurisdiction("eu")
+                } else {
+                    notes
+                });
+                if !second {
+                    cx.add(r2::Bucket::new("Files"));
+                    cx.add(d1::Database::new("Orders"));
+                    cx.add(queues::Queue::<String>::new("Jobs"));
+                    cx.add(vectorize::Index::new(
+                        "Docs",
+                        2u32,
+                        vectorize::Metric::Cosine,
+                    ));
+                }
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(false).deploy(&options).await.unwrap();
+    let plan = app(true).plan(&options).await.unwrap();
+    let loses = |id: &str| {
+        let change = plan.change(id).unwrap();
+        change
+            .removals
+            .last()
+            .and_then(|removal| removal.loses.clone())
+    };
+    assert_eq!(plan.change("Notes").unwrap().action, Action::Replace);
+    assert_eq!(loses("Notes").as_deref(), Some("every key and value in it"));
+    assert_eq!(plan.change("Orders").unwrap().action, Action::Delete);
+    assert_eq!(
+        loses("Orders").as_deref(),
+        Some("every table and row in it")
+    );
+    assert_eq!(
+        loses("Jobs").as_deref(),
+        Some("every message in it not yet delivered")
+    );
+    assert_eq!(loses("Docs").as_deref(), Some("every vector in it"));
+    assert_eq!(loses("Files"), None);
+
+    let text = plan.render(false);
+    let lines: Vec<&str> = text.lines().collect();
+    let under = |heading: &str| {
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with(heading))
+            .unwrap_or_else(|| panic!("{heading} in {text}"));
+        lines[at + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("    "))
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let replaced = under("± Notes");
+    let at = replaced
+        .iter()
+        .position(|line| line.starts_with("    delete after deployment"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        replaced[at + 1],
+        "    this also deletes every key and value in it; none of it is copied to the replacement",
+        "{text}"
+    );
+    assert!(
+        under("- Orders").contains(&"    this also deletes every table and row in it"),
+        "{text}"
+    );
+    assert!(
+        !under("- Files")
+            .iter()
+            .any(|line| line.contains("this also deletes")),
+        "{text}"
+    );
+}
