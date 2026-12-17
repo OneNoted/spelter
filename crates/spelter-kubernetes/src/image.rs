@@ -193,7 +193,7 @@ pub struct RustImage {
     package: Option<String>,
     repository: Option<String>,
     release: bool,
-    /// None selects the architecture that the cluster's nodes run.
+    /// None builds for this machine, which the cluster's nodes must run.
     architecture: Option<String>,
     features: Vec<String>,
     defaults: bool,
@@ -207,25 +207,17 @@ struct ImageBuild {
     image: RustImage,
     repository: String,
     local: bool,
-    dev: bool,
 }
 
 impl spelter::Computation for ImageBuild {
     type Output = Built;
 
     async fn run(&self) -> Result<Built> {
-        // A dev session runs kind on this machine. Otherwise ask the cluster
-        // that the default client selects. Delivery checks the nodes again.
-        let nodes = match &self.image.architecture {
-            None if !self.dev => match Kubernetes::default().selected() {
-                Ok(_) => Kubernetes::default().node_architectures().await?,
-                Err(_) => vec![],
-            },
-            _ => vec![],
-        };
+        // A build has no Kubernetes client. Without a choice it targets this
+        // machine, and delivery planning checks that the nodes can run it.
         let (target, architecture) = choose_architecture(
             self.image.architecture.as_deref(),
-            &nodes,
+            &[],
             std::env::consts::ARCH,
         )?;
         self.image
@@ -234,7 +226,20 @@ impl spelter::Computation for ImageBuild {
     }
 }
 
-/// The Rust target and OCI architecture of an image: the one requested,
+/// Apply the decision that the build could not make without a client: the
+/// nodes must run the image, and a cluster whose nodes differ needs a choice.
+fn runs_on(reference: &str, built: &str, chosen: bool, nodes: &[String]) -> Result<()> {
+    let (_, needed) = choose_architecture(chosen.then_some(built), nodes, built)?;
+    if needed != built || !(nodes.is_empty() || nodes.iter().any(|n| n == built)) {
+        bail!(
+            "{reference} is built for {built}, but the cluster's nodes run {}. Build for them with RustImage::architecture({needed:?})",
+            nodes.join(", "),
+        );
+    }
+    Ok(())
+}
+
+/// The Rust target and OCI architecture an image needs: the one requested,
 /// otherwise the one that every node runs, otherwise this machine's. A
 /// cluster whose nodes differ needs an explicit choice.
 fn choose_architecture(
@@ -362,8 +367,10 @@ impl RustImage {
         self.release = true;
         self
     }
-    /// Build for amd64 or arm64 instead of the architecture that every
-    /// node of the cluster runs.
+    /// Build for amd64 or arm64. By default an image targets the machine
+    /// that plans it, since a build has no Kubernetes client. Planning
+    /// refuses an image that the cluster's nodes do not run and names the
+    /// architecture to choose. A cluster whose nodes differ needs a choice.
     pub fn architecture(mut self, arch: impl Into<String>) -> Self {
         self.architecture = Some(arch.into());
         self
@@ -403,7 +410,7 @@ impl RustImage {
         if let Some(requested) = &self.architecture {
             choose_architecture(Some(requested), &[], std::env::consts::ARCH)?;
         }
-        let dev = matches!(cx.phase(), Phase::Dev);
+        let chosen = self.architecture.is_some();
         let extra = self.ca_certificates.is_some();
         let registry = if matches!(cx.phase(), Phase::Dev) {
             None
@@ -421,7 +428,6 @@ impl RustImage {
             image: self,
             repository: repo.clone(),
             local,
-            dev,
         });
         let digest = built.map(|image| image.reference);
         let mut delivery = Delivery::new(
@@ -433,6 +439,9 @@ impl RustImage {
         if extra {
             delivery =
                 delivery.certificates(built.map(|image| image.certificates.unwrap_or_default()));
+        }
+        if chosen {
+            delivery = delivery.chosen(true);
         }
         let delivered = cx.add(
             delivery
@@ -625,6 +634,8 @@ pub struct Delivery {
     pub kind: bool,
     /// PEM roots added to the image's system roots.
     pub certificates: Option<String>,
+    /// The architecture was chosen rather than taken from the build host.
+    pub chosen: Option<bool>,
 }
 
 #[spelter::attrs]
@@ -777,14 +788,12 @@ impl Provider<Delivery> for Kubernetes {
             self.kind_cluster().await?;
         }
         let nodes = self.node_architectures().await?;
-        if !nodes.is_empty() && !nodes.contains(&props.architecture) {
-            bail!(
-                "{} is built for {}, which no node of the cluster runs ({}). Choose the architecture with RustImage::architecture",
-                props.reference,
-                props.architecture,
-                nodes.join(", ")
-            );
-        }
+        runs_on(
+            &props.reference,
+            &props.architecture,
+            props.chosen == Some(true),
+            &nodes,
+        )?;
         props.archive()?;
         Ok(req.forecast().know(|out| &out.reference, &props.reference))
     }
@@ -843,11 +852,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_image_follows_the_nodes_unless_they_disagree() {
+    fn the_image_must_suit_the_nodes_unless_they_disagree() {
         let nodes = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let arm = ("aarch64-unknown-linux-musl", "arm64");
         let x86 = ("x86_64-unknown-linux-musl", "amd64");
-        // An x86 laptop deploying to an arm64 cluster builds for arm64.
+        // An x86 laptop deploying to an arm64 cluster needs an arm64 image.
         assert_eq!(
             choose_architecture(None, &nodes(&["arm64"; 3]), "x86_64").unwrap(),
             arm
@@ -856,7 +865,7 @@ mod tests {
             choose_architecture(None, &nodes(&["amd64"]), "aarch64").unwrap(),
             x86
         );
-        // Without a cluster to ask, as in a dev session, build for this machine.
+        // A build has no cluster to ask and targets this machine.
         assert_eq!(choose_architecture(None, &[], "aarch64").unwrap(), arm);
         // An explicit choice wins, also on a cluster whose nodes differ.
         let mixed = nodes(&["amd64", "arm64", "amd64"]);
@@ -874,6 +883,21 @@ mod tests {
         let error = choose_architecture(None, &nodes(&["s390x"]), "x86_64").unwrap_err();
         assert!(error.to_string().contains("s390x"), "{error}");
         assert!(choose_architecture(Some("riscv64"), &[], "x86_64").is_err());
+
+        // Planning applies the same rule to the image the build produced.
+        let image = "localhost/spelter/app@sha256:0";
+        runs_on(image, "amd64", false, &nodes(&["amd64", "amd64"])).unwrap();
+        runs_on(image, "amd64", false, &[]).unwrap();
+        let error = runs_on(image, "amd64", false, &nodes(&["arm64"])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(r#"RustImage::architecture("arm64")"#),
+            "{error}"
+        );
+        assert!(runs_on(image, "amd64", false, &mixed).is_err());
+        runs_on(image, "arm64", true, &mixed).unwrap();
+        assert!(runs_on(image, "arm64", true, &nodes(&["amd64"])).is_err());
     }
     /// Path, mode and contents of each entry in the image's one layer.
     fn layer(archive: &Archive) -> Vec<(String, u32, Vec<u8>)> {
