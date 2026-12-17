@@ -281,3 +281,122 @@ fn returning_to_a_released_address_should_require_adoption() {
     assert_eq!(machine.snapshot().cloud, base.cloud);
     assert!(retry.is_err());
 }
+
+// Branch from each crash on a seeded walk. Don't restore the clean state
+// until every retry has run against the exact interrupted cloud and rows.
+#[test]
+fn edit_the_replacement_and_its_policies_before_retrying_a_physical_name() {
+    let mut coverage = Coverage::default();
+    let mut refused = 0;
+    for (naming, delete_first) in [
+        (Naming::Fixed, true),
+        (Naming::Region, true),
+        (Naming::Region, false),
+    ] {
+        for seed in 1..=8 {
+            let machine = Machine::new(
+                seed,
+                Shape {
+                    naming,
+                    forecast: Forecast::Exact,
+                    faults: false,
+                    delete_first,
+                },
+            );
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut before = data(1);
+            machine.deploy(&before, &ApproveAll).unwrap();
+            for _ in 0..4 {
+                let base = machine.snapshot();
+                let mut after = data(before[0].region + 1 + rng.next() % 8);
+                after[0].lifecycle.retain = naming == Naming::Region && rng.below(2) == 0;
+                machine.restore(&base, None);
+                machine.deploy(&after, &ApproveAll).unwrap();
+                let clean = machine.snapshot();
+                let count = machine.sim.world().effects;
+                for stop in 0..count {
+                    machine.restore(&base, Some(stop));
+                    assert!(machine.deploy(&after, &ApproveAll).is_err());
+                    assert!(machine.sim.world().dead);
+                    coverage.crashes += 1;
+                    let crash = machine.snapshot();
+                    let row = &crash.rows["Data"];
+                    // Returning to a released regional name has its own
+                    // regression above. Roll back while it is still named.
+                    let mut targets = vec![after[0].region, after[0].region + 1 + rng.next() % 5];
+                    if naming == Naming::Fixed
+                        || row
+                            .retired()
+                            .iter()
+                            .any(|o| o.instance() == base.rows["Data"].current().instance())
+                    {
+                        targets.push(before[0].region);
+                    }
+                    for region in targets {
+                        for (retain, protect) in [(false, false), (true, false), (false, true)] {
+                            let mut retry = data(region);
+                            retry[0].lifecycle.retain = retain;
+                            retry[0].lifecycle.protect = protect;
+                            retry[0].size = 1 + rng.next() % 6;
+                            coverage.edits += 1;
+                            coverage.retains += usize::from(retain != after[0].lifecycle.retain);
+                            coverage.protects += usize::from(protect);
+                            coverage.replacements += usize::from(region != after[0].region);
+                            machine.restore(&crash, None);
+                            let result = machine.deploy(&retry, &ApproveAll);
+                            let now = machine.snapshot();
+                            let current =
+                                number(row.current().inputs().props.get("region")).unwrap();
+                            let pending = row.status() != Status::Live;
+                            let replacing =
+                                current != region && (!pending || naming != Naming::Fixed);
+                            let sharing = naming == Naming::Fixed
+                                && (replacing || row.retired().iter().any(|o| o.delete_first()));
+                            let conflict = (protect && replacing) || (sharing && retain);
+                            let case = format!(
+                                "{naming:?} first={delete_first} seed={seed} stop={stop} {current}->{region} retain={retain} protect={protect}"
+                            );
+                            if conflict {
+                                assert!(result.is_err(), "{case}");
+                                assert_eq!(machine.sim.world().effects, 0, "{case}");
+                                refused += 1;
+                                continue;
+                            }
+                            result.unwrap_or_else(|e| panic!("{case}: {e}"));
+                            let saved = &now.rows["Data"];
+                            assert_eq!(saved.status(), Status::Live, "{case}");
+                            assert!(saved.retired().is_empty(), "{case}");
+                            assert_eq!(
+                                (saved.retain(), saved.protect()),
+                                (retain, protect),
+                                "{case}"
+                            );
+                            let name = saved.current().attrs().unwrap()["name"].as_str().unwrap();
+                            let live = &now.cloud[name];
+                            assert_eq!(live.instance, saved.current().instance(), "{case}");
+                            assert_eq!((live.region, live.size), (region, retry[0].size), "{case}");
+                            let mut expected = crash.cloud.clone();
+                            expected.retain(|_, o| {
+                                retain
+                                    || (row.current().instance() != o.instance
+                                        && !row
+                                            .retired()
+                                            .iter()
+                                            .any(|x| x.instance() == o.instance))
+                            });
+                            if let Some(old) = expected.insert(name.into(), live.clone()) {
+                                assert_eq!(old.instance, live.instance, "{case}");
+                            }
+                            assert_eq!(now.cloud, expected, "{case}");
+                            assert!(machine.sim.world().violations.is_empty(), "{case}");
+                        }
+                    }
+                }
+                machine.restore(&clean, None);
+                before = after;
+            }
+        }
+    }
+    println!("Physical names {coverage:?}, {refused} refusals before writes");
+    assert!(refused > 0 && coverage.crashes > 400);
+}
