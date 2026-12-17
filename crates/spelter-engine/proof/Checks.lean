@@ -67,8 +67,6 @@ end Tests
 
 namespace Statements
 
-open Lean (Json)
-
 def lambda : Subject :=
   ⟨"App", "AWS.Lambda.Function", false, false, none, some 1, none, none, some "{}"⟩
 
@@ -121,6 +119,27 @@ def basic := provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/s
   stackFor {lambda with additional := none}
 ].all fun s => s.mayDo "App" .deleteMessage (.resource "Queue") &&
                s.mayDo "App" .deleteObject (.objects "Elsewhere")
+
+#guard (provider lambda.kind r#"{"publicUrl":{"extra":true}}"#).mayDo "stranger" .invokeFunction (.resource "App")
+
+-- Resolved plans retain the approved physical target in addition to its ID.
+def resolved : Policy :=
+  let bucket := {lambda with id := "Data", kind := "AWS.S3.Bucket", target := some "physical"}
+  let app := {lambda with
+    target := some "demo-app"
+    destination := some "aws:123:west"
+    additional := some r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole","parameter":{"actions":["ssm:GetParameter"],"effect":"Allow","resources":["arn:aws:ssm:west:123:parameter/spelter/demo-app/secrets"]}}"#}
+  let get : Binding := ⟨"read", r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":["arn:aws:s3:::physical/*"]}]"#⟩
+  ⟨"spelter.permissions.v1", "test", "dev", true, [
+    ⟨app, [get], [], []⟩, ⟨bucket, [], [], []⟩,
+    ⟨{bucket with id := "Other", target := some "other"}, [], [], []⟩], [], []⟩
+
+#guard permits ⟨resolved, resolved⟩
+#guard (resolved.interpret decode).mayDo "App" .getObject (.objects "Data")
+#guard !((resolved.interpret decode).mayDo "App" .getObject (.resource "Data"))
+#guard !((resolved.interpret decode).mayDo "App" .getObject (.objects "Other"))
+#guard (resolved.interpret decode).mayDo "App" .getParameter (.parameter "App")
+#guard !((resolved.interpret decode).mayDo "App" .getParameter (.parameter "Other"))
 
 def role := provider "Kubernetes.Object" r#"{"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["secrets"],"resourceNames":["db"]}]}"#
 #guard role.mayDo "App" (.verb "get") (.api "" "secrets" "db")

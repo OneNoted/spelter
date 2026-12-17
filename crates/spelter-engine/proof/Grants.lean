@@ -25,6 +25,7 @@ inductive Action where
 inductive Target where
   | resource (id : String)
   | objects (bucket : String)
+  | physical (kind name : String) (objects : Bool)
   | parameter (function : String)
   | logGroup (name : String)
   | delivery (queue function : String)
@@ -89,8 +90,19 @@ def Grant.allows (g : Grant) (who : String) (a : Action) (t : Target) : Bool :=
   (decide (g.id = who) && g.statement.allows a t) ||
   (g.statement.exposes && t == .resource g.id && (a == .invokeFunctionUrl || a == .invokeFunction))
 
+-- A resolved policy uses physical names. Include every matching subject,
+-- even when names coincide across accounts, regions or configurations.
+private def Subject.physical (s : Subject) (t : Target) : Option Target := do
+  let name ← s.target
+  match t with
+  | .resource id => if id == s.id then some (.physical s.kind name false) else none
+  | .objects id => if id == s.id then some (.physical s.kind name true) else none
+  | _ => none
+
 def Stack.mayDo (s : Stack) (who : String) (a : Action) (t : Target) : Bool :=
-  s.grants.any (·.allows who a t)
+  s.grants.any fun g => g.allows who a t ||
+    (s.report.resolved && s.report.resources.any fun r =>
+      (r.subject.physical t).any (g.allows who a))
 
 def Stack.principals (s : Stack) : List String :=
   s.report.resources.map (·.subject.id)
@@ -175,7 +187,14 @@ theorem permitsMayDo {c : Comparison} (ok : permits c) (d : Decoder) {p a t}
   obtain ⟨r, hr, used⟩ := List.mem_flatMap.mp hg
   obtain ⟨q, hq, cover⟩ := ((exactPolicy c).mp ok).2 r hr
   have ⟨⟨⟨⟨_, same⟩, bindings⟩, _⟩, _⟩ := (exactCoverage q r).mp cover
-  refine List.any_eq_true.mpr ⟨g, List.mem_flatMap.mpr ⟨q, hq, ?_⟩, yes⟩
+  refine List.any_eq_true.mpr ⟨g, List.mem_flatMap.mpr ⟨q, hq, ?_⟩, ?_⟩
+  case refine_2 =>
+    simp only [Policy.interpret, Bool.or_eq_true, Bool.and_eq_true, List.any_eq_true] at yes ⊢
+    obtain direct | ⟨_, target, ht, physical⟩ := yes
+    · exact .inl direct
+    obtain ⟨other, ho, covers⟩ := ((exactPolicy c).mp ok).2 target ht
+    rw [← ((exactCoverage _ _).mp covers).1.1.1.2] at physical
+    exact .inr ⟨((exactPolicy c).mp ok).1.1.1.1.2, other, ho, physical⟩
   obtain ⟨b, asked, grant⟩ := List.mem_flatMap.mp used
   rw [Access.grants, same]
   refine List.mem_flatMap.mpr ⟨b, ?_, grant⟩

@@ -67,10 +67,26 @@ private def arnRef (j : Json) : Read String := do
   requireShape (!id.isEmpty) "empty ARN reference"
   return id
 
+-- Only the concrete ARN forms emitted by the providers. Discarding the
+-- account and region can add matches but cannot exclude one.
+private def literal (arn : String) : Read Target := do
+  let invalid := s!"unsupported ARN {repr arn}"
+  let (kind, name, objects) ← match arn.splitOn ":" with
+    | ["arn", _, "s3", "", "", path] =>
+      if path.endsWith "/*" then pure ("AWS.S3.Bucket", (path.dropEnd 2).toString, true)
+      else pure ("AWS.S3.Bucket", path, false)
+    | ["arn", _, "sqs", _, _, name] => pure ("AWS.SQS.Queue", name, false)
+    | ["arn", _, "lambda", _, _, "function", name] => pure ("AWS.Lambda.Function", name, false)
+    | _ => throw invalid
+  requireShape (!name.isEmpty && name.toList.all fun c => c.isAlphanum || ['-', '_', '.'].contains c) invalid
+  return .physical kind name objects
+
 -- Object access means access to *some* key. Collapse even a restricted
 -- prefix to the object's bucket, never to the bucket ARN itself.
-def resource (j : Json) : Read Pattern := do
+def resource (resolved : Bool) (j : Json) : Read Pattern := do
   if j == .str "*" then return .any
+  if let .str arn := j then
+    if resolved then return .exact (← literal arn)
   if (optional j "$ref").isSome then return .exact (.resource (← arnRef j))
   if let some concat := optional j "$concat" then
     fields j ["$concat"]
@@ -82,19 +98,34 @@ def resource (j : Json) : Read Pattern := do
       return .exact (.objects id)
   throw s!"unsupported resource {j.compress}"
 
-def statement (j : Json) : Read Statement := do
+def statement (resolved : Bool) (j : Json) : Read Statement := do
   fields j ["effect", "actions", "resources"]
   requireShape ((← string j "effect") == "Allow") "only Allow is supported"
   let allowed := (← (← strings j "actions").mapM expand).flatten
-  let targets ← (← j.getObjValAs? (List Json) "resources").mapM resource
+  let targets ← (← j.getObjValAs? (List Json) "resources").mapM (resource resolved)
   requireShape (!allowed.isEmpty && !targets.isEmpty) "empty IAM statement"
   return .allow allowed targets
+
+private def endpoint (s : Subject) (kind : String) (j : Json) : Read String := do
+  if s.target.isSome then
+    let arn ← j.getStr?
+    let .physical ty _ false ← literal arn | throw "invalid event source"
+    requireShape (ty == kind) "wrong event source kind"
+    return arn
+  arnRef j
+
+private def parameterArn (s : Subject) : Read String := do
+  let some name := s.target
+    | return "arn:{partition}:ssm:{region}:{account}:parameter/spelter/{function}/secrets"
+  let partition :: account :: region :: _ := (s.destination.getD "").splitOn ":"
+    | throw "missing parameter destination"
+  return s!"arn:{partition}:ssm:{region}:{account}:parameter/spelter/{name}/secrets"
 
 def additional (s : Subject) (j : Json) : Read (List Statement) := do
   if s.kind == "AWS.Lambda.EventSourceMapping" then
     fields j ["source", "function"]
-    let queue ← arnRef (← j.getObjVal? "source")
-    let fn ← arnRef (← j.getObjVal? "function")
+    let queue ← endpoint s "AWS.SQS.Queue" (← j.getObjVal? "source")
+    let fn ← endpoint s "AWS.Lambda.Function" (← j.getObjVal? "function")
     return [.allow [.deliver] [.exact (.delivery queue fn)]]
   requireShape (s.kind == "AWS.Lambda.Function") "unsupported AWS resource"
   fields j ["managedPolicy", "parameter", "publicUrl"]
@@ -107,7 +138,7 @@ def additional (s : Subject) (j : Json) : Read (List Statement) := do
   if let some p := optional j "parameter" then
     fields p ["effect", "actions", "resources"]
     requireShape ((← string p "effect") == "Allow" && (← strings p "actions") == ["ssm:GetParameter"] &&
-      (← strings p "resources") == ["arn:{partition}:ssm:{region}:{account}:parameter/spelter/{function}/secrets"])
+      (← strings p "resources") == [← parameterArn s])
       s!"unsupported parameter grant {p.compress}"
     result := .allow [.getParameter] [.exact (.parameter s.id)] :: result
   if let some u := optional j "publicUrl" then
@@ -244,7 +275,7 @@ def decode : Decoder := fun s b => do
   if let some b := b then
     let js := (← (← Json.parse b.statement).getArr?).toList
     match s.kind with
-    | "AWS.Lambda.Function" => js.mapM AWS.statement
+    | "AWS.Lambda.Function" => js.mapM (AWS.statement s.target.isSome)
     | "Kubernetes.Object" => return (← js.mapM Kubernetes.binding).flatten
     | _ => throw s!"unsupported binding host {repr s.kind}"
   else
