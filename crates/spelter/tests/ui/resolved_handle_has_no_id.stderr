@@ -1,0 +1,29 @@
+error[E0599]: the method `id` exists for struct `Handle<Widget, Unsettled>`, but its trait bounds were not satisfied
+  --> tests/ui/resolved_handle_has_no_id.rs:16:31
+   |
+16 |     cx.resolve::<Inventory>().id().to_owned()
+   |                               ^^ method cannot be called on `Handle<Widget, Unsettled>` due to unsatisfied trait bounds
+   |
+  ::: tests/ui/../common/mod.rs
+   |
+   | #[spelter::attrs]
+   | ----------------- doesn't satisfy `WidgetAttrsOutputs: spelter::ResourceExt` or `WidgetAttrsOutputs: spelter::Resource`
+   |
+  ::: src/resource.rs
+   |
+   | pub struct Handle<R: Resource, S = Settled> {
+   | ------------------------------------------- doesn't satisfy `Handle<Widget, Unsettled>: spelter::ResourceExt` or `Handle<Widget, Unsettled>: spelter::Resource`
+   |
+   = note: the following trait bounds were not satisfied:
+           `Handle<Widget, Unsettled>: spelter::Resource`
+           which is required by `Handle<Widget, Unsettled>: spelter::ResourceExt`
+           `WidgetAttrsOutputs: spelter::Resource`
+           which is required by `WidgetAttrsOutputs: spelter::ResourceExt`
+note: the trait `spelter::Resource` must be implemented
+  --> src/resource.rs
+   |
+   | pub trait Resource: Sized + 'static {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: items from traits can only be used if the trait is implemented and in scope
+   = note: the following trait defines an item `id`, perhaps you need to implement it:
+           candidate #1: `spelter::ResourceExt`

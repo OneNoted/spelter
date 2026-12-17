@@ -841,6 +841,39 @@ async fn a_type_cannot_fall_to_the_root_from_a_scope_with_settings_of_its_own() 
     );
 }
 
+/// A handle that names a declared type shows the type, not a placeholder,
+/// and what is built from its outputs names the resource it settles on.
+#[tokio::test]
+async fn a_handle_named_by_type_shows_the_type_and_settles_its_outputs() {
+    let app = Stack::new("test").program(|cx| async move {
+        let inventory = cx.scope("team").resolve::<Inventory>();
+        assert_eq!(
+            format!("{inventory:?}"),
+            "Test.Widget(named by functions::Inventory)"
+        );
+        cx.scope("team")
+            .add(Widget::new("Copy").label(interpolate!("copy of {}", inventory.name)));
+        let added = cx.add(Inventory);
+        assert_eq!(format!("{added:?}"), "Test.Widget(Inventory)");
+        Ok(outputs! { inventory: inventory.name })
+    });
+    let doc = app.document(&options()).await.unwrap().write();
+    let copy = &doc["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "team/Copy")
+        .unwrap()["props"]["label"];
+    assert_eq!(
+        copy,
+        &json!({ "$concat": ["copy of ", { "$ref": ["Inventory", "name"] }] })
+    );
+    assert_eq!(
+        doc["outputs"]["inventory"],
+        json!({ "$ref": ["Inventory", "name"] })
+    );
+}
+
 /// A type that falls to the root while a resource of its kind and name was
 /// added where the scope that names it cannot see is refused too: the
 /// program meant that resource.

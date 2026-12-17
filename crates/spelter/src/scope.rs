@@ -11,9 +11,9 @@ use crate::collect::{Collected, Declared};
 #[cfg(not(spelter_function))]
 use crate::registry::{Manages, Registry};
 use crate::resource::{
-    Declaration, Declare, Handle, RemovalPolicy, Resource, Run, StackInfo, former_id,
+    Declaration, Declare, Handle, RemovalPolicy, Resource, Run, StackInfo, Unsettled, former_id,
 };
-use crate::settle::{Settled, Targets};
+use crate::settle::{Outcome, Targets};
 #[cfg(not(spelter_function))]
 use crate::value::Pending;
 
@@ -327,11 +327,11 @@ impl Scope {
         if !Arc::ptr_eq(&self.shared.owner, &target.owner) {
             locked(&self.shared.declared).errors.push(format!(
                 "cannot bind {:?} from a different stack evaluation",
-                target.id()
+                target.key()
             ));
         }
         let mut scope = self.clone();
-        Arc::make_mut(&mut scope.bindings).insert(TypeId::of::<D>(), target.id().to_owned());
+        Arc::make_mut(&mut scope.bindings).insert(TypeId::of::<D>(), target.key().to_owned());
         scope
     }
 
@@ -343,9 +343,13 @@ impl Scope {
     /// answer is settled when the program has finished, so the order of the
     /// calls in the program does not matter. It is settled the same way
     /// when the program deploys and when it runs inside a function.
-    pub fn resolve<D: Declare + Default + 'static>(&self) -> Handle<D::Resource> {
+    ///
+    /// The handle is [`Unsettled`]: it has the resource's outputs, which
+    /// point at the right resource once that is decided, and no ID.
+    pub fn resolve<D: Declare + Default + 'static>(&self) -> Handle<D::Resource, Unsettled> {
+        let named = std::any::type_name::<D>();
         if let Some(id) = self.bindings.get(&TypeId::of::<D>()) {
-            return Handle::new(id, &self.shared.owner);
+            return Handle::named(id, named, &self.shared.owner);
         }
         #[cfg(not(spelter_function))]
         let origin = self.origin;
@@ -353,7 +357,7 @@ impl Scope {
         let origin = None;
         let settings = self.settings::<D::Resource>();
         let placeholder = locked(&self.shared.targets).want::<D>(&self.path, settings, origin);
-        Handle::new(&placeholder, &self.shared.owner)
+        Handle::named(&placeholder, named, &self.shared.owner)
     }
 
     /// What this scope gives a resource of type `R` that it adds, and the
@@ -696,8 +700,8 @@ impl Scope {
             };
             next += 1;
             let id = match step {
-                Ok(Settled::Added(id)) => id,
-                Ok(Settled::Declare {
+                Ok(Outcome::Added(id)) => id,
+                Ok(Outcome::Declare {
                     declare,
                     origins,
                     problems,

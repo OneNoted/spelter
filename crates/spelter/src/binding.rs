@@ -81,7 +81,7 @@ impl<H: Host, W> Grant<H, W> {
     /// Say in words what the capability lets the code do to a resource. A
     /// plan then reads "Api may read Notes". The host is deployed after
     /// the resource.
-    pub fn may<R: Resource>(mut self, verb: &str, resource: &Handle<R>) -> Self {
+    pub fn may<R: Resource, S>(mut self, verb: &str, resource: &Handle<R, S>) -> Self {
         if let Node::One(granted) = &mut self.node {
             if granted
                 .owner
@@ -94,7 +94,7 @@ impl<H: Host, W> Grant<H, W> {
             }
             granted.owner = Some(resource.owner.clone());
             granted.may = Some(verb.to_string());
-            granted.on.push(resource.id().to_string());
+            granted.on.push(resource.key().to_string());
         } else if matches!(&self.node, Node::Many(_)) {
             self.node = Node::Invalid("put may on the individual binding, not its group".into());
         }
@@ -276,14 +276,14 @@ impl Given {
     /// Tie a static binding to the managed resource fulfilling it. Hosts
     /// that resolve symbolic service names use this to retain field-level
     /// edges in the graph and to schedule the resource before its consumer.
-    pub fn target<R: Resource>(&mut self, field: &str, handle: &Handle<R>) -> Result<()> {
+    pub fn target<R: Resource, S>(&mut self, field: &str, handle: &Handle<R, S>) -> Result<()> {
         self.check_owner(&handle.owner)?;
         let grant = self
             .by_field
             .get_mut(field)
             .ok_or_else(|| Error::invalid(format!("no binding at field {field:?}")))?;
-        if !grant.on.iter().any(|id| id == handle.id()) {
-            grant.on.push(handle.id().into());
+        if !grant.on.iter().any(|id| id == handle.key()) {
+            grant.on.push(handle.key().into());
         }
         Ok(())
     }

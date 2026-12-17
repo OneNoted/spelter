@@ -455,7 +455,10 @@ from `#[derive(Bindings)]`; its wiring is a group, by field.
 `cx.bind::<B>(&handle)` override selects, else the one the nearest scope
 at or above the host's adds, else one declared at the root of the stack.
 It is settled when the program has finished, so the order of the calls
-does not matter. Children inherit an override. Sibling scopes are
+does not matter. Until then the handle is a `Handle<R, Unsettled>`: its
+outputs point at whichever resource is settled on, and it has no `id()`, so
+a placeholder never reaches a name, an ID or a message. Children inherit an
+override. Sibling scopes are
 independent. A scope can also supply adoption and removal defaults for the
 resources it adds.
 

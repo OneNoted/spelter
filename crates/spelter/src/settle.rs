@@ -51,7 +51,7 @@ struct Wanted {
 }
 
 /// What a placeholder stands for, once the program has finished.
-pub(crate) enum Settled {
+pub(crate) enum Outcome {
     /// The ID of what a scope added.
     Added(String),
     /// Nothing on the way to the root adds the type. Declare it there, and
@@ -64,7 +64,7 @@ pub(crate) enum Settled {
 }
 
 fn declare_at_root<D: Declare + Default + 'static>(root: &Scope) -> String {
-    root.add(D::default()).id().to_owned()
+    root.add(D::default()).key().to_owned()
 }
 
 fn local_id<D: Declare + Default>(stack: &StackInfo) -> String {
@@ -153,7 +153,7 @@ impl Targets {
         &mut self,
         index: usize,
         stack: &StackInfo,
-    ) -> Option<Result<Settled, String>> {
+    ) -> Option<Result<Outcome, String>> {
         let wanted = self.wanted.get_mut(index)?;
         let found = (0..=wanted.path.len()).rev().find_map(|depth| {
             self.added
@@ -161,7 +161,7 @@ impl Targets {
                 .map(|ids| (depth, ids))
         });
         Some(match found {
-            Some((_, ids)) if ids.len() == 1 => Ok(Settled::Added(
+            Some((_, ids)) if ids.len() == 1 => Ok(Outcome::Added(
                 ids.iter().next().cloned().unwrap_or_default(),
             )),
             Some((depth, ids)) => Err(format!(
@@ -205,7 +205,7 @@ impl Targets {
                         if elsewhere.len() == 1 { "another scope" } else { "other scopes" },
                     ));
                 }
-                Ok(Settled::Declare {
+                Ok(Outcome::Declare {
                     declare: wanted.declare,
                     origins: std::mem::take(&mut wanted.origins),
                     problems,

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -401,28 +402,52 @@ macro_rules! declare {
 /// It dereferences to the resource's attributes as outputs, so
 /// `bucket.name` is an `Output<String>` that can be passed to another
 /// resource.
-pub struct Handle<R: Resource> {
+///
+/// `S` says whether the program knows which resource it is yet. A handle
+/// from [`Scope::add`](crate::Scope::add), [`Scope::lookup`](crate::Scope::lookup)
+/// or [`Scope::reference`](crate::Scope::reference) is [`Settled`]: it has an
+/// [`id`](Handle::id). A handle from [`Scope::resolve`](crate::Scope::resolve)
+/// is [`Unsettled`]: which resource a declared type names is decided when the
+/// program has finished, so it has the outputs and no ID. Its outputs point at
+/// the right resource once that is decided.
+pub struct Handle<R: Resource, S = Settled> {
     pub(crate) owner: Arc<()>,
-    id: Arc<str>,
+    /// The ID, or for an unsettled handle the placeholder that stands for
+    /// it until the program has finished.
+    key: Arc<str>,
+    /// What an unsettled handle names: the declared type.
+    named: &'static str,
     attrs: Output<R::Attrs>,
     outputs: Arc<<R::Attrs as Attrs>::Outputs>,
+    state: PhantomData<fn() -> S>,
 }
 
-impl<R: Resource> Handle<R> {
-    pub(crate) fn new(id: &str, owner: &Arc<()>) -> Self {
-        let attrs = Output::reference(id);
+/// A [`Handle`] whose resource is known: one the program added, looked up
+/// or referenced by ID.
+pub enum Settled {}
+
+/// A [`Handle`] that a capability got by naming a declared type with
+/// [`Scope::resolve`](crate::Scope::resolve). The resource is decided when
+/// the program has finished, so the handle has outputs and no ID.
+pub enum Unsettled {}
+
+impl<R: Resource, S> Handle<R, S> {
+    fn with(key: &str, named: &'static str, owner: &Arc<()>) -> Self {
+        let attrs = Output::reference(key);
         Handle {
             owner: owner.clone(),
-            id: Arc::from(id),
+            key: Arc::from(key),
+            named,
             outputs: Arc::new(R::Attrs::outputs(&attrs)),
             attrs,
+            state: PhantomData,
         }
     }
 
-    /// The resource's ID within the stack: the scope path and the ID it
-    /// was declared with.
-    pub fn id(&self) -> &str {
-        &self.id
+    /// The ID, or the placeholder that stands for it in what the program
+    /// declares until the program has finished. Never shown to a user.
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
 
     /// All attributes as one output.
@@ -431,18 +456,40 @@ impl<R: Resource> Handle<R> {
     }
 }
 
-impl<R: Resource> Clone for Handle<R> {
+impl<R: Resource> Handle<R> {
+    pub(crate) fn new(id: &str, owner: &Arc<()>) -> Self {
+        Self::with(id, "", owner)
+    }
+
+    /// The resource's ID within the stack: the scope path and the ID it
+    /// was declared with.
+    pub fn id(&self) -> &str {
+        &self.key
+    }
+}
+
+impl<R: Resource> Handle<R, Unsettled> {
+    /// What the declared type `named` names, standing for it as
+    /// `placeholder` until the program has finished.
+    pub(crate) fn named(placeholder: &str, named: &'static str, owner: &Arc<()>) -> Self {
+        Self::with(placeholder, named, owner)
+    }
+}
+
+impl<R: Resource, S> Clone for Handle<R, S> {
     fn clone(&self) -> Self {
         Handle {
             owner: self.owner.clone(),
-            id: self.id.clone(),
+            key: self.key.clone(),
+            named: self.named,
             attrs: self.attrs.clone(),
             outputs: self.outputs.clone(),
+            state: PhantomData,
         }
     }
 }
 
-impl<R: Resource> Deref for Handle<R> {
+impl<R: Resource, S> Deref for Handle<R, S> {
     type Target = <R::Attrs as Attrs>::Outputs;
 
     fn deref(&self) -> &Self::Target {
@@ -452,11 +499,18 @@ impl<R: Resource> Deref for Handle<R> {
 
 impl<R: Resource> fmt::Debug for Handle<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}({})", R::TYPE, self.id)
+        write!(f, "{}({})", R::TYPE, self.key)
     }
 }
 
-impl<R: Resource> Value for Handle<R> {
+/// An unsettled handle shows the type that names it: it has no ID yet.
+impl<R: Resource> fmt::Debug for Handle<R, Unsettled> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}(named by {})", R::TYPE, self.named)
+    }
+}
+
+impl<R: Resource, S> Value for Handle<R, S> {
     type Text = String;
 
     fn to_input(&self) -> Input<Json> {

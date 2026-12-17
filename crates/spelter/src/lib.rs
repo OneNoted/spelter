@@ -92,7 +92,8 @@ pub use provider::{
 };
 pub use reference::StackRef;
 pub use resource::{
-    Attrs, Declaration, Declare, Handle, RemovalPolicy, Resource, ResourceExt, Run, StackInfo,
+    Attrs, Declaration, Declare, Handle, RemovalPolicy, Resource, ResourceExt, Run, Settled,
+    StackInfo, Unsettled,
 };
 pub use scope::{Phase, Scope};
 pub use secret::{SecretSource, lookup as lookup_secret};
