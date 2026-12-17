@@ -37,6 +37,8 @@ def core():
             "-p", "links", "--bin", "notes", "--bin", "triage", "--bin", "spelter")
         run("python3", "scripts/test_auth.py")
     runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function")
+    # The run-time half of the SDK, as a Worker would build it.
+    run("cargo", "check", "--locked", "-p", "spelter", "--target", "wasm32-unknown-unknown", env=runtime)
     for package in ("notes", "jobs", "links"):
         run("cargo", "check", "--locked", "-p", package, "--bin", package, env=runtime)
         target = ["--target", "x86_64-unknown-linux-musl"] if package == "links" else []

@@ -359,10 +359,12 @@ impl App {
     /// that function. Anywhere else it is the command line: `deploy`,
     /// `plan`, `destroy`, `state`, `outputs`.
     pub fn main(self) -> ExitCode {
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        // WebAssembly has one thread.
+        #[cfg(not(target_family = "wasm"))]
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        #[cfg(target_family = "wasm")]
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        let runtime = match builder.enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
                 eprintln!("error: could not start the async runtime: {error}");

@@ -11,7 +11,12 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 spelter-core.workspace = true
 spelter-macros.workspace = true
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "macros"] }
+
+# A host with threads and signals. WebAssembly, where a Worker runs, has
+# neither.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal"] }
 
 # What only a deploy needs. The build of a function's code sets
 # `--cfg spelter_function`, and then none of this is compiled.

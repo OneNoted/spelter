@@ -133,7 +133,8 @@ pub use spelter_macros::{Bindings, attrs, resource};
 
 /// Wait for Ctrl-C or, on Unix, the termination request sent by a container
 /// runtime. A local development session can propagate signal setup failures
-/// and still run its cleanup before returning.
+/// and still run its cleanup before returning. WebAssembly has no signals.
+#[cfg(not(target_family = "wasm"))]
 pub async fn shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
