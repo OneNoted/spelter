@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+# A simulated account, for tests that deploy a stack without Cloudflare.
+testing = ["dep:wiremock"]
+
 [dependencies]
 bytes = "1"
 http = "1"
@@ -33,6 +37,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util", "time"] }
 wasm-bindgen-cli-support = "=0.2.130"
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
+wiremock = { version = "0.6", optional = true }
 
 [target.'cfg(all(unix, not(spelter_function)))'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }

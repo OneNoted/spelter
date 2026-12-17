@@ -143,8 +143,10 @@ impl Cloudflare {
             .await
     }
 
-    #[cfg(test)]
-    pub(super) fn mock(base: String) -> Self {
+    /// A provider that talks to a simulated account at `base`, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn mock(base: String) -> Self {
         Self {
             api: Arc::new(OnceCell::new_with(Some(
                 Api::new(base, "test-credential".to_owned()).unwrap(),

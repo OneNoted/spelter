@@ -141,6 +141,7 @@ pub struct Worker<B = NoHandler> {
     declaration: Declaration,
     pub(crate) handlers: Handlers<B>,
     crons: Vec<String>,
+    domains: Vec<String>,
     /// The wiring, worked out inside the running Worker from the same
     /// declarations the deploy used.
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
@@ -192,6 +193,7 @@ impl Worker {
                 declaration,
                 handlers: Handlers::default(),
                 crons: Vec::new(),
+                domains: Vec::new(),
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -401,6 +403,44 @@ impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
         self.worker.declaration.set::<bool>("public", true);
         self
     }
+
+    /// Serve the Worker at this hostname, in a zone of the account: the
+    /// apex of the zone or any name below it, such as `api.example.com`.
+    /// Cloudflare manages the DNS record and the certificate. The plan
+    /// shows the domain as a resource of its own.
+    pub fn domain(mut self, hostname: &str) -> Self {
+        self.worker.domains.push(hostname.to_owned());
+        self
+    }
+}
+
+/// What a deployed domain reports.
+#[spelter::attrs]
+pub struct DomainAttrs {
+    /// The domain's ID on Cloudflare, or a local stand-in's.
+    pub id: String,
+    /// `https://` and the hostname.
+    pub url: String,
+    /// The zone the hostname is in. `None` in local Wrangler.
+    #[serde(default)]
+    pub zone_id: Option<String>,
+    /// The account it is in. `None` in local Wrangler.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// The script it routes to.
+    pub worker: String,
+}
+
+/// A hostname that routes to a Worker. A Worker with
+/// [`Draft::domain`] declares one beside itself.
+#[spelter::resource("Cloudflare.Worker.Domain", attrs = DomainAttrs, provider = crate::Cloudflare)]
+pub struct Domain {
+    /// The hostname. Changing it replaces the domain.
+    #[prop(required, immutable)]
+    pub hostname: String,
+    /// The script the hostname routes to.
+    #[prop(required)]
+    pub worker: String,
 }
 
 impl<B: 'static, F, Q> Draft<B, F, Q, slot::Taken> {
@@ -570,7 +610,20 @@ where
         handler.join(deliveries.nest(DELIVERY_FIELD)?)
     }
 
-    fn companions(&self, cx: &Scope, _: &Handle<Self>) {
+    fn companions(&self, cx: &Scope, this: &Handle<Self>) {
+        let id = this.id().rsplit('/').next().unwrap_or_default();
+        for (index, hostname) in self.domains.iter().enumerate() {
+            let suffix = if index == 0 {
+                String::new()
+            } else {
+                (index + 1).to_string()
+            };
+            cx.add(Domain::new(
+                format!("{id}Domain{suffix}"),
+                hostname.as_str(),
+                &this.name,
+            ));
+        }
         // Inside the running Worker, the wiring follows from the same
         // declarations: every binding is named after what it reaches.
         if cx.is_runtime() {
@@ -608,6 +661,7 @@ impl<B> Clone for Worker<B> {
             declaration: self.declaration.clone(),
             handlers: self.handlers.clone(),
             crons: self.crons.clone(),
+            domains: self.domains.clone(),
             wiring: self.wiring.clone(),
         }
     }

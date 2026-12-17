@@ -113,6 +113,7 @@ spelter::manages!(
     vectorize::Index,
     ai::SearchInstance,
     secrets::Secret,
+    worker::Domain,
     remote::WorkerScript,
     remote::CustomDomain
 );

@@ -39,6 +39,19 @@ impl Standing for Namespace {
     }
 }
 
+impl Standing for crate::worker::Domain {
+    const KIND: &'static str = "domains";
+    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> crate::worker::DomainAttrs {
+        crate::worker::DomainAttrs {
+            id: local::id(&props.hostname),
+            url: format!("https://{}", props.hostname),
+            zone_id: None,
+            account_id: None,
+            worker: props.worker.clone(),
+        }
+    }
+}
+
 impl<T: 'static> Standing for Queue<T> {
     const KIND: &'static str = "queues";
     fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> QueueAttrs {
@@ -139,15 +152,6 @@ fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<PublicAttrs<R>> {
     Ok(attrs)
 }
 
-/// The remote half of the Worker resource is not wired yet.
-fn remote<R: spelter::Resource>(cloud: &Cloudflare) -> Result<&Cloudflare> {
-    let _ = cloud;
-    Err(Error::invalid(format!(
-        "{} cannot be deployed to Cloudflare yet; run it with `cargo spelter dev`",
-        R::TYPE
-    )))
-}
-
 /// A resource the provider creates: a local stand-in, or the REST API.
 macro_rules! managed_provider {
     ($resource:ty $(, $generic:ident)?) => {
@@ -216,6 +220,7 @@ managed_provider!(Queue<T>, T);
 managed_provider!(Bucket);
 managed_provider!(Database);
 managed_provider!(Index);
+managed_provider!(crate::worker::Domain);
 
 /// Something outside the stack that the program looks up: never created,
 /// changed or deleted.
@@ -290,12 +295,31 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         identity: spelter::Identity<'_>,
         _: &crate::worker::WorkerProps,
     ) -> Result<String> {
-        Ok(local::name(identity))
+        let name = local::name(identity);
+        if self.is_local() {
+            return Ok(name);
+        }
+        Ok(format!("{}/workers/{name}", self.account_id()?))
     }
 
     async fn plan(&self, request: Planning<'_, Worker<B>>) -> Result<Forecast<Worker<B>>> {
         if !self.is_local() {
-            remote::<Worker<B>>(self)?;
+            let name = crate::remote::script_name(request.identity);
+            let mut forecast = request
+                .forecast()
+                .know(|w| &w.name, &name)
+                .know(|w| &w.account_id, &Some(self.account_id()?))
+                .know(|w| &w.config, &None)
+                .know(|w| &w.fixtures, &None)
+                .unknown(|w| &w.digest)
+                .unknown(|w| &w.version)
+                .unknown(|w| &w.consumes);
+            if let Some(props) = request.props {
+                forecast = forecast
+                    .know(|w| &w.public, &props.public)
+                    .know(|w| &w.url, &self.worker_url(&name, props.public).await?);
+            }
+            return Ok(forecast);
         }
         let name = local::name(request.identity);
         let config = local::worker_config(&std::path::absolute(local::root())?, &name);
@@ -317,7 +341,9 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
 
     async fn observe(&self, request: Observe<'_, Worker<B>>) -> Result<Option<Found<WorkerAttrs>>> {
         if !self.is_local() {
-            remote::<Worker<B>>(self)?;
+            return self
+                .worker_observe(request.identity, request.props, request.attrs)
+                .await;
         }
         let name = local::name(request.identity);
         let Some(digest) = LocalWorker::digest_on_disk(&name)? else {
@@ -349,10 +375,12 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     }
 
     async fn apply(&self, request: Apply<'_, Worker<B>>) -> Result<WorkerAttrs> {
-        if !self.is_local() {
-            remote::<Worker<B>>(self)?;
-        }
         let (allow, _) = allowed::<Worker>(request.given)?;
+        if !self.is_local() {
+            return self
+                .worker_apply(request.identity, request.props, allow, request.attrs)
+                .await;
+        }
         let worker = LocalWorker::new(request.identity, request.props, allow)?;
         worker.write()?;
         Ok(WorkerAttrs {
@@ -370,7 +398,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
 
     async fn delete(&self, request: Delete<'_, Worker<B>>) -> Result<()> {
         if !self.is_local() {
-            remote::<Worker<B>>(self)?;
+            return self.worker_delete(request.identity, request.attrs).await;
         }
         LocalWorker::delete(&local::name(request.identity))
     }

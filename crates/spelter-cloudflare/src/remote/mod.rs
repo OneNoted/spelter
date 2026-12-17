@@ -6,6 +6,7 @@ mod domain;
 mod logs;
 mod resources;
 mod website;
+mod worker;
 mod zone;
 
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ pub use domain::*;
 pub(crate) use resources::{Remote, find_search_instance, find_secret};
 use website::Permit;
 pub use website::{Release, Website};
+pub(crate) use worker::script_name;
 pub use zone::Zone;
 
 /// The managed target of a domain. The version can change without moving the domain.
@@ -624,6 +626,8 @@ impl Provider<WorkerScript> for Cloudflare {
 #[cfg(test)]
 mod conformance;
 #[cfg(test)]
-mod simulator;
+mod deploy_tests;
+#[cfg(any(test, feature = "testing"))]
+pub mod simulator;
 #[cfg(test)]
 mod tests;

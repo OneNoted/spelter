@@ -167,6 +167,9 @@ def edge():
     run("python3", "scripts/test_verify_worker.py")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
         "remote::tests::ai_upload_matches_wrangler_dry_run", "--", "--ignored", "--exact")
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
+        "remote::deploy_tests::every_binding::worker_upload_matches_wrangler_dry_run_for_every_binding",
+        "--", "--ignored", "--exact")
     # The Worker build: the SDK and both examples as Cloudflare runs them.
     run("cargo", "clippy", "--locked", "-p", "spelter-cloudflare", "--lib",
         "-p", "edge-notes", "--bin", "edge-notes", "-p", "triage", "--bin", "triage",

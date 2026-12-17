@@ -31,6 +31,7 @@ use crate::queues::{Queue, QueueAttrs};
 use crate::r2::{Bucket, BucketAttrs, StorageClass};
 use crate::secrets::{Secret, SecretAttrs};
 use crate::vectorize::{Index, IndexAttrs, MetadataType};
+use crate::worker::{Domain, DomainAttrs};
 
 /// The database that holds the account's claims.
 pub(crate) const CLAIMS_DATABASE: &str = "spelter-claims";
@@ -290,7 +291,8 @@ accounted!(
     QueueAttrs,
     BucketAttrs,
     DatabaseAttrs,
-    IndexAttrs
+    IndexAttrs,
+    DomainAttrs
 );
 
 impl Cloudflare {
@@ -1053,6 +1055,154 @@ impl Remote for Index {
             account_id: Some(account.to_owned()),
             metadata_indexes: props.metadata_indexes.clone(),
         })
+    }
+}
+
+#[derive(Deserialize)]
+struct DomainRecord {
+    id: String,
+    hostname: String,
+    service: String,
+    zone_id: String,
+}
+
+impl DomainRecord {
+    fn attrs(self, account: &str) -> DomainAttrs {
+        DomainAttrs {
+            url: format!("https://{}", self.hostname),
+            id: self.id,
+            zone_id: Some(self.zone_id),
+            account_id: Some(account.to_owned()),
+            worker: self.service,
+        }
+    }
+}
+
+/// The active zone of the account that holds `hostname`: the hostname
+/// itself, or the nearest name above it.
+async fn zone_for(api: &Api, account: &str, hostname: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Zone {
+        id: String,
+        name: String,
+    }
+    let labels: Vec<&str> = hostname.split('.').collect();
+    for start in 0..labels.len().saturating_sub(1) {
+        let name = labels[start..].join(".");
+        let request = api.request(Method::GET, "/zones").query(&[
+            ("name", name.as_str()),
+            ("status", "active"),
+            ("account.id", account),
+        ]);
+        let zones: Vec<Zone> = api.send(request).await?;
+        if let Some(zone) = zones.into_iter().find(|zone| zone.name == name) {
+            return Ok(zone.id);
+        }
+    }
+    Err(Error::invalid(format!(
+        "no active zone in the account holds {hostname}"
+    )))
+}
+
+fn valid_hostname(hostname: &str) -> Result<()> {
+    if hostname.len() > 253
+        || !hostname.contains('.')
+        || hostname.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+    {
+        return Err(Error::invalid(format!(
+            "expected an exact lowercase hostname, not {hostname:?}"
+        )));
+    }
+    Ok(())
+}
+
+impl Remote for Domain {
+    const KIND: &'static str = "domain";
+
+    fn name(_: Identity<'_>, props: &Self::Props) -> String {
+        props.hostname.clone()
+    }
+
+    fn found_name(attrs: &DomainAttrs) -> &str {
+        attrs.url.trim_start_matches("https://")
+    }
+
+    async fn find(
+        api: &Api,
+        account: &str,
+        name: &str,
+        _: Option<&DomainAttrs>,
+    ) -> Result<Option<DomainAttrs>> {
+        let request = api
+            .request(Method::GET, &format!("/accounts/{account}/workers/domains"))
+            .query(&[("hostname", name)]);
+        let found: Vec<DomainRecord> = api.send(request).await?;
+        Ok(found
+            .into_iter()
+            .find(|domain| domain.hostname == name)
+            .map(|domain| domain.attrs(account)))
+    }
+
+    async fn create(
+        api: &Api,
+        account: &str,
+        name: &str,
+        props: &Self::Props,
+    ) -> Result<DomainAttrs> {
+        valid_hostname(name)?;
+        let zone = zone_for(api, account, name).await?;
+        let path = format!("/accounts/{account}/workers/domains");
+        let created: DomainRecord = api
+            .send(api.request(Method::PUT, &path).json(&json!({
+                "hostname": name,
+                "service": props.worker,
+                "zone_id": zone,
+                "environment": "production",
+            })))
+            .await?;
+        Ok(created.attrs(account))
+    }
+
+    async fn update(
+        api: &Api,
+        account: &str,
+        name: &str,
+        props: &Self::Props,
+        found: DomainAttrs,
+    ) -> Result<DomainAttrs> {
+        if found.worker == props.worker {
+            return Ok(found);
+        }
+        Self::create(api, account, name, props).await
+    }
+
+    async fn delete(api: &Api, account: &str, found: &DomainAttrs) -> Result<()> {
+        let path = format!("/accounts/{account}/workers/domains/{}", found.id);
+        let _: Value = api.send(api.request(Method::DELETE, &path)).await?;
+        Ok(())
+    }
+
+    fn forecast(
+        request: &Planning<'_, Self>,
+        name: &str,
+        account: &str,
+        forecast: Forecast<Self>,
+    ) -> Forecast<Self> {
+        let forecast = forecast
+            .know(|d| &d.url, &format!("https://{name}"))
+            .know(|d| &d.account_id, &Some(account.to_owned()));
+        match request.props {
+            Some(props) => forecast.know(|d| &d.worker, &props.worker),
+            None => forecast,
+        }
     }
 }
 

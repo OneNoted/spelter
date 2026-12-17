@@ -45,10 +45,20 @@ pub(crate) fn module<B: Bindings<Worker>>() -> Output<Artifact> {
 #[derive(PartialEq, Eq)]
 struct Module;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// A module built beforehand, for tests whose binary is not a stack.
+    pub(crate) static PREBUILT: Artifact;
+}
+
 impl spelter::Computation for Module {
     type Output = Artifact;
 
     async fn run(&self) -> Result<Artifact> {
+        #[cfg(test)]
+        if let Ok(module) = PREBUILT.try_with(Clone::clone) {
+            return Ok(module);
+        }
         let local = LOCAL.try_with(|local| *local).unwrap_or(false);
         tokio::task::spawn_blocking(move || build_program(local)).await?
     }
@@ -61,9 +71,15 @@ pub(crate) fn build_program(local: bool) -> Result<Artifact> {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .ok_or_else(|| Error::msg("could not determine which package to build"))?;
-    let bin = std::env::current_exe()
+    // The binary that is running is the stack, unless a test deploys a
+    // stack's program from elsewhere and names it.
+    let bin = std::env::var("SPELTER_WORKER_BIN")
         .ok()
-        .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        })
         .ok_or_else(|| Error::msg("could not determine the name of the running binary"))?;
     let workspace = workspace(&manifest_dir)?;
     let wasm = compile(&workspace, &manifest_dir, &bin, local)?;
@@ -548,6 +564,30 @@ pub(crate) fn compare(
         compare(compiled, child)?;
     }
     Ok(())
+}
+
+/// A module carrying the record `#[derive(Bindings)]` would write for
+/// `contract` and everything under it, for tests with a prebuilt module.
+#[cfg(test)]
+pub(crate) fn evidence(contract: &BindingContract) -> Vec<u8> {
+    fn record(contract: &BindingContract, out: &mut String) {
+        if let BindingContract::Fields(name, fields) = contract {
+            out.push_str(name);
+            out.push('\n');
+            for (field, ty, _) in *fields {
+                out.push_str(&format!("{field}={ty}\n"));
+            }
+            out.push('\0');
+            for (_, _, child) in *fields {
+                record(child, out);
+            }
+        }
+    }
+    let mut text = String::new();
+    record(contract, &mut text);
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    custom_section(&mut wasm, SECTION, text.as_bytes());
+    wasm
 }
 
 #[cfg(test)]
