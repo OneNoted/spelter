@@ -57,10 +57,10 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
         "contexts": [{"name": "dev", "context": {"cluster": "test", "user": "exec"}}],
         "users": [{"name": "exec", "user": {"exec": {"command": "aws", "args": ["never"]}}}],
     }))
-    contexts = run("spelter", "auth", "profiles", "kubernetes", SPELTER_KUBE_CONTEXT="dev")
+    contexts = run("links", "auth", "profiles", "kubernetes", SPELTER_KUBE_CONTEXT="dev")
     assert json.loads(contexts) == {"provider": "kubernetes", "selected": "dev", "names": ["dev"]}
     assert not marker.exists()
-    run("spelter", "auth", "login", "kubernetes", ok=False)
+    run("links", "auth", "login", "kubernetes", ok=False)
     assert not marker.exists()
 
 
