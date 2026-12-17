@@ -33,25 +33,26 @@ pub(crate) fn resolve(
     let mut upgraded = false;
     let mut rows = saved.clone();
     for row in rows.values_mut() {
-        if row.kind == spelter_core::ACTION {
+        if row.kind() == spelter_core::ACTION {
             continue;
         }
-        let config = &row.current.provider;
-        if let Some(kind) = providers.canonical(&row.kind, config)? {
+        let config = row.current().provider();
+        if let Some(kind) = providers.canonical(row.kind(), config)? {
             let provider = providers.select(kind, config).unwrap();
             let version = provider.version();
-            if version < row.current.version {
+            if version < row.current().version() {
                 return Err(Error::conflict(format!(
                     "{} needs provider version {} or later",
-                    row.id, row.current.version
+                    row.id(),
+                    row.current().version()
                 )));
             }
-            if kind != row.kind || version != row.current.version {
-                let mut props = row.current.inputs.props.clone();
-                let mut links = row.links.clone();
-                if version > row.current.version {
+            if kind != row.kind() || version != row.current().version() {
+                let mut props = row.current().inputs().props.clone();
+                let mut links = row.links().to_owned();
+                if version > row.current().version() {
                     provider.upgrade(spelter_core::Upgrade {
-                        from: row.current.version,
+                        from: row.current().version(),
                         props: &mut props,
                         links: &mut links,
                     })?;
@@ -69,27 +70,28 @@ pub(crate) fn resolve(
                 upgraded = true;
             }
         }
-        for index in 0..row.retired.len() {
-            let old = &row.retired[index];
-            if let Some(provider) = providers.select(&row.kind, &old.provider) {
+        for index in 0..row.retired().len() {
+            let old = &row.retired()[index];
+            if let Some(provider) = providers.select(row.kind(), old.provider()) {
                 let version = provider.version();
-                if version < old.version {
+                if version < old.version() {
                     return Err(Error::conflict(format!(
                         "{} needs provider version {} or later for cleanup",
-                        row.id, old.version
+                        row.id(),
+                        old.version()
                     )));
                 }
-                if version > old.version {
-                    let mut props = old.props.clone();
+                if version > old.version() {
+                    let mut props = old.props().clone();
                     provider.upgrade(spelter_core::Upgrade {
-                        from: old.version,
+                        from: old.version(),
                         props: &mut props,
                         links: &mut [],
                     })?;
                     *row = step(
                         Some(row),
                         Transition::UpgradeRetired {
-                            instance: old.instance.clone(),
+                            instance: old.instance().to_owned(),
                             version,
                             props,
                         },
@@ -120,10 +122,10 @@ pub(crate) fn resolve(
             })?;
         let resource = pending.remove(next).unwrap();
         if !rows.contains_key(next)
-            && let Some(old) = resource
-                .former
-                .iter()
-                .find(|old| rows.get(*old).is_some_and(|row| row.kind == resource.kind))
+            && let Some(old) = resource.former.iter().find(|old| {
+                rows.get(*old)
+                    .is_some_and(|row| row.kind() == resource.kind)
+            })
         {
             let prior = rows.remove(old).unwrap();
             let row = step(Some(&prior), Transition::Rename { id: next.clone() })?.unwrap();
@@ -134,14 +136,13 @@ pub(crate) fn resolve(
         let Some(current) = rows.get(next) else {
             continue;
         };
-        let instance = current.current.instance.clone();
+        let instance = current.current().instance().to_owned();
         for old in &resource.former {
             // An interrupted move may have left identical copies. A reused
             // ID has a distinct instance and must follow its own lifecycle.
-            if rows
-                .get(old)
-                .is_some_and(|row| row.kind == resource.kind && row.current.instance == instance)
-            {
+            if rows.get(old).is_some_and(|row| {
+                row.kind() == resource.kind && row.current().instance() == instance
+            }) {
                 rows.remove(old);
                 redirects.insert(old.clone(), next.clone());
             }

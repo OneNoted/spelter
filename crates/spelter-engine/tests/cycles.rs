@@ -31,10 +31,16 @@ fn every_peer_is_reserved_before_apply_and_reused_after_interruption() {
     assert!(world.row("Client").is_none());
     let a = world.row("A").unwrap();
     let b = world.row("B").unwrap();
-    assert_eq!(a.status, Status::Pending(Step::Create));
+    assert_eq!(a.status(), Status::Pending(Step::Create));
     let deployment = world.deploy(&app(false)).unwrap();
-    assert_eq!(world.row("A").unwrap().current.instance, a.current.instance);
-    assert_eq!(world.row("B").unwrap().current.instance, b.current.instance);
+    assert_eq!(
+        world.row("A").unwrap().current().instance(),
+        a.current().instance()
+    );
+    assert_eq!(
+        world.row("B").unwrap().current().instance(),
+        b.current().instance()
+    );
     for (id, other) in [("A", "B"), ("B", "A")] {
         assert_eq!(
             deployment.resources[id]["given"]["peer"]["wiring"],
@@ -128,18 +134,18 @@ fn replacing_a_peer_rewires_the_cycle_and_reuses_the_reservation_after_failure()
         world.cloud.fail(&["A"]);
         assert!(block_on(world.engine().apply(plan, &ApproveAll)).is_err());
         let pending = world.row("A").unwrap();
-        assert_eq!(pending.status, Status::Pending(Step::Replace));
+        assert_eq!(pending.status(), Status::Pending(Step::Replace));
         assert_eq!(world.cloud.get(old_name).is_none(), delete_first);
         world.cloud.fail(&[]);
         let deployed = world.deploy(&next).unwrap();
         assert_ne!(deployed.resources["A"]["name"], old_name);
         assert_eq!(deployed.resources["B"], old.resources["B"]);
         assert_eq!(
-            world.row("A").unwrap().current.instance,
-            pending.current.instance
+            world.row("A").unwrap().current().instance(),
+            pending.current().instance()
         );
         assert_eq!(
-            world.row("B").unwrap().current.inputs.given["peer"]
+            world.row("B").unwrap().current().inputs().given["peer"]
                 .wiring
                 .as_str(),
             deployed.resources["A"]["name"].as_str()
@@ -239,7 +245,7 @@ fn replacing_both_peers_holds_back_consumers_until_the_cycle_recovers() {
             final_state.resources[id]["name"]
         );
         assert_eq!(
-            world.row(id).unwrap().current.inputs.given["peer"]
+            world.row(id).unwrap().current().inputs().given["peer"]
                 .wiring
                 .as_str(),
             final_state.resources[other]["name"].as_str()
@@ -303,7 +309,7 @@ fn a_stable_peer_attribute_can_be_used_in_props_as_well_as_grants() {
     let app = document(json!([a, peer("B", "A", "name", false)]));
     let deployed = world.deploy(&app).unwrap();
     assert_eq!(
-        serde_json::to_value(&world.row("A").unwrap().current.inputs.props).unwrap()["target"],
+        serde_json::to_value(&world.row("A").unwrap().current().inputs().props).unwrap()["target"],
         deployed.resources["B"]["name"]
     );
     assert!(world.plan(&app).unwrap().is_noop());
@@ -334,7 +340,7 @@ fn a_cycle_waits_for_an_unpredictable_external_output_and_resumes_both_peers() {
         let a = world.row("A").unwrap();
         let b = world.row("B").unwrap();
         assert_eq!(
-            serde_json::to_value(&a.current.inputs.props).unwrap()["size"],
+            serde_json::to_value(&a.current().inputs().props).unwrap()["size"],
             3
         );
         assert!(world.row("Unrelated").is_some());
@@ -342,12 +348,15 @@ fn a_cycle_waits_for_an_unpredictable_external_output_and_resumes_both_peers() {
         world.deploy(&app(false, 3)).unwrap();
         world.deploy(&app(false, 8)).unwrap();
         let updated = world.row("A").unwrap();
-        assert_eq!(updated.current.instance, a.current.instance);
+        assert_eq!(updated.current().instance(), a.current().instance());
         assert_eq!(
-            serde_json::to_value(&updated.current.inputs.props).unwrap()["size"],
+            serde_json::to_value(&updated.current().inputs().props).unwrap()["size"],
             8
         );
-        assert_eq!(world.row("B").unwrap().current.instance, b.current.instance);
+        assert_eq!(
+            world.row("B").unwrap().current().instance(),
+            b.current().instance()
+        );
         assert!(world.plan(&app(false, 8)).unwrap().is_noop());
         world.destroy("unit").unwrap();
     }
@@ -406,14 +415,14 @@ fn saved_cycles_keep_the_reviewed_generation_through_an_interrupted_replacement(
         let apply = || block_on(engine.apply_saved(&next, next.digest(), false));
         world.cloud.fail(&["A"]);
         assert!(apply().is_err());
-        let pending = world.row("A").unwrap().current.instance;
+        let pending = world.row("A").unwrap().current().instance().to_owned();
         world.cloud.fail(&[]);
         let (new, receipt) = apply().unwrap();
         next.verify_receipt(&receipt).unwrap();
-        assert_eq!(world.row("A").unwrap().current.instance, pending);
+        assert_eq!(world.row("A").unwrap().current().instance(), pending);
         assert_ne!(new.resources["A"]["name"], old.resources["A"]["name"]);
         assert_eq!(
-            world.row("B").unwrap().current.inputs.given["peer"]
+            world.row("B").unwrap().current().inputs().given["peer"]
                 .wiring
                 .as_str(),
             new.resources["A"]["name"].as_str()

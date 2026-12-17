@@ -22,13 +22,13 @@ impl crate::Removal {
         row: &'a Row,
     ) -> Result<std::borrow::Cow<'a, spelter_core::Retired>> {
         use std::borrow::Cow;
-        if self.instance == row.current.instance {
+        if self.instance == row.current().instance() {
             let first = self.disposition == crate::Disposition::BeforeReplacement;
-            Ok(Cow::Owned(row.current.clone().retire(first)))
+            Ok(Cow::Owned(row.current().clone().retire(first)))
         } else {
-            row.retired
+            row.retired()
                 .iter()
-                .find(|old| old.instance == self.instance)
+                .find(|old| old.instance() == self.instance)
                 .map(Cow::Borrowed)
                 .ok_or_else(|| Error::invalid("no such generation for cleanup"))
         }
@@ -55,7 +55,7 @@ impl Engine<'_> {
                 let old = removal.generation(row)?;
                 // Ordinary cleanup can abandon an unconfirmed attempt without
                 // touching a foreign object. Saved deletes check these too.
-                if old.attrs.is_some() {
+                if old.attrs().is_some() {
                     self.check_removal(document, row, &old).await?;
                 }
             }
@@ -69,27 +69,27 @@ impl Engine<'_> {
         row: &Row,
         old: &spelter_core::Retired,
     ) -> Result<()> {
-        let provider = self.provider_of(row, &old.provider)?;
+        let provider = self.provider_of(row, old.provider())?;
         let identity = Identity {
             stack: &document.stack,
             stage: &document.stage,
-            id: &row.id,
-            instance: &old.instance,
-            naming_id: old.naming_id.as_deref(),
+            id: row.id(),
+            instance: old.instance(),
+            naming_id: old.naming_id(),
         };
         let live = self
-            .patiently(&row.id, || {
+            .patiently(row.id(), || {
                 provider.observe(spelter_core::Observe {
                     identity,
-                    props: &old.props,
-                    attrs: old.attrs.as_ref(),
+                    props: old.props(),
+                    attrs: old.attrs(),
                 })
             })
             .await?;
         if live.is_some_and(|object| !object.owned) {
             return Err(Error::conflict(format!(
                 "{} no longer owns the target scheduled for deletion",
-                row.id
+                row.id()
             )));
         }
         Ok(())
@@ -101,10 +101,10 @@ impl Engine<'_> {
         if resource.lookup || resource.kind == spelter_core::ACTION || !can_settle(row, resource) {
             return Ok(false);
         }
-        let provider = self.provider_of(row, &row.current.provider)?;
+        let provider = self.provider_of(row, row.current().provider())?;
         Ok(provider.observation() == spelter_core::Observation::Always
-            && row.current.attrs.is_some()
-            && row.current.encrypted_attrs.is_none()
+            && row.current().attrs().is_some()
+            && row.current().encrypted_attrs().is_none()
             && !provider.generates_secrets())
     }
 
@@ -118,11 +118,12 @@ impl Engine<'_> {
         reservation: Option<&Reservation>,
     ) -> Result<Planned> {
         if let Some(row) = row
-            && row.kind != resource.kind
+            && row.kind() != resource.kind
         {
             return Err(Error::invalid(format!(
                 "it was deployed as {} and is now declared as {}; give the new resource a different ID",
-                row.kind, resource.kind
+                row.kind(),
+                resource.kind
             )));
         }
         let inputs = resolver.inputs(&resource.inputs, attrs);
@@ -142,7 +143,7 @@ impl Engine<'_> {
             .and_then(|approval| approval.inputs(&resource.id));
         let veiled = seal_inputs(
             &inputs,
-            pinned.or_else(|| row.map(|row| &row.current.inputs)),
+            pinned.or_else(|| row.map(|row| row.current().inputs())),
             self.runtime,
         )?;
         let expect = settled_inputs(&veiled);
@@ -182,13 +183,13 @@ impl Engine<'_> {
 
         if resource.kind == spelter_core::ACTION {
             let instance = match row {
-                Some(row) => row.current.instance.clone(),
+                Some(row) => row.current().instance().to_owned(),
                 None => self.runtime.random_hex(16)?,
             };
             let mut change = fresh(Action::Run);
             let mut attrs = Tree::Leaf(Opaque::Unknown);
-            if let Some(row) = row.filter(|r| r.status == Status::Live) {
-                let difference = diff(&row.current.inputs, &veiled);
+            if let Some(row) = row.filter(|r| r.status() == Status::Live) {
+                let difference = diff(row.current().inputs(), &veiled);
                 if !self.options.force
                     && self
                         .program
@@ -245,22 +246,22 @@ impl Engine<'_> {
         let mut delete_first = false;
         let mut change = match row {
             None => fresh(Action::Create),
-            Some(row) if row.current.provider != resource.provider => {
-                if row.protect || resource.protect {
+            Some(row) if row.current().provider() != &resource.provider => {
+                if row.protect() || resource.protect {
                     return Err(protected("replace"));
                 }
                 if !resource.retain {
-                    self.provider_of(row, &row.current.provider)?;
+                    self.provider_of(row, row.current().provider())?;
                 }
                 fresh(Action::Replace)
             }
             Some(row) if interrupted(row) => {
-                fresh(if row.status == Status::Pending(Step::Replace) {
+                fresh(if row.status() == Status::Pending(Step::Replace) {
                     // After dropping the retired row the deletion is done,
                     // but the replacement is still the same approved operation.
-                    delete_first = row.retired.iter().any(|old| old.delete_first)
+                    delete_first = row.retired().iter().any(|old| old.delete_first())
                         || resolver.approval.is_some_and(|plan| {
-                            plan.delete_first(&resource.id, &row.current.instance)
+                            plan.delete_first(&resource.id, row.current().instance())
                         });
                     Action::Replace
                 } else {
@@ -268,7 +269,7 @@ impl Engine<'_> {
                 })
             }
             Some(row) => {
-                let current = identity(&row.current.instance);
+                let current = identity(row.current().instance());
                 let result = self
                     .settle(current, provider, row, &veiled, resource, checked)
                     .await?;
@@ -278,17 +279,17 @@ impl Engine<'_> {
                             result.action,
                             result.conditional,
                             result.diff,
-                            row.retired.len(),
+                            row.retired().len(),
                         ),
                         decided: Decided {
-                            instance: row.current.instance.clone(),
+                            instance: row.current().instance().to_owned(),
                             delete_first: false,
                             expect,
                         },
                         attrs: result.attrs,
                     });
                 }
-                if row.protect || resource.protect {
+                if row.protect() || resource.protect {
                     return Err(protected("replace"));
                 }
                 delete_first = result.delete_first;
@@ -301,8 +302,8 @@ impl Engine<'_> {
         let mut instance = match reservation {
             Some(r)
                 if !row.is_some_and(|row| {
-                    row.current.instance == r.instance
-                        && (!interrupted(row) || row.current.provider != resource.provider)
+                    row.current().instance() == r.instance
+                        && (!interrupted(row) || row.current().provider() != &resource.provider)
                 }) =>
             {
                 r.instance.clone()
@@ -329,7 +330,7 @@ impl Engine<'_> {
                 .await?;
             instance = target.instance;
             forecast
-        } else if row.is_some_and(|row| interrupted(row) || !row.retired.is_empty()) {
+        } else if row.is_some_and(|row| interrupted(row) || !row.retired().is_empty()) {
             // The address will decide which saved generation to resume.
             Tree::Leaf(Opaque::Unknown)
         } else {
@@ -512,9 +513,9 @@ impl Engine<'_> {
             if self.options.selection.is_some() && !declared.contains(id.as_str()) {
                 continue;
             }
-            if !row.retain {
-                for old in &row.retired {
-                    if let Err(error) = self.provider_of(row, &old.provider) {
+            if !row.retain() {
+                for old in row.retired() {
+                    if let Err(error) = self.provider_of(row, old.provider()) {
                         problems.push(error.to_string());
                     }
                 }
@@ -522,24 +523,24 @@ impl Engine<'_> {
             if declared.contains(id.as_str()) {
                 continue;
             }
-            if row.protect {
+            if row.protect() {
                 problems.push(format!("{id}: {}", protected("delete")));
                 continue;
             }
-            if !row.retain
-                && let Err(error) = self.provider_of(row, &row.current.provider)
+            if !row.retain()
+                && let Err(error) = self.provider_of(row, row.current().provider())
             {
                 problems.push(error.to_string());
             }
             changes.push(Change {
                 id: id.clone(),
-                kind: row.kind.clone(),
-                provider: row.current.provider.clone(),
-                destination: row.current.destination.clone(),
+                kind: row.kind().to_owned(),
+                provider: row.current().provider().clone(),
+                destination: row.current().destination().map(ToOwned::to_owned),
                 target: None,
                 renamed_from: None,
                 adopting: false,
-                action: if row.retain {
+                action: if row.retain() {
                     Action::Forget
                 } else {
                     Action::Delete
@@ -562,7 +563,7 @@ impl Engine<'_> {
             let prior = rows.get(&change.id);
             change.target = match change.action {
                 Action::Delete | Action::Forget => {
-                    prior.and_then(|row| claims.address(row, &row.current.instance))
+                    prior.and_then(|row| claims.address(row, row.current().instance()))
                 }
                 _ => claims.planned.get(&change.id).cloned(),
             };
@@ -570,23 +571,23 @@ impl Engine<'_> {
                 && !resource.lookup
                 && resource.kind != spelter_core::ACTION
             {
-                change.protect = (resource.protect != prior.is_some_and(|r| r.protect))
+                change.protect = (resource.protect != prior.is_some_and(|r| r.protect()))
                     .then_some(resource.protect);
-                change.retain =
-                    (resource.retain != prior.is_some_and(|r| r.retain)).then_some(resource.retain);
+                change.retain = (resource.retain != prior.is_some_and(|r| r.retain()))
+                    .then_some(resource.retain);
             }
             if let Some(row) = prior {
                 let successor = decided.get(index).map(|d| d.instance.as_str());
                 let retain = document
                     .resources
                     .get(index)
-                    .map_or(row.retain, |r| r.retain);
+                    .map_or(row.retain(), |r| r.retain);
                 let first = decided.get(index).is_some_and(|d| d.delete_first);
                 change.removals = claims.removals(row, successor, retain, first);
                 change.leftovers = row
-                    .retired
+                    .retired()
                     .iter()
-                    .filter(|old| Some(old.instance.as_str()) != successor)
+                    .filter(|old| Some(old.instance()) != successor)
                     .count();
             }
             if change.destination.is_none() {
@@ -597,7 +598,7 @@ impl Engine<'_> {
             {
                 continue;
             }
-            let previous = rows.get(&change.id).map(|r| &r.current);
+            let previous = rows.get(&change.id).map(|r| r.current());
             let mut unresolved = false;
             let after = if change.action == Action::Delete {
                 None

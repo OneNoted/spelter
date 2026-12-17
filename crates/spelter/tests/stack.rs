@@ -311,7 +311,7 @@ async fn an_immutable_prop_replaces_and_dependents_move_before_the_old_one_is_de
     let rows = app.resources(&options()).await.unwrap();
     assert!(
         rows.iter()
-            .all(|row| row.retired.is_empty() && row.status == Status::Live)
+            .all(|row| row.retired().is_empty() && row.status() == Status::Live)
     );
 }
 
@@ -416,10 +416,10 @@ async fn a_failure_skips_dependents_keeps_the_rest_and_the_next_deploy_resumes()
     assert_eq!(cloud.log(), ["create Independent"]);
 
     let rows = app.resources(&options()).await.unwrap();
-    let broken = rows.iter().find(|row| row.id == "Broken").unwrap();
-    assert_eq!(broken.status, Status::Pending(Step::Create));
-    assert!(rows.iter().all(|row| row.id != "Dependent"));
-    let instance = broken.current.instance.clone();
+    let broken = rows.iter().find(|row| row.id() == "Broken").unwrap();
+    assert_eq!(broken.status(), Status::Pending(Step::Create));
+    assert!(rows.iter().all(|row| row.id() != "Dependent"));
+    let instance = broken.current().instance().to_owned();
 
     cloud.fail(&[]);
     cloud.clear_log();
@@ -430,10 +430,11 @@ async fn a_failure_skips_dependents_keeps_the_rest_and_the_next_deploy_resumes()
     app.deploy(&options()).await.unwrap();
     assert_eq!(cloud.log(), ["create Broken", "create Dependent"]);
     let rows = app.resources(&options()).await.unwrap();
-    let broken = rows.iter().find(|row| row.id == "Broken").unwrap();
-    assert_eq!(broken.status, Status::Live);
+    let broken = rows.iter().find(|row| row.id() == "Broken").unwrap();
+    assert_eq!(broken.status(), Status::Live);
     assert_eq!(
-        broken.current.instance, instance,
+        broken.current().instance(),
+        instance,
         "the retry reuses the instance, so the name is the same"
     );
 }
@@ -522,7 +523,7 @@ async fn namespaces_keep_equal_ids_apart() {
         .await
         .unwrap()
         .into_iter()
-        .map(|row| row.id)
+        .map(|row| row.id().to_owned())
         .collect();
     rows.sort();
     assert_eq!(rows, ["billing/Store", "search/Store"]);
@@ -560,7 +561,7 @@ async fn an_existing_foreign_resource_is_refused_while_planning_unless_adopted()
     let adopted = cloud.get("legacy-widget").unwrap();
     assert_eq!(adopted.size, 9);
     let row = app.resources(&adopt).await.unwrap().pop().unwrap();
-    assert_eq!(adopted.owner, Some(row.current.instance));
+    assert_eq!(adopted.owner, Some(row.current().instance().to_owned()));
 }
 
 spelter::secret! {
@@ -738,7 +739,7 @@ async fn a_type_declares_a_resource_and_can_vary_it_by_stage() {
         );
         let rows = app.resources(&options).await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].retain, stage == "prod");
+        assert_eq!(rows[0].retain(), stage == "prod");
     }
 }
 
@@ -842,8 +843,8 @@ async fn local_state_round_trips_through_the_disk() {
     let store = LocalState::new(&directory);
     let rows = store.list("test", "unit").await.unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, "nested/Main");
-    assert_eq!(rows[0].origin.as_deref(), Some("spelter"));
+    assert_eq!(rows[0].id(), "nested/Main");
+    assert_eq!(rows[0].origin(), Some("spelter"));
     assert!(app.plan(&options()).await.unwrap().is_noop());
 
     app.destroy(&options()).await.unwrap();
@@ -900,7 +901,7 @@ async fn protection_is_scoped_to_the_stage_and_survives_serialization() {
     assert!(
         spelter::serde_json::from_value::<spelter::Row>(stored)
             .unwrap()
-            .protect
+            .protect()
     );
     app.destroy(&options()).await.unwrap();
     assert!(

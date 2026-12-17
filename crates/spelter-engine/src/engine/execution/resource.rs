@@ -10,7 +10,7 @@ use crate::plan::{Action, Change, Decided};
 use crate::resolve::{Attrs, Resolver, complete_inputs};
 use crate::seal::{seal_inputs, settled_inputs};
 use spelter_core::{
-    Apply, Data, Document, Error, Generation, Identity, Prior, Provider, Resource, Result, Status,
+    Apply, Attempt, Data, Document, Error, Identity, Prior, Provider, Resource, Result, Status,
     Transition,
 };
 use std::time::Instant;
@@ -66,14 +66,14 @@ impl Engine<'_> {
         let reference = decided
             .expect
             .as_ref()
-            .or(row.as_ref().map(|row| &row.current.inputs));
+            .or(row.as_ref().map(|row| row.current().inputs()));
         let veiled = seal_inputs(&partial, reference, self.runtime)?;
         let sealed = settled_inputs(&veiled).ok_or_else(|| {
             Error::msg("spelter bug: resolved inputs still hold an unknown value")
         })?;
         let upstream: Vec<String> = rows.repair.map_or_else(
             || resource.upstream().into_iter().collect(),
-            |before| before[&resource.id].current.upstream.clone(),
+            |before| before[&resource.id].current().upstream().to_owned(),
         );
         let identity = |instance| Identity {
             stack: &document.stack,
@@ -98,14 +98,14 @@ impl Engine<'_> {
         if resource.kind == spelter_core::ACTION {
             let cached = row
                 .as_ref()
-                .filter(|row| row.status == Status::Live && row.current.inputs == sealed);
+                .filter(|row| row.status() == Status::Live && row.current().inputs() == &sealed);
             if let Some(row) = cached
                 && (planned.action == Action::Noop || planned.conditional)
                 && self
                     .program
                     .action_valid(&resource.id, action_result(row)?)?
             {
-                if row.current.upstream != upstream {
+                if row.current().upstream() != upstream {
                     rows.record(
                         &resource.id,
                         Transition::Record {
@@ -132,10 +132,8 @@ impl Engine<'_> {
                 }
             }
             let since = self.started(resource, Action::Run);
-            let generation = Generation {
-                access: None,
+            let generation = Attempt {
                 secret_inputs: resource.secret_inputs(),
-                encrypted_attrs: None,
                 instance: decided.instance.clone(),
                 naming_id: None,
                 provider: resource.provider.clone(),
@@ -217,27 +215,26 @@ impl Engine<'_> {
         // checking the target, including when the plan expected an update.
         let (action, delete_first, instance) = if let Some(before) = rows.repair {
             let old = &before[&resource.id];
-            let current = identity(&old.current.instance);
+            let current = identity(old.current().instance());
             let key = provider.physical_key(current, &sealed.props)?;
-            if key != provider.physical_key(current, &old.current.inputs.props)? {
+            if key != provider.physical_key(current, &old.current().inputs().props)? {
                 return Err(Error::conflict("repair needs a replacement. Run deploy"));
             }
-            if old.current.access.is_some() {
+            if old.current().access().is_some() {
                 let access = crate::inspection::inspect(
                     provider,
                     &sealed,
                     &key,
-                    old.current.destination.as_deref(),
+                    old.current().destination(),
                 )
                 .access;
-                if !crate::inspection::same_statement(access.as_ref(), old.current.access.as_ref())
-                {
+                if !crate::inspection::same_statement(access.as_ref(), old.current().access()) {
                     return Err(Error::conflict(
                         "repair needs different permissions. Review a new plan",
                     ));
                 }
             }
-            let action = if sealed != old.current.inputs {
+            let action = if &sealed != old.current().inputs() {
                 let drift = if planned.action == Action::Create {
                     crate::Drift::Missing
                 } else {
@@ -253,11 +250,11 @@ impl Engine<'_> {
             && can_settle(row, resource)
             && decided.expect.as_ref() != Some(&sealed)
         {
-            let current = identity(&row.current.instance);
+            let current = identity(row.current().instance());
             let settled = self
                 .settle(current, provider, row, &veiled, resource, None)
                 .await?;
-            if settled.action == Action::Replace && (row.protect || resource.protect) {
+            if settled.action == Action::Replace && (row.protect() || resource.protect) {
                 return Err(protected("replace"));
             }
             if settled.action == Action::Replace
@@ -271,7 +268,7 @@ impl Engine<'_> {
             let instance = match (settled.action, planned.action) {
                 (Action::Replace, Action::Replace) => decided.instance.clone(),
                 (Action::Replace, _) => self.runtime.random_hex(16)?,
-                _ => row.current.instance.clone(),
+                _ => row.current().instance().to_owned(),
             };
             let earlier_delete = settled.delete_first && !decided.delete_first;
             if settled.action.weight() > planned.action.weight() || earlier_delete {
@@ -290,7 +287,7 @@ impl Engine<'_> {
                     planned.destination.as_deref(),
                 );
                 let access = crate::AccessChange::compare(
-                    Some(&row.current),
+                    Some(row.current()),
                     Some(crate::AccessReport::new(resource, &sealed, &description)),
                     false,
                     settled.action == Action::Replace,
@@ -382,10 +379,8 @@ impl Engine<'_> {
                 }
             }
             let since = self.started(resource, action);
-            let generation = Generation {
-                access: None,
+            let generation = Attempt {
                 secret_inputs: resource.secret_inputs(),
-                encrypted_attrs: None,
                 instance: target.instance.clone(),
                 naming_id: naming_id(row.as_ref(), &target.instance).map(str::to_owned),
                 provider: resource.provider.clone(),
@@ -459,16 +454,15 @@ impl Engine<'_> {
                 )
                 .await?;
                 let previous = row
-                    .current
-                    .encrypted_attrs
-                    .as_ref()
+                    .current()
+                    .encrypted_attrs()
                     .map(|_| {
                         self.runtime
-                            .restore(identity(&row.current.instance), &row.current)
+                            .restore(identity(row.current().instance()), row.current())
                     })
                     .transpose()?;
-                let prior = row.current.attrs.as_ref().map(|attrs| Prior {
-                    inputs: &row.current.inputs,
+                let prior = row.current().attrs().map(|attrs| Prior {
+                    inputs: row.current().inputs(),
                     attrs,
                 });
                 let reported = self
@@ -481,12 +475,12 @@ impl Engine<'_> {
                             &sealed,
                             Apply {
                                 adopting: false,
-                                protected: row.protect || resource.protect,
+                                protected: row.protect() || resource.protect,
                                 previous: previous.as_ref(),
-                                identity: identity(&row.current.instance),
+                                identity: identity(row.current().instance()),
                                 inputs: &inputs,
                                 prior,
-                                attrs: row.current.attrs.as_ref(),
+                                attrs: row.current().attrs(),
                             },
                         )
                     })
@@ -495,13 +489,13 @@ impl Engine<'_> {
                     reserved.check(&resource.id, &reported.redacted())?;
                 }
                 let encrypted = self.runtime.encrypt(
-                    identity(&row.current.instance),
+                    identity(row.current().instance()),
                     &reported,
                     provider.generates_secrets(),
                 )?;
                 rows.record(
                     &resource.id,
-                    confirm(&reported, encrypted, &row.current.instance)?,
+                    confirm(&reported, encrypted, row.current().instance())?,
                 )
                 .await?;
                 self.finished(resource, Action::Update, since);
@@ -510,13 +504,13 @@ impl Engine<'_> {
             _ => {
                 let reported = self
                     .runtime
-                    .restore(identity(&row.current.instance), &row.current)?;
-                let recorded = row.current.inputs == sealed
-                    && row.current.upstream == upstream
-                    && row.retain == resource.retain
-                    && row.protect == resource.protect
-                    && row.current.destination == planned.destination
-                    && row.links == rows.links[&resource.id];
+                    .restore(identity(row.current().instance()), row.current())?;
+                let recorded = row.current().inputs() == &sealed
+                    && row.current().upstream() == upstream
+                    && row.retain() == resource.retain
+                    && row.protect() == resource.protect
+                    && row.current().destination() == planned.destination.as_deref()
+                    && row.links() == rows.links[&resource.id];
                 if !recorded {
                     rows.record(
                         &resource.id,

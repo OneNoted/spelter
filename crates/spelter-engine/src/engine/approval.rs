@@ -124,12 +124,12 @@ impl AuthorizedEffect {
             id: identity.id.into(),
             kind: kind.into(),
             action: Action::Delete,
-            provider: old.provider.clone(),
+            provider: old.provider().clone(),
             version: provider.version(),
             destination,
-            target: provider.physical_key(identity, &old.props)?,
-            instance: old.instance.clone(),
-            inputs: fingerprint(&(&old.props, &old.attrs))?,
+            target: provider.physical_key(identity, old.props())?,
+            instance: old.instance().to_owned(),
+            inputs: fingerprint(&(old.props(), &old.attrs()))?,
             permissions: fingerprint(&())?,
             delete_first,
         })
@@ -166,8 +166,8 @@ impl Baseline {
     fn of(row: &Row) -> Result<Self> {
         Ok(Self {
             digest: fingerprint(row)?,
-            protect: row.protect,
-            retain: row.retain,
+            protect: row.protect(),
+            retain: row.retain(),
         })
     }
 }
@@ -316,8 +316,7 @@ impl SavedPlan {
     fn check_base(&self, rows: &BTreeMap<String, Row>) -> Result<Vec<AuthorizedEffect>> {
         let mut previous = Vec::new();
         for (id, row) in rows {
-            if row.approval.is_some()
-                && row.approval.as_ref() == Some(&stamp(self.digest(), row, true)?)
+            if row.approval().is_some() && row.approval() == Some(&stamp(self.digest(), row, true)?)
             {
                 let pin = self
                     .review
@@ -328,7 +327,7 @@ impl SavedPlan {
                 continue;
             }
             if self.review.base.get(id) != Some(&Baseline::of(row)?)
-                && row.approval.as_ref() != Some(&stamp(self.digest(), row, false)?)
+                && row.approval() != Some(&stamp(self.digest(), row, false)?)
             {
                 return Err(Error::conflict(format!(
                     "state changed outside the approved apply at {id}. Plan again"
@@ -479,24 +478,24 @@ impl Engine<'_> {
                 let old = removal.generation(row)?;
                 // Ordinary cleanup can abandon an unconfirmed attempt.
                 // A saved delete always authorizes an actual provider call.
-                if old.attrs.is_none() {
+                if old.attrs().is_none() {
                     self.check_removal(document, row, &old).await?;
                 }
                 let identity = Identity {
                     stack: &plan.stack,
                     stage: &plan.stage,
-                    id: &row.id,
-                    instance: &old.instance,
-                    naming_id: old.naming_id.as_deref(),
+                    id: row.id(),
+                    instance: old.instance(),
+                    naming_id: old.naming_id(),
                 };
-                let provider = self.provider_of(row, &old.provider)?;
-                let dest = work.claims.destination(&row.kind, &old.provider);
+                let provider = self.provider_of(row, old.provider())?;
+                let dest = work.claims.destination(row.kind(), old.provider());
                 let op =
-                    AuthorizedEffect::delete(provider, dest, identity, &row.kind, &old, first)?;
+                    AuthorizedEffect::delete(provider, dest, identity, row.kind(), &old, first)?;
                 if op.target.is_empty() || op.target == op.instance {
                     return Err(Error::invalid(format!(
                         "{} has no physical key for reviewed deletion",
-                        row.id
+                        row.id()
                     )));
                 }
                 cleanup.push(op);
@@ -685,7 +684,9 @@ impl Guard<'_> {
             .iter()
             .chain(self.completed.borrow().iter())
             .any(|e| {
-                e.id == row.id && e.instance == row.current.instance && e.action != Action::Delete
+                e.id == row.id()
+                    && e.instance == row.current().instance()
+                    && e.action != Action::Delete
             });
         let approval = Some(stamp(self.saved.digest(), row, confirmed)?);
         *row = spelter_core::step(Some(row), spelter_core::Transition::Checkpoint { approval })?

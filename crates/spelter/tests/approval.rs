@@ -200,8 +200,28 @@ async fn stale_targets_backends_state_and_late_conflicts_stop_before_writes() {
     cloud.0.lock().unwrap().widgets.clear();
     app.apply_saved(&saved, digest, false).await.unwrap();
     cloud.clear_log();
-    let mut row = app.resources(&options()).await.unwrap().remove(0);
-    row.protect = true;
+    let row = app.resources(&options()).await.unwrap().remove(0);
+    let changed = spelter_core::step(
+        Some(&row),
+        spelter_core::Transition::Record {
+            recorded: row.recorded(),
+            inputs: row.current().inputs().clone(),
+            upstream: row.current().upstream().to_vec(),
+            retain: row.retain(),
+            protect: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    // Replay the original commitment against different contents.
+    let row = spelter_core::step(
+        Some(&changed),
+        spelter_core::Transition::Checkpoint {
+            approval: row.approval().map(str::to_owned),
+        },
+    )
+    .unwrap()
+    .unwrap();
     state
         .put(
             state.lock("test", "unit").await.unwrap().token(),

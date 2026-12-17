@@ -227,7 +227,7 @@ fn a_replacement_moves_dependents_before_the_old_one_is_deleted() {
         world
             .rows("unit")
             .iter()
-            .all(|row| row.retired.is_empty() && row.status == Status::Live)
+            .all(|row| row.retired().is_empty() && row.status() == Status::Live)
     );
 }
 
@@ -327,7 +327,7 @@ fn a_deploy_stops_and_asks_before_doing_more_than_the_plan_showed() {
         error,
         "User: stopped before changing it: it needs a replacement, and the plan showed an update. Deploy again to see the new plan"
     );
-    assert_eq!(world.row("User").unwrap().status, Status::Live);
+    assert_eq!(world.row("User").unwrap().status(), Status::Live);
     assert_eq!(world.cloud.names().len(), 3, "the old Base is still there");
 
     // The next plan knows everything, and says so.
@@ -468,9 +468,9 @@ fn a_failure_skips_dependents_keeps_the_rest_and_the_next_deploy_resumes() {
     );
 
     let broken = world.row("Broken").unwrap();
-    assert_eq!(broken.status, Status::Pending(Step::Create));
+    assert_eq!(broken.status(), Status::Pending(Step::Create));
     assert!(world.row("Dependent").is_none());
-    let instance = broken.current.instance.clone();
+    let instance = broken.current().instance().to_owned();
 
     world.cloud.fail(&[]);
     world.cloud.clear_log();
@@ -481,9 +481,10 @@ fn a_failure_skips_dependents_keeps_the_rest_and_the_next_deploy_resumes() {
     world.deploy(&app).unwrap();
     assert_eq!(world.cloud.log(), ["create Broken", "create Dependent"]);
     let broken = world.row("Broken").unwrap();
-    assert_eq!(broken.status, Status::Live);
+    assert_eq!(broken.status(), Status::Live);
     assert_eq!(
-        broken.current.instance, instance,
+        broken.current().instance(),
+        instance,
         "the retry reuses the instance, so the name is the same"
     );
 }
@@ -520,9 +521,9 @@ fn an_interrupted_update_runs_again_even_if_the_props_now_match_state() {
     world.cloud.fail(&["Main"]);
     world.deploy(&app(2)).unwrap_err();
     let row = world.row("Main").unwrap();
-    assert_eq!(row.status, Status::Pending(Step::Update));
+    assert_eq!(row.status(), Status::Pending(Step::Update));
     assert_eq!(
-        serde_json::to_value(&row.current.inputs.props).unwrap()["size"],
+        serde_json::to_value(&row.current().inputs().props).unwrap()["size"],
         1,
         "state keeps the last good props during an update"
     );
@@ -537,7 +538,7 @@ fn an_interrupted_update_runs_again_even_if_the_props_now_match_state() {
     );
     world.deploy(&app(1)).unwrap();
     assert_eq!(world.cloud.log(), ["observe Main"]);
-    assert_eq!(world.row("Main").unwrap().status, Status::Live);
+    assert_eq!(world.row("Main").unwrap().status(), Status::Live);
 }
 
 #[test]
@@ -786,7 +787,7 @@ fn the_plan_says_what_a_function_may_do_in_words() {
         })
     );
     // The function depends on what its capabilities are on.
-    assert_eq!(world.row("Api").unwrap().current.upstream, ["Notes"]);
+    assert_eq!(world.row("Api").unwrap().current().upstream(), ["Notes"]);
 
     let second = function(json!({
         "write": capability("write", "Put"),
@@ -949,8 +950,8 @@ fn local_state_round_trips_through_the_disk() {
     let store = LocalState::new(&directory);
     let rows = block_on(store.list("test", "unit")).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, "nested/Main");
-    assert_eq!(rows[0].origin.as_deref(), Some("test-cloud"));
+    assert_eq!(rows[0].id(), "nested/Main");
+    assert_eq!(rows[0].origin(), Some("test-cloud"));
     world.cloud.clear_log();
     assert_eq!(
         on_disk(&world, &app).action("nested/Main"),
@@ -1012,11 +1013,11 @@ fn replacing_a_named_object_requires_adoption_before_either_object_changes() {
 fn reverting_a_failed_replacement_preserves_the_original_object() {
     let world = World::new();
     world.deploy(&named("original")).unwrap();
-    let original = world.row("Data").unwrap().current.instance;
+    let original = world.row("Data").unwrap().current().instance().to_owned();
     world.cloud.fail(&["Data"]);
     assert!(world.deploy(&named("target")).is_err());
     assert_eq!(
-        world.row("Data").unwrap().status,
+        world.row("Data").unwrap().status(),
         Status::Pending(Step::Replace)
     );
 
@@ -1024,8 +1025,8 @@ fn reverting_a_failed_replacement_preserves_the_original_object() {
     world.deploy(&named("original")).unwrap();
     assert_eq!(world.cloud.names(), ["original"]);
     let row = world.row("Data").unwrap();
-    assert_eq!(row.current.instance, original);
-    assert!(row.retired.is_empty());
+    assert_eq!(row.current().instance(), original);
+    assert!(row.retired().is_empty());
     assert!(world.plan(&named("original")).unwrap().is_noop());
 }
 
@@ -1160,7 +1161,7 @@ fn a_late_replacement_cannot_override_protection_even_with_approval() {
     let error = world.deploy(&app).unwrap_err().to_string();
     assert!(error.contains("protected"), "{error}");
     assert!(world.cloud.get("original").is_some());
-    assert_eq!(world.row("Data").unwrap().status, Status::Live);
+    assert_eq!(world.row("Data").unwrap().status(), Status::Live);
 }
 
 #[test]
@@ -1174,7 +1175,7 @@ fn a_replacement_rechecks_a_name_taken_after_planning() {
     let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
     assert!(error.to_string().contains("--adopt"));
     assert!(world.cloud.log().is_empty());
-    assert_eq!(world.row("Data").unwrap().status, Status::Live);
+    assert_eq!(world.row("Data").unwrap().status(), Status::Live);
 }
 
 #[test]
@@ -1239,7 +1240,7 @@ fn returning_to_a_confirmed_name_cancels_its_pending_cleanup() {
     world.cloud.fail(&[]);
     world.deploy(&named("original")).unwrap();
     assert_eq!(world.cloud.names(), ["original"]);
-    assert!(world.row("Data").unwrap().retired.is_empty());
+    assert!(world.row("Data").unwrap().retired().is_empty());
 }
 
 #[test]
@@ -1340,7 +1341,7 @@ fn protection_keeps_the_current_object_while_previous_generations_drain() {
         }
         world.deploy(&keep).unwrap();
         assert_eq!(world.cloud.names(), ["target"]);
-        assert!(world.row("Data").unwrap().retired.is_empty());
+        assert!(world.row("Data").unwrap().retired().is_empty());
         assert!(
             world
                 .destroy("unit")
@@ -1360,7 +1361,7 @@ fn protection_also_covers_an_update_that_has_not_finished() {
     world.cloud.fail(&["Data"]);
     assert!(world.deploy(&doc).is_err());
     assert_eq!(
-        world.row("Data").unwrap().status,
+        world.row("Data").unwrap().status(),
         Status::Pending(Step::Update)
     );
     assert!(
@@ -1483,33 +1484,6 @@ fn a_late_decision_cannot_silently_move_deletion_ahead_of_replacement() {
 }
 
 #[test]
-fn only_the_state_machine_assigns_lifecycle_status() {
-    fn check(dir: &std::path::Path) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                check(&path);
-            } else if path.extension().is_some_and(|ext| ext == "rs")
-                && !path.ends_with("spelter-core/src/state.rs")
-            {
-                let source = std::fs::read_to_string(&path).unwrap();
-                for tail in source.split(".status").skip(1) {
-                    let rest = tail.trim_start();
-                    assert!(
-                        !rest.starts_with('=') || rest.starts_with("=="),
-                        "status assignment in {}",
-                        path.display()
-                    );
-                }
-            }
-        }
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    check(&root.join("src"));
-    check(&root.join("../spelter-core/src"));
-}
-
-#[test]
 fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
     let world = World::new();
     let app = document(json!([widget("Main", json!({"name":"main","size":3}))]));
@@ -1524,9 +1498,9 @@ fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
     world.cloud.fail(&["Main"]);
     assert!(block_on(world.engine().repair("test", "unit")).is_err());
     let pending = world.row("Main").unwrap();
-    assert_eq!(pending.status, Status::Pending(Step::Create));
-    assert_eq!(pending.current.instance, original.current.instance);
-    assert!(pending.current.attrs.is_none());
+    assert_eq!(pending.status(), Status::Pending(Step::Create));
+    assert_eq!(pending.current().instance(), original.current().instance());
+    assert!(pending.current().attrs().is_none());
     world.cloud.fail(&[]);
     world.deploy(&app).unwrap();
     assert!(world.plan(&app).unwrap().is_noop());

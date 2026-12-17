@@ -11,8 +11,8 @@ use crate::seal::{known, seal, settled};
 use futures::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
-    Apply, Data, Document, Error, Generation, Identity, Inputs, Observe, Provider, Resource,
-    Result, ResultExt, Row, Sealed, Transition, Tree, step,
+    Apply, Attempt, Data, Document, Error, Identity, Inputs, Observe, Provider, Resource, Result,
+    ResultExt, Row, Sealed, Transition, Tree, step,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,13 +121,13 @@ impl Rows<'_> {
                     link.source.resource == id
                         && crate::drift::changed_value(link, &before[id], attrs).is_some()
                 }) && let Some(row) = self.get(consumer)
-                    && row.status == spelter_core::Status::Live
+                    && row.status() == spelter_core::Status::Live
                 {
                     self.save(
                         consumer,
                         Transition::Update {
-                            upstream: row.current.upstream,
-                            protect: row.protect,
+                            upstream: row.current().upstream().to_vec(),
+                            protect: row.protect(),
                         },
                     )
                     .await?;
@@ -191,7 +191,7 @@ impl Engine<'_> {
         action: Action,
         resource: &Resource,
         previous: Option<&Row>,
-        generation: Generation,
+        generation: Attempt,
         delete_first: bool,
     ) -> Transition {
         let retain = resource.retain;
@@ -218,7 +218,7 @@ impl Engine<'_> {
                 upstream: generation.upstream,
                 protect,
             },
-            Some(row) if row.current.instance == generation.instance => Transition::Recreate {
+            Some(row) if row.current().instance() == generation.instance => Transition::Recreate {
                 generation,
                 retain,
                 protect,
@@ -273,13 +273,13 @@ impl Engine<'_> {
                 "a reserved identity changed after planning",
             ));
         }
-        if prior.is_some_and(|row| row.current.instance == decision.instance && interrupted(row)) {
+        if prior
+            .is_some_and(|row| row.current().instance() == decision.instance && interrupted(row))
+        {
             return Ok(None);
         }
-        let generation = Generation {
-            access: None,
+        let generation = Attempt {
             secret_inputs: resource.secret_inputs(),
-            encrypted_attrs: None,
             instance: decision.instance.clone(),
             naming_id: identity.naming_id.map(str::to_owned),
             provider: resource.provider.clone(),
@@ -436,7 +436,7 @@ impl Engine<'_> {
             if let Some(guard) = guard {
                 for row in initial
                     .values_mut()
-                    .filter(|row| selection.as_ref().is_none_or(|s| s.contains(&row.id)))
+                    .filter(|row| selection.as_ref().is_none_or(|s| s.contains(row.id())))
                 {
                     guard.checkpoint(row)?;
                 }
@@ -462,7 +462,7 @@ impl Engine<'_> {
                         r.id.clone(),
                         repair.as_ref().map_or_else(
                             || r.secret_inputs(),
-                            |rows| rows[&r.id].current.secret_inputs.clone(),
+                            |rows| rows[&r.id].current().secret_inputs().clone(),
                         ),
                     )
                 })
@@ -475,7 +475,7 @@ impl Engine<'_> {
                         r.id.clone(),
                         repair.as_ref().map_or_else(
                             || crate::drift::links(r),
-                            |rows| rows[&r.id].links.clone(),
+                            |rows| rows[&r.id].links().to_owned(),
                         ),
                     )
                 })
@@ -599,16 +599,16 @@ impl Engine<'_> {
                 if orphan && (selection.is_some() || work.repair) {
                     continue;
                 }
-                if !orphan && row.retired.is_empty() {
+                if !orphan && row.retired().is_empty() {
                     continue;
                 }
                 let mut upstream: BTreeSet<String> = row
-                    .retired
+                    .retired()
                     .iter()
-                    .flat_map(|old| old.upstream.iter().cloned())
+                    .flat_map(|old| old.upstream().iter().cloned())
                     .collect();
                 if orphan {
-                    upstream.extend(row.current.upstream.iter().cloned());
+                    upstream.extend(row.current().upstream().iter().cloned());
                 }
                 upstream.remove(id);
                 doomed.push(Doomed {

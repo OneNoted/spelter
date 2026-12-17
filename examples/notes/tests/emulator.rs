@@ -882,11 +882,11 @@ async fn check_component_ownership() -> Result<()> {
     let before = change.resources(&options).await?;
     let owner = before
         .iter()
-        .find(|r| r.id == "Api")
+        .find(|r| r.id() == "Api")
         .unwrap()
-        .current
-        .instance
-        .clone();
+        .current()
+        .instance()
+        .to_owned();
     const MARKER: &str = "spelter:instance";
     for component in ["role", "parameter", "function"] {
         for instance in ["different", owner.as_str()] {

@@ -590,23 +590,24 @@ impl App {
     async fn forget_locked(&self, token: &str, stage: &str, id: &str) -> Result<()> {
         let state = &self.deploy.state;
         let rows = state.list(&self.name, stage).await?;
-        let Some(row) = rows.iter().find(|row| row.id == id) else {
+        let Some(row) = rows.iter().find(|row| row.id() == id) else {
             return Ok(());
         };
-        if row.protect || row.status != spelter_core::Status::Live || !row.retired.is_empty() {
+        if row.protect() || row.status() != spelter_core::Status::Live || !row.retired().is_empty()
+        {
             return Err(Error::conflict(format!(
                 "cannot forget protected or unfinished resource {id}"
             )));
         }
         for other in &rows {
             let uses = |deps: &[String]| deps.iter().any(|dep| dep == id);
-            if other.id != id
-                && (uses(&other.current.upstream)
-                    || other.retired.iter().any(|g| uses(&g.upstream)))
+            if other.id() != id
+                && (uses(other.current().upstream())
+                    || other.retired().iter().any(|g| uses(g.upstream())))
             {
                 return Err(Error::conflict(format!(
                     "{} still depends on {id}",
-                    other.id
+                    other.id()
                 )));
             }
         }
@@ -620,11 +621,11 @@ impl App {
         let mut rows = self.deploy.state.list(&self.name, &stage).await?;
         if options.filtered() {
             let ids = spelter_engine::Selection::matching(
-                rows.iter().map(|r| r.id.as_str()),
+                rows.iter().map(|r| r.id()),
                 &options.include,
                 &options.exclude,
             )?;
-            rows.retain(|r| ids.contains(&r.id));
+            rows.retain(|r| ids.contains(r.id()));
         }
         Ok(rows)
     }

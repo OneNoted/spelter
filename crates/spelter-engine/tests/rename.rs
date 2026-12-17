@@ -36,10 +36,13 @@ fn a_protected_move_keeps_the_physical_name_and_rewrites_dependencies() {
     assert_eq!(world.cloud.log(), ["observe Assets"]);
     assert_eq!(world.cloud.names(), names);
     assert_eq!(
-        world.row("Assets").unwrap().current.instance,
-        was.current.instance
+        world.row("Assets").unwrap().current().instance(),
+        was.current().instance()
     );
-    assert_eq!(world.row("Client").unwrap().current.upstream, ["Assets"]);
+    assert_eq!(
+        world.row("Client").unwrap().current().upstream(),
+        ["Assets"]
+    );
     assert!(world.plan(&next).unwrap().is_noop());
     assert!(world.destroy("unit").is_err());
     let mut unprotect = next;
@@ -58,8 +61,8 @@ fn a_shift_and_reuse_of_the_old_id_survive_a_failed_reconcile() {
             widget("B", json!({}))
         ])))
         .unwrap();
-    let a = world.row("A").unwrap().current;
-    let b = world.row("B").unwrap().current;
+    let a = world.row("A").unwrap().current().clone();
+    let b = world.row("B").unwrap().current().clone();
     let doc = document(json!([
         moved("B", &["A"]),
         widget("A", json!({})),
@@ -68,14 +71,14 @@ fn a_shift_and_reuse_of_the_old_id_survive_a_failed_reconcile() {
     world.cloud.fail(&["B"]);
     assert!(world.deploy(&doc).is_err());
     assert_eq!(
-        world.row("B").unwrap().status,
+        world.row("B").unwrap().status(),
         Status::Pending(Step::Update)
     );
     world.cloud.fail(&[]);
     world.deploy(&doc).unwrap();
-    assert_eq!(world.row("B").unwrap().current.instance, a.instance);
-    assert_eq!(world.row("C").unwrap().current.instance, b.instance);
-    assert_ne!(world.row("A").unwrap().current.instance, a.instance);
+    assert_eq!(world.row("B").unwrap().current().instance(), a.instance());
+    assert_eq!(world.row("C").unwrap().current().instance(), b.instance());
+    assert_ne!(world.row("A").unwrap().current().instance(), a.instance());
     assert_eq!(world.cloud.names().len(), 3);
     assert!(world.plan(&doc).unwrap().is_noop());
     world.destroy("unit").unwrap();
@@ -104,7 +107,10 @@ fn histories_drain_stale_copies_without_deleting_the_object() {
     world.deploy(&last).unwrap();
     assert_eq!(world.cloud.log(), ["observe C"]);
     assert_eq!(world.rows("unit").len(), 1);
-    assert_eq!(world.row("C").unwrap().current.attrs, was.current.attrs);
+    assert_eq!(
+        world.row("C").unwrap().current().attrs(),
+        was.current().attrs()
+    );
     assert!(world.plan(&last).unwrap().is_noop());
 }
 

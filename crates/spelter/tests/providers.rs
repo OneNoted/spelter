@@ -75,9 +75,8 @@ async fn a_type_alias_and_new_provider_version_reconcile_once_and_keep_the_same_
             Ok(())
         });
     app.deploy(&options()).await.unwrap();
-    let mut row = app.resources(&options()).await.unwrap().pop().unwrap();
-    row.kind = "Legacy.Widget".into();
-    row.current.version = 0;
+    let row = app.resources(&options()).await.unwrap().pop().unwrap();
+    let row = schema(&row, "Legacy.Widget", 0, false);
     state
         .put(
             state.lock("demo", "unit").await.unwrap().token(),
@@ -93,12 +92,12 @@ async fn a_type_alias_and_new_provider_version_reconcile_once_and_keep_the_same_
         Some(Action::Update)
     );
     let new = app.resources(&options()).await.unwrap().pop().unwrap();
-    assert_eq!(new.kind, "Test.Widget");
-    assert_eq!(new.current.instance, row.current.instance);
-    assert_eq!(new.current.version, 1);
+    assert_eq!(new.kind(), "Test.Widget");
+    assert_eq!(new.current().instance(), row.current().instance());
+    assert_eq!(new.current().version(), 1);
     assert_eq!(cloud.log(), ["observe Data"]);
     assert!(app.plan(&options()).await.unwrap().is_noop());
-    row.current.version = 2;
+    let row = schema(&row, row.kind(), 2, false);
     state
         .put(
             state.lock("demo", "unit").await.unwrap().token(),
@@ -297,8 +296,8 @@ async fn interrupted_move_requires_both_configurations_for_cleanup() {
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!(row.current.provider.name.as_deref(), Some("new"));
-    assert_eq!(row.retired[0].provider.name.as_deref(), Some("old"));
+    assert_eq!(row.current().provider().name.as_deref(), Some("new"));
+    assert_eq!(row.retired()[0].provider().name.as_deref(), Some("old"));
     new.fail(&[]);
     let error = app("new", false).deploy(&opts).await.unwrap_err();
     assert!(error.to_string().contains("old"), "{error}");
@@ -393,22 +392,15 @@ async fn upgrades_preserve_references_and_only_commit_after_approval() {
         });
     let opts = options();
     app.deploy(&opts).await.unwrap();
-    let mut row = app
+    let row = app
         .resources(&opts)
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.id == "B")
+        .find(|r| r.id() == "B")
         .unwrap();
-    row.current.version = 0;
-    spelter::Upgrade {
-        from: 0,
-        props: &mut row.current.inputs.props,
-        links: &mut row.links,
-    }
-    .rename("name", "legacy_name")
-    .unwrap();
-    assert_eq!(row.links[0].pointer, "/props/legacy_name");
+    let row = schema(&row, row.kind(), 0, true);
+    assert_eq!(row.links()[0].pointer, "/props/legacy_name");
     state
         .put(
             state.lock("demo", "unit").await.unwrap().token(),
@@ -427,11 +419,11 @@ async fn upgrades_preserve_references_and_only_commit_after_approval() {
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.id == "B")
+        .find(|r| r.id() == "B")
         .unwrap();
-    assert_eq!(new.current.version, 1);
-    assert_eq!(new.current.instance, row.current.instance);
-    assert_eq!(new.links[0].pointer, "/props/name");
+    assert_eq!(new.current().version(), 1);
+    assert_eq!(new.current().instance(), row.current().instance());
+    assert_eq!(new.links()[0].pointer, "/props/name");
     assert!(app.plan(&opts).await.unwrap().is_noop());
 }
 
@@ -551,4 +543,59 @@ async fn delete_first_does_not_discard_ownership_information_for_a_different_add
     next.deploy(&options()).await.unwrap();
     assert!(cloud.get("original").is_none());
     assert!(cloud.get("replacement").unwrap().owner.is_some());
+}
+
+// Reproduce a deployment by a different version of the provider.
+fn schema(row: &spelter::Row, kind: &str, version: u32, legacy_name: bool) -> spelter::Row {
+    let current = row.current();
+    let mut inputs = current.inputs().clone();
+    let mut recorded = row.recorded();
+    if legacy_name {
+        spelter::Upgrade {
+            from: version,
+            props: &mut inputs.props,
+            links: &mut recorded.links,
+        }
+        .rename("name", "legacy_name")
+        .unwrap();
+    }
+    let pending = spelter_core::step(
+        None,
+        spelter_core::Transition::Create {
+            default_provider: row.default_provider(),
+            id: row.id().to_owned(),
+            kind: kind.to_owned(),
+            origin: row.origin().map(str::to_owned),
+            retain: row.retain(),
+            protect: row.protect(),
+            generation: spelter_core::Attempt {
+                instance: current.instance().to_owned(),
+                naming_id: current.naming_id().map(str::to_owned),
+                provider: current.provider().clone(),
+                destination: recorded.destination.clone(),
+                version,
+                secret_inputs: recorded.secret_inputs.clone(),
+                inputs: inputs.clone(),
+                attrs: None,
+                upstream: current.upstream().to_vec(),
+            },
+        },
+    )
+    .unwrap()
+    .unwrap();
+    spelter_core::step(
+        Some(&pending),
+        spelter_core::Transition::Confirm {
+            recorded,
+            inputs,
+            upstream: current.upstream().to_vec(),
+            access: current.access().cloned(),
+            encrypted_attrs: current.encrypted_attrs().map(ToOwned::to_owned),
+            attrs: current.attrs().unwrap().clone(),
+            retain: row.retain(),
+            protect: row.protect(),
+        },
+    )
+    .unwrap()
+    .unwrap()
 }

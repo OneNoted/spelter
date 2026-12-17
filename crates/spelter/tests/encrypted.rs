@@ -136,15 +136,43 @@ async fn a_copied_state_restores_generated_secrets_and_authenticates_the_record(
     let renamed = program(&copy, &cloud, Some(7), "Second");
     let updated = renamed.deploy(&opts).await.unwrap();
     assert_eq!(updated.output::<Secret>("value").unwrap().expose(), VALUE);
-    let mut row = renamed
+    let row = renamed
         .resources(&opts)
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.id == "Second")
+        .find(|r| r.id() == "Second")
         .unwrap();
-    let encrypted = row.current.encrypted_attrs.as_mut().unwrap();
+    let current = row.current();
+    let pending = spelter_core::step(
+        Some(&row),
+        spelter_core::Transition::Update {
+            protect: row.protect(),
+            upstream: vec![],
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let confirm = |encrypted_attrs| {
+        spelter_core::step(
+            Some(&pending),
+            spelter_core::Transition::Confirm {
+                recorded: row.recorded(),
+                inputs: current.inputs().clone(),
+                upstream: current.upstream().to_vec(),
+                access: current.access().cloned(),
+                encrypted_attrs,
+                attrs: current.attrs().unwrap().clone(),
+                retain: row.retain(),
+                protect: row.protect(),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let mut encrypted = current.encrypted_attrs().unwrap().to_vec();
     *encrypted.last_mut().unwrap() ^= 1;
+    let row = confirm(Some(encrypted));
     let state = LocalState::new(&copy);
     state
         .put(
@@ -163,7 +191,7 @@ async fn a_copied_state_restores_generated_secrets_and_authenticates_the_record(
             .to_string()
             .contains("authenticate")
     );
-    row.current.encrypted_attrs = None;
+    let row = confirm(None);
     let state = LocalState::new(&copy);
     state
         .put(

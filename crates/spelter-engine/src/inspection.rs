@@ -36,7 +36,11 @@ impl AccessChange {
         retargeted: bool,
     ) -> Option<Self> {
         let before = previous.map(|row| {
-            AccessReport::from_inputs(&row.inputs, row.access.clone(), row.secret_inputs.clone())
+            AccessReport::from_inputs(
+                row.inputs(),
+                row.access().map(ToOwned::to_owned),
+                row.secret_inputs().clone(),
+            )
         });
         let empty = |a: &AccessReport| {
             a.bindings.is_empty()
@@ -147,12 +151,12 @@ pub(crate) fn confirmed(
     identity: spelter_core::Identity<'_>,
     generation: &spelter_core::Generation,
 ) -> Result<Option<Value>> {
-    let target = provider.physical_key(identity, &generation.inputs.props)?;
+    let target = provider.physical_key(identity, &generation.inputs().props)?;
     Ok(inspect(
         provider,
-        &generation.inputs,
+        generation.inputs(),
         &target,
-        generation.destination.as_deref(),
+        generation.destination(),
     )
     .access)
 }

@@ -120,18 +120,18 @@ impl Selection {
     ) -> Result<()> {
         let mut inputs = self.outside.clone();
         for row in rows.values() {
-            let deps = inputs.entry(row.id.clone()).or_default();
-            deps.extend(row.current.upstream.iter().cloned());
+            let deps = inputs.entry(row.id().to_owned()).or_default();
+            deps.extend(row.current().upstream().iter().cloned());
             deps.extend(
-                row.current
-                    .inputs
+                row.current()
+                    .inputs()
                     .given
                     .values()
                     .flat_map(|g| g.on.iter().cloned()),
             );
-            deps.extend(row.links.iter().map(|link| link.source.resource.clone()));
-            for old in &row.retired {
-                deps.extend(old.upstream.iter().cloned());
+            deps.extend(row.links().iter().map(|link| link.source.resource.clone()));
+            for old in row.retired() {
+                deps.extend(old.upstream().iter().cloned());
             }
         }
         let desired: BTreeMap<_, _> = doc

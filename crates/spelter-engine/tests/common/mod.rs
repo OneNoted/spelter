@@ -514,7 +514,7 @@ impl World {
     }
 
     pub fn row(&self, id: &str) -> Option<Row> {
-        self.rows("unit").into_iter().find(|row| row.id == id)
+        self.rows("unit").into_iter().find(|row| row.id() == id)
     }
 
     pub fn events(&self) -> Vec<String> {

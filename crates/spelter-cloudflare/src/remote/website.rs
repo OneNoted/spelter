@@ -812,16 +812,26 @@ mod tests {
         // Simulate a stage previously managed through the full SDK. A release
         // must never clear its lifecycle policy, even on a resource no-op.
         use spelter::StateStore;
-        let mut rows = state.list("demo", "prod").await.unwrap();
-        for row in &mut rows {
-            row.protect = row.id == "Apex";
-            row.retain = row.id == "Site";
+        let rows = state.list("demo", "prod").await.unwrap();
+        for row in rows {
+            let changed = spelter_core::step(
+                Some(&row),
+                spelter_core::Transition::Record {
+                    recorded: row.recorded(),
+                    inputs: row.current().inputs().clone(),
+                    upstream: row.current().upstream().to_vec(),
+                    retain: row.id() == "Site",
+                    protect: row.id() == "Apex",
+                },
+            )
+            .unwrap()
+            .unwrap();
             state
                 .put(
                     state.lock("demo", "prod").await.unwrap().token(),
                     "demo",
                     "prod",
-                    row,
+                    &changed,
                 )
                 .await
                 .unwrap();
@@ -836,17 +846,15 @@ mod tests {
             );
             let saved = state.list("demo", "prod").await.unwrap();
             assert!(
-                saved.contains(row),
+                saved.contains(&changed),
                 "changed the preexisting lifecycle policy"
             );
-            row.protect = false;
-            row.retain = false;
             state
                 .put(
                     state.lock("demo", "prod").await.unwrap().token(),
                     "demo",
                     "prod",
-                    row,
+                    &row,
                 )
                 .await
                 .unwrap();

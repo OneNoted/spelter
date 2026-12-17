@@ -369,13 +369,13 @@ impl Provider for Sim {
             world.effect("apply")?;
             let saved = world.durable.rows.get(request.identity.id);
             if !saved.is_some_and(|r| {
-                matches!(r.status, Status::Pending(_))
-                    && r.current.instance == request.identity.instance
+                matches!(r.status(), Status::Pending(_))
+                    && r.current().instance() == request.identity.instance
             }) {
                 world
                     .violations
                     .push("provider called without durable intent".into());
-            } else if saved.unwrap().status == Status::Pending(spelter_core::Step::Update)
+            } else if saved.unwrap().status() == Status::Pending(spelter_core::Step::Update)
                 && request.prior.is_none()
             {
                 world.violations.push("update without prior".into());
@@ -532,7 +532,7 @@ impl StateStore for Sim {
         Box::pin(async move {
             let mut world = self.world();
             world.write(token)?;
-            world.durable.rows.insert(row.id.clone(), row.clone());
+            world.durable.rows.insert(row.id().to_owned(), row.clone());
             Ok(())
         })
     }
@@ -899,8 +899,8 @@ impl Machine {
             let name = name.as_ref().expect("checked above");
             let object = &cloud[name];
             if world.durable.rows.get(&thing.id).is_none_or(|row| {
-                row.current.instance != object.instance
-                    || row.current.attrs.as_ref().and_then(|a| a["name"].as_str()) != Some(name)
+                row.current().instance() != object.instance
+                    || row.current().attrs().and_then(|a| a["name"].as_str()) != Some(name)
             }) {
                 return Err(format!(
                     "state for {} does not identify the live object {name}",
@@ -935,12 +935,12 @@ impl Machine {
             ));
         }
         for row in world.durable.rows.values() {
-            if row.status != Status::Live || !row.retired.is_empty() {
+            if row.status() != Status::Live || !row.retired().is_empty() {
                 return Err(format!(
                     "state of {} is unfinished: {:?} with {} retired generation(s)",
-                    row.id,
-                    row.status,
-                    row.retired.len()
+                    row.id(),
+                    row.status(),
+                    row.retired().len()
                 ));
             }
         }

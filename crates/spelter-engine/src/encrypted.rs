@@ -43,17 +43,17 @@ impl Runtime {
         for row in archive
             .rows
             .values()
-            .filter(|r| r.current.encrypted_attrs.is_some())
+            .filter(|r| r.current().encrypted_attrs().is_some())
         {
             self.restore(
                 Identity {
                     stack: &archive.stack,
                     stage: &archive.stage,
-                    id: &row.id,
-                    instance: &row.current.instance,
-                    naming_id: row.current.naming_id.as_deref(),
+                    id: row.id(),
+                    instance: row.current().instance(),
+                    naming_id: row.current().naming_id(),
                 },
-                &row.current,
+                row.current(),
             )?;
         }
         Ok(())
@@ -98,10 +98,9 @@ impl Runtime {
 
     pub(crate) fn restore(&self, id: Identity<'_>, generation: &Generation) -> Result<Data> {
         let public = generation
-            .attrs
-            .as_ref()
+            .attrs()
             .ok_or_else(|| Error::invalid("missing confirmed attributes"))?;
-        let Some(record) = &generation.encrypted_attrs else {
+        let Some(record) = generation.encrypted_attrs() else {
             return Ok(Data::from(public.clone()));
         };
         let key = self.require_key()?;

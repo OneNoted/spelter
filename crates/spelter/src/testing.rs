@@ -148,7 +148,10 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     }
     let has_secret = final_app.resources(&options).await?.iter().any(|r| {
         let mut secret = false;
-        r.current.inputs.to_tree().leaves(&mut |_| secret = true);
+        r.current()
+            .inputs()
+            .to_tree()
+            .leaves(&mut |_| secret = true);
         secret
     });
     if has_secret {
@@ -369,7 +372,7 @@ impl StateStore for Interrupt {
         row: &'a Row,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if row.status == Status::Live {
+            if row.status() == Status::Live {
                 self.interrupt()?;
             }
             self.inner.put(token, stack, stage, row).await

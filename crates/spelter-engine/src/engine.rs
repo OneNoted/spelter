@@ -325,26 +325,25 @@ struct Target {
 
 fn naming_id<'a>(row: Option<&'a Row>, instance: &str) -> Option<&'a str> {
     let row = row?;
-    if row.current.instance == instance {
-        return row.current.naming_id.as_deref();
+    if row.current().instance() == instance {
+        return row.current().naming_id();
     }
-    row.retired
+    row.retired()
         .iter()
-        .find(|g| g.instance == instance)?
-        .naming_id
-        .as_deref()
+        .find(|g| g.instance() == instance)?
+        .naming_id()
 }
 
 fn interrupted(row: &Row) -> bool {
     matches!(
-        row.status,
+        row.status(),
         Status::Pending(Step::Create | Step::Replace | Step::Delete)
     )
 }
 
 /// Only settle a change against a generation that this provider can update.
 fn can_settle(row: &Row, resource: &Resource) -> bool {
-    !interrupted(row) && row.current.provider == resource.provider
+    !interrupted(row) && row.current().provider() == &resource.provider
 }
 
 fn protected(action: &str) -> Error {
@@ -362,9 +361,8 @@ fn already_exists() -> Error {
 // A unit action returns JSON null. Wrap results so the serialized row
 // distinguishes success with no value from an unconfirmed attempt.
 fn action_result(row: &Row) -> Result<&Value> {
-    row.current
-        .attrs
-        .as_ref()
+    row.current()
+        .attrs()
         .and_then(|v| v.get("result"))
         .ok_or_else(|| Error::invalid("missing action result"))
 }
@@ -426,23 +424,23 @@ impl<'e> Engine<'e> {
         row: &Row,
         config: &spelter_core::ProviderConfig,
     ) -> Result<&'e dyn Provider> {
-        let kind = &row.kind;
-        self.providers.select(&row.kind, config).ok_or_else(|| {
+        let kind = row.kind();
+        self.providers.select(row.kind(), config).ok_or_else(|| {
             if let Some(name) = &config.name {
                 return Error::invalid(format!("missing {}provider configuration {name:?} for {kind}", if config.local {"local "} else {""}));
             }
             if config.local {
                 return Error::invalid(format!(
-                    "{} requires the local provider for {}", row.id, row.kind
+                    "{} requires the local provider for {}", row.id(), row.kind()
                 ));
             }
-            let add = match &row.origin {
+            let add = match &row.origin() {
                 Some(origin) => format!("depend on `{origin}` again"),
                 None => "add its provider back".to_string(),
             };
             Error::invalid(format!(
                 "state holds {}, a {}, and this program no longer has a provider for that type; {add} to change or delete it",
-                row.id, row.kind
+                row.id(), row.kind()
             ))
         })
     }
@@ -470,8 +468,9 @@ impl<'e> Engine<'e> {
             .context("reading state")?;
         if self.options.local_only
             && rows.iter().any(|r| {
-                r.kind != spelter_core::ACTION
-                    && (!r.current.provider.local || r.retired.iter().any(|g| !g.provider.local))
+                r.kind() != spelter_core::ACTION
+                    && (!r.current().provider().local
+                        || r.retired().iter().any(|g| !g.provider().local))
             })
         {
             return Err(Error::invalid(
@@ -485,27 +484,25 @@ impl<'e> Engine<'e> {
             .as_ref()
             .map(|s| s.kinds(self.providers));
         for row in rows.values() {
-            if kinds
-                .as_ref()
-                .is_some_and(|k| !k.contains(row.kind.as_str()))
-            {
+            if kinds.as_ref().is_some_and(|k| !k.contains(row.kind())) {
                 continue;
             }
-            let current = &row.current;
-            let configurations = std::iter::once((&current.provider, &current.destination)).chain(
-                row.retired
-                    .iter()
-                    .map(|old| (&old.provider, &old.destination)),
-            );
+            let current = row.current();
+            let configurations = std::iter::once((current.provider(), current.destination()))
+                .chain(
+                    row.retired()
+                        .iter()
+                        .map(|old| (old.provider(), old.destination())),
+                );
             for (config, pin) in configurations {
                 config.check()?;
                 if let Some(pin) = pin
-                    && let Some(provider) = self.providers.select(&row.kind, config)
-                    && provider.destination().await?.as_ref() != Some(pin)
+                    && let Some(provider) = self.providers.select(row.kind(), config)
+                    && provider.destination().await?.as_deref() != Some(pin)
                 {
                     return Err(Error::conflict(format!(
                         "{} belongs to destination {pin:?}. Restore the original provider configuration before changing or deleting it",
-                        row.id
+                        row.id()
                     )));
                 }
             }
@@ -613,14 +610,14 @@ impl<'e> Engine<'e> {
         inputs: &Inputs<Veil>,
         observed: Drift,
     ) -> Result<Action> {
-        let provider = self.provider_of(row, &row.current.provider)?;
+        let provider = self.provider_of(row, row.current().provider())?;
         let decision = self
             .settle(identity, provider, row, inputs, resource, Some(observed))
             .await?;
         if decision.action == Action::Replace {
             return Err(Error::conflict(format!(
                 "{} needs a replacement. Run deploy",
-                row.id
+                row.id()
             )));
         }
         Ok(decision.action)
@@ -636,19 +633,19 @@ impl<'e> Engine<'e> {
         resource: &Resource,
         checked: Option<Drift>,
     ) -> Result<Settled> {
-        let diff = diff(&row.current.inputs, veiled);
+        let diff = diff(row.current().inputs(), veiled);
         // Two credentials can happen to have identical material today.
         // Switching the named source still changes the authorization.
-        let mut interrupted = row.status == Status::Pending(Step::Update)
-            || row.current.secret_inputs != resource.secret_inputs();
+        let mut interrupted = row.status() == Status::Pending(Step::Update)
+            || row.current().secret_inputs() != &resource.secret_inputs();
         // Provider updates can expand implicit rights even with identical
         // authored inputs. Such a change must go through review and apply.
-        if diff.is_empty() && row.current.access.is_some() {
-            let requested = crate::inspection::confirmed(provider, identity, &row.current)?;
+        if diff.is_empty() && row.current().access().is_some() {
+            let requested = crate::inspection::confirmed(provider, identity, row.current())?;
             interrupted |=
-                !crate::inspection::same_statement(requested.as_ref(), row.current.access.as_ref());
+                !crate::inspection::same_statement(requested.as_ref(), row.current().access());
         }
-        let Some(attrs) = &row.current.attrs else {
+        let Some(attrs) = &row.current().attrs() else {
             // Never confirmed, so there is nothing to compare with.
             return Ok(Settled {
                 action: Action::Update,
@@ -658,13 +655,13 @@ impl<'e> Engine<'e> {
                 diff,
             });
         };
-        if provider.generates_secrets() && row.current.encrypted_attrs.is_none() {
+        if provider.generates_secrets() && row.current().encrypted_attrs().is_none() {
             return Err(Error::invalid(format!(
                 "{} is missing its encrypted attributes",
-                row.id
+                row.id()
             )));
         }
-        let before = known(&self.runtime.restore(identity, &row.current)?);
+        let before = known(&self.runtime.restore(identity, row.current())?);
         // A regular deploy may skip reads. A requested refresh compares the
         // live object with its recorded attributes before deciding to skip it.
         // Private outputs do not preclude observing public ownership.
@@ -715,9 +712,9 @@ impl<'e> Engine<'e> {
             .patiently(identity.id, || {
                 provider.plan(PlanRequest {
                     identity,
-                    protected: resource.protect || row.protect,
+                    protected: resource.protect || row.protect(),
                     prior: Some(Prior {
-                        inputs: &row.current.inputs,
+                        inputs: row.current().inputs(),
                         attrs,
                     }),
                     inputs: veiled,
@@ -847,13 +844,13 @@ impl<'e> Engine<'e> {
         let mut attrs = None;
         if let Some(row) = row {
             let current = Identity {
-                instance: &row.current.instance,
-                naming_id: row.current.naming_id.as_deref(),
+                instance: row.current().instance(),
+                naming_id: row.current().naming_id(),
                 ..candidate
             };
-            let same_mode = row.current.provider == resource.provider;
+            let same_mode = row.current().provider() == &resource.provider;
             let current_key = if same_mode {
-                provider.physical_key(current, &row.current.inputs.props)?
+                provider.physical_key(current, &row.current().inputs().props)?
             } else {
                 String::new()
             };
@@ -869,55 +866,55 @@ impl<'e> Engine<'e> {
                 && provider.physical_key(current, props)? == current_key
             {
                 identity = current;
-                attrs = row.current.attrs.as_ref();
+                attrs = row.current().attrs();
                 for old in row
-                    .retired
+                    .retired()
                     .iter()
-                    .filter(|old| old.delete_first && old.provider == resource.provider)
+                    .filter(|old| old.delete_first() && old.provider() == &resource.provider)
                 {
                     let previous = Identity {
-                        instance: &old.instance,
-                        naming_id: old.naming_id.as_deref(),
+                        instance: old.instance(),
+                        naming_id: old.naming_id(),
                         ..candidate
                     };
-                    if provider.physical_key(previous, &old.props)? == current_key {
+                    if provider.physical_key(previous, old.props())? == current_key {
                         retiring = Some(Observe {
                             identity: previous,
-                            props: &old.props,
-                            attrs: old.attrs.as_ref(),
+                            props: old.props(),
+                            attrs: old.attrs(),
                         });
                     }
                 }
             } else {
-                if row.protect || resource.protect {
+                if row.protect() || resource.protect {
                     return Err(protected("replace"));
                 }
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
-                    if !delete_first || row.retain || resource.retain {
+                    if !delete_first || row.retain() || resource.retain {
                         return Err(Error::conflict(
                             "the replacement would overwrite its current physical object; choose a different name",
                         ));
                     }
                     retiring = Some(Observe {
                         identity: current,
-                        props: &row.current.inputs.props,
-                        attrs: row.current.attrs.as_ref(),
+                        props: &row.current().inputs().props,
+                        attrs: row.current().attrs(),
                     });
                 }
                 for old in row
-                    .retired
+                    .retired()
                     .iter()
-                    .filter(|old| old.provider == resource.provider)
+                    .filter(|old| old.provider() == &resource.provider)
                 {
                     let previous = Identity {
-                        instance: &old.instance,
-                        naming_id: old.naming_id.as_deref(),
+                        instance: old.instance(),
+                        naming_id: old.naming_id(),
                         ..candidate
                     };
-                    if provider.physical_key(previous, &old.props)? == key {
+                    if provider.physical_key(previous, old.props())? == key {
                         identity = previous;
-                        attrs = old.attrs.as_ref();
+                        attrs = old.attrs();
                         break;
                     }
                 }

@@ -1,7 +1,7 @@
 mod common;
 use common::{Cloud, Widget, app, options};
 use spelter::futures::TryStreamExt;
-use spelter::{LogLine, LogQuery, MemoryState, StateStore, Status, Step};
+use spelter::{LogLine, LogQuery, MemoryState, StateStore};
 use std::time::{Duration, SystemTime};
 
 fn when(n: u64) -> SystemTime {
@@ -113,24 +113,31 @@ async fn rejected_log_requests_open_no_streams_or_run_the_declaration() {
         .await
         .is_err()
     );
-    let mut row = host
+    let row = host
         .resources(&options().include("One"))
         .await
         .unwrap()
         .pop()
         .unwrap();
-    row.status = Status::Pending(Step::Update);
+    let pending = spelter_core::step(
+        Some(&row),
+        spelter_core::Transition::Update {
+            protect: row.protect(),
+            upstream: vec![],
+        },
+    )
+    .unwrap()
+    .unwrap();
     state
         .put(
             state.lock("test", "unit").await.unwrap().token(),
             "test",
             "unit",
-            &row,
+            &pending,
         )
         .await
         .unwrap();
     assert!(host.logs(&options(), LogQuery::default()).await.is_err());
-    row.status = Status::Live;
     state
         .put(
             state.lock("test", "unit").await.unwrap().token(),

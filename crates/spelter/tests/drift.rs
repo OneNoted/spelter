@@ -15,8 +15,8 @@ async fn repair_replays_deployed_inputs_in_order_and_never_runs_the_new_program(
     owner.deploy(&opts).await.unwrap();
     let snapshot = owner.outputs(&opts).await.unwrap();
     let rows = owner.resources(&opts).await.unwrap();
-    let consumer = rows.iter().find(|r| r.id == "Api").unwrap();
-    assert_eq!(consumer.links[0].pointer, "/props/label");
+    let consumer = rows.iter().find(|r| r.id() == "Api").unwrap();
+    assert_eq!(consumer.links()[0].pointer, "/props/label");
     cloud.clear_log();
     {
         let mut live = cloud.0.lock().unwrap();

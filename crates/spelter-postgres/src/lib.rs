@@ -240,13 +240,13 @@ impl StateStore for PostgresState {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let session = self.session(token, stack, stage)?;
-            if let Some(reason) = spelter_core::invalid_id(&row.id) {
+            if let Some(reason) = spelter_core::invalid_id(row.id()) {
                 return Err(Error::invalid(reason));
             }
             session
                 .lock()
                 .await
-                .execute(WRITE, &[&stack, &stage, &row.id, &Json(row)])
+                .execute(WRITE, &[&stack, &stage, &row.id(), &Json(row)])
                 .await
                 .map_err(db)?;
             Ok(())

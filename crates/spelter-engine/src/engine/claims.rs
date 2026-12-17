@@ -69,7 +69,7 @@ impl Claims {
 
     pub(super) fn address(&self, row: &Row, instance: &str) -> Option<String> {
         self.generations
-            .get(&(row.id.clone(), instance.to_owned()))
+            .get(&(row.id().to_owned(), instance.to_owned()))
             .cloned()
     }
 
@@ -82,20 +82,24 @@ impl Claims {
         retain: bool,
         delete_first: bool,
     ) -> Vec<crate::Removal> {
-        let current = &row.current;
-        let old = row
-            .retired
-            .iter()
-            .map(|g| (&g.instance, &g.provider, &g.destination, g.delete_first));
+        let current = row.current();
+        let old = row.retired().iter().map(|g| {
+            (
+                g.instance(),
+                g.provider(),
+                g.destination(),
+                g.delete_first(),
+            )
+        });
         old.chain(std::iter::once((
-            &current.instance,
-            &current.provider,
-            &current.destination,
+            current.instance(),
+            current.provider(),
+            current.destination(),
             delete_first,
         )))
-        .filter(|(instance, ..)| Some(instance.as_str()) != successor)
+        .filter(|(instance, ..)| Some(*instance) != successor)
         .map(|(instance, provider, destination, first)| crate::Removal {
-            instance: instance.clone(),
+            instance: instance.to_owned(),
             disposition: if retain {
                 crate::Disposition::Retain
             } else if first && successor.is_some() {
@@ -106,8 +110,8 @@ impl Claims {
             target: self.address(row, instance),
             provider: provider.clone(),
             destination: destination
-                .clone()
-                .or_else(|| self.destination(&row.kind, provider)),
+                .map(str::to_owned)
+                .or_else(|| self.destination(row.kind(), provider)),
         })
         .collect()
     }
@@ -127,49 +131,47 @@ impl Claims {
         for row in rows.values() {
             // An unselected resource can own the same physical address.
             // Keep those claims without resolving unrelated providers.
-            if kinds
-                .as_ref()
-                .is_some_and(|k| !k.contains(row.kind.as_str()))
-            {
+            if kinds.as_ref().is_some_and(|k| !k.contains(row.kind())) {
                 continue;
             }
-            let cur = &row.current;
+            let cur = row.current();
             let generations = std::iter::once((
-                &cur.provider,
-                &cur.instance,
-                &cur.naming_id,
-                &cur.inputs.props,
+                cur.provider(),
+                cur.instance(),
+                cur.naming_id(),
+                &cur.inputs().props,
             ))
             .chain(
-                row.retired
+                row.retired()
                     .iter()
-                    .map(|old| (&old.provider, &old.instance, &old.naming_id, &old.props)),
+                    .map(|old| (old.provider(), old.instance(), old.naming_id(), old.props())),
             );
             for (config, instance, original, props) in generations {
-                let Some(provider) = engine.providers.select(&row.kind, config) else {
-                    if kinds.is_some() && row.kind != spelter_core::ACTION {
+                let Some(provider) = engine.providers.select(row.kind(), config) else {
+                    if kinds.is_some() && row.kind() != spelter_core::ACTION {
                         return Err(Error::conflict(format!(
                             "cannot rule out an ownership conflict with {}. Restore its provider configuration for {} before a partial deployment",
-                            row.id, row.kind
+                            row.id(),
+                            row.kind()
                         )));
                     }
                     continue;
                 };
-                claims.resolve(&row.kind, config, provider).await?;
+                claims.resolve(row.kind(), config, provider).await?;
                 let identity = Identity {
                     stack: &doc.stack,
                     stage: &doc.stage,
-                    id: &row.id,
+                    id: row.id(),
                     instance,
-                    naming_id: original.as_deref(),
+                    naming_id: original,
                 };
                 let key = provider.physical_key(identity, props)?;
-                if &key != instance {
+                if key != instance {
                     claims
                         .generations
-                        .insert((row.id.clone(), instance.clone()), key.clone());
+                        .insert((row.id().to_owned(), instance.to_owned()), key.clone());
                 }
-                claims.claim(&row.kind, config, key, &row.id)?;
+                claims.claim(row.kind(), config, key, row.id())?;
             }
         }
         for (resource, decision) in doc.resources.iter().zip(decisions) {

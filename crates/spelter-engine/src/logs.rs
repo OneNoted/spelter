@@ -44,40 +44,40 @@ impl Providers {
         let rows = Row::index(rows)?;
         let mut sources = Vec::new();
         for row in rows.values() {
-            if row.kind == spelter_core::ACTION {
+            if row.kind() == spelter_core::ACTION {
                 continue;
             }
-            let generation = &row.current;
+            let generation = row.current();
             let provider = self
-                .select(&row.kind, &generation.provider)
+                .select(row.kind(), generation.provider())
                 .ok_or_else(|| {
                     Error::invalid(format!(
                         "restore the provider configuration for {} to read logs",
-                        row.id
+                        row.id()
                     ))
                 })?;
-            if generation.version != provider.version() {
+            if generation.version() != provider.version() {
                 return Err(Error::conflict(format!(
                     "{} needs a provider state upgrade before reading logs",
-                    row.id
+                    row.id()
                 )));
             }
             let target = Observe {
                 identity: Identity {
                     stack,
                     stage,
-                    id: &row.id,
-                    instance: &generation.instance,
-                    naming_id: generation.naming_id.as_deref(),
+                    id: row.id(),
+                    instance: generation.instance(),
+                    naming_id: generation.naming_id(),
                 },
-                props: &generation.inputs.props,
-                attrs: generation.attrs.as_ref(),
+                props: &generation.inputs().props,
+                attrs: generation.attrs(),
             };
             let Some(lines) = provider.logs(target, query)? else {
                 continue;
             };
-            if row.status != Status::Live
-                || generation.destination != provider.destination().await?
+            if row.status() != Status::Live
+                || generation.destination() != provider.destination().await?.as_deref()
                 || !provider
                     .observe(target)
                     .await?
@@ -85,10 +85,10 @@ impl Providers {
             {
                 return Err(Error::conflict(format!(
                     "cannot confirm ownership and destination of {} for logs",
-                    row.id
+                    row.id()
                 )));
             }
-            let id = row.id.clone();
+            let id = row.id().to_owned();
             sources.push(lines.filter_map(move |line| {
                 let entry = match line {
                     Ok(line) if query.since.is_some_and(|since| line.timestamp < since) => None,

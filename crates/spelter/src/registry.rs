@@ -504,22 +504,25 @@ impl Registry {
 
     pub(crate) fn for_state(&mut self, rows: &[spelter_core::Row]) -> Result<()> {
         for row in rows {
-            if !row.default_provider
-                || self.by_kind.contains(&row.kind)
-                || row.kind == spelter_core::ACTION
-                || (row.current.provider != Default::default()
-                    && row.retired.iter().all(|r| r.provider != Default::default()))
+            if !row.default_provider()
+                || self.by_kind.contains(row.kind())
+                || row.kind() == spelter_core::ACTION
+                || (row.current().provider() != &Default::default()
+                    && row
+                        .retired()
+                        .iter()
+                        .all(|r| r.provider() != &Default::default()))
             {
                 continue;
             }
-            let mut candidates = inventory::iter::<Registration>.into_iter().filter(|r| {
-                r.kind == row.kind && row.origin.as_deref().is_none_or(|o| o == r.origin)
-            });
+            let mut candidates = inventory::iter::<Registration>
+                .into_iter()
+                .filter(|r| r.kind == row.kind() && row.origin().is_none_or(|o| o == r.origin));
             if let Some(registration) = candidates.next() {
                 if candidates.next().is_some() {
                     return Err(Error::invalid(format!(
                         "multiple linked providers for {}. Select one with Stack::provide",
-                        row.kind
+                        row.kind()
                     )));
                 }
                 (registration.ensure)(self);

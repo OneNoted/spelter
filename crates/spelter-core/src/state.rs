@@ -47,46 +47,113 @@ fn unversioned(version: &u32) -> bool {
     *version == 0
 }
 
+/// The proposed identity and inputs of a create or replacement. Only
+/// confirmation can attach encrypted outputs and observed permissions.
+#[derive(Clone, Debug)]
+pub struct Attempt {
+    pub version: u32,
+    pub instance: String,
+    pub naming_id: Option<String>,
+    pub provider: crate::ProviderConfig,
+    pub destination: Option<String>,
+    pub secret_inputs: BTreeSet<crate::SecretUse>,
+    pub inputs: Inputs<Seal>,
+    pub attrs: Option<Value>,
+    pub upstream: Vec<String>,
+}
+
+impl Attempt {
+    fn start(self) -> Generation {
+        Generation {
+            encrypted_attrs: None,
+            access: None,
+            version: self.version,
+            instance: self.instance,
+            naming_id: self.naming_id,
+            provider: self.provider,
+            destination: self.destination,
+            secret_inputs: self.secret_inputs,
+            inputs: self.inputs,
+            attrs: self.attrs,
+            upstream: self.upstream,
+        }
+    }
+}
+
 /// One instance of a resource in the cloud.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Generation {
     /// Authenticated ciphertext for a provider's generated secret attributes.
     /// The public attributes beside it remain redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encrypted_attrs: Option<Vec<u8>>,
+    encrypted_attrs: Option<Vec<u8>>,
     /// Provider version last applied to this object.
     #[serde(default, skip_serializing_if = "unversioned")]
-    pub version: u32,
+    version: u32,
     /// Identifies the instance. A replacement gets a new one.
-    pub instance: String,
+    instance: String,
     /// Original logical ID, when an in-place rename preserved the physical name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub naming_id: Option<String>,
+    naming_id: Option<String>,
     /// Select the provider that created this generation for cleanup.
     #[serde(flatten)]
-    pub provider: crate::ProviderConfig,
+    provider: crate::ProviderConfig,
     /// Pin the resolved account/region or cluster for future operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<String>,
+    destination: Option<String>,
     /// Additional runtime permissions reported by the provider at the
     /// last confirmed write. Absent for older or unreported generations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access: Option<Value>,
+    access: Option<Value>,
     /// Public names and destinations of the last confirmed secret inputs.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub secret_inputs: BTreeSet<crate::SecretUse>,
+    secret_inputs: BTreeSet<crate::SecretUse>,
     /// The inputs of the last confirmed deploy, or of the create in
     /// progress. Secrets are fingerprints.
-    pub inputs: Inputs<Seal>,
+    inputs: Inputs<Seal>,
     /// The attributes the provider last reported, if it ever did.
-    pub attrs: Option<Value>,
+    attrs: Option<Value>,
     /// The resources this generation depends on. While an update is in
     /// progress this also names what the update will depend on.
     #[serde(default)]
-    pub upstream: Vec<String>,
+    upstream: Vec<String>,
 }
 
 impl Generation {
+    pub fn encrypted_attrs(&self) -> Option<&[u8]> {
+        self.encrypted_attrs.as_deref()
+    }
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+    pub fn naming_id(&self) -> Option<&str> {
+        self.naming_id.as_deref()
+    }
+    pub fn provider(&self) -> &crate::ProviderConfig {
+        &self.provider
+    }
+    pub fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+    pub fn access(&self) -> Option<&Value> {
+        self.access.as_ref()
+    }
+    pub fn secret_inputs(&self) -> &BTreeSet<crate::SecretUse> {
+        &self.secret_inputs
+    }
+    pub fn inputs(&self) -> &Inputs<Seal> {
+        &self.inputs
+    }
+    pub fn attrs(&self) -> Option<&Value> {
+        self.attrs.as_ref()
+    }
+    pub fn upstream(&self) -> &[String] {
+        &self.upstream
+    }
+
     /// Preserve the original provider and physical identity for cleanup.
     pub fn retire(self, delete_first: bool) -> Retired {
         Retired {
@@ -108,65 +175,134 @@ impl Generation {
 pub struct Retired {
     /// Provider schema last used for the retired properties.
     #[serde(default, skip_serializing_if = "unversioned")]
-    pub version: u32,
+    version: u32,
     /// The instance.
-    pub instance: String,
+    instance: String,
     /// Original logical ID, when an in-place rename preserved the physical name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub naming_id: Option<String>,
+    naming_id: Option<String>,
     /// Select the provider that created this generation for cleanup.
     #[serde(flatten)]
-    pub provider: crate::ProviderConfig,
+    provider: crate::ProviderConfig,
     /// Pin the resolved account/region or cluster for future operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub destination: Option<String>,
+    destination: Option<String>,
     /// The props it was deployed with.
-    pub props: Sealed,
+    props: Sealed,
     /// The attributes the provider last reported for it, if it ever did.
-    pub attrs: Option<Value>,
+    attrs: Option<Value>,
     /// The resources it depended on.
     #[serde(default)]
-    pub upstream: Vec<String>,
+    upstream: Vec<String>,
     /// It cannot exist beside its replacement, so it is deleted before the
     /// replacement is created.
     #[serde(default)]
-    pub delete_first: bool,
+    delete_first: bool,
 }
 
-/// What the engine knows about one resource.
+impl Retired {
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+    pub fn naming_id(&self) -> Option<&str> {
+        self.naming_id.as_deref()
+    }
+    pub fn provider(&self) -> &crate::ProviderConfig {
+        &self.provider
+    }
+    pub fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+    pub fn props(&self) -> &Sealed {
+        &self.props
+    }
+    pub fn attrs(&self) -> Option<&Value> {
+        self.attrs.as_ref()
+    }
+    pub fn upstream(&self) -> &[String] {
+        &self.upstream
+    }
+    pub fn delete_first(&self) -> bool {
+        self.delete_first
+    }
+}
+
+/// What the engine knows about one resource. Only [`step`] constructs or
+/// changes a row. Deserialization reads trusted snapshots (including old
+/// schemas). Check their identities and structure at import or indexing,
+/// since a snapshot cannot attest to the transitions that produced it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     /// Commitment to the reviewed deployment and this exact checkpoint.
     /// A different deployment or a manual edit invalidates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval: Option<String>,
+    approval: Option<String>,
     /// A linked default provider can recover this type without a declaration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub default_provider: bool,
+    default_provider: bool,
     /// Where direct and computed resource outputs entered the deployed inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub links: Vec<InputLink>,
+    links: Vec<InputLink>,
     /// The resource's ID.
-    pub id: String,
+    id: String,
     /// Its type, for example `AWS.S3.Bucket`.
     #[serde(rename = "type")]
-    pub kind: String,
+    kind: String,
     /// The package that provides the type, when the program said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
+    origin: Option<String>,
     /// Where it is in its lifecycle.
-    pub status: Status,
+    status: Status,
     /// Keep the cloud object when the resource leaves the stack.
     #[serde(default)]
-    pub retain: bool,
+    retain: bool,
     /// A protected resource cannot be replaced or removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub protect: bool,
+    protect: bool,
     /// The instance the stack uses.
-    pub current: Generation,
+    current: Generation,
     /// Replaced instances that still have to be deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retired: Vec<Retired>,
+    retired: Vec<Retired>,
+}
+
+impl Row {
+    pub fn approval(&self) -> Option<&str> {
+        self.approval.as_deref()
+    }
+    pub fn default_provider(&self) -> bool {
+        self.default_provider
+    }
+    pub fn links(&self) -> &[InputLink] {
+        &self.links
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+    pub fn status(&self) -> Status {
+        self.status
+    }
+    pub fn retain(&self) -> bool {
+        self.retain
+    }
+    pub fn protect(&self) -> bool {
+        self.protect
+    }
+    pub fn current(&self) -> &Generation {
+        &self.current
+    }
+    pub fn retired(&self) -> &[Retired] {
+        &self.retired
+    }
 }
 
 /// One resource attribute that supplied a deployed input. No closures or
@@ -182,6 +318,16 @@ pub struct InputLink {
 }
 
 impl Row {
+    /// The provenance of the last confirmed inputs.
+    pub fn recorded(&self) -> Recorded {
+        Recorded {
+            links: self.links.clone(),
+            secret_inputs: self.current.secret_inputs.clone(),
+            destination: self.current.destination.clone(),
+            default_provider: self.default_provider,
+        }
+    }
+
     /// Index a store's rows without silently discarding duplicate identities.
     pub fn index(rows: Vec<Self>) -> Result<BTreeMap<String, Self>> {
         let mut indexed = BTreeMap::new();
@@ -193,6 +339,7 @@ impl Row {
                 )));
             }
         }
+        StateArchive::check_rows(&indexed)?;
         Ok(indexed)
     }
 
@@ -202,7 +349,7 @@ impl Row {
     fn start_attempt(
         &self,
         status: Status,
-        generation: Generation,
+        generation: Attempt,
         retain: bool,
         delete_first: bool,
     ) -> Row {
@@ -211,7 +358,7 @@ impl Row {
         next.retain = retain;
         next.retired
             .retain(|old| old.instance != generation.instance);
-        let previous = std::mem::replace(&mut next.current, generation);
+        let previous = std::mem::replace(&mut next.current, generation.start());
         if previous.instance != next.current.instance {
             next.retired.push(previous.retire(delete_first));
         }
@@ -265,12 +412,12 @@ pub enum Transition {
         /// Whether the resource is protected against deletion and replacement.
         protect: bool,
         /// The generation being created.
-        generation: Generation,
+        generation: Attempt,
     },
     /// Restart an interrupted attempt, possibly targeting a different object.
     Resume {
         /// The attempt to make current, including its physical identity.
-        generation: Generation,
+        generation: Attempt,
         /// Keep the cloud object when the resource leaves the stack.
         retain: bool,
         /// Protection requested by the retry.
@@ -280,7 +427,7 @@ pub enum Transition {
     /// without inheriting the lost object's UID, attributes or cleanup work.
     Recreate {
         /// The attempt at the same physical address.
-        generation: Generation,
+        generation: Attempt,
         /// Keep the cloud object when the resource leaves the stack.
         retain: bool,
         /// Protection requested for the recreated object.
@@ -296,7 +443,7 @@ pub enum Transition {
     /// Retire the current generation and start creating its replacement.
     Replace {
         /// The generation being created.
-        generation: Generation,
+        generation: Attempt,
         /// Delete the retired generation before creating this one.
         delete_first: bool,
         /// Keep the cloud object when the resource leaves the stack.
@@ -476,7 +623,7 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
             status: Pending(Step::Create),
             retain,
             protect,
-            current: generation,
+            current: generation.start(),
             links: Vec::new(),
             default_provider,
             approval: None,
@@ -514,8 +661,7 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
             && generation.instance == row.current.instance
             && generation.provider == row.current.provider
             && generation.naming_id == row.current.naming_id
-            && generation.attrs.is_none()
-            && generation.encrypted_attrs.is_none() =>
+            && generation.attrs.is_none() =>
         {
             let mut next = row.start_attempt(Pending(Step::Create), generation, retain, false);
             next.protect |= protect;
@@ -1698,15 +1844,13 @@ mod tests {
     use crate::tree::Tree;
     use serde_json::json;
 
-    fn generation(instance: &str) -> Generation {
-        Generation {
+    fn generation(instance: &str) -> Attempt {
+        Attempt {
             instance: instance.to_string(),
             naming_id: None,
             provider: Default::default(),
             destination: None,
             version: 0,
-            encrypted_attrs: None,
-            access: None,
             secret_inputs: Default::default(),
             inputs: Inputs::default(),
             attrs: None,
@@ -1850,8 +1994,11 @@ mod tests {
 
     #[test]
     fn a_row_reads_back_from_its_written_form() {
-        let mut row = step(Some(&created()), confirm()).unwrap().unwrap();
-        row.current.inputs.props = Tree::from(json!({ "size": 3 }));
+        let mut confirmation = confirm();
+        if let Transition::Confirm { inputs, .. } = &mut confirmation {
+            inputs.props = Tree::from(json!({ "size": 3 }));
+        }
+        let row = step(Some(&created()), confirmation).unwrap().unwrap();
         let written = serde_json::to_value(&row).unwrap();
         assert_eq!(
             written,

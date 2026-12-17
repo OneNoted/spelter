@@ -437,7 +437,7 @@ impl StateStore for D1State {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.edit(stack, stage, token, |dest| {
-                dest.rows.insert(row.id.clone(), row.clone());
+                dest.rows.insert(row.id().to_owned(), row.clone());
                 Ok(())
             })
             .await

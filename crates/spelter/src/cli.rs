@@ -760,15 +760,15 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 let rows = app.resources(&options).await?;
                 if json {
                     print_json(&Value::Array(rows.into_iter().map(|row| serde_json::json!({
-                        "id": row.id, "kind": row.kind, "status": row.status,
-                        "provider": row.current.provider, "destination": row.current.destination,
-                        "protect": row.protect, "retain": row.retain, "retired": row.retired.len()
+                        "id": row.id(), "kind": row.kind(), "status": row.status(),
+                        "provider": row.current().provider(), "destination": row.current().destination(),
+                        "protect": row.protect(), "retain": row.retain(), "retired": row.retired().len()
                     })).collect()))?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 write_report(|out| {
                     for row in rows {
-                        writeln!(out, "{}\t{}\t{:?}", row.id, row.kind, row.status)?;
+                        writeln!(out, "{}\t{}\t{:?}", row.id(), row.kind(), row.status())?;
                     }
                     Ok(())
                 })?;
@@ -777,7 +777,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 let rows = app.resources(&options).await?;
                 let row = rows
                     .iter()
-                    .find(|row| row.id == id)
+                    .find(|row| row.id() == id)
                     .ok_or_else(|| Error::msg(format!("no resource named {id:?} in state")))?;
                 print_json(&serde_json::to_value(row)?)?;
             }

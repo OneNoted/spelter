@@ -66,23 +66,30 @@ pub(crate) async fn read(document: &Document, state: &dyn StateStore) -> Result<
                 if let std::collections::btree_map::Entry::Vacant(slot) = rows.entry(key.clone()) {
                     slot.insert(state.list(stack, stage).await?);
                 }
-                let row = rows[&key].iter().find(|row| row.id == *id).ok_or_else(|| {
-                    Error::invalid(format!("{stack}/{stage} has no resource {id:?}"))
-                })?;
-                if row.kind != *kind || row.status != Status::Live {
+                let row = rows[&key]
+                    .iter()
+                    .find(|row| row.id() == *id)
+                    .ok_or_else(|| {
+                        Error::invalid(format!("{stack}/{stage} has no resource {id:?}"))
+                    })?;
+                if row.kind() != *kind || row.status() != Status::Live {
                     return Err(Error::invalid(format!(
                         "{stack}/{stage}/{id} must be a live {kind}, found {} ({:?})",
-                        row.kind, row.status
+                        row.kind(),
+                        row.status()
                     )));
                 }
-                if row.current.encrypted_attrs.is_some() {
+                if row.current().encrypted_attrs().is_some() {
                     return Err(Error::invalid(format!(
                         "{stack}/{stage}/{id} contains generated secrets. Export individual public outputs instead"
                     )));
                 }
-                row.current.attrs.clone().ok_or_else(|| {
-                    Error::invalid(format!("{stack}/{stage}/{id} has no attributes"))
-                })?
+                row.current()
+                    .attrs()
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| {
+                        Error::invalid(format!("{stack}/{stage}/{id} has no attributes"))
+                    })?
             }
         };
         imports.insert(reference, value);

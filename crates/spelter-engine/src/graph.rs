@@ -79,8 +79,8 @@ impl Graph {
         let ids: BTreeSet<_> = document.resources.iter().map(|r| &r.id).collect();
         Self::build(document, |r| {
             rows[&r.id]
-                .current
-                .upstream
+                .current()
+                .upstream()
                 .iter()
                 .filter(|id| ids.contains(*id))
                 .cloned()
@@ -178,7 +178,7 @@ impl Graph {
                 let r = &doc.resources[i];
                 let prior = rows.get(&r.id);
                 let instance = match prior {
-                    Some(row) => row.current.instance.clone(),
+                    Some(row) => row.current().instance().to_owned(),
                     None => match approval.and_then(|saved| saved.instance(&r.id)) {
                         Some(instance) => instance.into(),
                         None => engine.runtime.random_hex(16)?,
@@ -189,7 +189,7 @@ impl Graph {
                     stage: &doc.stage,
                     id: &r.id,
                     instance: &instance,
-                    naming_id: prior.and_then(|row| row.current.naming_id.as_deref()),
+                    naming_id: prior.and_then(|row| row.current().naming_id()),
                 };
                 let attrs = stable(engine.providers, &r.kind, &r.provider, identity)?;
                 let reservation = Reservation {
@@ -198,9 +198,9 @@ impl Graph {
                     peers: peers.clone(),
                 };
                 if let Some(row) = prior
-                    && row.current.provider == r.provider
-                    && row.status == Status::Live
-                    && let Some(value) = &row.current.attrs
+                    && row.current().provider() == &r.provider
+                    && row.status() == Status::Live
+                    && let Some(value) = &row.current().attrs()
                 {
                     reservation.check(&r.id, value)?;
                 }

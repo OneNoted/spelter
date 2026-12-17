@@ -47,7 +47,7 @@ async fn selection_closes_over_dependencies_and_preserves_every_other_row_and_ou
     assert_eq!(cloud.log(), ["update Data", "update Web/Api"]);
     assert_eq!(site.outputs(&options()).await.unwrap(), before);
     let after = site.resources(&options()).await.unwrap();
-    for row in prior.iter().filter(|row| row.id.ends_with("/Logs")) {
+    for row in prior.iter().filter(|row| row.id().ends_with("/Logs")) {
         assert!(after.contains(row));
     }
     assert_eq!(
@@ -117,7 +117,7 @@ async fn a_saved_selection_can_resume_without_picking_up_or_removing_unselected_
     assert_eq!(receipt.effects[0].id, "Web/Api");
     assert_eq!(site.outputs(&options()).await.unwrap(), before);
     let after = site.resources(&options()).await.unwrap();
-    for row in prior.iter().filter(|row| row.id.ends_with("/Logs")) {
+    for row in prior.iter().filter(|row| row.id().ends_with("/Logs")) {
         assert!(after.contains(row));
     }
 }
@@ -267,7 +267,7 @@ async fn partial_deploy_does_not_finish_someone_elses_cleanup() {
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!(before.retired.len(), 1);
+    assert_eq!(before.retired().len(), 1);
     let next = app(&cloud, &state, |cx| async move {
         cx.add(Widget::new("Other").name("third"));
         Ok(())
@@ -304,14 +304,25 @@ async fn a_new_or_a_legacy_dependency_blocks_a_selected_replacement() {
     assert!(cloud.log().is_empty());
     let first = stack("eu", true);
     first.deploy(&options()).await.unwrap();
-    let mut row = first
+    let row = first
         .resources(&options())
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.id == "Api")
+        .find(|r| r.id() == "Api")
         .unwrap();
-    row.current.upstream.clear();
+    let row = spelter_core::step(
+        Some(&row),
+        spelter_core::Transition::Record {
+            recorded: row.recorded(),
+            inputs: row.current().inputs().clone(),
+            upstream: Vec::new(),
+            retain: row.retain(),
+            protect: row.protect(),
+        },
+    )
+    .unwrap()
+    .unwrap();
     state
         .put(
             state.lock("test", "unit").await.unwrap().token(),

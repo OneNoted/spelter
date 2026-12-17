@@ -79,9 +79,9 @@ pub(crate) fn identity<'a>(stack: &'a str, stage: &'a str, row: &'a Row) -> Iden
     Identity {
         stack,
         stage,
-        id: &row.id,
-        instance: &row.current.instance,
-        naming_id: row.current.naming_id.as_deref(),
+        id: row.id(),
+        instance: row.current().instance(),
+        naming_id: row.current().naming_id(),
     }
 }
 
@@ -89,7 +89,7 @@ fn classify(row: &Row, observed: Option<&Observed>) -> Drift {
     match observed {
         None => Drift::Missing,
         Some(found) if !found.owned => Drift::Unowned,
-        Some(found) if Some(&found.attrs) != row.current.attrs.as_ref() => Drift::Changed,
+        Some(found) if Some(&found.attrs) != row.current().attrs() => Drift::Changed,
         _ => Drift::Unchanged,
     }
 }
@@ -111,7 +111,7 @@ pub(crate) fn changed_value(link: &InputLink, source: &Row, attrs: &Value) -> Op
             .cloned()
     };
     let value = select(attrs);
-    (source.current.attrs.as_ref().and_then(select) != value).then(|| value.unwrap_or(Value::Null))
+    (source.current().attrs().and_then(select) != value).then(|| value.unwrap_or(Value::Null))
 }
 
 pub(crate) fn rewire(
@@ -119,10 +119,10 @@ pub(crate) fn rewire(
     rows: &BTreeMap<String, Row>,
     repaired: &BTreeMap<String, Row>,
 ) -> Result<Inputs<Seal>> {
-    let mut inputs = row.current.inputs.write();
-    for link in &row.links {
+    let mut inputs = row.current().inputs().write();
+    for link in row.links() {
         let source = &link.source.resource;
-        let Some(attrs) = repaired.get(source).and_then(|r| r.current.attrs.as_ref()) else {
+        let Some(attrs) = repaired.get(source).and_then(|r| r.current().attrs()) else {
             continue;
         };
         let Some(value) = changed_value(link, &rows[source], attrs) else {
@@ -131,11 +131,16 @@ pub(crate) fn rewire(
         if link.computed {
             return Err(Error::conflict(format!(
                 "{}{} depends on a changed attribute of {source}. Run deploy to recompute it",
-                row.id, link.pointer
+                row.id(),
+                link.pointer
             )));
         }
         let target = inputs.pointer_mut(&link.pointer).ok_or_else(|| {
-            Error::invalid(format!("missing deployed input {}{}", row.id, link.pointer))
+            Error::invalid(format!(
+                "missing deployed input {}{}",
+                row.id(),
+                link.pointer
+            ))
         })?;
         *target = value;
     }
@@ -144,16 +149,16 @@ pub(crate) fn rewire(
 
 impl Engine<'_> {
     async fn inspect(&self, stack: &str, stage: &str, row: &Row) -> Result<Option<Observed>> {
-        let provider = self.provider_of(row, &row.current.provider)?;
-        self.patiently(&row.id, || {
+        let provider = self.provider_of(row, row.current().provider())?;
+        self.patiently(row.id(), || {
             provider.observe(Observe {
                 identity: identity(stack, stage, row),
-                props: &row.current.inputs.props,
-                attrs: row.current.attrs.as_ref(),
+                props: &row.current().inputs().props,
+                attrs: row.current().attrs(),
             })
         })
         .await
-        .with_context(|| format!("checking {}", row.id))
+        .with_context(|| format!("checking {}", row.id()))
     }
 
     pub(crate) async fn current_drift(&self, stack: &str, stage: &str, row: &Row) -> Result<Drift> {
@@ -177,17 +182,19 @@ impl Engine<'_> {
     ) -> Result<DriftReport> {
         let mut resources = BTreeMap::new();
         for row in rows.values() {
-            let status = if row.status != Status::Live || !row.retired.is_empty() {
+            let status = if row.status() != Status::Live || !row.retired().is_empty() {
                 Drift::Interrupted
-            } else if row.kind == ACTION
-                || self.provider_of(row, &row.current.provider)?.observation()
+            } else if row.kind() == ACTION
+                || self
+                    .provider_of(row, row.current().provider())?
+                    .observation()
                     == spelter_core::Observation::StateOnly
             {
                 Drift::Skipped
             } else {
                 self.current_drift(stack, stage, row).await?
             };
-            resources.insert(row.id.clone(), status);
+            resources.insert(row.id().to_owned(), status);
         }
         Ok(DriftReport { resources })
     }
@@ -218,7 +225,7 @@ impl Engine<'_> {
             }
             if status.needs_repair() {
                 let row = &rows[id];
-                let provider = self.provider_of(row, &row.current.provider)?;
+                let provider = self.provider_of(row, row.current().provider())?;
                 if *status == Drift::Missing && !provider.recreate_missing() {
                     return Err(crate::engine::missing(id));
                 }
@@ -231,7 +238,7 @@ impl Engine<'_> {
         let mut consumers = BTreeMap::<&String, BTreeSet<&String>>::new();
         for (id, row) in &rows {
             if report.resources[id] != Drift::Skipped {
-                for link in &row.links {
+                for link in row.links() {
                     consumers
                         .entry(&link.source.resource)
                         .or_default()
@@ -251,9 +258,9 @@ impl Engine<'_> {
         // regenerate private attributes. Stop before changing any producer.
         for &id in &pending {
             let row = &rows[id];
-            if row.current.encrypted_attrs.is_some()
+            if row.current().encrypted_attrs().is_some()
                 || self
-                    .provider_of(row, &row.current.provider)?
+                    .provider_of(row, row.current().provider())?
                     .generates_secrets()
             {
                 return Err(Error::conflict(format!(
@@ -270,26 +277,26 @@ impl Engine<'_> {
         let mut decided = Vec::new();
         for id in pending {
             let row = &rows[id];
-            let provider = self.provider_of(row, &row.current.provider)?;
-            if provider.version() != row.current.version {
+            let provider = self.provider_of(row, row.current().provider())?;
+            if provider.version() != row.current().version() {
                 return Err(Error::conflict(format!(
                     "{id} needs a provider upgrade. Run deploy"
                 )));
             }
             let resource = Resource {
                 id: id.clone(),
-                kind: row.kind.clone(),
-                provider: row.current.provider.clone(),
-                retain: row.retain,
-                protect: row.protect,
+                kind: row.kind().to_owned(),
+                provider: row.current().provider().clone(),
+                retain: row.retain(),
+                protect: row.protect(),
                 adopt: Some(false),
                 lookup: false,
                 former: Vec::new(),
-                inputs: recover(&row.current.inputs, id)?,
+                inputs: recover(row.current().inputs(), id)?,
             };
             let observed = report.resources[id];
             let action = if observed.needs_repair() {
-                let inputs = recover(&row.current.inputs, id)?;
+                let inputs = recover(row.current().inputs(), id)?;
                 self.repair_action(
                     identity(stack, stage, row),
                     row,
@@ -304,10 +311,10 @@ impl Engine<'_> {
             document.resources.push(resource);
             changes.push(Change {
                 id: id.clone(),
-                kind: row.kind.clone(),
-                provider: row.current.provider.clone(),
+                kind: row.kind().to_owned(),
+                provider: row.current().provider().clone(),
                 action,
-                destination: row.current.destination.clone(),
+                destination: row.current().destination().map(ToOwned::to_owned),
                 target: None,
                 renamed_from: None,
                 adopting: false,
@@ -321,15 +328,15 @@ impl Engine<'_> {
                 removals: vec![],
             });
             decided.push(Decided {
-                instance: row.current.instance.clone(),
+                instance: row.current().instance().to_owned(),
                 delete_first: false,
-                expect: Some(row.current.inputs.clone()),
+                expect: Some(row.current().inputs().clone()),
             });
         }
         let graph = Graph::recorded(&document, &rows)?;
         let reserved = graph.reserve(&document, &rows, self, None)?;
         for (id, slot) in &reserved {
-            for link in &rows[id].links {
+            for link in rows[id].links() {
                 let source = &link.source;
                 if slot.peers.contains(&source.resource)
                     && (source.path.is_empty()

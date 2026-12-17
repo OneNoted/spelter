@@ -236,21 +236,21 @@ impl Edit {
         }
         for r in &doc.resources {
             let row = &state.rows[&r.id];
-            let g = &row.current;
-            if row.status != Status::Live
-                || !row.retired.is_empty()
-                || row.protect != r.protect
-                || row.retain != r.retain
+            let g = &row.current();
+            if row.status() != Status::Live
+                || !row.retired().is_empty()
+                || row.protect() != r.protect
+                || row.retain() != r.retain
                 || row
-                    .links
+                    .links()
                     .iter()
                     .map(|link| link.source.resource.clone())
                     .collect::<BTreeSet<_>>()
                     != r.upstream()
             {
-                return Err(Error::msg(format!("{} is not settled", row.id)));
+                return Err(Error::msg(format!("{} is not settled", row.id())));
             }
-            let attrs = g.attrs.as_ref().unwrap();
+            let attrs = g.attrs().unwrap();
             if r.kind == spelter_core::ACTION {
                 if Some(&attrs["result"]) != state.action.as_ref()
                     || attrs["result"] != r.inputs.props.get("input").unwrap().write()
@@ -264,15 +264,15 @@ impl Edit {
                 .cloud
                 .get(name)
                 .ok_or_else(|| Error::msg("missing object"))?;
-            let props = &g.inputs.props;
+            let props = &g.inputs().props;
             let peer = g
-                .inputs
+                .inputs()
                 .given
                 .get("peer")
                 .and_then(|given| given.wiring.as_str());
             if !names.insert(name)
-                || object.owner != row.id
-                || g.instance != object.instance
+                || object.owner != row.id()
+                || g.instance() != object.instance
                 || Some(object.region) != number(props.get("region"))
                 || Some(object.size) != number(props.get("size"))
                 || attrs["size"] != object.size
@@ -282,15 +282,15 @@ impl Edit {
                         .and_then(Tree::as_str)
                         .unwrap_or_default()
                 || object.peer.as_deref() != peer
-                || (r.kind == "Sim.Db") != g.encrypted_attrs.is_some()
-                || (self.op == Operation::Upgrade && g.version != 1)
+                || (r.kind == "Sim.Db") != g.encrypted_attrs().is_some()
+                || (self.op == Operation::Upgrade && g.version() != 1)
             {
                 return Err(Error::msg(format!("cloud and state disagree on {}", r.id)));
             }
-            for link in &row.links {
-                let source = &state.rows[&link.source.resource].current;
-                if g.inputs.write().pointer(&link.pointer)
-                    != Some(&source.attrs.as_ref().unwrap()["name"])
+            for link in row.links() {
+                let source = &state.rows[&link.source.resource].current();
+                if g.inputs().write().pointer(&link.pointer)
+                    != Some(&source.attrs().unwrap()["name"])
                 {
                     return Err(Error::msg("stale reference"));
                 }
@@ -337,7 +337,7 @@ impl Edit {
         let state = m.snapshot();
         if state.rows["Lone"] != base.rows["Lone"]
             || state.outputs != base.outputs
-            || state.rows["Data"].current.attrs.as_ref().unwrap()["size"] != 2
+            || state.rows["Data"].current().attrs().unwrap()["size"] != 2
         {
             return Err(Error::msg(
                 "partial deployment crossed or missed its selection",
@@ -382,9 +382,9 @@ impl Edit {
             check_public(&world.durable)?;
             if self.op == Operation::Repair
                 && let Some(row) = world.durable.rows.get("Client")
-                && matches!(row.status, Status::Pending(_))
-                && (row.status != Status::Pending(spelter_core::Step::Create)
-                    || row.current.attrs.is_some())
+                && matches!(row.status(), Status::Pending(_))
+                && (row.status() != Status::Pending(spelter_core::Step::Create)
+                    || row.current().attrs().is_some())
             {
                 return Err(Error::msg("recreation kept the lost object"));
             }

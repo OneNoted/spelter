@@ -16,16 +16,16 @@ impl Engine<'_> {
             let Some(row) = rows.get(id) else {
                 return Ok(());
             };
-            let Some(old) = row.retired.iter().find(|old| old.delete_first).cloned() else {
+            let Some(old) = row.retired().iter().find(|old| old.delete_first()).cloned() else {
                 return Ok(());
             };
-            if !row.retain {
+            if !row.retain() {
                 self.delete_retired(rows, &row, &old, true).await?;
             }
             rows.record(
                 id,
                 Transition::Drop {
-                    instance: old.instance,
+                    instance: old.instance().to_owned(),
                 },
             )
             .await?;
@@ -41,23 +41,23 @@ impl Engine<'_> {
         old: &Retired,
         before_replacement: bool,
     ) -> Result<()> {
-        let provider = self.provider_of(row, &old.provider)?;
+        let provider = self.provider_of(row, old.provider())?;
         let request = Delete {
             identity: Identity {
                 stack: rows.stack,
                 stage: rows.stage,
-                id: &row.id,
-                instance: &old.instance,
-                naming_id: old.naming_id.as_deref(),
+                id: row.id(),
+                instance: old.instance(),
+                naming_id: old.naming_id(),
             },
-            props: &old.props,
-            attrs: old.attrs.as_ref(),
+            props: old.props(),
+            attrs: old.attrs(),
         };
         // A confirmed object can change hands after deployment. A failed
         // attempt may only have reserved the name. An absent target can
         // still have partial side effects for the provider to clean up.
         let observed = self
-            .patiently(&row.id, || {
+            .patiently(row.id(), || {
                 provider.observe(Observe {
                     identity: request.identity,
                     props: request.props,
@@ -66,21 +66,21 @@ impl Engine<'_> {
             })
             .await?;
         if observed.is_some_and(|found| !found.owned) {
-            if old.attrs.is_some() || rows.guard.is_some() {
+            if old.attrs().is_some() || rows.guard.is_some() {
                 return Err(Error::conflict(format!(
                     "{} no longer owns its target. Resolve it before deletion",
-                    row.id
+                    row.id()
                 )));
             }
             return Ok(());
         }
-        self.patiently(&row.id, || async {
+        self.patiently(row.id(), || async {
             let effect = if let Some(guard) = rows.guard {
                 let effect = approval::AuthorizedEffect::delete(
                     provider,
                     provider.destination().await?,
                     request.identity,
-                    &row.kind,
+                    row.kind(),
                     old,
                     before_replacement,
                 )?;
@@ -112,7 +112,8 @@ impl Engine<'_> {
         failures: &mut Vec<Error>,
     ) {
         while !doomed.is_empty() {
-            let names: BTreeSet<String> = doomed.iter().map(|item| item.row.id.clone()).collect();
+            let names: BTreeSet<String> =
+                doomed.iter().map(|item| item.row.id().to_owned()).collect();
             let needed: BTreeSet<String> = doomed
                 .iter()
                 .flat_map(|item| item.upstream.iter())
@@ -121,7 +122,7 @@ impl Engine<'_> {
                 .collect();
             let (mut wave, rest): (Vec<Doomed>, Vec<Doomed>) = doomed
                 .into_iter()
-                .partition(|item| !needed.contains(&item.row.id));
+                .partition(|item| !needed.contains(item.row.id()));
             doomed = rest;
             if wave.is_empty() {
                 // State records a dependency cycle. Order no longer helps.
@@ -132,16 +133,16 @@ impl Engine<'_> {
                 let results = join_all(batch.iter().map(|item| self.delete_one(rows, item))).await;
                 for (item, result) in batch.iter().zip(results) {
                     match result {
-                        Ok(Some(action)) => done.push((item.row.id.clone(), action)),
+                        Ok(Some(action)) => done.push((item.row.id().to_owned(), action)),
                         Ok(None) => {}
                         Err(error) => {
                             let message = error.to_string();
                             self.reporter.event(Event::Failed {
-                                id: &item.row.id,
-                                kind: &item.row.kind,
+                                id: item.row.id(),
+                                kind: item.row.kind(),
                                 error: &message,
                             });
-                            failures.push(error.context(&item.row.id));
+                            failures.push(error.context(item.row.id()));
                             failed = true;
                         }
                     }
@@ -164,23 +165,23 @@ impl Engine<'_> {
     async fn delete_one(&self, rows: &Rows<'_>, item: &Doomed) -> Result<Option<Action>> {
         let row = &item.row;
         let since = Instant::now();
-        if item.orphan && !row.retain {
+        if item.orphan && !row.retain() {
             self.reporter.event(Event::Started {
-                id: &row.id,
-                kind: &row.kind,
+                id: row.id(),
+                kind: row.kind(),
                 action: Action::Delete,
             });
-            rows.record(&row.id, Transition::Delete).await?;
+            rows.record(row.id(), Transition::Delete).await?;
         }
-        for old in &row.retired {
+        for old in row.retired() {
             // Retained objects stay in the cloud; only the record goes.
-            if !row.retain {
+            if !row.retain() {
                 self.delete_retired(rows, row, old, false).await?;
             }
             rows.record(
-                &row.id,
+                row.id(),
                 Transition::Drop {
-                    instance: old.instance.clone(),
+                    instance: old.instance().to_owned(),
                 },
             )
             .await?;
@@ -188,17 +189,17 @@ impl Engine<'_> {
         if !item.orphan {
             return Ok(None);
         }
-        let action = if row.retain {
+        let action = if row.retain() {
             Action::Forget
         } else {
-            let current = row.current.clone().retire(false);
+            let current = row.current().clone().retire(false);
             self.delete_retired(rows, row, &current, false).await?;
             Action::Delete
         };
-        rows.record(&row.id, Transition::Forget).await?;
+        rows.record(row.id(), Transition::Forget).await?;
         self.reporter.event(Event::Finished {
-            id: &row.id,
-            kind: &row.kind,
+            id: row.id(),
+            kind: row.kind(),
             action,
             elapsed: since.elapsed(),
         });
