@@ -235,26 +235,36 @@ async fn try_create(
 }
 
 /// An update that Kubernetes refuses. If it would accept the same object
-/// new, the refusal is about changing it in place.
+/// new, the refusal is about changing it in place, and so it is when a new
+/// object would be refused only for another reason, such as a full quota
+/// or an admission webhook: the change is named first, then that reason.
+/// An object that Kubernetes would not accept new either is reported as
+/// such.
 async fn refused(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
     owner: Owner<'_>,
     status: &Status,
 ) -> Result<Error> {
-    match try_create(api, owner.instance, manifest.desired(owner)).await? {
-        // Validation and admission run before the name is checked.
-        Err(kube::Error::Api(new)) if new.code == 409 => {}
-        Err(error) => return Ok(classify(error)),
-        Ok(_) => {}
-    }
-    Ok(in_place(
-        manifest,
-        status,
-        "Kubernetes takes that only in a new object, and Spelter recreates one only where \
-         nothing it holds is lost. Declare a new object beside it, or delete it yourself if \
-         what it holds can go, and deploy again",
-    ))
+    const ADVICE: &str = "Kubernetes takes that only in a new object, and Spelter recreates one \
+         only where nothing it holds is lost. Declare a new object beside it, or delete it \
+         yourself if what it holds can go, and deploy again";
+    Ok(
+        match try_create(api, owner.instance, manifest.desired(owner)).await? {
+            // Validation and admission run before the name is checked.
+            Err(kube::Error::Api(new)) if new.code == 409 => in_place(manifest, status, ADVICE),
+            Err(kube::Error::Api(new)) if new.code == 422 => classify(kube::Error::Api(new)),
+            Err(error) => {
+                let new = classify(error);
+                in_place(
+                    manifest,
+                    status,
+                    &format!("{ADVICE}. A new object would be refused too: {new}"),
+                )
+            }
+            Ok(_) => in_place(manifest, status, ADVICE),
+        },
+    )
 }
 
 // Describe a refusal by object, field and kind of problem only. The API

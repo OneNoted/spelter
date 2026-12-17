@@ -1199,6 +1199,56 @@ async fn changes_that_would_delete_data_fail_the_plan_and_leave_the_object() -> 
     Ok(())
 }
 
+/// A change Kubernetes refuses in place is named first, even when a new
+/// object under the same name would be refused for another reason, here a
+/// full quota.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_change_refused_in_place_is_named_before_what_a_new_object_would_meet() -> Result<()> {
+    let ns = format!("quota-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "create",
+        "quota",
+        "claims",
+        "--hard=count/persistentvolumeclaims=1",
+    ]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |class: &'static str| {
+        let name = ns.clone();
+        Stack::new("quota")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    Namespace::existing(&cx, name).apply(
+                        "data",
+                        json!({"apiVersion":"v1","kind":"PersistentVolumeClaim",
+                            "metadata":{"name":"data"},"spec":{"storageClassName":class,
+                                "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}),
+                    )?;
+                    Ok(())
+                }
+            })
+    };
+    app("standard").deploy(&options).await?;
+    let error = app("fast").plan(&options).await.unwrap_err().to_string();
+    let in_place = error.find("cannot change spec in place");
+    let quota = error.find("403 Forbidden");
+    assert!(
+        in_place
+            .zip(quota)
+            .is_some_and(|(first, then)| first < then),
+        "{error}"
+    );
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes() -> Result<()> {
