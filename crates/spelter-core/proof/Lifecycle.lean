@@ -1,0 +1,254 @@
+import Lean.Data.Json
+
+set_option warningAsError true
+#guard Lean.versionString == "4.35.0"
+
+namespace Spelter
+open Lean (FromJson ToJson)
+
+/- Opaque values are canonical JSON strings. step only copies these, or
+   compares them for equality. In particular an absent observation differs
+   from an observation of JSON null. Versions come from Rust u32s. -/
+abbrev Payload := String
+
+inductive Status where
+  | live | create | replace | update | delete
+  deriving BEq, DecidableEq, FromJson, ToJson
+
+structure Link where
+  resource : String
+  rest : Payload
+  deriving BEq, FromJson, ToJson
+
+structure Attempt where
+  key : String -- instance, not physical address
+  version : Nat
+  naming : Option String
+  provider : Payload
+  destination : Option String
+  secrets : Payload
+  props : Payload
+  given : Payload
+  attrs : Option Payload
+  upstream : List String
+  deriving FromJson, ToJson
+
+structure Generation where
+  data : Attempt
+  encrypted : Option Payload
+  access : Option Payload
+  deriving FromJson, ToJson
+
+structure Retired where
+  key : String
+  version : Nat
+  naming : Option String
+  provider : Payload
+  destination : Option String
+  props : Payload
+  attrs : Option Payload
+  upstream : List String
+  first : Bool
+  deriving FromJson, ToJson
+
+structure Row where
+  approval : Option String
+  defaultProvider : Bool
+  links : List Link
+  id : String
+  kind : String
+  origin : Option String
+  status : Status
+  retain : Bool
+  protect : Bool
+  current : Generation
+  retired : List Retired
+  deriving FromJson, ToJson
+
+structure RecordData where
+  defaultProvider : Bool
+  links : List Link
+  destination : Option String
+  secrets : Payload
+  props : Payload
+  given : Payload
+  upstream : List String
+  retain : Bool
+  protect : Bool
+  deriving FromJson, ToJson
+
+inductive Transition where
+  | rename (id : String)
+  | upgrade (kind : String) (version : Nat) (props : Payload) (links : List Link)
+  | upgradeRetired (key : String) (version : Nat) (props : Payload)
+  | redirect (ids : List (String × String))
+  | checkpoint (approval : Option String)
+  | create (defaultProvider : Bool) (id kind : String) (origin : Option String)
+      (retain protect : Bool) (generation : Attempt)
+  | resume (generation : Attempt) (retain protect : Bool)
+  | recreate (generation : Attempt) (retain protect : Bool)
+  | update (upstream : List String) (protect : Bool)
+  | replace (generation : Attempt) (first retain : Bool)
+  | confirm (recorded : RecordData) (encrypted access : Option Payload) (attrs : Payload)
+  | record (recorded : RecordData)
+  | drop (key : String)
+  | delete
+  | forget
+  deriving FromJson, ToJson
+
+def bytes (s : String) := s.toUTF8.data.toList.map UInt8.toNat
+
+def validId (s : String) : Bool :=
+  ((bytes s).splitOn 47).all fun part =>
+    !part.isEmpty && part.all fun b =>
+      (Char.ofNat b).isAlphanum || (bytes "-_.").contains b
+
+def reconcile (s : Status) := if s == .live then Status.update else s
+
+def Attempt.retire (a : Attempt) (first : Bool) : Retired :=
+  ⟨a.key, a.version, a.naming, a.provider, a.destination, a.props, a.attrs, a.upstream, first⟩
+
+def start (r : Row) (s : Status) (g : Attempt) (retain protect first : Bool) : Row :=
+  let old := r.current.data
+  { r with status := s, retain, protect := r.protect || protect, current := ⟨g, none, none⟩
+           retired := r.retired.filter (·.key != g.key) ++
+             (if old.key == g.key then [] else [old.retire first]) }
+
+def record (r : Row) (d : RecordData) : Row :=
+  let a := { r.current.data with
+    destination := d.destination, secrets := d.secrets,
+    props := d.props, given := d.given, upstream := d.upstream }
+  { r with links := d.links, defaultProvider := d.defaultProvider, retain := d.retain
+           protect := d.protect, current := { r.current with data := a } }
+
+def upgradeOld (key : String) (v : Nat) (p : Payload) : List Retired → Option (List Retired)
+  | [] => none
+  | a :: rest =>
+    if a.key == key && a.version < v then some ({ a with version := v, props := p } :: rest)
+    else (upgradeOld key v p rest).map (a :: ·)
+
+-- The wire format distinguishes rejection, removal and a saved checkpoint.
+inductive Result where
+  | error | absent | saved (row : Row)
+  deriving ToJson
+
+def save (r : Row) := Result.saved { r with approval := none }
+
+def step : Option Row → Transition → Result
+  | none, .create dp id kind origin retain protect a =>
+    save ⟨none, dp, [], id, kind, origin, .create, retain, protect, ⟨a, none, none⟩, []⟩
+  | none, _ | some _, .create .. => .error
+  | some r, .checkpoint approval => .saved { r with approval }
+  | some r, .rename id =>
+    if id != r.id && validId id then
+      let name := fun n => n <|> some r.id
+      let a := { r.current.data with naming := name r.current.data.naming }
+      save { r with id, status := reconcile r.status, current := { r.current with data := a }
+                    retired := r.retired.map fun x => { x with naming := name x.naming } }
+    else .error
+  | some r, .upgrade kind v props links =>
+    if !kind.isEmpty && v >= r.current.data.version &&
+        (kind != r.kind || v > r.current.data.version) then
+      let a := { r.current.data with version := v, props }
+      save { r with kind, links, status := reconcile r.status, current := { r.current with data := a } }
+    else .error
+  | some r, .upgradeRetired key v props =>
+    match upgradeOld key v props r.retired with
+    | none => .error
+    | some retired => save { r with retired }
+  | some r, .redirect ids =>
+    let redirect := fun id => (ids.lookup id).getD id
+    let edges := fun (xs : List String) => (xs.map redirect).eraseDups.mergeSort (fun a b => !(bytes b).lex (bytes a))
+    let links := r.links.map fun l => { l with resource := redirect l.resource }
+    let a := { r.current.data with upstream := edges r.current.data.upstream }
+    let old := r.retired.map fun x => { x with upstream := edges x.upstream }
+    if links == r.links && a.upstream == r.current.data.upstream &&
+        old.map Retired.upstream == r.retired.map Retired.upstream then .saved r
+    else save { r with links, current := { r.current with data := a }, retired := old }
+  | some r, .resume a retain protect =>
+    if (!r.protect || r.current.data.key == a.key) &&
+        [.create, .replace, .delete].contains r.status then
+      save (start r (if r.status == .replace then .replace else .create) a retain protect false)
+    else .error
+  | some r, .recreate a retain protect =>
+    let c := r.current.data
+    if [.live, .update].contains r.status && a.key == c.key && a.provider == c.provider &&
+        a.naming == c.naming && a.attrs.isNone then
+      save (start r .create a retain protect false)
+    else .error
+  | some r, .update upstream protect =>
+    if [.live, .update].contains r.status then
+      let us := upstream.foldl (fun xs x => if xs.contains x then xs else xs ++ [x]) r.current.data.upstream
+      let a := { r.current.data with upstream := us }
+      save { r with status := .update, protect := r.protect || protect, current := { r.current with data := a } }
+    else .error
+  | some r, .replace a first retain =>
+    if !r.protect && [.live, .update].contains r.status then
+      save (start r .replace a retain false first)
+    else .error
+  | some r, .confirm d encrypted access attrs =>
+    if [.create, .replace, .update].contains r.status then
+      let n := record r d
+      save { n with status := .live, current := ⟨{ n.current.data with attrs := some attrs }, encrypted, access⟩ }
+    else .error
+  | some r, .record d => if r.status == .live then save (record r d) else .error
+  | some r, .drop key =>
+    if r.retired.any (·.key == key) then save { r with retired := r.retired.filter (·.key != key) }
+    else .error
+  | some r, .delete => if !r.protect then save { r with status := .delete } else .error
+  | some r, .forget => if !r.protect && r.retired.isEmpty then .absent else .error
+
+def WellFormed (r : Row) : Prop :=
+  (r.current.data.key :: r.retired.map Retired.key).Nodup
+
+private theorem upgraded {xs ys : List Retired} {k v p} (h : upgradeOld k v p xs = some ys) :
+    ys.map Retired.key = xs.map Retired.key := by
+  induction xs generalizing ys with
+  | nil => simp [upgradeOld] at h
+  | cons a xs ih =>
+    simp only [upgradeOld] at h
+    split at h
+    · cases h; rfl
+    · cases e : upgradeOld k v p xs <;> simp [e] at h
+      subst ys
+      simp [ih e]
+
+private theorem filtered (xs : List Retired) (k : String) :
+    (xs.filter (·.key != k)).map Retired.key = (xs.map Retired.key).filter (· != k) := by
+  rw [List.filter_map]; rfl
+
+private theorem started {r : Row} (h : WellFormed r) (s a b c d) :
+    WellFormed (start r s a b c d) := by
+  simp only [WellFormed, List.nodup_cons] at h
+  have hn := h.2.filter (fun x => x != a.key)
+  simp only [WellFormed, start, List.map_append, filtered, List.nodup_cons, List.nodup_append]
+  split <;> simp_all [Attempt.retire, List.mem_filter]
+  · exact hn
+  · exact ⟨Ne.symm (by assumption), hn⟩
+
+theorem wellFormed {row : Option Row} {t : Transition} {next : Row}
+    (h : ∀ r, row = some r → WellFormed r) (ok : step row t = .saved next) :
+    WellFormed next := by
+  cases row with
+  | none => cases t <;> simp [step, save] at ok; subst next; simp [WellFormed]
+  | some r =>
+    have hr := h r rfl
+    have nd := (List.nodup_cons.mp hr).2
+    cases t <;> simp only [step] at ok
+    all_goals try split at ok
+    all_goals try exact (by contradiction)
+    all_goals simp only [save, Result.saved.injEq] at ok
+    all_goals subst next
+    all_goals first
+      | exact hr
+      | exact started hr .live _ false false _
+      | simp only [WellFormed, List.map_map, Function.comp_def] at *; exact hr
+      | rw [WellFormed, filtered, List.nodup_cons]; exact ⟨by rw [List.mem_filter]; exact fun a => (List.nodup_cons.mp hr).1 a.1, nd.filter _⟩
+      | rename_i e; rw [WellFormed, upgraded e]; exact hr
+
+end Spelter
+
+#guard Spelter.validId "A/b-3._"
+#guard !Spelter.validId "A//b"
+#guard !Spelter.validId "A/"
+#guard !Spelter.validId "Å"
