@@ -96,6 +96,7 @@ async fn forward_logs(
     Ok(())
 }
 
+#[derive(Clone)]
 struct FunctionProcess {
     id: String,
     attrs: FunctionAttrs,
@@ -155,6 +156,30 @@ async fn supervise(id: String, mut child: Child, logs: Logs) -> Result<(), Error
         forward_logs(&id, Stream::Stderr, stderr, &logs)
     )?;
     Err(format!("local Lambda {id} exited with {status}").into())
+}
+
+/// Start another execution environment of `function` whenever its
+/// runtime asks for one, and stop when any of them exits.
+async fn grow(
+    function: FunctionProcess,
+    executable: PathBuf,
+    client: aws_sdk_lambda::Client,
+    endpoint: String,
+    stage: String,
+    logs: Logs,
+    mut wanted: tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> Result<(), Error> {
+    let mut environments = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(()) = wanted.recv() => {
+                let child = function.start(&executable, &client, &endpoint, &stage).await?;
+                environments.spawn(supervise(function.id.clone(), child, logs.clone()));
+            }
+            Some(stopped) = environments.join_next() => return stopped?,
+            else => std::future::pending::<()>().await,
+        }
+    }
 }
 
 async fn stopped(tasks: &mut Tasks) -> Result<(), Error> {
@@ -308,6 +333,19 @@ impl Handlers {
                 result = timeout(Duration::from_secs(30), f.runtime.ready()) =>
                     result.map_err(|_| format!("{} did not start in 30 seconds",f.id))??,
                 result = stopped(&mut tasks) => { result?; return Err("a dev service stopped during startup".into()); },
+            }
+        }
+        for function in &functions {
+            if let Some(wanted) = function.runtime.more_environments() {
+                tasks.spawn(grow(
+                    function.clone(),
+                    launch.executable.clone(),
+                    client.clone(),
+                    endpoint.clone(),
+                    launch.stage.clone(),
+                    logs.clone(),
+                    wanted,
+                ));
             }
         }
         #[cfg(feature = "sqs")]

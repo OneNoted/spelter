@@ -23,9 +23,12 @@
 //! }
 //! ```
 //!
-//! One invocation runs at a time. Responses are buffered. The deadline
-//! bounds how long the caller waits, but cannot stop code in another
-//! process. The emulator does not enforce the function's IAM role.
+//! Each process is one execution environment and runs one invocation at a
+//! time. When all are busy, [`LocalLambda::more_environments`] asks for
+//! another, as Lambda would start one; `dev` starts it. Responses are
+//! buffered. The deadline bounds how long the caller waits, but cannot stop
+//! code in another process. The emulator does not enforce the function's
+//! IAM role.
 //!
 //! [runtime API]: https://docs.aws.amazon.com/lambda/latest/dg/runtimes-api.html
 
@@ -33,6 +36,7 @@ mod http;
 #[cfg(feature = "sqs")]
 mod queue;
 mod session;
+mod url;
 pub(crate) use session::serve_stack;
 pub use session::{FunctionLog, LocalStack, Stream};
 
@@ -67,9 +71,9 @@ pub async fn with_local_bootstrap<T>(test: impl Future<Output = T>) -> spelter::
         .await)
 }
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
@@ -80,7 +84,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use spelter::{Error, FUNCTION_ENV, Result, STAGE_ENV};
 use tokio::net::TcpListener;
@@ -88,23 +91,27 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 type Reply = std::result::Result<Bytes, Bytes>;
 
+/// The most execution environments `dev` starts for one function. More
+/// invocations at once than this wait for one to be free; Lambda would
+/// start more, up to the account's concurrency.
+const ENVIRONMENTS: usize = 10;
+
 struct Invocation {
     deadline_ms: String,
     payload: Vec<u8>,
     reply: oneshot::Sender<Reply>,
 }
 
-struct Active {
-    id: String,
-    reply: oneshot::Sender<Reply>,
-}
-
 struct Shared {
     ready: watch::Sender<Option<std::result::Result<(), String>>>,
     queue: Mutex<mpsc::Receiver<Invocation>>,
-    active: Mutex<Option<Active>>,
+    /// Invocations an environment has taken and not answered, by request.
+    active: std::sync::Mutex<HashMap<String, oneshot::Sender<Reply>>>,
     next_id: AtomicU64,
     arn: String,
+    /// Environments started or asked for.
+    environments: AtomicUsize,
+    more: mpsc::UnboundedSender<()>,
 }
 
 /// A stand-in for the Lambda runtime API on a local port.
@@ -113,6 +120,7 @@ pub struct LocalLambda {
     timeout: Duration,
     sender: mpsc::Sender<Invocation>,
     shared: Arc<Shared>,
+    wanted: std::sync::Mutex<Option<mpsc::UnboundedReceiver<()>>>,
     listener: tokio::task::JoinHandle<()>,
 }
 
@@ -127,8 +135,11 @@ impl Drop for LocalLambda {
 pub struct HttpResponse {
     /// The status code.
     pub status: u16,
-    /// The response headers, names in lowercase.
+    /// The response headers, names in lowercase. A header the function
+    /// gave twice has its values joined by commas.
     pub headers: BTreeMap<String, String>,
+    /// The cookies the function set: each is a `Set-Cookie` header.
+    pub cookies: Vec<String>,
     /// The body. Binary bodies are decoded from the base64 Lambda uses.
     pub body: Vec<u8>,
 }
@@ -137,6 +148,20 @@ impl HttpResponse {
     /// The body as text.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// A function served on a local port as its function URL would serve it.
+/// Dropping it stops the listener.
+pub struct LocalUrl {
+    /// `http://127.0.0.1:PORT`.
+    pub url: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LocalUrl {
+    fn drop(&mut self) {
+        self.server.abort();
     }
 }
 
@@ -159,12 +184,15 @@ impl LocalLambda {
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let address = socket.local_addr()?.to_string();
         let (sender, receiver) = mpsc::channel(1);
+        let (more, wanted) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             ready: watch::channel(None).0,
             queue: Mutex::new(receiver),
-            active: Mutex::new(None),
+            active: std::sync::Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             arn,
+            environments: AtomicUsize::new(1),
+            more,
         });
         let router = Router::new()
             .route("/2018-06-01/runtime/invocation/next", get(next))
@@ -173,7 +201,9 @@ impl LocalLambda {
                 post(complete),
             )
             .route("/2018-06-01/runtime/init/error", post(init_error))
-            .layer(DefaultBodyLimit::max(6 * 1024 * 1024))
+            // Read every answer whole: one over Lambda's limit fails the
+            // invocation, as in Lambda, and the runtime carries on.
+            .layer(DefaultBodyLimit::disable())
             .with_state(shared.clone());
         let listener = tokio::spawn(async move {
             let _ = axum::serve(socket, router).await;
@@ -183,8 +213,31 @@ impl LocalLambda {
             timeout,
             sender,
             shared,
+            wanted: std::sync::Mutex::new(Some(wanted)),
             listener,
         })
+    }
+
+    /// Requests for another execution environment: one arrives whenever an
+    /// invocation comes while every environment is busy, up to ten. Start
+    /// one more process, as the first was started, for each. Without them
+    /// such an invocation waits, so a handler that calls its own URL waits
+    /// for itself. Only the first call returns the receiver.
+    pub fn more_environments(&self) -> Option<mpsc::UnboundedReceiver<()>> {
+        self.wanted.lock().ok()?.take()
+    }
+
+    /// Serve the function on a local port the way its function URL does:
+    /// each request becomes the event Lambda would hand the function, and
+    /// its answer the response a caller would get. Pass 0 for a free port.
+    pub async fn serve_url(self: &Arc<Self>, port: u16) -> Result<LocalUrl> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (_, runtime) = watch::channel(self.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, http::router(runtime)).await;
+        });
+        Ok(LocalUrl { url, server })
     }
 
     /// Wait for the first runtime poll or a failed initialization.
@@ -261,6 +314,19 @@ impl LocalLambda {
         let deadline_ms = now.saturating_add(self.timeout).as_millis().to_string();
         tokio::time::timeout(self.timeout, async {
             self.ready().await?;
+            // Every environment is busy: Lambda would start another.
+            let busy = self.shared.active.lock().map(|a| a.len()).unwrap_or(0);
+            let started = self.shared.environments.load(Ordering::SeqCst);
+            if busy >= started
+                && started < ENVIRONMENTS
+                && self
+                    .shared
+                    .environments
+                    .compare_exchange(started, started + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                let _ = self.shared.more.send(());
+            }
             let (reply, answer) = oneshot::channel();
             self.sender
                 .send(Invocation {
@@ -293,7 +359,9 @@ impl LocalLambda {
         self.http_with_headers(method, path, &[], body).await
     }
 
-    /// [`LocalLambda::http`] with request headers.
+    /// [`LocalLambda::http`] with request headers. A header given twice
+    /// reaches the function once, its values joined by commas, as Lambda
+    /// joins them.
     pub async fn http_with_headers(
         &self,
         method: &str,
@@ -301,77 +369,33 @@ impl LocalLambda {
         headers: &[(&str, &str)],
         body: impl AsRef<[u8]>,
     ) -> Result<HttpResponse> {
-        let (raw_path, query) = path.split_once('?').unwrap_or((path, ""));
-        let mut request_headers = serde_json::Map::new();
-        request_headers.insert(
-            "host".to_string(),
-            json!("local.lambda-url.us-east-1.on.aws"),
-        );
-        request_headers.insert("content-type".to_string(), json!("text/plain"));
-        for (name, value) in headers {
-            request_headers.insert(name.to_lowercase(), json!(value));
+        let event = serde_json::to_vec(&url::event(method, path, headers, body.as_ref())?)?;
+        if event.len() > url::REQUEST_LIMIT {
+            return Ok(HttpResponse {
+                status: 413,
+                headers: [("content-type".to_owned(), "application/json".to_owned())].into(),
+                cookies: Vec::new(),
+                body: json!({
+                    "Message": format!(
+                        "Request must be smaller than {} bytes for the InvokeFunction operation",
+                        url::REQUEST_LIMIT
+                    )
+                })
+                .to_string()
+                .into_bytes(),
+            });
         }
-        let (body, encoded) = match std::str::from_utf8(body.as_ref()) {
-            Ok(text) => (std::borrow::Cow::Borrowed(text), false),
-            Err(_) => (
-                std::borrow::Cow::Owned(STANDARD.encode(body.as_ref())),
-                true,
-            ),
-        };
-        let event = json!({
-            "version": "2.0",
-            "routeKey": "$default",
-            "rawPath": raw_path,
-            "rawQueryString": query,
-            "headers": request_headers,
-            "requestContext": {
-                "accountId": "anonymous",
-                "apiId": "local",
-                "domainName": "local.lambda-url.us-east-1.on.aws",
-                "domainPrefix": "local",
-                "http": {
-                    "method": method,
-                    "path": raw_path,
-                    "protocol": "HTTP/1.1",
-                    "sourceIp": "127.0.0.1",
-                    "userAgent": "spelter-local-lambda",
-                },
-                "requestId": "local",
-                "routeKey": "$default",
-                "stage": "$default",
-                "time": "01/Jan/2026:00:00:00 +0000",
-                "timeEpoch": 1767225600000u64,
-            },
-            "body": body,
-            "isBase64Encoded": encoded,
-        });
-        let result = self.invoke(&event).await?;
-        let status = result["statusCode"].as_u64().unwrap_or(200) as u16;
-        let headers = result["headers"]
-            .as_object()
-            .map(|headers| {
-                headers
-                    .iter()
-                    .filter_map(|(name, value)| {
-                        Some((name.to_lowercase(), value.as_str()?.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let text = result["body"].as_str().unwrap_or_default();
-        let body = if result["isBase64Encoded"].as_bool().unwrap_or(false) {
-            STANDARD.decode(text)?
-        } else {
-            text.as_bytes().to_vec()
-        };
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
+        match self.dispatch(event).await? {
+            Ok(reply) => url::response(&reply),
+            Err(body) => Err(Error::msg(format!(
+                "the function failed: {}",
+                String::from_utf8_lossy(&body)
+            ))),
+        }
     }
 }
 
+/// While an environment waits for an invocation.
 async fn next(State(shared): State<Arc<Shared>>) -> Response {
     shared.ready.send_if_modified(|result| {
         if result.is_some() {
@@ -380,27 +404,15 @@ async fn next(State(shared): State<Arc<Shared>>) -> Response {
         *result = Some(Ok(()));
         true
     });
-    let Ok(mut queue) = shared.queue.try_lock() else {
-        return StatusCode::CONFLICT.into_response();
-    };
-    if shared
-        .active
-        .lock()
-        .await
-        .as_ref()
-        .is_some_and(|active| !active.reply.is_closed())
-    {
-        return StatusCode::CONFLICT.into_response();
-    }
+    let mut queue = shared.queue.lock().await;
     while let Some(call) = queue.recv().await {
         if call.reply.is_closed() {
             continue;
         }
         let id = format!("local-{}", shared.next_id.fetch_add(1, Ordering::Relaxed));
-        *shared.active.lock().await = Some(Active {
-            id: id.clone(),
-            reply: call.reply,
-        });
+        if let Ok(mut active) = shared.active.lock() {
+            active.insert(id.clone(), call.reply);
+        }
         return (
             [
                 ("content-type", "application/json"),
@@ -424,21 +436,38 @@ async fn complete(
     Path((id, outcome)): Path<(String, String)>,
     body: Bytes,
 ) -> StatusCode {
-    let result = match outcome.as_str() {
-        "response" => Ok(body),
-        "error" => Err(body),
-        _ => return StatusCode::NOT_FOUND,
-    };
-    let Some(active) = shared
+    let Some(reply) = shared
         .active
         .lock()
-        .await
-        .take_if(|pending| pending.id == id)
+        .ok()
+        .and_then(|mut active| active.remove(&id))
     else {
         return StatusCode::NOT_FOUND;
     };
-    let _ = active.reply.send(result);
-    StatusCode::ACCEPTED
+    // The caller gave up, at the deadline: nobody may get this reply.
+    if reply.is_closed() {
+        return StatusCode::NOT_FOUND;
+    }
+    let (result, status) = match outcome.as_str() {
+        "response" if body.len() > url::RESPONSE_LIMIT => (
+            Err(Bytes::from(
+                json!({
+                    "errorType": "Function.ResponseSizeTooLarge",
+                    "errorMessage": format!(
+                        "Response payload size exceeded maximum allowed payload size ({} bytes).",
+                        url::RESPONSE_LIMIT
+                    ),
+                })
+                .to_string(),
+            )),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        "response" => (Ok(body), StatusCode::ACCEPTED),
+        "error" => (Err(body), StatusCode::ACCEPTED),
+        _ => return StatusCode::NOT_FOUND,
+    };
+    let _ = reply.send(result);
+    status
 }
 
 async fn init_error(State(shared): State<Arc<Shared>>, body: Bytes) -> StatusCode {

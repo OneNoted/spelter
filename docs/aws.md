@@ -81,6 +81,27 @@ The HTTP server rejects explicit remote resources. Use `--local deploy`
 with configured local providers for a mixed deployment. Commands passed
 after `--` run normally and can access anything available to that process.
 
+### What a local run does not prove
+
+`dev` and [`LocalLambda`](../crates/spelter-aws/src/lambda/testing.rs)
+hand a handler the event a function URL would and read its answer as the
+URL would: cookies, repeated headers joined by commas, no content type
+added, Lambda's 6 MB limits, and another execution environment when every
+one is busy. A green local test still does not show that:
+
+- the role allows what the handler does: the emulator does not enforce IAM;
+- the body arrives as text or base64 exactly as in Lambda: function URLs do
+  not publish which content types are text, and the local URL uses the list
+  AWS publishes for load balancers;
+- the handler finishes within its timeout or memory: the deadline stops the
+  caller waiting, not the process;
+- it behaves under Lambda's concurrency: more than ten invocations at once
+  wait locally, where Lambda starts more environments or throttles;
+- the code built for Lambda's Linux starts there: the emulator does not run
+  Rust functions, and `dev` runs the program on this machine;
+- CORS, `AWS_IAM` URLs, response streaming and log delivery to CloudWatch,
+  none of which the local URL has.
+
 ## Jobs
 
 Start the [jobs example](../examples/jobs/src/lib.rs).

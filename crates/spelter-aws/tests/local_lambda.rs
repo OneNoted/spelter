@@ -325,3 +325,283 @@ async fn lambda_builds_are_shared_only_within_the_current_declaration() -> spelt
     assert_eq!(calls[0], calls[1], "the two functions must share one build");
     Ok(())
 }
+
+/// An HTTP answer as a client reads it off the wire.
+struct Wire {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Wire {
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    fn json(&self) -> spelter::serde_json::Value {
+        spelter::serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+/// Send one HTTP/1.1 request and read the whole answer.
+async fn send(url: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Wire {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let address = url.trim_start_matches("http://");
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\nhost: {address}\r\nconnection: close\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // A refused request may close the connection before all is sent.
+    let _ = stream.write_all(body).await;
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw).await;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let mut body = raw[split + 4..].to_vec();
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut plain = Vec::new();
+        let mut rest = &body[..];
+        while let Some(end) = rest.windows(2).position(|w| w == b"\r\n") {
+            let size = usize::from_str_radix(std::str::from_utf8(&rest[..end]).unwrap().trim(), 16)
+                .unwrap();
+            if size == 0 {
+                break;
+            }
+            plain.extend_from_slice(&rest[end + 2..end + 2 + size]);
+            rest = &rest[end + 4 + size..];
+        }
+        body = plain;
+    }
+    Wire {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// Reports what it was handed, or answers as the path asks.
+async fn inspect(
+    _: &(),
+    request: lambda::Request,
+) -> Result<lambda::Response<lambda::Body>, lambda::Error> {
+    use lambda::{Body, Response};
+    let response = Response::builder();
+    Ok(match request.uri().path() {
+        "/cookies" => response
+            .header("set-cookie", "a=1; Path=/")
+            .header("set-cookie", "b=2")
+            .body("ok".into())?,
+        "/large" => response
+            .header("content-type", "text/plain")
+            .body(Body::Text("x".repeat(7 * 1024 * 1024)))?,
+        "/self" => {
+            let url = std::env::var("SPELTER_TEST_SELF_URL")?;
+            let inner = send(&url, "GET", "/echo", &[], b"").await;
+            response.body(Body::from(inner.body))?
+        }
+        _ => {
+            let mut headers = spelter::serde_json::Map::new();
+            for name in request.headers().keys() {
+                let values: Vec<_> = request
+                    .headers()
+                    .get_all(name)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect();
+                headers.insert(name.to_string(), json!(values));
+            }
+            let body = json!({
+                "query": request.uri().query(),
+                "headers": headers,
+                "text": matches!(request.body(), Body::Text(_)),
+                "length": request.body().len(),
+            });
+            response
+                .header("content-type", "application/json")
+                .body(body.to_string().into())?
+        }
+    })
+}
+
+/// Each difference that was found between the local URL and a function
+/// URL: what Lambda does, checked against the local one, with a function
+/// process behind it as Lambda would run it.
+#[tokio::test]
+async fn a_local_function_url_answers_as_lambdas_does() {
+    if std::env::var_os("SPELTER_TEST_URL").is_some() {
+        let app = Stack::new("web").program(|cx| async move {
+            cx.add(Function::new("Inspect").handler(inspect).url(true));
+            Ok(())
+        });
+        app.serve("Inspect").await.unwrap();
+        return;
+    }
+    let local = std::sync::Arc::new(LocalLambda::start().await.unwrap());
+    let served = local.serve_url(0).await.unwrap();
+    let mut environment = local.env("Inspect", "test");
+    environment.extend(local.wiring(&json!({})));
+    environment.push(("SPELTER_TEST_URL".into(), "1".into()));
+    environment.push(("SPELTER_TEST_SELF_URL".into(), served.url.clone()));
+    environment.push(("AWS_REGION".into(), "us-east-1".into()));
+    environment.push(("AWS_EC2_METADATA_DISABLED".into(), "true".into()));
+    let start = move || {
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_local_function_url_answers_as_lambdas_does",
+                "--nocapture",
+            ])
+            .envs(environment.clone())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut first = start();
+    // More execution environments, as Lambda starts them.
+    let mut wanted = local.more_environments().unwrap();
+    let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let grown = started.clone();
+    let spawn = start.clone();
+    let grower = tokio::spawn(async move {
+        while wanted.recv().await.is_some() {
+            grown.lock().unwrap().push(spawn());
+        }
+    });
+    local.ready().await.unwrap();
+
+    /// What differs, what Lambda does, the path, headers and body sent,
+    /// and the check of the answer.
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        Vec<u8>,
+        fn(&Wire),
+    );
+    let mb = 1024 * 1024;
+    let cases: Vec<Case> = vec![
+        (
+            "Set-Cookie",
+            "each cookie in the response's cookies is a Set-Cookie header",
+            "/cookies",
+            vec![],
+            vec![],
+            |wire| assert_eq!(wire.all("set-cookie"), ["a=1; Path=/", "b=2"]),
+        ),
+        (
+            "repeated request header",
+            "one header, its values joined by commas",
+            "/echo",
+            vec![("x-many", "one"), ("x-many", "two")],
+            vec![],
+            |wire| assert_eq!(wire.json()["headers"]["x-many"], json!(["one,two"])),
+        ),
+        (
+            "cookies sent",
+            "a list of their own, which lambda_http joins back into Cookie",
+            "/echo",
+            vec![("cookie", "a=1; b=2")],
+            vec![],
+            |wire| assert_eq!(wire.json()["headers"]["cookie"], json!(["a=1; b=2"])),
+        ),
+        (
+            "no content type",
+            "none is added",
+            "/echo",
+            vec![],
+            b"milk".to_vec(),
+            |wire| assert!(wire.json()["headers"].get("content-type").is_none()),
+        ),
+        (
+            "text by content type",
+            "a text type arrives as text",
+            "/echo",
+            vec![("content-type", "text/plain")],
+            b"milk".to_vec(),
+            |wire| assert_eq!(wire.json()["text"], json!(true)),
+        ),
+        (
+            "binary by content type",
+            "any other type is base64, even if the bytes are UTF-8",
+            "/echo",
+            vec![("content-type", "application/x-www-form-urlencoded")],
+            b"a=1".to_vec(),
+            |wire| assert_eq!(wire.json()["text"], json!(false)),
+        ),
+        (
+            "body over 2 MB",
+            "accepted up to 6 MB of event",
+            "/echo",
+            vec![("content-type", "text/plain")],
+            vec![b'x'; 3 * mb],
+            |wire| assert_eq!(wire.json()["length"], json!(3 * 1024 * 1024)),
+        ),
+        (
+            "request over 6 MB",
+            "refused with 413 before the function runs",
+            "/echo",
+            vec![("content-type", "text/plain")],
+            vec![b'x'; 7 * mb],
+            |wire| assert_eq!(wire.status, 413),
+        ),
+        (
+            "reply over 6 MB",
+            "the invocation fails, the URL answers 502, the function lives on",
+            "/large",
+            vec![],
+            vec![],
+            |wire| assert_eq!(wire.status, 502),
+        ),
+        (
+            "a handler that calls its own URL",
+            "another execution environment answers the inner call",
+            "/self",
+            vec![],
+            vec![],
+            |wire| assert_eq!(wire.json()["length"], json!(0)),
+        ),
+    ];
+    for (what, lambda, path, headers, body, check) in cases {
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        let exchange = send(&served.url, method, path, &headers, &body);
+        let wire = tokio::select! {
+            wire = exchange => wire,
+            stopped = first.wait() => panic!("the function stopped at {what}: {stopped:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(20)) => panic!("{what}: no answer; Lambda: {lambda}"),
+        };
+        println!("{what}: {lambda}: {}", wire.status);
+        check(&wire);
+    }
+    // The oversized reply left the function serving.
+    assert_eq!(
+        send(&served.url, "GET", "/echo", &[], b"").await.status,
+        200
+    );
+    assert!(!started.lock().unwrap().is_empty(), "no second environment");
+    grower.abort();
+    first.kill().await.unwrap();
+}

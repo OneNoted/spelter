@@ -7,13 +7,18 @@ use tokio::sync::watch::Receiver;
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::Response,
 };
 
 pub(super) fn router(runtime: Receiver<Arc<LocalLambda>>) -> Router {
-    Router::new().fallback(forward).with_state(runtime)
+    Router::new()
+        .fallback(forward)
+        // Lambda's limit is on the whole event, and `LocalLambda` applies
+        // it; the router's own default would refuse bodies over 2 MB.
+        .layer(DefaultBodyLimit::disable())
+        .with_state(runtime)
 }
 
 async fn forward(
@@ -24,6 +29,7 @@ async fn forward(
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    // Every value of a repeated header, in order.
     let headers: Vec<_> = headers
         .iter()
         .filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?)))
@@ -48,6 +54,10 @@ async fn forward(
         ) {
             response = response.header(name, value);
         }
+    }
+    // Each cookie is a header of its own.
+    for cookie in result.cookies {
+        response = response.header("set-cookie", cookie);
     }
     response
         .body(Body::from(result.body))

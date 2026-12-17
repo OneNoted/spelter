@@ -80,21 +80,38 @@ async fn a_failed_initialization_wakes_waiters_and_rejects_later_calls() {
     );
 }
 
+/// A second poll is a second execution environment. It waits for an
+/// invocation of its own and never gets one that is outstanding.
 #[tokio::test]
 async fn a_second_poll_cannot_steal_an_outstanding_reply() {
     let runtime = LocalLambda::start().await.unwrap();
-    let exchange = async {
-        let first = request(&runtime, "GET", "invocation/next", "").await;
-        assert!(first.ends_with('1'), "{first}");
-        let other = request(&runtime, "GET", "invocation/next", "").await;
-        assert!(other.starts_with("HTTP/1.1 409"), "{other}");
-        let reply = answer(&runtime, &first, "42").await;
-        assert!(reply.starts_with("HTTP/1.1 202"), "{reply}");
-    };
+    let other = request(&runtime, "GET", "invocation/next", "");
+    tokio::pin!(other);
     timeout(Duration::from_secs(3), async {
-        let payload = json!(1);
-        let (reply, ()) = tokio::join!(runtime.invoke(&payload), exchange);
+        let exchange = async {
+            let first = request(&runtime, "GET", "invocation/next", "").await;
+            assert!(first.ends_with('1'), "{first}");
+            assert!(
+                timeout(Duration::from_millis(300), &mut other)
+                    .await
+                    .is_err(),
+                "a second poll got an invocation while only one was sent"
+            );
+            let reply = answer(&runtime, &first, "42").await;
+            assert!(reply.starts_with("HTTP/1.1 202"), "{reply}");
+        };
+        let first = json!(1);
+        let (reply, ()) = tokio::join!(runtime.invoke(&first), exchange);
         assert_eq!(reply.unwrap(), json!(42));
+        // The waiting environment gets the next invocation, not the first.
+        let exchange = async {
+            let next = (&mut other).await;
+            assert!(next.ends_with('2'), "{next}");
+            answer(&runtime, &next, "43").await;
+        };
+        let second = json!(2);
+        let (reply, ()) = tokio::join!(runtime.invoke(&second), exchange);
+        assert_eq!(reply.unwrap(), json!(43));
     })
     .await
     .unwrap();
