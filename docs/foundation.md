@@ -210,6 +210,97 @@ The same in every language and in the command line.
 A service needs no noun. It is a struct of capabilities with methods, and a
 trait when there is more than one way to provide it.
 
+### One shape on every host
+
+**This is the target. It was set on 2026-12-17 after a review found three
+authoring models.** Lambda is close to it. Workers and Kubernetes are not
+there yet; the table at the end says what each still does differently.
+
+A program is written the same way whatever runs it. The reference is
+Alchemy, where every runtime is an ID, props, and a constructor that binds
+what it needs and returns its handlers. In Rust that becomes five rules.
+
+**1. A resource is declared as a type, once.** The provider creates it.
+Nobody pastes in the ID of something made by hand.
+
+```rust
+spelter::declare! {
+    pub Notes: kv::Namespace = kv::Namespace::new("Notes");
+    pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
+}
+```
+
+**2. What code needs is a struct of capabilities.** Each field is one
+`impl Bindings<Host>`: the grant at deploy time, the client at run time.
+The field type names the resource, so the plan can say who may do what.
+
+```rust
+#[derive(Bindings)]
+pub struct Api {
+    notes: kv::Store<Notes>,
+    changes: queues::Send<Changes>,
+    ai: ai::Run,
+}
+```
+
+**3. A handler is a plain `async fn`.** Its first argument is the struct.
+Its second is the event. It compiles on the developer's machine as well as
+on the host, so a unit test can call it.
+
+```rust
+async fn fetch(api: &Api, request: Request) -> Result<Response> { /* ... */ }
+async fn consume(api: &Api, batch: queues::Batch<Changes>) -> Result<()> { /* ... */ }
+```
+
+**4. A thing that runs code is a resource built from handlers.** The event
+type of a handler chooses the trigger: an HTTP request gets a URL, a batch
+from a queue gets the subscription and the right to poll it, any other
+serializable input makes the function callable with typed input and output.
+Declare it as a type when something else must name it.
+
+```rust
+cx.add(Worker::new("Api").handler(fetch).handler(consume));
+cx.add(lambda::Function::new("Consume").handler(work));
+ns.add(Deployment::new("redirect").port(8080).run(serve));
+```
+
+**5. One `main`, and no `cfg`.**
+
+```rust
+fn main() -> App {
+    Stack::new("notes").program(notes::stack)
+}
+```
+
+The same program is the deployer and the code that runs. Spelter's build of
+the run-time artifact (a Lambda binary, a Worker module, a container image)
+sets `--cfg spelter_function`, which leaves the deployer out. The host
+tells the artifact which resource it is through `SPELTER_FUNCTION`, and
+`App` runs that resource's handler. A user's crate never writes
+`#[cfg(...)]`, never defines a `deploy` feature, never has a second `main`
+or a second binary, and needs no `crate-type` line or metadata table.
+
+Two consequences follow, and both are deliberate.
+
+- **The stack program also runs when the artifact starts**, to find the
+  handler. Scope methods do nothing then. Anything else in the body, such as
+  reading a file, runs again inside the host. Alchemy has the same rule and
+  calls the two times Construction and Runtime. Keep the body declarative.
+- **A declared type lives where it is added.** If a scope adds it, that
+  scope and everything under it use that one. If nothing adds it, it lives
+  at the root of the stack. Moving a function into a scope never gives it a
+  new, empty bucket.
+
+What each host still does differently, as of 2026-12-17:
+
+| | Lambda | Workers | Kubernetes |
+| --- | --- | --- | --- |
+| Resources are created by the provider | Yes | No. KV, queues, D1, R2 and indexes are pasted in by ID | Yes |
+| A field is one `impl Bindings<Host>` | Yes | No. A second model with its own derive | Yes, through four macros |
+| Handlers are plain functions | Yes, but three ways to attach one | No. A trait on the struct, behind `cfg(target_arch)` | No. A trait with consts on the struct |
+| The event type chooses the trigger | No. `http`, `events`, `rpc!` and `subscribe` | No | Not applicable |
+| One `main`, no `cfg` | Yes | No. Two `main`s and target tables | No. A `deploy` feature, two `main`s or `spelter.rs`, and `dispatch!` |
+
 ### Who owns what
 
 | Crate | Owns |
