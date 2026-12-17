@@ -3,6 +3,11 @@
 //! A program built to run as a function is compiled without this file and
 //! without the AWS control-plane clients it uses.
 
+mod components;
+mod logs;
+
+use crate::ownership::INSTANCE;
+use components::Components;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -18,19 +23,36 @@ use spelter::{
     Provider, STAGE_ENV,
 };
 
-use super::function::{Architecture, Function, FunctionAttrs, SECRETS_ENV, WIRING_ENV};
+use super::function::{
+    Architecture, Function, FunctionAttrs, FunctionProps, SECRETS_ENV, SECRETS_VERSION_ENV,
+    WIRING_ENV,
+};
 use crate::aws::{Aws, code, describe, is_missing};
 use crate::iam::{Statement, policy_document};
 
-/// The version of the secrets parameter the function was deployed with.
-const SECRETS_VERSION_ENV: &str = "SPELTER_SECRETS_VERSION";
+fn validate_env(props: &FunctionProps) -> Result<()> {
+    for name in [
+        WIRING_ENV,
+        SECRETS_ENV,
+        SECRETS_VERSION_ENV,
+        FUNCTION_ENV,
+        STAGE_ENV,
+    ] {
+        if props.env.contains_key(name) {
+            return Err(Error::invalid(format!(
+                "{name} is reserved for Lambda bindings"
+            )));
+        }
+    }
+    Ok(())
+}
 
 const TRUST_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#;
 const INLINE_POLICY: &str = "spelter-bindings";
+const URL_ACTION: &str = "lambda:InvokeFunctionUrl";
+const URL_INVOKE_ACTION: &str = "lambda:InvokeFunction";
 const URL_STATEMENT: &str = "FunctionURLAllowPublicAccess";
 const URL_INVOKE_STATEMENT: &str = "FunctionURLInvokeAllowPublicAccess";
-/// Lambda accepts at most this many bytes of zip in a create or update call.
-const MAX_DIRECT_UPLOAD: u64 = 50 * 1024 * 1024;
 
 fn logging_policy(partition: &str) -> String {
     format!("arn:{partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole")
@@ -40,18 +62,35 @@ fn secrets_parameter(function: &str) -> String {
     format!("/spelter/{function}/secrets")
 }
 
-async fn ensure_role(iam: &aws_sdk_iam::Client, name: &str, partition: &str) -> Result<String> {
-    let arn = match iam.get_role().role_name(name).send().await {
-        Ok(found) => found.role().map(|role| role.arn().to_string()),
-        Err(error) if is_missing(&error) => None,
-        Err(error) => return Err(describe(&error).context(format!("looking up role {name}"))),
-    };
+fn parameter_policy(partition: &str, region: &str, account: &str, parameter: &str) -> Statement {
+    Statement {
+        effect: crate::iam::Effect::Allow,
+        actions: vec!["ssm:GetParameter".to_owned()],
+        resources: vec![format!(
+            "arn:{partition}:ssm:{region}:{account}:parameter{parameter}"
+        )],
+    }
+}
+
+async fn ensure_role(
+    iam: &aws_sdk_iam::Client,
+    name: &str,
+    partition: &str,
+    instance: &str,
+    arn: Option<String>,
+) -> Result<String> {
     let arn = match arn {
         Some(arn) => arn,
         None => {
             let created = iam
                 .create_role()
                 .role_name(name)
+                .tags(
+                    aws_sdk_iam::types::Tag::builder()
+                        .key(INSTANCE)
+                        .value(instance)
+                        .build()?,
+                )
                 .assume_role_policy_document(TRUST_POLICY)
                 .description("Execution role of a Lambda function deployed with spelter")
                 .send()
@@ -118,38 +157,56 @@ async fn sync_secrets(
     ssm: &aws_sdk_ssm::Client,
     function: &str,
     secrets: &BTreeMap<String, serde_json::Value>,
+    instance: &str,
+    owned: bool,
 ) -> Result<Option<(String, i64)>> {
     let parameter = secrets_parameter(function);
     if secrets.is_empty() {
-        delete_secrets(ssm, function).await?;
+        if owned {
+            delete_secrets(ssm, function).await?;
+        }
         return Ok(None);
     }
     let desired = serde_json::to_string(secrets)?;
-    let live = match ssm
-        .get_parameter()
-        .name(&parameter)
-        .with_decryption(true)
-        .send()
-        .await
-    {
-        Ok(found) => found.parameter().cloned(),
-        Err(error) if is_missing(&error) => None,
-        Err(error) => {
-            return Err(describe(&error).context(format!("reading the secrets of {function}")));
-        }
+    let live = if owned {
+        let response = ssm
+            .get_parameter()
+            .name(&parameter)
+            .with_decryption(true)
+            .send()
+            .await
+            .map_err(|error| {
+                describe(&error).context(format!("reading the secrets of {function}"))
+            })?;
+        Some(
+            response
+                .parameter
+                .ok_or_else(|| Error::invalid("SSM omitted the parameter"))?,
+        )
+    } else {
+        None
     };
     if let Some(live) = &live
         && live.value() == Some(desired.as_str())
     {
         return Ok(Some((parameter, live.version())));
     }
-    let stored = ssm
+    let mut store = ssm
         .put_parameter()
         .name(&parameter)
         .description("Secrets of a Lambda function deployed with spelter")
         .value(desired)
         .r#type(ParameterType::SecureString)
-        .overwrite(true)
+        .overwrite(owned);
+    if !owned {
+        store = store.tags(
+            aws_sdk_ssm::types::Tag::builder()
+                .key(INSTANCE)
+                .value(instance)
+                .build()?,
+        );
+    }
+    let stored = store
         .send()
         .await
         .map_err(|error| describe(&error).context(format!("storing the secrets of {function}")))?;
@@ -278,14 +335,14 @@ async fn sync_url(
         .add_permission()
         .function_name(name)
         .statement_id(URL_STATEMENT)
-        .action("lambda:InvokeFunctionUrl")
+        .action(URL_ACTION)
         .principal("*")
         .function_url_auth_type(FunctionUrlAuthType::None);
     let invoke_function = lambda
         .add_permission()
         .function_name(name)
         .statement_id(URL_INVOKE_STATEMENT)
-        .action("lambda:InvokeFunction")
+        .action(URL_INVOKE_ACTION)
         .principal("*")
         .invoked_via_function_url(true);
     for permission in [invoke_url, invoke_function] {
@@ -384,6 +441,60 @@ async fn live_attrs(
 }
 
 impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
+    fn logs(
+        &self,
+        target: Observe<'_, Function<B>>,
+        query: spelter::LogQuery,
+    ) -> Result<Option<spelter::LogStream>> {
+        Ok(Some(logs::source(
+            self.clone(),
+            function_name(&target.identity),
+            query,
+        )))
+    }
+
+    fn physical_key(
+        &self,
+        identity: Identity<'_>,
+        _: &super::function::FunctionProps,
+    ) -> Result<String> {
+        Ok(function_name(&identity))
+    }
+
+    fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+        use serde_json::json;
+        let mut destination = r
+            .destination
+            .unwrap_or_default()
+            .split(':')
+            .filter(|s| !s.is_empty());
+        let partition = destination.next().unwrap_or("{partition}");
+        let account = destination.next().unwrap_or("{account}");
+        let region = destination.next().unwrap_or("{region}");
+        let mut access = json!({"managedPolicy":logging_policy(partition)});
+        if r.private_wiring {
+            let parameter = secrets_parameter(r.target.unwrap_or("{function}"));
+            access["parameter"] = json!(parameter_policy(partition, region, account, &parameter));
+        }
+        if r.props.get("url").is_some_and(|url| url != false) {
+            access["publicUrl"] = json!({"principal":"*","actions":[URL_ACTION,URL_INVOKE_ACTION],"viaFunctionUrl":true});
+        }
+        let mut d = spelter::Description {
+            access: Some(access),
+            ..Default::default()
+        };
+        if let Some(sha) = r.props["code"]["sha256"].as_str() {
+            d.artifacts.insert("zip".into(), sha.into());
+        } else {
+            d.unpinned.push("zip".into());
+        }
+        d
+    }
+
+    async fn destination(&self) -> spelter::Result<Option<String>> {
+        self.destination_id().await
+    }
+
     fn version(&self) -> u32 {
         1
     }
@@ -414,26 +525,28 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
         &self,
         request: Observe<'_, Function<B>>,
     ) -> Result<Option<Found<FunctionAttrs>>> {
-        let name = function_name(&request.identity);
-        let config = self.config().await;
-        let lambda = aws_sdk_lambda::Client::new(config);
-        let result = match lambda.get_function().function_name(&name).send().await {
-            Ok(found) => found,
-            Err(error) if is_missing(&error) => return Ok(None),
-            Err(error) => {
-                return Err(describe(&error).context(format!("looking up function {name}")));
-            }
+        let parts = Components::read(self, request.identity).await?;
+        let Some(live) = parts.function else {
+            return Ok(None);
         };
-        let live = result
-            .configuration()
-            .ok_or_else(|| Error::invalid("missing Lambda configuration"))?;
-        Ok(Some(Found::Owned(live_attrs(&lambda, live).await?)))
+        let lambda = aws_sdk_lambda::Client::new(self.config().await);
+        let attrs = live_attrs(&lambda, &live).await?;
+        if parts.role.as_deref() != Some(&attrs.role_arn) {
+            return Err(Error::conflict(
+                "the function no longer uses its managed execution role",
+            ));
+        }
+        Ok(Some(Found::Owned(attrs)))
     }
 
     /// A function's name and ARNs follow from its identity, and its code
     /// hash from its props. Its URL exists only once Lambda has made it.
     async fn plan(&self, request: Planning<'_, Function<B>>) -> Result<Forecast<Function<B>>> {
         let name = function_name(&request.identity);
+        if let Some(props) = request.props {
+            validate_env(props)?;
+            props.code.read().await?;
+        }
         let (arn, role_arn) = self.function_arns(&name).await?;
         let mut forecast = request.forecast();
         if let Some(prior) = request.prior {
@@ -474,6 +587,7 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
         let ssm = aws_sdk_ssm::Client::new(config);
         let name = function_name(&request.identity);
         let props = request.props;
+        validate_env(props)?;
 
         // The whole of bindings, for this provider: allow what was asked,
         // and hand the code what was wired. Wiring that is secret goes
@@ -498,49 +612,46 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
         env.insert(STAGE_ENV.to_string(), request.identity.stage.to_string());
 
         let artifact = &props.code;
-        if artifact.size > MAX_DIRECT_UPLOAD {
-            return Err(Error::invalid(format!(
-                "the function's zip is {} MB; Lambda accepts at most 50 MB uploaded directly",
-                artifact.size / (1024 * 1024)
-            )));
-        }
-        let zip_path = artifact.path();
-        let zip = tokio::fs::read(&zip_path).await.map_err(|error| {
-            Error::msg(format!(
-                "the built function is missing from {}: {error}",
-                zip_path.display()
-            ))
-        })?;
-
-        if spelter::Artifact::content_digest(&zip) != artifact.sha256 {
-            return Err(Error::invalid(format!(
-                "the built function at {} changed. Rebuild before deployment",
-                zip_path.display()
-            )));
-        }
+        let zip = artifact.read().await?;
 
         // The function is told the parameter's name and allowed to read
         // that parameter and no other. The version is in the environment
         // so that a changed secret starts fresh instances, which read it
         // again.
-        let parameter = sync_secrets(&ssm, &name, &secrets).await?;
+        let parts = Components::read(self, request.identity).await?;
+        if request.prior.is_some() && parts.function.is_none() {
+            return Err(Error::conflict("the function disappeared during update"));
+        }
+        let parameter = sync_secrets(
+            &ssm,
+            &name,
+            &secrets,
+            request.identity.instance,
+            parts.parameter,
+        )
+        .await?;
         if let Some((parameter, version)) = &parameter {
             env.insert(SECRETS_ENV.to_string(), parameter.clone());
             env.insert(SECRETS_VERSION_ENV.to_string(), version.to_string());
-            statements.push(Statement {
-                effect: crate::iam::Effect::Allow,
-                actions: vec!["ssm:GetParameter".to_string()],
-                resources: vec![format!(
-                    "arn:{}:ssm:{}:{}:parameter{parameter}",
-                    identity.partition, identity.region, identity.account_id
-                )],
-            });
+            statements.push(parameter_policy(
+                &identity.partition,
+                &identity.region,
+                &identity.account_id,
+                parameter,
+            ));
         }
 
         // The role and its policy come first: the function cannot be
         // created without a role, and should never run without its
         // permissions.
-        let role_arn = ensure_role(&iam, &name, &identity.partition).await?;
+        let role_arn = ensure_role(
+            &iam,
+            &name,
+            &identity.partition,
+            request.identity.instance,
+            parts.role,
+        )
+        .await?;
         sync_policy(&iam, &name, &statements).await?;
 
         let memory = props.memory.unwrap_or(256) as i32;
@@ -553,19 +664,13 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
             .set_variables(Some(env.clone()))
             .build();
 
-        let live = match lambda.get_function().function_name(&name).send().await {
-            Ok(found) => found.configuration().cloned(),
-            Err(error) if is_missing(&error) => None,
-            Err(error) => {
-                return Err(describe(&error).context(format!("looking up function {name}")));
-            }
-        };
-
+        let live = parts.function;
         let arn = match live {
             None => {
                 let created = lambda
                     .create_function()
                     .function_name(&name)
+                    .tags(INSTANCE, request.identity.instance)
                     .runtime(Runtime::Providedal2023)
                     .handler("bootstrap")
                     .role(&role_arn)
@@ -670,15 +775,23 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
         let name = &function_name(&request.identity);
         let role = name;
 
-        remove_url(&lambda, name).await?;
-        match lambda.delete_function().function_name(name).send().await {
-            Ok(_) => {}
-            Err(error) if is_missing(&error) => {}
-            Err(error) => {
-                return Err(describe(&error).context(format!("deleting function {name}")));
+        let parts = Components::read(self, request.identity).await?;
+        if parts.function.is_some() {
+            remove_url(&lambda, name).await?;
+            match lambda.delete_function().function_name(name).send().await {
+                Ok(_) => {}
+                Err(error) if is_missing(&error) => {}
+                Err(error) => {
+                    return Err(describe(&error).context(format!("deleting function {name}")));
+                }
             }
         }
-        delete_secrets(&ssm, name).await?;
+        if parts.parameter {
+            delete_secrets(&ssm, name).await?;
+        }
+        if parts.role.is_none() {
+            return Ok(());
+        }
 
         // A role can only be deleted once nothing is attached to it.
         match sync_policy(&iam, role, &[]).await {

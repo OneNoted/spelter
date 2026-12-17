@@ -26,7 +26,7 @@ pub enum Tool {
 /// function's handler and its infrastructure one program: the package in
 /// `$CARGO_MANIFEST_DIR` (set by `cargo run`), the binary named like the
 /// current executable.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Build {
     pub(crate) manifest_dir: Option<PathBuf>,
     pub(crate) bin: Option<String>,

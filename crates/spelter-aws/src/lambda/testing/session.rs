@@ -1,6 +1,7 @@
 //! One local Lambda runtime per deployed function, sharing a private Invoke endpoint.
 use std::{collections::BTreeMap, env, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 
+use crate::sqs::{Queue, QueueAttrs, Subscription, SubscriptionAttrs};
 use axum::{
     Router,
     body::Bytes,
@@ -9,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use serde::{Deserialize, Serialize};
 use spelter::{App, Deployment, LocalState};
 use tokio::{
     net::TcpListener,
@@ -17,7 +19,8 @@ use tokio::{
     time::timeout,
 };
 
-use super::{LocalLambda, http};
+use super::LocalLambda;
+mod reload;
 use crate::{
     Aws,
     lambda::{Error, Function, FunctionAttrs, compile::LOCAL_BOOTSTRAP},
@@ -159,9 +162,46 @@ async fn stopped(tasks: &mut Tasks) -> Result<(), Error> {
 /// Dropping the session stops its listeners and handlers.
 pub struct LocalStack {
     pub deployment: Deployment,
+    handlers: Handlers,
+}
+
+struct Handlers {
     functions: Vec<FunctionProcess>,
     tasks: Tasks,
     logs: Logs,
+}
+
+// The only information a freshly rebuilt development program sends back.
+// Never transfer deployment outputs, credentials or runtime environments.
+#[derive(Serialize, Deserialize)]
+struct Launch {
+    executable: PathBuf,
+    stack: String,
+    stage: String,
+    functions: BTreeMap<String, FunctionAttrs>,
+    queues: Vec<QueueAttrs>,
+    subscriptions: BTreeMap<String, SubscriptionAttrs>,
+}
+
+impl Launch {
+    fn new(app: &App, deployment: &Deployment, executable: PathBuf) -> Result<Self, Error> {
+        Ok(Self {
+            executable,
+            stack: app.name().to_owned(),
+            stage: deployment.stage.clone(),
+            functions: deployment
+                .resources_of::<Function<()>>()?
+                .into_iter()
+                .map(|(id, f)| (id.to_owned(), f))
+                .collect(),
+            queues: deployment.resources_of::<Queue>()?.into_values().collect(),
+            subscriptions: deployment
+                .resources_of::<Subscription>()?
+                .into_iter()
+                .map(|(id, s)| (id.to_owned(), s))
+                .collect(),
+        })
+    }
 }
 
 impl LocalStack {
@@ -171,19 +211,57 @@ impl LocalStack {
         stage: &str,
         executable: impl AsRef<std::path::Path>,
     ) -> Result<Self, Error> {
-        let bootstrap = env::var_os("SPELTER_DEV_BOOTSTRAP").ok_or("missing local bootstrap")?;
-        let state = LocalState::new(
-            PathBuf::from(env::var_os("SPELTER_DIR").ok_or("missing dev state directory")?)
-                .join("state"),
-        );
+        let deployment = deploy(app, stage).await?;
+        let launch = Launch::new(app, &deployment, executable.as_ref().to_owned())?;
+        let handlers = Handlers::start(launch).await?;
+        Ok(Self {
+            deployment,
+            handlers,
+        })
+    }
+
+    /// Subscribe to handler output. Slow readers get a lag error. When no
+    /// reader is listening, each line goes directly to the terminal.
+    pub fn logs(&self) -> tokio::sync::broadcast::Receiver<FunctionLog> {
+        self.handlers.logs.subscribe()
+    }
+
+    /// Access one local runtime by its logical resource ID.
+    pub fn function(&self, id: &str) -> Result<&LocalLambda, Error> {
+        self.handlers
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.runtime.as_ref())
+            .ok_or_else(|| format!("no Lambda function named {id:?} in this stack").into())
+    }
+
+    /// Wait until a local listener, event source or child exits.
+    pub async fn wait(&mut self) -> Result<(), Error> {
+        stopped(&mut self.handlers.tasks).await
+    }
+}
+
+async fn deploy(app: &App, stage: &str) -> Result<Deployment, Error> {
+    let bootstrap = env::var_os("SPELTER_DEV_BOOTSTRAP").ok_or("missing local bootstrap")?;
+    let state = LocalState::new(
+        PathBuf::from(env::var_os("SPELTER_DIR").ok_or("missing dev state directory")?)
+            .join("state"),
+    );
+    let config = crate::emulator::config().await?;
+    let provider = Aws::for_dev(config);
+    let deployment = LOCAL_BOOTSTRAP
+        .scope(bootstrap.into(), app.deploy_dev(stage, provider, &state))
+        .await?;
+    Ok(deployment)
+}
+
+impl Handlers {
+    async fn start(launch: Launch) -> Result<Self, Error> {
         let config = crate::emulator::config().await?;
-        let provider = Aws::for_dev(config.clone());
-        let deployment = LOCAL_BOOTSTRAP
-            .scope(bootstrap.into(), app.deploy_dev(stage, provider, &state))
-            .await?;
         let mut functions = Vec::new();
         let mut pool = Runtimes::new();
-        for (id, attrs) in deployment.resources_of::<Function<()>>()? {
+        for (id, attrs) in launch.functions {
             let runtime = Arc::new(
                 LocalLambda::for_function(
                     attrs.arn.clone(),
@@ -192,11 +270,7 @@ impl LocalStack {
                 .await?,
             );
             pool.insert(attrs.arn.clone(), runtime.clone());
-            functions.push(FunctionProcess {
-                id: id.to_owned(),
-                attrs,
-                runtime,
-            });
+            functions.push(FunctionProcess { id, attrs, runtime });
         }
         if functions.is_empty() {
             return Err("this stack has no Lambda functions".into());
@@ -212,7 +286,7 @@ impl LocalStack {
         let client = aws_sdk_lambda::Client::new(&config);
         for function in &functions {
             let child = function
-                .start(executable.as_ref(), &client, &endpoint, stage)
+                .start(&launch.executable, &client, &endpoint, &launch.stage)
                 .await?;
             tasks.spawn(supervise(function.id.clone(), child, logs.clone()));
         }
@@ -224,35 +298,14 @@ impl LocalStack {
             }
         }
         let sqs = aws_sdk_sqs::Client::new(&config);
-        for source in super::queue::sources(&deployment, &pool)? {
+        for source in super::queue::sources(launch.queues, launch.subscriptions, &pool)? {
             tasks.spawn(source.run(sqs.clone()));
         }
         Ok(Self {
-            deployment,
             functions,
             tasks,
             logs,
         })
-    }
-
-    /// Subscribe to handler output. Slow readers get a lag error. When no
-    /// reader is listening, each line goes directly to the terminal.
-    pub fn logs(&self) -> tokio::sync::broadcast::Receiver<FunctionLog> {
-        self.logs.subscribe()
-    }
-
-    /// Access one local runtime by its logical resource ID.
-    pub fn function(&self, id: &str) -> Result<&LocalLambda, Error> {
-        self.functions
-            .iter()
-            .find(|f| f.id == id)
-            .map(|f| f.runtime.as_ref())
-            .ok_or_else(|| format!("no Lambda function named {id:?} in this stack").into())
-    }
-
-    /// Wait until a local listener, event source or child exits.
-    pub async fn wait(&mut self) -> Result<(), Error> {
-        stopped(&mut self.tasks).await
     }
 }
 
@@ -262,33 +315,12 @@ pub(crate) async fn serve_stack(
     stage: &str,
     port: u16,
 ) -> Result<(), Error> {
-    let mut session = LocalStack::start(app, stage, env::current_exe()?).await?;
-    let functions = &mut session.functions;
-    if let Some(id) = selected {
-        let i = functions
-            .iter()
-            .position(|f| f.id == id)
-            .ok_or_else(|| format!("no Lambda function named {id:?} in this stack"))?;
-        functions.swap(0, i);
+    let deployment = deploy(app, stage).await?;
+    let launch = Launch::new(app, &deployment, env::current_exe()?)?;
+    if let Some(path) = env::var_os("SPELTER_DEV_LAUNCH") {
+        let file = std::fs::File::create_new(path)?;
+        serde_json::to_writer(file, &launch)?;
+        return Ok(());
     }
-    let mut urls = Vec::new();
-    for f in functions.iter() {
-        if f.attrs.url.is_some() || selected == Some(f.id.as_str()) {
-            let port = if urls.is_empty() { port } else { 0 };
-            let url = listen(&mut session.tasks, port, http::router(f.runtime.clone())).await?;
-            urls.push((&f.id, url));
-        } else {
-            println!("{} ready (stage {stage})", f.id);
-        }
-    }
-    if let (Some(path), Some((_, url))) = (env::var_os("SPELTER_DEV_READY_FILE"), urls.first()) {
-        let path = PathBuf::from(path);
-        let temp = path.with_extension("tmp");
-        std::fs::write(&temp, url)?;
-        std::fs::rename(temp, path)?;
-    }
-    for (id, url) in urls {
-        println!("{id} ready at {url} (stage {stage})");
-    }
-    session.wait().await
+    reload::serve(launch, selected, port).await
 }

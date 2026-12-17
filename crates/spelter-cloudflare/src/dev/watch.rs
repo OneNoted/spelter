@@ -1,105 +1,15 @@
 //! Rebuild both sides of the binding contract. A new native stack prepares
 //! the local configs and exits. Wrangler keeps serving during compilation.
-use std::collections::BTreeSet;
+use super::{local_dir, local_server, state};
+use crate::{WorkerBuild, worker_config};
+use spelter::{CargoWorkspace, Error, Result, Row, StateArchive, StateStore};
 use std::env;
-use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::io::{Seek, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
-
-use notify::{Event, EventKind, RecursiveMode, Watcher};
-use serde::Deserialize;
-use spelter::{Error, Result};
+use tempfile::NamedTempFile;
+use tokio::process::Child;
 use tokio::process::Command;
-
-use super::{local_dir, local_server};
-use crate::WorkerBuild;
-
-#[derive(Deserialize)]
-struct Workspace {
-    packages: Vec<Package>,
-}
-
-#[derive(Deserialize)]
-struct Package {
-    manifest_path: PathBuf,
-    targets: Vec<Target>,
-}
-
-#[derive(Deserialize)]
-struct Target {
-    kind: Vec<String>,
-    name: String,
-    #[serde(rename = "required-features", default)]
-    features: Vec<String>,
-}
-
-impl Workspace {
-    fn load() -> Result<Self> {
-        let output = WorkerBuild::rust()
-            .tool("cargo")
-            .args(["metadata", "--locked", "--no-deps", "--format-version=1"])
-            .output()?;
-        if !output.status.success() {
-            return Err(Error::invalid("could not find the Cargo sources to watch"));
-        }
-        Ok(serde_json::from_slice(&output.stdout)?)
-    }
-
-    fn command(&self) -> Result<std::process::Command> {
-        let build = WorkerBuild::rust();
-        if let Some(launcher) = env::var_os("SPELTER_CARGO_LAUNCHER") {
-            return Ok(build.tool(launcher));
-        }
-        // Direct 'cargo run' has no launcher. Only re-enter a unique Cargo
-        // binary with this name and its declared required features.
-        let executable = env::current_exe()?;
-        let binary = executable.file_stem();
-        let mut matches = self.packages.iter().flat_map(|package| {
-            package.targets.iter().filter_map(move |target| {
-                (target.kind.iter().any(|k| k == "bin") && Some(OsStr::new(&target.name)) == binary)
-                    .then_some((package, target))
-            })
-        });
-        let (Some((package, target)), None) = (matches.next(), matches.next()) else {
-            return Err(Error::invalid(
-                "cannot identify this stack's Cargo target. Run cargo spelter dev",
-            ));
-        };
-        let mut cargo = build.tool("cargo");
-        cargo
-            .args(["run", "--quiet", "--locked", "--manifest-path"])
-            .arg(&package.manifest_path)
-            .arg("--bin")
-            .arg(&target.name);
-        for feature in &target.features {
-            cargo.arg("--features").arg(feature);
-        }
-        cargo.arg("--");
-        Ok(cargo)
-    }
-
-    fn watch(&self, watcher: &mut impl Watcher) -> Result<()> {
-        // Watch parent directories for atomic saves of root spelter.rs.
-        let roots: BTreeSet<_> = self
-            .packages
-            .iter()
-            .filter_map(|p| p.manifest_path.parent())
-            .collect();
-        for root in roots {
-            watcher
-                .watch(root, RecursiveMode::NonRecursive)
-                .map_err(|error| Error::msg(error.to_string()))?;
-            let src = root.join("src");
-            if src.is_dir() {
-                watcher
-                    .watch(&src, RecursiveMode::Recursive)
-                    .map_err(|error| Error::msg(error.to_string()))?;
-            }
-        }
-        Ok(())
-    }
-}
 
 async fn prepare(command: &mut Command) -> Result<Vec<String>> {
     let output = command
@@ -120,25 +30,119 @@ async fn prepare(command: &mut Command) -> Result<Vec<String>> {
     Ok(configs)
 }
 
-// A config contains the immutable module path, all bindings and settings.
-// A Wrangler file watcher can lose track of atomically replaced configs.
-// Compare the ordered contents to the ones we actually started, even after
-// a rejected edit or a return to a previously used bundle.
-fn snapshot(configs: &[String]) -> Result<Vec<Vec<u8>>> {
-    configs
-        .iter()
-        .map(|file| Ok(std::fs::read(file)?))
-        .collect()
+// The parent directory is the physical Worker name. Preserve it across the
+// persistent stage and the private copy used to build a live session.
+fn worker_name(path: &Path) -> Option<&std::ffi::OsStr> {
+    path.parent().and_then(Path::file_name)
+}
+
+fn config_at(root: &Path, config: &str) -> Result<PathBuf> {
+    let name = worker_name(Path::new(config))
+        .ok_or_else(|| Error::invalid("missing Worker name in local configuration path"))?;
+    let path = worker_config(root, name);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    Ok(path)
+}
+
+// Keep reloads from publishing temporary module paths into a prepared stage.
+// Seed the session with the existing identities so local bindings, including
+// KV and D1, still refer to the same data after the first edit.
+async fn fork_stage(stack: &str, stage: &str, configs: &[String], root: &Path) -> Result<()> {
+    let source = state(&local_dir());
+    let destination = state(root);
+    let lock = source.lock(stack, stage).await?;
+    lock.run(async {
+        let archive = StateArchive {
+            rows: Row::index(source.list(stack, stage).await?)?,
+            outputs: source.outputs(stack, stage).await?,
+            ..StateArchive::empty(stack, stage)
+        };
+        for config in configs {
+            std::fs::copy(config, config_at(root, config)?)?;
+        }
+        let lock = destination.lock(stack, stage).await?;
+        lock.run(destination.restore(&archive)).await
+    })
+    .await
+}
+
+// The provider atomically replaces its configs, which can detach Wrangler's
+// watcher. Give each dev session stable files next to the originals so local
+// storage persists and Wrangler only sees fully validated builds.
+struct Session {
+    files: Vec<NamedTempFile>,
+    server: Child,
+}
+
+impl Session {
+    fn start(configs: &[String], port: u16, home: &Path) -> Result<Self> {
+        let root = std::path::absolute(local_dir())?;
+        let files = configs
+            .iter()
+            .map(|config| {
+                let path = config_at(&root, config)?;
+                let mut file = tempfile::Builder::new()
+                    .prefix("dev-")
+                    .suffix(".json")
+                    .tempfile_in(path.parent().unwrap())?;
+                file.write_all(&std::fs::read(config)?)?;
+                Ok(file)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let paths: Vec<_> = files
+            .iter()
+            .map(|file| file.path().to_string_lossy().into_owned())
+            .collect();
+        let server = local_server(&paths, port, home).spawn()?;
+        Ok(Self { files, server })
+    }
+
+    fn same_workers(&self, configs: &[String]) -> bool {
+        self.files
+            .iter()
+            .map(|f| worker_name(f.path()))
+            .eq(configs.iter().map(|p| worker_name(Path::new(p))))
+    }
+
+    fn reload(&mut self, configs: &[String]) -> Result<()> {
+        let updates = configs
+            .iter()
+            .map(std::fs::read)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for (file, mut bytes) in self.files.iter_mut().zip(updates).rev() {
+            let previous = std::fs::read(file.path())?;
+            if previous.trim_ascii_end() == bytes.trim_ascii_end() {
+                continue;
+            }
+            // Pad a shorter JSON document so the watcher never reads a
+            // truncated file or the tail of the previous configuration.
+            bytes.resize(bytes.len().max(previous.len()), b' ');
+            file.rewind()?;
+            file.write_all(&bytes)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn serve(
     configs: Vec<String>,
+    stack: &str,
     stage: &str,
     function: Option<String>,
     port: u16,
 ) -> Result<()> {
-    let workspace = Workspace::load()?;
-    let mut build = Command::from(workspace.command()?);
+    let tools = WorkerBuild::rust();
+    let workspace = CargoWorkspace::discover(tools.tool("cargo")).await?;
+    // Keep every revision Wrangler could still be reading until the listener
+    // stops. A session owns only its own reloads, never a saved release.
+    let cache = workspace.target_directory().join("spelter/workers");
+    std::fs::create_dir_all(&cache)?;
+    let reloads = tempfile::Builder::new()
+        .prefix("reload-")
+        .tempdir_in(cache)?;
+    let root = reloads.path().join("local");
+    fork_stage(stack, stage, &configs, &root).await?;
+    let mut build = Command::from(workspace.command(|name| tools.tool(name))?);
     build
         .args([
             "dev",
@@ -149,39 +153,28 @@ pub(super) async fn serve(
             "--prepare",
         ])
         .args(function)
-        .env("SPELTER_DIR", std::path::absolute(local_dir())?)
+        .env(super::RELOAD_DIR, reloads.path())
+        .env("SPELTER_DIR", root)
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     for key in [
         "CARGO_PROFILE_DEV_DEBUG",
         "CARGO_INCREMENTAL",
-        "CARGO_TARGET_DIR",
-        "CARGO_BUILD_BUILD_DIR",
+        "SPELTER_AI_FIXTURES",
     ] {
         if let Some(value) = env::var_os(key) {
             build.env(key, value);
         }
     }
 
-    let (tx, mut edits) = tokio::sync::mpsc::channel(1);
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-            Ok(event)
-                if matches!(
-                    event.kind,
-                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                ) && event
-                    .paths
-                    .iter()
-                    .any(|p| p.extension().is_some_and(|ext| ext == "rs")) =>
-            {
-                let _ = tx.try_send(());
-            }
-            Err(error) => eprintln!("cannot watch Worker sources: {error}"),
-            _ => {}
-        })
-        .map_err(|error| Error::msg(error.to_string()))?;
-    workspace.watch(&mut watcher)?;
+    let mut edits = match env::var_os("SPELTER_AI_FIXTURES") {
+        Some(file) => workspace.changes_with_files([file.into()])?,
+        None => workspace.changes_with_files(
+            workspace
+                .package_roots()
+                .map(|dir| dir.join("ai.fixtures.json")),
+        )?,
+    };
     let home = tempfile::tempdir()?;
     let port = if port == 0 {
         std::net::TcpListener::bind(("127.0.0.1", 0))?
@@ -190,15 +183,12 @@ pub(super) async fn serve(
     } else {
         port
     };
-    let mut running = snapshot(&configs)?;
-    let mut server = local_server(&configs, port, home.path()).spawn()?;
+    let mut session = Session::start(&configs, port, home.path())?;
     let run = async {
         loop {
             tokio::select! {
-                result = server.wait() => return super::status(result?),
-                Some(()) = edits.recv() => {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    let _ = edits.try_recv();
+                result = session.server.wait() => return super::status(result?),
+                Some(()) = edits.changed() => {
                     eprintln!("Rebuilding local Workers…");
                     let next = match prepare(&mut build).await {
                         Ok(next) => next,
@@ -207,19 +197,21 @@ pub(super) async fn serve(
                             continue;
                         }
                     };
-                    let updated = snapshot(&next)?;
-                    if updated != running {
-                        super::stop(&mut server).await?;
-                        server = local_server(&next, port, home.path()).spawn()?;
-                        running = updated;
+                    if session.same_workers(&next) {
+                        session.reload(&next)?;
+                    } else {
+                        // Wrangler takes the ordered set of Workers at startup.
+                        super::stop(&mut session.server).await?;
+                        session = Session::start(&next, port, home.path())?;
                     }
                 }
             }
         }
     };
-    tokio::select! {
-        result = run => return result,
-        signal = super::shutdown() => signal?,
-    }
-    super::stop(&mut server).await
+    let result = tokio::select! {
+        result = run => result,
+        signal = spelter::shutdown_signal() => signal,
+    };
+    super::stop(&mut session.server).await?;
+    result
 }

@@ -64,11 +64,12 @@ fn modules(sources: Vec<&'static Source>) -> Output<BTreeMap<String, Artifact>> 
             let mut builds = tokio::task::JoinSet::new();
             for source in sources {
                 builds.spawn_blocking(move || {
+                    let contract = Contract::parse(source.contract)?;
                     let bundle = WorkerBuild::rust()
                         .cwd(source.directory)
-                        .local()
+                        .local(&contract)
                         .modules()?;
-                    Contract::read(&bundle)?.check(&Contract::parse(source.contract)?)?;
+                    Contract::read(&bundle)?.check(&contract)?;
                     Ok::<_, Error>((source.name.to_owned(), bundle))
                 });
             }
@@ -90,10 +91,17 @@ fn declare(
     let contract = Contract::parse(source.contract)?;
     let mut kv = Vec::new();
     let mut queues = Vec::new();
+    let mut databases = Vec::new();
+    let mut buckets = Vec::new();
+    let mut producers = Vec::new();
     let mut services = BTreeMap::new();
     for field in &contract.fields {
         match field.kind.as_str() {
+            "Ai" | "AiSearch" | "Vectorize" => {} // The dev entry point supplies these locally.
             "Kv" => kv.push(field.name.clone()),
+            "D1" => databases.push(field.name.clone()),
+            "Bucket" => buckets.push(field.name.clone()),
+            "Queue" => producers.push(field.name.clone()),
             "QueueConsumer" => queues.push(field.name.clone()),
             "Service" => {
                 let (_, api) = source
@@ -121,6 +129,9 @@ fn declare(
         builds.map(move |mut builds| builds.remove(source.name).expect("one bundle per Worker"));
     let worker = Worker::new(source.name, modules, "2026-10-01")
         .kv(kv)
+        .databases(databases)
+        .buckets(buckets)
+        .producers(producers)
         .queues(queues)
         .services(services);
     Ok(cx.add(worker).config.clone())

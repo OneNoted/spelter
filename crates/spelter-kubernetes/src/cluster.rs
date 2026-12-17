@@ -1,0 +1,231 @@
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+
+use kube::{
+    Api, Client, Config,
+    api::{ApiResource, DynamicObject},
+    config::{KubeConfigOptions, Kubeconfig},
+    core::GroupVersionKind,
+    discovery::{Scope, pinned_kind},
+};
+use spelter::{Error, Result, ResultExt, bail};
+use tokio::sync::{OnceCell, RwLock};
+
+use crate::{kind::Kind, object::Manifest};
+
+spelter::contribute!(spelter::AuthProvider {
+    name: "kubernetes",
+    environment: &["KUBECONFIG", "SPELTER_KUBE_CONTEXT", "SPELTER_PROFILE"],
+    setup: "Check --profile or SPELTER_KUBE_CONTEXT in your kubeconfig and permission to create SelfSubjectReviews.",
+    status: || Box::pin(async { Kubernetes::default().identity().await }),
+    profiles: Some(|| Ok(spelter::AuthProfiles {
+        selected: spelter::profile_for("SPELTER_KUBE_CONTEXT"),
+        names: Kubeconfig::read()?
+            .contexts
+            .into_iter()
+            .map(|context| context.name)
+            .collect(),
+    })),
+    login: None,
+});
+
+type Discovery = BTreeMap<(String, String), (ApiResource, bool)>;
+
+pub(crate) struct Session {
+    pub destination: String,
+    pub(crate) client: Client,
+    discovery: RwLock<Discovery>,
+}
+
+/// A lazy client. Anonymous selections of the current context are intentionally
+/// unsupported. A context name is a selector, not the identity of the cluster.
+#[derive(Clone)]
+pub struct Kubernetes {
+    context: Option<String>,
+    path: Option<PathBuf>,
+    session: Arc<OnceCell<Session>>,
+    pub(crate) timeout: Duration,
+    pub(crate) dev_kind: Option<Kind>,
+}
+
+impl Default for Kubernetes {
+    fn default() -> Self {
+        Self {
+            context: None,
+            path: None,
+            session: Arc::default(),
+            timeout: Duration::from_secs(180),
+            dev_kind: None,
+        }
+    }
+}
+
+impl Kubernetes {
+    /// Select a context from the standard kubeconfig search path.
+    pub fn context(name: impl Into<String>) -> Self {
+        Self {
+            context: Some(name.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Use just this file, regardless of KUBECONFIG or the current context.
+    pub fn from_kubeconfig(path: impl Into<PathBuf>, context: impl Into<String>) -> Self {
+        Self {
+            path: Some(path.into()),
+            ..Self::context(context)
+        }
+    }
+
+    /// Bound rollout and deletion waits. The default is three minutes.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub(crate) fn selected(&self) -> Result<String> {
+        self.context.clone()
+            .or_else(|| spelter::profile_for("SPELTER_KUBE_CONTEXT"))
+            .filter(|context| !context.trim().is_empty())
+            .ok_or_else(|| Error::invalid("select a Kubernetes context with SPELTER_KUBE_CONTEXT, --profile or Kubernetes::context"))
+    }
+
+    /// Ask the API server which principal it authenticated and report the
+    /// same endpoint and trust roots pinned by saved plans. The review
+    /// object is virtual. Kubernetes does not store it.
+    pub async fn identity(&self) -> Result<spelter::AuthIdentity> {
+        use k8s_openapi::api::authentication::v1::SelfSubjectReview;
+        let session = self.session().await?;
+        let reviews = Api::<SelfSubjectReview>::all(session.client.clone());
+        let reply = reviews
+            .create(&Default::default(), &Default::default())
+            .await?;
+        let principal = reply
+            .status
+            .and_then(|status| status.user_info)
+            .and_then(|user| user.username)
+            .filter(|name| !name.is_empty() && name != "system:anonymous")
+            .ok_or_else(|| Error::invalid("the API server did not verify a user"))?;
+        Ok(spelter::AuthIdentity {
+            principal,
+            destination: Some(session.destination.clone()),
+        })
+    }
+
+    pub(crate) async fn session(&self) -> Result<&Session> {
+        self.session
+            .get_or_try_init(|| async {
+                let context = self.selected()?;
+                let config = match &self.path {
+                    Some(path) => Kubeconfig::read_from(path)?,
+                    None => Kubeconfig::read()?,
+                };
+                let options = KubeConfigOptions {
+                    context: Some(context.clone()),
+                    ..Default::default()
+                };
+                let config = Config::from_custom_kubeconfig(config, &options)
+                    .await
+                    .with_context(|| format!("opening Kubernetes context {context}"))?;
+                let destination = Self::endpoint(&config)?;
+                Ok(Session {
+                    destination,
+                    client: Client::try_from(config)?,
+                    discovery: RwLock::default(),
+                })
+            })
+            .await
+    }
+
+    fn endpoint(config: &Config) -> Result<String> {
+        if config.accept_invalid_certs || config.cluster_url.scheme_str() != Some("https") {
+            bail!("Kubernetes requires a verified HTTPS endpoint");
+        }
+        // Pin the API endpoint and trust roots. Do not copy credentials,
+        // kubeconfig paths or URL query parameters to plans or state.
+        let origin = config
+            .cluster_url
+            .authority()
+            .ok_or_else(|| Error::invalid("missing Kubernetes API host"))?;
+        if origin.as_str().contains('@') || config.cluster_url.query().is_some() {
+            bail!("Kubernetes endpoint cannot contain credentials or query parameters");
+        }
+        let fingerprint = crate::sha(&serde_json::to_vec(&(
+            &config.root_cert,
+            &config.tls_server_name,
+        ))?);
+        let destination = format!(
+            "kubernetes://{}{}#{}",
+            origin,
+            config.cluster_url.path().trim_end_matches('/'),
+            fingerprint
+        );
+        Ok(destination)
+    }
+
+    /// Verify that the runtime about to receive an archive serves the same
+    /// cluster as the kubeconfig client, even if a context was renamed.
+    pub(crate) async fn kind_cluster(&self) -> Result<(Kind, String)> {
+        let context = self.selected()?;
+        let name = context.strip_prefix("kind-").filter(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c==b'-'))
+            .ok_or_else(|| Error::invalid("Rust images outside kind need a registry. Set SPELTER_KUBE_REPOSITORY or use RustImage::repository"))?;
+        let kind = self.kind()?;
+        let result = kind
+            .command()
+            .args(["get", "kubeconfig", "--name", name])
+            .output()
+            .await
+            .context("getting local kind configuration")?;
+        if !result.status.success() {
+            bail!("kind could not locate cluster {name}");
+        }
+        let file = Kubeconfig::from_yaml(std::str::from_utf8(&result.stdout)?)?;
+        let config = Config::from_custom_kubeconfig(file, &KubeConfigOptions::default()).await?;
+        if Self::endpoint(&config)? != self.session().await?.destination {
+            bail!(
+                "kind cluster {name} and Kubernetes context {context} identify different destinations"
+            );
+        }
+        Ok((kind, name.into()))
+    }
+
+    pub(crate) async fn api(&self, manifest: &Manifest) -> Result<Api<DynamicObject>> {
+        let session = self.session().await?;
+        let key = (manifest.version().to_owned(), manifest.kind().to_owned());
+        let cached = session.discovery.read().await.get(&key).cloned();
+        let (resource, namespaced) = if let Some(api) = cached {
+            api
+        } else {
+            let (group, version) = manifest.group_version();
+            let gvk = GroupVersionKind::gvk(group, version, manifest.kind());
+            let (resource, capabilities) =
+                pinned_kind(&session.client, &gvk).await.with_context(|| {
+                    format!("discovering {} {}", manifest.version(), manifest.kind())
+                })?;
+            let entry = (resource, capabilities.scope == Scope::Namespaced);
+            session.discovery.write().await.insert(key, entry.clone());
+            entry
+        };
+        match (manifest.namespace(), namespaced) {
+            (Some(ns), true) => Ok(Api::namespaced_with(session.client.clone(), ns, &resource)),
+            (None, false) => Ok(Api::all_with(session.client.clone(), &resource)),
+            (None, true) => bail!("{} needs an explicit namespace", manifest.key()),
+            (Some(_), false) => bail!("{} is cluster scoped", manifest.key()),
+        }
+    }
+}
+
+impl Kubernetes {
+    pub(crate) async fn definition_present(&self, props: &crate::ObjectProps) -> Result<bool> {
+        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+        let Some(name) = &props.definition else {
+            return Ok(true);
+        };
+        let api = Api::<CustomResourceDefinition>::all(self.session().await?.client.clone());
+        Ok(api.get_opt(name).await?.is_some())
+    }
+    pub(crate) async fn namespace_exists(&self, name: &str) -> Result<bool> {
+        let api =
+            Api::<k8s_openapi::api::core::v1::Namespace>::all(self.session().await?.client.clone());
+        Ok(api.get_opt(name).await?.is_some())
+    }
+}

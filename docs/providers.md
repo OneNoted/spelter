@@ -1,0 +1,368 @@
+# Write a provider
+
+A provider is a Rust crate. It can manage an API that Spelter has never
+heard of. The application adds a Cargo dependency and imports the resource
+types. [Kubernetes](../crates/spelter-kubernetes/Cargo.toml) uses this same
+public SDK.
+
+## Start with a working crate
+
+Install the [launcher](../README.md#try-it) from this checkout. From a
+directory where you keep projects, run
+
+```sh
+cargo spelter new provider linear
+cd spelter-linear
+cargo spelter test-provider
+cargo run --example site -- plan
+```
+
+The launcher creates a standalone crate with an in-memory service, a
+Cargo integration test and [a small consumer](../crates/cargo-spelter/templates/site.rs).
+The example configures the client as `sandbox` and requests one project.
+To use the provider from another app, add it with
+`cargo add --path ../spelter-linear` in that app and import
+`spelter_linear::{Client, Project}`. This fixture uses in-memory state, so
+each invocation starts empty. The name is yours to choose. The example makes
+no calls to Linear. Replace the client and the lifecycle operations
+together. Keep the fixture independent so that it checks what actually
+exists, even if the provider returns incorrect attributes.
+
+Both project templates prepare a `Cargo.lock` from the launcher's dependency
+versions. If Cargo rejects the project, the destination stays empty. In CI,
+use `cargo spelter test-provider --locked` to require the checked-in lockfile.
+
+The command uses the SDK checkout it was built from when available.
+`--sdk /path/to/spelter` selects another checkout. `--sdk bundled` copies
+the four SDK crates into `vendor/` for an independent build. **Use one
+source of the SDK throughout an application.** Two different filesystem
+paths to the same Rust trait produce incompatible types. Before sharing a
+crate, replace machine-specific paths in its manifest with your team's
+shared dependency source.
+
+## Define the contract
+
+See the [complete generated provider](../crates/cargo-spelter/templates/provider.rs).
+The declaration for the example above is
+
+```rust
+use spelter::prelude::*;
+
+#[spelter::resource("Linear.Project", attrs = ProjectAttrs, provider = Client)]
+pub struct Project {
+    #[prop(required, immutable)]
+    pub slug: String,
+    pub title: String,
+    pub token: Option<Secret>,
+}
+
+#[spelter::attrs]
+pub struct ProjectAttrs {
+    pub title: String,
+    pub owner: String,
+}
+
+spelter::manages!(Client: Project);
+```
+
+The author writes `Project::new("Site", "site").title("Website")`.
+The macro supplies a typed builder, serializable public `ProjectProps`,
+separate `ProjectSecrets` and typed output fields on the returned handle.
+Changing the slug requests replacement. The secret is absent from the
+props that planning, observation and deletion receive.
+
+Implement [`Provider<Project>`](../crates/spelter/src/provider.rs) on the
+client. Treat every operation as repeatable after a process died without
+saving the reply.
+
+| Method | Contract |
+| --- | --- |
+| `destination` | Return a stable public account, region or cluster identity. Return `None` only when the physical key already identifies the destination. |
+| `physical_key` | Return the exact address used by every operation. Apply the same naming and normalization rules. Use a public value. Saved plans require a concrete key beyond the default instance ID. |
+| `describe` | Project access and artifact digests without I/O. Support symbolic inputs. `Description::bindings_only()` explicitly reports no additional grants. The default is unreported and fails permission policy checks. |
+| `observe` | Locate the object using identity and props, even without attributes. Distinguish missing, owned and unowned. Use an immutable service ID or ownership marker. |
+| `plan` | Validate without durable writes. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. |
+| `apply` | Recheck the target and ownership, including on retries. Use service preconditions or atomic creation. Read private input only through `request.secrets` or private wiring. Return the confirmed attributes. |
+| `delete` | Use the recorded address and guard against another owner's replacement. An already missing object is a successful deletion. |
+| `list` | Enumerate visible objects across all pages when supported. |
+
+`Error::not_ready` requests a retry. Return a conflict for a failed
+ownership check. Only `request.adopting` authorizes taking ownership of
+an unowned object. Verify its immutable identity before transfer. When
+`request.prior` is present, a missing object requires a new plan.
+Respect `request.protected` for destructive updates.
+When replacement needs the same name, return `Forecast::replace_delete_first()`.
+Spelter checks ownership using the instance being removed, including on
+retry. The subsequent create gets its own instance. Never equate matching
+names with matching generations.
+
+### Observe objects that produce a credential
+
+By default, `observation()` returns `Observation::OnChange`. Spelter
+observes before changes, on drift checks and during a forced review.
+Choose `Observation::Always` to check every ordinary plan too. A mandatory
+read of the recorded object can run concurrently with builds for the new
+declaration. Use the previous generation’s props and public attributes.
+Choose `Observation::StateOnly` only when the entire resource lives in state,
+such as a locally generated password with no service object.
+
+For a service that returns an initial password once, declare the result
+as an ordinary attribute struct.
+
+```rust
+#[spelter::attrs]
+pub struct Issued {
+    pub id: String,
+    pub password: spelter::Secret,
+}
+```
+
+Return `Issued` from `apply`. The macro also generates `PublicIssued`
+with just `id`. Use it in `Found<PublicIssued>` for `observe` and in
+`list`. The same public view appears in `Planning::prior`, `Apply::attrs`
+and `Delete::attrs`. An in-place update receives the authenticated
+password through `Apply::prior`. A type with no private fields keeps its
+original shape in every method.
+
+For generated private attributes, `recreate_missing()` defaults to false.
+Spelter checks for loss even on an unchanged plan. Recover the object or
+rotate the credential explicitly. State-only drift repair cannot issue
+new credentials. See the [provider tests](../crates/spelter/tests/encrypted.rs)
+and [state key setup](stacks.md#secrets).
+
+The [Files provider](../examples/files/src/main.rs) demonstrates paths,
+forecasts and atomic writes. The [Kubernetes implementation](../crates/spelter-kubernetes/src/object.rs)
+shows service-side dry runs, UID checks, conflict handling and readiness.
+
+## Share a build across declarations
+
+Use `Output::compute` for a single calculation and pass the output to
+each consumer. When separate modules declare the same work, use
+`Output::shared(request)`. The request implements
+[`spelter::Computation`](../crates/spelter/src/value.rs) and derives
+`PartialEq` and `Eq`. Include every option that affects the result.
+For example, the [Lambda package](../crates/spelter-aws/src/lambda/compile.rs)
+compares the build tool as well as the package, binary and architecture.
+
+The first consumer starts the calculation. Equal requests of the same
+Rust type share the result, even if they arrive concurrently. A later plan
+in the same process starts fresh. Graph inspection does no work. Keep
+these outputs public. A closed document contains the result, so pin
+artifacts by digest and verify the bytes at apply time.
+
+## Select clients without serializing credentials
+
+Build clients lazily. Read provider credentials using the service's SDK
+or a provider-owned source. Keep them out of resource properties, state,
+error messages, command arguments and `destination`. A client's account
+identity and the token used to reach it have different lifetimes.
+
+For two contexts of the same provider, register both on the stack. Give
+the resources different logical scopes as well.
+
+```rust
+use spelter::{App, Stack};
+use spelter_kubernetes::{Kubernetes, Namespace};
+
+fn main() -> App {
+    Stack::new("settings")
+        .provide_as("east", Kubernetes::context("east-context"))
+        .provide_as("west", Kubernetes::context("west-context"))
+        .program(|cx| async move {
+            for region in ["east", "west"] {
+                let site = cx.scope(region).with_provider::<Kubernetes>(region);
+                let ns = Namespace::existing(&site, "shared");
+                ns.config_map("settings", [("region", region)])?;
+            }
+            Ok(())
+        })
+}
+```
+
+`.provider("west")` selects a client on one declaration. `provide_local_as`
+registers a local implementation of a named client for `--local`.
+`provide` and `provide_local` configure the corresponding defaults.
+A misspelled name fails before deployment. An alias cannot make two
+declarations own one physical object. When `destination` is `None` the
+engine treats the key as fully qualified, including across local and
+remote aliases. Separate emulators with overlapping names must supply
+distinct stable destinations. Keep old configurations available
+until replacements and cleanup finish. Changing a client's actual
+destination under the same name is a conflict. For a move, give the new
+client a new name and review the replacement.
+
+`spelter::profile()` reads the explicit CLI selection or `SPELTER_PROFILE`.
+Use `spelter::profile_for("SERVICE_PROFILE")` to insert a service-specific
+variable between those two. The provider decides how a name maps to a
+configuration. Register an `AuthProvider` with
+[`contribute!`](../crates/spelter/src/contributions.rs) to support
+`cargo spelter auth status NAME`. Supply setup guidance and the names of
+environment variables. The check should call the service with the default
+client and return an `AuthIdentity` containing only a public principal
+and optional destination. The CLI discards errors from this callback and
+prints the setup guidance. Avoid logging credentials from the callback
+itself. See the [Kubernetes check](../crates/spelter-kubernetes/src/cluster.rs).
+
+Use `profiles: None` and `login: None` unless your provider supports
+those commands. `profiles` returns local names and an optional selector
+without running credential helpers. `login` runs only on `auth login`.
+Pass the requested scopes to the native client. Keep credentials with
+that client. Errors from the login callback are public.
+
+To support `logs`, implement the optional
+[`Provider::logs`](../crates/spelter/src/provider.rs) method. Return
+`Ok(None)` for unsupported resource types. Return a lazy `LogStream`
+for supported types. The engine checks ownership and destination for
+all selected sources before it polls the first stream. Include a timestamp
+and a plain message in each `LogLine`. An optional source identifies the
+container, request, or stream. Respect the cutoff and return the newest
+entries for a bounded history query. The engine merges histories and
+applies the final limit. The [log tests](../crates/spelter/tests/logs.rs)
+show how to exercise this contract without contacting a service.
+
+Register a `Contribution` with the same macro for optional
+`provider NAME COMMAND` actions, state stores and local dev sessions.
+Only the selected command or store opens its client. CLI results are
+public JSON. `cargo spelter providers` lists linked types and extensions.
+`cargo spelter list TYPE --provider NAME` selects a configured client.
+
+## Update a provider written against the earlier SDK
+
+- Add `profiles` and `login` to any `AuthProvider` literals. Set both to
+  `None` to keep a status-only provider.
+- If you construct `spelter::Options` with every field, initialize `include`
+  and `exclude` to empty vectors for a full deployment. At the engine
+  level, use `selection: None` for the full document. Both options types
+  support `..Default::default()`.
+- Code that matches `spelter_worker::Binding` exhaustively needs cases for
+  `Ai`, `AiSearch` and `Vectorize`. Check the [access each one grants](workers-ai.md)
+  before forwarding the binding.
+- For public-only attribute structs, `#[spelter::attrs]` sets
+  `Attrs::Public` to the original struct. If you implement `Attrs` by
+  hand, supply this associated type yourself. For private fields use the
+  [public view](#observe-objects-that-produce-a-credential) in `observe`
+  and `list`. Choose `Observation::StateOnly` for a local generator.
+- Implement `physical_key` and `describe` before saving approvals and
+  using a permission policy. Add `destination` if a client can select a
+  different account, region or cluster at the same address.
+- Keep the original client configuration during a move. The recorded
+  generation owns its address through retries. A planned takeover must
+  reach `Apply::adopting` before a provider can transfer ownership.
+- At the lower-level engine interface, a provider selection is now
+  `ProviderConfig`. The serialized `local` flag remains valid without a
+  configuration name. `PlanRequest::inputs` uses `Veil` for fingerprints
+  and unknowns. Return a redacted `Hidden` from `Program::secret`.
+  Applications using `SecretSource` continue to return `Secret<String>`.
+
+Run the fixture against a disposable service first. For an existing
+deployment, review the target, ownership marker and removal list before
+accepting a change. The [AWS upgrade notes](aws.md#what-gets-deployed) cover the
+additional Lambda and bucket requirements.
+
+## Evolve state
+
+Keep serialized properties compatible or increment `version()` and migrate
+the old shape. For a property previously called `display_name`, add these
+methods to the provider implementation.
+
+```rust
+fn version(&self) -> u32 { 1 }
+
+fn upgrade(&self, mut record: spelter::Upgrade<'_>) -> spelter::Result<()> {
+    if record.from == 0 {
+        record.rename("display_name", "title")?;
+    }
+    Ok(())
+}
+```
+
+`rename` moves the sealed property and adjusts dependency pointers, refusing
+to overwrite a value. Upgrades run on the planning snapshot, including
+records awaiting cleanup. They must be deterministic and perform no service
+calls. Application of the change persists the upgraded row. Use `aliases`
+for previous resource type names and serde defaults for additive attribute
+changes. See the [upgrade and configuration tests](../crates/spelter/tests/providers.rs).
+
+## Add a typed client
+
+Implement [`Bindings<H>`](../crates/spelter/src/binding.rs) for a capability.
+`grant` describes its resources, exact allowed operations and wiring.
+`connect` receives resolved wiring in the runtime. Put a readable verb in
+`may` and the real permission in `allow`. Review uses the latter.
+
+The derive also builds a recursive `BindingContract`. At startup, Spelter
+checks for missing or unexpected fields in derived groups and tuples
+before opening any clients. A manual group can implement its own check.
+Hosts can compare `Bindings::CONTRACT` with a compiled artifact as the
+[Kubernetes dispatcher](../crates/spelter-kubernetes/src/process.rs) does.
+Use only public metadata in the contract.
+
+If your provider compiles an application binary, discover the
+[`CargoWorkspace`](../crates/spelter/src/workspace.rs) in the application
+directory and call `workspace.runtime_build(&mut command)` before passing
+target-specific flags. It selects the runtime configuration and isolates
+Cargo's outputs and build records together. Use the executable path Cargo
+reports or resolve it under `workspace.target_directory()`. A digest of
+the wrong project's cached executable would pin the wrong program.
+
+If a client can be built from existing bindings, derive `Bindings` on the
+inputs and implement `Connector::open(self)`. A field of type
+`Connected<Inputs>` then holds the ready client. [Links' Postgres login](../examples/links/src/database.rs)
+connects this way. For a new host, `Given::of` collects fields,
+`static_grants` reads literal grants and `target` attaches a dependency
+to a field. For Workers see [custom adapters](cloudflare.md).
+
+## Prove the lifecycle against a fixture
+
+[`check_provider`](../crates/spelter/src/testing.rs) uses the real engine.
+Implement [`ProviderFixture`](../crates/cargo-spelter/templates/conformance.rs)
+for a disposable account, namespace or in-memory service. It must start
+empty. The suite deliberately edits and deletes objects.
+
+- Supply three revisions of one ID for create, update and replacement.
+- Check every live object after each revision and verify the previous name
+  disappeared. For secret properties, pass `spelter::testing::Canary`
+  as a named source. Check for `SECRET_CANARY` inside the fixture without
+  printing the value.
+- Create a foreign object, verify that ownership is respected and remove it.
+  Make an independent edit to exercise drift and repair. Implement
+  `remove` to simulate loss of a confirmed object. The suite expects an
+  explicit create when recovery is safe and a refusal otherwise.
+- The harness checks the service before and after planning, interrupts
+  confirmation after writes, retries through fresh apps, checks
+  protection, repeats deploy and destroy and scans the
+  serialized plan and state for the canary.
+
+The generated test then runs `check_approvals` on the same empty service.
+It saves and reloads a plan for each revision and for teardown. A fresh
+host applies the plan without the original declaration, loses a confirmation
+and retries. The suite validates the receipts, checks that the next retry
+has no writes and checks the live service. It requires a stable physical
+key, a permission report and inputs that can be resolved in a closed plan.
+
+Use the optional `ProviderFixture::consumer` hook to check a forecast.
+The generated suite creates a second project whose title comes from the
+first, then updates and replaces the first. Spelter compares the value
+predicted by `.know(...)` with the one that would reach the second
+project. An incorrect prediction fails before the dependent write.
+The fixture tears down the pair even when that check fails.
+
+See the same tests against [real Kubernetes ConfigMaps](../crates/spelter-kubernetes/tests/cluster.rs)
+and [emulated SQS queues](../examples/jobs/tests/queue.rs). The fixture
+checks resources through the service client, independent of provider
+observations.
+
+For a service-backed test, pass variables by name. These variables are
+forwarded only to the compiled test executable. The launcher limits the
+build environment. Native build scripts and tests can still open files
+and make network requests, so use trusted dependencies and isolated
+credentials.
+
+```sh
+cargo spelter test-provider --env TEST_PROFILE --env TEST_ENDPOINT -- --nocapture
+```
+
+Filtered or ignored suites with no passing test fail the command.
+The [scaffold regression](../crates/cargo-spelter/tests/provider.rs) also
+checks that dropping a secret, leaking an object or predicting the wrong
+title fails the generated suite.

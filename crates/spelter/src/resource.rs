@@ -43,7 +43,9 @@ pub struct Declaration {
     pub(crate) former: Vec<String>,
     pub(crate) lookup: bool,
     pub(crate) local: Option<bool>,
+    pub(crate) provider: Option<String>,
     pub(crate) props: BTreeMap<String, Pending>,
+    given: Given,
 }
 
 impl Declaration {
@@ -53,6 +55,12 @@ impl Declaration {
             id: id.into(),
             ..Self::default()
         }
+    }
+
+    /// Attach bindings when a host expands into several ordinary resources.
+    /// The default implementation of [`Resource::given`] supplies these grants.
+    pub fn bind(&mut self, given: Given) {
+        self.given = given;
     }
 
     /// Set one prop.
@@ -133,7 +141,7 @@ pub trait Resource: Sized + 'static {
     /// have anything to say; they answer with [`Given::of`].
     fn given(&self, cx: &Scope) -> Result<Given> {
         let _ = cx;
-        Ok(Given::default())
+        Ok(self.declaration().given.clone())
     }
 
     /// Run as this resource inside the deployed process. Only resources
@@ -152,6 +160,12 @@ pub trait ResourceExt: Resource {
     /// The ID: the name of the resource within its scope.
     fn id(&self) -> &str {
         &self.declaration().id
+    }
+
+    /// Select a configuration registered with `Stack::provide_as`.
+    fn provider(mut self, name: impl Into<String>) -> Self {
+        self.declaration_mut().provider = Some(name.into());
+        self
     }
 
     /// Deploy this resource through the local provider registered on the stack.
@@ -232,6 +246,10 @@ impl<R: Resource> ResourceExt for R {}
 pub trait Attrs: Serialize + DeserializeOwned + Clone + Send + Sync + 'static {
     /// The same fields as the attributes, each an [`Output`].
     type Outputs: Send + Sync + 'static;
+
+    /// The public fields a provider can inspect without recovering generated
+    /// credentials. This is Self unless the struct contains Secret fields.
+    type Public: Serialize + DeserializeOwned + Clone + Send + Sync + 'static;
 
     /// Top-level attributes. Omitted forecasts stay unknown until apply.
     const FIELDS: &'static [&'static str] = &[];

@@ -49,6 +49,86 @@ async fn one_computation_feeds_all_consumers_and_is_fresh_on_each_run() {
 }
 
 #[tokio::test]
+async fn equal_build_requests_share_one_result_per_evaluation() {
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    #[derive(PartialEq, Eq)]
+    struct Build(u32);
+    impl spelter::Computation for Build {
+        type Output = u32;
+        async fn run(&self) -> Result<u32> {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(self.0)
+        }
+    }
+
+    let (cloud, state) = setup();
+    let app = app(&cloud, &state, |cx| async move {
+        for (id, version) in [("A", 3), ("B", 3), ("A", 3), ("C", 4)] {
+            cx.add(
+                Widget::new(id)
+                    .name(id.to_lowercase())
+                    .size(Output::shared(Build(version))),
+            );
+        }
+        Ok(())
+    });
+    let opts = options();
+    app.graph(&opts).await.unwrap();
+    assert_eq!(RUNS.load(Ordering::SeqCst), 0);
+    app.closed_document(&opts).await.unwrap();
+    assert_eq!(RUNS.load(Ordering::SeqCst), 2);
+    app.deploy(&opts).await.unwrap();
+    assert_eq!(RUNS.load(Ordering::SeqCst), 4);
+    for (name, size) in [("a", 3), ("b", 3), ("c", 4)] {
+        assert_eq!(cloud.get(name).unwrap().size, size);
+    }
+    assert!(app.plan(&opts).await.unwrap().is_noop());
+    assert_eq!(RUNS.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn mandatory_observation_overlaps_a_build_and_is_fresh_each_plan() {
+    let (cloud, state) = setup();
+    cloud.0.lock().unwrap().observation = spelter::Observation::Always;
+    app(&cloud, &state, |cx| async move {
+        cx.add(Widget::new("Site").name("site").size(1));
+        Ok(())
+    })
+    .deploy(&options())
+    .await
+    .unwrap();
+    let service = cloud.clone();
+    let build = spelter::Output::compute(move || {
+        let service = service.clone();
+        async move {
+            // Yield once so a concurrent read can complete. A sequential
+            // planner would still be waiting for this build to return.
+            tokio::task::yield_now().await;
+            assert_eq!(service.0.lock().unwrap().observations, ["site"]);
+            Ok(2_u32)
+        }
+    });
+    let revised = app(&cloud, &state, move |cx| {
+        let build = build.clone();
+        async move {
+            cx.add(Widget::new("Site").name("site").size(build));
+            Ok(())
+        }
+    });
+
+    cloud.0.lock().unwrap().observations.clear();
+    let plan = revised.plan(&options()).await.unwrap();
+    assert_eq!(plan.change("Site").unwrap().action, Action::Update);
+    assert_eq!(cloud.0.lock().unwrap().observations, ["site"]);
+    cloud.0.lock().unwrap().observations.clear();
+    cloud.insert_foreign("site");
+    let err = revised.plan(&options()).await.unwrap_err();
+    assert!(err.to_string().contains("owned by another party"), "{err}");
+    assert_eq!(cloud.get("site").unwrap().label, "made by hand");
+}
+
+#[tokio::test]
 async fn first_deploy_creates_and_returns_outputs() {
     let (cloud, state) = setup();
     let app = app(&cloud, &state, |cx| async move {
@@ -474,12 +554,13 @@ async fn an_existing_foreign_resource_is_refused_while_planning_unless_adopted()
     };
     assert_eq!(
         app.plan(&adopt).await.unwrap().to_string(),
-        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n    target \"legacy-widget\"\n    + name: \"legacy-widget\"\n    + size: 9\n"
+        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n    target \"legacy-widget\"\n    + name: \"legacy-widget\"\n    + size: 9\n    provider permissions unreported\n"
     );
     app.deploy(&adopt).await.unwrap();
     let adopted = cloud.get("legacy-widget").unwrap();
     assert_eq!(adopted.size, 9);
-    assert_eq!(adopted.owner.as_deref(), Some("test"));
+    let row = app.resources(&adopt).await.unwrap().pop().unwrap();
+    assert_eq!(adopted.owner, Some(row.current.instance));
 }
 
 spelter::secret! {
@@ -552,6 +633,31 @@ async fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
 }
 
 #[tokio::test]
+async fn reader_errors_show_only_public_guidance() {
+    struct Custom;
+    impl spelter::SecretSource for Custom {
+        const NAME: &'static str = "SPELTER_TEST_CUSTOM_TOKEN";
+        const HELP: Option<&'static str> = Some("Check the sandbox connection");
+        fn read() -> Result<Secret<String>> {
+            Err(spelter::Error::invalid("synthetic-secret-error-canary"))
+        }
+    }
+    let (cloud, state) = setup();
+    let app = app(&cloud, &state, |cx| async move {
+        cx.add(Widget::new("Fine"));
+        cx.add(Widget::new("Main").token(Custom));
+        Ok(())
+    });
+    let error = app.deploy(&options()).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "could not read secret SPELTER_TEST_CUSTOM_TOKEN. Check the sandbox connection"
+    );
+    assert!(!format!("{error:?}").contains("synthetic-secret-error-canary"));
+    assert!(cloud.names().is_empty());
+}
+
+#[tokio::test]
 async fn named_secrets_resolve_before_any_provider_write() {
     const KEY: &str = "SPELTER_TEST_WIDGET_TOKEN";
     let Ok(scenario) = std::env::var("SPELTER_TEST_SECRET_CASE") else {
@@ -583,7 +689,7 @@ async fn named_secrets_resolve_before_any_provider_write() {
         let error = app.deploy(&options()).await.unwrap_err().to_string();
         assert_eq!(
             error,
-            "the secret SPELTER_TEST_WIDGET_TOKEN is not set; export it or add it to .env"
+            "could not read secret SPELTER_TEST_WIDGET_TOKEN. Export it or add it to .env"
         );
         assert!(cloud.names().is_empty(), "nothing was created");
         return;
@@ -705,7 +811,9 @@ async fn the_plan_reads_like_the_documentation() {
     let name = plan.change("Main").unwrap().target.as_ref().unwrap();
     assert_eq!(
         plan.to_string(),
-        format!("Plan: 1 to create\n\n+ Main (Test.Widget)\n    target {name:?}\n    + size: 3\n")
+        format!(
+            "Plan: 1 to create\n\n+ Main (Test.Widget)\n    target {name:?}\n    + size: 3\n    provider permissions unreported\n"
+        )
     );
     app.deploy(&options()).await.unwrap();
     let plan = app.plan(&options()).await.unwrap();
@@ -884,4 +992,36 @@ async fn rename_history_resolves_relative_and_absolute_scopes() {
     after.deploy(&options()).await.unwrap();
     assert_eq!(cloud.names(), names);
     assert!(after.plan(&options()).await.unwrap().is_noop());
+}
+
+#[tokio::test]
+async fn confirmed_targets_cannot_be_overwritten_or_deleted_after_an_ownership_change() -> Result<()>
+{
+    for removing in [true, false] {
+        let cloud = Cloud::default();
+        let state = MemoryState::new();
+        app(&cloud, &state, |cx| async move {
+            cx.add(Widget::new("Kept").name("storage"));
+            Ok(())
+        })
+        .deploy(&options())
+        .await?;
+        cloud.clear_log();
+        cloud.insert_foreign("storage");
+        let app = app(&cloud, &state, |cx| async move {
+            cx.add(Widget::new("Kept").name("storage").size(8_u32));
+            Ok(())
+        });
+        let before = app.resources(&options()).await?;
+        let result = if removing {
+            app.destroy(&options()).await
+        } else {
+            app.deploy(&options()).await
+        };
+        assert!(result.is_err(), "provider calls: {:?}", cloud.log());
+        assert!(cloud.log().is_empty());
+        assert_eq!(cloud.get("storage").unwrap().label, "made by hand");
+        assert_eq!(app.resources(&options()).await?, before);
+    }
+    Ok(())
 }

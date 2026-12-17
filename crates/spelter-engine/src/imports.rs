@@ -11,13 +11,10 @@ use spelter_core::{
 pub(crate) type Imports = BTreeMap<External, Value>;
 
 fn collect(expr: &Expr, refs: &mut BTreeSet<External>) {
-    expr.leaves(&mut |hole| match hole {
-        Hole::External(reference) => {
+    expr.visit_sources(|source, _, _| {
+        if let Hole::External(reference) = source {
             refs.insert(reference.clone());
         }
-        Hole::Concat(parts) => parts.iter().for_each(|p| collect(p, refs)),
-        Hole::Call(call) => call.args.iter().for_each(|arg| collect(arg, refs)),
-        Hole::Secret(_) | Hole::Ref(_) => {}
     });
 }
 

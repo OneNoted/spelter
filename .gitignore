@@ -1,6 +1,7 @@
-/target
+target/
 .spelter/
 .audit/
 .env
 
 .wrangler/
+__pycache__/

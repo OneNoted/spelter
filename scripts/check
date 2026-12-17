@@ -3,32 +3,51 @@
 import argparse
 import os
 import re
-from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+from pathlib import Path
+
+from local_services import handle_cancellation, run_suite
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(*command, env=None):
     print("+", *command, flush=True)
-    subprocess.run(command, cwd=ROOT, env=env, check=True)
+    run_suite(command, cwd=ROOT, env=env)
 
 
 def core():
+    if os.name == "posix":
+        run("python3", "scripts/test_cancellation.py")
     run("cargo", "fmt", "--all", "--", "--check")
+    run("rustfmt", "--edition", "2024", "--check",
+        *sorted((ROOT / "crates/cargo-spelter/templates").glob("*.rs")),
+        *sorted((ROOT / "crates/spelter-worker/tests/fixtures").glob("*.rs")))
     run("cargo", "clippy", "--locked", "--workspace", "--all-features", "--all-targets", "--", "-D", "warnings")
+    run("cargo", "doc", "--locked", "--no-deps", "--workspace", "--all-features",
+        env=dict(os.environ, RUSTDOCFLAGS="-Dwarnings"))
+    run("cargo", "doc", "--locked", "--no-deps", "-p", "spelter-kubernetes", "--no-default-features",
+        env=dict(os.environ, RUSTDOCFLAGS="-Dwarnings"))
+    run("cargo", "test", "--locked", "-p", "spelter-kubernetes", "--no-default-features")
     run("cargo", "test", "--locked", "--workspace", "--all-features")
+    if os.name == "posix":
+        run("cargo", "build", "--locked", "--all-features", "-p", "notes", "-p", "triage",
+            "-p", "links", "--bin", "notes", "--bin", "triage", "--bin", "spelter")
+        run("python3", "scripts/test_auth.py")
     runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function")
-    for package in ("notes", "jobs"):
+    for package in ("notes", "jobs", "links"):
         run("cargo", "check", "--locked", "-p", package, "--bin", package, env=runtime)
+        target = ["--target", "x86_64-unknown-linux-musl"] if package == "links" else []
         tree = subprocess.check_output(
-            ["cargo", "tree", "--locked", "-p", package, "--edges", "normal", "--prefix", "none"],
+            ["cargo", "tree", "--locked", "-p", package, "--edges", "normal", "--prefix", "none", *target],
             cwd=ROOT, env=runtime, text=True,
         )
         crates = {line.split()[0] for line in tree.splitlines() if line}
-        unexpected = crates & {"aws-sdk-iam", "spelter-engine"}
+        unexpected = crates & {"aws-sdk-cloudwatchlogs", "aws-sdk-iam", "spelter-cli", "spelter-engine", "notify", "kube", "k8s-openapi"}
+        if package == "links":
+            unexpected |= crates & {"object", "aws-lc-sys"}
         if unexpected:
             raise SystemExit(f"{package} includes deploy dependencies {sorted(unexpected)}")
         if ("aws-sdk-lambda" in crates) != (package == "jobs"):
@@ -56,46 +75,72 @@ def postgres():
 def aws():
     run("scripts/aws-local", "--test")
     run("scripts/aws-local", "--stage", "preview_42", "--check")
+    run("cargo", "build", "--locked", "-p", "cargo-spelter")
+    run("python3", "scripts/test_aws_reload.py",
+        env=dict(os.environ, PATH=str(ROOT / "target/debug") + os.pathsep + os.environ["PATH"]))
 
 
 def packages():
+    cli = subprocess.run(["aws", "--version"], capture_output=True, text=True)
+    if cli.returncode or not cli.stdout.startswith("aws-cli/2."):
+        raise SystemExit("Lambda package checks require AWS CLI v2. Put it first on PATH and check aws --version.")
     run("scripts/aws-local", "--", "scripts/verify-aws", "--emulator")
 
 
-def proof():
-    root = ROOT / "crates/spelter-cloudflare/proof"
+def check_lean(crate, module, expected):
+    root = ROOT / "crates" / crate / "proof"
     with tempfile.TemporaryDirectory(prefix="spelter-lean-") as directory:
         env = dict(os.environ, LEAN_PATH=directory, ELAN_TOOLCHAIN=(root / "lean-toolchain").read_text().strip())
-        run("lean", "-R", root, "-o", Path(directory) / "Worker.olean", root / "Worker.lean", env=env)
-        checks = subprocess.run(["lean", root / "Checks.lean"], env=env, text=True, stdout=subprocess.PIPE)
+        run("lean", "-R", root, "-o", Path(directory) / f"{module}.olean", root / f"{module}.lean", env=env)
+        checks = subprocess.run(["lean", root / "Checks.lean"], check=False, env=env, text=True, stdout=subprocess.PIPE)
         print(checks.stdout, end="", flush=True)
         checks.check_returncode()
         reports = re.findall(r"'Spelter\.(\w+)' depends on axioms: \[(.*?)\]", checks.stdout)
-        expected = {
-            "exactBindings", "confinedWrites", "unchangedDomain", "noSideEffects",
-            "updateAuthorized", "unchangedIsReadOnly", "uploadMatchesPlan",
-        }
         actual = {name for name, _ in reports}
         if actual != expected:
             raise SystemExit(f"Lean reports missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}")
         for name, axioms in reports:
             if set(axioms.split(", ")) - {"propext", "Quot.sound"}:
                 raise SystemExit(f"Unexpected axiom in {name}")
+
+
+def proof():
+    check_lean("spelter-engine", "Approval", {
+        "exactAuthorization", "authorized", "composition", "noPermissionExpansion", "exactCompletion",
+        "noReplay", "resumedAuthorization",
+        "exactCoverage", "exactPolicy", "authorizedSecret", "authorizedBinding",
+    })
+    check_lean("spelter-cloudflare", "Worker", {
+        "exactBindings", "confinedWrites", "unchangedDomain", "noSideEffects",
+        "updateAuthorized", "unchangedIsReadOnly", "uploadMatchesPlan",
+    })
+    run("cargo", "test", "--locked", "-p", "spelter", "--test", "approval", "--", "--include-ignored")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
         "remote::website::", "--", "--ignored")
 
 
+def kubernetes():
+    run("python3", "-u", "scripts/test_kubernetes.py")
+
+
 def edge():
+    run("workerd", "--version")
     run("python3", "scripts/test_verify_worker.py")
-    run("cargo", "check", "--locked", "-p", "spelter-worker", "--target", "wasm32-unknown-unknown", "--tests")
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
+        "remote::tests::ai_upload_matches_wrangler_dry_run", "--", "--ignored", "--exact")
+    run("cargo", "clippy", "--locked", "-p", "spelter-worker", "--target", "wasm32-unknown-unknown",
+        "--tests", "--", "-D", "warnings")
     run("npm", "--prefix", "state-worker", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
     run("npm", "--prefix", "state-worker", "test")
     run("scripts/edge-local", "--test")
     run("python3", "scripts/test_worker_reload.py")
+    run("cargo", "build", "--locked", "-p", "cargo-spelter")
+    run("python3", "scripts/test_worker_ai.py")
 
 
 if __name__ == "__main__":
-    suites = {"core": core, "postgres": postgres, "aws": aws, "edge": edge, "proof": proof, "lambda": packages}
+    handle_cancellation()
+    suites = {"core": core, "postgres": postgres, "aws": aws, "edge": edge, "proof": proof, "lambda": packages, "kubernetes": kubernetes}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="?", choices=[*suites, "all"], default="all")
     args = parser.parse_args()
@@ -104,6 +149,6 @@ if __name__ == "__main__":
             if args.suite in ("all", name):
                 check()
     except subprocess.CalledProcessError as error:
-        raise SystemExit(error.returncode)
+        raise SystemExit(error.returncode) from None
     except FileNotFoundError as error:
-        raise SystemExit(f"Missing executable: {error.filename}")
+        raise SystemExit(f"Missing executable: {error.filename}") from None

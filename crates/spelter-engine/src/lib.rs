@@ -5,11 +5,12 @@
 //! and a way to call the [`Program`] back. It says what a deploy will do
 //! ([`Engine::plan`]) and does it ([`Engine::deploy`]).
 //!
-//! The engine knows nothing about Rust types, clouds or capabilities.
-//! Everything it is told is data, so the same engine serves a program in
-//! any language.
+//! The engine works with typed data and provider interfaces. A native
+//! declaration may supply callbacks. A [`SavedPlan`] requires a closed
+//! document and pins the authorized operations. The checker verifies
+//! records supplied by the trusted host and providers.
 //!
-//! What it promises:
+//! ## Lifecycle guarantees
 //!
 //! - **A plan is what the deploy does.** A value that only exists after the
 //!   deploy is shown as such, and a resource that depends on one is planned
@@ -28,25 +29,37 @@ mod encrypted;
 mod engine;
 mod graph;
 mod imports;
+mod inspection;
+mod logs;
+pub use logs::LogEntry;
 mod plan;
 mod provider;
 mod rename;
 mod resolve;
 mod runtime;
 mod seal;
+mod selection;
 
 pub use drift::{Drift, DriftReport};
+pub use engine::approval::{AuthorizedEffect, Receipt, SavedPlan};
 pub use engine::{
     Amendment, ApproveAll, ApprovePlanned, Approver, Deployment, Engine, Event, Options, Reporter,
     Silent, wording,
 };
-pub use plan::{Action, Change, GrantChange, GrantKind, Paint, Plan, PropChange};
+pub use inspection::{
+    AccessChange, AccessReport, Explanation, Graph, GraphEdge, GraphNode, ImportUse, Permission,
+    Permissions, PolicyVerdict, PolicyViolation, SourceLocation, Sources,
+};
+pub use plan::{
+    Action, Change, Disposition, GrantChange, GrantKind, Paint, Plan, PropChange, Removal,
+};
 pub use provider::{NoProgram, Providers};
 pub use runtime::Runtime;
 pub use seal::{SECRET, UNKNOWN};
+pub use selection::Selection;
 pub use spelter_core::{
     Apply, Delete, Difference, Effect, Generation, Identity, LocalState, Lock, MemoryState,
     NameOptions, Observe, Observed, Opaque, Partial, PlanRequest, Planned, Prior, Program,
-    Provider, Retired, Row, Seal, Sealed, StateStore, Status, Step, Transition, physical_name,
-    step,
+    Provider, Retired, Row, Seal, Sealed, StateStore, Status, Step, Transition, Veil,
+    physical_name, step,
 };

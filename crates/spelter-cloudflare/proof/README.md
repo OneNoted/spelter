@@ -44,7 +44,7 @@ or missing checker stops the deployment. A plan amendment requires a new run.
 | `exactBindings` | The handler identities agree. Each required name occurs once, with its declared public kind. No unrequested variables or resource bindings occur. |
 | `confinedWrites` | An approved plan belongs to the expected production stack. It contains at most one resource write, an update of the specified Worker. |
 | `unchangedDomain` | The approved plan has exactly one custom domain. Its hostname is the expected hostname and its action is a no-op. |
-| `noSideEffects` | Every approved row, including a no-op, has no rename, conditional action, leftover cleanup or grant change. |
+| `noSideEffects` | Every approved row, including a no-op, has no rename, conditional action, pending cleanup, removal, change to protection or retention, or grant change. |
 | `updateAuthorized` | An update decision requires exactly one such write. Changes are confined to the bundle, assets, public variables, CPU or subrequest limits and compatibility date. |
 | `unchangedIsReadOnly` | An unchanged decision requires an approved plan with zero resource writes. |
 | `uploadMatchesPlan` | A permitted operation targets the one approved Worker, has the release digest and exactly the required public variables, and finds an active version with preview and workers.dev URLs disabled. |

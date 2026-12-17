@@ -6,8 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[package.metadata.spelter]
+bin = "files"
+
 [dependencies]
 spelter.workspace = true
+tempfile = "3"
 spelter-postgres = { path = "../../crates/spelter-postgres", optional = true }
 
 [features]

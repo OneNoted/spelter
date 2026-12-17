@@ -1,0 +1,637 @@
+//! Execute the locked plan, persisting intent and confirmations around each operation.
+
+use super::{
+    Approver, Claims, Deployment, Engine, Event, Planned, approval, interrupted, known_inputs,
+    naming_id, walk,
+};
+use crate::graph::{Graph, Reservations};
+use crate::plan::{Action, Change, Decided, Plan};
+use crate::resolve::{Attrs, Resolver};
+use crate::seal::{known, seal, settled};
+use futures::future::LocalBoxFuture;
+use serde_json::Value;
+use spelter_core::{
+    Apply, Data, Document, Error, Generation, Identity, Inputs, Observe, Provider, Resource,
+    Result, ResultExt, Row, Sealed, Transition, Tree, step,
+};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+mod cleanup;
+mod resource;
+
+/// The approved decisions that constrain a cycle when its external inputs arrive.
+struct CyclePlan<'a> {
+    document: &'a Document,
+    changes: &'a [Change],
+    decisions: &'a [Decided],
+    reserved: &'a Reservations,
+}
+
+/// The rows of a stage while a deploy works on them.
+struct Rows<'a> {
+    guard: Option<&'a approval::Guard<'a>>,
+    engine: &'a Engine<'a>,
+    stack: &'a str,
+    stage: &'a str,
+    rows: RefCell<BTreeMap<String, Row>>,
+    claims: RefCell<Claims>,
+    links: BTreeMap<String, Vec<spelter_core::InputLink>>,
+    secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
+}
+
+impl Rows<'_> {
+    /// The only dispatch path for provider writes. Re-project the call on every
+    /// retry, including its destination, physical key and sealed permissions.
+    async fn dispatch(
+        &self,
+        provider: &dyn Provider,
+        resource: &Resource,
+        action: Action,
+        delete_first: bool,
+        inputs: &Inputs<spelter_core::Seal>,
+        request: Apply<'_>,
+    ) -> Result<Data> {
+        // A target can disappear between the locked preflight and its
+        // individual write, including while another resource is in flight.
+        if action == Action::Update
+            && let Some(previous) = request.prior
+            && provider.observation() != spelter_core::Observation::StateOnly
+        {
+            let current = provider
+                .observe(Observe {
+                    identity: request.identity,
+                    props: &previous.inputs.props,
+                    attrs: Some(previous.attrs),
+                })
+                .await?;
+            if !current.is_some_and(|object| object.owned) {
+                return Err(Error::conflict(
+                    "the update lost its target or ownership. Plan again",
+                ));
+            }
+        }
+        let Some(guard) = self.guard else {
+            return provider.apply(request).await;
+        };
+        let (effect, _) = approval::AuthorizedEffect::write(
+            provider,
+            provider.destination().await?,
+            request.identity,
+            resource,
+            action,
+            inputs,
+            delete_first,
+        )?;
+        guard.check(&effect)?;
+        let result = provider.apply(request).await?;
+        guard.record(effect);
+        Ok(result)
+    }
+
+    fn get(&self, id: &str) -> Option<Row> {
+        self.rows.borrow().get(id).cloned()
+    }
+
+    /// Take one step in a resource's lifecycle and save the result. The
+    /// caller does what the step stands for only after this returns.
+    async fn record(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
+        let applied = matches!(transition, Transition::Confirm { .. });
+        let confirmed = matches!(
+            transition,
+            Transition::Record { .. } | Transition::Confirm { .. }
+        );
+        let mut next = step(self.rows.borrow().get(id), transition)?;
+        if confirmed && let Some(row) = &mut next {
+            row.links = self.links[id].clone();
+            row.current.secret_inputs = self.secret_inputs[id].clone();
+            row.current.destination = self
+                .claims
+                .borrow()
+                .destination(&row.kind, &row.current.provider);
+            if applied && row.kind != spelter_core::ACTION {
+                let provider = self.engine.provider_of(row, &row.current.provider)?;
+                let identity = crate::drift::identity(self.stack, self.stage, row);
+                row.current.access =
+                    crate::inspection::confirmed(provider, identity, &row.current)?;
+            }
+        }
+        if let Some(row) = &mut next
+            && !row.current.provider.local
+            && row.current.provider.name.is_none()
+            && self.engine.providers.contains(&row.kind)
+        {
+            row.default_provider = self.engine.providers.is_default(&row.kind);
+        }
+        if let (Some(guard), Some(row)) = (self.guard, &mut next) {
+            guard.checkpoint(row)?;
+        }
+        match &next {
+            Some(row) => self
+                .engine
+                .state
+                .put(self.stack, self.stage, row)
+                .await
+                .with_context(|| format!("saving the state of {id}"))?,
+            None => self
+                .engine
+                .state
+                .remove(self.stack, self.stage, id)
+                .await
+                .with_context(|| format!("removing {id} from state"))?,
+        }
+        let mut rows = self.rows.borrow_mut();
+        match &next {
+            Some(row) => {
+                rows.insert(id.to_string(), row.clone());
+            }
+            None => {
+                rows.remove(id);
+            }
+        }
+        Ok(next)
+    }
+}
+
+/// A resource that must leave the cloud: one that is no longer declared,
+/// or the replaced generations of one that is.
+struct Doomed {
+    row: Row,
+    /// True for a resource that is no longer declared.
+    orphan: bool,
+    upstream: BTreeSet<String>,
+}
+
+impl Engine<'_> {
+    /// Reservations and ordinary execution must persist the same intent.
+    /// In particular, recreating a missing object keeps its name and drops
+    /// its stale identity attributes before the service can return a new UID.
+    fn creation(
+        &self,
+        resource: &Resource,
+        previous: Option<&Row>,
+        generation: Generation,
+        delete_first: bool,
+    ) -> Transition {
+        let retain = resource.retain;
+        let protect = resource.protect;
+        match previous {
+            None => Transition::Create {
+                id: resource.id.clone(),
+                kind: resource.kind.clone(),
+                origin: self
+                    .providers
+                    .origin(&resource.kind, &resource.provider)
+                    .map(str::to_owned),
+                retain,
+                protect,
+                generation,
+            },
+            Some(row) if interrupted(row) => Transition::Resume {
+                generation,
+                retain,
+                protect,
+            },
+            Some(row) if row.current.instance == generation.instance => Transition::Recreate {
+                generation,
+                retain,
+                protect,
+            },
+            Some(_) => Transition::Replace {
+                generation,
+                delete_first,
+                retain,
+            },
+        }
+    }
+
+    /// Probe a peer before any member changes its wiring or deletes a generation.
+    /// The caller checkpoints the entire group together before the first write.
+    async fn reserve_peer(
+        &self,
+        document: &Document,
+        resource: &Resource,
+        decision: &Decided,
+        action: Action,
+        prior: Option<&Row>,
+    ) -> Result<Option<Row>> {
+        if !matches!(action, Action::Create | Action::Adopt | Action::Replace) {
+            return Ok(None);
+        }
+        let identity = Identity {
+            stack: &document.stack,
+            stage: &document.stage,
+            id: &resource.id,
+            instance: &decision.instance,
+            naming_id: naming_id(prior, &decision.instance),
+        };
+        let inputs = decision
+            .expect
+            .as_ref()
+            .ok_or_else(|| Error::invalid("unknown inputs in binding cycle"))?;
+        let provider = self.provider(&resource.kind, &resource.provider)?;
+        // Probe every target before even one peer can change its wiring
+        // or delete an old generation. Keep the per-write check as well.
+        let target = self
+            .target(
+                provider,
+                identity,
+                resource,
+                &inputs.props,
+                prior,
+                decision.delete_first,
+            )
+            .await?;
+        if target.instance != decision.instance {
+            return Err(Error::conflict(
+                "a reserved identity changed after planning",
+            ));
+        }
+        if prior.is_some_and(|row| row.current.instance == decision.instance && interrupted(row)) {
+            return Ok(None);
+        }
+        let generation = Generation {
+            access: None,
+            secret_inputs: resource.secret_inputs(),
+            encrypted_attrs: None,
+            instance: decision.instance.clone(),
+            naming_id: identity.naming_id.map(str::to_owned),
+            provider: resource.provider.clone(),
+            destination: provider.destination().await?,
+            version: provider.version(),
+            inputs: inputs.clone(),
+            attrs: None,
+            upstream: resource.upstream().into_iter().collect(),
+        };
+        let intent = self.creation(resource, prior, generation, decision.delete_first);
+        let mut row = step(prior, intent)?.unwrap();
+        if resource.provider == Default::default() {
+            row.default_provider = self.providers.is_default(&resource.kind);
+        }
+        Ok(Some(row))
+    }
+
+    /// Re-evaluate only decisions that depended on late outputs. A change of
+    /// identity would invalidate the other peers' plans, so stop the whole
+    /// group before recording even one intent in that case.
+    async fn checkpoint_cycle(
+        &self,
+        group: &[usize],
+        plan: &CyclePlan<'_>,
+        rows: &Rows<'_>,
+        resolver: &Resolver<'_>,
+        attrs: &RefCell<Attrs>,
+    ) -> Result<BTreeMap<usize, Planned>> {
+        let mut snapshot = rows.rows.borrow().clone();
+        let mut resolved = BTreeMap::new();
+        let mut changed = false;
+        for &i in group {
+            let resource = &plan.document.resources[i];
+            let prior = snapshot.get(&resource.id);
+            let decision = &plan.decisions[i];
+            let action = plan.changes[i].action;
+            let (decision, action) = if decision.expect.is_some() {
+                (decision, action)
+            } else {
+                let known = known_inputs(resource, &attrs.borrow(), plan.reserved);
+                let result = self
+                    .plan_resource(
+                        plan.document,
+                        resource,
+                        prior,
+                        resolver,
+                        &known,
+                        plan.reserved.get(&resource.id),
+                    )
+                    .await
+                    .with_context(|| resource.id.clone())?;
+                if result.decided.instance != decision.instance
+                    || result.decided.delete_first != decision.delete_first
+                    || !(action == result.change.action || result.change.action == Action::Noop)
+                    || result.decided.expect.is_none()
+                {
+                    return Err(Error::conflict(format!(
+                        "{}: resolved inputs changed the binding cycle. Plan again",
+                        resource.id
+                    )));
+                }
+                let settled = resolved.entry(i).or_insert(result);
+                (&settled.decided, settled.change.action)
+            };
+            if let Some(row) = self
+                .reserve_peer(plan.document, resource, decision, action, prior)
+                .await?
+            {
+                snapshot.insert(resource.id.clone(), row);
+                changed = true;
+            }
+        }
+        if changed {
+            self.state
+                .replace_rows(rows.stack, rows.stage, &snapshot)
+                .await?;
+            rows.rows.replace(snapshot);
+        }
+        Ok(resolved)
+    }
+
+    pub(super) async fn execute(
+        &self,
+        plan: Plan,
+        approver: &dyn Approver,
+        guard: Option<&approval::Guard<'_>>,
+    ) -> Result<Deployment> {
+        let Plan {
+            stack,
+            stage,
+            selection,
+            changes: planned,
+            work,
+        } = plan;
+        if self.options.selection != selection {
+            return Err(Error::conflict(
+                "the resource selection changed since planning",
+            ));
+        }
+        let document = &work.document;
+        let mut graph = Graph::new(document)?;
+        let secrets = self.secrets(document).await?;
+        self.pin_secrets(&secrets, Some(&work.secret_pins))?;
+        let resolver = Resolver {
+            approval: None,
+            program: self.program,
+            imports: &work.imports,
+            secrets: &secrets,
+        };
+        let mut checkpoint = work.migration.is_some();
+        let mut initial = work.migration.map_or(work.rows, |m| m.rows);
+        // A provider can resolve identical props differently, for example
+        // after changing directories. Check before even a migration writes.
+        if Claims::collect(self, document, &initial, &work.decided).await? != work.claims {
+            return Err(Error::conflict(
+                "physical targets changed since planning. Plan again before applying",
+            ));
+        }
+        // An in-memory plan may have waited for approval since observing
+        // the retiring objects. A saved approval just replanned under lock.
+        if guard.is_none() {
+            self.check_removals(document, &initial, &planned).await?;
+        }
+        let mut deferred = BTreeSet::new();
+        for (i, decision) in work.decided.iter().enumerate() {
+            if decision.expect.is_none() && graph.group(i).len() > 1 {
+                deferred.insert(graph.group(i)[0]);
+            }
+        }
+        for &leader in &deferred {
+            graph.defer_cycle(leader);
+        }
+        for (i, resource) in document.resources.iter().enumerate() {
+            if !work.reserved.contains_key(&resource.id) || deferred.contains(&graph.group(i)[0]) {
+                continue;
+            }
+            if let Some(row) = self
+                .reserve_peer(
+                    document,
+                    resource,
+                    &work.decided[i],
+                    planned[i].action,
+                    initial.get(&resource.id),
+                )
+                .await?
+            {
+                initial.insert(resource.id.clone(), row);
+                checkpoint = true;
+            }
+        }
+        if checkpoint {
+            if let Some(guard) = guard {
+                for row in initial
+                    .values_mut()
+                    .filter(|row| selection.as_ref().is_none_or(|s| s.contains(&row.id)))
+                {
+                    guard.checkpoint(row)?;
+                }
+            }
+            self.state.replace_rows(&stack, &stage, &initial).await?;
+        }
+        let rows = Rows {
+            guard,
+            engine: self,
+            stack: &stack,
+            stage: &stage,
+            rows: RefCell::new(initial),
+            claims: RefCell::new(work.claims),
+            secret_inputs: document
+                .resources
+                .iter()
+                .map(|r| (r.id.clone(), r.secret_inputs()))
+                .collect(),
+            links: document
+                .resources
+                .iter()
+                .map(|r| (r.id.clone(), crate::drift::links(r)))
+                .collect(),
+        };
+        let attrs: RefCell<Attrs> = RefCell::new(Attrs::new());
+        let reported: RefCell<BTreeMap<String, Value>> = RefCell::new(BTreeMap::new());
+        let done: RefCell<Vec<(String, Action)>> = RefCell::new(Vec::new());
+        let failures: RefCell<Vec<String>> = RefCell::new(Vec::new());
+
+        let cycles = CyclePlan {
+            document,
+            changes: &planned,
+            decisions: &work.decided,
+            reserved: &work.reserved,
+        };
+        let resolved = RefCell::new(BTreeMap::<usize, Planned>::new());
+        let visit = |i: usize| -> LocalBoxFuture<'_, bool> {
+            if let Some(group) = graph.checkpoint(i) {
+                let prepare = self.checkpoint_cycle(group, &cycles, &rows, &resolver, &attrs);
+                let (resolved, failures) = (&resolved, &failures);
+                return Box::pin(async move {
+                    match prepare.await {
+                        Ok(results) => {
+                            resolved.borrow_mut().extend(results);
+                            true
+                        }
+                        Err(error) => {
+                            failures.borrow_mut().push(error.to_string());
+                            false
+                        }
+                    }
+                });
+            }
+            let resource = &document.resources[i];
+            let settled = resolved.borrow_mut().remove(&i);
+            let reserved = &work.reserved;
+            let (rows, resolver, attrs, reported, done, failures, planned, decided) = (
+                &rows,
+                &resolver,
+                &attrs,
+                &reported,
+                &done,
+                &failures,
+                &planned[i],
+                &work.decided[i],
+            );
+            Box::pin(async move {
+                let known = known_inputs(resource, &attrs.borrow(), reserved);
+                let reservation = reserved.get(&resource.id);
+                let (planned, decided) = settled
+                    .as_ref()
+                    .map_or((planned, decided), |p| (&p.change, &p.decided));
+                let outcome = self
+                    .apply_resource(
+                        document,
+                        resource,
+                        rows,
+                        resolver,
+                        &known,
+                        planned,
+                        decided,
+                        approver,
+                        reservation,
+                    )
+                    .await;
+                match outcome {
+                    Ok((action, value)) => {
+                        attrs
+                            .borrow_mut()
+                            .insert(resource.id.clone(), Rc::new(crate::seal::known(&value)));
+                        reported
+                            .borrow_mut()
+                            .insert(resource.id.clone(), value.redacted());
+                        done.borrow_mut().push((resource.id.clone(), action));
+                        true
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.reporter.event(Event::Failed {
+                            id: &resource.id,
+                            kind: &resource.kind,
+                            error: &message,
+                        });
+                        failures
+                            .borrow_mut()
+                            .push(format!("{}: {message}", resource.id));
+                        false
+                    }
+                }
+            })
+        };
+        let skipped = |i: usize, because: usize| {
+            if graph.checkpoint(i).is_some() {
+                return;
+            }
+            let blocker = if graph.checkpoint(because).is_some() {
+                "unresolved cycle"
+            } else {
+                &document.resources[because].id
+            };
+            self.reporter.event(Event::Skipped {
+                id: &document.resources[i].id,
+                kind: &document.resources[i].kind,
+                because: blocker,
+            });
+        };
+        walk(&graph, self.options.concurrency, visit, skipped).await;
+
+        let declared: BTreeSet<&str> = document
+            .resources
+            .iter()
+            .map(|resource| resource.id.as_str())
+            .collect();
+        let mut failures = failures.into_inner();
+        let mut done = done.into_inner();
+        // Deletes come last, and only once everything declared is in
+        // place: until then something may still point at what is doomed.
+        if failures.is_empty() {
+            let mut doomed = Vec::new();
+            for (id, row) in rows.rows.borrow().iter() {
+                let orphan = !declared.contains(id.as_str());
+                if orphan && selection.is_some() {
+                    continue;
+                }
+                if !orphan && row.retired.is_empty() {
+                    continue;
+                }
+                let mut upstream: BTreeSet<String> = row
+                    .retired
+                    .iter()
+                    .flat_map(|old| old.upstream.iter().cloned())
+                    .collect();
+                if orphan {
+                    upstream.extend(row.current.upstream.iter().cloned());
+                }
+                upstream.remove(id);
+                doomed.push(Doomed {
+                    row: row.clone(),
+                    orphan,
+                    upstream,
+                });
+            }
+            self.delete_all(&rows, doomed, &mut done, &mut failures)
+                .await;
+        } else if selection.is_none() {
+            let pending = rows
+                .rows
+                .borrow()
+                .keys()
+                .filter(|id| !declared.contains(id.as_str()))
+                .count();
+            if pending > 0 {
+                failures.push(format!(
+                    "{pending} resource(s) that are no longer declared were left in place because the deploy did not finish"
+                ));
+            }
+        }
+        if !failures.is_empty() {
+            return Err(Error::msg(failures.join("\n")));
+        }
+
+        let attrs = attrs.into_inner();
+        let mut outputs = BTreeMap::new();
+        for (name, expr) in &document.outputs {
+            let value = resolver
+                .resolve(expr, &attrs)
+                .await
+                .with_context(|| format!("resolving the stack output {name:?}"))?;
+            let value = crate::seal::complete(&value).ok_or_else(|| {
+                Error::msg(format!(
+                    "the stack output {name:?} is still unknown after everything was deployed"
+                ))
+            })?;
+            outputs.insert(name.clone(), value);
+        }
+        let outputs: Data = Tree::Map(outputs);
+        // An output may be a secret. The record of it is sealed like
+        // everything else in state; the caller still gets the value.
+        if selection.is_none() {
+            let recorded: Option<Sealed> = settled(&seal(&known(&outputs), None, self.runtime)?);
+            self.state
+                .put_outputs(
+                    &stack,
+                    &stage,
+                    recorded
+                        .as_ref()
+                        .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty()),
+                )
+                .await
+                .context("saving the stack outputs")?;
+        }
+
+        Ok(Deployment {
+            stage,
+            outputs,
+            resource_types: document
+                .resources
+                .iter()
+                .map(|r| (r.id.clone(), r.kind.clone()))
+                .collect(),
+            resources: reported.into_inner(),
+            changes: done,
+        })
+    }
+}

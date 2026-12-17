@@ -147,6 +147,7 @@ impl Graph {
         doc: &Document,
         rows: &BTreeMap<String, Row>,
         engine: &Engine<'_>,
+        approval: Option<&crate::SavedPlan>,
     ) -> Result<Reservations> {
         let mut reserved = Reservations::new();
         for group in self.groups.iter().filter(|g| g.len() > 1) {
@@ -156,7 +157,10 @@ impl Graph {
                 let prior = rows.get(&r.id);
                 let instance = match prior {
                     Some(row) => row.current.instance.clone(),
-                    None => engine.runtime.random_hex(16)?,
+                    None => match approval.and_then(|saved| saved.instance(&r.id)) {
+                        Some(instance) => instance.into(),
+                        None => engine.runtime.random_hex(16)?,
+                    },
                 };
                 let identity = Identity {
                     stack: &doc.stack,
@@ -165,14 +169,14 @@ impl Graph {
                     instance: &instance,
                     naming_id: prior.and_then(|row| row.current.naming_id.as_deref()),
                 };
-                let attrs = stable(engine.providers, &r.kind, r.local, identity)?;
+                let attrs = stable(engine.providers, &r.kind, &r.provider, identity)?;
                 let reservation = Reservation {
                     instance,
                     attrs,
                     peers: peers.clone(),
                 };
                 if let Some(row) = prior
-                    && row.current.local == r.local
+                    && row.current.provider == r.provider
                     && row.status == Status::Live
                     && let Some(value) = &row.current.attrs
                 {
@@ -196,11 +200,11 @@ impl Graph {
 pub(crate) fn stable(
     providers: &Providers,
     kind: &str,
-    local: bool,
+    config: &spelter_core::ProviderConfig,
     identity: Identity<'_>,
 ) -> Result<Value> {
     providers
-        .select(kind, local)
+        .select(kind, config)
         .and_then(|p| p.stable_identity(identity))
         .filter(|v| v.as_object().is_some_and(|obj| !obj.is_empty()))
         .ok_or_else(|| {

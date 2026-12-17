@@ -14,8 +14,8 @@
 #[cfg(feature = "postgres")]
 use spelter_postgres as _;
 
+use std::io::Write;
 use std::path::Path;
-use std::process::ExitCode;
 
 use spelter::prelude::*;
 use spelter::{Apply, Delete, Forecast, Found, Observe, Planning, Provider};
@@ -55,21 +55,47 @@ pub struct Files;
 // compile.
 spelter::manages!(Files: File);
 
+// Resolve the existing ancestors even when the file has yet to be
+// created. A different working directory or a redirected parent changes
+// the approved physical key. The local filesystem itself must be trusted.
+fn address(path: &str) -> Result<String> {
+    let path = std::path::absolute(path)?;
+    if path.is_symlink()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("use a file path without a final symlink or ..");
+    }
+    let mut existing = path.as_path();
+    while !existing.try_exists()? {
+        existing = existing
+            .parent()
+            .ok_or_else(|| spelter::Error::invalid("invalid file path"))?;
+    }
+    let resolved = existing.canonicalize()?.join(path.strip_prefix(existing)?);
+    Ok(resolved
+        .to_str()
+        .ok_or_else(|| spelter::Error::invalid("file path must be UTF-8"))?
+        .trim_end_matches(std::path::MAIN_SEPARATOR)
+        .into())
+}
+
 fn attrs(props: &FileProps) -> Result<FileAttrs> {
     Ok(FileAttrs {
-        path: std::path::absolute(&props.path)?
-            .to_string_lossy()
-            .into_owned(),
+        path: address(&props.path)?,
         bytes: props.content.len() as u64,
         sha256: spelter::Artifact::content_digest(props.content.as_bytes()),
     })
 }
 
 impl Provider<File> for Files {
+    fn describe(&self, _: &spelter::Inspection<'_>) -> spelter::Description {
+        spelter::Description::bindings_only()
+    }
+
     fn physical_key(&self, _: spelter::Identity<'_>, props: &FileProps) -> Result<String> {
-        Ok(std::path::absolute(&props.path)?
-            .to_string_lossy()
-            .into_owned())
+        address(&props.path)
     }
 
     /// Check existence and ownership before creation or replacement.
@@ -100,20 +126,38 @@ impl Provider<File> for Files {
     /// Called for creates and updates alike. Look at what exists, then
     /// change only what differs. It must be safe to run twice.
     async fn apply(&self, request: Apply<'_, File>) -> Result<FileAttrs> {
-        let path = Path::new(&request.props.path);
-        if let Some(directory) = path.parent() {
-            std::fs::create_dir_all(directory)?;
+        let desired = attrs(request.props)?;
+        let path = Path::new(&desired.path);
+        let directory = path
+            .parent()
+            .ok_or_else(|| spelter::Error::invalid("expected a file name"))?;
+        std::fs::create_dir_all(directory)?;
+        if let Some(prior) = request.attrs {
+            if prior.path != desired.path {
+                bail!("the file's location changed since observation");
+            }
+            if std::fs::read(path).is_ok_and(|bytes| bytes == request.props.content.as_bytes()) {
+                return Ok(desired);
+            }
         }
-        let existing = std::fs::read_to_string(path).ok();
-        if existing.as_deref() != Some(request.props.content.as_str()) {
-            std::fs::write(path, request.props.content.as_bytes())?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(request.props.content.as_bytes())?;
+        file.as_file().sync_all()?;
+        if request.attrs.is_some() {
+            file.persist(path)?;
+        } else {
+            file.persist_noclobber(path)?;
         }
-        attrs(request.props)
+        Ok(desired)
     }
 
     /// A file that is already gone counts as deleted.
     async fn delete(&self, request: Delete<'_, File>) -> Result<()> {
-        match std::fs::remove_file(&request.props.path) {
+        let path = address(&request.props.path)?;
+        if request.attrs.is_some_and(|prior| prior.path != path) {
+            bail!("the file's location changed since observation");
+        }
+        match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
         }
@@ -130,26 +174,24 @@ impl Provider<File> for Files {
     }
 }
 
-fn main() -> ExitCode {
-    Stack::new("files")
-        .program(|cx| async move {
-            // Each stage gets a directory of its own, so `dev` and `prod`
-            // never write the same file.
-            let directory = format!("target/files-example/{}", cx.stage());
-            let greeting = cx.add(
-                File::new("Greeting", format!("{directory}/greeting.txt"))
-                    .content(format!("Hello from the {} stage.\n", cx.stage())),
-            );
-            // An output of one resource as a prop of another: the index is
-            // written after the greeting, and rewritten when it changes.
-            let index = cx.add(
-                File::new("Index", format!("{directory}/index.txt")).content(interpolate!(
-                    "{} ({} bytes)\n",
-                    greeting.path,
-                    greeting.bytes
-                )),
-            );
-            Ok(outputs! { greeting: greeting.path, index: index.path })
-        })
-        .main()
+fn main() -> spelter::App {
+    Stack::new("files").program(|cx| async move {
+        // Each stage gets a directory of its own, so `dev` and `prod`
+        // never write the same file.
+        let directory = format!("target/files-example/{}", cx.stage());
+        let greeting = cx.add(
+            File::new("Greeting", format!("{directory}/greeting.txt"))
+                .content(format!("Hello from the {} stage.\n", cx.stage())),
+        );
+        // An output of one resource as a prop of another: the index is
+        // written after the greeting, and rewritten when it changes.
+        let index = cx.add(
+            File::new("Index", format!("{directory}/index.txt")).content(interpolate!(
+                "{} ({} bytes)\n",
+                greeting.path,
+                greeting.bytes
+            )),
+        );
+        Ok(outputs! { greeting: greeting.path, index: index.path })
+    })
 }

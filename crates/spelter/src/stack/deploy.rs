@@ -140,7 +140,10 @@ impl App {
             ..Options::stage(stage)
         };
         let stage = self.stage(&options)?;
-        let scope = self.configured_scope(&stage, &options, Phase::Dev);
+        // A dev service owns the provider and its isolated state. Do not
+        // instantiate application providers, even a configured local client
+        // that might be pointing at a different emulator.
+        let scope = Scope::new(&self.name, &stage, Phase::Dev, true);
         scope.provide_local(provider);
         let outputs = (self.program)(scope.clone()).await?;
         let collected = scope.collect(outputs.0)?;
@@ -153,15 +156,73 @@ impl App {
             .map(Into::into)
     }
 
+    /// Rebuild an isolated development declaration in a fresh process. The
+    /// resulting document can be handed to the running session without its
+    /// credentials, state or any executable callbacks crossing the boundary.
+    pub async fn dev_document(&self, stage: &str) -> Result<Document> {
+        let stage = self.stage(&Options::stage(stage))?;
+        let scope = Scope::new(&self.name, &stage, Phase::Dev, true);
+        let outputs = (self.program)(scope.clone()).await?;
+        let mut collected = scope.collect(outputs.0)?;
+        collected.materialize().await?;
+        let document = collected.document;
+        document.check_isolated()?;
+        Ok(document)
+    }
+
+    /// Deploy a fresh, closed dev declaration against the parent's isolated
+    /// provider only. Never run the stack program or a callback from it.
+    pub async fn deploy_dev_document<P: crate::Manages>(
+        &self,
+        stage: &str,
+        document: Document,
+        provider: P,
+        state: &dyn StateStore,
+    ) -> Result<Deployment> {
+        document.check_isolated()?;
+        if document.stack != self.name || document.stage != stage {
+            return Err(Error::invalid(
+                "the development stack or stage changed. Restart the session",
+            ));
+        }
+        let scope = Scope::new(&self.name, stage, Phase::Dev, true);
+        scope.provide_local(provider);
+        let mut collected = scope.collect(Vec::new())?;
+        collected.document = document;
+        let mut engine = self.engine(&collected, &Options::stage(stage), &Silent);
+        engine.state = state;
+        engine.options.local_only = true;
+        engine
+            .deploy(&collected.document, &ApproveAll)
+            .await
+            .map(Into::into)
+    }
+
     /// List public attributes by linked resource type without evaluating
     /// the program. Provider configuration on the stack takes precedence.
     pub async fn list_kind(&self, kind: &str, options: &Options) -> Result<Vec<Json>> {
+        self.list_config(kind, None, options).await
+    }
+
+    /// Enumerate a named configuration without selecting a default client.
+    pub async fn list_config(
+        &self,
+        kind: &str,
+        name: Option<&str>,
+        options: &Options,
+    ) -> Result<Vec<Json>> {
         let scope = self.configured_scope(&self.stage(options)?, options, Phase::Plan);
-        scope.ensure_kind(kind, options.local)?;
+        if name.is_none() {
+            scope.ensure_kind(kind, options.local)?;
+        }
+        let config = crate::ProviderConfig {
+            local: options.local,
+            name: name.map(String::from),
+        };
         scope
             .collect(Vec::new())?
             .providers
-            .list(kind, options.local)
+            .list_config(kind, &config)
             .await
     }
 
@@ -181,6 +242,9 @@ impl App {
     }
 
     pub(super) async fn collect(&self, stage: &str, options: &Options) -> Result<Collected> {
+        if options.filtered() {
+            return self.declaration(options).await;
+        }
         let scope = self.scope(stage, options).await?;
         let outputs = (self.program)(scope.clone()).await?;
         scope.collect(outputs.0)
@@ -199,6 +263,7 @@ impl App {
             reporter,
             runtime: &self.deploy.runtime,
             options: spelter_engine::Options {
+                selection: collected.selection.clone(),
                 adopt: options.adopt,
                 force: options.force,
                 ..spelter_engine::Options::default()
@@ -206,12 +271,41 @@ impl App {
         }
     }
 
-    /// The stack document: what the program declares, as data.
-    pub async fn document(&self, options: &Options) -> Result<Document> {
+    async fn declaration(&self, options: &Options) -> Result<Collected> {
         let stage = self.stage(options)?;
         let scope = self.configured_scope(&stage, options, Phase::Plan);
         let outputs = (self.program)(scope.clone()).await?;
-        Ok(scope.collect(outputs.0)?.document)
+        let mut collected = scope.collect(outputs.0)?;
+        collected.select(options)?;
+        Ok(collected)
+    }
+
+    /// The stack document: what the program declares, as data.
+    pub async fn document(&self, options: &Options) -> Result<Document> {
+        options.require_full("exporting a declaration")?;
+        Ok(self.declaration(options).await?.document)
+    }
+
+    /// Finish author-side builds and emit a portable document. Consumers
+    /// must still validate allowed kinds, destinations and operations before
+    /// granting it access to a state backend or credentials.
+    pub async fn closed_document(&self, options: &Options) -> Result<Document> {
+        options.require_full("exporting a closed declaration")?;
+        let mut declaration = self.declaration(options).await?;
+        declaration.materialize().await?;
+        declaration.document.check_closed()?;
+        Ok(declaration.document)
+    }
+
+    /// Source locations, dependencies, artifacts and requested access. Does
+    /// not contact a state backend or run any provider lifecycle methods.
+    pub async fn graph(&self, options: &Options) -> Result<crate::Graph> {
+        let collected = self.declaration(options).await?;
+        crate::Graph::declared(
+            &collected.document,
+            &collected.providers,
+            &collected.sources,
+        )
     }
 
     /// What a deploy would change.
@@ -221,6 +315,74 @@ impl App {
         self.engine(&collected, options, &Silent)
             .plan(&collected.document)
             .await
+    }
+
+    async fn closed(&self, document: Document, options: &Options) -> Result<Collected> {
+        document.check_closed()?;
+        if document.stack != self.name
+            || options.stage.as_ref().is_some_and(|s| s != &document.stage)
+        {
+            return Err(Error::invalid(
+                "the saved stack or stage does not match this invocation",
+            ));
+        }
+        let scope = self.scope(&document.stage, options).await?;
+        for resource in &document.resources {
+            if resource.provider.name.is_none() {
+                scope.ensure_kind(&resource.kind, resource.provider.local)?;
+            }
+        }
+        let mut collected = scope.collect(Vec::new())?;
+        collected.document = document;
+        Ok(collected)
+    }
+
+    /// Build a closed approval with fully resolved effects. No action
+    /// callbacks or held secret values can cross this boundary.
+    pub async fn save_plan(&self, options: &Options) -> Result<(Plan, crate::SavedPlan)> {
+        let mut declaration = self.declaration(options).await?;
+        declaration.materialize().await?;
+        let mut collected = self.closed(declaration.document, options).await?;
+        collected.selection = declaration.selection;
+        // Use the author's named sources when reviewing, then require the
+        // applying host to provide the same value independently by name.
+        collected.kept = declaration.kept;
+        let engine = self.engine(&collected, options, &Silent);
+        engine
+            .save_with_sources(&collected.document, declaration.sources)
+            .await
+    }
+
+    /// Review a closed declaration without evaluating the stack program.
+    /// Each named credential must be registered with [`Stack::provide_secret`](crate::Stack::provide_secret).
+    /// Restrict allowed resources and destinations before reviewing external input.
+    pub async fn review_document(
+        &self,
+        document: Document,
+        options: &Options,
+    ) -> Result<(Plan, crate::SavedPlan)> {
+        let mut collected = self.closed(document, options).await?;
+        collected.select(options)?;
+        collected.require_registered_sources()?;
+        let engine = self.engine(&collected, options, &Silent);
+        engine.save(&collected.document).await
+    }
+
+    /// Apply a saved approval under its stage lock. The authoring program is
+    /// not re-entered. The digest must come from the trusted review.
+    pub async fn apply_saved(
+        &self,
+        saved: &crate::SavedPlan,
+        expected: &str,
+        proof: bool,
+    ) -> Result<(Deployment, crate::Receipt)> {
+        saved.expect(expected)?;
+        let document = saved.document()?;
+        let options = Options::stage(&document.stage);
+        let collected = self.closed(document, &options).await?;
+        let engine = self.engine(&collected, &options, &Silent);
+        let (deployment, receipt) = engine.apply_saved(saved, expected, proof).await?;
+        Ok((deployment.into(), receipt))
     }
 
     /// Make the cloud match the program, without asking.
@@ -246,6 +408,7 @@ impl App {
 
     /// What a destroy would delete.
     pub async fn plan_destroy(&self, options: &Options) -> Result<Plan> {
+        options.require_full("destroy")?;
         let stage = self.stage(options)?;
         let collected = self.collect(&stage, options).await?;
         self.engine(&collected, options, &Silent)
@@ -267,6 +430,7 @@ impl App {
         reporter: &dyn Reporter,
         approver: &dyn Approver,
     ) -> Result<Deployment> {
+        options.require_full("destroy")?;
         let stage = self.stage(options)?;
         // The program is run for its providers: they are what knows how to
         // delete what state records.
@@ -279,7 +443,10 @@ impl App {
 
     /// List the objects visible in this provider's account and region.
     /// Includes objects outside this stack. Takes no ownership.
-    pub async fn list<R: crate::Resource>(&self, options: &Options) -> Result<Vec<R::Attrs>> {
+    pub async fn list<R: crate::Resource>(
+        &self,
+        options: &Options,
+    ) -> Result<Vec<crate::PublicAttrs<R>>> {
         let stage = self.stage(options)?;
         let scope = self.configured_scope(&stage, options, Phase::Plan);
         scope.ensure_provider::<R>();
@@ -294,6 +461,7 @@ impl App {
 
     /// Compare live objects to recorded attributes without running the stack program.
     pub async fn drift(&self, options: &Options) -> Result<crate::DriftReport> {
+        options.require_full("drift")?;
         let stage = self.stage(options)?;
         let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
         self.engine(&collected, options, &Silent)
@@ -303,6 +471,7 @@ impl App {
 
     /// Restore the last deployed inputs, keeping the recorded stack outputs.
     pub async fn repair(&self, options: &Options) -> Result<crate::DriftReport> {
+        options.require_full("repair")?;
         let stage = self.stage(options)?;
         let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
         self.engine(&collected, options, &Silent)
@@ -432,10 +601,36 @@ impl App {
         state.remove(&self.name, stage, id).await
     }
 
-    /// The state rows of a stage.
+    /// The state rows of a stage. Filters match recorded IDs directly,
+    /// without running the program or adding upstream dependencies.
     pub async fn resources(&self, options: &Options) -> Result<Vec<Row>> {
         let stage = self.stage(options)?;
-        self.deploy.state.list(&self.name, &stage).await
+        let mut rows = self.deploy.state.list(&self.name, &stage).await?;
+        if options.filtered() {
+            let ids = spelter_engine::Selection::matching(
+                rows.iter().map(|r| r.id.as_str()),
+                &options.include,
+                &options.exclude,
+            )?;
+            rows.retain(|r| ids.contains(&r.id));
+        }
+        Ok(rows)
+    }
+
+    /// Fetch or tail logs of deployed resources without evaluating the program.
+    /// Resource filters match recorded IDs directly. Application messages may
+    /// contain sensitive data. They are never persisted by Spelter.
+    pub async fn logs(
+        &self,
+        options: &Options,
+        query: crate::LogQuery,
+    ) -> Result<futures::stream::BoxStream<'static, Result<crate::LogEntry>>> {
+        let stage = self.stage(options)?;
+        let rows = self.resources(options).await?;
+        let scope = self.configured_scope(&stage, options, Phase::Plan);
+        scope.recover_providers(&rows)?;
+        let providers = scope.collect(Vec::new())?.providers;
+        providers.logs(&self.name, &stage, rows, query).await
     }
 
     /// The outputs recorded by the last deploy of a stage. Secret outputs

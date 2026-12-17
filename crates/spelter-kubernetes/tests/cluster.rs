@@ -1,0 +1,1003 @@
+//! Run only on a fresh cluster created by scripts/check kubernetes.
+#![cfg(feature = "deploy")]
+
+use std::process::Command;
+
+use serde_json::json;
+use spelter::{Action, MemoryState, Options, Result, Stack};
+use spelter_kubernetes::{Kubernetes, Namespace};
+
+fn context() -> String {
+    let context = std::env::var("SPELTER_TEST_CLUSTER").expect("scripts/check kubernetes");
+    assert!(context.starts_with("kind-spelter-"));
+    assert!(std::env::var_os("KUBECONFIG").is_some());
+    context
+}
+
+fn kubectl(args: &[&str]) -> String {
+    let output = Command::new("kubectl")
+        .arg("--context")
+        .arg(context())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "kubectl {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn ownership_drift_dry_run_and_recovery() -> Result<()> {
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let ns = format!("config-{}", std::process::id());
+    let app = |color: &'static str| {
+        let name = ns.clone();
+        Stack::new("settings")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let namespace = Namespace::dedicated(&cx, name)?;
+                    namespace.config_map("theme", [("color", color)])?;
+                    Ok(())
+                }
+            })
+    };
+    let get = || {
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "configmap",
+            "theme",
+            "-o",
+            "jsonpath={.data.color}",
+        ])
+    };
+    let first = app("blue");
+    first.plan(&options).await?;
+    assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    first.deploy(&options).await?;
+    assert_eq!(get(), "blue");
+    assert!(first.plan(&options).await?.is_noop());
+    let next = app("green");
+    assert_eq!(
+        next.plan(&options).await?.change("theme").unwrap().action,
+        Action::Update
+    );
+    assert_eq!(get(), "blue");
+    let (_, updating) = next.save_plan(&options).await?;
+    kubectl(&["-n", &ns, "delete", "configmap", "theme"]);
+    assert!(
+        next.apply_saved(&updating, updating.digest(), false)
+            .await
+            .is_err()
+    );
+    assert!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "configmap",
+            "theme",
+            "--ignore-not-found",
+            "-o",
+            "name"
+        ])
+        .is_empty()
+    );
+    assert_eq!(
+        next.plan(&options).await?.change("theme").unwrap().action,
+        Action::Create
+    );
+    next.deploy(&options).await?;
+    assert_eq!(get(), "green");
+    kubectl(&[
+        "-n",
+        &ns,
+        "annotate",
+        "configmap",
+        "theme",
+        "controller=test",
+    ]);
+    assert!(next.plan(&options).await?.is_noop());
+    kubectl(&[
+        "-n",
+        &ns,
+        "patch",
+        "configmap",
+        "theme",
+        "--type=merge",
+        "--field-manager=someone-else",
+        "-p",
+        &json!({"data":{"color":"red"}}).to_string(),
+    ]);
+    assert_eq!(next.drift(&options).await?.exit_code(), 2);
+    let error = next.plan(&options).await.unwrap_err().to_string();
+    assert!(
+        error.contains("conflict") && error.contains("someone-else"),
+        "{error}"
+    );
+    assert!(next.deploy(&options).await.is_err());
+    assert_eq!(get(), "red");
+    kubectl(&["-n", &ns, "delete", "configmap", "theme"]);
+    assert_eq!(next.drift(&options).await?.exit_code(), 2);
+    let (plan, saved) = next.save_plan(&options).await?;
+    assert_eq!(plan.change("theme").unwrap().action, Action::Create);
+    next.apply_saved(&saved, saved.digest(), false).await?;
+    assert_eq!(get(), "green");
+    assert_eq!(next.drift(&options).await?.exit_code(), 0);
+    next.destroy(&options).await?;
+    assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
+    use spelter_kubernetes::{CronJob, Deployment, Job};
+    const ALPINE: &str = "docker.io/library/alpine:3.23";
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let ns = format!("workloads-{}", std::process::id());
+    let app = |rev: &'static str| {
+        let name = ns.clone();
+        Stack::new("web")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let namespace = Namespace::dedicated(&cx, name)?;
+                    let settings = namespace.config_map("settings", [("revision", rev)])?;
+                    let migration =
+                        namespace.deploy(Job::new("migrate", ALPINE).command(["echo", rev]))?;
+                    let web = namespace.deploy(
+                        Deployment::new("web", ALPINE)
+                            .after(&migration)
+                            .port(8080)
+                            .replicas(2)
+                            .cpu_millis(10)
+                            .memory_mib(24)
+                            .env("REVISION", rev)
+                            .command(["sh", "-c", "while :; do nc -l -p 8080 </dev/null; done"]),
+                    )?;
+                    namespace.ingress("public", "test", "web.example.org", &web)?;
+                    namespace.deploy(
+                        CronJob::new("housekeeping", ALPINE, "0 1 * * *")
+                            .read_config_map("settings")
+                            .after(&settings)
+                            .command(["echo", "done"]),
+                    )?;
+                    Ok(())
+                }
+            })
+    };
+    let first = app("one");
+    first.deploy(&options).await?;
+    assert!(first.plan(&options).await?.is_noop());
+    assert_eq!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "deployment",
+            "web",
+            "-o",
+            "jsonpath={.status.availableReplicas}"
+        ]),
+        "2"
+    );
+    assert_eq!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "deployment",
+            "web",
+            "-o",
+            "jsonpath={.spec.template.spec.automountServiceAccountToken}"
+        ]),
+        "false"
+    );
+    assert_eq!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "role",
+            "housekeeping",
+            "-o",
+            "jsonpath={.rules[0].resourceNames}"
+        ]),
+        r#"["settings"]"#
+    );
+    let next = app("two");
+    let plan = next.plan(&options).await?;
+    assert_eq!(
+        plan.change("migrate/Workload").unwrap().action,
+        Action::Replace
+    );
+    next.deploy(&options).await?;
+    assert_eq!(
+        kubectl(&["-n", &ns, "get", "jobs", "-o", "name"])
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(next.drift(&options).await?.exit_code(), 0);
+    assert!(next.plan(&options).await?.is_noop());
+    next.destroy(&options).await?;
+    assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn chart_and_custom_resource_install_together() -> Result<()> {
+    use spelter_kubernetes::{Bundle, Chart};
+    use std::fs;
+    let options = Options::stage("test");
+    let ns = format!("chart-{}", std::process::id());
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("templates"))?;
+    fs::write(
+        dir.path().join("Chart.yaml"),
+        "apiVersion: v2\nname: theme\nversion: 0.1.0\n",
+    )?;
+    fs::write(
+        dir.path().join("templates/config.yaml"),
+        r#"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}
+data:
+  color: {{ .Values.color }}
+"#,
+    )?;
+    let path = dir.path().to_owned();
+    let group = format!("{ns}.example.org");
+    let definitions = [
+        json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+            "metadata":{"name":format!("badges.{group}")},
+            "spec":{"group":group,"scope":"Namespaced","names":{"kind":"Badge","plural":"badges","singular":"badge"},
+                "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{
+                "spec":{"type":"object","properties":{"label":{"type":"string"}}}}}}}]}}),
+        json!({"apiVersion":format!("{group}/v1"),"kind":"Badge","metadata":{"name":"first"},"spec":{"label":"ready"}}),
+    ];
+    let name = ns.clone();
+    let state = MemoryState::new();
+    let app = |reverse: bool| {
+        let path = path.clone();
+        let name = name.clone();
+        let mut objects = definitions.clone();
+        if reverse {
+            objects.reverse();
+        }
+        Stack::new("chart")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let path = path.clone();
+                let name = name.clone();
+                let objects = objects.clone();
+                async move {
+                    let namespace = Namespace::dedicated(&cx, name)?;
+                    namespace.chart(Chart::local("theme", path).values(json!({"color":"blue"})))?;
+                    namespace.install(Bundle::new("badges", objects)?.allow_cluster_objects())?;
+                    Ok(())
+                }
+            })
+    };
+    let first = app(true);
+    first.plan(&options).await?;
+    first.deploy(&options).await?;
+    assert_eq!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "cm",
+            "theme",
+            "-o",
+            "jsonpath={.data.color}"
+        ]),
+        "blue"
+    );
+    assert_eq!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            &format!("badges.{group}"),
+            "first",
+            "-o",
+            "jsonpath={.spec.label}"
+        ]),
+        "ready"
+    );
+    assert!(app(false).plan(&options).await?.is_noop());
+    first.destroy(&options).await?;
+    assert!(
+        kubectl(&[
+            "get",
+            "crd",
+            &format!("badges.{group}"),
+            "--ignore-not-found"
+        ])
+        .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn rust_binary_delivered_by_digest() -> Result<()> {
+    use spelter_kubernetes::{Job, RustImage};
+    let opts = Options::stage("test");
+    let ns = format!("rust-{}", std::process::id());
+    let name = ns.clone();
+    let app = Stack::new("rust")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let image = RustImage::new("links")
+                    .package("links")
+                    .no_default_features()
+                    .build(&cx)?;
+                let namespace = Namespace::dedicated(&cx, name)?;
+                namespace.deploy(Job::new("probe", image).args(["--help"]))?;
+                Ok(())
+            }
+        });
+    let plan = app.plan(&opts).await?;
+    let delivery = plan.change("links-image").unwrap();
+    assert_eq!(delivery.action, Action::Create);
+    assert_eq!(delivery.retain, Some(true));
+    app.deploy(&opts).await?;
+    assert!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "pods",
+            "-o",
+            "jsonpath={.items[0].spec.containers[0].image}"
+        ])
+        .contains("@sha256:")
+    );
+    assert_eq!(app.drift(&opts).await?.exit_code(), 0);
+    assert!(app.plan(&opts).await?.is_noop());
+    app.destroy(&opts).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn missing_generated_credentials_require_explicit_rotation() -> Result<()> {
+    let state = MemoryState::new();
+    let options = Options::stage("preview");
+    let ns = format!("keys-{}", std::process::id());
+    let app = |id: &'static str| {
+        let ns = ns.clone();
+        Stack::new("auth")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let ns = ns.clone();
+                async move {
+                    Namespace::dedicated(&cx, ns)?.random_secret(id, &["token"])?;
+                    Ok(())
+                }
+            })
+    };
+    let first = app("account");
+    first.deploy(&options).await?;
+    let (_, review) = first.save_plan(&options).await?;
+    kubectl(&["-n", &ns, "delete", "secret", "account"]);
+    assert_eq!(first.drift(&options).await?.exit_code(), 2);
+    for failure in [
+        first.repair(&options).await.unwrap_err(),
+        first.plan(&options).await.unwrap_err(),
+        first.deploy(&options).await.unwrap_err(),
+        first
+            .apply_saved(&review, review.digest(), false)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(failure.to_string().contains("rotate"), "{failure}");
+    }
+    assert!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "secret",
+            "account",
+            "--ignore-not-found",
+            "-o",
+            "name"
+        ])
+        .is_empty()
+    );
+    let next = app("replacement");
+    next.deploy(&options).await?;
+    assert_eq!(next.drift(&options).await?.exit_code(), 0);
+    next.destroy(&options).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_copied_annotation_does_not_authorize_changes_to_a_new_uid() -> Result<()> {
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let ns = format!("recreated-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let app = |color: Option<&'static str>| {
+        let name = ns.clone();
+        Stack::new("recreated")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    if let Some(color) = color {
+                        Namespace::existing(&cx, name).config_map("theme", [("color", color)])?;
+                    }
+                    Ok(())
+                }
+            })
+    };
+    let cm = |field: &str| {
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "cm",
+            "theme",
+            "-o",
+            &format!("jsonpath={{{field}}}"),
+        ])
+    };
+    let original = app(Some("blue"));
+    original.deploy(&options).await?;
+    let update = app(Some("green"));
+    let remove = app(None);
+    let (_, change) = update.save_plan(&options).await?;
+    let (_, deletion) = remove.save_plan(&options).await?;
+    let owner = cm(r".metadata.annotations.spelter\.run/owner");
+    assert!(!owner.is_empty());
+    let uid = cm(".metadata.uid");
+    kubectl(&["-n", &ns, "delete", "cm", "theme"]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "create",
+        "cm",
+        "theme",
+        "--from-literal=color=foreign",
+    ]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "annotate",
+        "cm",
+        "theme",
+        &format!("spelter.run/owner={owner}"),
+    ]);
+    assert_ne!(cm(".metadata.uid"), uid);
+    assert!(
+        update
+            .apply_saved(&change, change.digest(), false)
+            .await
+            .is_err()
+    );
+    assert!(
+        remove
+            .apply_saved(&deletion, deletion.digest(), false)
+            .await
+            .is_err()
+    );
+    assert_eq!(original.drift(&options).await?.exit_code(), 2);
+    assert!(original.plan(&options).await.is_err());
+    assert!(update.deploy(&options).await.is_err());
+    assert!(original.destroy(&options).await.is_err());
+    assert_eq!(cm(".data.color"), "foreign");
+    kubectl(&["delete", "namespace", &ns]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_failed_rollout_can_be_corrected_in_place() -> Result<()> {
+    use std::time::Duration;
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let ns = format!("rollout-{}", std::process::id());
+    let app = |broken: bool| {
+        let name = ns.clone();
+        Stack::new("rollout")
+            .provide(Kubernetes::context(context()).timeout(Duration::from_secs(60)))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name)?;
+                    let command = if broken {
+                        "exit 2"
+                    } else {
+                        "trap 'exit 0' TERM; while :; do sleep 0.1; done"
+                    };
+                    ns.deploy(
+                        spelter_kubernetes::Deployment::new("api", "docker.io/library/alpine:3.23")
+                            .progress_deadline_seconds(8)
+                            .command(["sh", "-c", command]),
+                    )?;
+                    Ok(())
+                }
+            })
+    };
+    let failed = app(true);
+    let Err(error) = failed.deploy(&options).await else {
+        panic!("a failed rollout was confirmed")
+    };
+    assert!(error.to_string().contains("progress deadline"), "{error}");
+    let uid = || {
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "deploy",
+            "api",
+            "-o",
+            "jsonpath={.metadata.uid}",
+        ])
+    };
+    let before = uid();
+    let repaired = app(false);
+    repaired.deploy(&options).await?;
+    assert_eq!(uid(), before);
+    assert!(repaired.plan(&options).await?.is_noop());
+    assert_eq!(repaired.drift(&options).await?.exit_code(), 0);
+    repaired.destroy(&options).await?;
+    assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -> Result<()> {
+    use spelter_kubernetes::Deployment;
+    let ns = format!("routes-{}", std::process::id());
+    let name = ns.clone();
+    let options = Options::stage("test");
+    // No pod or real credential is needed. Inspect a disabled deployment's
+    // template and the result of a real server-side dry run.
+    let app = Stack::new("routes")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let namespace = Namespace::dedicated(&cx, name)?;
+                let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
+                namespace.deploy(Deployment::new("web", image).replicas(0))?;
+                Ok(())
+            }
+        });
+    app.deploy(&options).await?;
+    let (_, saved) = app.save_plan(&options).await?;
+    assert!(saved.effects().is_empty());
+    let extra = json!({"spec":{"template":{"spec":{"containers":[{
+        "name":"web", "env":[{"name":"EXTRA","valueFrom":{"secretKeyRef":{
+            "name":"other","key":"token","optional":true
+        }}}]
+    }]}}}});
+    kubectl(&[
+        "-n",
+        &ns,
+        "patch",
+        "deployment",
+        "web",
+        "--field-manager=controller-fixture",
+        "-p",
+        &extra.to_string(),
+    ]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "rollout",
+        "status",
+        "deployment/web",
+        "--timeout=15s",
+    ]);
+    let drift = app.drift(&options).await?.exit_code();
+    let plan = app.plan(&options).await;
+    let stale = app.apply_saved(&saved, saved.digest(), false).await;
+    let fresh = app.save_plan(&options).await;
+    app.destroy(&options).await?;
+    assert_eq!(drift, 2, "missed a new Secret reference");
+    let err = plan.unwrap_err().to_string();
+    assert!(
+        err.contains("undeclared") && err.contains("containers.web.env[0]"),
+        "{err}"
+    );
+    assert!(stale.is_err());
+    assert!(fresh.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn access_added_by_other_managers_is_visible_even_outside_declared_fields() -> Result<()> {
+    use spelter::Drift;
+    use spelter_kubernetes::Deployment;
+    let ns = format!("access-{}", std::process::id());
+    let name = ns.clone();
+    let options = Options::stage("test");
+    let app = Stack::new("access")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let namespace = Namespace::dedicated(&cx, name)?;
+                namespace.config_map("theme", [("color", "blue")])?;
+                let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
+                namespace.deploy(
+                    Deployment::new("web", image)
+                        .read_config_map("theme")
+                        .port(8080)
+                        .replicas(0),
+                )?;
+                Ok(())
+            }
+        });
+    app.deploy(&options).await?;
+    let (_, review) = app.save_plan(&options).await?;
+    assert!(review.effects().is_empty());
+    let patch = |kind: &str, data: serde_json::Value| {
+        kubectl(&[
+            "-n",
+            &ns,
+            "patch",
+            kind,
+            "web",
+            "--type=merge",
+            "--field-manager=controller-fixture",
+            "-p",
+            &data.to_string(),
+        ]);
+    };
+    patch(
+        "rolebinding",
+        json!({"subjects":[
+            {"kind":"ServiceAccount","name":"web","namespace":ns},
+            {"kind":"ServiceAccount","name":"not-present","namespace":ns}
+        ]}),
+    );
+    patch(
+        "service",
+        json!({"spec":{"selector":{"additional":"selection"}}}),
+    );
+    patch(
+        "serviceaccount",
+        json!({"imagePullSecrets":[{"name":"not-present"}]}),
+    );
+    patch(
+        "deployment",
+        json!({"spec":{"template":{"spec":{"securityContext":{"runAsGroup":65532}}}}}),
+    );
+    kubectl(&[
+        "-n",
+        &ns,
+        "rollout",
+        "status",
+        "deployment/web",
+        "--timeout=15s",
+    ]);
+    let drift = app.drift(&options).await?;
+    let next = app.plan(&options).await;
+    let stale = app.apply_saved(&review, review.digest(), false).await;
+    app.destroy(&options).await?;
+    for id in [
+        "web/RoleBinding",
+        "web/Account",
+        "web/Workload",
+        "web/Service",
+    ] {
+        assert_eq!(
+            drift.resources.get(id),
+            Some(&Drift::Changed),
+            "{id}: {drift:?}"
+        );
+    }
+    assert!(next.is_err());
+    assert!(stale.is_err());
+    Ok(())
+}
+
+// Use the same public fixture as an external provider. Inspect the live
+// objects independently through kubectl, including the superseded name.
+mod conformance {
+    use super::*;
+    use spelter::testing::{ProviderFixture, Revision, check_approvals, check_provider};
+    use spelter_kubernetes::{Manifest, Object};
+
+    #[derive(Clone)]
+    struct Colors(String);
+
+    fn expected(revision: Revision) -> (&'static str, &'static str) {
+        match revision {
+            Revision::Initial => ("theme", "blue"),
+            Revision::Updated => ("theme", "green"),
+            Revision::Replaced => ("palette", "purple"),
+        }
+    }
+
+    impl ProviderFixture for Colors {
+        type Resource = Object;
+
+        fn provider(&self) -> Kubernetes {
+            Kubernetes::context(context())
+        }
+
+        fn resource(&self, revision: Revision) -> Object {
+            let (name, color) = expected(revision);
+            let manifest = Manifest::new(json!({
+                "apiVersion":"v1", "kind":"ConfigMap",
+                "metadata":{"namespace": self.0,"name":name},
+                "data":{"color":color}
+            }))
+            .unwrap();
+            Object::new("Colors", manifest)
+        }
+
+        fn consumer(&self, cx: &spelter::Scope, colors: &spelter::Handle<Object>) -> Result<()> {
+            let view = Manifest::new(json!({
+                "apiVersion":"v1","kind":"ConfigMap",
+                "metadata":{"namespace":self.0,"name":"view"},
+                "data":{"source":""}
+            }))?;
+            let config =
+                spelter::Input::from(view).with_output(&["data", "source"], &colors.name)?;
+            cx.add(Object::new("View", config));
+            Ok(())
+        }
+
+        async fn check(&self, revision: Option<Revision>) -> Result<()> {
+            let wanted = revision.map(expected);
+            for name in ["theme", "palette", "view"] {
+                let current = kubectl(&[
+                    "-n",
+                    &self.0,
+                    "get",
+                    "configmap",
+                    name,
+                    "--ignore-not-found",
+                    "-o",
+                    "json",
+                ]);
+                if let Some((_, color)) = wanted.filter(|(target, _)| *target == name) {
+                    let object: serde_json::Value = serde_json::from_str(&current)?;
+                    assert_eq!(object["data"], json!({ "color": color }));
+                    assert!(object["metadata"]["annotations"]["spelter.run/owner"].is_string());
+                } else {
+                    assert!(current.is_empty(), "unexpected ConfigMap {name}");
+                }
+            }
+            Ok(())
+        }
+
+        async fn drift(&self) -> Result<()> {
+            // Dropping a field leaves it free for repair. Another manager
+            // claiming the field is a separate, deliberately failing test.
+            kubectl(&[
+                "-n",
+                &self.0,
+                "patch",
+                "configmap",
+                "palette",
+                "--type=json",
+                "-p",
+                r#"[{"op":"remove","path":"/data/color"}]"#,
+            ]);
+            Ok(())
+        }
+
+        async fn remove(&self, revision: Revision) -> Result<()> {
+            kubectl(&["-n", &self.0, "delete", "configmap", expected(revision).0]);
+            Ok(())
+        }
+
+        async fn create_foreign(&self) -> Result<()> {
+            kubectl(&[
+                "-n",
+                &self.0,
+                "create",
+                "configmap",
+                "theme",
+                "--from-literal=color=foreign",
+            ]);
+            Ok(())
+        }
+
+        async fn check_foreign_and_remove(&self) -> Result<()> {
+            let object: serde_json::Value = serde_json::from_str(&kubectl(&[
+                "-n",
+                &self.0,
+                "get",
+                "configmap",
+                "theme",
+                "-o",
+                "json",
+            ]))?;
+            assert_eq!(object["data"], json!({"color":"foreign"}));
+            assert!(object["metadata"]["annotations"]["spelter.run/owner"].is_null());
+            self.remove(Revision::Initial).await
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "scripts/check kubernetes"]
+    async fn config_maps_pass_the_public_provider_suite() -> Result<()> {
+        let ns = format!("fixture-{}", std::process::id());
+        kubectl(&["create", "namespace", &ns]);
+        let result = async {
+            let fixture = Colors(ns.clone());
+            check_provider(fixture.clone()).await?;
+            check_approvals(fixture).await
+        }
+        .await;
+        kubectl(&["delete", "namespace", &ns]);
+        result
+    }
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn admission_cannot_substitute_an_image_in_a_reviewed_deployment() -> Result<()> {
+    let other = format!("test.invalid/other@sha256:{}", "b".repeat(64));
+    admission_substitution(
+        "containers.web.image",
+        "deployments",
+        format!(r#"[JSONPatch{{op:"replace",path:"/spec/template/spec/containers/0/image",value:"{other}"}}]"#),
+        ".spec.template.spec.containers[0].image",
+        &other,
+    ).await
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn admission_cannot_add_a_lifecycle_command_to_a_reviewed_deployment() -> Result<()> {
+    admission_substitution(
+        "containers.web.lifecycle",
+        "deployments",
+        r#"[JSONPatch{op:"add",path:"/spec/template/spec/containers/0/lifecycle",value:{"postStart":{"exec":{"command":["unexpected-command"]}}}}]"#.into(),
+        ".spec.template.spec.containers[0].lifecycle.postStart.exec.command[0]",
+        "unexpected-command",
+    ).await
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn admission_cannot_rewrite_the_approved_config_map() -> Result<()> {
+    admission_substitution(
+        "data.title",
+        "configmaps",
+        r#"[JSONPatch{op:"replace",path:"/data/title",value:"substituted-title"}]"#.into(),
+        ".data.title",
+        "substituted-title",
+    )
+    .await
+}
+
+async fn admission_substitution(
+    field: &str,
+    resource: &str,
+    expression: String,
+    query: &str,
+    other: &str,
+) -> Result<()> {
+    use spelter_kubernetes::Deployment;
+    let ns = format!("admit-{}-{}", field.replace('.', "-"), std::process::id());
+    let (group, kind, example) = match resource {
+        "configmaps" => ("", "configmap", "--from-literal=title=expected"),
+        "deployments" => ("apps", "deployment", "--image=test.invalid/check"),
+        _ => unreachable!(),
+    };
+    kubectl(&["create", "namespace", &ns]);
+    let name = ns.clone();
+    let options = Options::stage("test");
+    let app = Stack::new("admit")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
+                let namespace = Namespace::existing(&cx, name);
+                namespace.config_map("page", [("title", "expected")])?;
+                namespace.deploy(Deployment::new("web", image).replicas(0))?;
+                Ok(())
+            }
+        });
+    let (_, review) = app.save_plan(&options).await?;
+    // Change the cluster's admission policy *after* review. Only intercept
+    // creates inside this test's own, otherwise empty namespace.
+    let policy = format!("{ns}.spelter.test");
+    let api = "admissionregistration.k8s.io/v1";
+    let rules = json!({"apiVersion":"v1","kind":"List","items":[
+        {
+            "apiVersion":api,"kind":"MutatingAdmissionPolicy","metadata":{"name":policy},
+            "spec":{
+                "reinvocationPolicy":"Never",
+                "matchConstraints":{
+                    "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":ns}},
+                    "resourceRules":[{"apiGroups":[group],"apiVersions":["v1"],
+                        "operations":["CREATE"],"resources":[resource]}]
+                },
+                "mutations":[{"patchType":"JSONPatch","jsonPatch":{"expression":expression}}]
+            }
+        },
+        {"apiVersion":api,"kind":"MutatingAdmissionPolicyBinding",
+         "metadata":{"name":policy},"spec":{"policyName":policy}}
+    ]});
+    let file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(&file, &rules)?;
+    let path = file.path().to_str().unwrap();
+    kubectl(&["create", "-f", path]);
+    // Wait for the apiserver's policy cache independently of Spelter.
+    let mut active = false;
+    for _ in 0..50 {
+        if kubectl(&[
+            "-n",
+            &ns,
+            "create",
+            kind,
+            "check",
+            example,
+            "--dry-run=server",
+            "-o",
+            &format!("jsonpath={{{query}}}"),
+        ]) == other
+        {
+            active = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let fresh = app.save_plan(&options).await;
+    let stale = app.apply_saved(&review, review.digest(), false).await;
+    let remaining = kubectl(&[
+        "-n",
+        &ns,
+        "get",
+        "deployment,serviceaccount,configmap",
+        "-o",
+        "name",
+    ]);
+    kubectl(&["delete", "-f", path]);
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    assert!(active, "the policy did not run");
+    for failure in [fresh.err(), stale.err()] {
+        let detail = failure.expect("accepted a changed object").to_string();
+        assert!(detail.contains(field), "{detail}");
+        assert!(!detail.contains(other));
+    }
+    assert!(
+        !remaining.contains("web") && !remaining.contains("page"),
+        "unexpected writes: {remaining}"
+    );
+    Ok(())
+}

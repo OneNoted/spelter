@@ -9,7 +9,7 @@ mod remote;
 pub use remote::*;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use spelter::{
@@ -37,6 +37,10 @@ pub struct Worker {
     pub bundle: Artifact,
     /// Bind one independent local namespace per name.
     pub kv: Vec<String>,
+    /// Local databases and buckets use fresh identifiers, never live resource IDs.
+    pub databases: Vec<String>,
+    pub buckets: Vec<String>,
+    pub producers: Vec<String>,
     /// For each name, bind a producer and deliver its batches to this Worker.
     pub queues: Vec<String>,
     /// Other local Workers, by binding name.
@@ -63,17 +67,33 @@ fn local_dir() -> PathBuf {
 }
 
 fn config_path(id: Identity<'_>) -> Result<PathBuf> {
-    Ok(std::path::absolute(local_dir())?
-        .join("workers")
-        .join(name(id))
-        .join("wrangler.json"))
+    Ok(worker_config(&std::path::absolute(local_dir())?, name(id)))
+}
+
+fn worker_config(root: &Path, name: impl AsRef<Path>) -> PathBuf {
+    root.join("workers").join(name).join("wrangler.json")
 }
 
 fn validate(props: &WorkerProps) -> Result<()> {
+    if !props.bundle.path.join("index.js").is_file() || !props.bundle.is_current()? {
+        return Err(Error::invalid(
+            "Worker bundle is missing or changed. Run the build action again",
+        ));
+    }
+    if let Some(assets) = &props.assets
+        && !assets.is_current()?
+    {
+        return Err(Error::invalid(
+            "the local Worker assets changed during the build",
+        ));
+    }
     let mut seen = BTreeSet::new();
     for key in props
         .kv
         .iter()
+        .chain(&props.databases)
+        .chain(&props.buckets)
+        .chain(&props.producers)
         .chain(&props.queues)
         .chain(props.services.keys())
         .chain(props.vars.keys())
@@ -98,13 +118,27 @@ fn config(id: Identity<'_>, props: &WorkerProps) -> Result<Vec<u8>> {
         let hash = spelter::Artifact::content_digest(format!("{worker}/{binding}"));
         kv.push(json!({"binding":binding,"id": &hash[..32]}));
     }
+    let databases: Vec<_> = props.databases.iter().map(|binding| {
+        let hash = spelter::Artifact::content_digest(format!("{worker}/{binding}"));
+        json!({"binding":binding, "database_name":format!("{worker}-{}", &hash[..12]), "database_id":&hash[..32]})
+    }).collect();
+    let buckets: Vec<_> = props
+        .buckets
+        .iter()
+        .map(|binding| {
+            let hash = spelter::Artifact::content_digest(format!("{worker}/{binding}"));
+            json!({"binding":binding, "bucket_name":format!("local-{}", &hash[..24])})
+        })
+        .collect();
     let mut producers = Vec::new();
     let mut consumers = Vec::new();
-    for binding in &props.queues {
+    for binding in props.queues.iter().chain(&props.producers) {
         let hash = spelter::Artifact::content_digest(format!("{worker}/{binding}"));
         let queue = format!("{worker}-{}", &hash[..12]);
         producers.push(json!({"binding":binding,"queue":queue}));
-        consumers.push(json!({"queue":queue,"max_batch_timeout":1}));
+        if props.queues.contains(binding) {
+            consumers.push(json!({"queue":queue,"max_batch_timeout":1}));
+        }
     }
     let services: Vec<_> = props
         .services
@@ -116,6 +150,8 @@ fn config(id: Identity<'_>, props: &WorkerProps) -> Result<Vec<u8>> {
         "main":std::path::absolute(props.bundle.path.join("index.js"))?,
         "compatibility_date":props.compatibility_date,
         "kv_namespaces":kv,
+        "d1_databases":databases,
+        "r2_buckets":buckets,
         "queues":{"producers":producers,"consumers":consumers},
         "services":services,
         "vars":props.vars,
@@ -141,7 +177,41 @@ fn attrs(id: Identity<'_>, props: &WorkerProps, bytes: &[u8]) -> Result<WorkerAt
     })
 }
 
+fn worker_description(r: &spelter::Inspection<'_>, fields: &[&str]) -> spelter::Description {
+    let mut access = serde_json::Map::new();
+    for &field in fields {
+        if let Some(value) = r.props.get(field) {
+            access.insert(field.into(), value.clone());
+        }
+    }
+    let mut description = spelter::Description {
+        access: Some(serde_json::Value::Object(access)),
+        ..Default::default()
+    };
+    for key in ["bundle", "assets"] {
+        if let Some(digest) = r.props[key]["digest"].as_str() {
+            description.artifacts.insert(key.into(), digest.into());
+        } else if key == "bundle" || !r.props[key].is_null() {
+            description.unpinned.push(key.into());
+        }
+    }
+    description
+}
+
 impl Provider<Worker> for Wrangler {
+    fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+        worker_description(
+            r,
+            &[
+                "kv",
+                "databases",
+                "buckets",
+                "producers",
+                "queues",
+                "services",
+            ],
+        )
+    }
     fn physical_key(&self, id: Identity<'_>, _: &WorkerProps) -> Result<String> {
         Ok(name(id))
     }
@@ -181,18 +251,6 @@ impl Provider<Worker> for Wrangler {
 
     async fn apply(&self, request: Apply<'_, Worker>) -> Result<WorkerAttrs> {
         let props = request.props;
-        if !props.bundle.path.join("index.js").is_file() || !props.bundle.is_current()? {
-            return Err(Error::invalid(
-                "Worker bundle is missing or changed. Run the build action again",
-            ));
-        }
-        if let Some(assets) = &props.assets
-            && !assets.is_current()?
-        {
-            return Err(Error::invalid(
-                "the local Worker assets changed during the build",
-            ));
-        }
         let bytes = config(request.identity, props)?;
         let path = config_path(request.identity)?;
         std::fs::create_dir_all(path.parent().unwrap())?;

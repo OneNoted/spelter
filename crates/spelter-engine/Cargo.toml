@@ -7,8 +7,10 @@ rust-version.workspace = true
 
 [dependencies]
 futures = "0.3.34"
+globset = "0.4"
 ring = "0.17.14"
 getrandom = "0.4.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 spelter-core.workspace = true
+tempfile = "3"

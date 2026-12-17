@@ -64,6 +64,8 @@ pub struct FunctionAttrs {
 pub(crate) const WIRING_ENV: &str = "SPELTER_WIRING";
 /// Names the parameter that holds the wiring that is secret.
 pub(crate) const SECRETS_ENV: &str = "SPELTER_SECRETS";
+/// A cold start must fetch the version deployed with this function.
+pub(crate) const SECRETS_VERSION_ENV: &str = "SPELTER_SECRETS_VERSION";
 
 /// What Lambda hands a running function.
 pub struct Env {
@@ -98,19 +100,39 @@ async fn wiring(config: &SdkConfig) -> Result<BTreeMap<String, Data>> {
         .map(|(field, value)| (field, Data::from(value)))
         .collect();
     if let Ok(parameter) = std::env::var(SECRETS_ENV) {
+        let version = std::env::var(SECRETS_VERSION_ENV)
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                Error::invalid("the deployment did not pin the secret parameter version")
+            })?;
         let found = aws_sdk_ssm::Client::new(config)
             .get_parameter()
-            .name(&parameter)
+            .name(format!("{parameter}:{version}"))
             .with_decryption(true)
             .send()
             .await
             .map_err(|error| describe(&error).context("reading the function's secrets"))?;
         let value = found
             .parameter()
-            .and_then(|parameter| parameter.value())
-            .unwrap_or("{}");
-        let secrets: BTreeMap<String, serde_json::Value> = serde_json::from_str(value)?;
+            .filter(|p| {
+                p.version() == version
+                    && p.name() == Some(&parameter)
+                    && p.r#type() == Some(&aws_sdk_ssm::types::ParameterType::SecureString)
+            })
+            .and_then(|p| p.value())
+            .ok_or_else(|| {
+                Error::invalid("SSM did not return the deployed SecureString version")
+            })?;
+        let secrets: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(value).map_err(|_| Error::invalid("invalid secret wiring"))?;
         for (field, value) in secrets {
+            if wiring.contains_key(&field) {
+                return Err(Error::invalid(
+                    "a binding has both secret and public wiring",
+                ));
+            }
             wiring.insert(field, Data::Leaf(spelter::Hidden::new(value)));
         }
     }
@@ -173,7 +195,12 @@ pub struct NoHandler(());
 ///
 /// `B` is everything its handler is given: a struct of bindings.
 ///
-/// ```ignore
+/// ```no_run
+/// use spelter::prelude::*;
+/// use spelter_aws::{lambda, s3};
+///
+/// declare! { pub Notes: s3::Bucket = s3::Bucket::new("Notes"); }
+///
 /// #[derive(Bindings)]
 /// struct Api {
 ///     notes: s3::GetObject<Notes>,
@@ -228,15 +255,9 @@ impl<B> Function<B> {
     /// build runs then.
     #[cfg(not(spelter_function))]
     fn with_code(mut self) -> Self {
-        let (build, architecture) = (self.build.clone(), self.architecture);
-        let name = self.declaration.id().to_string();
-        let code = Output::compute(move || {
-            let (build, name) = (build.clone(), name.clone());
-            async move {
-                super::compile::build(&build, architecture)
-                    .await
-                    .with_context(|| format!("building {name}"))
-            }
+        let code = Output::shared(super::compile::Package {
+            build: self.build.clone(),
+            architecture: self.architecture,
         });
         self.declaration.set::<CodeArtifact>("code", code);
         self
@@ -412,10 +433,13 @@ impl<B: Bindings<Function> + Send + Sync> Resource for Function<B> {
 /// The value never goes into the function's environment variables, which
 /// anyone who can read the function's configuration can see, and never
 /// into spelter's state. It is stored in an encrypted Parameter Store
-/// parameter that only this function's role may read, and fetched once per
-/// cold start.
+/// parameter. The role grants read access to that parameter. At each cold
+/// start the function reads the version pinned in its configuration.
 ///
-/// ```ignore
+/// ```
+/// use spelter::Bindings;
+/// use spelter_aws::lambda;
+///
 /// spelter::secret! {
 ///     /// The Stripe API key.
 ///     pub StripeKey = "STRIPE_API_KEY";
@@ -426,8 +450,9 @@ impl<B: Bindings<Function> + Send + Sync> Resource for Function<B> {
 ///     stripe: lambda::SecretValue<StripeKey>,
 /// }
 ///
-/// // in the handler:
-/// let key: &str = api.stripe.expose();
+/// fn key(api: &Api) -> &str {
+///     api.stripe.expose()
+/// }
 /// ```
 pub struct SecretValue<S> {
     value: Secret<String>,

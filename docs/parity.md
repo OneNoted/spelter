@@ -1,5 +1,11 @@
 # Alchemy parity in Rust
 
+The near-term goal is to replace Alchemy for a whole application on
+supported services. Start with the [workflow comparison](experience.md)
+and [local measurements](benchmarks.md). The number of provider packages
+is a separate inventory. A workflow counts when the app can run it,
+recover from a failure, and produce evidence a person or agent can check.
+
 The target is the behaviour of [Alchemy 2.0.0-beta.88 at 7a86ccea][baseline].
 Start with a user program and compare what gets declared, the plan, the
 provider calls, the resulting state and the next deploy. Repeat with a
@@ -22,7 +28,8 @@ A provider name alone says little about which operations and options work.
   the scope, which overrides the deploy flag. Preserve the difference
   between omitted and false in a round trip through the document.
 - [x] [Removal policies][policy] and [protection][protect]. Persist changes
-  even on a no-op. Refuse deletion, destroy and replacement while protected.
+  even without provider writes. Show policy changes during review.
+  Refuse deletion, destroy and replacement while protected.
   A failed update cannot lift protection. Finishing cleanup of an older
   generation can proceed while the current one is protected.
 - [x] [Namespaced bindings][namespaces]. Instantiate the notes application
@@ -80,6 +87,13 @@ a cloud reports a write or whether IAM accepts a policy.
   stable attributes and local overrides. Linked default providers can clean
   up the last declaration. Explicitly configured providers still need their
   configuration. Reject downgrades.
+- [x] [Multiple configurations](../crates/spelter/tests/providers.rs).
+  Use the same provider in different destinations, detect aliases that
+  point to the same object and keep the original client during cleanup.
+  Upgrade state with secret fingerprints intact.
+- [x] [Independent provider](../crates/cargo-spelter/tests/provider.rs).
+  Generate, compile and test a standalone crate and use it in another app.
+  Catch missing effects and discarded credentials with the public suite.
 - [x] List managed and unmanaged objects through `App::list`. Verify queue
   enumeration with the AWS emulator. Pass protection through to provider
   planning and apply so a provider can reject a destructive in-place update.
@@ -87,8 +101,16 @@ a cloud reports a write or whether IAM accepts a policy.
   commands, resource types and state stores. Open only the selected store.
   Enumerate buckets, queues, functions and event source mappings without
   evaluating the stack. Verify the AWS account through a provider command.
-- [ ] Cover authentication contributions, combining multiple dev services
-  in one session and resource-specific searches.
+- [x] Discover linked authentication checks. Verify the default AWS and
+  Kubernetes identities against an emulator and a disposable cluster.
+  Test Cloudflare token status with mock HTTP responses.
+- [x] [Select a subgraph](../crates/spelter/tests/selection.rs) before builds.
+  Include dependencies, refuse conflicting exclusions, and keep omitted
+  consumers safe through a [saved apply](../examples/files/tests/cli.rs).
+- [x] Filter the public results of `list` by fields and JSON pointers.
+  [Search for a bucket by name and tag](../examples/notes/tests/emulator.rs).
+- [ ] Combine several providers' dev services in one session. Push
+  search filters down to providers where their APIs support it.
 - [x] **[Drift](https://alchemy.run/cli/drift/).** Detect missing, modified,
   foreign and interrupted resources. Repair from recorded inputs without
   evaluating the program or refreshing outputs. Rewire direct references
@@ -162,6 +184,9 @@ scripts/check postgres
   Match message IDs with handler logs, verify the failed job's second
   attempt and check visible and in-flight counts. Separately send a mixed
   batch and verify [partial batch responses][batches].
+- [x] [Check current and versioned S3 reads separately](../examples/notes/tests/scopes.rs).
+  Inspect the generated grants and [read two versions](../examples/notes/tests/emulator.rs)
+  against the emulator, including a historical read after deletion.
 - [x] [Typed RPC](../crates/spelter-aws/tests/ui/rpc_signature.rs) rejects
   mismatched arguments and results. [Swap the HTTP handler's destination](../examples/jobs/tests/calls.rs)
   between Lambda and SQS. Check both plans, the input and output grants of
@@ -203,13 +228,22 @@ scripts/check postgres
   isolated copies concurrently. Check teardown after failure and panic.
   Support local defaults with explicit remote overrides. Use `dev_$USER`
   for `--local` and `test_$USER` for the harness.
-- [ ] Add profile creation and login, external secret services, remote
-  log streaming and hosted CI previews.
+- [x] [Check local tools](../crates/cargo-spelter/tests/entry.rs) before
+  compiling the stack. Discover commands and flags and distinguish a
+  failed plan from one with changes with `plan --check --json`.
+- [x] List AWS profiles and Kubernetes contexts. Exercise the
+  [native login commands](../scripts/test_auth.py) for AWS SSO and
+  scoped Wrangler access with stand-in tools.
+- [x] Fetch recent application logs and follow a tail. Check the
+  [shared reader](../crates/spelter/tests/logs.rs), CloudWatch in AWS
+  Emulator, pod logs on kind, and Workers Logs against a simulated API.
+- [ ] Check sign-in and log delivery on live accounts. Add shared profile
+  management, external secret sources, and hosted CI previews.
 
 Run `scripts/check aws` and `scripts/check lambda` with AWS Emulator installed.
 The [live check](../scripts/verify-aws) requires an explicit profile and region,
 creates billable resources and exposes a public Notes URL. See the
-[setup and cleanup instructions](../README.md#try-it).
+[setup and cleanup instructions](aws.md#deploy-to-a-dedicated-account).
 
 ### 3. Repeat on Cloudflare, then expand coverage
 
@@ -234,12 +268,30 @@ creates billable resources and exposes a public Notes URL. See the
 - [x] Follow typed service references from a local root. Run separate
   builds for the gateway and API, consume a typed queue and use
   `dev -- COMMAND` to exercise the handler over HTTP.
+- [x] [Keep the same local listener](../scripts/test_worker_reload.py)
+  across a Rust edit, rejected build, fixture change, and correction.
+  Check HTTP responses and retained KV contents throughout.
+- [x] Generate a [Workers AI project](workers-ai.md). Exercise routing,
+  chat, streamed bytes, embeddings, AI Search queries and indexing status,
+  and a Vectorize index with
+  [local fixtures](../scripts/test_worker_ai.py). Run the release modules
+  through `workerd` with [local HTTP and RPC services](../crates/spelter-worker/tests/fixtures/models.mjs).
+  Check upload metadata against Wrangler's dry run and opt-in public stage
+  URLs against a simulated API.
+- [x] Use the [shared Lean check](../crates/spelter-cloudflare/src/remote/website.rs)
+  to reject unapproved AI, search instance, index, log and preview access separately.
+- [ ] Check real model and index responses, public stage URLs, and
+  persisted logs on a disposable Cloudflare account.
 - [x] Decide production Worker updates with an [executable Lean 4 policy](../crates/spelter-cloudflare/proof).
   Prove exact public binding names and kinds, the allowed write, the
   absence of cleanup and the match between a proposed upload and the
   approved plan. Check with `scripts/check proof`.
-- [ ] Extend the proof beyond this publisher. The projection from Rust
-  plans and the provider effects still rely on implementation and tests.
+- [x] Extend [authorization checks](approvals.md) to the shared engine.
+  Check sealed inputs, targets, provider access, secret routes, imports,
+  approved operations and completion records. Retry after interruptions
+  and refuse a larger change. Exercise the CLI on Files, Notes, Jobs and Links.
+- [ ] Verify the projection from Rust, the executor and the provider effects.
+  These remain trusted.
 - [x] Migrate a production stage from disk to [D1](../state-worker).
   Compare full archives, plans and drift. Test concurrent writers and stale locks.
 - [x] Separate the [publisher](../crates/spelter-cloudflare/src/remote/website/release.rs)
@@ -250,10 +302,33 @@ creates billable resources and exposes a public Notes URL. See the
 - [x] Index the 48 pinned [packages][packages] by direct declarations,
   exports and test files. See the [reproducible inventory](provider-inventory.md).
 - [ ] Review indirect factories and map individual operations, bindings
-  and tests to Rust. Cover other clouds, websites, containers, Kubernetes,
+  and tests to Rust. Cover other clouds, websites, containers,
   databases, GitHub, SaaS and workload identity. Track [Domain](https://alchemy.run/domain/),
   [AI](https://alchemy.run/ai/), [Cluster](https://alchemy.run/cluster/),
   durable actors and workflows as separate public APIs.
+
+### 4. Kubernetes
+
+These checks use the [current Kubernetes surface](https://alchemy.run/kubernetes/)
+as a reference and exercise [Links](../examples/links/README.md) on kind.
+Run `scripts/check kubernetes`. This is separate from the pinned inventory.
+
+- [x] [Use selected kubeconfig contexts](kubernetes.md), disposable clusters,
+  namespace ownership, generated service accounts, scoped ConfigMap RBAC,
+  Services, Ingress, Deployments, Jobs and CronJobs.
+- [x] [Reconcile against a real API](../crates/spelter-kubernetes/tests/cluster.rs).
+  Exercise dry runs, server-side apply conflicts, readiness, rollout failure,
+  drift, correction, replacement and deletion preconditions. Install a
+  rendered Helm chart and a custom resource with its CRD.
+- [x] Build Rust executables, load verified images into kind and publish
+  to a [temporary TLS registry](../crates/spelter-kubernetes/tests/registry.rs).
+  Run the app through a port forward and [reload after a failed build](../scripts/test_links_reload.py).
+- [x] [Interrupt and resume a reviewed deployment](../scripts/test_kubernetes.py),
+  inspect mounted keys and verify requests, delivery retries, SQL privileges
+  and Redis ACLs. Exercise a separate ConfigMap publisher with restricted RBAC.
+- [ ] Run on a managed cluster with registry pulls and a real ingress controller.
+  Extend chart handling to hooks and test more custom controllers. Track
+  network policies and persistent storage as separate lifecycle cases.
 
 [baseline]: https://github.com/alchemy-run/alchemy/tree/7a86cceafbaecf9837326e7d4c06f10772e851fc
 [replacement]: https://github.com/alchemy-run/alchemy/blob/7a86cceafbaecf9837326e7d4c06f10772e851fc/packages/alchemy/test/apply.test.ts#L10712-L10859

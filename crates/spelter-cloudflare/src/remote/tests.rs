@@ -19,6 +19,35 @@ fn ok(result: Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({"success":true,"result":result}))
 }
 
+#[tokio::test]
+async fn token_status_checks_only_the_selected_scope_and_projects_public_fields() {
+    use wiremock::matchers::{header, path};
+    let server = MockServer::start().await;
+    let cloud = Cloudflare::mock(server.uri());
+    for (endpoint, status) in [
+        (format!("/accounts/{ACCOUNT}/tokens/verify"), "active"),
+        ("/user/tokens/verify".to_owned(), "expired"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(header("Authorization", "Bearer test-credential"))
+            .respond_with(ok(json!({"id": ZONE, "status": status, "extra":"private"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let identity = cloud.verify_token(Some(ACCOUNT)).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(identity).unwrap(),
+        json!({"principal":format!("token:{ZONE}"), "destination": format!("cloudflare:{ACCOUNT}")})
+    );
+    let error = cloud.verify_token(None).await.unwrap_err().to_string();
+    assert!(error.contains("not active"));
+    assert!(!error.contains("private") && !error.contains("test-credential"));
+    assert!(cloud.verify_token(Some("bad/account")).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 fn missing() -> ResponseTemplate {
     ResponseTemplate::new(404).set_body_json(json!({"success":false,"errors":[{"code":10007}]}))
 }
@@ -30,14 +59,26 @@ pub(super) fn bundle() -> tempfile::TempDir {
     dir
 }
 
+fn upload_metadata(body: &[u8]) -> Value {
+    String::from_utf8_lossy(body)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|json| json.get("main_module").is_some())
+        .expect("missing multipart Worker metadata")
+}
+
 #[derive(Default)]
 pub(super) struct Cloud {
     metadata: Option<Value>,
     domain: Option<Value>,
+    pub(super) expected_bindings: Option<Value>,
+    log_events: Vec<Value>,
     pub(super) writes: Vec<String>,
     take_name_during_upload: bool,
     lose_reservation_reply: bool,
     pub(super) public_dev_url: bool,
+    pub(super) account_subdomain: Option<String>,
+    pub(super) worker_name: Option<String>,
 }
 
 impl Cloud {
@@ -51,6 +92,37 @@ impl Cloud {
             .strip_prefix(&format!("/accounts/{ACCOUNT}/workers/"))
             .unwrap();
         let method = req.method.as_str();
+        if path == "observability/telemetry/query" {
+            assert_eq!(method, "POST");
+            let query = req.body_json::<Value>().unwrap();
+            assert_eq!(query["view"], "events");
+            assert_eq!(
+                query["parameters"]["filters"],
+                json!([
+                    {"key":"$workers.scriptName","type":"string","operation":"eq","value":"demo"},
+                    {"key":"$workers.scriptVersion.id","type":"string","operation":"eq","value":"ab12"}
+                ])
+            );
+            assert!(query["timeframe"]["from"].as_u64() < query["timeframe"]["to"].as_u64());
+            let start = if let Some(after) = query.get("offset") {
+                assert_eq!(query["offsetDirection"], "next");
+                self.log_events
+                    .iter()
+                    .position(|event| event["$metadata"]["id"] == *after)
+                    .unwrap()
+                    + 1
+            } else {
+                0
+            };
+            let count = query["limit"].as_u64().unwrap() as usize;
+            let events = self
+                .log_events
+                .iter()
+                .skip(start)
+                .take(count)
+                .collect::<Vec<_>>();
+            return ok(json!({"events":{"events":events}}));
+        }
         if method != "GET" {
             self.writes.push(format!("{method} {path}"));
         }
@@ -67,11 +139,14 @@ impl Cloud {
             return ok(json!({"jwt":"completed-assets"}));
         }
         assert_eq!(auth, "Bearer test-credential");
-        match (method, path) {
+        let name = self.worker_name.as_deref().unwrap_or("demo");
+        let normalized = path.replacen(&format!("scripts/{name}"), "scripts/demo", 1);
+        match (method, normalized.as_str()) {
+            ("GET", "subdomain") => ok(json!({"subdomain":self.account_subdomain})),
             ("POST", "workers") => {
                 assert!(self.metadata.is_none());
                 let worker: Value = req.body_json().unwrap();
-                assert_eq!(worker["name"], "demo");
+                assert_eq!(worker["name"], name);
                 assert_eq!(
                     worker["subdomain"],
                     json!({"enabled":false,"previews_enabled":false})
@@ -94,16 +169,17 @@ impl Cloud {
                 let body = String::from_utf8_lossy(&req.body);
                 assert!(body.contains("application/javascript+module"));
                 assert!(body.contains("application/wasm"));
-                let metadata: Value = body
-                    .lines()
-                    .find_map(|line| serde_json::from_str(line).ok())
-                    .unwrap();
-                assert_eq!(metadata["assets"]["jwt"], "completed-assets");
-                assert_eq!(
-                    metadata["bindings"],
-                    json!([{"name":"FLAG","type":"plain_text","text":"false"}])
-                );
-                assert_eq!(metadata["limits"], json!({"cpu_ms":20, "subrequests":8}));
+                let metadata = upload_metadata(&req.body);
+                if let Some(expected) = &self.expected_bindings {
+                    assert_eq!(&metadata["bindings"], expected);
+                } else {
+                    assert_eq!(metadata["assets"]["jwt"], "completed-assets");
+                    assert_eq!(
+                        metadata["bindings"],
+                        json!([{"name":"FLAG","type":"plain_text","text":"false"}])
+                    );
+                    assert_eq!(metadata["limits"], json!({"cpu_ms":20, "subrequests":8}));
+                }
                 self.metadata = Some(metadata);
                 ok(json!({}))
             }
@@ -124,19 +200,17 @@ impl Cloud {
             })),
             ("POST" | "GET", "scripts/demo/subdomain") => {
                 if method == "POST" {
-                    assert_eq!(
-                        req.body_json::<Value>().unwrap(),
-                        json!({"enabled":false,"previews_enabled":false})
-                    );
-                    self.public_dev_url = false;
+                    let body = req.body_json::<Value>().unwrap();
+                    assert_eq!(body["previews_enabled"], false);
+                    self.public_dev_url = body["enabled"].as_bool().unwrap();
                 }
                 ok(json!({"enabled": self.public_dev_url,"previews_enabled":false}))
             }
             ("GET", "domains") => {
-                assert!(matches!(
-                    req.url.query(),
-                    Some("hostname=app.example.com" | "service=demo")
-                ));
+                assert!(
+                    req.url.query() == Some("hostname=app.example.com")
+                        || req.url.query() == Some(format!("service={name}").as_str())
+                );
                 ok(json!(self.domain.as_slice()))
             }
             ("PUT", "domains") => {
@@ -201,6 +275,335 @@ async fn fixture() -> (MockServer, Arc<Mutex<Cloud>>, spelter::App) {
     (server, cloud, app)
 }
 
+#[tokio::test]
+async fn worker_logs_are_explicit_and_limited_to_the_confirmed_version() {
+    use spelter::futures::TryStreamExt;
+    let (server, cloud) = mock_cloud().await;
+    cloud.lock().unwrap().expected_bindings = Some(json!([]));
+    let state = MemoryState::new();
+    let dir = bundle();
+    let options = Options::stage("prod");
+    let app = |logging| {
+        let code = Artifact::from_path(dir.path()).unwrap();
+        Stack::new("web")
+            .state(state.clone())
+            .provide(Cloudflare::mock(server.uri()))
+            .program(move |cx| {
+                let script =
+                    WorkerScript::new("Worker", ACCOUNT, "demo", code.clone(), "2026-10-01");
+                async move {
+                    cx.add(if logging { script.logs(true) } else { script });
+                    Ok(())
+                }
+            })
+    };
+    let program = app(true);
+    let (_, approval) = program.save_plan(&options).await.unwrap();
+    let (_, without) = app(false).save_plan(&options).await.unwrap();
+    assert!(
+        approval
+            .permissions()
+            .unwrap()
+            .check(&without.permissions().unwrap())
+            .is_err()
+    );
+    program
+        .apply_saved(&approval, approval.digest(), false)
+        .await
+        .unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let event = |id, age: u64, version| {
+        json!({
+            "timestamp": now - age,
+            "$metadata":{"id":id,"requestId":"req","message":"same"},
+            "$workers":{"scriptName":"demo","scriptVersion":{"id":version},"event":{"request":"unrelated"}},
+            "source":"unrelated"
+        })
+    };
+    {
+        let mut service = cloud.lock().unwrap();
+        assert_eq!(
+            service.metadata.as_ref().unwrap()["observability"],
+            json!({
+                "enabled":true, "logs":{"enabled":true,"persist":true,"invocation_logs":false}
+            })
+        );
+        service.writes.clear();
+        service.log_events = vec![
+            event("a", 9000, "ab12"),
+            event("b", 6000, "ab12"),
+            event("a", 9000, "ab12"),
+        ];
+    }
+    let lines: Vec<_> = program
+        .logs(&options, Default::default())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].timestamp < lines[1].timestamp);
+    assert!(
+        lines
+            .iter()
+            .all(|l| l.message == "same" && l.source.as_deref() == Some("req"))
+    );
+    let query = spelter::LogQuery {
+        since: Some(std::time::UNIX_EPOCH),
+        limit: Some(1),
+        tail: true,
+    };
+    let stream = program.logs(&options, query).await.unwrap();
+    assert_eq!(stream.try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    // Neither an out-of-window event nor an event without a message
+    // should use up the caller's requested line count.
+    let mut empty = event("empty", 2000, "ab12");
+    empty["$metadata"]["message"] = Value::Null;
+    cloud.lock().unwrap().log_events = vec![
+        event("old", 4_000_000, "ab12"),
+        empty,
+        event("recent", 1000, "ab12"),
+    ];
+    let lines = program
+        .logs(
+            &options,
+            spelter::LogQuery {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0]
+            .timestamp
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+        u128::from(now - 1000)
+    );
+    cloud.lock().unwrap().log_events = vec![event("c", 10000, "foreign")];
+    assert!(program.logs(&options, Default::default()).await.is_err());
+    assert!(cloud.lock().unwrap().writes.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "compares a multipart upload with Wrangler. Use scripts/check edge"]
+async fn ai_upload_matches_wrangler_dry_run() {
+    use spelter_worker::{Ai, AiSearch, Vectorize, WorkerBindings};
+
+    #[derive(WorkerBindings)]
+    struct Inbox {
+        inference: Ai,
+        docs: Vectorize,
+        help: AiSearch,
+    }
+
+    // Let Wrangler translate an independent config into the same wire format.
+    // The dry run only packages a stub. It never serves or calls a model.
+    let dir = bundle();
+    let root = dir.path();
+    let code = Artifact::from_path(root).unwrap();
+    let reference = tempfile::tempdir().unwrap();
+    let path = reference.path();
+    fs::copy(root.join("index.js"), path.join("index.js")).unwrap();
+    let config = json!({
+        "name":"demo", "main":"index.js", "compatibility_date":"2026-10-01",
+        "ai":{"binding":"INFERENCE"},
+        "ai_search":[{"binding":"HELP","instance_name":"help-center"}],
+        "vectorize":[{"binding":"DOCS","index_name":"support"}],
+        "observability":{"enabled":true,"logs":{"enabled":true,"persist":true,"invocation_logs":false}}
+    });
+    fs::write(path.join("wrangler.json"), config.to_string()).unwrap();
+    let mut command = std::process::Command::new("wrangler");
+    spelter::tool_environment(&mut command);
+    let status = command
+        .current_dir(path)
+        .env("HOME", path)
+        .env("USERPROFILE", path)
+        .env("WRANGLER_SEND_METRICS", "false")
+        .args(["deploy", "--dry-run", "--no-bundle", "--outfile", "upload"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let body = fs::read(path.join("upload")).unwrap();
+    let mut expected = upload_metadata(&body);
+    let bindings = expected["bindings"].as_array_mut().unwrap();
+    assert_eq!(bindings.len(), 3);
+    bindings.sort_by_key(|binding| binding["name"].as_str().unwrap().to_owned());
+
+    let (server, cloud) = mock_cloud().await;
+    cloud.lock().unwrap().expected_bindings = Some(expected["bindings"].clone());
+    let app = Stack::new("web")
+        .state(MemoryState::new())
+        .provide(Cloudflare::mock(server.uri()))
+        .program(move |cx| {
+            cx.add(
+                WorkerScript::new("Worker", ACCOUNT, "demo", code.clone(), "2026-10-01")
+                    .bindings(Inbox {
+                        inference: Ai,
+                        docs: Vectorize::new("support"),
+                        help: AiSearch::new("help-center"),
+                    })
+                    .logs(true),
+            );
+            std::future::ready(Ok(()))
+        });
+    app.deploy(&Options::stage("prod")).await.unwrap();
+    let service = cloud.lock().unwrap();
+    let actual = service.metadata.as_ref().unwrap();
+    for field in ["main_module", "compatibility_date", "observability"] {
+        assert_eq!(actual[field], expected[field], "{field}");
+    }
+}
+
+#[tokio::test]
+async fn ai_access_is_reviewed_and_uploaded_as_one_native_binding() {
+    #[derive(spelter_worker::WorkerBindings)]
+    struct Inference {
+        inference: spelter_worker::Ai,
+    }
+
+    let (server, cloud) = mock_cloud().await;
+    cloud.lock().unwrap().expected_bindings = Some(json!([{"name":"INFERENCE","type":"ai"}]));
+    let state = MemoryState::new();
+    let dir = bundle();
+    let options = Options::stage("prod");
+    let app = |grant| {
+        let code = Artifact::from_path(dir.path()).unwrap();
+        Stack::new("web")
+            .state(state.clone())
+            .provide(Cloudflare::mock(server.uri()))
+            .program(move |cx| {
+                let script =
+                    WorkerScript::new("Worker", ACCOUNT, "demo", code.clone(), "2026-10-01");
+                async move {
+                    cx.add(if grant {
+                        script.bindings(Inference {
+                            inference: spelter_worker::Ai,
+                        })
+                    } else {
+                        script
+                    });
+                    Ok(())
+                }
+            })
+    };
+    let (_, initial) = app(false).save_plan(&options).await.unwrap();
+    let policy = initial.permissions().unwrap();
+    let program = app(true);
+    let (_, approval) = program.save_plan(&options).await.unwrap();
+    let requested = approval.permissions().unwrap();
+    assert_eq!(
+        requested.resources["Worker"].access.additional,
+        Some(json!({"resources":{"INFERENCE":{"type":"ai"}}}))
+    );
+    assert!(requested.check(&policy).is_err());
+    requested.check(&requested).unwrap();
+    assert!(cloud.lock().unwrap().writes.is_empty());
+    program
+        .apply_saved(&approval, approval.digest(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        program
+            .plan(&options)
+            .await
+            .unwrap()
+            .change("Worker")
+            .unwrap()
+            .action,
+        spelter::Action::Noop
+    );
+    let cloud = cloud.lock().unwrap();
+    assert!(cloud.domain.is_none() && !cloud.public_dev_url);
+    assert_eq!(
+        cloud
+            .writes
+            .iter()
+            .filter(|w| w.as_str() == "PUT scripts/demo")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn ai_search_requires_a_single_valid_instance_name_and_a_recent_compatibility_date() {
+    let check = |name: &str, date| {
+        let binding = Binding::AiSearch {
+            instance_name: name.into(),
+        };
+        validate_bindings(&BTreeMap::from([("HELP".into(), binding)]), date)
+    };
+    for name in [
+        "",
+        "ALL",
+        "other/instance",
+        "a--b",
+        "docs-",
+        &"a".repeat(65),
+    ] {
+        assert!(check(name, "2026-03-27").is_err(), "{name}");
+    }
+    for date in ["2026-03-26", "garbage", "2026-04-31"] {
+        assert!(check("help-center", date).is_err(), "{date}");
+    }
+    check("help_1-center", "2026-03-27").unwrap();
+}
+
+#[tokio::test]
+async fn vectorize_is_bound_to_the_reviewed_index() {
+    #[derive(spelter_worker::WorkerBindings)]
+    struct Search {
+        ai: spelter_worker::Ai,
+        docs: spelter_worker::Vectorize,
+    }
+
+    let (server, cloud) = mock_cloud().await;
+    cloud.lock().unwrap().expected_bindings = Some(json!([
+        {"name":"AI","type":"ai"},
+        {"name":"DOCS","type":"vectorize","index_name":"support"}
+    ]));
+    let state = MemoryState::new();
+    let dir = bundle();
+    let options = Options::stage("prod");
+    let app = |index: &'static str| {
+        let code = Artifact::from_path(dir.path()).unwrap();
+        Stack::new("web")
+            .state(state.clone())
+            .provide(Cloudflare::mock(server.uri()))
+            .program(move |cx| {
+                let script =
+                    WorkerScript::new("Worker", ACCOUNT, "demo", code.clone(), "2026-10-01")
+                        .bindings(Search {
+                            ai: spelter_worker::Ai,
+                            docs: spelter_worker::Vectorize::new(index),
+                        });
+                async move {
+                    cx.add(script);
+                    Ok(())
+                }
+            })
+    };
+    assert!(app("").plan(&options).await.is_err());
+    let program = app("support");
+    let (_, approval) = program.save_plan(&options).await.unwrap();
+    let policy = approval.permissions().unwrap();
+    let (_, other) = app("other").save_plan(&options).await.unwrap();
+    assert!(other.permissions().unwrap().check(&policy).is_err());
+    assert!(cloud.lock().unwrap().writes.is_empty());
+    program
+        .apply_saved(&approval, approval.digest(), false)
+        .await
+        .unwrap();
+    assert!(program.plan(&options).await.unwrap().is_noop());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_worker_build_follows_changes_in_the_code_and_ignores_checkout_paths() {
@@ -246,6 +649,8 @@ async fn a_worker_build_follows_changes_in_the_code_and_ignores_checkout_paths()
     };
     let (first, app) = checkout();
     app.document(&opts).await.unwrap();
+    let graph = app.graph(&opts).await.unwrap();
+    assert_eq!(graph.nodes["Worker"].unpinned, ["bundle", "assets"]);
     assert!(!first.path().join("runs").exists());
     app.deploy(&opts).await.unwrap();
     assert_eq!(
@@ -389,7 +794,7 @@ async fn retry_finishes_an_empty_worker_and_recovers_a_lost_domain_reply() {
 }
 
 #[tokio::test]
-async fn changing_pinned_bytes_does_not_start_an_upload() {
+async fn changed_modules_or_assets_stop_before_the_first_checkpoint() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(missing())
@@ -397,22 +802,35 @@ async fn changing_pinned_bytes_does_not_start_an_upload() {
         .await;
     let dir = bundle();
     let pinned = Artifact::from_path(dir.path()).unwrap();
-    fs::write(dir.path().join("index_bg.wasm"), b"edit").unwrap();
+    let assets = tempfile::tempdir().unwrap();
+    let home = assets.path().join("index.html");
+    fs::write(&home, b"home").unwrap();
+    let files = Artifact::from_path(assets.path()).unwrap();
     let app = Stack::new("stale")
         .state(MemoryState::new())
         .provide(Cloudflare::mock(server.uri()))
         .program(move |cx| {
-            cx.add(WorkerScript::new(
-                "Worker",
-                ACCOUNT,
-                "demo",
-                pinned.clone(),
-                "2026-10-01",
-            ));
+            cx.add(
+                WorkerScript::new("Worker", ACCOUNT, "demo", pinned.clone(), "2026-10-01")
+                    .assets(files.clone()),
+            );
             async { Ok(()) }
         });
-    let result = app.deploy(&Options::stage("test")).await.unwrap_err();
-    assert!(result.to_string().contains("artifact changed"));
+    let opts = Options::stage("test");
+    let (_, review) = app.save_plan(&opts).await.unwrap();
+    for path in [dir.path().join("index_bg.wasm"), home] {
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, b"edit").unwrap();
+        let err = app
+            .apply_saved(&review, review.digest(), false)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("artifact changed"), "{err}");
+        assert!(app.resources(&opts).await.unwrap().is_empty());
+        assert!(app.plan(&opts).await.is_err());
+        fs::write(&path, original).unwrap();
+    }
     assert!(
         server
             .received_requests()

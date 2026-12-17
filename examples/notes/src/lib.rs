@@ -4,7 +4,7 @@
 //! note, if the request carries the write token.
 //!
 //! Nothing here names a role, a policy or an environment variable. [`Api`]
-//! lists what the function is given, and the deploy gives it exactly that.
+//! lists the handler's dependencies. The provider also sets up logging.
 
 use spelter::prelude::*;
 use spelter_aws::lambda::{self, Body, Request, Response};
@@ -23,8 +23,7 @@ spelter::secret! {
     pub WriteToken = "NOTES_WRITE_TOKEN";
 }
 
-/// Everything the API is given. The function's role may do what these
-/// fields say and nothing else.
+/// The API reads and writes current notes. It has no history binding.
 #[derive(Bindings)]
 pub struct Api {
     read: s3::GetObject<Notes>,
@@ -86,10 +85,8 @@ async fn serve(api: &Api, request: Request) -> Result<Response<Body>, lambda::Er
 }
 
 /// The same declarations serve the normal deployer and local development.
-pub fn stack() -> spelter::App {
-    Stack::new("notes").program(|cx| async move {
-        let api = cx.add(api());
-        let bucket = cx.add(Notes);
-        Ok(outputs! { url: api.url, bucket: bucket.name })
-    })
+pub async fn stack(cx: Scope) -> Result<spelter::Outputs> {
+    let api = cx.add(api());
+    let bucket = cx.add(Notes);
+    Ok(outputs! { url: api.url, bucket: bucket.name })
 }

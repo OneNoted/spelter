@@ -32,17 +32,11 @@ pub struct BucketAttrs {
 
 /// An S3 bucket.
 ///
-/// ```ignore
-/// /// Where photos are stored.
-/// #[derive(Default)]
-/// pub struct Photos;
+/// ```
+/// use spelter_aws::s3;
 ///
-/// impl Declare for Photos {
-///     type Resource = s3::Bucket;
-///
-///     fn declare(self, _: &StackInfo) -> s3::Bucket {
-///         s3::Bucket::new("Photos")
-///     }
+/// spelter::declare! {
+///     pub Photos: s3::Bucket = s3::Bucket::new("Photos");
 /// }
 /// ```
 #[spelter::resource("AWS.S3.Bucket", attrs = BucketAttrs, provider = Aws)]
@@ -158,32 +152,33 @@ macro_rules! bucket_capability {
 bucket_capability! {
     /// The capability to read objects from the bucket `B`.
     ///
-    /// A function given one may call `s3:GetObject` on that bucket's
-    /// objects, and `s3:ListBucket` on the bucket so that a missing key is
-    /// reported as missing rather than as access denied.
+    /// Grants `s3:GetObject` on current objects and `s3:ListBucket` on
+    /// the bucket so a missing key can be distinguished from an access
+    /// denial. Bind [`GetObjectVersion`] for reads by version ID.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// use spelter::prelude::*;
+    /// use spelter_aws::s3;
+    ///
+    /// declare! { pub Photos: s3::Bucket = s3::Bucket::new("Photos"); }
+    ///
     /// #[derive(Bindings)]
     /// struct Api {
     ///     photos: s3::GetObject<Photos>,
     /// }
     ///
-    /// // in the handler:
-    /// let bytes = api.photos.get("cat.jpg").await?;
+    /// async fn thumbnail(api: &Api) -> Result<Option<Vec<u8>>> {
+    ///     api.photos.get("cat.jpg").await
+    /// }
     /// ```
-    GetObject, may = "read", actions = ["s3:GetObject", "s3:GetObjectVersion"], list_bucket = true
+    GetObject, may = "read", actions = ["s3:GetObject"], list_bucket = true
 }
 
 impl<B> GetObject<B> {
     /// The object's bytes, or `None` if there is no such key.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         match self.request(key).send().await {
-            Ok(object) => {
-                let bytes = object.body.collect().await.map_err(|error| {
-                    Error::msg(format!("reading s3://{}/{key}: {error}", self.bucket))
-                })?;
-                Ok(Some(bytes.to_vec()))
-            }
+            Ok(object) => collect(object.body, &self.bucket, key).await.map(Some),
             Err(error) if is_missing(&error) => Ok(None),
             Err(error) => {
                 Err(describe(&error).context(format!("getting s3://{}/{key}", self.bucket)))
@@ -202,10 +197,45 @@ impl<B> GetObject<B> {
     }
 
     /// A `GetObject` request for `key` with the bucket filled in, for the
-    /// options `get` does not cover (ranges, versions, conditions).
+    /// options `get` does not cover (ranges, conditions). Setting a
+    /// version ID here requires a separate [`GetObjectVersion`] grant.
     pub fn request(&self, key: &str) -> GetObjectFluentBuilder {
         self.client.get_object().bucket(&self.bucket).key(key)
     }
+}
+
+bucket_capability! {
+    /// Read specific versions of objects in `B`. Grants only
+    /// `s3:GetObjectVersion` on the bucket's objects. The caller must
+    /// supply the version ID, for example from a prior upload.
+    GetObjectVersion, may = "read versions of", actions = ["s3:GetObjectVersion"], list_bucket = false
+}
+
+impl<B> GetObjectVersion<B> {
+    /// Read the requested version. A missing version is an error.
+    pub async fn get(&self, key: &str, version: &str) -> Result<Vec<u8>> {
+        let object = self.request(key, version).send().await.map_err(|error| {
+            describe(&error).context(format!("getting a version of s3://{}/{key}", self.bucket))
+        })?;
+        collect(object.body, &self.bucket, key).await
+    }
+
+    /// A versioned request with the bucket, key and version ID filled in.
+    pub fn request(&self, key: &str, version: &str) -> GetObjectFluentBuilder {
+        self.client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .version_id(version)
+    }
+}
+
+async fn collect(body: ByteStream, bucket: &str, key: &str) -> Result<Vec<u8>> {
+    let bytes = body
+        .collect()
+        .await
+        .map_err(|error| Error::msg(format!("reading s3://{bucket}/{key}: {error}")))?;
+    Ok(bytes.to_vec())
 }
 
 bucket_capability! {

@@ -1,10 +1,10 @@
 //! Where secrets come from.
 //!
-//! A program never contains a secret. It names one, and the value is read
-//! when the program deploys, from the environment of whoever deploys: the
-//! process environment first, then a `.env` file in the working directory.
+//! A named source keeps secret material out of the declaration. By default
+//! the engine checks the process environment first, then the selected
+//! environment file. A custom [`SecretSource`] can read another store.
 //!
-//! ```ignore
+//! ```
 //! spelter::secret! {
 //!     /// The Stripe API key.
 //!     pub StripeKey = "STRIPE_API_KEY";
@@ -32,7 +32,13 @@ pub trait SecretSource: 'static {
     /// key in `.env`.
     const NAME: &'static str;
 
-    /// Read the value. Fails if it is not set.
+    /// Public guidance if reading fails. Set this for a custom reader.
+    /// The default explains how to set an environment secret. The engine
+    /// never displays the original reader error.
+    const HELP: Option<&'static str> = None;
+
+    /// Read the current value. Spelter fingerprints it during planning and
+    /// reads again before applying. Return a stable value until it rotates.
     fn read() -> Result<Secret<String>> {
         lookup(Self::NAME)
     }
@@ -95,55 +101,42 @@ fn parse_dotenv(contents: &str) -> HashMap<String, String> {
     values
 }
 
-struct EnvFile {
-    path: std::path::PathBuf,
-    values: HashMap<String, String>,
-}
-
-static DOTENV: OnceLock<EnvFile> = OnceLock::new();
+// Keep only the selected path. In particular a long-running process must
+// not keep every credential from .env, or miss rotation after approval.
+static DOTENV: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 #[cfg(not(spelter_function))]
 pub(crate) fn set_file(path: &Path) -> Result<()> {
-    let contents = std::fs::read_to_string(path)
+    std::fs::read_to_string(path)
         .map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     DOTENV
-        .set(EnvFile {
-            path: path.to_owned(),
-            values: parse_dotenv(&contents),
-        })
-        .map_err(|_| {
-            Error::invalid("the environment file was already read before parsing --env-file")
-        })
+        .set(path.to_owned())
+        .map_err(|_| Error::invalid("the environment file was already selected"))
 }
 
 pub(crate) fn configured(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .or_else(|| dotenv().values.get(name).cloned())
+    std::env::var(name).ok().or_else(|| {
+        let contents = std::fs::read_to_string(dotenv()).ok()?;
+        parse_dotenv(&contents).remove(name)
+    })
 }
 
-fn dotenv() -> &'static EnvFile {
-    DOTENV.get_or_init(|| {
-        let path = Path::new(".env");
-        let values = std::fs::read_to_string(path)
-            .map(|contents| parse_dotenv(&contents))
-            .unwrap_or_default();
-        EnvFile {
-            path: path.to_owned(),
-            values,
-        }
-    })
+fn dotenv() -> &'static Path {
+    DOTENV
+        .get()
+        .map_or_else(|| Path::new(".env"), |p| p.as_path())
+}
+
+pub(crate) fn help() -> String {
+    format!("Export it or add it to {}", dotenv().display())
 }
 
 /// Read the secret called `name`: from the process environment, else from
 /// `.env` in the working directory.
 pub fn lookup(name: &str) -> Result<Secret<String>> {
-    configured(name).map(Secret::new).ok_or_else(|| {
-        Error::invalid(format!(
-            "the secret {name} is not set; export it or add it to {}",
-            dotenv().path.display()
-        ))
-    })
+    configured(name)
+        .map(Secret::new)
+        .ok_or_else(|| Error::invalid(format!("the secret {name} is not set. {}", help())))
 }
 
 #[cfg(test)]
@@ -169,7 +162,7 @@ mod tests {
         let error = lookup("SPELTER_TEST_SECRET_THAT_IS_NOT_SET").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the secret SPELTER_TEST_SECRET_THAT_IS_NOT_SET is not set; export it or add it to .env"
+            "the secret SPELTER_TEST_SECRET_THAT_IS_NOT_SET is not set. Export it or add it to .env"
         );
     }
 }

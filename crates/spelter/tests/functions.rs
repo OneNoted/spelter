@@ -24,6 +24,7 @@ struct PlatformEnv {
 }
 
 thread_local! {
+    static FUNCTIONS: Mutex<BTreeMap<String, FuncAttrs>> = const { Mutex::new(BTreeMap::new()) };
     /// The environment the pretend platform starts a function with.
     static PLATFORM_ENV: Mutex<PlatformEnv> = Mutex::new(PlatformEnv::default());
     /// What the function answered when the pretend platform invoked it.
@@ -143,8 +144,15 @@ impl<B: Bindings<Func>> Provider<Func<B>> for Platform {
         Some(Forecast::<Func<B>>::update().know(|f| &f.name, &identity.physical_name()))
     }
 
-    async fn observe(&self, _: Observe<'_, Func<B>>) -> Result<Option<Found<FuncAttrs>>> {
-        Ok(None)
+    async fn observe(&self, req: Observe<'_, Func<B>>) -> Result<Option<Found<FuncAttrs>>> {
+        Ok(FUNCTIONS.with(|functions| {
+            functions
+                .lock()
+                .unwrap()
+                .get(&req.identity.physical_name())
+                .cloned()
+                .map(Found::Owned)
+        }))
     }
 
     async fn plan(&self, request: Planning<'_, Func<B>>) -> Result<Forecast<Func<B>>> {
@@ -158,17 +166,30 @@ impl<B: Bindings<Func>> Provider<Func<B>> for Platform {
     async fn apply(&self, request: Apply<'_, Func<B>>) -> Result<FuncAttrs> {
         let _ = request.props.memory;
         let (allowed, wiring) = spelter::allowed::<Func>(request.given)?;
-        Ok(FuncAttrs {
+        let attrs = FuncAttrs {
             name: request.identity.physical_name(),
             allowed,
             wiring: wiring
                 .into_iter()
                 .map(|(field, data)| (field, data.expose()))
                 .collect(),
-        })
+        };
+        FUNCTIONS.with(|functions| {
+            functions
+                .lock()
+                .unwrap()
+                .insert(attrs.name.clone(), attrs.clone())
+        });
+        Ok(attrs)
     }
 
-    async fn delete(&self, _: Delete<'_, Func<B>>) -> Result<()> {
+    async fn delete(&self, req: Delete<'_, Func<B>>) -> Result<()> {
+        FUNCTIONS.with(|functions| {
+            functions
+                .lock()
+                .unwrap()
+                .remove(&req.identity.physical_name())
+        });
         Ok(())
     }
 }
@@ -288,7 +309,7 @@ async fn a_binding_declares_the_resource_orders_the_deploy_and_wires_the_functio
     assert_eq!(
         plan.to_string(),
         format!(
-            "Plan: 2 to create\n\n+ Inventory (Test.Widget)\n    target {target:?}\n    + size: 2\n+ Api (Test.Func)\n    + memory: 128\n    + may read Inventory\n      [\"read {target}\"]\n"
+            "Plan: 2 to create\n\n+ Inventory (Test.Widget)\n    target {target:?}\n    + size: 2\n    provider permissions unreported\n+ Api (Test.Func)\n    + memory: 128\n    provider permissions unreported\n    + may read Inventory\n      [\"read {target}\"]\n"
         )
     );
 
@@ -556,7 +577,7 @@ async fn a_service_carries_its_resources_and_swapping_it_swaps_them() {
     assert_eq!(
         plan.to_string(),
         format!(
-            "Plan: 1 to create, 1 to update, 1 to delete\n\n+ Cellar (Test.Widget)\n    target {target:?}\n~ Shop (Test.Func)\n    - may no longer read Shelf\n      [\"read {shelf}\"]\n    + may read Cellar\n      [\"read {target}\"]\n- Shelf (Test.Widget)\n    target {shelf:?}\n"
+            "Plan: 1 to create, 1 to update, 1 to delete\n\n+ Cellar (Test.Widget)\n    target {target:?}\n    provider permissions unreported\n~ Shop (Test.Func)\n    provider permissions unreported\n    - may no longer read Shelf\n      [\"read {shelf}\"]\n    + may read Cellar\n      [\"read {target}\"]\n- Shelf (Test.Widget)\n    target {shelf:?}\n"
         )
     );
     let deployment = in_the_cellar.deploy(&options()).await.unwrap();
@@ -656,4 +677,68 @@ async fn functions_can_bind_each_other_by_stable_name() {
         );
     }
     assert!(app.plan(&options()).await.unwrap().is_noop());
+}
+
+#[tokio::test]
+async fn malformed_grant_groups_cannot_drop_or_shadow_a_binding() {
+    struct Duplicate;
+    impl Bindings<Func> for Duplicate {
+        type Wiring = spelter::Group;
+        fn grant(cx: &Scope) -> Result<Grant<Func, Self::Wiring>> {
+            Ok(Grant::group()
+                .field("client", Greeting::grant(cx)?)
+                .field("client", ReadWidget::<Inventory>::grant(cx)?))
+        }
+        async fn connect(_: Self::Wiring, _: &PlatformEnv) -> Result<Self> {
+            unreachable!()
+        }
+    }
+
+    let app = Stack::new("claims").program(|cx| async move {
+        Given::of::<Func, Duplicate>(&cx)?;
+        Ok(())
+    });
+    let err = app.document(&options()).await.unwrap_err();
+    assert!(err.to_string().contains("client"), "{err}");
+
+    for fields in [vec!["", "client"], vec!["a", "a.b"], vec!["a..b"]] {
+        let map = fields
+            .iter()
+            .map(|name| (name.to_string(), Data::from("a")))
+            .collect();
+        assert!(
+            spelter::connect::<Func, Greeting>(map, &PlatformEnv::default())
+                .await
+                .is_err()
+        );
+        let given = fields
+            .into_iter()
+            .map(|name| (name, json!({"capability":"test"})))
+            .collect::<BTreeMap<_, _>>();
+        let mut doc = spelter::Document::empty("claims", "test").write();
+        doc["resources"] = json!([{"id":"App","type":"Test.Func","given":given}]);
+        let error = spelter::Document::read(&doc).unwrap_err();
+        assert!(error.to_string().contains("binding"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn providers_cannot_attach_same_named_targets_from_a_different_evaluation() {
+    let saved = std::cell::RefCell::new(None);
+    let app = Stack::new("test").program(move |cx| {
+        let previous = saved.replace(Some(cx.add(Inventory)));
+        async move {
+            if let Some(previous) = previous {
+                let mut given = Given::of::<Func, Greeting>(&cx)?;
+                given.target("", &previous)?;
+            }
+            Ok(())
+        }
+    });
+    app.document(&options()).await.unwrap();
+    let err = app.document(&options()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("different stack evaluation"),
+        "{err}"
+    );
 }

@@ -15,21 +15,27 @@ use spelter_core::{Effect, Hidden, Identity, Opaque, Partial, Result, Tree};
 use crate::resource::{Attrs, Resource};
 use crate::value::Output;
 
-/// The last confirmed deploy of a resource.
-pub struct Prior<'a, R: Resource> {
+/// Public attributes available to observation, planning and deletion. The
+/// attrs macro generates PublicName for a Name containing secret fields.
+/// For other resources this is just the original attribute type.
+pub type PublicAttrs<R> = <<R as Resource>::Attrs as Attrs>::Public;
+
+/// The last confirmed deploy. Planning sees only public metadata. An update
+/// also has the authenticated private attributes from the previous apply.
+pub struct Prior<'a, R: Resource, A = <R as Resource>::Attrs> {
     /// The props it was deployed with.
     pub props: &'a R::Props,
     /// The attributes it reported.
-    pub attrs: &'a R::Attrs,
+    pub attrs: &'a A,
 }
 
-impl<R: Resource> Clone for Prior<'_, R> {
+impl<R: Resource, A> Clone for Prior<'_, R, A> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<R: Resource> Copy for Prior<'_, R> {}
+impl<R: Resource, A> Copy for Prior<'_, R, A> {}
 
 /// Which props differ from the last deploy.
 #[derive(Clone, Debug, Default)]
@@ -76,7 +82,7 @@ pub struct Observe<'a, R: Resource> {
     /// The attributes last reported for it, if any were. They may be out
     /// of date, and they are missing after a crash: finding the resource
     /// must not depend on them.
-    pub attrs: Option<&'a R::Attrs>,
+    pub attrs: Option<&'a PublicAttrs<R>>,
 }
 
 /// What [`Provider::observe`] found in the cloud.
@@ -98,7 +104,7 @@ pub struct Planning<'a, R: Resource> {
     pub identity: Identity<'a>,
     /// The last confirmed deploy. `None` when the resource is being
     /// created or replaced.
-    pub prior: Option<Prior<'a, R>>,
+    pub prior: Option<Prior<'a, R, PublicAttrs<R>>>,
     /// The props it should have. `None` while one of them depends on
     /// something that is not deployed yet.
     pub props: Option<&'a R::Props>,
@@ -169,7 +175,7 @@ impl<R: Resource> Forecast<R> {
     }
 
     /// Every attribute will be as `attrs` says.
-    pub fn attrs(mut self, attrs: &R::Attrs) -> Self {
+    pub fn attrs(mut self, attrs: &PublicAttrs<R>) -> Self {
         if let Ok(json) = serde_json::to_value(attrs) {
             self.attrs = Tree::from(json);
         }
@@ -222,6 +228,9 @@ impl<R: Resource> Forecast<R> {
 
 /// The input of [`Provider::apply`].
 pub struct Apply<'a, R: Resource> {
+    /// The engine observed an unowned target and the user explicitly
+    /// allowed taking it over. Check that the observed object is unchanged.
+    pub adopting: bool,
     /// Guard destructive in-place changes, including during repair.
     pub protected: bool,
     /// Which instance of which resource.
@@ -236,7 +245,7 @@ pub struct Apply<'a, R: Resource> {
     /// The last confirmed deploy, when this is an update.
     pub prior: Option<Prior<'a, R>>,
     /// The attributes last reported or observed for this instance, if any.
-    pub attrs: Option<&'a R::Attrs>,
+    pub attrs: Option<&'a PublicAttrs<R>>,
     /// Which props differ from `prior`.
     pub changes: &'a Changes,
 }
@@ -249,7 +258,7 @@ pub struct Delete<'a, R: Resource> {
     pub props: &'a R::Props,
     /// The attributes last reported for it. Missing if its create was
     /// never confirmed: deleting must not depend on them.
-    pub attrs: Option<&'a R::Attrs>,
+    pub attrs: Option<&'a PublicAttrs<R>>,
 }
 
 /// The lifecycle of one kind of resource.
@@ -259,10 +268,48 @@ pub struct Delete<'a, R: Resource> {
 /// that fails with [`Error::not_ready`](spelter_core::Error::not_ready) is
 /// tried again after a pause.
 pub trait Provider<R: Resource>: Send + Sync + 'static {
+    /// Report the access this provider requests and any immutable artifacts.
+    /// Must be deterministic, side-effect free and handle symbolic references.
+    fn describe(&self, _request: &spelter_core::Inspection<'_>) -> spelter_core::Description {
+        spelter_core::Description::default()
+    }
+
+    /// Use [`Observation::Always`](crate::Observation::Always) to reconcile
+    /// unchanged inputs. State-only generators have no service to observe.
+    fn observation(&self) -> crate::Observation {
+        crate::Observation::OnChange
+    }
+
+    /// May Spelter recreate a previously confirmed but now missing object?
+    /// Return false for generated credentials or data that requires restore
+    /// or rotation. This is separate from resuming an unconfirmed create.
+    fn recreate_missing(&self) -> bool {
+        R::Attrs::PRIVATE.is_empty()
+    }
+
+    /// Public, stable identity of the account and region or cluster reached
+    /// by this client. Never include a credential, profile name or mutable
+    /// context label. Return None if the physical key already identifies it.
+    fn destination(&self) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Return all visible objects, following all pages. No enumeration
     /// API means an empty result.
-    fn list(&self) -> impl Future<Output = Result<Vec<R::Attrs>>> + Send {
+    fn list(&self) -> impl Future<Output = Result<Vec<PublicAttrs<R>>>> + Send {
         async { Ok(Vec::new()) }
+    }
+
+    /// Return a lazy log stream, or `None` if this resource has no logs.
+    /// Construct the stream from the recorded target. Perform no I/O until
+    /// it is polled, after Spelter has checked ownership and destination.
+    /// Emit plain application messages without request headers or credentials.
+    fn logs(
+        &self,
+        _target: Observe<'_, R>,
+        _query: crate::LogQuery,
+    ) -> Result<Option<crate::LogStream>> {
+        Ok(None)
     }
 
     /// Previously used type names that this provider can still reconcile.
@@ -272,6 +319,13 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     /// Increment to reapply a resource once after a provider change.
     fn version(&self) -> u32 {
         0
+    }
+
+    /// Transform saved properties from an earlier version. This runs on
+    /// a private snapshot during planning, including for pending cleanup.
+    /// Keep upgrades deterministic and free of service calls.
+    fn upgrade(&self, _record: crate::Upgrade<'_>) -> Result<()> {
+        Ok(())
     }
 
     /// Stable attributes available before any of the object's bindings.
@@ -299,13 +353,15 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     fn observe(
         &self,
         request: Observe<'_, R>,
-    ) -> impl Future<Output = Result<Option<Found<R::Attrs>>>> + Send;
+    ) -> impl Future<Output = Result<Option<Found<PublicAttrs<R>>>>> + Send;
 
     /// Make the cloud match the props, whatever is there now, and return
     /// the attributes. Called for creates, updates and adoptions alike.
     ///
-    /// Write it as observe, ensure, sync: look up what exists, create it if
-    /// missing, then change only what differs.
+    /// On an update (`prior.is_some()`), refuse if the object vanished.
+    /// A refresh can then plan a separate create. Use version or UID
+    /// preconditions where the service supports them. Always recheck
+    /// ownership and change only what differs.
     fn apply(&self, request: Apply<'_, R>) -> impl Future<Output = Result<R::Attrs>> + Send;
 
     /// Delete the resource, found from its identity and props. One that is

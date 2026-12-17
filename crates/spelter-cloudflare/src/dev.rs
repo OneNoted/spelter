@@ -13,6 +13,8 @@ use crate::{Worker, Wrangler, local_dir};
 
 mod watch;
 
+pub(crate) const RELOAD_DIR: &str = "SPELTER_WORKER_RELOAD_DIR";
+
 spelter::contribute!(spelter::Contribution {
     name: "cloudflare",
     dev: Some(|app, dev| Box::pin(serve(app, dev))),
@@ -20,8 +22,12 @@ spelter::contribute!(spelter::Contribution {
     commands: &[],
 });
 
+fn state(root: &Path) -> LocalState {
+    LocalState::new(root.join("dev/state"))
+}
+
 async fn serve(app: &App, dev: Dev) -> Result<()> {
-    let store = LocalState::new(local_dir().join("dev/state"));
+    let store = state(&local_dir());
     let live = app.deploy_dev(&dev.stage, Wrangler, &store).await?;
     let workers = live.resources_of::<Worker>()?;
     let mut configs: Vec<String> = live.output("configs")?;
@@ -52,7 +58,7 @@ async fn serve(app: &App, dev: Dev) -> Result<()> {
             return Ok(());
         }
         DevTarget::Stack { function, port } => {
-            return watch::serve(configs, &dev.stage, function, port).await;
+            return watch::serve(configs, app.name(), &dev.stage, function, port).await;
         }
         DevTarget::Command { program, args } => (program, args),
     };
@@ -61,7 +67,7 @@ async fn serve(app: &App, dev: Dev) -> Result<()> {
     let mut server = wrangler.stdout(Stdio::piped()).spawn()?;
     let result = tokio::select! {
         result = run_command(&mut server, dev.stage, program, args) => result,
-        signal = shutdown() => signal,
+        signal = spelter::shutdown_signal() => signal,
     };
     stop(&mut server).await?;
     result
@@ -138,6 +144,7 @@ fn local_server(configs: &[String], port: u16, home: &Path) -> Command {
         .current_dir(std::path::Path::new(&configs[0]).parent().unwrap())
         .env("HOME", home)
         .env("NO_COLOR", "1")
+        .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
         .env("WRANGLER_SEND_METRICS", "false")
         .env("WRANGLER_HIDE_BANNER", "true")
         .kill_on_drop(true);
@@ -176,20 +183,5 @@ async fn stop(server: &mut Child) -> Result<()> {
             .await;
     }
     server.kill().await?;
-    Ok(())
-}
-
-async fn shutdown() -> Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result?,
-            _ = term.recv() => (),
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
     Ok(())
 }

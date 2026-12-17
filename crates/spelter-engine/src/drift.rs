@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use spelter_core::{
     ACTION, Apply, Error, Expr, Hidden, Hole, Identity, InputLink, Inputs, Observe, Observed,
-    Resource, Result, ResultExt, Row, Seal, Status, Transition, Tree, step,
+    Resource, Result, ResultExt, Row, Seal, Status, Transition, step,
 };
 
 use crate::Engine;
@@ -57,38 +57,24 @@ impl Drift {
 /// Keep only attribute paths and where they were used. A computed value
 /// cannot be reconstructed if an input to its closure changes.
 pub(crate) fn links(resource: &Resource) -> Vec<InputLink> {
-    fn visit(expr: &Expr, pointer: &str, computed: bool, out: &mut Vec<InputLink>) {
-        match expr {
-            Tree::Map(map) => {
-                for (key, child) in map {
-                    let key = key.replace('~', "~0").replace('/', "~1");
-                    visit(child, &format!("{pointer}/{key}"), computed, out);
-                }
-            }
-            Tree::List(list) => {
-                for (i, child) in list.iter().enumerate() {
-                    visit(child, &format!("{pointer}/{i}"), computed, out);
-                }
-            }
-            Tree::Leaf(Hole::Ref(source)) => out.push(InputLink {
-                pointer: pointer.to_string(),
+    links_in(&resource.inputs.to_tree())
+}
+
+pub(crate) fn links_in(expr: &Expr) -> Vec<InputLink> {
+    let mut links = Vec::new();
+    expr.visit_sources(|source, pointer, computed| {
+        if let Hole::Ref(source) = source {
+            links.push(InputLink {
+                pointer: pointer.to_owned(),
                 source: source.clone(),
                 computed,
-            }),
-            Tree::Leaf(Hole::Concat(args) | Hole::Call(spelter_core::Call { args, .. })) => {
-                for arg in args {
-                    visit(arg, pointer, true, out);
-                }
-            }
-            _ => {}
+            });
         }
-    }
-    let mut links = Vec::new();
-    visit(&resource.inputs.to_tree(), "", false, &mut links);
+    });
     links
 }
 
-fn identity<'a>(stack: &'a str, stage: &'a str, row: &'a Row) -> Identity<'a> {
+pub(crate) fn identity<'a>(stack: &'a str, stage: &'a str, row: &'a Row) -> Identity<'a> {
     Identity {
         stack,
         stage,
@@ -110,7 +96,7 @@ fn classify(row: &Row, observed: Option<&Observed>) -> Drift {
 fn recover(inputs: &Inputs<Seal>, id: &str) -> Result<Inputs<Hidden>> {
     inputs.try_map(&mut |_| {
         Err(Error::invalid(format!(
-            "{id} requires a secret that state only fingerprints. Run deploy to supply it"
+            "{id} requires a secret that state only fingerprints. Run deploy --force to supply it"
         )))
     })
 }
@@ -168,7 +154,7 @@ fn rewire(
 
 impl Engine<'_> {
     async fn inspect(&self, stack: &str, stage: &str, row: &Row) -> Result<Option<Observed>> {
-        let provider = self.provider_of(row, row.current.local)?;
+        let provider = self.provider_of(row, &row.current.provider)?;
         self.patiently(&row.id, || {
             provider.observe(Observe {
                 identity: identity(stack, stage, row),
@@ -178,6 +164,13 @@ impl Engine<'_> {
         })
         .await
         .with_context(|| format!("checking {}", row.id))
+    }
+
+    pub(crate) async fn current_drift(&self, stack: &str, stage: &str, row: &Row) -> Result<Drift> {
+        Ok(classify(
+            row,
+            self.inspect(stack, stage, row).await?.as_ref(),
+        ))
     }
 
     /// Check only resources recorded in this stage. No provider writes.
@@ -197,14 +190,12 @@ impl Engine<'_> {
             let status = if row.status != Status::Live || !row.retired.is_empty() {
                 Drift::Interrupted
             } else if row.kind == ACTION
-                || row.current.encrypted_attrs.is_some()
-                || self
-                    .provider_of(row, row.current.local)?
-                    .generates_secrets()
+                || self.provider_of(row, &row.current.provider)?.observation()
+                    == spelter_core::Observation::StateOnly
             {
                 Drift::Skipped
             } else {
-                classify(row, self.inspect(stack, stage, row).await?.as_ref())
+                self.current_drift(stack, stage, row).await?
             };
             resources.insert(row.id.clone(), status);
         }
@@ -250,7 +241,7 @@ impl Engine<'_> {
                     let attrs = stable(
                         self.providers,
                         &row.kind,
-                        row.current.local,
+                        &row.current.provider,
                         identity(stack, stage, row),
                     )?;
                     let slot = Reservation {
@@ -318,7 +309,11 @@ impl Engine<'_> {
             if status.needs_repair() {
                 let row = &rows[id];
                 recover(&row.current.inputs, id)?;
-                if self.provider_of(row, row.current.local)?.version() != row.current.version {
+                let provider = self.provider_of(row, &row.current.provider)?;
+                if *status == Drift::Missing && !provider.recreate_missing() {
+                    return Err(crate::engine::missing(id));
+                }
+                if provider.version() != row.current.version {
                     return Err(Error::conflict(format!(
                         "{id} needs a provider upgrade. Run deploy"
                     )));
@@ -348,6 +343,20 @@ impl Engine<'_> {
                 }
             }
         }
+        // A state-only repair has neither the application nor authority to
+        // regenerate private attributes. Stop before changing any producer.
+        for &id in &pending {
+            let row = &rows[id];
+            if row.current.encrypted_attrs.is_some()
+                || self
+                    .provider_of(row, &row.current.provider)?
+                    .generates_secrets()
+            {
+                return Err(Error::conflict(format!(
+                    "{id} has private attributes. Run deploy --force to review the change"
+                )));
+            }
+        }
         let (order, reserved) = self.repair_order(stack, stage, &rows, pending)?;
         let mut repaired = BTreeMap::new();
         let mut invalidated = BTreeSet::new();
@@ -356,7 +365,7 @@ impl Engine<'_> {
                 continue;
             }
             let row = &rows[&id];
-            let provider = self.provider_of(row, row.current.local)?;
+            let provider = self.provider_of(row, &row.current.provider)?;
             let identity = identity(stack, stage, row);
             let sealed = rewire(row, &rows, &repaired)?;
             if provider.version() != row.current.version {
@@ -374,6 +383,9 @@ impl Engine<'_> {
             let inputs = recover(&sealed, &id)?;
             let observed = self.inspect(stack, stage, row).await?;
             match classify(row, observed.as_ref()) {
+                Drift::Missing if !provider.recreate_missing() => {
+                    return Err(crate::engine::missing(&id));
+                }
                 Drift::Unowned => {
                     return Err(Error::conflict(format!(
                         "{id} is no longer owned by this stage"
@@ -385,6 +397,22 @@ impl Engine<'_> {
                 }
                 _ => {}
             }
+            if row.current.access.is_some() {
+                let key = provider.physical_key(identity, &sealed.props)?;
+                let access = crate::inspection::inspect(
+                    provider,
+                    &sealed,
+                    &key,
+                    row.current.destination.as_deref(),
+                )
+                .access;
+                if !crate::inspection::same_statement(access.as_ref(), row.current.access.as_ref())
+                {
+                    return Err(Error::conflict(format!(
+                        "{id} needs different permissions. Review a new plan"
+                    )));
+                }
+            }
             let pending = start_update(row)?;
             if !invalidated.contains(&id) {
                 self.state.put(stack, stage, &pending).await?;
@@ -392,6 +420,7 @@ impl Engine<'_> {
             let result = self
                 .patiently(&id, || {
                     provider.apply(Apply {
+                        adopting: false,
                         protected: row.protect,
                         previous: None,
                         identity,
@@ -406,7 +435,7 @@ impl Engine<'_> {
             if let Some(slot) = reserved.get(&id) {
                 slot.check(&id, &attrs)?;
             }
-            let live = step(
+            let mut live = step(
                 Some(&pending),
                 Transition::Confirm {
                     encrypted_attrs: None,
@@ -418,6 +447,7 @@ impl Engine<'_> {
                 },
             )?
             .unwrap();
+            live.current.access = crate::inspection::confirmed(provider, identity, &live.current)?;
             // Mark affected consumers before confirming the new address.
             // A crash or an unevaluable closure must never leave the old
             // input looking safe to replay on a later repair.

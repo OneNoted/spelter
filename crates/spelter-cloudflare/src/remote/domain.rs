@@ -117,6 +117,14 @@ impl CustomDomainProps {
 }
 
 impl Provider<CustomDomain> for Cloudflare {
+    fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+        spelter::Description {
+            access: Some(serde_json::json!({
+                "publicHostname":r.props["hostname"],"zone":r.props["zone_id"],"service":r.props["service"],
+            })),
+            ..Default::default()
+        }
+    }
     fn physical_key(&self, _: Identity<'_>, props: &CustomDomainProps) -> Result<String> {
         props.validate()?;
         Ok(props.hostname.clone())

@@ -11,7 +11,10 @@ fn sources(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> io::Result<()> {
         if entry.file_type()?.is_dir() {
             sources(&entry.path(), files)?;
         } else if entry.file_type()?.is_file()
-            && (entry.path().extension().is_some_and(|s| s == "rs")
+            && (entry
+                .path()
+                .extension()
+                .is_some_and(|s| s == "rs" || s == "mjs")
                 || entry.file_name() == "queries.json")
         {
             files.push(entry.path());
@@ -29,9 +32,11 @@ fn main() -> io::Result<()> {
     let mut files = Vec::new();
     for name in [
         "spelter",
+        "spelter-cli",
         "spelter-core",
         "spelter-engine",
         "spelter-macros",
+        "spelter-kubernetes",
         "spelter-cloudflare",
         "spelter-worker",
     ] {
@@ -40,9 +45,15 @@ fn main() -> io::Result<()> {
         files.push(dir.join("Cargo.toml"));
         sources(&dir.join("src"), &mut files)?;
     }
+    let examples = root.join("crates/spelter-kubernetes/examples");
+    println!("cargo:rerun-if-changed={}", examples.display());
+    sources(&examples, &mut files)?;
     let proof = root.join("crates/spelter-cloudflare/proof");
     files.push(proof.join("Worker.lean"));
     files.push(proof.join("lean-toolchain"));
+    let common = root.join("crates/spelter-engine/proof");
+    files.push(common.join("Approval.lean"));
+    files.push(common.join("lean-toolchain"));
     files.sort();
     let mut list = String::from("&[\n");
     for path in files {

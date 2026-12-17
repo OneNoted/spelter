@@ -7,8 +7,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+clap.workspace = true
+spelter-cli.workspace = true
+spelter-core.workspace = true
+spelter-worker = { workspace = true, features = ["build"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "std", "serde"] }
-
-[dev-dependencies]
 tempfile = "3"

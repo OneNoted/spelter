@@ -19,6 +19,7 @@ type Connect = dyn Fn() -> BoxFuture<'static, Result<Client>> + Send + Sync;
 
 #[derive(Clone)]
 pub struct PostgresState {
+    address: String,
     connect: Arc<Connect>,
     reader: Arc<Client>,
     writers: Sessions,
@@ -58,6 +59,7 @@ impl PostgresState {
         T::TlsConnect: Send,
         <T::TlsConnect as tokio_postgres::tls::TlsConnect<Socket>>::Future: Send,
     {
+        let hosts = format!("{:?}:{:?}", config.get_hosts(), config.get_ports());
         let connect: Arc<Connect> = Arc::new(move || {
             let config = config.clone();
             let tls = tls.clone();
@@ -83,7 +85,21 @@ impl PostgresState {
             )
             .await
             .map_err(db)?;
+        let row = reader
+            .query_one(
+                "SELECT current_database(), current_schema(), 'spelter_state'::regclass::oid::text",
+                &[],
+            )
+            .await
+            .map_err(db)?;
+        let address = format!(
+            "postgres://{hosts}/{}/{}/{}",
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, String>(2)
+        );
         Ok(Self {
+            address,
             connect,
             reader: Arc::new(reader),
             writers: Sessions::default(),
@@ -149,6 +165,10 @@ impl PostgresState {
 }
 
 impl StateStore for PostgresState {
+    fn address(&self) -> Result<String> {
+        Ok(self.address.clone())
+    }
+
     fn prepare_clear<'a>(
         &'a self,
         stack: &'a str,

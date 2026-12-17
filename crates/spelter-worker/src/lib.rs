@@ -24,6 +24,15 @@
 #[doc(hidden)]
 pub use const_str;
 pub use spelter_macros::{Worker, WorkerBindings};
+mod ai;
+mod ai_search;
+#[cfg(all(feature = "build", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub mod build;
+mod vectorize;
+pub use ai::*;
+pub use ai_search::*;
+pub use vectorize::*;
 #[cfg(target_arch = "wasm32")]
 pub use worker::{Env, Result};
 
@@ -101,6 +110,30 @@ pub const fn assert_unique(rows: &[&str]) {
             j += 1;
         }
         i += 1;
+    }
+}
+
+/// A domain-specific client built from one platform binding. The primitive
+/// determines the contract on both targets, so a client cannot add a hidden
+/// binding or describe a secret reference as a public variable.
+pub trait Adapter: Sized {
+    type Binding: Field;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn into_binding(self) -> Self::Binding;
+    #[cfg(target_arch = "wasm32")]
+    fn connect(binding: Self::Binding) -> Result<Self>;
+}
+
+impl<T: Adapter> sealed::Field for T {}
+impl<T: Adapter> Field for T {
+    const KIND: &'static str = <T::Binding as Field>::KIND;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bind(self) -> Binding {
+        self.into_binding().bind()
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn read(env: &Env, name: &str) -> Result<Self> {
+        Self::connect(<T::Binding as Field>::read(env, name)?)
     }
 }
 

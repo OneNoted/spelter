@@ -5,12 +5,7 @@ use spelter_core::{Data, Hidden, Inputs, Opaque, Partial, Result, Seal, Sealed, 
 
 use crate::runtime::Runtime;
 
-/// A leaf of a value prepared for comparison with state.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Veil {
-    Seal(Seal),
-    Unknown,
-}
+pub(crate) use spelter_core::Veil;
 
 /// A [`Partial`] with its secrets sealed, ready to compare with state.
 pub(crate) type Veiled = Tree<Veil>;

@@ -1,11 +1,11 @@
 //! The providers of a deploy, and a program that answers nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde_json::Value;
-use spelter_core::{Data, Error, Program, Provider, Result, SecretRef};
+use spelter_core::{Data, Error, Program, Provider, ProviderConfig, Result, SecretRef};
 
 struct Registered {
     provider: Arc<dyn Provider>,
@@ -16,8 +16,8 @@ struct Registered {
 #[derive(Clone, Default)]
 pub struct Providers {
     by_kind: HashMap<String, Arc<Registered>>,
-    defaults: std::collections::BTreeSet<String>,
-    local: HashMap<String, Arc<Registered>>,
+    defaults: BTreeSet<String>,
+    configurations: HashMap<ProviderConfig, HashMap<String, Arc<Registered>>>,
 }
 
 impl Providers {
@@ -57,17 +57,62 @@ impl Providers {
 
     /// Register a separate local implementation. A missing local provider
     /// must never silently select the live one.
-    pub fn add_local(&mut self, providers: Providers) {
-        self.local.extend(providers.by_kind);
+    pub fn add_local(&mut self, providers: Providers) -> Result<()> {
+        self.configure(
+            ProviderConfig {
+                local: true,
+                name: None,
+            },
+            providers,
+        )
     }
 
-    pub(crate) fn select(&self, kind: &str, local: bool) -> Option<&dyn Provider> {
-        let entries = if local { &self.local } else { &self.by_kind };
-        entries.get(kind).map(|p| &*p.provider)
+    /// Install a full set of resource implementations for an explicit target.
+    pub fn configure(&mut self, config: ProviderConfig, providers: Providers) -> Result<()> {
+        config.check()?;
+        let entries = if !config.local && config.name.is_none() {
+            &mut self.by_kind
+        } else {
+            self.configurations.entry(config.clone()).or_default()
+        };
+        if let Some(kind) = providers.by_kind.keys().find(|k| entries.contains_key(*k)) {
+            return Err(Error::invalid(format!(
+                "duplicate provider configuration for {kind} ({config:?}). Register distinct names with Stack::provide_as"
+            )));
+        }
+        entries.extend(providers.by_kind);
+        Ok(())
     }
 
-    pub(crate) fn canonical<'a>(&'a self, kind: &str, local: bool) -> Result<Option<&'a str>> {
-        let entries = if local { &self.local } else { &self.by_kind };
+    fn entries(&self, config: &ProviderConfig) -> Option<&HashMap<String, Arc<Registered>>> {
+        if config.local || config.name.is_some() {
+            self.configurations.get(config)
+        } else {
+            Some(&self.by_kind)
+        }
+    }
+
+    pub(crate) fn select(&self, kind: &str, config: &ProviderConfig) -> Option<&dyn Provider> {
+        self.entries(config)?.get(kind).map(|p| &*p.provider)
+    }
+
+    pub(crate) fn aliases_for(&self, kinds: &BTreeSet<&str>) -> BTreeSet<&'static str> {
+        std::iter::once(&self.by_kind)
+            .chain(self.configurations.values())
+            .flatten()
+            .filter(|(kind, _)| kinds.contains(kind.as_str()))
+            .flat_map(|(_, entry)| entry.provider.aliases().iter().copied())
+            .collect()
+    }
+
+    pub(crate) fn canonical<'a>(
+        &'a self,
+        kind: &str,
+        config: &ProviderConfig,
+    ) -> Result<Option<&'a str>> {
+        let Some(entries) = self.entries(config) else {
+            return Ok(None);
+        };
         let mut aliases = entries
             .iter()
             .filter(|(name, p)| name.as_str() == kind || p.provider.aliases().contains(&kind));
@@ -82,7 +127,13 @@ impl Providers {
 
     /// List without adopting, modifying state, or evaluating the stack.
     pub async fn list(&self, kind: &str, local: bool) -> Result<Vec<Value>> {
-        self.select(kind, local)
+        self.list_config(kind, &ProviderConfig { local, name: None })
+            .await
+    }
+
+    /// List a particular provider configuration without evaluating the program.
+    pub async fn list_config(&self, kind: &str, config: &ProviderConfig) -> Result<Vec<Value>> {
+        self.select(kind, config)
             .ok_or_else(|| Error::invalid(format!("missing provider for {kind}")))?
             .list()
             .await
@@ -100,8 +151,8 @@ impl Providers {
         kinds
     }
 
-    pub(crate) fn origin(&self, kind: &str) -> Option<&str> {
-        self.by_kind.get(kind)?.origin.as_deref()
+    pub(crate) fn origin(&self, kind: &str, config: &ProviderConfig) -> Option<&str> {
+        self.entries(config)?.get(kind)?.origin.as_deref()
     }
 }
 
@@ -118,7 +169,7 @@ impl Program for NoProgram {
         })
     }
 
-    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Value>> {
+    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<spelter_core::Hidden>> {
         Box::pin(async move {
             Err(Error::invalid(format!(
                 "the document uses the secret {secret:?}, and no program is attached to supply it"

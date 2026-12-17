@@ -8,13 +8,21 @@ edition = "2024"
 rust-version = "1.94.1"
 
 [workspace.dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
 spelter = { path = "crates/spelter", version = "0.1.0" }
+spelter-cli = { path = "crates/spelter-cli", version = "0.1.0" }
 spelter-core = { path = "crates/spelter-core", version = "0.1.0" }
 spelter-engine = { path = "crates/spelter-engine", version = "0.1.0" }
 spelter-macros = { path = "crates/spelter-macros", version = "0.1.0" }
 spelter-aws = { path = "crates/spelter-aws", version = "0.1.0" }
 spelter-cloudflare = { path = "crates/spelter-cloudflare", version = "0.1.0" }
+spelter-kubernetes = { path = "crates/spelter-kubernetes", version = "0.1.0" }
 spelter-worker = { path = "crates/spelter-worker", version = "0.1.0" }
+
+# Debug hosts compress release binaries on every plan. Optimize just the
+# compressor so application code still builds with the normal dev profile.
+[profile.dev.package.zlib-rs]
+opt-level = 2
 
 [profile.release]
 strip = "debuginfo"

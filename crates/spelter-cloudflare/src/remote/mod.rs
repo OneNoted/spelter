@@ -3,12 +3,16 @@ mod assets;
 mod build;
 mod d1;
 mod domain;
+mod logs;
 mod website;
 mod zone;
 
 use std::collections::BTreeMap;
 
-use reqwest::{Method, multipart::Part};
+use reqwest::{
+    Method,
+    multipart::{Form, Part},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spelter::{
@@ -37,6 +41,13 @@ pub struct Service {
     owner: String,
 }
 
+fn selected_account() -> Result<String> {
+    let id = std::env::var("CLOUDFLARE_ACCOUNT_ID")
+        .map_err(|_| Error::invalid("set CLOUDFLARE_ACCOUNT_ID to deploy a private Worker"))?;
+    validate_id(&id)?;
+    Ok(id)
+}
+
 fn validate_id(id: &str) -> Result<()> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::invalid(
@@ -44,6 +55,16 @@ fn validate_id(id: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn valid_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
 }
 
 impl Service {
@@ -56,15 +77,7 @@ impl Service {
 
     fn validate(&self) -> Result<()> {
         validate_id(&self.account_id)?;
-        if self.name.is_empty()
-            || self.name.len() > 63
-            || !self
-                .name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            || self.name.starts_with('-')
-            || self.name.ends_with('-')
-        {
+        if !valid_label(&self.name) {
             return Err(Error::invalid(
                 "expected a lowercase Worker name with letters, digits or interior hyphens",
             ));
@@ -88,8 +101,8 @@ impl Service {
     }
 }
 
-/// A worker-build module pair, with optional static assets. Only a separate
-/// CustomDomain makes this Worker public. workers.dev and previews stay off.
+/// A Worker with optional static assets. By default neither a workers.dev
+/// route nor a version preview URL is enabled.
 #[spelter::resource("Cloudflare.WorkerScript", attrs=ScriptAttrs, provider=Cloudflare)]
 pub struct WorkerScript {
     #[prop(required, immutable)]
@@ -106,6 +119,11 @@ pub struct WorkerScript {
     pub vars: BTreeMap<String, String>,
     /// References to existing Cloudflare resources. Prefer WorkerScript::bindings.
     pub resources: BTreeMap<String, Binding>,
+    /// Explicitly control persisted application logs. Omit to keep the default upload.
+    pub logs: Option<bool>,
+    /// Publish this Worker at NAME.SUBDOMAIN.workers.dev. Supply the bare
+    /// subdomain already registered on this account. Versions stay private.
+    pub workers_dev_subdomain: Option<String>,
     pub cpu_ms: Option<u32>,
     pub subrequests: Option<u32>,
 }
@@ -135,6 +153,49 @@ impl WorkerScript {
             script.resources(resources)
         }
     }
+}
+
+fn validate_bindings(bindings: &BTreeMap<String, Binding>, date: &str) -> Result<()> {
+    let mut ai = false;
+    for binding in bindings.values() {
+        match binding {
+            Binding::Ai {} if ai => {
+                return Err(Error::invalid(
+                    "declare a single Workers AI binding per Worker",
+                ));
+            }
+            Binding::Ai {} => ai = true,
+            Binding::AiSearch { instance_name } => {
+                if instance_name.len() > 64
+                    || !instance_name.split('-').all(|part| {
+                        !part.is_empty()
+                            && part
+                                .bytes()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                    })
+                {
+                    return Err(Error::invalid("invalid AI Search instance name"));
+                }
+                if !date
+                    .parse::<jiff::civil::Date>()
+                    .is_ok_and(|d| d >= jiff::civil::date(2026, 3, 27))
+                {
+                    return Err(Error::invalid(
+                        "AI Search requires a compatibility date of 2026-03-27 or later",
+                    ));
+                }
+            }
+            Binding::Vectorize { index_name }
+                if index_name.trim().is_empty() || index_name.len() > 64 =>
+            {
+                return Err(Error::invalid(
+                    "expected a Vectorize index name of 1 to 64 bytes",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn split_bindings(
@@ -197,7 +258,22 @@ impl WorkerScriptProps {
         if let Some(requests) = self.subrequests {
             metadata["limits"]["subrequests"] = json!(requests);
         }
+        if let Some(enabled) = self.logs {
+            metadata["observability"] = json!({
+                "enabled": enabled,
+                "logs": {"enabled": enabled, "persist": enabled, "invocation_logs": false}
+            });
+        }
         metadata
+    }
+
+    /// Use the same authenticated module and asset readers for the plan
+    /// and the actual upload. Bytes may have changed between the two.
+    fn upload_parts(&self) -> Result<(Form, Option<Assets>)> {
+        Ok((
+            assets::modules(&self.bundle)?,
+            self.assets.as_ref().map(Assets::read).transpose()?,
+        ))
     }
 
     fn digest(&self) -> String {
@@ -213,6 +289,38 @@ impl WorkerScriptProps {
 }
 
 impl Service {
+    async fn check_subdomain(&self, api: &Api, expected: &str) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Account {
+            subdomain: String,
+        }
+        if !valid_label(expected) {
+            return Err(Error::invalid(
+                "expected the account label before .workers.dev",
+            ));
+        }
+        let account: Account = api
+            .get(&format!("/accounts/{}/workers/subdomain", self.account_id))
+            .await?;
+        if account.subdomain != expected {
+            return Err(Error::conflict(
+                "the account's workers.dev subdomain differs from the declared preview target",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn set_route(&self, api: &Api, enabled: bool) -> Result<()> {
+        let url = format!("{}/subdomain", self.path());
+        let _: Value = api
+            .send(
+                api.request(Method::POST, &url)
+                    .json(&json!({"enabled":enabled, "previews_enabled":false})),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn managed(&self, api: &Api) -> Result<Option<ScriptAttrs>> {
         match self.observe(api).await? {
             Some(Found::Unowned(_)) => Err(self.conflict()),
@@ -293,6 +401,17 @@ struct Subdomain {
 }
 
 impl Provider<WorkerScript> for Cloudflare {
+    fn logs(
+        &self,
+        target: Observe<'_, WorkerScript>,
+        query: spelter::LogQuery,
+    ) -> Result<Option<spelter::LogStream>> {
+        logs::source(self, target, query).map(Some)
+    }
+
+    fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+        crate::worker_description(r, &["resources", "logs", "workers_dev_subdomain"])
+    }
     fn physical_key(&self, id: Identity<'_>, props: &WorkerScriptProps) -> Result<String> {
         let service = props.service(id);
         service.validate()?;
@@ -302,6 +421,7 @@ impl Provider<WorkerScript> for Cloudflare {
     async fn plan(&self, req: Planning<'_, WorkerScript>) -> Result<Forecast<WorkerScript>> {
         let mut forecast = req.forecast();
         if let Some(props) = req.props {
+            validate_bindings(&props.resources, &props.compatibility_date)?;
             if props
                 .resources
                 .keys()
@@ -311,6 +431,13 @@ impl Provider<WorkerScript> for Cloudflare {
             }
             let service = props.service(req.identity);
             service.validate()?;
+            if let Some(subdomain) = &props.workers_dev_subdomain {
+                self.require_general_deploy()?;
+                service
+                    .check_subdomain(self.api().await?, subdomain)
+                    .await?;
+            }
+            let public = props.workers_dev_subdomain.is_some();
             let digest = props.digest();
             // A checkout's location isn't part of a Worker deployment. The
             // engine still records the new paths for a future drift repair.
@@ -319,15 +446,17 @@ impl Provider<WorkerScript> for Cloudflare {
                 && prior.props.name == props.name
                 && prior.props.digest() == digest
                 && prior.attrs.digest.as_ref() == Some(&digest)
-                && !prior.attrs.workers_dev
+                && prior.props.workers_dev_subdomain == props.workers_dev_subdomain
+                && prior.attrs.workers_dev == public
                 && !prior.attrs.preview_urls
             {
                 return Ok(Forecast::none());
             }
+            props.upload_parts()?;
             forecast = forecast
                 .know(|w| &w.service, &service)
                 .know(|w| &w.digest, &Some(digest))
-                .know(|w| &w.workers_dev, &false)
+                .know(|w| &w.workers_dev, &public)
                 .know(|w| &w.preview_urls, &false);
         }
         Ok(forecast)
@@ -345,7 +474,12 @@ impl Provider<WorkerScript> for Cloudflare {
         let p = req.props;
         let service = p.service(req.identity);
         let digest = p.digest();
-        let current = service.managed(api).await?;
+        if let Some(subdomain) = &p.workers_dev_subdomain {
+            self.require_general_deploy()?;
+            service.check_subdomain(api, subdomain).await?;
+        }
+        let public = p.workers_dev_subdomain.is_some();
+        let mut current = service.managed(api).await?;
         if let Some(slot) = &self.publication {
             let permit = slot
                 .get()
@@ -355,6 +489,23 @@ impl Provider<WorkerScript> for Cloudflare {
                 .ok_or_else(|| Error::conflict("the production Worker no longer exists"))?;
             permit.check_upload(&service, p, &digest, active).await?;
         }
+        // Close any route we are revoking before sending a private build.
+        if current
+            .as_ref()
+            .is_some_and(|a| a.preview_urls || (a.workers_dev && !public))
+        {
+            self.require_general_deploy()?;
+            service.set_route(api, false).await?;
+            current = service.managed(api).await?;
+            if current
+                .as_ref()
+                .is_none_or(|a| a.workers_dev || a.preview_urls)
+            {
+                return Err(Error::not_ready(
+                    "waiting for Cloudflare to disable public URLs",
+                ));
+            }
+        }
         if current
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
@@ -362,8 +513,7 @@ impl Provider<WorkerScript> for Cloudflare {
             let mut metadata = p.metadata();
             metadata["tags"] = json!([service.owner]);
             metadata["annotations"] = json!({"workers/message":format!("spelter:{digest}")});
-            let form = assets::modules(&p.bundle)?;
-            let assets = p.assets.as_ref().map(Assets::read).transpose()?;
+            let (form, assets) = p.upload_parts()?;
             if self.publication.is_none() && current.is_none() {
                 // Starting an asset session implicitly creates an untagged Worker.
                 // Reserve the name first so a crash leaves a recoverable owner.
@@ -386,7 +536,8 @@ impl Provider<WorkerScript> for Cloudflare {
                     .await?
                     .ok_or_else(|| Error::conflict("Worker disappeared during asset upload"))?;
                 if latest.version.as_ref() != current.as_ref().and_then(|w| w.version.as_ref())
-                    || (self.publication.is_some() && (latest.workers_dev || latest.preview_urls))
+                    || (latest.workers_dev && !public)
+                    || latest.preview_urls
                 {
                     return Err(Error::conflict(
                         "Worker changed during asset upload. Plan again",
@@ -401,31 +552,31 @@ impl Provider<WorkerScript> for Cloudflare {
                 .send(api.request(Method::PUT, &service.path()).multipart(form))
                 .await?;
         }
-        if self.publication.is_none()
-            && current
-                .as_ref()
-                .is_none_or(|a| a.workers_dev || a.preview_urls)
-        {
-            let url = format!("{}/subdomain", service.path());
-            let _: Value = api
-                .send(
-                    api.request(Method::POST, &url)
-                        .json(&json!({"enabled":false, "previews_enabled":false})),
-                )
-                .await?;
-        }
-        match service.managed(api).await? {
-            Some(attrs)
-                if attrs.digest.as_ref() == Some(&digest)
-                    && !attrs.workers_dev
-                    && !attrs.preview_urls =>
-            {
-                Ok(attrs)
+        let deployed = async || {
+            service
+                .managed(api)
+                .await?
+                .filter(|a| a.digest.as_ref() == Some(&digest))
+                .ok_or_else(|| {
+                    Error::not_ready("waiting for Cloudflare to report the deployed Worker version")
+                })
+        };
+        let mut attrs = deployed().await?;
+        if attrs.workers_dev != public || attrs.preview_urls {
+            self.require_general_deploy()?;
+            // Only expose the owned version we just verified.
+            if let Some(subdomain) = &p.workers_dev_subdomain {
+                service.check_subdomain(api, subdomain).await?;
             }
-            _ => Err(Error::not_ready(
-                "waiting for Cloudflare to report the deployed Worker version and URL settings",
-            )),
+            service.set_route(api, public).await?;
+            attrs = deployed().await?;
+            if attrs.workers_dev != public || attrs.preview_urls {
+                return Err(Error::not_ready(
+                    "waiting for Cloudflare to report Worker URL settings",
+                ));
+            }
         }
+        Ok(attrs)
     }
 
     async fn delete(&self, req: Delete<'_, WorkerScript>) -> Result<()> {

@@ -1,27 +1,31 @@
 //! The engine: compare what a document declares with what state records,
 //! say what will change, then make the cloud match.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::future::Future;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
+pub(crate) mod approval;
+mod claims;
+mod execution;
+mod planning;
 
-use futures::future::{BoxFuture, LocalBoxFuture, join_all};
+use crate::Drift;
+use crate::graph::{Graph, Reservations};
+use crate::plan::{Action, Change, Decided, Diff, Plan, diff};
+use crate::provider::Providers;
+use crate::resolve::{Attrs, agree, secret_key, secrets_of};
+use crate::runtime::Runtime;
+use crate::seal::{Veil, known};
+pub(crate) use claims::Claims;
+use futures::future::{BoxFuture, LocalBoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use spelter_core::{
-    Apply, Data, Delete, Document, Effect, Error, ErrorKind, Generation, Identity, Inputs, Observe,
-    Observed, Opaque, Partial, PlanRequest, Prior, Program, Provider, Resource, Result, ResultExt,
-    Retired, Row, Sealed, StateStore, Status, Step, Transition, Tree, step,
+    Data, Document, Effect, Error, ErrorKind, Hidden, Identity, Inputs, Observe, Observed, Opaque,
+    Partial, PlanRequest, Prior, Program, Provider, Resource, Result, ResultExt, Row, Sealed,
+    StateStore, Status, Step, Tree,
 };
-
-use crate::graph::{Graph, Reservation, Reservations};
-use crate::plan::{Action, Change, Decided, Diff, Plan, Work, diff};
-use crate::provider::Providers;
-use crate::resolve::{Attrs, Resolver, agree, complete_inputs, secret_key, secrets_of};
-use crate::runtime::Runtime;
-use crate::seal::{Veil, known, seal, seal_inputs, settled, settled_inputs};
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::rc::Rc;
+use std::time::Duration;
 
 /// Something that happened to one resource during a deploy.
 #[derive(Clone, Debug)]
@@ -135,11 +139,13 @@ impl Approver for ApprovePlanned {
 /// How a deploy behaves.
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Boundary returned by Selection::project alongside a partial document.
+    pub selection: Option<crate::Selection>,
     /// Reject remote declarations and remote generations in saved state.
     pub local_only: bool,
     /// Take over resources that exist but were not created by this stack.
     pub adopt: bool,
-    /// Run even actions with unchanged input.
+    /// Refresh managed objects and rerun actions even with unchanged inputs.
     pub force: bool,
     /// How many provider calls may run at the same time.
     pub concurrency: usize,
@@ -150,6 +156,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
+            selection: None,
             local_only: false,
             adopt: false,
             force: false,
@@ -185,6 +192,7 @@ impl Deployment {
 }
 
 /// Plans and applies stack documents.
+#[derive(Clone)]
 pub struct Engine<'a> {
     /// The providers, by resource type.
     pub providers: &'a Providers,
@@ -309,14 +317,6 @@ struct Planned {
     attrs: Partial,
 }
 
-/// The approved decisions that constrain a cycle when its external inputs arrive.
-struct CyclePlan<'a> {
-    document: &'a Document,
-    changes: &'a [Change],
-    decisions: &'a [Decided],
-    reserved: &'a Reservations,
-}
-
 /// A physical object admitted for creation, recovery or replacement.
 struct Target {
     instance: String,
@@ -340,6 +340,11 @@ fn interrupted(row: &Row) -> bool {
         row.status,
         Status::Pending(Step::Create | Step::Replace | Step::Delete)
     )
+}
+
+/// Only settle a change against a generation that this provider can update.
+fn can_settle(row: &Row, resource: &Resource) -> bool {
+    !interrupted(row) && row.current.provider == resource.provider
 }
 
 fn protected(action: &str) -> Error {
@@ -392,161 +397,20 @@ pub fn wording(action: Action) -> &'static str {
     }
 }
 
-/// A rename can free a logical ID while its physical object still belongs
-/// to the moved generation. Ownership tags alone cannot distinguish this
-/// case. Keep claims for retired objects until cleanup has finished too.
-#[derive(Default, PartialEq, Eq)]
-pub(crate) struct Claims {
-    owners: BTreeMap<(String, bool, String), String>,
-    current: BTreeMap<String, String>,
-    planned: BTreeMap<String, String>,
-}
-
-impl Claims {
-    fn claim(&mut self, kind: &str, local: bool, key: String, id: &str) -> Result<()> {
-        let owner = self
-            .owners
-            .entry((kind.to_owned(), local, key))
-            .or_insert_with(|| id.to_owned());
-        if owner != id {
-            return Err(Error::conflict(format!(
-                "{owner} and {id} claim the same physical object of type {kind}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn collect(
-        engine: &Engine<'_>,
-        doc: &Document,
-        rows: &BTreeMap<String, Row>,
-        decisions: &[Decided],
-    ) -> Result<Self> {
-        let mut claims = Self::default();
-        for row in rows.values() {
-            let cur = &row.current;
-            let generations =
-                std::iter::once((cur.local, &cur.instance, &cur.naming_id, &cur.inputs.props))
-                    .chain(
-                        row.retired
-                            .iter()
-                            .map(|old| (old.local, &old.instance, &old.naming_id, &old.props)),
-                    );
-            for (local, instance, original, props) in generations {
-                let Some(provider) = engine.providers.select(&row.kind, local) else {
-                    continue;
-                };
-                let identity = Identity {
-                    stack: &doc.stack,
-                    stage: &doc.stage,
-                    id: &row.id,
-                    instance,
-                    naming_id: original.as_deref(),
-                };
-                let key = provider.physical_key(identity, props)?;
-                if instance == &cur.instance && &key != instance {
-                    claims.current.insert(row.id.clone(), key.clone());
-                }
-                claims.claim(&row.kind, local, key, &row.id)?;
-            }
-        }
-        for (resource, decision) in doc.resources.iter().zip(decisions) {
-            if resource.lookup || resource.kind == spelter_core::ACTION {
-                continue;
-            }
-            let Some(inputs) = &decision.expect else {
-                continue;
-            };
-            let identity = Identity {
-                stack: &doc.stack,
-                stage: &doc.stage,
-                id: &resource.id,
-                instance: &decision.instance,
-                naming_id: naming_id(rows.get(&resource.id), &decision.instance),
-            };
-            let provider = engine.provider(&resource.kind, resource.local)?;
-            let key = provider.physical_key(identity, &inputs.props)?;
-            if key != identity.instance {
-                claims.planned.insert(resource.id.clone(), key.clone());
-            }
-            claims.claim(&resource.kind, resource.local, key, &resource.id)?;
-        }
-        Ok(claims)
-    }
-}
-
-/// The rows of a stage while a deploy works on them.
-struct Rows<'a> {
-    engine: &'a Engine<'a>,
-    stack: &'a str,
-    stage: &'a str,
-    rows: RefCell<BTreeMap<String, Row>>,
-    claims: RefCell<Claims>,
-    links: BTreeMap<String, Vec<spelter_core::InputLink>>,
-}
-
-impl Rows<'_> {
-    fn get(&self, id: &str) -> Option<Row> {
-        self.rows.borrow().get(id).cloned()
-    }
-
-    /// Take one step in a resource's lifecycle and save the result. The
-    /// caller does what the step stands for only after this returns.
-    async fn record(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
-        let confirmed = matches!(
-            transition,
-            Transition::Record { .. } | Transition::Confirm { .. }
-        );
-        let mut next = step(self.rows.borrow().get(id), transition)?;
-        if confirmed && let Some(row) = &mut next {
-            row.links = self.links[id].clone();
-        }
-        if let Some(row) = &mut next
-            && !row.current.local
-            && self.engine.providers.contains(&row.kind)
-        {
-            row.default_provider = self.engine.providers.is_default(&row.kind);
-        }
-        match &next {
-            Some(row) => self
-                .engine
-                .state
-                .put(self.stack, self.stage, row)
-                .await
-                .with_context(|| format!("saving the state of {id}"))?,
-            None => self
-                .engine
-                .state
-                .remove(self.stack, self.stage, id)
-                .await
-                .with_context(|| format!("removing {id} from state"))?,
-        }
-        let mut rows = self.rows.borrow_mut();
-        match &next {
-            Some(row) => {
-                rows.insert(id.to_string(), row.clone());
-            }
-            None => {
-                rows.remove(id);
-            }
-        }
-        Ok(next)
-    }
-}
-
-/// A resource that must leave the cloud: one that is no longer declared,
-/// or the replaced generations of one that is.
-struct Doomed {
-    row: Row,
-    /// True for a resource that is no longer declared.
-    orphan: bool,
-    upstream: BTreeSet<String>,
-}
-
 impl<'e> Engine<'e> {
-    fn provider(&self, kind: &str, local: bool) -> Result<&'e dyn Provider> {
-        self.providers.select(kind, local).ok_or_else(|| {
-            if local {
+    fn provider(
+        &self,
+        kind: &str,
+        config: &spelter_core::ProviderConfig,
+    ) -> Result<&'e dyn Provider> {
+        self.providers.select(kind, config).ok_or_else(|| {
+            if let Some(name) = &config.name {
+                return Error::invalid(format!(
+                    "missing {}provider configuration {name:?} for {kind}",
+                    if config.local { "local " } else { "" }
+                ));
+            }
+            if config.local {
                 Error::invalid(format!(
                     "no local provider for {kind}. Register it with Stack::provide_local"
                 ))
@@ -557,9 +421,17 @@ impl<'e> Engine<'e> {
     }
 
     /// The provider of a resource that is only in state.
-    pub(crate) fn provider_of(&self, row: &Row, local: bool) -> Result<&'e dyn Provider> {
-        self.providers.select(&row.kind, local).ok_or_else(|| {
-            if local {
+    pub(crate) fn provider_of(
+        &self,
+        row: &Row,
+        config: &spelter_core::ProviderConfig,
+    ) -> Result<&'e dyn Provider> {
+        let kind = &row.kind;
+        self.providers.select(&row.kind, config).ok_or_else(|| {
+            if let Some(name) = &config.name {
+                return Error::invalid(format!("missing {}provider configuration {name:?} for {kind}", if config.local {"local "} else {""}));
+            }
+            if config.local {
                 return Error::invalid(format!(
                     "{} requires the local provider for {}", row.id, row.kind
                 ));
@@ -580,7 +452,7 @@ impl<'e> Engine<'e> {
             && let Some(r) = document
                 .resources
                 .iter()
-                .find(|r| !r.local && r.kind != spelter_core::ACTION)
+                .find(|r| !r.provider.local && r.kind != spelter_core::ACTION)
         {
             return Err(Error::invalid(format!(
                 "{} explicitly targets a remote provider in a dev session",
@@ -599,14 +471,46 @@ impl<'e> Engine<'e> {
         if self.options.local_only
             && rows.iter().any(|r| {
                 r.kind != spelter_core::ACTION
-                    && (!r.current.local || r.retired.iter().any(|g| !g.local))
+                    && (!r.current.provider.local || r.retired.iter().any(|g| !g.provider.local))
             })
         {
             return Err(Error::invalid(
                 "dev requires a separate stage without remote resources",
             ));
         }
-        Row::index(rows)
+        let rows = Row::index(rows)?;
+        let kinds = self
+            .options
+            .selection
+            .as_ref()
+            .map(|s| s.kinds(self.providers));
+        for row in rows.values() {
+            if kinds
+                .as_ref()
+                .is_some_and(|k| !k.contains(row.kind.as_str()))
+            {
+                continue;
+            }
+            let current = &row.current;
+            let configurations = std::iter::once((&current.provider, &current.destination)).chain(
+                row.retired
+                    .iter()
+                    .map(|old| (&old.provider, &old.destination)),
+            );
+            for (config, pin) in configurations {
+                config.check()?;
+                if let Some(pin) = pin
+                    && let Some(provider) = self.providers.select(&row.kind, config)
+                    && provider.destination().await?.as_ref() != Some(pin)
+                {
+                    return Err(Error::conflict(format!(
+                        "{} belongs to destination {pin:?}. Restore the original provider configuration before changing or deleting it",
+                        row.id
+                    )));
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// Call a provider, trying again for as long as it says it is not
@@ -641,7 +545,7 @@ impl<'e> Engine<'e> {
 
     /// Read every secret the document names. All that are missing are
     /// reported together, before anything else happens.
-    async fn secrets(&self, document: &Document) -> Result<BTreeMap<String, Value>> {
+    async fn secrets(&self, document: &Document) -> Result<BTreeMap<String, Hidden>> {
         let mut values = BTreeMap::new();
         let mut missing = Vec::new();
         for secret in secrets_of(document) {
@@ -649,7 +553,19 @@ impl<'e> Engine<'e> {
                 Ok(value) => {
                     values.insert(secret_key(&secret), value);
                 }
-                Err(error) => missing.push(error.to_string()),
+                Err(_) => match &secret {
+                    spelter_core::SecretRef::Named(name) => {
+                        let mut message = format!("could not read secret {name}");
+                        if let Some(help) = self.program.secret_help(name) {
+                            message.push_str(". ");
+                            message.push_str(&help);
+                        }
+                        missing.push(message);
+                    }
+                    spelter_core::SecretRef::Held(index) => {
+                        missing.push(format!("could not read held secret {index}"))
+                    }
+                },
             }
         }
         if missing.is_empty() {
@@ -659,18 +575,56 @@ impl<'e> Engine<'e> {
         }
     }
 
+    // Source fingerprints also cover credentials used only in outputs or
+    // inside expressions. Re-check the whole set before the first write.
+    fn pin_secrets(
+        &self,
+        values: &BTreeMap<String, Hidden>,
+        expected: Option<&BTreeMap<String, Sealed>>,
+    ) -> Result<BTreeMap<String, Sealed>> {
+        let mut pins = BTreeMap::new();
+        for (name, value) in values {
+            let seal = match expected {
+                Some(pinned) => match pinned.get(name) {
+                    Some(Tree::Leaf(seal)) if seal.matches(value.expose()) => seal.clone(),
+                    _ => {
+                        return Err(Error::conflict(format!(
+                            "secret {name} has changed since review. Plan again"
+                        )));
+                    }
+                },
+                None => spelter_core::Seal::of(&self.runtime.random_hex(16)?, value.expose()),
+            };
+            pins.insert(name.clone(), Tree::Leaf(seal));
+        }
+        if expected.is_some_and(|p| p.len() != pins.len()) {
+            return Err(Error::conflict("the reviewed secret sources changed"));
+        }
+        Ok(pins)
+    }
+
     /// What new inputs do to a resource that is live or half updated.
     async fn settle(
         &self,
         identity: Identity<'_>,
         provider: &dyn Provider,
         row: &Row,
-        inputs: &Inputs<Opaque>,
         veiled: &Inputs<Veil>,
-        protected: bool,
+        resource: &Resource,
+        checked: Option<Drift>,
     ) -> Result<Settled> {
         let diff = diff(&row.current.inputs, veiled);
-        let interrupted = row.status == Status::Pending(Step::Update);
+        // Two credentials can happen to have identical material today.
+        // Switching the named source still changes the authorization.
+        let mut interrupted = row.status == Status::Pending(Step::Update)
+            || row.current.secret_inputs != resource.secret_inputs();
+        // Provider updates can expand implicit rights even with identical
+        // authored inputs. Such a change must go through review and apply.
+        if diff.is_empty() && row.current.access.is_some() {
+            let requested = crate::inspection::confirmed(provider, identity, &row.current)?;
+            interrupted |=
+                !crate::inspection::same_statement(requested.as_ref(), row.current.access.as_ref());
+        }
         let Some(attrs) = &row.current.attrs else {
             // Never confirmed, so there is nothing to compare with.
             return Ok(Settled {
@@ -688,6 +642,42 @@ impl<'e> Engine<'e> {
             )));
         }
         let before = known(&self.runtime.restore(identity, &row.current)?);
+        // A regular deploy may skip reads. A requested refresh compares the
+        // live object with its recorded attributes before deciding to skip it.
+        // Private outputs do not preclude observing public ownership.
+        let mut absent = false;
+        let observation = provider.observation();
+        if observation != spelter_core::Observation::StateOnly
+            && (interrupted
+                || !diff.is_empty()
+                || self.options.force
+                || !provider.recreate_missing()
+                || observation == spelter_core::Observation::Always)
+        {
+            let drift = match checked {
+                Some(drift) => drift,
+                None => {
+                    self.current_drift(identity.stack, identity.stage, row)
+                        .await?
+                }
+            };
+            match drift {
+                Drift::Missing if !provider.recreate_missing() => {
+                    return Err(missing(identity.id));
+                }
+                Drift::Missing => {
+                    absent = true;
+                    interrupted = true;
+                }
+                Drift::Unowned => {
+                    return Err(Error::conflict(
+                        "the recorded object is now owned by another party",
+                    ));
+                }
+                Drift::Unchanged => (),
+                _ => interrupted = true,
+            }
+        }
         if diff.is_empty() && !interrupted {
             return Ok(Settled {
                 action: Action::Noop,
@@ -701,16 +691,28 @@ impl<'e> Engine<'e> {
             .patiently(identity.id, || {
                 provider.plan(PlanRequest {
                     identity,
-                    protected: protected || row.protect,
+                    protected: resource.protect || row.protect,
                     prior: Some(Prior {
                         inputs: &row.current.inputs,
                         attrs,
                     }),
-                    inputs,
+                    inputs: veiled,
                     differences: &diff.differences,
                 })
             })
             .await?;
+        // A missing object requires create authority. Its former attributes
+        // (UID, URL, etc.) cannot be used to forecast this attempt. Still let
+        // the provider request a replacement for a change of identity.
+        if absent && !matches!(planned.effect, Effect::Replace { .. }) {
+            return Ok(Settled {
+                action: Action::Create,
+                conditional: false,
+                delete_first: false,
+                attrs: self.foresee(identity, provider, veiled).await?,
+                diff,
+            });
+        }
         Ok(if !diff.certain() && !interrupted {
             // Nothing is known to differ. Whether anything does depends on
             // values that exist only after other resources are deployed.
@@ -772,7 +774,7 @@ impl<'e> Engine<'e> {
         &self,
         identity: Identity<'_>,
         provider: &dyn Provider,
-        inputs: &Inputs<Opaque>,
+        inputs: &Inputs<Veil>,
     ) -> Result<Partial> {
         let planned = self
             .patiently(identity.id, || {
@@ -801,7 +803,10 @@ impl<'e> Engine<'e> {
         delete_first: bool,
     ) -> Result<Target> {
         let mut identity = candidate;
-        let mut deleting_first = delete_first;
+        // The retiring generation can own the very address we are about
+        // to use. Its credentials of ownership are not the candidate's.
+        let mut retiring = None;
+        let mut recreating = false;
         let mut attrs = None;
         if let Some(row) = row {
             let current = Identity {
@@ -809,13 +814,20 @@ impl<'e> Engine<'e> {
                 naming_id: row.current.naming_id.as_deref(),
                 ..candidate
             };
-            let same_mode = row.current.local == resource.local;
+            let same_mode = row.current.provider == resource.provider;
             let current_key = if same_mode {
                 provider.physical_key(current, &row.current.inputs.props)?
             } else {
                 String::new()
             };
-            if same_mode
+            if same_mode && !interrupted(row) && candidate.instance == current.instance {
+                if provider.physical_key(candidate, props)? != current_key {
+                    return Err(Error::conflict(
+                        "a missing resource changed its physical key. Review a replacement",
+                    ));
+                }
+                recreating = true;
+            } else if same_mode
                 && interrupted(row)
                 && provider.physical_key(current, props)? == current_key
             {
@@ -824,16 +836,19 @@ impl<'e> Engine<'e> {
                 for old in row
                     .retired
                     .iter()
-                    .filter(|old| old.delete_first && old.local == resource.local)
+                    .filter(|old| old.delete_first && old.provider == resource.provider)
                 {
-                    deleting_first = true;
                     let previous = Identity {
                         instance: &old.instance,
                         naming_id: old.naming_id.as_deref(),
                         ..candidate
                     };
                     if provider.physical_key(previous, &old.props)? == current_key {
-                        attrs = old.attrs.as_ref();
+                        retiring = Some(Observe {
+                            identity: previous,
+                            props: &old.props,
+                            attrs: old.attrs.as_ref(),
+                        });
                     }
                 }
             } else {
@@ -847,9 +862,17 @@ impl<'e> Engine<'e> {
                             "the replacement would overwrite its current physical object; choose a different name",
                         ));
                     }
-                    attrs = row.current.attrs.as_ref();
+                    retiring = Some(Observe {
+                        identity: current,
+                        props: &row.current.inputs.props,
+                        attrs: row.current.attrs.as_ref(),
+                    });
                 }
-                for old in row.retired.iter().filter(|old| old.local == resource.local) {
+                for old in row
+                    .retired
+                    .iter()
+                    .filter(|old| old.provider == resource.provider)
+                {
                     let previous = Identity {
                         instance: &old.instance,
                         naming_id: old.naming_id.as_deref(),
@@ -863,16 +886,23 @@ impl<'e> Engine<'e> {
                 }
             }
         }
+        let probe = retiring.unwrap_or(Observe {
+            identity,
+            props,
+            attrs,
+        });
         let observed = self
-            .patiently(identity.id, || {
-                provider.observe(Observe {
-                    identity,
-                    props,
-                    attrs,
-                })
-            })
+            .patiently(identity.id, || provider.observe(probe))
             .await?;
+        if recreating && observed.is_some() {
+            return Err(Error::conflict("the missing object reappeared. Plan again"));
+        }
         if observed.as_ref().is_some_and(|found| !found.owned) {
+            if retiring.is_some() {
+                return Err(Error::conflict(
+                    "the generation to delete no longer owns its target",
+                ));
+            }
             match resource.adopt {
                 Some(false) => {
                     return Err(Error::conflict(
@@ -885,9 +915,9 @@ impl<'e> Engine<'e> {
         }
         Ok(Target {
             instance: identity.instance.to_owned(),
-            // A delete-first probe establishes ownership only. Its result
-            // may already be stale by the time the new object is created.
-            observed: observed.filter(|_| !deleting_first),
+            // Observations of the old generation expire on deletion. A
+            // different replacement address can still require adoption.
+            observed: observed.filter(|_| retiring.is_none()),
         })
     }
 
@@ -911,415 +941,6 @@ impl<'e> Engine<'e> {
             .ok_or_else(|| Error::not_found("the external object does not exist"))
     }
 
-    async fn plan_resource(
-        &self,
-        document: &Document,
-        resource: &Resource,
-        row: Option<&Row>,
-        resolver: &Resolver<'_>,
-        attrs: &Attrs,
-        reservation: Option<&Reservation>,
-    ) -> Result<Planned> {
-        if let Some(row) = row
-            && row.kind != resource.kind
-        {
-            return Err(Error::invalid(format!(
-                "it was deployed as {} and is now declared as {}; give the new resource a different ID",
-                row.kind, resource.kind
-            )));
-        }
-        let inputs = resolver.inputs(&resource.inputs, attrs).await?;
-        let veiled = seal_inputs(&inputs, row.map(|row| &row.current.inputs), self.runtime)?;
-        let expect = settled_inputs(&veiled);
-        let identity = |instance| Identity {
-            stack: &document.stack,
-            stage: &document.stage,
-            id: &resource.id,
-            instance,
-            naming_id: naming_id(row, instance),
-        };
-        let change = |action, conditional, diff: Diff, leftovers| Change {
-            id: resource.id.clone(),
-            kind: resource.kind.clone(),
-            target: None,
-            renamed_from: None,
-            action,
-            conditional,
-            props: diff.props,
-            grants: diff.grants,
-            leftovers,
-        };
-        let fresh = |action| {
-            let initial = if action == Action::Run {
-                Diff::default()
-            } else {
-                diff(&Inputs::default(), &veiled)
-            };
-            change(action, false, initial, 0)
-        };
-
-        if resource.kind == spelter_core::ACTION {
-            let instance = match row {
-                Some(row) => row.current.instance.clone(),
-                None => self.runtime.random_hex(16)?,
-            };
-            let mut change = fresh(Action::Run);
-            let mut attrs = Tree::Leaf(Opaque::Unknown);
-            if let Some(row) = row.filter(|r| r.status == Status::Live) {
-                let difference = diff(&row.current.inputs, &veiled);
-                if !self.options.force
-                    && self
-                        .program
-                        .action_valid(&resource.id, action_result(row)?)?
-                {
-                    if difference.is_empty() {
-                        change.action = Action::Noop;
-                        attrs = plain(action_result(row)?);
-                    } else {
-                        change.conditional = !difference.certain();
-                    }
-                }
-                change.props = difference.props;
-            }
-            return Ok(Planned {
-                change,
-                decided: Decided {
-                    instance,
-                    delete_first: false,
-                    expect,
-                },
-                attrs,
-            });
-        }
-        let provider = self.provider(&resource.kind, resource.local)?;
-        if provider.generates_secrets() {
-            if resource.lookup {
-                return Err(Error::invalid(
-                    "cannot look up generated private attributes",
-                ));
-            }
-            self.runtime.require_key()?;
-        }
-        if resource.lookup {
-            if row.is_some() {
-                return Err(Error::invalid(
-                    "this ID is still managed by the stack. Retain it and remove the declaration before using a lookup",
-                ));
-            }
-            let attrs = match settled(&veiled.props) {
-                Some(props) => plain(&self.lookup(provider, identity("lookup"), &props).await?),
-                None => Tree::Leaf(Opaque::Unknown),
-            };
-            return Ok(Planned {
-                change: fresh(Action::Read),
-                decided: Decided {
-                    instance: "lookup".into(),
-                    delete_first: false,
-                    expect,
-                },
-                attrs,
-            });
-        }
-        let mut delete_first = false;
-        let mut change = match row {
-            None => fresh(Action::Create),
-            Some(row) if row.current.local != resource.local => {
-                if row.protect || resource.protect {
-                    return Err(protected("replace"));
-                }
-                if !resource.retain {
-                    self.provider_of(row, row.current.local)?;
-                }
-                fresh(Action::Replace)
-            }
-            Some(row) if interrupted(row) => {
-                fresh(if row.status == Status::Pending(Step::Replace) {
-                    Action::Replace
-                } else {
-                    Action::Create
-                })
-            }
-            Some(row) => {
-                let current = identity(&row.current.instance);
-                let result = self
-                    .settle(current, provider, row, &inputs, &veiled, resource.protect)
-                    .await?;
-                if result.action != Action::Replace {
-                    return Ok(Planned {
-                        change: change(
-                            result.action,
-                            result.conditional,
-                            result.diff,
-                            row.retired.len(),
-                        ),
-                        decided: Decided {
-                            instance: row.current.instance.clone(),
-                            delete_first: false,
-                            expect,
-                        },
-                        attrs: result.attrs,
-                    });
-                }
-                if row.protect || resource.protect {
-                    return Err(protected("replace"));
-                }
-                delete_first = result.delete_first;
-                change(Action::Replace, result.conditional, result.diff, 0)
-            }
-        };
-
-        // The first pass of a cycle starts with the live identities. Once
-        // a member needs replacement, reuse its new identity on every pass.
-        let mut instance = match reservation {
-            Some(r)
-                if !row.is_some_and(|row| {
-                    row.current.instance == r.instance
-                        && (!interrupted(row) || row.current.local != resource.local)
-                }) =>
-            {
-                r.instance.clone()
-            }
-            _ => self.runtime.random_hex(16)?,
-        };
-        let candidate = identity(&instance);
-        let attrs = if let Some(props) = settled(&veiled.props) {
-            let target = self
-                .target(provider, candidate, resource, &props, row, delete_first)
-                .await?;
-            if row.is_none() && target.observed.is_some() {
-                change.action = Action::Adopt;
-            }
-            let forecast = self
-                .foresee(identity(&target.instance), provider, &inputs)
-                .await?;
-            if reservation.is_some() {
-                instance = target.instance;
-            }
-            forecast
-        } else if row.is_some_and(|row| interrupted(row) || !row.retired.is_empty()) {
-            // The address will decide which saved generation to resume.
-            Tree::Leaf(Opaque::Unknown)
-        } else {
-            self.foresee(candidate, provider, &inputs).await?
-        };
-        Ok(Planned {
-            change,
-            decided: Decided {
-                instance,
-                delete_first,
-                expect,
-            },
-            attrs,
-        })
-    }
-
-    /// Replan a binding component until every peer sees the generation
-    /// that will actually be created. A change to a peer's wiring can itself
-    /// require replacement. Ordinary resources take just one pass.
-    async fn plan_group(
-        &self,
-        document: &Document,
-        group: &[usize],
-        rows: &BTreeMap<String, Row>,
-        resolver: &Resolver<'_>,
-        attrs: &RefCell<Attrs>,
-        reserved: &mut Reservations,
-    ) -> Result<Vec<Planned>> {
-        for _ in 0..=group.len() {
-            let mut plans = Vec::with_capacity(group.len());
-            let mut changed = false;
-            for &i in group {
-                let resource = &document.resources[i];
-                let row = rows.get(&resource.id);
-                let known = known_inputs(resource, &attrs.borrow(), reserved);
-                let plan = self
-                    .plan_resource(
-                        document,
-                        resource,
-                        row,
-                        resolver,
-                        &known,
-                        reserved.get(&resource.id),
-                    )
-                    .await
-                    .with_context(|| resource.id.clone())?;
-                if let Some(slot) = reserved.get_mut(&resource.id) {
-                    if resource.lookup {
-                        return Err(Error::invalid(format!(
-                            "{}: binding cycles require managed resources",
-                            resource.id
-                        )));
-                    }
-                    if slot.instance != plan.decided.instance {
-                        let identity = Identity {
-                            stack: &document.stack,
-                            stage: &document.stage,
-                            id: &resource.id,
-                            instance: &plan.decided.instance,
-                            naming_id: naming_id(row, &plan.decided.instance),
-                        };
-                        slot.attrs = crate::graph::stable(
-                            self.providers,
-                            &resource.kind,
-                            resource.local,
-                            identity,
-                        )?;
-                        slot.instance.clone_from(&plan.decided.instance);
-                        changed = true;
-                    }
-                }
-                plans.push(plan);
-            }
-            if !changed {
-                return Ok(plans);
-            }
-        }
-        Err(Error::conflict(
-            "the identities required by this binding cycle did not stabilize",
-        ))
-    }
-
-    /// Work out what a deploy of `document` will do, without doing it.
-    pub async fn plan(&self, document: &Document) -> Result<Plan> {
-        document.check()?;
-        self.check_targets(document)?;
-        let graph = Graph::new(document)?;
-        let saved = self.rows(&document.stack, &document.stage).await?;
-        let migration = crate::rename::resolve(document, &saved, self.providers)?;
-        let rows = migration.as_ref().map_or(&saved, |m| &m.rows);
-        let secrets = self.secrets(document).await?;
-        let imports = crate::imports::read(document, self.state).await?;
-        let reserved = RefCell::new(graph.reserve(document, rows, self)?);
-        let resolver = Resolver {
-            program: self.program,
-            imports: &imports,
-            secrets: &secrets,
-        };
-
-        let count = document.resources.len();
-        let attrs: RefCell<Attrs> = RefCell::new(Attrs::new());
-        let planned: RefCell<Vec<Option<(Change, Decided)>>> =
-            RefCell::new((0..count).map(|_| None).collect());
-        let problems: RefCell<Vec<String>> = RefCell::new(Vec::new());
-
-        let visit = |i: usize| -> LocalBoxFuture<'_, bool> {
-            // Every downstream node already waits for every member, so
-            // only the first member needs to plan the whole component.
-            let group = graph.group(i);
-            let (resolver, attrs, planned, problems, reserved) =
-                (&resolver, &attrs, &planned, &problems, &reserved);
-            Box::pin(async move {
-                if group[0] != i {
-                    return true;
-                }
-                let mut slots = Reservations::new();
-                if group.len() > 1 {
-                    for &index in group {
-                        let id = &document.resources[index].id;
-                        slots.insert(id.clone(), reserved.borrow_mut().remove(id).unwrap());
-                    }
-                }
-                match self
-                    .plan_group(document, group, rows, resolver, attrs, &mut slots)
-                    .await
-                {
-                    Ok(results) => {
-                        reserved.borrow_mut().extend(slots);
-                        for (&index, result) in group.iter().zip(results) {
-                            let id = &document.resources[index].id;
-                            attrs.borrow_mut().insert(id.clone(), Rc::new(result.attrs));
-                            planned.borrow_mut()[index] = Some((result.change, result.decided));
-                        }
-                        true
-                    }
-                    Err(error) => {
-                        problems.borrow_mut().push(error.to_string());
-                        false
-                    }
-                }
-            })
-        };
-        walk(&graph, self.options.concurrency, visit, |_, _| {}).await;
-
-        let declared: BTreeSet<&str> = document
-            .resources
-            .iter()
-            .map(|resource| resource.id.as_str())
-            .collect();
-        let mut problems = problems.into_inner();
-        let mut changes = Vec::with_capacity(count);
-        let mut decided = Vec::with_capacity(count);
-        for mut entry in planned.into_inner().into_iter().flatten() {
-            entry.0.renamed_from = migration
-                .as_ref()
-                .and_then(|m| m.sources.get(&entry.0.id).cloned());
-            changes.push(entry.0);
-            decided.push(entry.1);
-        }
-        for (id, row) in rows {
-            if !row.retain {
-                for old in &row.retired {
-                    if let Err(error) = self.provider_of(row, old.local) {
-                        problems.push(error.to_string());
-                    }
-                }
-            }
-            if declared.contains(id.as_str()) {
-                continue;
-            }
-            if row.protect {
-                problems.push(format!("{id}: {}", protected("delete")));
-                continue;
-            }
-            if !row.retain
-                && let Err(error) = self.provider_of(row, row.current.local)
-            {
-                problems.push(error.to_string());
-            }
-            changes.push(Change {
-                id: id.clone(),
-                kind: row.kind.clone(),
-                target: None,
-                renamed_from: None,
-                action: if row.retain {
-                    Action::Forget
-                } else {
-                    Action::Delete
-                },
-                conditional: false,
-                props: Vec::new(),
-                grants: Vec::new(),
-                leftovers: 0,
-            });
-        }
-        if !problems.is_empty() {
-            return Err(Error::invalid(problems.join("\n")));
-        }
-        let claims = Claims::collect(self, document, rows, &decided)?;
-        for change in &mut changes {
-            let targets = match change.action {
-                Action::Delete | Action::Forget => &claims.current,
-                _ => &claims.planned,
-            };
-            change.target = targets.get(&change.id).cloned();
-        }
-        Ok(Plan {
-            stack: document.stack.clone(),
-            stage: document.stage.clone(),
-            changes,
-            work: Work {
-                claims,
-                document: document.clone(),
-                rows: saved,
-                migration,
-                imports,
-                reserved: reserved.into_inner(),
-                decided,
-                secrets,
-            },
-        })
-    }
-
     /// Plan `document`, ask `approver`, then do what the plan shows. The
     /// stage is held for the whole of it, so no other deploy can run in
     /// between.
@@ -1332,7 +953,7 @@ impl<'e> Engine<'e> {
                     "the plan was not approved; nothing was changed",
                 ));
             }
-            self.execute(plan, approver).await
+            self.execute(plan, approver, None).await
         })
         .await
     }
@@ -1350,7 +971,7 @@ impl<'e> Engine<'e> {
                     "state has changed since this plan was made; plan again",
                 ));
             }
-            self.execute(plan, approver).await
+            self.execute(plan, approver, None).await
         })
         .await
     }
@@ -1365,981 +986,10 @@ impl<'e> Engine<'e> {
     ) -> Result<Deployment> {
         self.deploy(&Document::empty(stack, stage), approver).await
     }
+}
 
-    /// Probe a peer before any member changes its wiring or deletes a generation.
-    /// The caller checkpoints the entire group together before the first write.
-    async fn reserve_peer(
-        &self,
-        document: &Document,
-        resource: &Resource,
-        decision: &Decided,
-        action: Action,
-        prior: Option<&Row>,
-    ) -> Result<Option<Row>> {
-        if !matches!(action, Action::Create | Action::Adopt | Action::Replace) {
-            return Ok(None);
-        }
-        let identity = Identity {
-            stack: &document.stack,
-            stage: &document.stage,
-            id: &resource.id,
-            instance: &decision.instance,
-            naming_id: naming_id(prior, &decision.instance),
-        };
-        let inputs = decision
-            .expect
-            .as_ref()
-            .ok_or_else(|| Error::invalid("unknown inputs in binding cycle"))?;
-        let provider = self.provider(&resource.kind, resource.local)?;
-        // Probe every target before even one peer can change its wiring
-        // or delete an old generation. Keep the per-write check as well.
-        let target = self
-            .target(
-                provider,
-                identity,
-                resource,
-                &inputs.props,
-                prior,
-                decision.delete_first,
-            )
-            .await?;
-        if target.instance != decision.instance {
-            return Err(Error::conflict(
-                "a reserved identity changed after planning",
-            ));
-        }
-        if prior.is_some_and(|row| row.current.instance == decision.instance) {
-            return Ok(None);
-        }
-        let generation = Generation {
-            encrypted_attrs: None,
-            instance: decision.instance.clone(),
-            naming_id: identity.naming_id.map(str::to_owned),
-            local: resource.local,
-            version: provider.version(),
-            inputs: inputs.clone(),
-            attrs: None,
-            upstream: resource.upstream().into_iter().collect(),
-        };
-        let retain = resource.retain;
-        let protect = resource.protect;
-        let intent = match prior {
-            None => Transition::Create {
-                id: resource.id.clone(),
-                kind: resource.kind.clone(),
-                origin: self.providers.origin(&resource.kind).map(str::to_owned),
-                retain,
-                protect,
-                generation,
-            },
-            Some(row) if interrupted(row) => Transition::Resume {
-                generation,
-                retain,
-                protect,
-            },
-            Some(_) => Transition::Replace {
-                generation,
-                delete_first: decision.delete_first,
-                retain,
-            },
-        };
-        let mut row = step(prior, intent)?.unwrap();
-        row.default_provider = self.providers.is_default(&resource.kind);
-        Ok(Some(row))
-    }
-
-    /// Re-evaluate only decisions that depended on late outputs. A change of
-    /// identity would invalidate the other peers' plans, so stop the whole
-    /// group before recording even one intent in that case.
-    async fn checkpoint_cycle(
-        &self,
-        group: &[usize],
-        plan: &CyclePlan<'_>,
-        rows: &Rows<'_>,
-        resolver: &Resolver<'_>,
-        attrs: &RefCell<Attrs>,
-    ) -> Result<BTreeMap<usize, Planned>> {
-        let mut snapshot = rows.rows.borrow().clone();
-        let mut resolved = BTreeMap::new();
-        let mut changed = false;
-        for &i in group {
-            let resource = &plan.document.resources[i];
-            let prior = snapshot.get(&resource.id);
-            let decision = &plan.decisions[i];
-            let action = plan.changes[i].action;
-            let (decision, action) = if decision.expect.is_some() {
-                (decision, action)
-            } else {
-                let known = known_inputs(resource, &attrs.borrow(), plan.reserved);
-                let result = self
-                    .plan_resource(
-                        plan.document,
-                        resource,
-                        prior,
-                        resolver,
-                        &known,
-                        plan.reserved.get(&resource.id),
-                    )
-                    .await
-                    .with_context(|| resource.id.clone())?;
-                if result.decided.instance != decision.instance
-                    || result.decided.delete_first != decision.delete_first
-                    || !(action == result.change.action || result.change.action == Action::Noop)
-                    || result.decided.expect.is_none()
-                {
-                    return Err(Error::conflict(format!(
-                        "{}: resolved inputs changed the binding cycle. Plan again",
-                        resource.id
-                    )));
-                }
-                let settled = resolved.entry(i).or_insert(result);
-                (&settled.decided, settled.change.action)
-            };
-            if let Some(row) = self
-                .reserve_peer(plan.document, resource, decision, action, prior)
-                .await?
-            {
-                snapshot.insert(resource.id.clone(), row);
-                changed = true;
-            }
-        }
-        if changed {
-            self.state
-                .replace_rows(rows.stack, rows.stage, &snapshot)
-                .await?;
-            rows.rows.replace(snapshot);
-        }
-        Ok(resolved)
-    }
-
-    async fn execute(&self, plan: Plan, approver: &dyn Approver) -> Result<Deployment> {
-        let Plan {
-            stack,
-            stage,
-            changes: planned,
-            work,
-        } = plan;
-        let document = &work.document;
-        let mut graph = Graph::new(document)?;
-        let resolver = Resolver {
-            program: self.program,
-            imports: &work.imports,
-            secrets: &work.secrets,
-        };
-        let mut checkpoint = work.migration.is_some();
-        let mut initial = work.migration.map_or(work.rows, |m| m.rows);
-        // A provider can resolve identical props differently, for example
-        // after changing directories. Check before even a migration writes.
-        if Claims::collect(self, document, &initial, &work.decided)? != work.claims {
-            return Err(Error::conflict(
-                "physical targets changed since planning. Plan again before applying",
-            ));
-        }
-        let mut deferred = BTreeSet::new();
-        for (i, decision) in work.decided.iter().enumerate() {
-            if decision.expect.is_none() && graph.group(i).len() > 1 {
-                deferred.insert(graph.group(i)[0]);
-            }
-        }
-        for &leader in &deferred {
-            graph.defer_cycle(leader);
-        }
-        for (i, resource) in document.resources.iter().enumerate() {
-            if !work.reserved.contains_key(&resource.id) || deferred.contains(&graph.group(i)[0]) {
-                continue;
-            }
-            if let Some(row) = self
-                .reserve_peer(
-                    document,
-                    resource,
-                    &work.decided[i],
-                    planned[i].action,
-                    initial.get(&resource.id),
-                )
-                .await?
-            {
-                initial.insert(resource.id.clone(), row);
-                checkpoint = true;
-            }
-        }
-        if checkpoint {
-            self.state.replace_rows(&stack, &stage, &initial).await?;
-        }
-        let rows = Rows {
-            engine: self,
-            stack: &stack,
-            stage: &stage,
-            rows: RefCell::new(initial),
-            claims: RefCell::new(work.claims),
-            links: document
-                .resources
-                .iter()
-                .map(|r| (r.id.clone(), super::drift::links(r)))
-                .collect(),
-        };
-        let attrs: RefCell<Attrs> = RefCell::new(Attrs::new());
-        let reported: RefCell<BTreeMap<String, Value>> = RefCell::new(BTreeMap::new());
-        let done: RefCell<Vec<(String, Action)>> = RefCell::new(Vec::new());
-        let failures: RefCell<Vec<String>> = RefCell::new(Vec::new());
-
-        let cycles = CyclePlan {
-            document,
-            changes: &planned,
-            decisions: &work.decided,
-            reserved: &work.reserved,
-        };
-        let resolved = RefCell::new(BTreeMap::<usize, Planned>::new());
-        let visit = |i: usize| -> LocalBoxFuture<'_, bool> {
-            if let Some(group) = graph.checkpoint(i) {
-                let prepare = self.checkpoint_cycle(group, &cycles, &rows, &resolver, &attrs);
-                let (resolved, failures) = (&resolved, &failures);
-                return Box::pin(async move {
-                    match prepare.await {
-                        Ok(results) => {
-                            resolved.borrow_mut().extend(results);
-                            true
-                        }
-                        Err(error) => {
-                            failures.borrow_mut().push(error.to_string());
-                            false
-                        }
-                    }
-                });
-            }
-            let resource = &document.resources[i];
-            let settled = resolved.borrow_mut().remove(&i);
-            let reserved = &work.reserved;
-            let (rows, resolver, attrs, reported, done, failures, planned, decided) = (
-                &rows,
-                &resolver,
-                &attrs,
-                &reported,
-                &done,
-                &failures,
-                &planned[i],
-                &work.decided[i],
-            );
-            Box::pin(async move {
-                let known = known_inputs(resource, &attrs.borrow(), reserved);
-                let reservation = reserved.get(&resource.id);
-                let (planned, decided) = settled
-                    .as_ref()
-                    .map_or((planned, decided), |p| (&p.change, &p.decided));
-                let outcome = self
-                    .apply_resource(
-                        document,
-                        resource,
-                        rows,
-                        resolver,
-                        &known,
-                        planned,
-                        decided,
-                        approver,
-                        reservation,
-                    )
-                    .await;
-                match outcome {
-                    Ok((action, value)) => {
-                        attrs
-                            .borrow_mut()
-                            .insert(resource.id.clone(), Rc::new(crate::seal::known(&value)));
-                        reported
-                            .borrow_mut()
-                            .insert(resource.id.clone(), value.redacted());
-                        done.borrow_mut().push((resource.id.clone(), action));
-                        true
-                    }
-                    Err(error) => {
-                        let message = error.to_string();
-                        self.reporter.event(Event::Failed {
-                            id: &resource.id,
-                            kind: &resource.kind,
-                            error: &message,
-                        });
-                        failures
-                            .borrow_mut()
-                            .push(format!("{}: {message}", resource.id));
-                        false
-                    }
-                }
-            })
-        };
-        let skipped = |i: usize, because: usize| {
-            if graph.checkpoint(i).is_some() {
-                return;
-            }
-            let blocker = if graph.checkpoint(because).is_some() {
-                "unresolved cycle"
-            } else {
-                &document.resources[because].id
-            };
-            self.reporter.event(Event::Skipped {
-                id: &document.resources[i].id,
-                kind: &document.resources[i].kind,
-                because: blocker,
-            });
-        };
-        walk(&graph, self.options.concurrency, visit, skipped).await;
-
-        let declared: BTreeSet<&str> = document
-            .resources
-            .iter()
-            .map(|resource| resource.id.as_str())
-            .collect();
-        let mut failures = failures.into_inner();
-        let mut done = done.into_inner();
-        // Deletes come last, and only once everything declared is in
-        // place: until then something may still point at what is doomed.
-        if failures.is_empty() {
-            let mut doomed = Vec::new();
-            for (id, row) in rows.rows.borrow().iter() {
-                let orphan = !declared.contains(id.as_str());
-                if !orphan && row.retired.is_empty() {
-                    continue;
-                }
-                let mut upstream: BTreeSet<String> = row
-                    .retired
-                    .iter()
-                    .flat_map(|old| old.upstream.iter().cloned())
-                    .collect();
-                if orphan {
-                    upstream.extend(row.current.upstream.iter().cloned());
-                }
-                upstream.remove(id);
-                doomed.push(Doomed {
-                    row: row.clone(),
-                    orphan,
-                    upstream,
-                });
-            }
-            self.delete_all(&rows, doomed, &mut done, &mut failures)
-                .await;
-        } else {
-            let pending = rows
-                .rows
-                .borrow()
-                .keys()
-                .filter(|id| !declared.contains(id.as_str()))
-                .count();
-            if pending > 0 {
-                failures.push(format!(
-                    "{pending} resource(s) that are no longer declared were left in place because the deploy did not finish"
-                ));
-            }
-        }
-        if !failures.is_empty() {
-            return Err(Error::msg(failures.join("\n")));
-        }
-
-        let attrs = attrs.into_inner();
-        let mut outputs = BTreeMap::new();
-        for (name, expr) in &document.outputs {
-            let value = resolver
-                .resolve(expr, &attrs)
-                .await
-                .with_context(|| format!("resolving the stack output {name:?}"))?;
-            let value = crate::seal::complete(&value).ok_or_else(|| {
-                Error::msg(format!(
-                    "the stack output {name:?} is still unknown after everything was deployed"
-                ))
-            })?;
-            outputs.insert(name.clone(), value);
-        }
-        let outputs: Data = Tree::Map(outputs);
-        // An output may be a secret. The record of it is sealed like
-        // everything else in state; the caller still gets the value.
-        let recorded: Option<Sealed> = settled(&seal(&known(&outputs), None, self.runtime)?);
-        self.state
-            .put_outputs(
-                &stack,
-                &stage,
-                recorded
-                    .as_ref()
-                    .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty()),
-            )
-            .await
-            .context("saving the stack outputs")?;
-
-        Ok(Deployment {
-            stage,
-            outputs,
-            resource_types: document
-                .resources
-                .iter()
-                .map(|r| (r.id.clone(), r.kind.clone()))
-                .collect(),
-            resources: reported.into_inner(),
-            changes: done,
-        })
-    }
-
-    fn started(&self, resource: &Resource, action: Action) -> Instant {
-        self.reporter.event(Event::Started {
-            id: &resource.id,
-            kind: &resource.kind,
-            action,
-        });
-        Instant::now()
-    }
-
-    fn finished(&self, resource: &Resource, action: Action, since: Instant) {
-        self.reporter.event(Event::Finished {
-            id: &resource.id,
-            kind: &resource.kind,
-            action,
-            elapsed: since.elapsed(),
-        });
-    }
-
-    /// Bring one declared resource to its desired state and record it.
-    #[allow(clippy::too_many_arguments)]
-    async fn apply_resource(
-        &self,
-        document: &Document,
-        resource: &Resource,
-        rows: &Rows<'_>,
-        resolver: &Resolver<'_>,
-        attrs: &Attrs,
-        planned: &Change,
-        decided: &Decided,
-        approver: &dyn Approver,
-        reservation: Option<&Reservation>,
-    ) -> Result<(Action, Data)> {
-        let partial = resolver.inputs(&resource.inputs, attrs).await?;
-        let inputs = complete_inputs(&partial).ok_or_else(|| {
-            Error::msg(format!(
-                "the inputs of {} depend on a value that is still unknown after everything it depends on was deployed",
-                resource.id
-            ))
-        })?;
-        let row = rows.get(&resource.id);
-        // Seal against what the plan expected first, so that the same
-        // values give the same fingerprints the plan compared.
-        let reference = decided
-            .expect
-            .as_ref()
-            .or(row.as_ref().map(|row| &row.current.inputs));
-        let veiled = seal_inputs(&partial, reference, self.runtime)?;
-        let sealed = settled_inputs(&veiled).ok_or_else(|| {
-            Error::msg("spelter bug: resolved inputs still hold an unknown value")
-        })?;
-        let upstream: Vec<String> = resource.upstream().into_iter().collect();
-        let identity = |instance| Identity {
-            stack: &document.stack,
-            stage: &document.stage,
-            id: &resource.id,
-            instance,
-            naming_id: naming_id(row.as_ref(), instance),
-        };
-        if reservation.is_some() && decided.expect.as_ref() != Some(&sealed) {
-            return Err(Error::conflict(
-                "the inputs of a binding cycle changed after planning. Plan again",
-            ));
-        }
-        if resource.kind == spelter_core::ACTION {
-            let cached = row
-                .as_ref()
-                .filter(|row| row.status == Status::Live && row.current.inputs == sealed);
-            if let Some(row) = cached
-                && (planned.action == Action::Noop || planned.conditional)
-                && self
-                    .program
-                    .action_valid(&resource.id, action_result(row)?)?
-            {
-                if row.current.upstream != upstream {
-                    rows.record(
-                        &resource.id,
-                        Transition::Record {
-                            inputs: sealed,
-                            upstream,
-                            retain: true,
-                            protect: false,
-                        },
-                    )
-                    .await?;
-                }
-                return Ok((Action::Noop, Data::from(action_result(row)?.clone())));
-            }
-            if planned.action == Action::Noop {
-                let now = Change {
-                    action: Action::Run,
-                    ..planned.clone()
-                };
-                if !approver.amendment(Amendment { planned, now: &now }).await {
-                    return Err(Error::conflict(
-                        "the action's input changed since planning. Plan again",
-                    ));
-                }
-            }
-            let since = self.started(resource, Action::Run);
-            let generation = Generation {
-                encrypted_attrs: None,
-                instance: decided.instance.clone(),
-                naming_id: None,
-                local: resource.local,
-                version: self
-                    .providers
-                    .select(&resource.kind, resource.local)
-                    .map_or(0, Provider::version),
-                inputs: sealed.clone(),
-                attrs: None,
-                upstream: upstream.clone(),
-            };
-            let intent = match row {
-                None => Transition::Create {
-                    id: resource.id.clone(),
-                    kind: resource.kind.clone(),
-                    origin: None,
-                    retain: true,
-                    protect: false,
-                    generation,
-                },
-                Some(ref old) if interrupted(old) => Transition::Resume {
-                    generation,
-                    retain: true,
-                    protect: false,
-                },
-                Some(_) => Transition::Update {
-                    upstream: upstream.clone(),
-                    protect: false,
-                },
-            };
-            rows.record(&resource.id, intent).await?;
-            let input = inputs
-                .props
-                .get("input")
-                .ok_or_else(|| Error::invalid("missing action input"))?
-                .clone();
-            let result = plain_attrs(
-                &resource.kind,
-                self.program.action(&resource.id, input).await?,
-            )?;
-            rows.record(
-                &resource.id,
-                Transition::Confirm {
-                    inputs: sealed,
-                    encrypted_attrs: None,
-                    attrs: serde_json::json!({"result":result}),
-                    upstream,
-                    retain: true,
-                    protect: false,
-                },
-            )
-            .await?;
-            self.finished(resource, Action::Run, since);
-            return Ok((Action::Run, Data::from(result)));
-        }
-        let provider = self.provider(&resource.kind, resource.local)?;
-        if provider.generates_secrets() {
-            if resource.lookup {
-                return Err(Error::invalid(
-                    "cannot look up generated private attributes",
-                ));
-            }
-            self.runtime.require_key()?;
-        }
-        if resource.lookup {
-            let attrs = self
-                .lookup(provider, identity(&decided.instance), &sealed.props)
-                .await?;
-            return Ok((Action::Read, Data::from(attrs)));
-        }
-        let confirm = |attrs: &Data, encrypted_attrs| Transition::Confirm {
-            encrypted_attrs,
-            inputs: sealed.clone(),
-            attrs: attrs.redacted(),
-            upstream: upstream.clone(),
-            retain: resource.retain,
-            protect: resource.protect,
-        };
-
-        // An unknown input can resolve to a replacement. Decide that before
-        // checking the target, including when the plan expected an update.
-        let (action, delete_first, instance) = if let Some(row) = &row
-            && !interrupted(row)
-            && row.current.local == resource.local
-            && decided.expect.as_ref() != Some(&sealed)
-        {
-            let current = identity(&row.current.instance);
-            let settled = self
-                .settle(current, provider, row, &partial, &veiled, resource.protect)
-                .await?;
-            if settled.action == Action::Replace && (row.protect || resource.protect) {
-                return Err(protected("replace"));
-            }
-            if settled.action.weight() > planned.action.weight() {
-                let now = Change {
-                    id: resource.id.clone(),
-                    kind: resource.kind.clone(),
-                    target: None,
-                    renamed_from: planned.renamed_from.clone(),
-                    action: settled.action,
-                    conditional: false,
-                    props: settled.diff.props,
-                    grants: settled.diff.grants,
-                    leftovers: 0,
-                };
-                let amendment = Amendment { planned, now: &now };
-                if !approver.amendment(amendment).await {
-                    return Err(Error::conflict(format!(
-                        "stopped before changing it: it needs {}, and the plan showed {}. Deploy again to see the new plan",
-                        wording(settled.action),
-                        wording(planned.action)
-                    )));
-                }
-            }
-            let instance = match (settled.action, planned.action) {
-                (Action::Replace, Action::Replace) => decided.instance.clone(),
-                (Action::Replace, _) => self.runtime.random_hex(16)?,
-                _ => row.current.instance.clone(),
-            };
-            (settled.action, settled.delete_first, instance)
-        } else {
-            (
-                planned.action,
-                decided.delete_first,
-                decided.instance.clone(),
-            )
-        };
-
-        if matches!(action, Action::Create | Action::Adopt | Action::Replace) {
-            // A name can resolve late, or be taken after plan approval.
-            // Recheck before writing the row or running a delete-first step.
-            let target = self
-                .target(
-                    provider,
-                    identity(&instance),
-                    resource,
-                    &sealed.props,
-                    row.as_ref(),
-                    delete_first,
-                )
-                .await?;
-            let key = provider.physical_key(identity(&target.instance), &sealed.props)?;
-            rows.claims
-                .borrow_mut()
-                .claim(&resource.kind, resource.local, key, &resource.id)?;
-            let action = match (&row, &target.observed) {
-                (None, Some(_)) => Action::Adopt,
-                (None, None) => Action::Create,
-                _ => action,
-            };
-            let since = self.started(resource, action);
-            let generation = Generation {
-                encrypted_attrs: None,
-                instance: target.instance.clone(),
-                naming_id: naming_id(row.as_ref(), &target.instance).map(str::to_owned),
-                local: resource.local,
-                version: provider.version(),
-                inputs: sealed.clone(),
-                // An explicit adoption can fail before the provider has taken
-                // ownership. Do not treat that observation as a confirmed object.
-                attrs: target
-                    .observed
-                    .as_ref()
-                    .filter(|found| found.owned)
-                    .map(|found| found.attrs.clone()),
-                upstream: upstream.clone(),
-            };
-            let retain = resource.retain;
-            let transition = match &row {
-                None => Transition::Create {
-                    id: resource.id.clone(),
-                    kind: resource.kind.clone(),
-                    origin: self.providers.origin(&resource.kind).map(str::to_string),
-                    retain,
-                    protect: resource.protect,
-                    generation,
-                },
-                Some(row) if interrupted(row) => Transition::Resume {
-                    generation,
-                    retain,
-                    protect: resource.protect,
-                },
-                Some(_) => Transition::Replace {
-                    generation,
-                    delete_first,
-                    retain,
-                },
-            };
-            rows.record(&resource.id, transition).await?;
-            self.delete_first(rows, &resource.id).await?;
-            let reported = self
-                .patiently(&resource.id, || {
-                    provider.apply(Apply {
-                        protected: resource.protect,
-                        previous: None,
-                        identity: identity(&target.instance),
-                        inputs: &inputs,
-                        prior: None,
-                        attrs: target.observed.as_ref().map(|found| &found.attrs),
-                    })
-                })
-                .await?;
-            if let Some(reserved) = reservation {
-                reserved.check(&resource.id, &reported.redacted())?;
-            }
-            let encrypted = self.runtime.encrypt(
-                identity(&target.instance),
-                &reported,
-                provider.generates_secrets(),
-            )?;
-            rows.record(&resource.id, confirm(&reported, encrypted))
-                .await?;
-            self.finished(resource, action, since);
-            return Ok((action, reported));
-        }
-
-        let row = row
-            .as_ref()
-            .ok_or_else(|| Error::msg("spelter bug: missing row for an existing resource"))?;
-        match action {
-            Action::Update => {
-                let since = self.started(resource, Action::Update);
-                // The row keeps the last confirmed inputs and attributes
-                // until the update is confirmed, so a failure is compared
-                // against them next time.
-                rows.record(
-                    &resource.id,
-                    Transition::Update {
-                        protect: resource.protect,
-                        upstream: upstream.clone(),
-                    },
-                )
-                .await?;
-                let previous = row
-                    .current
-                    .encrypted_attrs
-                    .as_ref()
-                    .map(|_| {
-                        self.runtime
-                            .restore(identity(&row.current.instance), &row.current)
-                    })
-                    .transpose()?;
-                let prior = row.current.attrs.as_ref().map(|attrs| Prior {
-                    inputs: &row.current.inputs,
-                    attrs,
-                });
-                let reported = self
-                    .patiently(&resource.id, || {
-                        provider.apply(Apply {
-                            protected: row.protect || resource.protect,
-                            previous: previous.as_ref(),
-                            identity: identity(&row.current.instance),
-                            inputs: &inputs,
-                            prior,
-                            attrs: row.current.attrs.as_ref(),
-                        })
-                    })
-                    .await?;
-                if let Some(reserved) = reservation {
-                    reserved.check(&resource.id, &reported.redacted())?;
-                }
-                let encrypted = self.runtime.encrypt(
-                    identity(&row.current.instance),
-                    &reported,
-                    provider.generates_secrets(),
-                )?;
-                rows.record(&resource.id, confirm(&reported, encrypted))
-                    .await?;
-                self.finished(resource, Action::Update, since);
-                Ok((Action::Update, reported))
-            }
-            _ => {
-                let reported = self
-                    .runtime
-                    .restore(identity(&row.current.instance), &row.current)?;
-                let recorded = row.current.inputs == sealed
-                    && row.current.upstream == upstream
-                    && row.retain == resource.retain
-                    && row.protect == resource.protect
-                    && row.links == rows.links[&resource.id];
-                if !recorded {
-                    rows.record(
-                        &resource.id,
-                        Transition::Record {
-                            inputs: sealed,
-                            upstream,
-                            retain: resource.retain,
-                            protect: resource.protect,
-                        },
-                    )
-                    .await?;
-                }
-                Ok((Action::Noop, reported))
-            }
-        }
-    }
-
-    /// Delete the replaced generations that cannot exist beside their
-    /// replacement, before the replacement is created.
-    async fn delete_first(&self, rows: &Rows<'_>, id: &str) -> Result<()> {
-        loop {
-            let Some(row) = rows.get(id) else {
-                return Ok(());
-            };
-            let Some(old) = row.retired.iter().find(|old| old.delete_first).cloned() else {
-                return Ok(());
-            };
-            if !row.retain {
-                self.delete_retired(rows, &row, &old).await?;
-            }
-            rows.record(
-                id,
-                Transition::Drop {
-                    instance: old.instance,
-                },
-            )
-            .await?;
-        }
-    }
-
-    /// Delete one generation of a resource from the cloud. It is found
-    /// from its identity and props; attributes are only a hint.
-    async fn delete_retired(&self, rows: &Rows<'_>, row: &Row, old: &Retired) -> Result<()> {
-        let provider = self.provider_of(row, old.local)?;
-        let request = Delete {
-            identity: Identity {
-                stack: rows.stack,
-                stage: rows.stage,
-                id: &row.id,
-                instance: &old.instance,
-                naming_id: old.naming_id.as_deref(),
-            },
-            props: &old.props,
-            attrs: old.attrs.as_ref(),
-        };
-        if old.attrs.is_none() {
-            // A failed attempt reserves a name in state, but it may never
-            // have created the object now at that address. An absent object
-            // can still have partial side effects for the provider to clean up.
-            let observed = self
-                .patiently(&row.id, || {
-                    provider.observe(Observe {
-                        identity: request.identity,
-                        props: request.props,
-                        attrs: None,
-                    })
-                })
-                .await?;
-            if observed.is_some_and(|found| !found.owned) {
-                return Ok(());
-            }
-        }
-        match self.patiently(&row.id, || provider.delete(request)).await {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            other => other,
-        }
-    }
-
-    /// Delete everything in `doomed`, dependents before what they depend
-    /// on, independent ones at the same time.
-    async fn delete_all(
-        &self,
-        rows: &Rows<'_>,
-        mut doomed: Vec<Doomed>,
-        done: &mut Vec<(String, Action)>,
-        failures: &mut Vec<String>,
-    ) {
-        while !doomed.is_empty() {
-            let names: BTreeSet<String> = doomed.iter().map(|item| item.row.id.clone()).collect();
-            let needed: BTreeSet<String> = doomed
-                .iter()
-                .flat_map(|item| item.upstream.iter())
-                .filter(|name| names.contains(*name))
-                .cloned()
-                .collect();
-            let (mut wave, rest): (Vec<Doomed>, Vec<Doomed>) = doomed
-                .into_iter()
-                .partition(|item| !needed.contains(&item.row.id));
-            doomed = rest;
-            if wave.is_empty() {
-                // State records a dependency cycle. Order no longer helps.
-                wave = std::mem::take(&mut doomed);
-            }
-            let mut failed = false;
-            for batch in wave.chunks(self.options.concurrency.max(1)) {
-                let results = join_all(batch.iter().map(|item| self.delete_one(rows, item))).await;
-                for (item, result) in batch.iter().zip(results) {
-                    match result {
-                        Ok(Some(action)) => done.push((item.row.id.clone(), action)),
-                        Ok(None) => {}
-                        Err(error) => {
-                            let message = error.to_string();
-                            self.reporter.event(Event::Failed {
-                                id: &item.row.id,
-                                kind: &item.row.kind,
-                                error: &message,
-                            });
-                            failures.push(format!("{}: {message}", item.row.id));
-                            failed = true;
-                        }
-                    }
-                }
-            }
-            if failed {
-                if !doomed.is_empty() {
-                    failures.push(format!(
-                        "{} more resource(s) were not deleted because a delete failed",
-                        doomed.len()
-                    ));
-                }
-                return;
-            }
-        }
-    }
-
-    /// Delete one doomed resource, or the replaced generations of a live
-    /// one. Returns the action to report, if any.
-    async fn delete_one(&self, rows: &Rows<'_>, item: &Doomed) -> Result<Option<Action>> {
-        let row = &item.row;
-        let since = Instant::now();
-        if item.orphan && !row.retain {
-            self.reporter.event(Event::Started {
-                id: &row.id,
-                kind: &row.kind,
-                action: Action::Delete,
-            });
-            rows.record(&row.id, Transition::Delete).await?;
-        }
-        for old in &row.retired {
-            // Retained objects stay in the cloud; only the record goes.
-            if !row.retain {
-                self.delete_retired(rows, row, old).await?;
-            }
-            rows.record(
-                &row.id,
-                Transition::Drop {
-                    instance: old.instance.clone(),
-                },
-            )
-            .await?;
-        }
-        if !item.orphan {
-            return Ok(None);
-        }
-        let action = if row.retain {
-            Action::Forget
-        } else {
-            let current = Retired {
-                instance: row.current.instance.clone(),
-                naming_id: row.current.naming_id.clone(),
-                local: row.current.local,
-                props: row.current.inputs.props.clone(),
-                attrs: row.current.attrs.clone(),
-                upstream: Vec::new(),
-                delete_first: false,
-            };
-            self.delete_retired(rows, row, &current).await?;
-            Action::Delete
-        };
-        rows.record(&row.id, Transition::Forget).await?;
-        self.reporter.event(Event::Finished {
-            id: &row.id,
-            kind: &row.kind,
-            action,
-            elapsed: since.elapsed(),
-        });
-        Ok(Some(action))
-    }
+pub(crate) fn missing(id: &str) -> Error {
+    Error::conflict(format!(
+        "{id} disappeared. Restore the original object or rotate to a new name before deploying"
+    ))
 }

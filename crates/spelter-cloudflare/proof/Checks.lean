@@ -18,10 +18,10 @@ def release : Release := ⟨handler, handler, ["SHOW_COUNTS"], []⟩
 def target : Target := ⟨"our-account", "sharing", "example.org"⟩
 def worker : Change :=
   ⟨"Site", "Cloudflare.WorkerScript", some target.worker, "update",
-    false, false, 0, 0, ["bundle", "vars", "assets"]⟩
+    false, false, 0, 0, false, 0, ["bundle", "vars", "assets"]⟩
 def domain : Change :=
   ⟨"Apex", "Cloudflare.CustomDomain", some target.domain, "noop",
-    false, false, 0, 0, []⟩
+    false, false, 0, 0, false, 0, []⟩
 def review (changes : List Change) : Review := ⟨target, release, ⟨target.stack, "prod", changes⟩, "pinned"⟩
 
 #guard decidePlan (review [worker, domain]) == .update
@@ -49,6 +49,10 @@ def denied (cs : List Change) := decidePlan (review cs) == .deny
 #guard denied [worker, {domain with action := "update"}]
 #guard denied [worker, {domain with target := some "different.example.org"}]
 #guard denied [worker, {domain with leftovers := 1}]
+#guard denied [worker, {domain with lifecycle := true}]
+#guard denied [worker, {domain with removals := 1}]
+#guard denied [{worker with lifecycle := true, action := "noop"}, domain]
+#guard denied [{worker with removals := 1}, domain]
 #guard denied [worker, {domain with grants := 1}]
 #guard denied [{worker with target := none}, domain]
 #guard denied [{worker with target := some "/accounts/other/workers/scripts/sharing"}, domain]

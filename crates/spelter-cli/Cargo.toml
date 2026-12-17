@@ -1,0 +1,11 @@
+[package]
+name = "spelter-cli"
+description = "Shared command definitions for the Spelter launcher and stack binaries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+serde_json = "1"

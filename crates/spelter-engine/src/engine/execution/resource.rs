@@ -1,0 +1,487 @@
+//! Resolve late inputs and reconcile one declared resource.
+
+use super::super::{
+    Amendment, Approver, Engine, Event, action_result, can_settle, interrupted, naming_id,
+    plain_attrs, protected, wording,
+};
+use super::Rows;
+use crate::graph::Reservation;
+use crate::plan::{Action, Change, Decided};
+use crate::resolve::{Attrs, Resolver, complete_inputs};
+use crate::seal::{seal_inputs, settled_inputs};
+use spelter_core::{
+    Apply, Data, Document, Error, Generation, Identity, Prior, Provider, Resource, Result, Status,
+    Transition,
+};
+use std::time::Instant;
+
+impl Engine<'_> {
+    fn started(&self, resource: &Resource, action: Action) -> Instant {
+        self.reporter.event(Event::Started {
+            id: &resource.id,
+            kind: &resource.kind,
+            action,
+        });
+        Instant::now()
+    }
+
+    fn finished(&self, resource: &Resource, action: Action, since: Instant) {
+        self.reporter.event(Event::Finished {
+            id: &resource.id,
+            kind: &resource.kind,
+            action,
+            elapsed: since.elapsed(),
+        });
+    }
+
+    /// Bring one declared resource to its desired state and record it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn apply_resource(
+        &self,
+        document: &Document,
+        resource: &Resource,
+        rows: &Rows<'_>,
+        resolver: &Resolver<'_>,
+        attrs: &Attrs,
+        planned: &Change,
+        decided: &Decided,
+        approver: &dyn Approver,
+        reservation: Option<&Reservation>,
+    ) -> Result<(Action, Data)> {
+        let partial = resolver.inputs(&resource.inputs, attrs).await?;
+        let inputs = complete_inputs(&partial).ok_or_else(|| {
+            Error::msg(format!(
+                "the inputs of {} depend on a value that is still unknown after everything it depends on was deployed",
+                resource.id
+            ))
+        })?;
+        let row = rows.get(&resource.id);
+        // Seal against what the plan expected first, so that the same
+        // values give the same fingerprints the plan compared.
+        let reference = decided
+            .expect
+            .as_ref()
+            .or(row.as_ref().map(|row| &row.current.inputs));
+        let veiled = seal_inputs(&partial, reference, self.runtime)?;
+        let sealed = settled_inputs(&veiled).ok_or_else(|| {
+            Error::msg("spelter bug: resolved inputs still hold an unknown value")
+        })?;
+        let upstream: Vec<String> = resource.upstream().into_iter().collect();
+        let identity = |instance| Identity {
+            stack: &document.stack,
+            stage: &document.stage,
+            id: &resource.id,
+            instance,
+            naming_id: naming_id(row.as_ref(), instance),
+        };
+        if rows.guard.is_some() && decided.expect.as_ref() != Some(&sealed) {
+            return Err(Error::conflict(
+                "actual inputs differ from the approved inputs",
+            ));
+        }
+        if reservation.is_some() && decided.expect.as_ref() != Some(&sealed) {
+            return Err(Error::conflict(
+                "the inputs of a binding cycle changed after planning. Plan again",
+            ));
+        }
+        if resource.kind == spelter_core::ACTION {
+            let cached = row
+                .as_ref()
+                .filter(|row| row.status == Status::Live && row.current.inputs == sealed);
+            if let Some(row) = cached
+                && (planned.action == Action::Noop || planned.conditional)
+                && self
+                    .program
+                    .action_valid(&resource.id, action_result(row)?)?
+            {
+                if row.current.upstream != upstream {
+                    rows.record(
+                        &resource.id,
+                        Transition::Record {
+                            inputs: sealed,
+                            upstream,
+                            retain: true,
+                            protect: false,
+                        },
+                    )
+                    .await?;
+                }
+                return Ok((Action::Noop, Data::from(action_result(row)?.clone())));
+            }
+            if planned.action == Action::Noop {
+                let now = Change {
+                    action: Action::Run,
+                    ..planned.clone()
+                };
+                if !approver.amendment(Amendment { planned, now: &now }).await {
+                    return Err(Error::conflict(
+                        "the action's input changed since planning. Plan again",
+                    ));
+                }
+            }
+            let since = self.started(resource, Action::Run);
+            let generation = Generation {
+                access: None,
+                secret_inputs: resource.secret_inputs(),
+                encrypted_attrs: None,
+                instance: decided.instance.clone(),
+                naming_id: None,
+                provider: resource.provider.clone(),
+                destination: None,
+                version: self
+                    .providers
+                    .select(&resource.kind, &resource.provider)
+                    .map_or(0, Provider::version),
+                inputs: sealed.clone(),
+                attrs: None,
+                upstream: upstream.clone(),
+            };
+            let intent = match row {
+                None => Transition::Create {
+                    id: resource.id.clone(),
+                    kind: resource.kind.clone(),
+                    origin: None,
+                    retain: true,
+                    protect: false,
+                    generation,
+                },
+                Some(ref old) if interrupted(old) => Transition::Resume {
+                    generation,
+                    retain: true,
+                    protect: false,
+                },
+                Some(_) => Transition::Update {
+                    upstream: upstream.clone(),
+                    protect: false,
+                },
+            };
+            rows.record(&resource.id, intent).await?;
+            let input = inputs
+                .props
+                .get("input")
+                .ok_or_else(|| Error::invalid("missing action input"))?
+                .clone();
+            let result = plain_attrs(
+                &resource.kind,
+                self.program.action(&resource.id, input).await?,
+            )?;
+            rows.record(
+                &resource.id,
+                Transition::Confirm {
+                    inputs: sealed,
+                    encrypted_attrs: None,
+                    attrs: serde_json::json!({"result":result}),
+                    upstream,
+                    retain: true,
+                    protect: false,
+                },
+            )
+            .await?;
+            self.finished(resource, Action::Run, since);
+            return Ok((Action::Run, Data::from(result)));
+        }
+        let provider = self.provider(&resource.kind, &resource.provider)?;
+        if provider.generates_secrets() {
+            if resource.lookup {
+                return Err(Error::invalid(
+                    "cannot look up generated private attributes",
+                ));
+            }
+            self.runtime.require_key()?;
+        }
+        if resource.lookup {
+            let attrs = self
+                .lookup(provider, identity(&decided.instance), &sealed.props)
+                .await?;
+            return Ok((Action::Read, Data::from(attrs)));
+        }
+        let confirm = |attrs: &Data, encrypted_attrs| Transition::Confirm {
+            encrypted_attrs,
+            inputs: sealed.clone(),
+            attrs: attrs.redacted(),
+            upstream: upstream.clone(),
+            retain: resource.retain,
+            protect: resource.protect,
+        };
+
+        // An unknown input can resolve to a replacement. Decide that before
+        // checking the target, including when the plan expected an update.
+        let (action, delete_first, instance) = if let Some(row) = &row
+            && can_settle(row, resource)
+            && decided.expect.as_ref() != Some(&sealed)
+        {
+            let current = identity(&row.current.instance);
+            let settled = self
+                .settle(current, provider, row, &veiled, resource, None)
+                .await?;
+            if settled.action == Action::Replace && (row.protect || resource.protect) {
+                return Err(protected("replace"));
+            }
+            if settled.action == Action::Replace
+                && planned.action != Action::Replace
+                && self.options.selection.is_some()
+            {
+                return Err(Error::conflict(
+                    "a late replacement needs a new plan to check unselected consumers",
+                ));
+            }
+            let instance = match (settled.action, planned.action) {
+                (Action::Replace, Action::Replace) => decided.instance.clone(),
+                (Action::Replace, _) => self.runtime.random_hex(16)?,
+                _ => row.current.instance.clone(),
+            };
+            let earlier_delete = settled.delete_first && !decided.delete_first;
+            if settled.action.weight() > planned.action.weight() || earlier_delete {
+                // Rebuild the disclosure from resolved inputs. In particular,
+                // two replacements can differ in which object disappears first.
+                let candidate = Identity {
+                    instance: &instance,
+                    naming_id: naming_id(Some(row), &instance),
+                    ..current
+                };
+                let key = provider.physical_key(candidate, &sealed.props)?;
+                let description = crate::inspection::inspect(
+                    provider,
+                    &sealed,
+                    &key,
+                    planned.destination.as_deref(),
+                );
+                let access = crate::AccessChange::compare(
+                    Some(&row.current),
+                    Some(crate::AccessReport::new(resource, &sealed, &description)),
+                    false,
+                    settled.action == Action::Replace,
+                );
+                let now = Change {
+                    target: (key != instance).then_some(key),
+                    action: settled.action,
+                    conditional: false,
+                    props: settled.diff.props,
+                    grants: settled.diff.grants,
+                    access,
+                    removals: rows.claims.borrow().removals(
+                        row,
+                        Some(&instance),
+                        resource.retain,
+                        settled.delete_first,
+                    ),
+                    ..planned.clone()
+                };
+                let amendment = Amendment { planned, now: &now };
+                if !approver.amendment(amendment).await {
+                    if earlier_delete {
+                        return Err(Error::conflict(
+                            "stopped before changing it: it must delete before replacement. Deploy again to review this order",
+                        ));
+                    }
+                    return Err(Error::conflict(format!(
+                        "stopped before changing it: it needs {}, and the plan showed {}. Deploy again to see the new plan",
+                        wording(settled.action),
+                        wording(planned.action)
+                    )));
+                }
+            }
+            (settled.action, settled.delete_first, instance)
+        } else {
+            (
+                planned.action,
+                decided.delete_first,
+                decided.instance.clone(),
+            )
+        };
+
+        if matches!(action, Action::Create | Action::Adopt | Action::Replace) {
+            // A name can resolve late, or be taken after plan approval.
+            // Recheck before writing the row or running a delete-first step.
+            let target = self
+                .target(
+                    provider,
+                    identity(&instance),
+                    resource,
+                    &sealed.props,
+                    row.as_ref(),
+                    delete_first,
+                )
+                .await?;
+            let key = provider.physical_key(identity(&target.instance), &sealed.props)?;
+            rows.claims.borrow_mut().claim(
+                &resource.kind,
+                &resource.provider,
+                key.clone(),
+                &resource.id,
+            )?;
+            let action = match (&row, &target.observed) {
+                (None, Some(_)) => Action::Adopt,
+                (None, None) => Action::Create,
+                _ => action,
+            };
+            let adopting = target.observed.as_ref().is_some_and(|obj| !obj.owned);
+            if rows.guard.is_some()
+                && (action != planned.action
+                    || target.instance != decided.instance
+                    || delete_first != decided.delete_first
+                    || adopting)
+            {
+                return Err(Error::conflict("target changed between approval and apply"));
+            }
+            if adopting && !planned.adopting {
+                let now = Change {
+                    action,
+                    adopting,
+                    conditional: false,
+                    target: (key != target.instance).then_some(key),
+                    ..planned.clone()
+                };
+                if !approver.amendment(Amendment { planned, now: &now }).await {
+                    return Err(Error::conflict(
+                        "stopped before taking ownership of an existing target. Deploy again to review the adoption",
+                    ));
+                }
+            }
+            let since = self.started(resource, action);
+            let generation = Generation {
+                access: None,
+                secret_inputs: resource.secret_inputs(),
+                encrypted_attrs: None,
+                instance: target.instance.clone(),
+                naming_id: naming_id(row.as_ref(), &target.instance).map(str::to_owned),
+                provider: resource.provider.clone(),
+                destination: planned.destination.clone(),
+                version: provider.version(),
+                inputs: sealed.clone(),
+                // An explicit adoption can fail before the provider has taken
+                // ownership. Do not treat that observation as a confirmed object.
+                attrs: target
+                    .observed
+                    .as_ref()
+                    .filter(|found| found.owned)
+                    .map(|found| found.attrs.clone()),
+                upstream: upstream.clone(),
+            };
+            let transition = self.creation(resource, row.as_ref(), generation, delete_first);
+            rows.record(&resource.id, transition).await?;
+            self.delete_first(rows, &resource.id).await?;
+            let reported = self
+                .patiently(&resource.id, || {
+                    rows.dispatch(
+                        provider,
+                        resource,
+                        action,
+                        delete_first,
+                        &sealed,
+                        Apply {
+                            adopting,
+                            protected: resource.protect,
+                            previous: None,
+                            identity: identity(&target.instance),
+                            inputs: &inputs,
+                            prior: None,
+                            attrs: target.observed.as_ref().map(|found| &found.attrs),
+                        },
+                    )
+                })
+                .await?;
+            if let Some(reserved) = reservation {
+                reserved.check(&resource.id, &reported.redacted())?;
+            }
+            let encrypted = self.runtime.encrypt(
+                identity(&target.instance),
+                &reported,
+                provider.generates_secrets(),
+            )?;
+            rows.record(&resource.id, confirm(&reported, encrypted))
+                .await?;
+            self.finished(resource, action, since);
+            return Ok((action, reported));
+        }
+
+        let row = row
+            .as_ref()
+            .ok_or_else(|| Error::msg("spelter bug: missing row for an existing resource"))?;
+        match action {
+            Action::Update => {
+                let since = self.started(resource, Action::Update);
+                // The row keeps the last confirmed inputs and attributes
+                // until the update is confirmed, so a failure is compared
+                // against them next time.
+                rows.record(
+                    &resource.id,
+                    Transition::Update {
+                        protect: resource.protect,
+                        upstream: upstream.clone(),
+                    },
+                )
+                .await?;
+                let previous = row
+                    .current
+                    .encrypted_attrs
+                    .as_ref()
+                    .map(|_| {
+                        self.runtime
+                            .restore(identity(&row.current.instance), &row.current)
+                    })
+                    .transpose()?;
+                let prior = row.current.attrs.as_ref().map(|attrs| Prior {
+                    inputs: &row.current.inputs,
+                    attrs,
+                });
+                let reported = self
+                    .patiently(&resource.id, || {
+                        rows.dispatch(
+                            provider,
+                            resource,
+                            action,
+                            false,
+                            &sealed,
+                            Apply {
+                                adopting: false,
+                                protected: row.protect || resource.protect,
+                                previous: previous.as_ref(),
+                                identity: identity(&row.current.instance),
+                                inputs: &inputs,
+                                prior,
+                                attrs: row.current.attrs.as_ref(),
+                            },
+                        )
+                    })
+                    .await?;
+                if let Some(reserved) = reservation {
+                    reserved.check(&resource.id, &reported.redacted())?;
+                }
+                let encrypted = self.runtime.encrypt(
+                    identity(&row.current.instance),
+                    &reported,
+                    provider.generates_secrets(),
+                )?;
+                rows.record(&resource.id, confirm(&reported, encrypted))
+                    .await?;
+                self.finished(resource, Action::Update, since);
+                Ok((Action::Update, reported))
+            }
+            _ => {
+                let reported = self
+                    .runtime
+                    .restore(identity(&row.current.instance), &row.current)?;
+                let recorded = row.current.inputs == sealed
+                    && row.current.upstream == upstream
+                    && row.retain == resource.retain
+                    && row.protect == resource.protect
+                    && row.current.destination == planned.destination
+                    && row.links == rows.links[&resource.id];
+                if !recorded {
+                    rows.record(
+                        &resource.id,
+                        Transition::Record {
+                            inputs: sealed,
+                            upstream,
+                            retain: resource.retain,
+                            protect: resource.protect,
+                        },
+                    )
+                    .await?;
+                }
+                Ok((Action::Noop, reported))
+            }
+        }
+    }
+}

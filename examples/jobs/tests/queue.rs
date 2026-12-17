@@ -1,5 +1,5 @@
 use spelter::{EventSink, MemoryState, Options, Stack, serde_json::json};
-use spelter_aws::lambda::{Build, testing::LocalLambda};
+use spelter_aws::lambda::testing::{LocalLambda, with_local_bootstrap};
 use std::time::Duration;
 
 #[tokio::test]
@@ -43,18 +43,16 @@ async fn lambda_returns_only_failed_ids_and_accepts_a_retry() {
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
 async fn a_queue_binds_both_lambdas_and_owns_its_mapping() {
+    with_local_bootstrap(queue_lifecycle()).await.unwrap();
+}
+
+async fn queue_lifecycle() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let lambda = aws_sdk_lambda::Client::new(&config);
     let sqs = aws_sdk_sqs::Client::new(&config);
-    let placeholder = std::env::temp_dir().join(format!("jobs-bootstrap-{}", std::process::id()));
-    std::fs::write(&placeholder, b"#!/bin/sh\nexit 0\n").unwrap();
-    let build = Build::new().prebuilt(&placeholder);
     let app = Stack::new("jobs")
         .state(MemoryState::new())
-        .program(move |cx| {
-            let build = build.clone();
-            async move { jobs::declare(&cx, build) }
-        });
+        .program(jobs::stack);
     let options = Options::stage("test");
     let deployment = app.deploy(&options).await.unwrap();
     let arn: String = deployment.output("arn").unwrap();
@@ -195,7 +193,6 @@ async fn a_queue_binds_both_lambdas_and_owns_its_mapping() {
             .await
             .is_err()
     );
-    std::fs::remove_file(placeholder).unwrap();
 }
 
 #[tokio::test]
@@ -206,7 +203,7 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
 
     let config = spelter_aws::emulator::config().await.unwrap();
     let sqs = aws_sdk_sqs::Client::new(&config);
-    let app = Stack::new("jobs").program(|cx| async move { jobs::declare(&cx, Build::default()) });
+    let app = Stack::new("jobs").program(jobs::stack);
     let binary = std::env::var_os("SPELTER_TEST_BOOTSTRAP")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_jobs").into());
     let mut local = LocalStack::start(&app, "test_dev", binary).await.unwrap();
@@ -288,5 +285,138 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
         () = verify => (),
         stopped = local.wait() => panic!("a dev service exited: {stopped:?}"),
         () = tokio::time::sleep(Duration::from_secs(12)) => panic!("undelivered jobs: {:?}", counts().await),
+    }
+}
+
+// The SDK contract is shared with external providers. Use SQS operations
+// directly to inspect the actual objects in the test's private emulator.
+mod conformance {
+    use aws_sdk_sqs::{Client, types::QueueAttributeName::VisibilityTimeout};
+    use spelter::Result;
+    use spelter::testing::{ProviderFixture, Revision, check_approvals, check_provider};
+    use spelter_aws::{Aws, sqs::Queue};
+
+    #[derive(Clone)]
+    struct Queues {
+        sdk: aws_config::SdkConfig,
+        client: Client,
+    }
+
+    fn expected(revision: Revision) -> (&'static str, u32) {
+        match revision {
+            Revision::Initial => ("fixture-inbox", 15),
+            Revision::Updated => ("fixture-inbox", 45),
+            Revision::Replaced => ("fixture-outbox", 60),
+        }
+    }
+
+    impl Queues {
+        async fn url(&self, revision: Revision) -> Result<String> {
+            let response = self
+                .client
+                .get_queue_url()
+                .queue_name(expected(revision).0)
+                .send()
+                .await?;
+            Ok(response.queue_url.expect("SQS queue URL"))
+        }
+
+        async fn check_timeout(&self, url: &str, seconds: u32) -> Result<()> {
+            let attrs = self
+                .client
+                .get_queue_attributes()
+                .queue_url(url)
+                .attribute_names(VisibilityTimeout)
+                .send()
+                .await?;
+            assert_eq!(
+                attrs.attributes().unwrap()[&VisibilityTimeout],
+                seconds.to_string()
+            );
+            Ok(())
+        }
+    }
+
+    impl ProviderFixture for Queues {
+        type Resource = Queue;
+
+        fn provider(&self) -> Aws {
+            Aws::from_config(self.sdk.clone())
+        }
+
+        fn resource(&self, revision: Revision) -> Queue {
+            let (name, timeout) = expected(revision);
+            Queue::new("Events").name(name).visibility_timeout(timeout)
+        }
+
+        fn consumer(&self, cx: &spelter::Scope, events: &spelter::Handle<Queue>) -> Result<()> {
+            cx.add(Queue::new("Archive").name(spelter::interpolate!("{}-archive", events.name)));
+            Ok(())
+        }
+
+        async fn check(&self, revision: Option<Revision>) -> Result<()> {
+            let list = self
+                .client
+                .list_queues()
+                .queue_name_prefix("fixture-")
+                .send()
+                .await?;
+            assert_eq!(list.queue_urls().len(), usize::from(revision.is_some()));
+            if let Some(revision) = revision {
+                let url = self.url(revision).await?;
+                assert_eq!(list.queue_urls(), std::slice::from_ref(&url));
+                self.check_timeout(&url, expected(revision).1).await?;
+            }
+            Ok(())
+        }
+
+        async fn drift(&self) -> Result<()> {
+            self.client
+                .set_queue_attributes()
+                .queue_url(self.url(Revision::Replaced).await?)
+                .attributes(VisibilityTimeout, "17")
+                .send()
+                .await?;
+            Ok(())
+        }
+
+        async fn remove(&self, revision: Revision) -> Result<()> {
+            self.client
+                .delete_queue()
+                .queue_url(self.url(revision).await?)
+                .send()
+                .await?;
+            Ok(())
+        }
+
+        async fn create_foreign(&self) -> Result<()> {
+            self.client
+                .create_queue()
+                .queue_name(expected(Revision::Initial).0)
+                .attributes(VisibilityTimeout, "20")
+                .send()
+                .await?;
+            Ok(())
+        }
+
+        async fn check_foreign_and_remove(&self) -> Result<()> {
+            let url = self.url(Revision::Initial).await?;
+            self.check_timeout(&url, 20).await?;
+            let tags = self.client.list_queue_tags().queue_url(&url).send().await?;
+            assert!(tags.tags().is_none_or(|tags| tags.is_empty()));
+            self.remove(Revision::Initial).await
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "scripts/aws-local --test"]
+    async fn queues_pass_the_public_provider_suite() -> Result<()> {
+        let sdk = spelter_aws::emulator::config().await?;
+        let fixture = Queues {
+            client: Client::new(&sdk),
+            sdk,
+        };
+        check_provider(fixture.clone()).await?;
+        check_approvals(fixture).await
     }
 }

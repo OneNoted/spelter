@@ -1,5 +1,5 @@
-//! Build a Rust Worker and pin its two runtime modules. The build tool owns
-//! incremental compilation. Spelter packages only what it will actually send.
+//! Pin the two upload modules for a release. In development Wrangler can
+//! bundle wasm-bindgen's output directly, including its generated snippets.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +7,11 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 use spelter::{Artifact, Error, Input, Output, Result, ResultExt};
 
+use spelter_worker::build::{Target, configure};
+
 use super::WorkerScript;
+
+mod local;
 
 /// A second Rust crate compiled for the browser and published with static
 /// assets. The output is a path relative to the assets root without a suffix.
@@ -77,7 +81,7 @@ impl BrowserWasm {
         for feature in &self.features {
             args.extend(["--features", feature]);
         }
-        worker.run("cargo", args)?;
+        worker.run(Target::Browser, "cargo", args)?;
         let profile = if worker.profile == "dev" {
             "debug"
         } else {
@@ -89,6 +93,7 @@ impl BrowserWasm {
             self.package.replace('-', "_")
         );
         worker.run(
+            Target::Browser,
             "wasm-bindgen",
             [
                 "--target".as_ref(),
@@ -118,7 +123,7 @@ fn identifier(s: &str) -> bool {
 pub struct WorkerBuild {
     cwd: PathBuf,
     profile: String,
-    optimize: bool,
+    dev: Option<local::Dev>,
     command: Option<(String, Vec<String>)>,
     assets: Option<PathBuf>,
     browser: Vec<BrowserWasm>,
@@ -136,7 +141,7 @@ impl WorkerBuild {
         Self {
             cwd: ".".into(),
             profile: "release".into(),
-            optimize: true,
+            dev: None,
             command: None,
             browser: Vec::new(),
             assets: None,
@@ -223,8 +228,8 @@ impl WorkerBuild {
         self.assets.is_some()
     }
 
-    pub(crate) fn local(mut self) -> Self {
-        self.optimize = false;
+    pub(crate) fn local(mut self, contract: &crate::contract::Contract) -> Self {
+        self.dev = Some(local::Dev::new(contract));
         self
     }
 
@@ -252,21 +257,32 @@ impl WorkerBuild {
             .open(cache.join("build.lock"))?;
         lock.lock()?;
         // A dev build must never overwrite the pair used by a release.
-        let mut output = "build";
+        let reloads = self
+            .dev
+            .as_ref()
+            .and_then(|_| std::env::var_os(crate::dev::RELOAD_DIR))
+            .map(PathBuf::from);
+        let pins = reloads.as_deref().unwrap_or(&cache);
+        let staging = tempfile::tempdir_in(pins)?;
         match &self.command {
-            Some((program, args)) => self.run(program, args)?,
-            None if self.optimize => {
-                self.run("worker-build", ["--profile", &self.profile, "--locked"])?
+            Some((program, args)) => {
+                self.run(Target::Worker, program, args)?;
+                stage_modules(&self.cwd.join("build"), staging.path())?;
             }
-            None => {
-                output = "target/spelter/dev-build";
+            None if self.dev.is_none() => {
                 self.run(
+                    Target::Worker,
                     "worker-build",
-                    ["--dev", "--no-opt", "--locked", "--out-dir", output],
+                    ["--profile", &self.profile, "--locked"],
                 )?;
+                stage_modules(&self.cwd.join("build"), staging.path())?;
             }
+            None => self.dev_modules(staging.path())?,
         }
-        let modules = pin_modules(&self.cwd.join(output), &cache)?;
+        if let Some(dev) = &self.dev {
+            dev.install(&self.cwd, staging.path())?;
+        }
+        let modules = pin_directory(staging, pins)?;
         // A rejected Worker must leave the last browser build alone.
         check(&modules)?;
         for browser in &self.browser {
@@ -282,90 +298,42 @@ impl WorkerBuild {
             assets: self
                 .assets
                 .as_ref()
-                .map(|dir| Artifact::from_path(self.cwd.join(dir)))
+                .map(|dir| {
+                    let path = self.cwd.join(dir);
+                    local::check_assets(&self.cwd, &cache, &path)?;
+                    if let Some(reloads) = &reloads {
+                        local::check_assets(&self.cwd, reloads, &path)?;
+                    }
+                    Artifact::from_path(path)
+                })
                 .transpose()?,
         })
     }
 
     pub(crate) fn tool(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
-        command.current_dir(&self.cwd).env_clear();
-        // A build has no use for a Cloudflare token or runtime secrets.
-        // As with Cargo itself the local toolchain and build code are trusted.
-        for key in [
-            "PATH",
-            "HOME",
-            "USER",
-            "TMPDIR",
-            "TEMP",
-            "TMP",
-            "SYSTEMROOT",
-            "CARGO_HOME",
-            "CARGO_BUILD_JOBS",
-            "CARGO_NET_OFFLINE",
-            "RUSTUP_HOME",
-            "RUSTUP_TOOLCHAIN",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
+        command.current_dir(&self.cwd);
+        spelter::tool_environment(&mut command);
         command
-    }
-
-    // Use one set of rustc flags for all Worker crates in a workspace.
-    // Switching the remap prefix per package invalidates all dependencies.
-    fn workspace_root(&self) -> Result<PathBuf> {
-        #[derive(Deserialize)]
-        struct Workspace {
-            root: PathBuf,
-        }
-        let output = self
-            .tool("cargo")
-            .args(["locate-project", "--workspace"])
-            .output()?;
-        if !output.status.success() {
-            return Err(Error::invalid(
-                "could not locate the Cargo workspace for the Worker",
-            ));
-        }
-        let workspace: Workspace = serde_json::from_slice(&output.stdout)?;
-        Ok(workspace
-            .root
-            .parent()
-            .ok_or_else(|| Error::invalid("Cargo returned an invalid workspace path"))?
-            .canonicalize()?)
     }
 
     fn run(
         &self,
+        target: Target,
         program: &str,
         args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
     ) -> Result<()> {
         let mut command = self.tool(program);
-        command.args(args);
-        // A panic location can embed the entire checkout or Cargo registry
-        // path in public Wasm. Give native builds stable source names across
-        // developer machines and CI, including paths that contain spaces.
         if self.command.is_none() {
-            let cargo = std::env::var_os("CARGO_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo"))
-                });
-            let root = self.workspace_root()?;
-            let mut flags = vec![format!("--remap-path-prefix={}=/app", root.display())];
-            if let Some(cargo) = cargo {
-                flags.push(format!("--remap-path-prefix={}=/cargo", cargo.display()));
-            }
-            command.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
-            if !self.optimize {
+            configure(&mut command, &self.cwd, target)?;
+            if self.dev.is_some() {
                 command.env("CARGO_PROFILE_DEV_DEBUG", "0");
             }
         }
         // Keep stdout reserved for the CLI's JSON result.
         let status = command
             .stdin(Stdio::null())
+            .args(args)
             .stdout(std::io::stderr())
             .status()
             .with_context(|| format!("running {program}"))?;
@@ -376,8 +344,7 @@ impl WorkerBuild {
     }
 }
 
-fn pin_modules(build: &Path, cache: &Path) -> Result<Artifact> {
-    let staging = tempfile::tempdir_in(cache)?;
+fn stage_modules(build: &Path, staging: &Path) -> Result<()> {
     for name in ["index.js", "index_bg.wasm"] {
         let path = build.join(name);
         if !path
@@ -389,8 +356,12 @@ fn pin_modules(build: &Path, cache: &Path) -> Result<Artifact> {
                 path.display()
             )));
         }
-        fs::copy(path, staging.path().join(name))?;
+        fs::copy(path, staging.join(name))?;
     }
+    Ok(())
+}
+
+fn pin_directory(staging: tempfile::TempDir, cache: &Path) -> Result<Artifact> {
     let pin = Artifact::from_path(staging.path())?;
     let dest = cache.join(&pin.digest);
     if !dest.exists() {

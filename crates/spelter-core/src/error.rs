@@ -11,7 +11,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// [`NotReady`](ErrorKind::NotReady), and a delete that reports
 /// [`NotFound`](ErrorKind::NotFound) has succeeded. A provider says which
 /// kind a service's error is at the one place it talks to that service.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// The thing does not exist.
     NotFound,
@@ -96,11 +97,16 @@ impl Error {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// Operations leading to this error, starting with the outermost one.
+    pub fn contexts(&self) -> impl Iterator<Item = &str> {
+        self.context.iter().rev().map(String::as_str)
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for context in self.context.iter().rev() {
+        for context in self.contexts() {
             write!(f, "{context}: ")?;
         }
         f.write_str(&self.message)

@@ -6,7 +6,7 @@
 //! is about to do, so a deploy that dies at any point leaves a record the
 //! next one can finish from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -63,8 +63,18 @@ pub struct Generation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub naming_id: Option<String>,
     /// Select the provider that created this generation for cleanup.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local: bool,
+    #[serde(flatten)]
+    pub provider: crate::ProviderConfig,
+    /// Pin the resolved account/region or cluster for future operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// Additional runtime permissions reported by the provider at the
+    /// last confirmed write. Absent for older or unreported generations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Value>,
+    /// Public names and destinations of the last confirmed secret inputs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub secret_inputs: BTreeSet<crate::SecretUse>,
     /// The inputs of the last confirmed deploy, or of the create in
     /// progress. Secrets are fingerprints.
     pub inputs: Inputs<Seal>,
@@ -76,17 +86,40 @@ pub struct Generation {
     pub upstream: Vec<String>,
 }
 
+impl Generation {
+    /// Preserve the original provider and physical identity for cleanup.
+    pub fn retire(self, delete_first: bool) -> Retired {
+        Retired {
+            version: self.version,
+            instance: self.instance,
+            naming_id: self.naming_id,
+            provider: self.provider,
+            destination: self.destination,
+            props: self.inputs.props,
+            attrs: self.attrs,
+            upstream: self.upstream,
+            delete_first,
+        }
+    }
+}
+
 /// A generation that has been replaced and still has to be deleted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Retired {
+    /// Provider schema last used for the retired properties.
+    #[serde(default, skip_serializing_if = "unversioned")]
+    pub version: u32,
     /// The instance.
     pub instance: String,
     /// Original logical ID, when an in-place rename preserved the physical name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub naming_id: Option<String>,
     /// Select the provider that created this generation for cleanup.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local: bool,
+    #[serde(flatten)]
+    pub provider: crate::ProviderConfig,
+    /// Pin the resolved account/region or cluster for future operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
     /// The props it was deployed with.
     pub props: Sealed,
     /// The attributes the provider last reported for it, if it ever did.
@@ -103,6 +136,10 @@ pub struct Retired {
 /// What the engine knows about one resource.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
+    /// Commitment to the reviewed deployment and this exact checkpoint.
+    /// A different deployment or a manual edit invalidates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
     /// A linked default provider can recover this type without a declaration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_provider: bool,
@@ -176,15 +213,7 @@ impl Row {
             .retain(|old| old.instance != generation.instance);
         let previous = std::mem::replace(&mut next.current, generation);
         if previous.instance != next.current.instance {
-            next.retired.push(Retired {
-                instance: previous.instance,
-                naming_id: previous.naming_id,
-                local: previous.local,
-                props: previous.inputs.props,
-                attrs: previous.attrs,
-                upstream: previous.upstream,
-                delete_first,
-            });
+            next.retired.push(previous.retire(delete_first));
         }
         next
     }
@@ -216,6 +245,16 @@ pub enum Transition {
         /// Keep the cloud object when the resource leaves the stack.
         retain: bool,
         /// Protection requested by the retry.
+        protect: bool,
+    },
+    /// A refresh established absence. Recreate the same logical generation
+    /// without inheriting the lost object's UID, attributes or cleanup work.
+    Recreate {
+        /// The attempt at the same physical address.
+        generation: Generation,
+        /// Keep the cloud object when the resource leaves the stack.
+        retain: bool,
+        /// Protection requested for the recreated object.
         protect: bool,
     },
     /// Start updating the current generation.
@@ -275,6 +314,7 @@ fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
     let name = match transition {
         Transition::Create { .. } => "create",
         Transition::Resume { .. } => "resume",
+        Transition::Recreate { .. } => "recreate",
         Transition::Update { .. } => "update",
         Transition::Replace { .. } => "replace",
         Transition::Confirm { .. } => "confirm",
@@ -319,6 +359,7 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
             current: generation,
             links: Vec::new(),
             default_provider: false,
+            approval: None,
             retired: Vec::new(),
         },
         (
@@ -339,6 +380,24 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
                 _ => Pending(Step::Create),
             };
             let mut next = row.start_attempt(status, generation, retain, false);
+            next.protect |= protect;
+            next
+        }
+        (
+            Some(row),
+            Transition::Recreate {
+                generation,
+                retain,
+                protect,
+            },
+        ) if matches!(row.status, Live | Pending(Step::Update))
+            && generation.instance == row.current.instance
+            && generation.provider == row.current.provider
+            && generation.naming_id == row.current.naming_id
+            && generation.attrs.is_none()
+            && generation.encrypted_attrs.is_none() =>
+        {
+            let mut next = row.start_attempt(Pending(Step::Create), generation, retain, false);
             next.protect |= protect;
             next
         }
@@ -389,8 +448,11 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
                 current: Generation {
                     instance: row.current.instance.clone(),
                     naming_id: row.current.naming_id.clone(),
-                    local: row.current.local,
+                    provider: row.current.provider.clone(),
+                    destination: row.current.destination.clone(),
                     version: row.current.version,
+                    access: row.current.access.clone(),
+                    secret_inputs: row.current.secret_inputs.clone(),
                     inputs,
                     attrs: Some(attrs),
                     encrypted_attrs,
@@ -433,6 +495,8 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
         }
         (row, transition) => return Err(illegal(row, &transition)),
     };
+    let mut row = row;
+    row.approval = None;
     Ok(Some(row))
 }
 
@@ -533,6 +597,14 @@ impl StateArchive {
 /// A place to keep state. Implement it to store state somewhere shared, so
 /// a team and its CI deploy from the same record.
 pub trait StateStore: Send + Sync + 'static {
+    /// Public address of the exact state store for a saved deployment.
+    /// Never include credentials. Ordinary in-process deployments need no address.
+    fn address(&self) -> Result<String> {
+        Err(Error::invalid(
+            "this state store does not support saved plans",
+        ))
+    }
+
     /// Prepare a stage removal under the source lock. Reject unsupported
     /// transfers now. Only remove the rows and outputs when the caller
     /// awaits the future after verifying the destination.
@@ -830,6 +902,24 @@ fn read_directory(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 impl StateStore for LocalState {
+    fn address(&self) -> Result<String> {
+        let path = std::path::absolute(&self.root)?;
+        let mut existing = path.as_path();
+        while !existing.try_exists()? {
+            existing = existing
+                .parent()
+                .ok_or_else(|| Error::invalid("invalid state path"))?;
+        }
+        let resolved = existing.canonicalize()?.join(path.strip_prefix(existing)?);
+        Ok(format!(
+            "file://{}",
+            resolved
+                .to_str()
+                .ok_or_else(|| Error::invalid("state path is not UTF-8"))?
+                .trim_end_matches('/')
+        ))
+    }
+
     fn prepare_clear<'a>(
         &'a self,
         stack: &'a str,
@@ -995,6 +1085,7 @@ struct Memory {
 /// State held in memory, for tests.
 #[derive(Clone, Default)]
 pub struct MemoryState {
+    address: Arc<std::sync::OnceLock<String>>,
     memory: Arc<Mutex<Memory>>,
 }
 
@@ -1031,6 +1122,22 @@ fn key(stack: &str, stage: &str) -> StageKey {
 }
 
 impl StateStore for MemoryState {
+    fn address(&self) -> Result<String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Ok(self
+            .address
+            .get_or_init(|| {
+                format!(
+                    "memory://{}/{:?}/{}",
+                    std::process::id(),
+                    std::time::SystemTime::now(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                )
+            })
+            .clone())
+    }
+
     fn prepare_clear<'a>(
         &'a self,
         stack: &'a str,
@@ -1266,9 +1373,12 @@ mod tests {
         Generation {
             instance: instance.to_string(),
             naming_id: None,
-            local: false,
+            provider: Default::default(),
+            destination: None,
             version: 0,
             encrypted_attrs: None,
+            access: None,
+            secret_inputs: Default::default(),
             inputs: Inputs::default(),
             attrs: None,
             upstream: Vec::new(),

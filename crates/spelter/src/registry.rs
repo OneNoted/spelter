@@ -73,7 +73,23 @@ pub struct Registry {
 
 impl Registry {
     /// Use this provider wherever its type is needed.
-    pub(crate) fn provide<P: Manages>(&mut self, provider: P) {
+    pub(crate) fn configure<P: Manages>(
+        &mut self,
+        config: spelter_core::ProviderConfig,
+        provider: P,
+    ) -> Result<()> {
+        let mut group = Self::default();
+        group.provide(provider);
+        self.by_kind.configure(config.clone(), group.by_kind)?;
+        if config == spelter_core::ProviderConfig::default() {
+            self.instances.extend(group.instances);
+            self.complete.extend(group.complete);
+            self.explicit.extend(group.explicit);
+        }
+        Ok(())
+    }
+
+    fn provide<P: Manages>(&mut self, provider: P) {
         self.instances
             .insert(TypeId::of::<P>(), Box::new(provider.clone()));
         self.explicit.insert(TypeId::of::<P>());
@@ -141,13 +157,30 @@ fn props<R: Resource, L: spelter_core::Marked + Clone>(
     })
 }
 
-/// Attributes written by an earlier version of a provider may no longer
-/// parse. They are a hint, so a provider does without.
-fn attrs<R: Resource>(json: &Json) -> Option<R::Attrs> {
-    if !R::Attrs::PRIVATE.is_empty() {
-        return None;
+// A confirmed record must never look like a new resource just because its
+// old shape or a secret attribute cannot be decoded. Schema upgrades run
+// before this boundary. Private fields are absent from the generated view.
+fn public<R: Resource>(json: &Json) -> Result<crate::PublicAttrs<R>> {
+    serde_json::from_value(json.clone()).map_err(|_| {
+        Error::invalid(format!(
+            "the public attributes of {} need a state upgrade",
+            R::TYPE
+        ))
+    })
+}
+
+// Drift compares public metadata against the redacted state record. Preserve
+// its markers for fields the service cannot return, including optional ones.
+fn observed<R: Resource>(attrs: crate::PublicAttrs<R>, known: Option<&Json>) -> Result<Json> {
+    let mut value = serde_json::to_value(attrs)?;
+    if let Some(known) = known {
+        for &name in R::Attrs::PRIVATE {
+            if let Some(marker) = known.get(name) {
+                value[name] = marker.clone();
+            }
+        }
     }
-    serde_json::from_value(json.clone()).ok()
+    Ok(value)
 }
 
 fn top(path: &str) -> &str {
@@ -209,13 +242,24 @@ fn changes_between(prior: &Inputs<Seal>, inputs: &Inputs<Hidden>) -> Changes {
 }
 
 impl<R: Resource> spelter_core::Provider for Typed<R> {
+    fn describe(&self, request: &spelter_core::Inspection<'_>) -> spelter_core::Description {
+        self.provider.describe(request)
+    }
+
+    fn observation(&self) -> crate::Observation {
+        self.provider.observation()
+    }
+
+    fn recreate_missing(&self) -> bool {
+        self.provider.recreate_missing()
+    }
+
+    fn destination(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(self.provider.destination())
+    }
+
     fn list(&self) -> BoxFuture<'_, Result<Vec<Json>>> {
         Box::pin(async move {
-            if self.generates_secrets() {
-                return Err(Error::invalid(
-                    "private provider attributes cannot be listed",
-                ));
-            }
             self.provider
                 .list()
                 .await?
@@ -235,6 +279,9 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         self.provider.version()
     }
 
+    fn upgrade(&self, record: crate::Upgrade<'_>) -> Result<()> {
+        self.provider.upgrade(record)
+    }
     fn stable_identity(&self, identity: Identity<'_>) -> Option<Json> {
         self.provider.stable_identity(identity)?.attrs.as_plain()
     }
@@ -244,13 +291,30 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         self.provider.physical_key(identity, &props)
     }
 
+    fn logs(
+        &self,
+        request: spelter_core::Observe<'_>,
+        query: crate::LogQuery,
+    ) -> Result<Option<crate::LogStream>> {
+        let props = props::<R, _>(&request.identity, request.props)?;
+        let known = request.attrs.map(public::<R>).transpose()?;
+        self.provider.logs(
+            Observe {
+                identity: request.identity,
+                props: &props,
+                attrs: known.as_ref(),
+            },
+            query,
+        )
+    }
+
     fn observe<'a>(
         &'a self,
         request: spelter_core::Observe<'a>,
     ) -> BoxFuture<'a, Result<Option<spelter_core::Observed>>> {
         Box::pin(async move {
             let props = props::<R, _>(&request.identity, request.props)?;
-            let known = request.attrs.and_then(attrs::<R>);
+            let known = request.attrs.map(public::<R>).transpose()?;
             let found = self
                 .provider
                 .observe(Observe {
@@ -262,11 +326,11 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
             Ok(match found {
                 None => None,
                 Some(Found::Owned(attrs)) => Some(spelter_core::Observed {
-                    attrs: serde_json::to_value(attrs)?,
+                    attrs: observed::<R>(attrs, request.attrs)?,
                     owned: true,
                 }),
                 Some(Found::Unowned(attrs)) => Some(spelter_core::Observed {
-                    attrs: serde_json::to_value(attrs)?,
+                    attrs: observed::<R>(attrs, request.attrs)?,
                     owned: false,
                 }),
             })
@@ -278,20 +342,21 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         request: spelter_core::PlanRequest<'a>,
     ) -> BoxFuture<'a, Result<spelter_core::Planned>> {
         Box::pin(async move {
-            // Records written by an earlier version of the provider may no
-            // longer parse. Then there is nothing to compare with.
-            let prior = request.prior.and_then(|prior| {
-                Some((
-                    props::<R, _>(&request.identity, &prior.inputs.props).ok()?,
-                    attrs::<R>(prior.attrs)?,
-                ))
-            });
+            let prior = request
+                .prior
+                .map(|prior| -> Result<_> {
+                    Ok((
+                        props::<R, _>(&request.identity, &prior.inputs.props)?,
+                        public::<R>(prior.attrs)?,
+                    ))
+                })
+                .transpose()?;
             let complete = request.inputs.props.try_map(&mut |leaf| match leaf {
-                Opaque::Secret(hidden) => Ok(Tree::Leaf(hidden.clone())),
-                Opaque::Unknown => Err(()),
+                spelter_core::Veil::Seal(seal) => Ok(Tree::Leaf(seal.clone())),
+                spelter_core::Veil::Unknown => Err(()),
             });
             let news = match complete {
-                Ok(data) => Some(props::<R, Hidden>(&request.identity, &data)?),
+                Ok(data) => Some(props::<R, Seal>(&request.identity, &data)?),
                 Err(()) => None,
             };
             let mut changes = if request.prior.is_some() {
@@ -347,18 +412,28 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
             let secrets = R::secrets(request.inputs.props.clone()).map_err(|error| {
                 error.context(format!("reading the secrets of {}", request.identity.id))
             })?;
-            let previous: Option<R::Attrs> = request
-                .previous
-                .cloned()
-                .map(Data::into_typed)
+            let prior = request
+                .prior
+                .map(|prior| -> Result<_> {
+                    let attrs: R::Attrs = match request.previous {
+                        Some(previous) => previous.clone().into_typed()?,
+                        None if !R::Attrs::PRIVATE.is_empty() => {
+                            return Err(Error::invalid("missing authenticated private attributes"));
+                        }
+                        None => serde_json::from_value(prior.attrs.clone()).map_err(|_| {
+                            Error::invalid(format!(
+                                "the attributes of {} need a state upgrade",
+                                R::TYPE
+                            ))
+                        })?,
+                    };
+                    Ok((
+                        props::<R, _>(&request.identity, &prior.inputs.props)?,
+                        attrs,
+                    ))
+                })
                 .transpose()?;
-            let prior = request.prior.and_then(|prior| {
-                Some((
-                    props::<R, _>(&request.identity, &prior.inputs.props).ok()?,
-                    previous.clone().or_else(|| attrs::<R>(prior.attrs))?,
-                ))
-            });
-            let known = previous.or_else(|| request.attrs.and_then(attrs::<R>));
+            let known = request.attrs.map(public::<R>).transpose()?;
             let changes = match request.prior {
                 Some(prior) => changes_between(prior.inputs, request.inputs),
                 None => Changes::everything(),
@@ -366,6 +441,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
             let reported = self
                 .provider
                 .apply(Apply {
+                    adopting: request.adopting,
                     protected: request.protected,
                     identity: request.identity,
                     props: &news,
@@ -383,7 +459,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
     fn delete<'a>(&'a self, request: spelter_core::Delete<'a>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let props = props::<R, _>(&request.identity, request.props)?;
-            let known = request.attrs.and_then(attrs::<R>);
+            let known = request.attrs.map(public::<R>).transpose()?;
             self.provider
                 .delete(Delete {
                     identity: request.identity,
@@ -431,7 +507,8 @@ impl Registry {
             if !row.default_provider
                 || self.by_kind.contains(&row.kind)
                 || row.kind == spelter_core::ACTION
-                || (row.current.local && row.retired.iter().all(|r| r.local))
+                || (row.current.provider != Default::default()
+                    && row.retired.iter().all(|r| r.provider != Default::default()))
             {
                 continue;
             }

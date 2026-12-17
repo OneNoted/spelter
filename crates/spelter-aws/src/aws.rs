@@ -14,6 +14,7 @@ use tokio::sync::OnceCell;
 #[derive(Clone, Debug)]
 pub(crate) struct Identity {
     pub(crate) account_id: String,
+    principal: String,
     pub(crate) region: String,
     pub(crate) partition: String,
 }
@@ -38,6 +39,8 @@ pub struct Aws {
     inner: Arc<Inner>,
     #[cfg(not(spelter_function))]
     pub(crate) local_delivery: bool,
+    #[cfg(not(spelter_function))]
+    profile: Option<(String, aws_config::Region)>,
 }
 
 /// A runtime capability that can also connect to the result of a deployment.
@@ -62,6 +65,16 @@ impl Aws {
         Self::new(None)
     }
 
+    /// Use this profile and region for one named client. This selection
+    /// takes precedence over CLI arguments and ambient credentials.
+    #[cfg(not(spelter_function))]
+    pub fn profile(name: impl Into<String>, region: impl Into<String>) -> Self {
+        Self {
+            profile: Some((name.into(), aws_config::Region::new(region.into()))),
+            ..Self::from_env()
+        }
+    }
+
     /// Use an SDK configuration you built yourself, for example one that
     /// points at an emulator.
     pub fn from_config(config: SdkConfig) -> Self {
@@ -80,12 +93,41 @@ impl Aws {
         Aws {
             #[cfg(not(spelter_function))]
             local_delivery: false,
+            #[cfg(not(spelter_function))]
+            profile: None,
             inner: Arc::new(Inner {
                 config: OnceCell::new_with(config),
                 #[cfg(not(spelter_function))]
                 identity: OnceCell::new(),
             }),
         }
+    }
+
+    #[cfg(not(spelter_function))]
+    pub(crate) async fn destination_id(&self) -> Result<Option<String>> {
+        let id = self.identity().await?;
+        let mut destination = format!("{}:{}:{}", id.partition, id.account_id, id.region);
+        if let Some(endpoint) = self.config().await.endpoint_url() {
+            use sha2::{Digest, Sha256};
+            // Two private emulators can have identical account IDs. Never
+            // include endpoint credentials in state or user-facing evidence.
+            use std::fmt::Write;
+            destination.push(':');
+            for byte in Sha256::digest(endpoint.as_bytes()) {
+                write!(destination, "{byte:02x}").unwrap();
+            }
+        }
+        Ok(Some(destination))
+    }
+
+    /// Verify the caller and report the account, region and endpoint
+    /// fingerprint pinned by a saved deployment.
+    #[cfg(not(spelter_function))]
+    pub async fn caller(&self) -> Result<spelter::AuthIdentity> {
+        Ok(spelter::AuthIdentity {
+            principal: self.identity().await?.principal.clone(),
+            destination: self.destination_id().await?,
+        })
     }
 
     /// Connect to a deployed resource using this provider's credentials.
@@ -108,9 +150,37 @@ impl Aws {
             .get_or_init(|| async {
                 let loader = aws_config::defaults(BehaviorVersion::latest());
                 #[cfg(not(spelter_function))]
-                let loader = match spelter::profile() {
-                    Some(name) => loader.profile_name(name),
-                    None => loader,
+                let loader = if let Some(name) = self
+                    .profile
+                    .as_ref()
+                    .map(|(name, _)| name.clone())
+                    .or_else(spelter::profile)
+                {
+                    // profile_name alone leaves ambient credentials ahead of
+                    // the profile in the SDK's default credential chain.
+                    let region = match &self.profile {
+                        Some((_, region)) => Some(region.clone()),
+                        None => {
+                            aws_config::default_provider::region::DefaultRegionChain::builder()
+                                .profile_name(&name)
+                                .build()
+                                .region()
+                                .await
+                        }
+                    };
+                    let config = aws_config::provider_config::ProviderConfig::default()
+                        .with_region(region.clone());
+                    let credentials =
+                        aws_config::profile::ProfileFileCredentialsProvider::builder()
+                            .configure(&config)
+                            .profile_name(&name)
+                            .build();
+                    loader
+                        .profile_name(name)
+                        .region(region)
+                        .credentials_provider(credentials)
+                } else {
+                    loader
                 };
                 loader.load().await
             })
@@ -156,6 +226,7 @@ impl Aws {
                     "aws"
                 };
                 Ok(Identity {
+                    principal: caller.arn().unwrap_or(&account_id).to_owned(),
                     account_id,
                     region,
                     partition: partition.to_string(),
@@ -205,6 +276,10 @@ fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
             | "ThrottlingException"
             | "TooManyRequestsException"
             | "RequestLimitExceeded"
+            // SQS reserves a deleted name for at least 60 seconds. Retry
+            // through the engine so each attempt rechecks ownership.
+            | "QueueDeletedRecently"
+            | "AWS.SimpleQueueService.QueueDeletedRecently"
             | "SlowDown"
             | "ServiceUnavailable"
             | "ServiceException"
@@ -269,6 +344,86 @@ where
         }
     }
 }
+
+#[cfg(not(spelter_function))]
+fn selected_profile() -> Option<String> {
+    spelter::profile().or_else(|| std::env::var("AWS_PROFILE").ok().filter(|s| !s.is_empty()))
+}
+
+#[cfg(not(spelter_function))]
+fn local_cli() -> std::process::Command {
+    let mut command = std::process::Command::new("aws");
+    spelter::tool_environment(&mut command);
+    for key in [
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CA_BUNDLE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command.env("AWS_PAGER", "");
+    command
+}
+
+#[cfg(not(spelter_function))]
+fn profiles() -> Result<spelter::AuthProfiles> {
+    let result = local_cli().args(["configure", "list-profiles"]).output()?;
+    if !result.status.success() {
+        return Err(Error::invalid("check AWS CLI configuration"));
+    }
+    Ok(spelter::AuthProfiles {
+        selected: selected_profile(),
+        names: String::from_utf8(result.stdout)?
+            .lines()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+    })
+}
+
+#[cfg(not(spelter_function))]
+fn login(scopes: &[String]) -> Result<()> {
+    if !scopes.is_empty() {
+        return Err(Error::invalid(
+            "select an AWS SSO profile instead of supplying scopes",
+        ));
+    }
+    let name = selected_profile()
+        .filter(|s| !s.starts_with('-') && !s.trim().is_empty())
+        .ok_or_else(|| {
+            Error::invalid(
+                "select an SSO profile with --profile NAME or run aws configure sso first",
+            )
+        })?;
+    let mut command = local_cli();
+    spelter::login_environment(&mut command);
+    let status = command
+        .args(["sso", "login", "--profile", &name])
+        .status()
+        .map_err(|_| Error::invalid("install the AWS CLI to sign in"))?;
+    if !status.success() {
+        return Err(Error::msg("AWS SSO login failed"));
+    }
+    Ok(())
+}
+
+#[cfg(not(spelter_function))]
+spelter::contribute!(spelter::AuthProvider {
+    name: "aws",
+    environment: &[
+        "SPELTER_PROFILE",
+        "AWS_PROFILE",
+        "AWS_REGION",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE"
+    ],
+    setup: "Check the selected AWS profile and region. For SSO, run auth login aws --profile NAME.",
+    status: || Box::pin(async { Aws::from_env().caller().await }),
+    profiles: Some(profiles),
+    login: Some(login),
+});
 
 #[cfg(not(spelter_function))]
 spelter::contribute!(spelter::Contribution {

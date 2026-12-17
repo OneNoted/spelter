@@ -16,9 +16,11 @@ use spelter::{
 use super::{Bucket, BucketAttrs, BucketProps};
 use crate::aws::{Aws, code, describe, is_missing};
 
-const STACK_TAG: &str = "spelter:stack";
-const STAGE_TAG: &str = "spelter:stage";
-const ID_TAG: &str = "spelter:id";
+use crate::ownership;
+
+fn owns(id: Identity<'_>, recorded: bool, tags: &BTreeMap<String, String>) -> bool {
+    ownership::owns(id, recorded, |key| tags.get(key).map(String::as_str))
+}
 
 fn bucket_name(props: &BucketProps, identity: &Identity<'_>) -> String {
     props.name.clone().unwrap_or_else(|| {
@@ -128,7 +130,7 @@ impl Aws {
         versioning: Option<bool>,
     ) -> Result<BucketAttrs> {
         let identity = self.identity().await?;
-        for key in [STACK_TAG, STAGE_TAG, ID_TAG] {
+        for key in ownership::KEYS {
             tags.remove(key);
         }
         Ok(BucketAttrs {
@@ -142,6 +144,14 @@ impl Aws {
 }
 
 impl Provider<Bucket> for Aws {
+    fn describe(&self, _: &spelter::Inspection<'_>) -> spelter::Description {
+        spelter::Description::bindings_only()
+    }
+
+    async fn destination(&self) -> spelter::Result<Option<String>> {
+        self.destination_id().await
+    }
+
     async fn list(&self) -> Result<Vec<BucketAttrs>> {
         let region = &self.identity().await?.region;
         let mut pages = client(self)
@@ -192,9 +202,7 @@ impl Provider<Bucket> for Aws {
             return Ok(None);
         }
         let tags = tags(self, &name).await?;
-        let ours = tags.get(STACK_TAG).map(String::as_str) == Some(request.identity.stack)
-            && tags.get(STAGE_TAG).map(String::as_str) == Some(request.identity.stage)
-            && tags.get(ID_TAG).map(String::as_str) == Some(request.identity.id);
+        let ours = owns(request.identity, request.attrs.is_some(), &tags);
         let managed = match request.props.versioning {
             None => None,
             Some(_) => Some(versioning(self, &name).await?),
@@ -214,7 +222,7 @@ impl Provider<Bucket> for Aws {
         Ok(match request.props {
             Some(props) => {
                 let name = bucket_name(props, &request.identity);
-                if [STACK_TAG, STAGE_TAG, ID_TAG]
+                if ownership::KEYS
                     .iter()
                     .any(|key| props.tags.contains_key(*key))
                 {
@@ -237,45 +245,51 @@ impl Provider<Bucket> for Aws {
         let client = client(self).await;
         let name = bucket_name(request.props, &request.identity);
 
-        // Observe, then ensure the bucket exists.
-        if !exists(self, &name).await? {
-            let mut create = client.create_bucket().bucket(&name);
-            // us-east-1 is the default and must not be named.
-            if identity.region != "us-east-1" {
-                create = create.create_bucket_configuration(
-                    CreateBucketConfiguration::builder()
-                        .location_constraint(BucketLocationConstraint::from(
-                            identity.region.as_str(),
-                        ))
-                        .build(),
-                );
-            }
-            if let Err(error) = create.send().await {
-                let ours = matches!(code(&error), Some("BucketAlreadyOwnedByYou"));
-                if !ours {
-                    return Err(describe(&error).context(format!("creating bucket {name}")));
-                }
-            }
-        }
-
-        // Sync the tags. The spelter tags record which stack owns the
-        // bucket, so a later deploy with empty state recognizes it.
         let mut desired = request.props.tags.clone();
-        desired.insert(STACK_TAG.to_string(), request.identity.stack.to_string());
-        desired.insert(STAGE_TAG.to_string(), request.identity.stage.to_string());
-        desired.insert(ID_TAG.to_string(), request.identity.id.to_string());
-        if tags(self, &name).await? != desired {
-            let mut tag_set = Vec::with_capacity(desired.len());
-            for (key, value) in &desired {
-                tag_set.push(Tag::builder().key(key).value(value).build()?);
+        desired.extend(ownership::tags(request.identity));
+        let tag_set = desired
+            .iter()
+            .map(|(key, value)| Tag::builder().key(key).value(value).build())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !exists(self, &name).await? {
+            if request.prior.is_some() {
+                return Err(Error::conflict(format!(
+                    "bucket {name} disappeared during update"
+                )));
+            }
+            // Tag at creation. A crash after CreateBucket must never leave
+            // an untagged bucket that a retry could mistake for a stranger.
+            let mut cfg = CreateBucketConfiguration::builder().set_tags(Some(tag_set));
+            if identity.region != "us-east-1" {
+                cfg = cfg
+                    .location_constraint(BucketLocationConstraint::from(identity.region.as_str()));
             }
             client
-                .put_bucket_tagging()
+                .create_bucket()
                 .bucket(&name)
-                .tagging(Tagging::builder().set_tag_set(Some(tag_set)).build()?)
+                .create_bucket_configuration(cfg.build())
                 .send()
                 .await
-                .map_err(|error| describe(&error).context(format!("tagging bucket {name}")))?;
+                .map_err(|error| describe(&error).context(format!("creating bucket {name}")))?;
+            if !owns(request.identity, false, &tags(self, &name).await?) {
+                return Err(Error::not_ready(format!(
+                    "waiting for the ownership tags of bucket {name}"
+                )));
+            }
+        } else {
+            let actual = tags(self, &name).await?;
+            if !request.adopting && !owns(request.identity, request.attrs.is_some(), &actual) {
+                return Err(Error::conflict(format!("no longer own bucket {name}")));
+            }
+            if actual != desired {
+                client
+                    .put_bucket_tagging()
+                    .bucket(&name)
+                    .tagging(Tagging::builder().set_tag_set(Some(tag_set)).build()?)
+                    .send()
+                    .await
+                    .map_err(|error| describe(&error).context(format!("tagging bucket {name}")))?;
+            }
         }
 
         if let Some(enabled) = request.props.versioning
@@ -304,6 +318,16 @@ impl Provider<Bucket> for Aws {
     /// what an earlier deploy reported.
     async fn delete(&self, request: Delete<'_, Bucket>) -> Result<()> {
         let name = bucket_name(request.props, &request.identity);
+        if !exists(self, &name).await? {
+            return Ok(());
+        }
+        if !owns(
+            request.identity,
+            request.attrs.is_some(),
+            &tags(self, &name).await?,
+        ) {
+            return Err(Error::conflict(format!("no longer own bucket {name}")));
+        }
         if request.props.force_destroy {
             empty(self, &name).await?;
         }

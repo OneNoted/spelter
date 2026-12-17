@@ -85,7 +85,64 @@ pub enum SecretRef {
     Held(u32),
 }
 
+/// One named secret requested at a JSON pointer in a public input tree.
+/// It contains an identifier, never the material or its fingerprint.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretUse {
+    pub name: String,
+    pub pointer: String,
+}
+
 impl Expr {
+    /// Visit every source, including nested expressions, with the pointer
+    /// into which its value flows. A computed input cannot be reconstructed
+    /// by simply replacing the value at that pointer.
+    pub fn visit_sources(&self, mut source: impl FnMut(&Hole, &str, bool)) {
+        fn walk(
+            expr: &Expr,
+            pointer: &str,
+            computed: bool,
+            source: &mut impl FnMut(&Hole, &str, bool),
+        ) {
+            match expr {
+                Tree::Map(map) => {
+                    for (key, child) in map {
+                        let key = key.replace('~', "~0").replace('/', "~1");
+                        walk(child, &format!("{pointer}/{key}"), computed, source);
+                    }
+                }
+                Tree::List(list) => {
+                    for (i, child) in list.iter().enumerate() {
+                        walk(child, &format!("{pointer}/{i}"), computed, source);
+                    }
+                }
+                Tree::Leaf(Hole::Concat(args) | Hole::Call(Call { args, .. })) => {
+                    for arg in args {
+                        walk(arg, pointer, true, source);
+                    }
+                }
+                Tree::Leaf(hole) => source(hole, pointer, computed),
+                _ => {}
+            }
+        }
+        walk(self, "", false, &mut source);
+    }
+
+    /// The public names and input paths of every named secret in this tree.
+    pub fn named_secrets(&self) -> BTreeSet<SecretUse> {
+        let mut uses = BTreeSet::new();
+        self.visit_sources(|source, pointer, _| {
+            if let Hole::Secret(SecretRef::Named(name)) = source {
+                uses.insert(SecretUse {
+                    name: name.clone(),
+                    pointer: pointer.to_string(),
+                });
+            }
+        });
+        uses
+    }
+
     /// A reference to an attribute of a resource.
     pub fn reference<S: Into<String>>(
         resource: impl Into<String>,

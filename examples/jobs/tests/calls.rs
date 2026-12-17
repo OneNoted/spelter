@@ -1,9 +1,8 @@
 use spelter::{Options, Stack};
-use spelter_aws::lambda::Build;
 
 #[tokio::test]
 async fn the_http_entry_can_only_invoke_the_publisher() {
-    let app = Stack::new("jobs").program(|cx| async move { jobs::declare(&cx, Build::default()) });
+    let app = Stack::new("jobs").program(jobs::stack);
     let doc = app.document(&Options::stage("test")).await.unwrap();
     let submit = doc
         .resource("Submit")

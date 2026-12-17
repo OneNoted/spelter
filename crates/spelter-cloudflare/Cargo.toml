@@ -6,19 +6,20 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-stream = "0.3"
 spelter.workspace = true
 spelter-core.workspace = true
-spelter-worker.workspace = true
+spelter-worker = { workspace = true, features = ["build"] }
 getrandom = "0.4"
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 blake3 = "1"
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
-tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util", "time", "signal"] }
+tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util", "time"] }
 tempfile = "3"
-notify = "8.2"
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -6,12 +6,11 @@ use std::{
 };
 
 use aws_sdk_sqs::{Client, types::MessageSystemAttributeName};
-use spelter::Deployment;
 
 use super::LocalLambda;
 use crate::{
     lambda::Error,
-    sqs::{Batch, BatchResponse, Message, Queue, QueueAttrs, Subscription, SubscriptionAttrs},
+    sqs::{Batch, BatchResponse, Message, QueueAttrs, SubscriptionAttrs},
 };
 
 pub(super) struct Source {
@@ -21,16 +20,16 @@ pub(super) struct Source {
 }
 
 pub(super) fn sources(
-    deployed: &Deployment,
+    queues: Vec<QueueAttrs>,
+    subscriptions: BTreeMap<String, SubscriptionAttrs>,
     functions: &BTreeMap<String, Arc<LocalLambda>>,
 ) -> Result<Vec<Source>, Error> {
-    let queues: BTreeMap<_, _> = deployed
-        .resources_of::<Queue>()?
-        .into_values()
+    let queues: BTreeMap<_, _> = queues
+        .into_iter()
         .map(|queue| (queue.arn.clone(), queue))
         .collect();
     let mut sources = Vec::new();
-    for (id, mapping) in deployed.resources_of::<Subscription>()? {
+    for (id, mapping) in subscriptions {
         let queue = queues
             .get(&mapping.queue_arn)
             .ok_or_else(|| format!("{id} requires a local queue"))?

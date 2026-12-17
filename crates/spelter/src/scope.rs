@@ -56,6 +56,9 @@ pub struct Scope {
     shared: Arc<Shared>,
     path: Arc<Vec<String>>,
     bindings: Arc<BTreeMap<TypeId, String>>,
+    providers: Arc<BTreeMap<TypeId, String>>,
+    #[cfg(not(spelter_function))]
+    origin: Option<&'static std::panic::Location<'static>>,
     removal: Option<RemovalPolicy>,
     local: bool,
     adopt: Option<bool>,
@@ -86,9 +89,23 @@ impl Scope {
             }),
             path: Arc::new(Vec::new()),
             bindings: Arc::default(),
+            providers: Arc::default(),
+            #[cfg(not(spelter_function))]
+            origin: None,
             removal: None,
             local: default_local,
             adopt: None,
+        }
+    }
+
+    /// Capture the source location for an asynchronous helper. Call this
+    /// from a synchronous `#[track_caller]` wrapper before creating its future.
+    #[cfg(not(spelter_function))]
+    #[track_caller]
+    pub fn at_caller(&self) -> Self {
+        Self {
+            origin: Some(self.origin.unwrap_or(std::panic::Location::caller())),
+            ..self.clone()
         }
     }
 
@@ -135,10 +152,22 @@ impl Scope {
             shared: self.shared.clone(),
             path: Arc::new(Vec::new()),
             bindings: Arc::default(),
+            providers: Arc::default(),
+            #[cfg(not(spelter_function))]
+            origin: None,
             removal: None,
             local: self.shared.default_local,
             adopt: None,
         }
+    }
+
+    /// Select a named configuration for all resources from this provider,
+    /// including resources introduced by bindings in child scopes.
+    #[must_use]
+    pub fn with_provider<P: 'static>(&self, name: impl Into<String>) -> Self {
+        let mut scope = self.clone();
+        Arc::make_mut(&mut scope.providers).insert(TypeId::of::<P>(), name.into());
+        scope
     }
 
     /// Prefer local providers in this scope and its descendants.
@@ -148,6 +177,11 @@ impl Scope {
             local: true,
             ..self.clone()
         }
+    }
+
+    /// The removal policy inherited by resources added to this scope.
+    pub fn removal_policy(&self) -> RemovalPolicy {
+        self.removal.unwrap_or_default()
     }
 
     /// Set the default for this scope and its children. Each resource
@@ -168,6 +202,10 @@ impl Scope {
             adopt: Some(adopt),
             ..self.clone()
         }
+    }
+
+    pub(crate) fn owner(&self) -> &Arc<()> {
+        &self.shared.owner
     }
 
     /// Return a scope where capabilities naming `D` use this particular
@@ -236,6 +274,7 @@ impl Scope {
     /// Run an async operation on deploy, saving its output until its resolved
     /// input changes. Include every dependency in the input. A crash can
     /// interrupt saving the result, so the operation must be safe to repeat.
+    #[track_caller]
     pub fn action<I, O, F, Fut>(
         &self,
         name: &str,
@@ -256,6 +295,11 @@ impl Scope {
                 declared.errors.push(format!("invalid action ID {name:?}"));
             }
             let run = Arc::new(run);
+            declared.origin(
+                &id,
+                None,
+                self.origin.unwrap_or(std::panic::Location::caller()),
+            );
             declared.action(
                 id.clone(),
                 input.into().pending,
@@ -289,10 +333,18 @@ impl Scope {
     /// Nothing is created here. The engine compares everything declared with
     /// the last deploy and applies the difference. Declaring the same
     /// resource twice is the same as declaring it once.
+    #[track_caller]
     pub fn add<D: Declare>(&self, declaration: D) -> Handle<D::Resource> {
         let mut resource = declaration.declare(self.info());
         let declaration = resource.declaration_mut();
         declaration.local.get_or_insert(self.local);
+        #[cfg(not(spelter_function))]
+        if declaration.provider.is_none() {
+            declaration.provider = self
+                .providers
+                .get(&TypeId::of::<<D::Resource as Resource>::Provider>())
+                .cloned();
+        }
         if !declaration.lookup {
             declaration.removal = declaration.removal.or(self.removal);
             declaration.adopt = declaration.adopt.or(self.adopt);
@@ -322,6 +374,7 @@ impl Scope {
 
     /// Record a declaration for the document.
     #[cfg(not(spelter_function))]
+    #[track_caller]
     fn record<R: Resource>(&self, id: String, local: &str, resource: R) {
         let kind = R::TYPE;
         let problem = if local.contains('/') {
@@ -340,30 +393,50 @@ impl Scope {
         let given = if resource.declaration().lookup {
             Ok(crate::Given::default())
         } else {
-            resource.given(self)
+            resource.given(self).and_then(|given| {
+                given.check_owner(self.owner())?;
+                Ok(given)
+            })
         };
-        locked(&self.shared.registry).ensure::<R>();
+        if resource.declaration().provider.is_none()
+            && !resource.declaration().local.unwrap_or_default()
+        {
+            locked(&self.shared.registry).ensure::<R>();
+        }
         let mut declared = locked(&self.shared.declared);
+        declared.origin(
+            &id,
+            None,
+            self.origin.unwrap_or(std::panic::Location::caller()),
+        );
         match given {
             Ok(given) => declared.record(id, kind, resource.declaration(), &given),
             Err(error) => declared.errors.push(format!("{kind} {id:?}: {error}")),
         }
     }
 
-    /// Use this provider for the resource types it manages, in place of
-    /// the one spelter would build.
     #[cfg(not(spelter_function))]
-    pub(crate) fn provide<P: Manages>(&self, provider: P) {
-        locked(&self.shared.registry).provide(provider);
+    pub(crate) fn provide_secret<S: crate::SecretSource>(&self) {
+        locked(&self.shared.declared).provide_secret::<S>();
+    }
+
+    #[cfg(not(spelter_function))]
+    pub(crate) fn configure<P: Manages>(&self, config: spelter_core::ProviderConfig, provider: P) {
+        let result = locked(&self.shared.registry).configure(config, provider);
+        if let Err(error) = result {
+            locked(&self.shared.declared).errors.push(error.to_string());
+        }
     }
 
     #[cfg(not(spelter_function))]
     pub(crate) fn provide_local<P: Manages>(&self, provider: P) {
-        let mut local = Registry::default();
-        local.provide(provider);
-        locked(&self.shared.registry)
-            .by_kind
-            .add_local(local.by_kind);
+        self.configure(
+            spelter_core::ProviderConfig {
+                local: true,
+                name: None,
+            },
+            provider,
+        );
     }
 
     #[cfg(not(spelter_function))]
@@ -394,6 +467,8 @@ impl Scope {
             outputs,
         )?;
         Ok(Collected {
+            selection: None,
+            sources: locked(&self.shared.declared).sources.clone(),
             document,
             kept,
             providers: locked(&self.shared.registry).by_kind.clone(),

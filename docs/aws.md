@@ -1,0 +1,247 @@
+# Rust on AWS
+
+Run the following examples from the repository root. Start locally with [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started-linux.html). Live deployments use the AWS SDK credential chain.
+
+## Notes
+
+The [Notes API](../examples/notes/src/lib.rs) reads and writes objects. Its handler receives these bindings. The example uses a disposable bucket with `force_destroy(true)`.
+
+```rust
+use spelter::prelude::*;
+use spelter_aws::{lambda, s3};
+
+spelter::declare! {
+    /// Where notes are stored.
+    pub Notes: s3::Bucket = s3::Bucket::new("Notes").force_destroy(true);
+}
+
+spelter::secret! {
+    /// Whoever sends this token may write notes.
+    pub WriteToken = "NOTES_WRITE_TOKEN";
+}
+
+/// The handlers use these bindings. The provider also requests logging rights.
+#[derive(Bindings)]
+pub struct Api {
+    read: s3::GetObject<Notes>,
+    write: s3::PutObject<Notes>,
+    token: lambda::SecretValue<WriteToken>,
+}
+```
+
+The [binary](../examples/notes/src/main.rs) returns the app. In the runtime build the same entry point dispatches the handler.
+
+```rust
+use spelter::{App, Stack};
+
+fn main() -> App {
+    Stack::new("notes").program(notes::stack)
+}
+```
+
+**With an AWS emulator.** Install [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started-linux.html)
+or point `AWS_EMULATOR_BIN` at its executable. Start the regular application
+binary with a token for the local notes API.
+
+```sh
+NOTES_WRITE_TOKEN=local-notes cargo run --locked -p notes -- dev Api
+```
+
+The [AWS dev service](../crates/spelter-aws/src/emulator.rs) starts a private
+emulator, deploys to temporary state and serves the [Rust HTTP handler](../examples/notes/src/lib.rs)
+on `127.0.0.1:8787`. It waits for the function's first runtime poll before
+reporting readiness. Pass `--port 0` for a free port. For automatic reload on Rust and Cargo changes, start the app through the installed launcher.
+
+```sh
+cd examples/notes
+NOTES_WRITE_TOKEN=local-notes cargo spelter dev Api
+```
+
+The URL and local bucket survive an edit. A compiler error leaves the previous handler serving requests. In a second shell, try
+
+```sh
+curl -X PUT -H "Authorization: Bearer ${NOTES_WRITE_TOKEN:-local-notes}" \
+  --data 'milk' http://127.0.0.1:8787/shopping
+curl http://127.0.0.1:8787/shopping
+```
+
+From the repository root, run `scripts/aws-local --stage preview_42 --check` to exercise the API on a
+free port and stop. You can also give the emulator to a command or test
+suite. The provider sets the child's SDK configuration, certificate and
+state directory. The parent's environment stays unchanged.
+
+```sh
+cargo run --locked -p notes -- dev -- cargo run --locked -p notes -- provider aws whoami
+cargo run --locked -p jobs -- dev -- cargo test --locked -p jobs --test queue -- --include-ignored
+```
+
+If multiple providers supply a dev service, select one with `--provider aws`.
+The HTTP server rejects explicit remote resources. Use `--local deploy`
+with configured local providers for a mixed deployment. Commands passed
+after `--` run normally and can access anything available to that process.
+
+## Jobs
+
+Start the [jobs example](../examples/jobs/src/lib.rs).
+
+```sh
+cargo run --locked -p jobs -- dev Submit
+```
+
+In a second shell, send a job.
+
+```sh
+curl -i --data 'first' http://127.0.0.1:8787/
+```
+
+`Submit` calls `Publish`, which sends the message to SQS. The HTTP response
+is `202` with the message ID. Look for that ID in the `[Consume]` log.
+Only `Publish` gets the send grant. To call another Lambda from your own
+handler, enable the `invoke` feature on `spelter-aws` and bind
+[`InvokeFunction<F>`](../crates/spelter-aws/src/lambda/invoke.rs) to its declaration.
+
+[Jobs](../examples/jobs/src/lib.rs) gives callers and the handler a shared
+request and response type.
+
+```rust
+lambda::rpc! {
+    pub Publish: sqs::SendMessage<Jobs> = publish(Job) -> String;
+}
+```
+
+A client bound to `Publish` can call `publisher.call(job).await?` and get a
+`String` back. The HTTP handler accepts any `EventSink<Job, Receipt = String>`.
+Choose `InvokeFunction<Publish>` to go through the publisher, or
+`SendMessage<Jobs>` to send directly. The [two plans](../examples/jobs/tests/calls.rs)
+give the handler different permissions. `QueueEventSource::pipe` forwards
+JSON records to a sink and retries only failed deliveries or invalid bodies.
+
+`dev` starts every function and gives each public function URL a local
+listener. Naming a function also exposes that handler locally on the
+requested port. Other listeners get free ports. In dev mode Spelter polls the emulator queue and submits batches to the handler.
+A local retry demonstrates the poller and handler path. The live test below
+checks AWS delivery.
+
+## Reading object versions
+
+`s3::GetObject<B>` reads the current value. It requests `s3:GetObject`
+on objects and `s3:ListBucket` on the bucket. The latter lets `get` return
+`None` for a missing key. See the [S3 permission rules](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html).
+
+**Upgrading a versioned reader.** Earlier versions granted
+`s3:GetObjectVersion` to every `GetObject` binding. If a handler used
+`read.request(key).version_id(id)`, give it an explicit history field.
+Use `history.get(key, id).await?` for bytes or `history.request(key, id)`
+for the SDK request builder.
+
+```rust
+use spelter::Bindings;
+use spelter_aws::s3;
+
+#[derive(Bindings)]
+struct Archive {
+    history: s3::GetObjectVersion<notes::Notes>,
+}
+```
+
+The history field only requests `s3:GetObjectVersion`. Supply a version ID
+from the upload or another trusted source. A missing version returns an
+error. If the handler also needs the current value, keep a separate
+`GetObject` field. Check the [permission report](stacks.md#how-it-works)
+and review the changed statements before deploying.
+
+## What gets deployed
+
+Functions built from the same package and binary with identical build
+options share one package per stack evaluation. A new review checks the
+source again, including in a long-lived Rust host. An edit that changes a
+shared binary updates every function using it. To ship functions
+independently, give them separate binaries with `lambda::Build::bin`.
+
+A Lambda function, its execution role and its optional SecureString each
+receive a `spelter:instance` tag. Spelter checks all three before writing
+or deleting, including after an interrupted deployment. The deployer needs
+permission to tag at creation and read the tags, including
+[Lambda tags](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html)
+and [parameter tags](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ListTagsForResource.html).
+A matching name alone cannot authorize adoption of a Lambda function or
+its supporting resources.
+
+For an existing untagged Lambda deployment, verify each ARN and its history
+against the state record before assigning that record's `current.instance`
+to all of its components. Never transfer an unknown object to get past
+an ownership conflict. Older S3 and SQS records can use the existing
+stack, stage and ID tags until the next update. New buckets include tags
+in [CreateBucket](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucketConfiguration.html),
+which requires `s3:TagResource`.
+
+The handler receives the parameter's name and version. A cold start
+[reads that version](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameter.html)
+and rejects a missing version or unexpected value type. Rotating the
+parameter does not silently rewire an older function. Keep the version
+available until the old deployment has drained. This pins what the SDK
+loads. The execution role still has read access to that parameter.
+
+## Lambda logs
+
+Run `cargo spelter logs --stage NAME -r Api --since 15m --limit 50` in
+`examples/notes`. Spelter checks the recorded function, then reads its
+`/aws/lambda/FUNCTION` log group using
+[FilterLogEvents](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_FilterLogEvents.html).
+History defaults to the last hour. A function without a log group returns
+no entries. The log group can include earlier versions of that function.
+`--tail` polls every five seconds and deduplicates event IDs in a 30-second
+overlap. Late arrivals outside the overlap can be missed.
+
+## Deploy to a dedicated account
+
+Run `cargo spelter doctor aws` to check which AWS CLI your shell finds.
+Use v2 for sign-in and for the Lambda package checks.
+With the AWS CLI installed, `cargo run -p notes -- auth profiles aws`
+lists local profile names. Use `aws configure sso` to create a profile.
+For an existing SSO profile, `cargo run -p notes -- auth login aws --profile sandbox`
+starts [AWS CLI sign-in](https://docs.aws.amazon.com/cli/latest/reference/sso/login.html).
+The AWS CLI owns the session.
+
+To verify your identity before deploying, run
+`cargo run -p notes -- --profile sandbox auth status aws`. The check calls
+STS and reports the caller ARN and the same destination used by a plan.
+`--profile` takes precedence over `SPELTER_PROFILE`. Both explicitly
+select a profile's credential chain, even if ambient keys exist. With
+neither, the standard SDK chain applies, including `AWS_PROFILE` and
+environment credentials. Set the region with `AWS_REGION` or in the profile.
+To pin a named configuration in Rust, use
+`.provide_as("north", Aws::profile("sandbox", "eu-north-1"))`.
+
+The deployed Notes URL is public.
+`PUT` stores a note if the request carries the write token. It needs AWS
+credentials (`AWS_PROFILE`, SSO, or environment variables), a region, a
+write token, and a tool to build for Lambda's Linux:
+[Cargo Lambda](https://www.cargo-lambda.info), or `cargo-zigbuild` with zig.
+
+```sh
+# Set NOTES_WRITE_TOKEN outside the repository before planning.
+cargo run -p notes -- plan      # builds the function, changes nothing
+cargo run -p notes -- deploy
+```
+
+To run the same HTTP checks against this stage, export `NOTES_WRITE_TOKEN`
+and run `scripts/notes-check "$NOTES_URL"` with the deployed HTTPS URL.
+This writes one new note under a random key. Run `cargo run -p notes -- destroy`
+to remove the demo stage and its notes.
+
+To test **both examples in a disposable AWS stage**, use a dedicated test
+profile and an explicit region. This creates billable resources and a public
+Notes URL. Jobs stays private. The runner rotates a random write token,
+checks the old token is rejected, invokes Jobs and waits for the consumer's
+retry in CloudWatch. It destroys the stage on exit and checks the AWS APIs
+for leftover resources. Allow several minutes for the queue visibility timeout.
+
+```sh
+scripts/verify-aws --profile my-test-profile --region eu-north-1
+```
+
+If interrupted during cleanup, keep the printed `verify_…` stage and the
+matching `.spelter/<stage>` directory. To resume, set `AWS_PROFILE`,
+`AWS_REGION`, `SPELTER_STAGE` and `SPELTER_DIR` to those same values and
+run `cargo run --locked -p <example> -- destroy` for the interrupted example.

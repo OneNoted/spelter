@@ -36,14 +36,22 @@ pub(crate) fn resolve(
         if row.kind == spelter_core::ACTION {
             continue;
         }
-        let local = row.current.local;
-        if let Some(kind) = providers.canonical(&row.kind, local)? {
-            let version = providers.select(kind, local).unwrap().version();
+        let config = &row.current.provider;
+        if let Some(kind) = providers.canonical(&row.kind, config)? {
+            let provider = providers.select(kind, config).unwrap();
+            let version = provider.version();
             if version < row.current.version {
                 return Err(Error::conflict(format!(
                     "{} needs provider version {} or later",
                     row.id, row.current.version
                 )));
+            }
+            if version > row.current.version {
+                provider.upgrade(spelter_core::Upgrade {
+                    from: row.current.version,
+                    props: &mut row.current.inputs.props,
+                    links: &mut row.links,
+                })?;
             }
             if kind != row.kind || version != row.current.version {
                 upgraded = true;
@@ -51,6 +59,26 @@ pub(crate) fn resolve(
                 row.current.version = version;
                 if row.status == Status::Live {
                     row.status = Status::Pending(Step::Update);
+                }
+            }
+        }
+        for old in &mut row.retired {
+            if let Some(provider) = providers.select(&row.kind, &old.provider) {
+                let version = provider.version();
+                if version < old.version {
+                    return Err(Error::conflict(format!(
+                        "{} needs provider version {} or later for cleanup",
+                        row.id, old.version
+                    )));
+                }
+                if version > old.version {
+                    provider.upgrade(spelter_core::Upgrade {
+                        from: old.version,
+                        props: &mut old.props,
+                        links: &mut [],
+                    })?;
+                    old.version = version;
+                    upgraded = true;
                 }
             }
         }

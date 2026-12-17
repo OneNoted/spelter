@@ -6,17 +6,17 @@ use std::process::{ExitCode, Termination};
 
 use crate::contract::Contract;
 use serde::{Deserialize, Serialize};
-use spelter::{App, Error, Input, Outputs, Phase, ResourceExt, Scope, Stack, outputs};
+use spelter::{App, Error, Input, Output, Outputs, Phase, ResourceExt, Scope, Stack, outputs};
 use spelter_worker::{Binding, Worker};
 
-use super::{Cloudflare, D1State, WorkerBuild, WorkerScript, Zone, build::Package};
+use super::{Cloudflare, D1State, WorkerBuild, WorkerScript, build::Package};
 
 mod proof;
 mod release;
 pub(super) use proof::Permit;
 pub use release::Release;
 
-/// A Rust Worker with a production domain and optional shared D1 state.
+/// A Rust Worker with an optional production domain and shared D1 state.
 ///
 /// ```no_run
 /// use spelter_cloudflare::Website;
@@ -44,11 +44,15 @@ pub struct Website {
 #[serde(deny_unknown_fields)]
 struct Site {
     stack: String,
-    domain: String,
+    domain: Option<String>,
     compatibility_date: String,
     contract: String,
     #[serde(deserialize_with = "unique_bindings")]
     bindings: BTreeMap<String, Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    logs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_stages: Option<String>,
     cpu_ms: Option<u32>,
     subrequests: Option<u32>,
 }
@@ -85,13 +89,23 @@ impl Website {
     /// The stack name doubles as the production Worker name. The domain
     /// must be the apex of an existing Cloudflare zone.
     pub fn new<W: Worker>(stack: &str, domain: &str, worker: W) -> Self {
+        let mut site = Self::private(stack, worker);
+        site.site.domain = Some(domain.into());
+        site
+    }
+
+    /// Deploy a Worker without creating a domain or enabling workers.dev or
+    /// preview URLs. Set CLOUDFLARE_ACCOUNT_ID for remote operations.
+    pub fn private<W: Worker>(stack: &str, worker: W) -> Self {
         Self {
             site: Site {
                 stack: stack.into(),
-                domain: domain.into(),
+                domain: None,
                 compatibility_date: "2026-10-01".into(),
                 contract: W::CONTRACT.into(),
                 bindings: worker.into_bindings(),
+                logs: None,
+                preview_stages: None,
                 cpu_ms: None,
                 subrequests: None,
             },
@@ -100,9 +114,25 @@ impl Website {
         }
     }
 
-    /// Keep state in an existing database in the domain's account.
+    /// Keep state in an existing database in the Worker's account.
     pub fn state_d1(mut self, name: &str) -> Self {
         self.database = Some(name.into());
+        self
+    }
+
+    /// Persist application log messages on Cloudflare. Invocation logging
+    /// stays off. Avoid printing secrets or user data from your handler.
+    pub fn logs(mut self, enabled: bool) -> Self {
+        self.site.logs = Some(enabled);
+        self
+    }
+
+    /// Make each deployed non-production stage public at
+    /// `WORKER.SUBDOMAIN.workers.dev`. Only applies outside `prod` and dev.
+    /// Use the account's existing subdomain label. This never changes DNS
+    /// or enables per-version URLs. Each stage still uses its declared bindings.
+    pub fn preview_stages(mut self, subdomain: &str) -> Self {
+        self.site.preview_stages = Some(subdomain.into());
         self
     }
 
@@ -150,7 +180,7 @@ impl Website {
         let cloud = Cloudflare::with_wrangler();
         let state = self
             .database
-            .map(|db| D1State::new(cloud.clone(), &self.site.domain, db));
+            .map(|db| D1State::for_worker(cloud.clone(), self.site.domain.clone(), db));
         let source = Source::Build(self.build.clone());
         self.site
             .clone()
@@ -179,25 +209,20 @@ enum Source {
 }
 
 impl Source {
-    fn script(&self, zone: &Zone, name: &str, site: &Site) -> WorkerScript {
+    fn script(&self, account: &Output<String>, name: &str, site: &Site) -> WorkerScript {
         let date = &site.compatibility_date;
         match self {
             Self::Build(build) => {
                 let expected = site.clone();
                 build
                     .clone()
-                    .script_checked("Site", &zone.account_id, name, date, move |modules| {
+                    .script_checked("Site", account, name, date, move |modules| {
                         expected.check(modules).map(|_| ())
                     })
             }
             Self::Pinned(package) => {
-                let script = WorkerScript::new(
-                    "Site",
-                    &zone.account_id,
-                    name,
-                    package.modules.clone(),
-                    date,
-                );
+                let script =
+                    WorkerScript::new("Site", account, name, package.modules.clone(), date);
                 match &package.assets {
                     Some(assets) => script.assets(assets.clone()),
                     None => script,
@@ -216,11 +241,14 @@ impl Site {
         let declared = Contract::parse(&self.contract)?;
         required.check(&declared)?;
         declared.validate(&self.bindings)?;
+        super::validate_bindings(&self.bindings, &self.compatibility_date)?;
         Ok((required, declared))
     }
 
     fn worker_name(&self, stage: &str) -> String {
-        if stage == "prod" {
+        // The old custom domain can still be attached when a replacement
+        // uploads. Keep private builds off its production Worker.
+        if stage == "prod" && self.domain.is_some() {
             return self.stack.clone();
         }
         let name = format!("{}-{stage}", self.stack);
@@ -256,18 +284,42 @@ impl Site {
             ));
         };
         let (vars, resources) = super::split_bindings(self.bindings.clone());
-        if !resources.is_empty() {
-            return Err(Error::invalid(
-                "dev cannot use production resource bindings",
-            ));
+        let mut kv = Vec::new();
+        let mut databases = Vec::new();
+        let mut buckets = Vec::new();
+        let mut producers = Vec::new();
+        for (name, resource) in resources {
+            match resource {
+                Binding::Ai {} | Binding::AiSearch { .. } | Binding::Vectorize { .. } => {}
+                Binding::KvNamespace { .. } => kv.push(name),
+                Binding::D1 { .. } => databases.push(name),
+                Binding::R2Bucket { .. } => buckets.push(name),
+                Binding::Queue { .. } => producers.push(name),
+                Binding::SecretsStoreSecret { .. } => {
+                    return Err(Error::invalid(format!(
+                        "dev requires a local secret source for {name}"
+                    )));
+                }
+                Binding::Service { .. } => {
+                    return Err(Error::invalid(format!(
+                        "dev requires a local Worker for {name}. Use #[binding(service = ...)] with Wrangler::app"
+                    )));
+                }
+                Binding::PlainText { .. } => unreachable!("separated by split_bindings"),
+            }
         }
         let expected = self.clone();
         let package = build
             .clone()
-            .local()
+            .local(&Contract::parse(&self.contract)?)
             .output(move |modules| expected.check(modules).map(drop));
         let bundle = package.map(|p| p.modules);
-        let mut script = crate::Worker::new("Site", bundle, &self.compatibility_date).vars(vars);
+        let mut script = crate::Worker::new("Site", bundle, &self.compatibility_date)
+            .vars(vars)
+            .kv(kv)
+            .databases(databases)
+            .buckets(buckets)
+            .producers(producers);
         if build.has_assets() {
             script = script.assets(package.try_map(|p| {
                 p.assets
@@ -290,7 +342,11 @@ impl Site {
         state: Option<impl spelter::StateStore>,
         source: Source,
     ) -> App {
-        let zone = cloud.zone(&self.domain);
+        let zone = self.domain.as_ref().map(|name| cloud.zone(name));
+        let account = match &zone {
+            Some(zone) => zone.account_id.clone(),
+            None => Output::compute(|| async { super::selected_account() }),
+        };
         let mut stack = Stack::new(&self.stack).provide(cloud);
         if let Some(state) = state {
             stack = stack.state(state);
@@ -301,8 +357,18 @@ impl Site {
             }
             let name = self.worker_name(cx.stage());
             let mut script = source
-                .script(&zone, &name, &self)
+                .script(&account, &name, &self)
                 .with_bindings(self.bindings.clone());
+            let preview = self
+                .preview_stages
+                .as_ref()
+                .filter(|_| cx.stage() != "prod");
+            if let Some(subdomain) = preview {
+                script = script.workers_dev_subdomain(subdomain);
+            }
+            if let Some(enabled) = self.logs {
+                script = script.logs(enabled);
+            }
             if let Some(ms) = self.cpu_ms {
                 script = script.cpu_ms(ms);
             }
@@ -311,9 +377,13 @@ impl Site {
             }
             let worker = cx.add(script.adopt_if(false));
             let mut out = outputs! { worker: name, version: worker.version, digest: worker.digest };
-            if cx.stage() == "prod" {
+            if cx.stage() == "prod"
+                && let Some(zone) = &zone
+            {
                 let apex = cx.add(zone.apex("Apex", &worker).adopt_if(false));
                 out = out.with("url", &apex.url);
+            } else if let Some(subdomain) = preview {
+                out = out.with("url", &format!("https://{name}.{subdomain}.workers.dev"));
             }
             std::future::ready(Ok(out))
         })
@@ -357,6 +427,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_code_does_not_replace_the_live_handler_behind_a_custom_domain() {
+        let opts = Options::stage("prod");
+        let public = demo().app().document(&opts).await.unwrap().write();
+        let private = Website::private("demo", App { flag: false })
+            .app()
+            .document(&opts)
+            .await
+            .unwrap()
+            .write();
+        assert_eq!(public["resources"][0]["props"]["name"], "demo");
+        assert_eq!(private["resources"][0]["props"]["name"], "demo-prod");
+        assert_eq!(private["resources"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn graph_is_available_without_credentials_or_build_tools() {
         let app = demo()
             .state_d1("state")
@@ -369,9 +454,95 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn review_a_public_preview_and_withdraw_it_before_changing_code() {
+        let (server, live) = mock_cloud().await;
+        let state = MemoryState::new();
+        let modules = built();
+        let opts = Options::stage("review");
+        let declare = |site: Site| {
+            site.app(
+                Cloudflare::mock(server.uri()),
+                Some(state.clone()),
+                Source::Pinned(Package {
+                    modules: Artifact::from_path(modules.path()).unwrap(),
+                    assets: None,
+                }),
+            )
+        };
+        {
+            let mut cloud = live.lock().unwrap();
+            cloud.worker_name = Some("demo-review".into());
+            cloud.account_subdomain = Some("team".into());
+            cloud.expected_bindings = Some(serde_json::json!([
+                {"name":"FLAG","type":"plain_text","text":"false"}
+            ]));
+        }
+        let private = declare(demo().site);
+        let public = declare(demo().preview_stages("team").site);
+        let (_, before) = private.save_plan(&opts).await.unwrap();
+        let (_, approval) = public.save_plan(&opts).await.unwrap();
+        assert!(
+            approval
+                .permissions()
+                .unwrap()
+                .check(&before.permissions().unwrap())
+                .is_err()
+        );
+        live.lock().unwrap().account_subdomain = Some("wrong".into());
+        assert!(
+            public
+                .apply_saved(&approval, approval.digest(), false)
+                .await
+                .is_err()
+        );
+        assert!(live.lock().unwrap().writes.is_empty());
+        live.lock().unwrap().account_subdomain = Some("team".into());
+        let (deployed, _) = public
+            .apply_saved(&approval, approval.digest(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            deployed.output::<String>("url").unwrap(),
+            "https://demo-review.team.workers.dev"
+        );
+        assert!(public.plan(&opts).await.unwrap().is_noop());
+        {
+            let mut cloud = live.lock().unwrap();
+            assert!(cloud.public_dev_url);
+            assert_eq!(
+                cloud.writes,
+                [
+                    "POST workers",
+                    "PUT scripts/demo-review",
+                    "POST scripts/demo-review/subdomain"
+                ]
+            );
+            cloud.writes.clear();
+        }
+        fs::write(
+            modules.path().join("index.js"),
+            "export default { /* private */ };",
+        )
+        .unwrap();
+        let private = declare(demo().site);
+        let deployment = private.deploy(&opts).await.unwrap();
+        assert!(deployment.output::<String>("url").is_err());
+        assert!(!live.lock().unwrap().public_dev_url);
+        assert_eq!(
+            live.lock().unwrap().writes,
+            [
+                "POST scripts/demo-review/subdomain",
+                "PUT scripts/demo-review"
+            ]
+        );
+        private.destroy(&opts).await.unwrap();
+        assert!(private.resources(&opts).await.unwrap().is_empty());
+    }
+
     #[test]
     fn releases_are_data_only_and_reject_wrong_targets_and_changed_files() {
-        let mut site = demo().site;
+        let mut site = demo().preview_stages("team").site;
         let modules = built();
         let package = Package {
             modules: Artifact::from_path(modules.path()).unwrap(),
@@ -386,6 +557,11 @@ mod tests {
         assert!(Release::load(&path, "other", HOST).is_err());
         let meta = path.join("release.json");
         let text = fs::read_to_string(&meta).unwrap();
+        assert!(!text.contains("preview_stages"));
+        let mut changed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        changed["site"]["preview_stages"] = serde_json::json!("unreviewed");
+        fs::write(&meta, changed.to_string()).unwrap();
+        assert!(Release::load(&path, "demo", HOST).is_err());
         assert!(!text.contains(modules.path().to_str().unwrap()));
         fs::write(&meta, text.replacen('{', r#"{"command":"unexpected","#, 1)).unwrap();
         assert!(Release::load(&path, "demo", HOST).is_err());
@@ -396,6 +572,9 @@ mod tests {
         let preview = dir.path().join("preview");
         Release::save(&preview, "preview", &site, &package).unwrap();
         assert!(Release::load(&preview, "demo", HOST).is_err());
+        let logging = dir.path().join("logging");
+        Release::save(&logging, "prod", &demo().logs(true).site, &package).unwrap();
+        assert!(Release::load(&logging, "demo", HOST).is_err());
         let added = dir.path().join("grants");
         site.bindings.insert(
             "DB".to_owned(),
@@ -405,6 +584,92 @@ mod tests {
         );
         Release::save(&added, "prod", &site, &package).unwrap();
         assert!(Release::load(&added, "demo", HOST).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "scripts/check proof"]
+    async fn lean_checks_ai_search_index_observability_and_preview_access_separately() {
+        use serde_json::json;
+        use spelter_worker::{Ai, AiSearch, Vectorize};
+
+        #[derive(Worker)]
+        struct Search {
+            ai: Ai,
+            docs: Vectorize,
+            help: AiSearch,
+        }
+
+        let (server, live) = mock_cloud().await;
+        {
+            let mut cloud = live.lock().unwrap();
+            cloud.worker_name = Some("demo-review".into());
+            cloud.account_subdomain = Some("team".into());
+            cloud.expected_bindings = Some(json!([
+                {"name":"AI","type":"ai"},
+                {"name":"DOCS","type":"vectorize","index_name":"support"},
+                {"name":"HELP","type":"ai_search","instance_name":"help-center"}
+            ]));
+        }
+        let modules = bundle();
+        fs::write(
+            modules.path().join("index_bg.wasm"),
+            crate::contract::module(&[Search::CONTRACT]),
+        )
+        .unwrap();
+        let site = Website::new(
+            "demo",
+            HOST,
+            Search {
+                ai: Ai,
+                docs: Vectorize::new("support"),
+                help: AiSearch::new("help-center"),
+            },
+        )
+        .preview_stages("team")
+        .logs(true)
+        .site;
+        let modules = Artifact::from_path(modules.path()).unwrap();
+        site.check(&modules).unwrap();
+        let app = site.app(
+            Cloudflare::mock(server.uri()),
+            Some(MemoryState::new()),
+            Source::Pinned(Package {
+                modules,
+                assets: None,
+            }),
+        );
+        let options = Options::stage("review");
+        let (_, approval) = app.save_plan(&options).await.unwrap();
+        let requested = approval.permissions().unwrap();
+        requested.prove(&requested).unwrap();
+        for path in [
+            "/resources/AI",
+            "/resources/DOCS/index_name",
+            "/resources/HELP/instance_name",
+            "/workers_dev_subdomain",
+            "/logs",
+        ] {
+            let mut policy = requested.clone();
+            let access = policy
+                .resources
+                .get_mut("Site")
+                .unwrap()
+                .access
+                .additional
+                .as_mut()
+                .unwrap();
+            *access.pointer_mut(path).unwrap() = json!(null);
+            assert!(requested.check(&policy).is_err(), "{path}");
+            assert!(requested.prove(&policy).is_err(), "{path}");
+        }
+        assert!(live.lock().unwrap().writes.is_empty());
+        let (_, receipt) = app
+            .apply_saved(&approval, approval.digest(), true)
+            .await
+            .unwrap();
+        approval.prove_receipt(&receipt).unwrap();
+        assert_eq!(receipt.effects.len(), 1);
+        app.destroy(&options).await.unwrap();
     }
 
     #[test]
@@ -542,6 +807,34 @@ mod tests {
             publish(ACCOUNT).await.unwrap().action("Site"),
             Some(Action::Noop)
         );
+        assert!(live.lock().unwrap().writes.is_empty());
+
+        // Simulate a stage previously managed through the full SDK. A release
+        // must never clear its lifecycle policy, even on a resource no-op.
+        use spelter::StateStore;
+        let mut rows = state.list("demo", "prod").await.unwrap();
+        for row in &mut rows {
+            row.protect = row.id == "Apex";
+            row.retain = row.id == "Site";
+            state.put("demo", "prod", row).await.unwrap();
+            let refusal = publish(ACCOUNT)
+                .await
+                .expect_err("changed lifecycle policy");
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("refused this production Worker plan"),
+                "{refusal}"
+            );
+            let saved = state.list("demo", "prod").await.unwrap();
+            assert!(
+                saved.contains(row),
+                "changed the preexisting lifecycle policy"
+            );
+            row.protect = false;
+            row.retain = false;
+            state.put("demo", "prod", row).await.unwrap();
+        }
         assert!(live.lock().unwrap().writes.is_empty());
     }
 }

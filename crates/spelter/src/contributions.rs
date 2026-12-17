@@ -10,6 +10,69 @@ use spelter_core::{Error, LocalState, Result, StateStore};
 
 use crate::Registration;
 
+/// Public identity labels verified by the provider. Never put tokens, raw
+/// SDK responses or credential paths in these fields.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AuthIdentity {
+    pub principal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+/// Local selectors understood by a provider. Listing these must not start
+/// a login, run a credential plugin, or contact a service.
+#[derive(Debug, serde::Serialize)]
+pub struct AuthProfiles {
+    /// An explicit selector, if any. This does not verify its identity.
+    pub selected: Option<String>,
+    pub names: std::collections::BTreeSet<String>,
+}
+
+/// Add desktop settings to a native sign-in tool after [`crate::tool_environment`].
+/// This lets the tool open a browser and find its own configuration.
+pub fn login_environment(command: &mut std::process::Command) {
+    for key in [
+        "BROWSER",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "LANG",
+        "TERM",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
+/// A provider's native sign-in flow, given the requested scopes.
+pub type AuthLogin = fn(&[String]) -> Result<()>;
+
+/// Authentication for a provider's default client. Register this separately
+/// with [`crate::contribute!`]. Discovery lists the names of configuration
+/// variables. Only `auth status NAME` runs the credential check.
+pub struct AuthProvider {
+    pub name: &'static str,
+    pub environment: &'static [&'static str],
+    /// Guidance for a failed check. The CLI intentionally suppresses the
+    /// underlying error because it can include a service response.
+    pub setup: &'static str,
+    pub status: fn() -> BoxFuture<'static, Result<AuthIdentity>>,
+    /// List local profile names. Do not return credentials or file contents.
+    pub profiles: Option<fn() -> Result<AuthProfiles>>,
+    /// Explicit interactive sign-in with a provider's native tool. Receives
+    /// only the scopes the user requested. The tool owns any stored session.
+    pub login: Option<AuthLogin>,
+}
+
+inventory::collect!(AuthProvider);
+
 /// A command exposed under `provider NAME COMMAND`. Its result is printed as JSON.
 pub struct ProviderCommand {
     pub name: &'static str,
@@ -60,7 +123,7 @@ pub struct Contribution {
 
 inventory::collect!(Contribution);
 
-/// Make a provider's commands and state backends available to the CLI.
+/// Register a [`Contribution`] or [`AuthProvider`] with the CLI.
 #[macro_export]
 macro_rules! contribute {
     ($contribution:expr $(,)?) => {
@@ -77,11 +140,12 @@ static LOCAL: StateBackend = StateBackend {
 pub(crate) struct Catalog {
     providers: BTreeMap<&'static str, &'static Contribution>,
     stores: BTreeMap<&'static str, &'static StateBackend>,
+    auth: BTreeMap<&'static str, &'static AuthProvider>,
 }
 
 impl Catalog {
     pub fn linked() -> Result<Self> {
-        Self::new(inventory::iter::<Contribution>)
+        Self::new(inventory::iter::<Contribution>)?.with_auth(inventory::iter::<AuthProvider>)
     }
 
     fn new(items: impl IntoIterator<Item = &'static Contribution>) -> Result<Self> {
@@ -109,7 +173,82 @@ impl Catalog {
                 }
             }
         }
-        Ok(Self { providers, stores })
+        Ok(Self {
+            providers,
+            stores,
+            auth: BTreeMap::new(),
+        })
+    }
+
+    fn with_auth(mut self, items: impl IntoIterator<Item = &'static AuthProvider>) -> Result<Self> {
+        for item in items {
+            if item.name.trim().is_empty()
+                || item.setup.trim().is_empty()
+                || item.environment.iter().any(|key| {
+                    key.is_empty()
+                        || key.starts_with(|c: char| c.is_ascii_digit())
+                        || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                })
+            {
+                return Err(Error::invalid(
+                    "auth providers require a name, setup guidance and valid environment variable names",
+                ));
+            }
+            if self.auth.insert(item.name, item).is_some() {
+                return Err(Error::invalid(format!(
+                    "duplicate auth provider {}",
+                    item.name
+                )));
+            }
+        }
+        Ok(self)
+    }
+
+    fn auth(&self, name: &str) -> Result<&AuthProvider> {
+        self.auth.get(name).copied().ok_or_else(|| Error::invalid(format!(
+            "no linked authentication check for {name:?}. Run providers to see the available checks"
+        )))
+    }
+
+    pub fn profiles(&self, name: &str) -> Result<Value> {
+        let list = self
+            .auth(name)?
+            .profiles
+            .ok_or_else(|| Error::invalid(format!("{name} does not expose local profiles")))?;
+        let profiles = list().map_err(|_| Error::msg(format!(
+            "could not list local {name} profiles. Check the provider's local tools and configuration"
+        )))?;
+        let mut value = serde_json::to_value(profiles)?;
+        value["provider"] = json!(name);
+        Ok(value)
+    }
+
+    pub fn login(&self, name: &str, scopes: &[String]) -> Result<()> {
+        let auth = self.auth(name)?;
+        let login = auth.login.ok_or_else(|| {
+            Error::invalid(format!(
+                "{name} does not support interactive login. {}",
+                auth.setup
+            ))
+        })?;
+        login(scopes)
+    }
+
+    pub async fn status(&self, name: &str) -> Result<Value> {
+        let auth = self.auth(name)?;
+        let identity = (auth.status)()
+            .await
+            .ok()
+            .filter(|id| !id.principal.trim().is_empty())
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "could not verify {name} credentials. {}",
+                    auth.setup
+                ))
+            })?;
+        let mut value = serde_json::to_value(identity)?;
+        value["provider"] = json!(name);
+        Ok(value)
     }
 
     pub fn describe(&self) -> Value {
@@ -135,7 +274,18 @@ impl Catalog {
             .filter(|p| p.dev.is_some())
             .map(|p| p.name)
             .collect();
-        json!({"resources":resources, "commands":commands, "backends":self.backends(), "dev":dev})
+        let auth: BTreeMap<_, _> = self
+            .auth
+            .values()
+            .map(|auth| {
+                (
+                    auth.name,
+                    json!({"environment":auth.environment, "setup":auth.setup,
+                        "profiles":auth.profiles.is_some(), "login":auth.login.is_some()}),
+                )
+            })
+            .collect();
+        json!({"resources":resources, "commands":commands, "backends":self.backends(), "dev":dev, "auth":auth})
     }
 
     pub fn dev(&self, name: Option<&str>) -> Result<DevService> {
@@ -198,10 +348,16 @@ pub(crate) fn set_profile(name: String) -> Result<()> {
 /// An explicit CLI profile or the process's `SPELTER_PROFILE`. An env file
 /// cannot redirect credentials to a different account.
 pub fn profile() -> Option<String> {
+    profile_for("SPELTER_PROFILE")
+}
+
+/// Resolve `--profile`, then a provider-specific process variable, then
+/// `SPELTER_PROFILE`. An explicit argument always wins over the environment.
+pub fn profile_for(variable: &str) -> Option<String> {
     PROFILE.get().cloned().or_else(|| {
-        std::env::var("SPELTER_PROFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
+        [variable, "SPELTER_PROFILE"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().filter(|s| !s.is_empty()))
     })
 }
 
@@ -247,6 +403,47 @@ mod tests {
         assert!(services.dev(None).is_err());
         assert!(services.dev(Some("two")).is_ok());
         assert!(services.dev(Some("a")).is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_discovery_is_lazy_and_private_failures_are_not_rendered() {
+        static CHECK: AuthProvider = AuthProvider {
+            name: "sample",
+            environment: &["SAMPLE_TOKEN"],
+            setup: "Sign in with the native client.",
+            profiles: Some(|| Err(Error::msg("unfiltered file content"))),
+            login: None,
+            status: || Box::pin(async { Err(Error::msg("unfiltered service credential")) }),
+        };
+        static OTHER: AuthProvider = AuthProvider {
+            name: "other",
+            environment: &[],
+            setup: "Sign in.",
+            profiles: Some(|| panic!("listing unrelated profiles")),
+            login: Some(|_| panic!("starting unrelated login")),
+            status: || panic!("running an unrelated check"),
+        };
+        let catalog = Catalog::new([])
+            .unwrap()
+            .with_auth([&OTHER, &CHECK])
+            .unwrap();
+        assert_eq!(
+            catalog.describe()["auth"]["sample"]["environment"],
+            json!(["SAMPLE_TOKEN"])
+        );
+        let error = catalog.status("sample").await.unwrap_err().to_string();
+        assert!(error.contains(CHECK.setup));
+        assert!(!error.contains("unfiltered"));
+        assert!(catalog.status("unknown").await.is_err());
+        assert!(
+            !catalog
+                .profiles("sample")
+                .unwrap_err()
+                .to_string()
+                .contains("unfiltered")
+        );
+        assert!(catalog.login("sample", &[]).is_err());
+        assert!(catalog.with_auth([&CHECK]).is_err());
     }
 
     #[test]

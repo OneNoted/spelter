@@ -1,0 +1,223 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use spelter::{Given, Handle, Input, Output, Resource, ResourceExt, Result, Scope, bail};
+
+use crate::{Manifest, Object, RandomSecret};
+
+/// Handles and public keys for resources in this namespace. Bindings use
+/// these to check a key or port while declaring, before reaching an API.
+#[derive(Default)]
+pub(crate) struct Catalog {
+    pub services: BTreeMap<String, Service>,
+    pub secrets: BTreeMap<String, Keys<RandomSecret>>,
+    pub configs: BTreeMap<String, Keys<Object>>,
+}
+
+pub(crate) struct Service {
+    pub port: u16,
+    pub handle: Option<Handle<Object>>,
+}
+
+pub(crate) struct Keys<R: Resource> {
+    pub handle: Handle<R>,
+    pub keys: BTreeSet<String>,
+    pub digest: Option<String>,
+}
+
+/// The scope and dependencies of workloads in one Kubernetes namespace.
+///
+/// [`Namespace::stage`] creates a dedicated namespace. Deleting it also
+/// deletes objects added outside this stack. Use [`Namespace::existing`]
+/// when another team or stack owns the namespace.
+///
+/// ```no_run
+/// use spelter::prelude::*;
+/// use spelter_kubernetes::Namespace;
+///
+/// fn main() -> App {
+///     Stack::new("settings").program(|cx| async move {
+///         let ns = Namespace::stage(&cx)?;
+///         let page = ns.config_map("page", [("greeting", "Hello")])?;
+///         Ok(outputs! { namespace: ns.name(), config: page.name })
+///     })
+/// }
+/// ```
+#[derive(Clone)]
+pub struct Namespace {
+    pub(crate) cx: Scope,
+    pub(crate) name: String,
+    pub(crate) catalog: Arc<Mutex<Catalog>>,
+    pub(crate) parent: Option<Handle<Object>>,
+}
+
+impl Namespace {
+    /// Borrow an existing namespace. Spelter manages only the objects
+    /// that you add inside it.
+    pub fn existing(cx: &Scope, name: impl Into<String>) -> Self {
+        Self {
+            cx: cx.clone(),
+            name: name.into(),
+            parent: None,
+            catalog: Default::default(),
+        }
+    }
+
+    /// Own the namespace, including Kubernetes' cascading deletion of
+    /// **everything** in it. Use only for a namespace dedicated to the stack.
+    #[track_caller]
+    pub fn dedicated(cx: &Scope, name: impl Into<String>) -> Result<Self> {
+        let name = name.into();
+        let manifest =
+            Manifest::new(json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name}}))?;
+        let parent = cx.add(Object::new("Namespace", manifest).adopt_if(false));
+        Ok(Self {
+            cx: cx.clone(),
+            name,
+            parent: Some(parent),
+            catalog: Default::default(),
+        })
+    }
+
+    /// Give each stage a dedicated namespace. Preserve case and separators
+    /// in a suffix when normalization might otherwise collapse two names.
+    #[track_caller]
+    pub fn stage(cx: &Scope) -> Result<Self> {
+        // A single dash is unambiguous only when neither part has one.
+        // Otherwise hash the delimited pair so a-b/c and a/b-c stay distinct.
+        let (stack, stage) = (cx.stack(), cx.stage());
+        let separator = if stack.contains('-') || stage.contains('-') {
+            '/'
+        } else {
+            '-'
+        };
+        Self::dedicated(cx, dns(&format!("{stack}{separator}{stage}")))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Declare a borrowed Service. No operations are performed on it.
+    pub fn existing_service(&self, name: &str, port: u16) -> Result<()> {
+        if dns(name) != name || port == 0 {
+            bail!("invalid Service {name}:{port}");
+        }
+        let mut catalog = self.catalog.lock().unwrap();
+        if catalog.services.contains_key(name) {
+            bail!("Service {name} is already registered");
+        }
+        catalog
+            .services
+            .insert(name.into(), Service { port, handle: None });
+        Ok(())
+    }
+
+    /// Apply a typed API object, or raw JSON. The namespace is filled here.
+    /// Use Object::new directly for cluster-wide resources.
+    #[track_caller]
+    pub fn apply(&self, id: &str, object: impl Serialize) -> Result<Handle<Object>> {
+        self.add(&self.cx, id, serde_json::to_value(object)?, vec![])
+    }
+
+    #[track_caller]
+    pub fn config_map(
+        &self,
+        id: &str,
+        entries: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Result<Handle<Object>> {
+        let mut data = BTreeMap::<String, String>::new();
+        for (key, value) in entries {
+            let key = key.into();
+            if data.insert(key.clone(), value.into()).is_some() {
+                bail!("ConfigMap {id} repeats key {key:?}");
+            }
+        }
+        let name = dns(id);
+        let handle = self.apply(
+            id,
+            json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name},"data":data}),
+        )?;
+        let digest = crate::sha(&serde_json::to_vec(&data)?);
+        self.catalog.lock().unwrap().configs.insert(
+            name,
+            Keys {
+                handle: handle.clone(),
+                keys: data.into_keys().collect(),
+                digest: Some(digest),
+            },
+        );
+        Ok(handle)
+    }
+
+    #[track_caller]
+    pub(crate) fn add(
+        &self,
+        cx: &Scope,
+        id: &str,
+        object: Value,
+        deps: Vec<Output<String>>,
+    ) -> Result<Handle<Object>> {
+        let manifest = self.manifest(id, object)?;
+        self.bound(cx, id, manifest.into(), deps, Given::default())
+    }
+
+    pub(crate) fn manifest(&self, id: &str, mut object: Value) -> Result<Manifest> {
+        if !object.is_object() || !(object["metadata"].is_null() || object["metadata"].is_object())
+        {
+            bail!("expected a Kubernetes object with metadata");
+        }
+        if object["metadata"]
+            .get("namespace")
+            .is_some_and(|ns| ns != &self.name)
+        {
+            bail!("cannot deploy {id} outside namespace {}", self.name);
+        }
+        object["metadata"]["namespace"] = json!(self.name);
+        Manifest::new(object)
+    }
+
+    #[track_caller]
+    pub(crate) fn bound(
+        &self,
+        cx: &Scope,
+        id: &str,
+        manifest: Input<Manifest>,
+        mut deps: Vec<Output<String>>,
+        bindings: Given,
+    ) -> Result<Handle<Object>> {
+        if let Some(parent) = &self.parent {
+            deps.push(parent.name.clone());
+        }
+        let mut declaration = Object::new(id, manifest).after(deps);
+        declaration.declaration_mut().bind(bindings);
+        Ok(cx.add(declaration))
+    }
+}
+
+pub(crate) fn dns(id: &str) -> String {
+    let candidate = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let trimmed = candidate.trim_matches('-');
+    if !trimmed.is_empty() && trimmed.len() <= 63 && trimmed == id {
+        return trimmed.to_owned();
+    }
+    let base = if trimmed.is_empty() {
+        "object"
+    } else {
+        &trimmed[..trimmed.len().min(52)]
+    };
+    format!("{base}-{}", &crate::sha(id.as_bytes())[..10])
+}

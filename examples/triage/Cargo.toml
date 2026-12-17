@@ -1,0 +1,23 @@
+[package]
+name = "triage"
+description = "A private Cloudflare Worker that routes support messages using Workers AI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[package.metadata.spelter]
+bin = "triage"
+worker = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+spelter-worker.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = "0.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+spelter-cloudflare.workspace = true

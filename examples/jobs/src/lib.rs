@@ -1,19 +1,12 @@
 //! An HTTP entry point calls a publisher. Only the publisher can send to SQS.
 use spelter::prelude::*;
 use spelter_aws::{
-    lambda::{self, Build, Function},
+    lambda::{self, Function, InvokeFunction},
     sqs,
 };
 
-#[derive(Default)]
-pub struct Jobs;
-
-impl Declare for Jobs {
-    type Resource = sqs::Queue;
-
-    fn declare(self, _: &StackInfo) -> sqs::Queue {
-        sqs::Queue::new("Jobs").visibility_timeout(180u32)
-    }
+spelter::declare! {
+    pub Jobs: sqs::Queue = sqs::Queue::new("Jobs").visibility_timeout(180u32);
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -72,20 +65,19 @@ async fn consume(
         .await)
 }
 
-pub fn declare(cx: &Scope, build: Build) -> Result<spelter::Outputs> {
+pub async fn stack(cx: Scope) -> Result<spelter::Outputs> {
     let queue = cx.add(Jobs);
-    let producer = cx.add(Publish.declare(cx.info()).build(build.clone()));
-    cx.bind::<Publish>(&producer).add(
-        Function::new("Submit")
-            .build(build.clone())
-            .http(submit::<lambda::InvokeFunction<Publish>>),
-    );
-    let consumer = sqs::QueueEventSource::<Jobs>::subscribe(
-        cx,
-        "Delivery",
-        Function::new("Consume").build(build).events(consume),
-    );
-    Ok(
-        outputs! { url:queue.url, arn:queue.arn, publish:producer.name, consume:consumer.name, role:consumer.role_name },
-    )
+    let publisher = cx.add(Publish);
+    cx.add(Function::new("Submit").http(submit::<InvokeFunction<Publish>>));
+    let consumer = Function::new("Consume")
+        .events(consume)
+        .subscribe(&cx, "Delivery");
+
+    Ok(outputs! {
+        url: queue.url,
+        arn: queue.arn,
+        publish: publisher.name,
+        consume: consumer.name,
+        role: consumer.role_name,
+    })
 }

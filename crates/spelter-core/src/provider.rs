@@ -17,7 +17,53 @@ use crate::document::Inputs;
 use crate::error::Result;
 use crate::expr::SecretRef;
 use crate::naming::{NameOptions, physical_name};
-use crate::seal::{Opaque, Partial, Seal, Sealed};
+use crate::seal::{Partial, Seal, Sealed, Veil};
+
+/// Public projection of one declaration. The graph contains symbolic expressions.
+/// At review and dispatch, the target and inputs have been resolved. A provider
+/// must never look up credentials or the environment to answer this query.
+pub struct Inspection<'a> {
+    /// Symbolic properties during declaration. Resolved inputs have private
+    /// values replaced by a redaction marker before inspection.
+    pub props: &'a Value,
+    /// Canonical physical key, when pinned.
+    pub target: Option<&'a str>,
+    /// Account, region or cluster, when pinned.
+    pub destination: Option<&'a str>,
+    /// At least one client needs private wiring (e.g. a Lambda parameter).
+    pub private_wiring: bool,
+}
+
+/// A provider's contribution to the graph and to the approved permission set.
+/// Leave access unspecified for unsupported resources. An explicit empty object
+/// means the provider requests no additional runtime access for this kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Description {
+    /// Human-readable name, such as the object kind and namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Provider-native statements, bindings or exposure, alongside the
+    /// framework's explicit grants. Null is treated as unreported.
+    pub access: Option<Value>,
+    /// Named content digests. Paths and credentials do not belong here.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub artifacts: std::collections::BTreeMap<String, String>,
+    /// Artifact inputs that still select mutable content. Ordinary planning
+    /// permits these, but a saved approval requires a pinned artifact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpinned: Vec<String>,
+}
+
+impl Description {
+    /// Explicitly report no provider-specific access beyond the bindings.
+    pub fn bindings_only() -> Self {
+        Self {
+            access: Some(serde_json::json!({})),
+            ..Self::default()
+        }
+    }
+}
 
 /// A future an object-safe trait can return.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -90,6 +136,28 @@ pub struct Observed {
     pub owned: bool,
 }
 
+/// A request for recent application logs or an ongoing stream. History
+/// defaults to 100 lines. A live tail without an explicit limit runs until
+/// the reader disconnects or all sources finish.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LogQuery {
+    pub since: Option<std::time::SystemTime>,
+    pub limit: Option<usize>,
+    pub tail: bool,
+}
+
+/// One application message. The message is the provider's raw log output.
+#[derive(Clone, Debug)]
+pub struct LogLine {
+    pub timestamp: std::time::SystemTime,
+    /// Optional stream identity within the resource, such as a pod and container.
+    pub source: Option<String>,
+    pub message: String,
+}
+
+/// A provider's lazy log source. Dropping it must stop the read.
+pub type LogStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<LogLine>> + Send>>;
+
 /// One value that differs from the last deploy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Difference {
@@ -109,8 +177,8 @@ pub struct PlanRequest<'a> {
     /// The last confirmed deploy. `None` when the resource is being
     /// created or replaced.
     pub prior: Option<Prior<'a>>,
-    /// What it should have, as far as that is known.
-    pub inputs: &'a Inputs<Opaque>,
+    /// Resolved public inputs, fingerprints for secrets and unknown markers.
+    pub inputs: &'a Inputs<Veil>,
     /// What differs from `prior`.
     pub differences: &'a [Difference],
 }
@@ -144,6 +212,9 @@ pub struct Planned {
 /// Make a resource match its inputs.
 #[derive(Clone, Copy, Debug)]
 pub struct Apply<'a> {
+    /// The engine observed an unowned target and the user explicitly
+    /// allowed taking it over. Check that the observed object is unchanged.
+    pub adopting: bool,
     /// Allow the provider to guard destructive in-place changes.
     pub protected: bool,
     /// Previously generated attributes restored during an in-place update.
@@ -170,16 +241,95 @@ pub struct Delete<'a> {
     pub attrs: Option<&'a Value>,
 }
 
+/// A schema upgrade sees only the recorded properties. Identity, ownership,
+/// credentials and private attributes are outside the migration API.
+pub struct Upgrade<'a> {
+    pub from: u32,
+    pub props: &'a mut Sealed,
+    pub links: &'a mut [crate::InputLink],
+}
+
+impl Upgrade<'_> {
+    /// Move a top-level property, preserving fingerprints and dependency links.
+    /// Missing fields are ignored. Refuse to overwrite an existing value.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let crate::Tree::Map(props) = self.props else {
+            return Err(crate::Error::invalid("expected resource properties"));
+        };
+        if !props.contains_key(from) || from == to {
+            return Ok(());
+        }
+        if props.contains_key(to) {
+            return Err(crate::Error::conflict(format!(
+                "cannot migrate {from:?} over existing property {to:?}"
+            )));
+        }
+        let field = props.remove(from).unwrap();
+        props.insert(to.into(), field);
+        let path = |name: &str| format!("/props/{}", name.replace('~', "~0").replace('/', "~1"));
+        let prefix = path(from);
+        for link in &mut *self.links {
+            if let Some(tail) = link.pointer.strip_prefix(&prefix)
+                && (tail.is_empty() || tail.starts_with('/'))
+            {
+                link.pointer = format!("{}{tail}", path(to));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// When a provider checks for changes to a confirmed object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Observation {
+    /// Observe before changes, on drift checks and during a forced review.
+    #[default]
+    OnChange,
+    /// Also observe ordinary plans with unchanged inputs.
+    Always,
+    /// The state record is the whole resource. There is no remote object.
+    StateOnly,
+}
+
 /// Manages one kind of resource.
 ///
 /// Every method must be safe to call again after it failed or its answer
 /// was lost. The engine retries a call that fails with
 /// [`ErrorKind::NotReady`](crate::ErrorKind::NotReady).
 pub trait Provider: Send + Sync + 'static {
+    /// Report the access this provider requests and any immutable artifacts.
+    /// Must be deterministic, side-effect free and handle symbolic references.
+    fn describe(&self, _request: &Inspection<'_>) -> Description {
+        Description::default()
+    }
+
+    /// Choose how to observe the public metadata of a confirmed object.
+    fn observation(&self) -> Observation {
+        Observation::OnChange
+    }
+
+    /// May Spelter recreate a previously confirmed but now missing object?
+    /// Return false for generated credentials or data that requires restore
+    /// or rotation. This is separate from resuming an unconfirmed create.
+    fn recreate_missing(&self) -> bool {
+        !self.generates_secrets()
+    }
+
+    /// Public identity of the actual provider destination, independent of aliases.
+    fn destination(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Enumerate all visible objects in the provider's ambient scope.
     /// Providers without a native listing API return an empty list.
     fn list(&self) -> BoxFuture<'_, Result<Vec<Value>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Return a lazy stream for this target, or None for unsupported resources.
+    /// Opening a stream must have no effects until the first poll.
+    fn logs(&self, _target: Observe<'_>, _query: LogQuery) -> Result<Option<LogStream>> {
+        Ok(None)
     }
 
     /// Whether this type returns private attributes requiring encrypted state.
@@ -193,6 +343,11 @@ pub trait Provider: Send + Sync + 'static {
     /// Increment to reapply a resource once after a provider change.
     fn version(&self) -> u32 {
         0
+    }
+
+    /// Transform an older record without performing provider effects.
+    fn upgrade(&self, _record: Upgrade<'_>) -> Result<()> {
+        Ok(())
     }
 
     /// Attributes that can be reserved without any side effects. These
@@ -248,6 +403,13 @@ pub trait Program: Send + Sync {
     /// the same result: state stores the result, never the function.
     fn call<'a>(&'a self, closure: u32, args: Vec<Data>) -> BoxFuture<'a, Result<Data>>;
 
-    /// The value of a secret the document names.
-    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Value>>;
+    /// Public remediation for a named input. Never pass the error from
+    /// the secret reader through here. It can contain private material.
+    fn secret_help(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// The value of a secret the document names. The engine discards
+    /// reader errors and reports the name and public guidance instead.
+    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Hidden>>;
 }

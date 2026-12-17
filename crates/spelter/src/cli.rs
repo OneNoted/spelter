@@ -1,192 +1,30 @@
 //! The command line every spelter program has.
 
-use std::io::{IsTerminal, Write};
+mod inspect;
+mod list;
+mod logs;
+
+use crate::{Receipt, SavedPlan};
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser};
 use futures::future::BoxFuture;
 use serde_json::Value;
+pub use spelter_cli::DEPLOYER;
+use spelter_cli::{AuthCommand, Cli, Command, SelectionArgs, StateCommand};
 use spelter_core::{Error, Result};
-use spelter_engine::{Action, Amendment, Approver, Event, Paint, Plan, Reporter, wording};
+use spelter_engine::{
+    Action, Amendment, ApprovePlanned, Approver, Event, Paint, Plan, Reporter, Silent, wording,
+};
 
 use crate::stack::{App, Options};
 
-/// Text that only a binary with the command line in it contains.
-///
-/// A function's code is built without the deployer. The build that makes
-/// it looks for this text in what it built, and refuses a binary that has
-/// it: the flag that leaves the deployer out did not reach the compiler.
-pub const DEPLOYER: &str = "spelter: this binary can plan and deploy its stack";
-
-#[derive(Parser)]
-#[command(
-    about = "Deploy this stack with spelter",
-    after_help = DEPLOYER,
-    disable_help_subcommand = true
-)]
-struct Cli {
-    /// The stage to target. Defaults to $SPELTER_STAGE, then dev_$USER for dev or --local, otherwise live_$USER.
-    #[arg(long, global = true, value_name = "NAME")]
-    stage: Option<String>,
-
-    /// Default declarations to local providers and use dev_$USER as the fallback stage.
-    #[arg(long, global = true)]
-    local: bool,
-
-    /// Select a linked state store for this invocation.
-    #[arg(long, global = true, value_name = "NAME")]
-    backend: Option<String>,
-
-    /// Select a provider profile for this invocation.
-    #[arg(long, global = true, value_name = "NAME")]
-    profile: Option<String>,
-
-    /// Read stage and secret values from this file instead of .env.
-    #[arg(long, global = true, value_name = "FILE")]
-    env_file: Option<std::path::PathBuf>,
-
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Build artifacts without accessing state or provider credentials.
-    Build {
-        /// Save a portable release in a new directory.
-        #[arg(long, value_name = "DIRECTORY")]
-        out: Option<std::path::PathBuf>,
-    },
-    /// Run the stack or a command with local provider services.
-    Dev {
-        /// Serve this function on the chosen port. Defaults to the first public HTTP function.
-        function: Option<String>,
-        /// Choose a service when more than one provider supports dev.
-        #[arg(long)]
-        provider: Option<String>,
-        /// Build local Worker configurations and print their paths as JSON.
-        #[arg(long, conflicts_with_all = ["command", "port"])]
-        prepare: bool,
-        /// Loopback port for HTTP, or 0 to choose a free port.
-        #[arg(long, conflicts_with = "command")]
-        port: Option<u16>,
-        /// Run this command in the local environment, for example -- cargo test.
-        #[arg(last = true, num_args=1.., conflicts_with = "function")]
-        command: Vec<std::ffi::OsString>,
-    },
-    /// Show linked resource types, commands and state stores as JSON.
-    Providers,
-    /// Run a linked provider command without evaluating the stack.
-    Provider {
-        provider: String,
-        command: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// List visible objects of this resource type, including unmanaged objects.
-    List { kind: String },
-    /// Show the plan, ask for approval, then do what it shows.
-    Deploy {
-        /// Approve the displayed plan. Stop if a resource later needs a larger change.
-        #[arg(long, short)]
-        yes: bool,
-        /// Show the plan and stop.
-        #[arg(long)]
-        dry_run: bool,
-        /// Take over resources that exist but were not created by this stack.
-        #[arg(long)]
-        adopt: bool,
-        /// Rerun deploy actions even when their inputs have not changed.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Show what a deploy would change.
-    Plan {
-        /// Print a machine-readable plan, with secrets redacted.
-        #[arg(long)]
-        json: bool,
-        /// Include unchanged actions in the planned runs.
-        #[arg(long)]
-        force: bool,
-        /// Plan adoption of existing objects.
-        #[arg(long)]
-        adopt: bool,
-    },
-    /// Check for changes outside Spelter using last deployed state.
-    Drift {
-        /// Restore missing or changed objects from deployed inputs.
-        #[arg(long, visible_alias = "yes", short = 'y')]
-        repair: bool,
-        /// Print a machine-readable report.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Delete every resource of the stage.
-    Destroy {
-        /// Delete without asking.
-        #[arg(long, short)]
-        yes: bool,
-    },
-    /// Print the outputs of the last deploy as JSON.
-    Outputs,
-    /// Print the stack document: what this program declares, as data.
-    Document,
-    /// Inspect what spelter has recorded.
-    State {
-        #[command(subcommand)]
-        command: StateCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum StateCommand {
-    /// List linked state stores without opening them.
-    Backends,
-    /// Transfer this stage to another backend after verifying its contents.
-    Migrate {
-        /// Move from this backend into the store configured by the stack.
-        #[arg(long, required_unless_present = "to", conflicts_with_all = ["to","backend"])]
-        from: Option<String>,
-        /// Move the current store's state into this backend.
-        #[arg(long, required_unless_present = "from")]
-        to: Option<String>,
-        #[arg(long, short)]
-        yes: bool,
-    },
-    /// Release a remote stage lock after confirming its owner stopped.
-    Unlock {
-        /// The exact lock ID reported by the backend.
-        owner: String,
-        #[arg(long, short)]
-        yes: bool,
-    },
-    /// Forget a resource in state and leave the cloud object in place.
-    #[command(visible_alias = "rm")]
-    Delete {
-        id: String,
-        #[arg(long, short)]
-        yes: bool,
-    },
-    /// Print a portable stage snapshot as JSON.
-    Export,
-    /// Restore a trusted snapshot into an empty stage with the same name.
-    Import {
-        file: std::path::PathBuf,
-        #[arg(long, short)]
-        yes: bool,
-    },
-    /// List the resources of the stage.
-    #[command(visible_alias = "ls")]
-    List,
-    /// Print one resource's record as JSON.
-    #[command(visible_aliases = ["read","cat"])]
-    Show {
-        /// The ID of the resource.
-        id: String,
-    },
-    /// List the stages that have state.
-    Stages,
+fn select(options: &mut Options, selection: SelectionArgs) {
+    options.include = selection.include;
+    options.exclude = selection.exclude;
 }
 
 /// Prints progress lines to the terminal.
@@ -196,6 +34,15 @@ struct Console {
 
 impl Reporter for Console {
     fn event(&self, event: Event<'_>) {
+        // Once approved, losing a progress reader must not interrupt a write.
+        if let Err(error) = write_report(|out| self.render(out, event)) {
+            diagnostic(format_args!("Could not show deployment progress. {error}"));
+        }
+    }
+}
+
+impl Console {
+    fn render(&self, out: &mut dyn Write, event: Event<'_>) -> io::Result<()> {
         let paint = &self.paint;
         let label = |id: &str, kind: &str| {
             format!("{} {}", paint.bold(id), paint.dim(&format!("({kind})")))
@@ -209,47 +56,49 @@ impl Reporter for Console {
                 elapsed,
             } => {
                 if action == Action::Noop {
-                    return;
+                    return Ok(());
                 }
-                let mark = match action {
-                    Action::Delete | Action::Forget => paint.red("✗"),
-                    _ => paint.green("✓"),
-                };
-                println!(
+                let mark = paint.green("✓");
+                writeln!(
+                    out,
                     "{mark} {} {} {}",
                     label(id, kind),
                     paint.action(action, action.done()),
                     paint.dim(&format!("{:.1}s", elapsed.as_secs_f64())),
-                );
+                )?;
             }
             Event::Waiting { id, reason } => {
-                println!(
+                writeln!(
+                    out,
                     "{} {} {}",
                     paint.dim("…"),
                     paint.bold(id),
                     paint.dim(&format!("waiting: {reason}"))
-                );
+                )?;
             }
             Event::Failed { id, kind, error } => {
-                println!(
+                writeln!(
+                    out,
                     "{} {} {}",
                     paint.red("!"),
                     label(id, kind),
                     paint.red("failed")
-                );
+                )?;
                 for line in error.lines() {
-                    println!("    {line}");
+                    writeln!(out, "    {line}")?;
                 }
             }
             Event::Skipped { id, kind, because } => {
-                println!(
+                writeln!(
+                    out,
                     "{} {} {}",
                     paint.dim("○"),
                     label(id, kind),
                     paint.dim(&format!("skipped: {because} did not deploy")),
-                );
+                )?;
             }
         }
+        Ok(())
     }
 }
 
@@ -257,11 +106,12 @@ impl Reporter for Console {
 /// the answer is no and the reason is printed.
 fn ask(question: &str) -> bool {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        eprintln!("There is no terminal to ask on; pass --yes to go ahead without asking.");
+        diagnostic(format_args!(
+            "There is no terminal to ask on. Pass --yes to go ahead without asking."
+        ));
         return false;
     }
-    print!("{question} [y/N] ");
-    if std::io::stdout().flush().is_err() {
+    if write_stdout(|out| write!(out, "{question} [y/N] ")).is_err() {
         return false;
     }
     let mut answer = String::new();
@@ -283,7 +133,9 @@ struct Terminal<'a> {
 impl Approver for Terminal<'_> {
     fn plan<'a>(&'a self, plan: &'a Plan) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            print_plan(self.stack, plan, self.color);
+            if !display_plan(|out| write_plan(out, self.stack, plan, self.color)) {
+                return false;
+            }
             if plan.is_noop() || self.yes {
                 return true;
             }
@@ -295,14 +147,26 @@ impl Approver for Terminal<'_> {
 
     fn amendment<'a>(&'a self, amendment: Amendment<'a>) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            println!(
-                "\n{} needs {}, and the plan showed {}. A value it depends on was not known until now.\n",
-                amendment.now.id,
-                wording(amendment.now.action),
-                wording(amendment.planned.action),
-            );
-            print!("{}", amendment.now.render(self.color));
-            println!();
+            if !display_plan(|out| {
+                if amendment.planned.action == amendment.now.action {
+                    writeln!(
+                        out,
+                        "\n{} now needs deletion before replacement.\n",
+                        amendment.now.id
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "\n{} needs {}, and the plan showed {}. A value it depends on was not known until now.\n",
+                        amendment.now.id,
+                        wording(amendment.now.action),
+                        wording(amendment.planned.action),
+                    )?;
+                }
+                writeln!(out, "{}", amendment.now.render(self.color))
+            }) {
+                return false;
+            }
             if self.yes {
                 // Noninteractive approval covers the original plan only.
                 // Propagate the engine's conflict so the caller sees a failure.
@@ -315,20 +179,125 @@ impl Approver for Terminal<'_> {
     }
 }
 
-fn print_json(value: &Value) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+/// Preflight a private, same-directory destination before effects begin.
+/// Only publish a complete recording, without replacing an existing file.
+struct Recording<'a> {
+    path: &'a Path,
+    file: tempfile::NamedTempFile,
 }
 
-fn print_plan(stack: &str, plan: &Plan, color: bool) {
+impl<'a> Recording<'a> {
+    fn new(path: &'a Path) -> Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                return Err(Error::invalid(format!(
+                    "{} already exists (choose a new file)",
+                    path.display()
+                )));
+            }
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let file = tempfile::Builder::new()
+            .prefix(".spelter-")
+            .tempfile_in(parent)?;
+        Ok(Self { path, file })
+    }
+
+    fn finish(mut self, value: &impl serde::Serialize) -> Result<()> {
+        serde_json::to_writer_pretty(&mut self.file, value)?;
+        self.file.as_file().sync_all()?;
+        self.file.persist_noclobber(self.path).map_err(|e| {
+            Error::msg(format!(
+                "creating {} (choose a new file): {}",
+                self.path.display(),
+                e.error
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+fn write_private(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    Recording::new(path)?.finish(value)
+}
+
+fn read_saved(path: &Path, app: &App, options: &Options) -> Result<SavedPlan> {
+    let saved = SavedPlan::read(serde_json::from_slice(&std::fs::read(path)?)?)?;
+    let document = saved.document()?;
+    if document.stack != app.name()
+        || options.stage.as_ref().is_some_and(|s| s != &document.stage)
+        || (options.local && document.resources.iter().any(|r| !r.provider.local))
+    {
+        return Err(Error::invalid(
+            "saved plan does not match this stack, stage or mode",
+        ));
+    }
+    Ok(saved)
+}
+
+// stderr may share the same closed pipe as stdout. Never replace the
+// command's exit status with a panic while reporting a failure.
+fn diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{message}");
+}
+
+fn display_plan(render: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> bool {
+    if let Err(error) = write_stdout(render) {
+        diagnostic(format_args!("Could not display the plan. {error}"));
+        return false;
+    }
+    true
+}
+
+fn write_stdout(render: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    render(&mut out)?;
+    out.flush()
+}
+
+/// A report reader such as `head` can finish early. Backups and approval
+/// prompts require a complete write and use `write_stdout` directly.
+fn write_report(render: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<()> {
+    match write_stdout(render) {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
+fn print_json(value: &Value) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    write_report(|out| writeln!(out, "{text}"))
+}
+
+fn deployment_json(app: &App, options: &Options, deployment: crate::Deployment) -> Result<()> {
+    let changes: Vec<_> = deployment
+        .changes
+        .iter()
+        .map(|(id, action)| serde_json::json!({ "id": id, "action": action }))
+        .collect();
+    print_json(&serde_json::json!({
+        "stack": app.name(),
+        "stage": deployment.stage,
+        "partial": options.filtered(),
+        "changes": changes,
+        "outputs": deployment.outputs.redacted()
+    }))
+}
+
+fn write_plan(out: &mut dyn Write, stack: &str, plan: &Plan, color: bool) -> io::Result<()> {
     let paint = Paint { color };
-    println!(
+    writeln!(
+        out,
         "{} {}",
         paint.bold(stack),
         paint.dim(&format!("stage {}", plan.stage))
-    );
-    print!("{}", plan.render(color));
-    println!();
+    )?;
+    writeln!(out, "{}", plan.render(color))
 }
 
 async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
@@ -350,10 +319,16 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         && !matches!(
             &cli.command,
             Command::Providers
+                | Command::Commands { .. }
+                | Command::Auth { .. }
                 | Command::Provider { .. }
-                | Command::List { .. }
+                | Command::List(_)
                 | Command::Build { .. }
-                | Command::Document
+                | Command::Document { .. }
+                | Command::Graph { .. }
+                | Command::Explain { .. }
+                | Command::Permissions { .. }
+                | Command::Verify { file: Some(_), .. }
                 | Command::State {
                     command: StateCommand::Backends
                 }
@@ -371,7 +346,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
     };
     let cancelled = |terminal: &Terminal<'_>, result: Result<crate::Deployment>| match result {
         Err(_) if terminal.declined.load(Ordering::SeqCst) => {
-            println!("Cancelled. Nothing more was changed.");
+            write_report(|out| writeln!(out, "Cancelled. Nothing more was changed."))?;
             Ok(None)
         }
         other => other.map(Some),
@@ -403,6 +378,17 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             service(app, crate::Dev { stage, target }).await?;
         }
         Command::Providers => print_json(&catalog.describe())?,
+        Command::Commands { .. } => print_json(&spelter_cli::describe(Cli::command()))?,
+        Command::Logs(args) => logs::run(app, options, args).await?,
+        Command::Auth {
+            command: AuthCommand::Status { provider },
+        } => print_json(&catalog.status(&provider).await?)?,
+        Command::Auth {
+            command: AuthCommand::Profiles { provider },
+        } => print_json(&catalog.profiles(&provider)?)?,
+        Command::Auth {
+            command: AuthCommand::Login { provider, scopes },
+        } => catalog.login(&provider, &scopes)?,
         Command::Provider {
             provider,
             command,
@@ -410,28 +396,193 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         } => {
             print_json(&catalog.invoke(&provider, &command, args).await?)?;
         }
-        Command::List { kind } => print_json(&Value::Array(app.list_kind(&kind, &options).await?))?,
-        Command::Plan { json, force, adopt } => {
+        Command::List(args) => list::run(app, &options, args).await?,
+        Command::Plan {
+            selection,
+            check,
+            json,
+            force,
+            adopt,
+            out,
+            destroy,
+        } => {
+            select(&mut options, selection);
             options.force = force;
             options.adopt = adopt;
-            let plan = app.plan(&options).await?;
-            if json {
-                print_json(&serde_json::to_value(&plan)?)?;
+            let (plan, saved) = if let Some(path) = out {
+                let (plan, saved) = if destroy {
+                    let doc = crate::Document::empty(app.name(), app.stage(&options)?);
+                    app.review_document(doc, &options).await?
+                } else {
+                    app.save_plan(&options).await?
+                };
+                write_private(&path, &saved)?;
+                (plan, Some(saved))
+            } else if destroy {
+                (app.plan_destroy(&options).await?, None)
             } else {
-                print_plan(app.name(), &plan, color);
+                (app.plan(&options).await?, None)
+            };
+            if json {
+                let mut value = serde_json::to_value(&plan)?;
+                if let Some(saved) = saved {
+                    value["approval"] = Value::String(saved.digest().into());
+                    value["effects"] = serde_json::to_value(saved.effects())?;
+                }
+                print_json(&value)?;
+            } else {
+                write_report(|out| {
+                    write_plan(out, app.name(), &plan, color)?;
+                    if let Some(saved) = saved {
+                        writeln!(out, "Review SHA-256 {}", saved.digest())?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if check && !plan.is_noop() {
+                return Ok(ExitCode::from(2));
+            }
+        }
+        Command::Apply {
+            file,
+            expect,
+            policy,
+            proof,
+            receipt,
+            json,
+        } => {
+            let saved = read_saved(&file, app, &options)?;
+            saved.expect(&expect)?;
+            inspect::check(&saved, policy.as_deref(), proof, json)?;
+            let recording = receipt.as_deref().map(Recording::new).transpose()?;
+            let (deployment, record) = app.apply_saved(&saved, &expect, proof).await?;
+            if let Some(recording) = recording {
+                recording
+                    .finish(&record)
+                    .map_err(|e| e.context("deployment finished but the receipt was not saved"))?;
+            }
+            if json {
+                print_json(&serde_json::to_value(&record)?)?;
+            } else {
+                write_report(|out| {
+                    writeln!(
+                        out,
+                        "Applied {} approved operation(s) on {}",
+                        record.effects.len(),
+                        deployment.stage
+                    )?;
+                    if !record.previous.is_empty() {
+                        writeln!(
+                            out,
+                            "{} already confirmed by this approval",
+                            record.previous.len()
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                if let Some(outputs) = deployment.outputs.as_plain()
+                    && outputs.as_object().is_some_and(|v| !v.is_empty())
+                {
+                    print_json(&outputs)?;
+                }
+            }
+        }
+        Command::Verify {
+            file,
+            expect,
+            policy,
+            receipt,
+            proof,
+            json,
+        } => {
+            let saved = match &file {
+                Some(path) => read_saved(path, app, &options)?,
+                None => app.save_plan(&options).await?.1,
+            };
+            if let Some(expected) = expect.as_ref() {
+                saved.expect(expected)?;
+            }
+            let verdict = inspect::check(&saved, policy.as_deref(), proof, json)?;
+            let (observed, previous) = if let Some(path) = &receipt {
+                let receipt: Receipt = serde_json::from_slice(&std::fs::read(path)?)?;
+                saved.verify_receipt(&receipt)?;
+                if proof {
+                    saved.prove_receipt(&receipt)?;
+                }
+                (Some(receipt.effects.len()), Some(receipt.previous.len()))
+            } else {
+                if proof {
+                    saved.prove(&saved.effects())?;
+                }
+                (None, None)
+            };
+            let stage = saved.document()?.stage;
+            let operations = saved.effects();
+            if json {
+                print_json(&serde_json::json!({
+                    "approval": saved.digest(), "effects": operations.len(),
+                    "operations": operations, "changes": saved.changes(),
+                    "partial": saved.is_partial(),
+                    "observed": observed, "previous": previous,
+                    "proof": proof, "policy": policy.is_some(), "pinned": expect.is_some(),
+                    "policy_verdict": verdict,
+                    "stack": app.name(), "stage": stage, "state": saved.state()
+                }))?;
+            } else {
+                write_report(|out| {
+                    if receipt.is_none() {
+                        write!(out, "{}", saved.render(color))?;
+                    }
+                    writeln!(
+                        out,
+                        "Verified {} approved operation(s) for {} in {}",
+                        operations.len(),
+                        app.name(),
+                        stage
+                    )?;
+                    writeln!(out, "Review SHA-256 {}", saved.digest())?;
+                    if proof {
+                        writeln!(out, "Lean verified the effect policy")?;
+                        if policy.is_some() {
+                            writeln!(out, "Lean verified the permission allowlist")?;
+                        }
+                    }
+                    if let (Some(count), Some(done)) = (observed, previous) {
+                        writeln!(
+                            out,
+                            "{count} reported operation(s) within approval, {done} previously confirmed"
+                        )?;
+                    }
+                    Ok(())
+                })?;
             }
         }
         Command::Deploy {
+            selection,
             yes,
             dry_run,
+            json,
             adopt,
             force,
         } => {
+            select(&mut options, selection);
             options.adopt = adopt;
             options.force = force;
             if dry_run {
                 let plan = app.plan(&options).await?;
-                print_plan(app.name(), &plan, color);
+                if json {
+                    print_json(&serde_json::to_value(&plan)?)?;
+                } else {
+                    write_report(|out| write_plan(out, app.name(), &plan, color))?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if json {
+                if !yes {
+                    return Err(Error::invalid("deploy --json requires --yes or --dry-run"));
+                }
+                let result = app.deploy_with(&options, &Silent, &ApprovePlanned).await?;
+                deployment_json(app, &options, result)?;
                 return Ok(ExitCode::SUCCESS);
             }
             let terminal = Terminal {
@@ -463,9 +614,12 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 if json {
                     print_json(&serde_json::to_value(&report)?)?;
                 } else {
-                    for (id, status) in &report.resources {
-                        println!("{id}\t{status:?}");
-                    }
+                    write_report(|out| {
+                        for (id, status) in &report.resources {
+                            writeln!(out, "{id}\t{status:?}")?;
+                        }
+                        Ok(())
+                    })?;
                 }
                 if !repair
                     && !json
@@ -479,7 +633,12 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Destroy { yes } => {
+        Command::Destroy { yes, json } => {
+            if json {
+                let result = app.destroy_with(&options, &Silent, &ApprovePlanned).await?;
+                deployment_json(app, &options, result)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let terminal = Terminal {
                 stack: app.name(),
                 color,
@@ -501,7 +660,49 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 )));
             }
         },
-        Command::Document => print_json(&app.document(&options).await?.write())?,
+        Command::Graph {
+            selection,
+            plan,
+            json,
+            dot,
+        } => {
+            select(&mut options, selection);
+            inspect::graph(
+                &inspect::load(app, &options, plan.as_deref()).await?,
+                json,
+                dot,
+            )?
+        }
+        Command::Explain {
+            id,
+            field,
+            plan,
+            json,
+        } => inspect::explain(
+            &inspect::load(app, &options, plan.as_deref()).await?,
+            &id,
+            field,
+            json,
+        )?,
+        Command::Permissions {
+            selection,
+            file,
+            json,
+        } => {
+            select(&mut options, selection);
+            inspect::permissions(&inspect::load(app, &options, file.as_deref()).await?, json)?
+        }
+        Command::Document { closed, out } => {
+            let document = if closed {
+                app.closed_document(&options).await?
+            } else {
+                app.document(&options).await?
+            };
+            match out {
+                Some(path) => write_private(&path, &document.write())?,
+                None => print_json(&document.write())?,
+            }
+        }
         Command::State { command } => match command {
             StateCommand::Backends => print_json(&serde_json::to_value(catalog.backends())?)?,
             StateCommand::Migrate { from, to, yes } => {
@@ -543,7 +744,9 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 app.forget_state(&options, &id).await?;
             }
             StateCommand::Export => {
-                print_json(&serde_json::to_value(app.export_state(&options).await?)?)?
+                let archive = serde_json::to_value(app.export_state(&options).await?)?;
+                let text = serde_json::to_string_pretty(&archive)?;
+                write_stdout(|out| writeln!(out, "{text}"))?;
             }
             StateCommand::Import { file, yes } => {
                 let archive = serde_json::from_slice(&std::fs::read(file)?)?;
@@ -552,10 +755,23 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 }
                 app.import_state(&options, &archive).await?;
             }
-            StateCommand::List => {
-                for row in app.resources(&options).await? {
-                    println!("{}\t{}\t{:?}", row.id, row.kind, row.status);
+            StateCommand::List { selection, json } => {
+                select(&mut options, selection);
+                let rows = app.resources(&options).await?;
+                if json {
+                    print_json(&Value::Array(rows.into_iter().map(|row| serde_json::json!({
+                        "id": row.id, "kind": row.kind, "status": row.status,
+                        "provider": row.current.provider, "destination": row.current.destination,
+                        "protect": row.protect, "retain": row.retain, "retired": row.retired.len()
+                    })).collect()))?;
+                    return Ok(ExitCode::SUCCESS);
                 }
+                write_report(|out| {
+                    for row in rows {
+                        writeln!(out, "{}\t{}\t{:?}", row.id, row.kind, row.status)?;
+                    }
+                    Ok(())
+                })?;
             }
             StateCommand::Show { id } => {
                 let rows = app.resources(&options).await?;
@@ -565,31 +781,76 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                     .ok_or_else(|| Error::msg(format!("no resource named {id:?} in state")))?;
                 print_json(&serde_json::to_value(row)?)?;
             }
-            StateCommand::Stages => {
-                for stage in app.stages().await? {
-                    println!("{stage}");
+            StateCommand::Stages { json } => {
+                let stages = app.stages().await?;
+                if json {
+                    print_json(&serde_json::to_value(&stages)?)?;
+                    return Ok(ExitCode::SUCCESS);
                 }
+                write_report(|out| {
+                    for stage in stages {
+                        writeln!(out, "{stage}")?;
+                    }
+                    Ok(())
+                })?;
             }
         },
     }
     Ok(ExitCode::SUCCESS)
 }
 
+fn failure<'a>(
+    kind: impl serde::Serialize,
+    message: &str,
+    context: impl IntoIterator<Item = &'a str>,
+) {
+    let error = serde_json::json!({"error": {
+        "kind":kind,
+        "message":message,
+        "context":context.into_iter().collect::<Vec<_>>(),
+    }});
+    diagnostic(format_args!("{error}"));
+}
+
 /// Parse the command line and run it against `app`.
 pub(crate) async fn run(app: &mut App) -> ExitCode {
-    let cli = Cli::parse();
+    // Arguments after -- belong to the child command.
+    let json = std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json");
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if !error.use_stderr() => {
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            if json {
+                failure("usage", error.render().to_string().trim(), []);
+            } else {
+                let _ = error.print();
+            }
+            // Code 2 is reserved for a successful check that found changes.
+            return ExitCode::FAILURE;
+        }
+    };
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     match execute(app, cli, color).await {
         Ok(code) => code,
+        Err(error) if json => {
+            failure(error.kind(), error.message(), error.contexts());
+            ExitCode::FAILURE
+        }
         Err(error) => {
             let paint = Paint {
                 color: std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
             };
             for (index, line) in error.to_string().lines().enumerate() {
                 if index == 0 {
-                    eprintln!("{} {line}", paint.red("error:"));
+                    diagnostic(format_args!("{} {line}", paint.red("error:")));
                 } else {
-                    eprintln!("       {line}");
+                    diagnostic(format_args!("       {line}"));
                 }
             }
             ExitCode::FAILURE
@@ -611,15 +872,22 @@ mod tests {
             declined: AtomicBool::new(false),
         };
         let planned = spelter_engine::Change {
+            provider: Default::default(),
+            destination: None,
             id: "Site".into(),
             kind: "Test.Site".into(),
             target: None,
             action: Action::Update,
+            adopting: false,
             conditional: true,
             renamed_from: None,
+            protect: None,
+            retain: None,
             leftovers: 0,
+            removals: vec![],
             props: vec![],
             grants: vec![],
+            access: None,
         };
         let now = spelter_engine::Change {
             action: Action::Replace,

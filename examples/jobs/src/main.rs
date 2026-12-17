@@ -1,9 +1,5 @@
-use spelter::Stack;
-use spelter_aws::lambda::Build;
-use std::process::ExitCode;
+use spelter::{App, Stack};
 
-fn main() -> ExitCode {
-    Stack::new("jobs")
-        .program(|cx| async move { jobs::declare(&cx, Build::default()) })
-        .main()
+fn main() -> App {
+    Stack::new("jobs").program(jobs::stack)
 }

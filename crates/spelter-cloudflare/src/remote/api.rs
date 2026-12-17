@@ -11,6 +11,7 @@ use tokio::sync::OnceCell;
 pub struct Cloudflare {
     api: Arc<OnceCell<Api>>,
     wrangler: bool,
+    token_env: Option<String>,
     pub(super) publication: Option<Arc<std::sync::OnceLock<super::Permit>>>,
 }
 
@@ -24,16 +25,51 @@ impl Cloudflare {
         }
     }
 
+    /// Select a token by environment variable name for one named client.
+    /// The client never falls back to another token or a Wrangler login.
+    pub fn with_token_env(name: impl Into<String>) -> Self {
+        Self {
+            token_env: Some(name.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Check a token using the account or user verification endpoint.
+    /// An active token does not imply access to a particular Worker or zone.
+    pub async fn verify_token(&self, account: Option<&str>) -> Result<spelter::AuthIdentity> {
+        #[derive(Deserialize)]
+        struct Verification {
+            id: String,
+            status: String,
+        }
+        let path = if let Some(account) = account {
+            super::validate_id(account)?;
+            format!("/accounts/{account}/tokens/verify")
+        } else {
+            "/user/tokens/verify".to_owned()
+        };
+        let result: Verification = self.api().await?.get(&path).await?;
+        super::validate_id(&result.id)?;
+        if result.status != "active" {
+            return Err(Error::invalid("the Cloudflare token is not active"));
+        }
+        Ok(spelter::AuthIdentity {
+            principal: format!("token:{}", result.id),
+            destination: account.map(|id| format!("cloudflare:{id}")),
+        })
+    }
+
     async fn token(&self) -> Result<String> {
-        if let Ok(token) = std::env::var("CLOUDFLARE_API_TOKEN")
+        let variable = self.token_env.as_deref().unwrap_or("CLOUDFLARE_API_TOKEN");
+        if let Ok(token) = std::env::var(variable)
             && !token.trim().is_empty()
         {
             return Ok(token);
         }
         if !self.wrangler {
-            return Err(Error::invalid(
-                "set CLOUDFLARE_API_TOKEN to manage Cloudflare Workers",
-            ));
+            return Err(Error::invalid(format!(
+                "set {variable} to manage Cloudflare Workers"
+            )));
         }
         #[derive(Deserialize)]
         struct Login {
@@ -77,14 +113,75 @@ impl Cloudflare {
                 Api::new(base, "test-credential".to_owned()).unwrap(),
             ))),
             wrangler: false,
+            token_env: None,
             publication: None,
         }
     }
 }
 
+fn login(scopes: &[String]) -> Result<()> {
+    if spelter::profile().is_some()
+        || std::env::var("CLOUDFLARE_API_TOKEN").is_ok_and(|s| !s.trim().is_empty())
+    {
+        return Err(Error::invalid(
+            "omit --profile and unset CLOUDFLARE_API_TOKEN before signing into Wrangler",
+        ));
+    }
+    // An empty scope list asks Wrangler for every available permission.
+    if scopes.is_empty()
+        || scopes.iter().any(|scope| {
+            scope.is_empty()
+                || scope.starts_with('-')
+                || !scope
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b":._-".contains(&ch))
+        })
+    {
+        return Err(Error::invalid(
+            "choose explicit Wrangler permissions with --scope NAME (repeatable). See wrangler login --scopes-list",
+        ));
+    }
+    let mut command = std::process::Command::new("wrangler");
+    spelter::tool_environment(&mut command);
+    spelter::login_environment(&mut command);
+    let status = command
+        .env("WRANGLER_SEND_METRICS", "false")
+        .args(["login", "--scopes"])
+        .args(scopes)
+        .status()
+        .map_err(|_| Error::invalid("install Wrangler to sign in"))?;
+    if !status.success() {
+        return Err(Error::msg("Wrangler login failed"));
+    }
+    Ok(())
+}
+
+spelter::contribute!(spelter::AuthProvider {
+    name: "cloudflare",
+    environment: &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+    setup: "Set CLOUDFLARE_API_TOKEN. For an account token also set CLOUDFLARE_ACCOUNT_ID. Omit --profile.",
+    profiles: None,
+    login: Some(login),
+    status: || Box::pin(async {
+        if spelter::profile().is_some() {
+            return Err(Error::invalid("Cloudflare uses API tokens"));
+        }
+        let cloud = Cloudflare::default();
+        if let Ok(account) = std::env::var("CLOUDFLARE_ACCOUNT_ID") {
+            super::validate_id(&account)?;
+            if let Ok(identity) = cloud.verify_token(Some(&account)).await {
+                return Ok(identity);
+            }
+        }
+        // A zone may pin the account even with a user-owned token. A
+        // successful user-token check makes no claim about that account.
+        cloud.verify_token(None).await
+    }),
+});
+
 pub(super) struct Api {
     http: Client,
-    base: String,
+    pub(super) base: String,
     token: String,
 }
 

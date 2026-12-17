@@ -14,6 +14,7 @@
 //!
 //! Programs use these through the `spelter` crate.
 
+mod build;
 mod data;
 mod document;
 mod error;
@@ -24,16 +25,21 @@ mod seal;
 mod state;
 mod tree;
 
+pub use build::{cargo_environment, cargo_output_directory, tool_environment};
 pub use data::{Data, Hidden, SECRET_MARKER};
-pub use document::{ACTION, Document, FORMAT, Given, Inputs, Resource, invalid_id};
+pub use document::{
+    ACTION, Document, FORMAT, Given, Inputs, ProviderConfig, Resource, check_binding_paths,
+    invalid_id,
+};
 pub use error::{Error, ErrorKind, Result, ResultExt};
-pub use expr::{Call, Expr, External, Hole, Ref, SecretRef, Source};
+pub use expr::{Call, Expr, External, Hole, Ref, SecretRef, SecretUse, Source};
 pub use naming::{NameOptions, physical_name};
 pub use provider::{
-    Apply, BoxFuture, Delete, Difference, Effect, Identity, Observe, Observed, PlanRequest,
-    Planned, Prior, Program, Provider,
+    Apply, BoxFuture, Delete, Description, Difference, Effect, Identity, Inspection, LogLine,
+    LogQuery, LogStream, Observation, Observe, Observed, PlanRequest, Planned, Prior, Program,
+    Provider, Upgrade,
 };
-pub use seal::{Opaque, Partial, Seal, Sealed};
+pub use seal::{Opaque, Partial, Seal, Sealed, Veil};
 pub use state::{
     Generation, InputLink, LocalState, Lock, MemoryState, Retired, Row, StateArchive, StateStore,
     Status, Step, Transition, step,

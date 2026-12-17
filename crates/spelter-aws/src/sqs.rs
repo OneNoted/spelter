@@ -130,12 +130,7 @@ impl<Q: Declare<Resource = Queue> + Default + 'static> QueueEventSource<Q> {
         Self::attach(cx, id, function.events(forward::<T, S, Q>))
     }
 
-    /// Declare the queue, the consumer with its poll permissions and the
-    /// mapping which enables partial batch responses.
-    pub fn subscribe(cx: &Scope, id: &str, function: Function<Self>) -> Handle<Function<Self>> {
-        Self::attach(cx, id, function)
-    }
-
+    #[track_caller]
     fn attach<B: Bindings<Function> + Send + Sync>(
         cx: &Scope,
         id: &str,
@@ -145,6 +140,15 @@ impl<Q: Declare<Resource = Queue> + Default + 'static> QueueEventSource<Q> {
         let handler = cx.add(function);
         cx.add(Subscription::new(id, &queue.arn, &handler.arn));
         handler
+    }
+}
+
+impl<Q: Declare<Resource = Queue> + Default + 'static> Function<QueueEventSource<Q>> {
+    /// Register the consumer and the mapping that enables partial batch
+    /// retries. The handler's argument selects the queue and its permissions.
+    #[track_caller]
+    pub fn subscribe(self, cx: &Scope, id: &str) -> Handle<Self> {
+        QueueEventSource::<Q>::attach(cx, id, self)
     }
 }
 

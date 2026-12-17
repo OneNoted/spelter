@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
-use crate::expr::{Expr, Hole};
+use crate::expr::{Expr, Hole, SecretRef};
 use crate::tree::{Tree, Written};
 
 /// Built-in graph node for a memoized deploy action.
@@ -56,6 +56,29 @@ pub struct Document {
     pub outputs: BTreeMap<String, Expr>,
 }
 
+/// Which configured provider handles an object. The empty selection is the
+/// original default. Persist it per generation so cleanup never follows a move.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "provider")]
+    pub name: Option<String>,
+}
+
+impl ProviderConfig {
+    pub fn check(&self) -> Result<()> {
+        if let Some(name) = &self.name
+            && !valid_name(name)
+        {
+            return Err(Error::invalid(format!(
+                "invalid provider name {name:?}, use letters, digits, '-' and '_', starting with a letter or digit"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// One declared resource.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resource {
@@ -73,8 +96,8 @@ pub struct Resource {
     pub former: Vec<String>,
     /// Read through the provider without taking ownership or writing state.
     pub lookup: bool,
-    /// Use the separately registered local provider for this resource.
-    pub local: bool,
+    /// Select an explicitly registered configuration or the default.
+    pub provider: ProviderConfig,
     /// Its props, and what it is given if it runs code.
     pub inputs: Inputs<Hole>,
 }
@@ -298,6 +321,29 @@ impl<'de, L: Written> Deserialize<'de> for Inputs<L> {
     }
 }
 
+/// A capability is a leaf of the wiring tree. The empty path denotes a
+/// single binding at the root. Reject every shape that could erase a leaf
+/// while the runtime reconstructs nested groups.
+pub fn check_binding_paths<T>(entries: &BTreeMap<String, T>) -> Result<()> {
+    if entries.len() > 1 && entries.contains_key("") {
+        return Err(Error::invalid("a root binding cannot have sibling fields"));
+    }
+    for path in entries.keys().filter(|path| !path.is_empty()) {
+        if path.split('.').any(str::is_empty) {
+            return Err(Error::invalid(format!("empty binding field in {path:?}")));
+        }
+        for (i, _) in path.match_indices('.') {
+            let parent = &path[..i];
+            if entries.contains_key(parent) {
+                return Err(Error::invalid(format!(
+                    "binding {parent:?} cannot also be a group containing {path:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_given<L: Written>(json: &Value) -> Result<Given<L>> {
     let capability = json
         .get("capability")
@@ -336,6 +382,12 @@ fn strings(json: &Value) -> Option<Vec<String>> {
 }
 
 impl Resource {
+    /// Named credentials flowing to this resource, identified relative to
+    /// its public props and binding fields.
+    pub fn secret_inputs(&self) -> BTreeSet<crate::SecretUse> {
+        self.inputs.to_tree().named_secrets()
+    }
+
     /// The IDs of the resources this one depends on: every resource its
     /// values refer to and every resource a capability it is given is on.
     pub fn upstream(&self) -> BTreeSet<String> {
@@ -418,8 +470,15 @@ impl Document {
             if let Some(reason) = invalid_id(&resource.id) {
                 problems.push(format!("{} {:?}: {reason}", resource.kind, resource.id));
             }
+            if let Err(error) = check_binding_paths(&resource.inputs.given) {
+                problems.push(format!("{}: {error}", resource.id));
+            }
+            if let Err(error) = resource.provider.check() {
+                problems.push(format!("{}: {error}", resource.id));
+            }
             if resource.kind == ACTION
                 && (!resource.retain
+                    || resource.provider.name.is_some()
                     || resource.protect
                     || resource.lookup
                     || resource.adopt.is_some()
@@ -504,6 +563,69 @@ impl Document {
         }
     }
 
+    /// Check that resolving the document never calls back into its author.
+    /// Named secrets are read by the host. Literal held values are not portable.
+    pub fn check_closed(&self) -> Result<()> {
+        self.check_portable(false)
+    }
+
+    /// The stricter form used between a dev build and its disposable host.
+    /// A rebuild must not turn a local session into a live deployment or
+    /// ask the parent process for its secrets or other stages' state.
+    pub fn check_isolated(&self) -> Result<()> {
+        self.check_portable(true)
+    }
+
+    fn check_portable(&self, isolated: bool) -> Result<()> {
+        fn check(expr: &Expr, isolated: bool) -> Result<()> {
+            let mut result = Ok(());
+            expr.leaves(&mut |hole| {
+                if result.is_err() {
+                    return;
+                }
+                result = match hole {
+                    Hole::Call(_) => Err(Error::invalid(
+                        "a closed document cannot call application code",
+                    )),
+                    Hole::Secret(SecretRef::Held(_)) => Err(Error::invalid(
+                        "a held secret is not portable. Use a named secret",
+                    )),
+                    Hole::Secret(_) | Hole::External(_) if isolated => Err(Error::invalid(
+                        "isolated documents cannot reference host secrets or external state",
+                    )),
+                    Hole::Concat(parts) => parts.iter().try_for_each(|expr| check(expr, isolated)),
+                    _ => Ok(()),
+                };
+            });
+            result
+        }
+        self.check()?;
+        for resource in &self.resources {
+            if resource.kind == ACTION {
+                return Err(Error::invalid(format!(
+                    "{} is an application action. Build and pin its artifact first",
+                    resource.id
+                )));
+            }
+            if isolated && !resource.provider.local {
+                return Err(Error::invalid(format!(
+                    "{} requires a live provider",
+                    resource.id
+                )));
+            }
+            let check_input = |expr| check(expr, isolated).map_err(|e| e.context(&resource.id));
+            check_input(&resource.inputs.props)?;
+            for grant in resource.inputs.given.values() {
+                check_input(&grant.allow)?;
+                check_input(&grant.wiring)?;
+            }
+        }
+        for (name, expr) in &self.outputs {
+            check(expr, isolated).map_err(|e| e.context(format!("output {name}")))?;
+        }
+        Ok(())
+    }
+
     /// The written form.
     pub fn write(&self) -> Value {
         let resources: Vec<Value> = self
@@ -520,7 +642,10 @@ impl Document {
                 if resource.protect {
                     object.insert("protect".to_string(), json!(true));
                 }
-                if resource.local {
+                if let Some(provider) = &resource.provider.name {
+                    object.insert("provider".into(), json!(provider));
+                }
+                if resource.provider.local {
                     object.insert("local".into(), json!(true));
                 }
                 if resource.lookup {
@@ -602,7 +727,17 @@ impl Document {
                         protect: flag("protect")?.unwrap_or_default(),
                         adopt: flag("adopt")?,
                         lookup: flag("lookup")?.unwrap_or_default(),
-                        local: flag("local")?.unwrap_or_default(),
+                        provider: ProviderConfig {
+                            local: flag("local")?.unwrap_or_default(),
+                            name: item
+                                .get("provider")
+                                .map(|v| {
+                                    v.as_str().map(str::to_owned).ok_or_else(|| {
+                                        Error::invalid(format!("{at}: provider must be text"))
+                                    })
+                                })
+                                .transpose()?,
+                        },
                         former: item
                             .get("renamedFrom")
                             .map(|v| serde_json::from_value(v.clone()))

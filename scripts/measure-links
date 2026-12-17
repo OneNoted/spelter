@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Time a real cargo spelter edit loop on an empty or deployed, temporary kind stage."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from statistics import median
+
+sys.dont_write_bytecode = True
+from local_services import handle_cancellation
+from test_kubernetes import STAGE, cluster, environment, forward, output, run
+from test_links_reload import fixture
+
+
+def measure(root, samples, deployed):
+    env = environment(root)
+    target = Path(json.loads(output(env, "cargo", "metadata", "--locked", "--format-version=1",
+                                    "--no-deps"))["target_directory"])
+    run(env, "cargo", "build", "--locked", "-p", "cargo-spelter")
+    app = root / "links"
+    app.mkdir()
+    fixture(app)
+    env.update(PATH=str(target / "debug") + os.pathsep + env["PATH"],
+               CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="1")
+    for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"]:
+        env.pop(key, None)
+
+    def cli(*args):
+        start = time.perf_counter()
+        data = subprocess.check_output(["cargo", "spelter", *args, "--stage", STAGE],
+                                       cwd=app, env=env)
+        return time.perf_counter() - start, json.loads(data)
+
+    def report(label, seconds):
+        print(f"{label:<24} {median(seconds):.3f} s   " +
+              "  ".join(f"{n:.3f}" for n in seconds), flush=True)
+
+    def digest(plan):
+        images = [c["target"] for c in plan["changes"] if c["kind"] == "Kubernetes.Image"]
+        assert len(images) == 1 and "@sha256:" in images[0]
+        return images[0]
+
+    def changes(plan):
+        return {c["id"]: c["action"] for c in plan["changes"] if c["action"] != "noop"}
+
+    def apply(label, expected):
+        path = root / f"{label}.plan"
+        _, review = cli("plan", "--out", path, "--json")
+        assert digest(review) == digest(expected) and changes(review) == changes(expected)
+        _, receipt = cli("apply", path, "--expect", review["approval"], "--proof", "--json")
+        assert len(receipt["effects"]) == len(review["effects"])
+        _, current = cli("plan", "--json")
+        assert not changes(current)
+        return current
+
+    handler = app / "src/gateway.rs"
+    original = handler.read_text()
+    route = '.route(crate::READY, get(ready))'
+    assert original.count(route) == 1
+    # Build both targets before timing. A graph must work without the cluster.
+    _, graph = cli("graph", "--json")
+    print(f"{len(graph['nodes'])} resources and {len(graph['edges'])} edges", flush=True)
+    _, document = cli("document", "--closed")
+    assert '"$call"' not in json.dumps(document)
+    with cluster(env):
+        _, plan = cli("plan", "--json")
+        if deployed:
+            plan = apply("initial", plan)
+        print(f"{'Warm operation':<24} median    samples", flush=True)
+        for args in [("graph", "--json"), ("document", "--closed"), ("plan", "--json")]:
+            report(" ".join(args), [cli(*args)[0] for _ in range(samples)])
+        refs = {digest(plan)}
+        edits = []
+        for i in range(samples):
+            changed = route + f'.route("/revision", get(async || "{i}"))'
+            handler.write_text(original.replace(route, changed))
+            elapsed, plan = cli("plan", "--json")
+            ref = digest(plan)
+            assert ref not in refs, "the plan reused a stale handler"
+            refs.add(ref)
+            edits.append(elapsed)
+            if deployed:
+                assert changes(plan) == {
+                    "links-image": "replace", "migrate/Workload": "replace",
+                    "gateway/Workload": "update", "management/Workload": "update",
+                    "redirect/Workload": "update", "analytics/Workload": "update",
+                    "cleanup/Workload": "update",
+                }
+        report("Handler edit to plan", edits)
+        if deployed:
+            print("Changed resources", changes(plan), flush=True)
+            apply("edited", plan)
+            with forward(env) as url:
+                assert output(env, "curl", "--noproxy", "*", "-fsS", f"{url}/revision") == str(samples - 1)
+            path = root / "destroy.plan"
+            _, removal = cli("plan", "--destroy", "--out", path, "--json")
+            _, receipt = cli("apply", path, "--expect", removal["approval"], "--proof", "--json")
+            assert {e["id"] for e in receipt["effects"]} == set(graph["nodes"]) - {"links-image"}
+            assert not cli("state", "export")[1]["rows"]
+            print("Verified the final route and removed the deployment.", flush=True)
+
+
+if __name__ == "__main__":
+    handle_cancellation()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument("--deployed", action="store_true",
+                        help="Measure against live resources, then apply and check the final edit")
+    args = parser.parse_args()
+    if args.samples < 1:
+        parser.error("--samples must be positive")
+    with tempfile.TemporaryDirectory(prefix="spelter-measure-") as directory:
+        measure(Path(directory), args.samples, args.deployed)

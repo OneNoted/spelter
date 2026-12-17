@@ -64,23 +64,21 @@ use spelter_engine::{
     Action, Apply, ApproveAll, Delete, Drift, Identity, Observe, Observed, PlanRequest, Planned,
     Provider,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-/// This provider's address is always generated from its instance. Capture
-/// its ownership probe so a test can simulate a race with another owner.
+/// This provider's address is always generated from its instance.
 struct Node {
     cloud: common::Cloud,
-    probe: Arc<Mutex<String>>,
 }
 
 impl Provider for Node {
+    fn physical_key(&self, id: Identity<'_>, props: &spelter_core::Sealed) -> Result<String> {
+        self.cloud.physical_key(id, props)
+    }
     fn stable_identity(&self, id: Identity<'_>) -> Option<Value> {
         Some(json!({"name": id.physical_name()}))
     }
     fn observe<'a>(&'a self, req: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
-        if req.identity.id == "A" {
-            *self.probe.lock().unwrap() = req.identity.physical_name();
-        }
         self.cloud.observe(req)
     }
     fn plan<'a>(&'a self, req: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
@@ -94,18 +92,16 @@ impl Provider for Node {
     }
 }
 
-fn nodes() -> (World, Arc<Mutex<String>>) {
+fn nodes() -> World {
     let mut world = World::new();
-    let probe = Arc::new(Mutex::new(String::new()));
     world.providers.insert(
         "Test.Node",
         None,
         Arc::new(Node {
             cloud: world.cloud.clone(),
-            probe: probe.clone(),
         }),
     );
-    (world, probe)
+    world
 }
 
 fn pair(region: &str) -> Value {
@@ -121,7 +117,7 @@ fn pair(region: &str) -> Value {
 #[test]
 fn replacing_a_peer_rewires_the_cycle_and_reuses_the_reservation_after_failure() {
     for delete_first in [false, true] {
-        let (world, _) = nodes();
+        let world = nodes();
         world.cloud.state().delete_first = delete_first;
         let old = world.deploy(&pair("eu")).unwrap();
         let old_name = old.resources["A"]["name"].as_str().unwrap();
@@ -157,12 +153,12 @@ fn replacing_a_peer_rewires_the_cycle_and_reuses_the_reservation_after_failure()
 #[test]
 fn a_foreign_target_blocks_the_entire_cycle_before_writes() {
     for delete_first in [false, true] {
-        let (world, probe) = nodes();
+        let world = nodes();
         world.cloud.state().delete_first = delete_first;
         world.deploy(&pair("eu")).unwrap();
         let before = world.rows("unit");
         let plan = world.plan(&pair("west")).unwrap();
-        let target = probe.lock().unwrap().clone();
+        let target = plan.change("A").unwrap().target.clone().unwrap();
         world.cloud.insert_foreign(&target);
         world.cloud.clear_log();
         assert!(block_on(world.engine().apply(plan, &ApproveAll)).is_err());
@@ -174,8 +170,30 @@ fn a_foreign_target_blocks_the_entire_cycle_before_writes() {
 }
 
 #[test]
+fn a_transfer_of_the_retiring_peer_stops_the_whole_cycle_before_writes() {
+    for delete_first in [false, true] {
+        let world = nodes();
+        world.cloud.state().delete_first = delete_first;
+        let deployed = world.deploy(&pair("eu")).unwrap();
+        let before = world.rows("unit");
+        let plan = world.plan(&pair("west")).unwrap();
+        let retiring = deployed.resources["A"]["name"].as_str().unwrap();
+        let replacement = plan.change("A").unwrap();
+        assert_ne!(replacement.target.as_deref(), Some(retiring));
+        assert_eq!(replacement.removals[0].target.as_deref(), Some(retiring));
+        world.cloud.insert_foreign(retiring);
+        world.cloud.clear_log();
+        let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
+        assert!(error.to_string().contains("no longer owns"), "{error}");
+        assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+        assert_eq!(world.rows("unit"), before);
+        assert!(world.cloud.get(retiring).unwrap().owner.is_none());
+    }
+}
+
+#[test]
 fn a_missing_member_of_a_deployed_cycle_can_be_repaired_without_the_program() {
-    let (world, _) = nodes();
+    let world = nodes();
     let original = world.deploy(&pair("eu")).unwrap();
     let a = original.resources["A"]["name"].as_str().unwrap();
     let b = original.resources["B"]["name"].as_str().unwrap();
@@ -195,7 +213,7 @@ fn a_missing_member_of_a_deployed_cycle_can_be_repaired_without_the_program() {
 
 #[test]
 fn replacing_both_peers_holds_back_consumers_until_the_cycle_recovers() {
-    let (mut world, _) = nodes();
+    let mut world = nodes();
     world.options.concurrency = 1;
     let app = |region: &str| {
         let mut doc = pair(region);
@@ -237,7 +255,7 @@ fn replacing_both_peers_holds_back_consumers_until_the_cycle_recovers() {
 
 #[test]
 fn protection_on_one_peer_blocks_all_changes_to_the_cycle() {
-    let (world, _) = nodes();
+    let world = nodes();
     let mut protected = pair("eu");
     protected["resources"][1]["protect"] = json!(true);
     world.deploy(&protected).unwrap();
@@ -253,20 +271,20 @@ fn protection_on_one_peer_blocks_all_changes_to_the_cycle() {
 
 #[test]
 fn an_explicit_adoption_can_take_over_a_newly_occupied_peer() {
-    let (mut world, probe) = nodes();
+    let mut world = nodes();
     world.options.adopt = true;
     world.deploy(&pair("eu")).unwrap();
     let mut next = pair("west");
     next["resources"][1]["adopt"] = json!(false);
     let plan = world.plan(&next).unwrap();
-    let target = probe.lock().unwrap().clone();
+    let target = plan.change("A").unwrap().target.clone().unwrap();
     world.cloud.insert_foreign(&target);
     assert!(block_on(world.engine().apply(plan, &ApproveAll)).is_err());
     assert_eq!(world.cloud.get(&target).unwrap().owner, None);
     next["resources"][1]["adopt"] = json!(true);
     world.options.adopt = false;
     let plan = world.plan(&next).unwrap();
-    let target = probe.lock().unwrap().clone();
+    let target = plan.change("A").unwrap().target.clone().unwrap();
     world.cloud.insert_foreign(&target);
     block_on(world.engine().apply(plan, &ApproveAll)).unwrap();
     assert_eq!(
@@ -350,7 +368,7 @@ fn a_failed_external_dependency_cannot_leave_half_a_cycle_reserved() {
 
 #[test]
 fn a_late_replacement_requires_a_new_plan_before_either_peer_changes() {
-    let (world, _) = nodes();
+    let world = nodes();
     world.cloud.state().foresees_nothing = true;
     let app = |name| {
         let mut app = pair("eu");
@@ -368,4 +386,68 @@ fn a_late_replacement_requires_a_new_plan_before_either_peer_changes() {
     assert_eq!(before, [world.row("A"), world.row("B")]);
     world.deploy(&app("west")).unwrap();
     assert!(world.plan(&app("west")).unwrap().is_noop());
+}
+
+#[test]
+fn saved_cycles_keep_the_reviewed_generation_through_an_interrupted_replacement() {
+    for delete_first in [false, true] {
+        let world = nodes();
+        world.cloud.state().delete_first = delete_first;
+        let engine = world.engine();
+        let approve = |region| {
+            let input = spelter_core::Document::read(&pair(region)).unwrap();
+            let (_, saved) = block_on(engine.save(&input)).unwrap();
+            spelter_engine::SavedPlan::read(serde_json::to_value(saved).unwrap()).unwrap()
+        };
+        let create = approve("eu");
+        let (old, created) = block_on(engine.apply_saved(&create, create.digest(), false)).unwrap();
+        assert_eq!(created.effects.len(), 2);
+        let next = approve("west");
+        let apply = || block_on(engine.apply_saved(&next, next.digest(), false));
+        world.cloud.fail(&["A"]);
+        assert!(apply().is_err());
+        let pending = world.row("A").unwrap().current.instance;
+        world.cloud.fail(&[]);
+        let (new, receipt) = apply().unwrap();
+        next.verify_receipt(&receipt).unwrap();
+        assert_eq!(world.row("A").unwrap().current.instance, pending);
+        assert_ne!(new.resources["A"]["name"], old.resources["A"]["name"]);
+        assert_eq!(
+            world.row("B").unwrap().current.inputs.given["peer"]
+                .wiring
+                .as_str(),
+            new.resources["A"]["name"].as_str()
+        );
+        assert_eq!(world.cloud.names().len(), 2);
+        assert!(apply().unwrap().1.effects.is_empty());
+    }
+}
+
+#[test]
+fn partial_cycle_reserves_both_peers_and_preserves_every_unselected_row() {
+    let mut world = World::new();
+    world
+        .deploy(&document(json!([widget("Keep", json!({}))])))
+        .unwrap();
+    let before = world.row("Keep");
+    let full = document(json!([
+        peer("A", "B", "name", false),
+        peer("B", "A", "name", false),
+        widget("New", json!({}))
+    ]));
+    let mut doc = spelter_core::Document::read(&full).unwrap();
+    let root = ["A".to_owned()];
+    let err = spelter_engine::Selection::project(&mut doc, &root, &["B".into()]).unwrap_err();
+    assert!(err.to_string().contains("A -> B"));
+    world.options.selection = spelter_engine::Selection::project(&mut doc, &root, &[]).unwrap();
+    let deployed = world.deploy(&doc.write()).unwrap();
+    assert_eq!(deployed.resources.len(), 2);
+    assert_eq!(
+        deployed.resources["A"]["given"]["peer"]["wiring"],
+        deployed.resources["B"]["name"]
+    );
+    assert_eq!(world.row("Keep"), before);
+    assert!(world.row("New").is_none());
+    assert!(world.plan(&doc.write()).unwrap().is_noop());
+    assert!(world.plan(&full).is_err());
 }

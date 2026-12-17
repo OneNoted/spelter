@@ -8,18 +8,46 @@ The [Alchemy parity checklist](parity.md) sets the current priorities.
 
 ## The short version
 
-- **The program is the whole system.** It declares the resources, says what
-  each function may touch, and holds the code that runs. The engine and the
-  providers are libraries it links. `cargo run -- deploy` is all there is.
-- **What a program declares is a stack document** with a written format. In
-  Rust it is a value passed in memory. For Go and TypeScript later it is the
-  seam: their SDKs produce the same document for the same engine.
-- **A capability is ordinary code in the program.** One `impl` holds both
-  halves: what to grant at deploy time and the client to build at run time.
+A Rust program declares the stack alongside its handlers. A binding ties
+together a request for access, the information sent to the application and
+the client that uses it. The [Links redirect service](../examples/links/src/redirect.rs)
+uses the same fields during declaration and when serving requests.
 
-**Existing code has no vote.** Every design choice below is argued from
-what the result should be. Each piece of the first version was rebuilt to
-the model or deleted. The tests pin behaviour, not code.
+A provider is a library selected by resource type and configuration. It
+owns naming, intent, observation, grants and service interactions. The
+engine owns ordering, conflict detection, state, recovery and approval.
+The [public SDK](providers.md) suffices for both a generated provider in a
+separate crate and the entire [Kubernetes provider](kubernetes.md).
+
+### Where a deployment gets its authority
+
+1. **Declare.** Native Rust is convenient for handlers, SDKs and existing
+   application types. It can read the clock, environment and filesystem.
+   Use [the declaration graph](approvals.md#follow-a-dependency) for
+   exploration. The system makes no purity claim about native code.
+2. **Close.** Materialize build results and reject remaining process-bound
+   references for a saved plan. A closed document contains only data. It
+   can be consumed without evaluating the declaration again. A reproducible
+   declaration and a pinned result are different properties.
+3. **Review.** Observe physical targets and persist a digest of the review,
+   including the deployment executable and the state it used. Provider
+   statements and binding grants form a separate, queryable access report.
+   Keep the approved digest and policy outside the incoming artifact.
+4. **Apply.** Replan against the same targets under the stage lock. Enforce
+   the approved set before the first write and at dispatch. Persist each
+   checkpoint through the existing state store. A retry may finish a subset
+   of the original work. The [Lean checker](../crates/spelter-engine/proof)
+   can verify the exact comparison and the resulting receipt.
+5. **Restrict authority independently.** A native provider is trusted code.
+   A separate [ConfigMap host](../crates/spelter-kubernetes/examples/settings_host.rs)
+   takes data, enforces one workload-specific shape and uses a restricted
+   service account. The [Worker publisher](cloudflare.md) has its own
+   release format and proof. Both limit who can use credentials. Neither
+   gives arbitrary native providers that guarantee.
+
+The [review walkthrough](approvals.md) covers the trust assumptions.
+The rest of this document records the original design, experiments and
+trade-offs. Measurements below describe the versions tested at the time.
 
 ## What must not be lost
 
@@ -211,7 +239,8 @@ Wasm is invisible to a native registry. We keep the graph rooted in
 the entry point and [test that unused declarations stay out](../crates/cargo-spelter/tests/entry.rs).
 
 A Cargo target at the project root can import application types directly.
-A standalone entry uses the bundled SDK. Both paths run native Rust with
+A package can also name an existing binary in Cargo metadata. A standalone
+Worker entry uses the bundled SDK. All these paths run native Rust with
 the caller’s filesystem access. They make no promise of pure declaration.
 
 For Workers, the application type itself is the interface. A
@@ -244,10 +273,10 @@ to its deployment database.
 
 ### What it costs
 
-Measured on the notes example, which uses two resource types, on a 32-core
-machine.
+The original comparison used the Notes example, which has two resource
+types, on a machine with 32 logical CPUs.
 
-| | First version | Now |
+| | First version | After the first refactor |
 | --- | --- | --- |
 | Build from nothing | 41.2 s | 40.7 s |
 | Rebuild after a one-line edit | 1.6 to 1.9 s | 1.2 to 1.3 s |
@@ -255,23 +284,23 @@ machine.
 | Function binary, built for Lambda | 23.9 MB | 17.0 MB |
 | Function zip | 9.4 MB | 6.8 MB |
 
-The `files` example has no cloud SDK in it: a one-line edit rebuilds in
-0.2 s and its plan takes 3 ms.
+In that comparison, a one-line edit in `files` rebuilt in 0.2 s and
+its plan took 3 ms. Four AWS SDK crates accounted for 79 of the first
+178 CPU-seconds for Notes. Reducing the number and size of the clients
+a deployment needs remains a way to improve cold builds.
 
-So the cloud SDK crates are the cost, not spelter. Four of them were 79 of
-178 CPU-seconds in the first measurement, and that has not changed. Every
-cloud service a stack uses adds a crate of that weight to the user's build.
-A provider should be lean: it needs a handful of operations per resource
-type, not a whole SDK. That is the part of step 4 that is not done.
+The target is under two seconds from a one-line edit to a plan on screen.
+The [Links measurements](testing.md#edit-to-plan) met that target at the
+median both before and after deployment on local Kubernetes. Some edits
+took longer. The earlier Lambda measurements missed it. The first build
+for Lambda took 43 to 47 s, and a plan with nothing to build took 3 s.
+The [packaging check](testing.md#packaging-lambda-functions)
+now takes about half a second on a warm debug host. That timing excludes
+cloud requests and does not establish a full edit-to-plan time for AWS.
 
-The budget is: a one-line edit to a plan on screen in under two seconds.
-The rebuild fits. The plan does not yet, for a stack with a function: a
-plan builds the function, the first build for Lambda took 43 to 47 s, and
-a plan with nothing to build took 3 s.
-
-If linking cannot hold the budget as providers grow, the Rust SDK loads the
-same packaged engine the other languages will use. Programs do not change,
-because the engine only ever sees the document.
+If linking grows too slow, one option is to package the engine separately
+and pass a closed document to it. Native providers and callbacks would
+still need an explicit host. Today the Rust application links the engine.
 
 ### The function does not carry the deployer
 
@@ -299,26 +328,20 @@ STS through the credentials crate, and the Lambda runtime.
 
 ### A capability, defined once
 
-This is the shape of every capability. `s3::GetObject` is this plus a
-second statement for listing:
+The [S3 capabilities](../crates/spelter-aws/src/s3.rs) implement
+`Bindings<lambda::Function>`. Each one declares its permissions and wires
+a bucket name. The provider keeps the client and grant implementation
+together. For example, the declaration for reading a specific version is
 
 ```rust
-impl<B: Declare<Resource = Bucket> + Default + 'static> Bindings<lambda::Function> for GetObject<B> {
-    /// What the client needs at run time: the bucket's name.
-    type Wiring = String;
-
-    /// While the stack is planned: what to allow, and what to pass on.
-    fn grant(cx: &Scope) -> Result<Grant<lambda::Function, String>> {
-        let bucket = cx.resolve::<B>();
-        Ok(Grant::new("AWS.S3.GetObject", &bucket.name)
-            .may("read", &bucket)
-            .allow(Statement::allow(["s3:GetObject"], [interpolate!("{}/*", bucket.arn)])))
-    }
-
-    /// Inside the function: the same value comes back.
-    async fn connect(bucket: String, env: &lambda::Env) -> Result<Self> { /* build the client */ }
+bucket_capability! {
+    GetObjectVersion, may = "read versions of", actions = ["s3:GetObjectVersion"], list_bucket = false
 }
 ```
+
+Reading a current object uses `GetObject` instead. It also asks for
+`s3:ListBucket` to distinguish a missing key from an access denial.
+The [grant tests](../examples/notes/tests/scopes.rs) check both sets.
 
 `Grant::new` takes the wiring, so it cannot be forgotten, and `connect` is
 handed the type `grant` wired. A struct of capabilities gets the same trait
@@ -387,7 +410,7 @@ without reading a secret, calling a function or building anything.
         "read": {
           "capability": "AWS.S3.GetObject", "may": "read", "on": ["Notes"],
           "allow": [
-            { "effect": "Allow", "actions": ["s3:GetObject", "s3:GetObjectVersion"],
+            { "effect": "Allow", "actions": ["s3:GetObject"],
               "resources": [{ "$concat": [{ "$ref": ["Notes", "arn"] }, "/*"] }] },
             { "effect": "Allow", "actions": ["s3:ListBucket"],
               "resources": [{ "$ref": ["Notes", "arn"] }] }
@@ -405,18 +428,18 @@ without reading a secret, calling a function or building anything.
 ```
 
 An object with exactly one key that starts with `$` is an expression;
-everything else is data. There are four: `$ref`, an attribute of another
-resource; `$concat`, parts joined as text; `$call`, a function the program
-keeps, applied to arguments; and `$secret`, a secret by name, or by number
-for one the program holds. Data that happens to have that shape is written
-inside `$literal`.
+everything else is data. `$ref` selects a resource attribute. `$external`
+imports from another stack or stage. `$concat` joins parts as text.
+`$call` applies a function the program keeps. `$secret` names a credential
+or refers to one the program holds by number. An ordinary value that has
+an expression's shape is escaped using `$literal`.
 
 What a function is given is keyed by the field that will hold the client.
 The program has already worked out the grant and the wiring. The engine
 fills in the values and does not know what `GetObject` means; the
 function's provider turns `allow` into a role and delivers `wiring`. The
-capability's name, the verb and the resource are kept so a plan can say
-"may read Notes" instead of printing a policy diff.
+capability name, verb and resource make labels readable. The permission
+comparison uses the actual statement and provider report.
 
 A bad document is refused with every reason, before anything is planned:
 an unknown expression, a reference to a resource that is not declared, an
@@ -454,6 +477,8 @@ In Rust a closure runs in the process that holds the engine. There is no
 boundary to cross. The document refers to it by number, and the number
 means something only within one run. State stores the value a closure
 returned, never the closure. What is made from a secret is a secret.
+This describes ordinary deployment. Saved approvals reject any remaining
+callback after build materialization.
 
 For another language the engine will ask the program over a wire, and that
 needs rules: the same process and the same run, and a pure function. Those
@@ -564,10 +589,10 @@ Rust behaviour against Alchemy before a second language SDK.
 
 ## Open questions
 
-1. **How the plan handles a function's code.** A plan should not wait for a
-   cross-build. Hashing the sources for the plan and building at apply would
-   make the plan instant. It needs a kind of value the engine fills in only
-   when applying.
+1. **Fast builds.** A graph can skip the build. A reviewed plan must
+   pin real artifact bytes. How much can we reuse safely across plans
+   while accounting for toolchains, dependency resolution, features,
+   build scripts and native inputs?
 2. **Lean clients.** Write the handful of operations each resource type
    needs by hand, or generate them from the service models. The second is
    the flywheel Alchemy describes and is a project of its own.

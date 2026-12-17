@@ -6,12 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[package.metadata.spelter]
+bin = "notes"
+
 [dependencies]
 spelter.workspace = true
 spelter-aws.workspace = true
 
 [dev-dependencies]
 aws-config = "1.14.0"
+aws-sdk-cloudwatchlogs = "1.169.0"
 aws-sdk-iam = "1.144.0"
 aws-sdk-lambda = "1.165.0"
 aws-sdk-s3 = "1.165.0"

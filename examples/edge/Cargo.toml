@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[package.metadata.spelter]
+bin = "edge-notes"
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

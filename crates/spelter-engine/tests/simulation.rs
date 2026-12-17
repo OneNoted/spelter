@@ -48,6 +48,8 @@ enum Naming {
     /// The user selects a region. Rolling back selects the same name again,
     /// even if the engine has allocated a new instance in the meantime.
     Region,
+    /// Replacements at the same address require the old object to leave first.
+    Fixed,
     /// By a key the cloud picks when the object is created. It cannot be
     /// foreseen, and the provider finds its objects by a tag.
     Cloud,
@@ -71,6 +73,8 @@ struct Shape {
     /// Every third provider call says it is not ready, and every fifth
     /// does its work and then fails as if the answer was lost.
     faults: bool,
+    /// Some providers cannot have two generations side by side.
+    delete_first: bool,
 }
 
 /// One object in the pretend cloud.
@@ -168,6 +172,11 @@ impl Sim {
                 let name = identity.physical_name();
                 world.durable.cloud.contains_key(&name).then_some(name)
             }
+            Naming::Fixed => world
+                .durable
+                .cloud
+                .contains_key(identity.id)
+                .then(|| identity.id.into()),
             Naming::Region => {
                 let name = regional_name(identity, region);
                 world.durable.cloud.contains_key(&name).then_some(name)
@@ -206,6 +215,7 @@ fn regional_name(identity: &Identity<'_>, region: u64) -> String {
 impl Provider for Sim {
     fn physical_key(&self, identity: Identity<'_>, props: &Sealed) -> Result<String> {
         Ok(match self.shape.naming {
+            Naming::Fixed => identity.id.to_owned(),
             Naming::Region => regional_name(&identity, number(props.get("region")).unwrap()),
             _ => identity.instance.to_owned(),
         })
@@ -238,7 +248,7 @@ impl Provider for Sim {
                 .any(|difference| difference.known && difference.path == "props.region");
             let effect = if replaced {
                 Effect::Replace {
-                    delete_first: false,
+                    delete_first: self.shape.delete_first,
                 }
             } else {
                 Effect::Update
@@ -249,6 +259,7 @@ impl Provider for Sim {
                 (_, prior) => {
                     let name = match (self.shape.naming, prior) {
                         (Naming::Engine, _) => Tree::from(request.identity.physical_name()),
+                        (Naming::Fixed, _) => Tree::from(request.identity.id),
                         (Naming::Region, _) => Tree::from(regional_name(
                             &request.identity,
                             number(request.inputs.props.get("region")).unwrap(),
@@ -303,6 +314,7 @@ impl Provider for Sim {
                     world.effect()?;
                     let key = match self.shape.naming {
                         Naming::Engine => request.identity.physical_name(),
+                        Naming::Fixed => request.identity.id.to_owned(),
                         Naming::Region => regional_name(&request.identity, desired.region),
                         Naming::Cloud => {
                             world.durable.keys += 1;
@@ -360,6 +372,10 @@ impl Provider for Sim {
 }
 
 impl StateStore for Sim {
+    fn address(&self) -> Result<String> {
+        Ok("simulation".into())
+    }
+
     fn lock<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
             self.world().alive()?;
@@ -432,7 +448,7 @@ impl Program for Labels {
         })
     }
 
-    fn secret<'a>(&'a self, _: &'a SecretRef) -> BoxFuture<'a, Result<Value>> {
+    fn secret<'a>(&'a self, _: &'a SecretRef) -> BoxFuture<'a, Result<spelter_core::Hidden>> {
         Box::pin(async { Err(Error::msg("the simulation has no secrets")) })
     }
 }
@@ -1077,6 +1093,7 @@ fn a_deploy_converges_from_every_crash_point_and_does_exactly_what_its_plan_said
             naming: Naming::Engine,
             forecast: Forecast::Exact,
             faults: false,
+            delete_first: false,
         },
         60,
     );
@@ -1093,6 +1110,7 @@ fn a_provider_that_foresees_nothing_gets_plans_that_say_so_and_still_hold() {
             naming: Naming::Engine,
             forecast: Forecast::Nothing,
             faults: false,
+            delete_first: false,
         },
         60,
     );
@@ -1108,6 +1126,7 @@ fn objects_the_cloud_names_are_found_and_deleted_without_their_attributes() {
             naming: Naming::Cloud,
             forecast: Forecast::Exact,
             faults: false,
+            delete_first: false,
         },
         60,
     );
@@ -1123,6 +1142,7 @@ fn returning_to_a_user_selected_name_never_deletes_the_restored_object() {
             naming: Naming::Region,
             forecast: Forecast::Exact,
             faults: false,
+            delete_first: false,
         },
         60,
     );
@@ -1136,6 +1156,7 @@ fn a_wrong_forecast_is_caught_before_the_deploy_does_more_than_its_plan_showed()
             naming: Naming::Engine,
             forecast: Forecast::Wrong,
             faults: false,
+            delete_first: false,
         },
         60,
     );
@@ -1154,9 +1175,100 @@ fn stalls_and_lost_answers_do_not_stop_a_deploy_from_converging() {
                 naming,
                 forecast: Forecast::Exact,
                 faults: true,
+                delete_first: false,
             },
             30,
         );
         assert_nothing_found(&explored);
     }
+}
+
+/// Stop at every state or cloud write and then load the original bytes into
+/// a fresh engine. No reapproval or replacement program is available.
+#[test]
+fn the_same_saved_plan_recovers_at_every_durable_boundary() {
+    use spelter_engine::SavedPlan;
+    let mut interruptions = 0;
+    for (naming, delete_first) in [
+        (Naming::Region, false),
+        (Naming::Region, true),
+        (Naming::Fixed, true),
+    ] {
+        let machine = Machine::new(
+            72,
+            Shape {
+                naming,
+                forecast: Forecast::Exact,
+                faults: false,
+                delete_first,
+            },
+        );
+        let app = |region, size| {
+            let mut things = vec![ThingSpec {
+                id: "Data".into(),
+                region,
+                size,
+                uses: Uses::Nothing,
+            }];
+            // Deleting first is only safe on a standalone object.
+            if !delete_first {
+                things.push(ThingSpec {
+                    id: "Api".into(),
+                    region: 1,
+                    size,
+                    uses: Uses::NameOf(0),
+                });
+            }
+            things
+        };
+        for (spec, lose_target) in [
+            (app(1, 1), false),
+            (app(1, 3), false),
+            (app(1, 3), true),
+            (app(2, 3), false),
+            (app(1, 2), false),
+            (vec![], false),
+        ] {
+            if lose_target {
+                let mut world = machine.sim.world();
+                let count = world.durable.cloud.len();
+                world.durable.cloud.retain(|_, o| o.owner != "Data");
+                assert_eq!(world.durable.cloud.len(), count - 1);
+            }
+            let durable = machine.snapshot();
+            let mut engine = machine.engine();
+            engine.options.force = true;
+            let (planned, review) = block_on(engine.save(&document(&spec))).unwrap();
+            if lose_target {
+                assert_eq!(planned.change("Data").unwrap().action, Action::Create);
+            }
+            let encoded = serde_json::to_value(&review).unwrap();
+            let apply = || {
+                let saved = SavedPlan::read(encoded.clone())?;
+                let mut next = machine.engine();
+                next.options.force = true;
+                let (_, receipt) = block_on(next.apply_saved(&saved, review.digest(), false))?;
+                saved.verify_receipt(&receipt)?;
+                Ok::<_, Error>(receipt)
+            };
+            machine.restore(&durable, None);
+            apply().unwrap();
+            let count = machine.sim.world().effects;
+            assert!(count > 0);
+            for stop in 0..count {
+                machine.restore(&durable, Some(stop));
+                assert!(apply().is_err());
+                assert!(machine.sim.world().dead);
+                machine.revive();
+                apply().unwrap_or_else(|e| {
+                    panic!("{naming:?}, delete first {delete_first}, stop {stop}/{count}, {spec:?}: {e}")
+                });
+                machine.check_converged(&spec).unwrap();
+                assert!(apply().unwrap().effects.is_empty());
+                interruptions += 1;
+            }
+        }
+    }
+    eprintln!("Verified {interruptions} interrupted, saved applies");
+    assert!(interruptions > 30);
 }

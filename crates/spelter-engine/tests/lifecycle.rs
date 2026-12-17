@@ -251,11 +251,17 @@ fn what_is_not_known_yet_is_shown_as_such_and_the_deploy_stays_within_the_plan()
                 plan.change("Base").unwrap().target.as_ref().unwrap()
             ),
             "    ~ region: \"eu\" → \"us\"",
+            &format!(
+                "    delete after deployment {}",
+                user.props[0].before.as_ref().unwrap()
+            ),
+            "    provider permissions unreported",
             "~ User (Test.Widget) if what it depends on changes",
             &format!(
                 "    ~ label: {} → <known after deploy>",
                 user.props[0].before.as_ref().unwrap()
             ),
+            "    permissions depend on unresolved inputs",
         ]
     );
     assert!(
@@ -583,7 +589,7 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
     let plan = world.plan(&app).unwrap();
     assert_eq!(
         plan.to_string(),
-        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n    target \"legacy-widget\"\n    + name: \"legacy-widget\"\n    + size: 9\n"
+        "Plan: 1 to adopt\n\n+ Legacy (Test.Widget) exists already\n    target \"legacy-widget\"\n    + name: \"legacy-widget\"\n    + size: 9\n    provider permissions unreported\n"
     );
     let deployment = world.deploy(&app).unwrap();
     assert_eq!(deployment.action("Legacy"), Some(Action::Adopt));
@@ -681,7 +687,7 @@ fn every_missing_secret_is_reported_before_anything_is_changed() {
     let error = world.deploy(&app).unwrap_err().to_string();
     assert_eq!(
         error,
-        "the secret FIRST is not set; export it or add it to .env\nthe secret SECOND is not set; export it or add it to .env"
+        "could not read secret FIRST\ncould not read secret SECOND"
     );
     assert!(world.cloud.names().is_empty());
     assert!(world.rows("unit").is_empty());
@@ -717,7 +723,7 @@ fn the_plan_reads_like_the_documentation() {
     assert_eq!(
         plan.to_string(),
         format!(
-            "Plan: 1 to create\n\n+ Main (Test.Widget)\n    target {target:?}\n    + size: 3\n"
+            "Plan: 1 to create\n\n+ Main (Test.Widget)\n    target {target:?}\n    + size: 3\n    provider permissions unreported\n"
         )
     );
     world.deploy(&app).unwrap();
@@ -761,7 +767,7 @@ fn the_plan_says_what_a_function_may_do_in_words() {
     assert_eq!(
         plan.to_string(),
         format!(
-            "Plan: 2 to create\n\n+ Notes (Test.Widget)\n    target {target:?}\n+ Api (Test.Func)\n    + may read Notes\n      {policy}\n    + is given token (Test.Secret)\n"
+            "Plan: 2 to create\n\n+ Notes (Test.Widget)\n    target {target:?}\n    provider permissions unreported\n+ Api (Test.Func)\n    provider permissions unreported\n    + secret \"TOKEN\" → /given/token/wiring\n    + may read Notes\n      {policy}\n    + is given token (Test.Secret)\n"
         )
     );
     let deployment = world.deploy(&first).unwrap();
@@ -791,7 +797,7 @@ fn the_plan_says_what_a_function_may_do_in_words() {
     assert_eq!(
         world.plan(&second).unwrap().to_string(),
         format!(
-            "Plan: 1 to update\n\n• Notes (Test.Widget)\n~ Api (Test.Func)\n    - may no longer read Notes\n      {read}\n    + may write Notes\n      {write}\n"
+            "Plan: 1 to update\n\n• Notes (Test.Widget)\n~ Api (Test.Func)\n    provider permissions unreported\n    - may no longer read Notes\n      {read}\n    + may write Notes\n      {write}\n"
         )
     );
     world.deploy(&second).unwrap();
@@ -1067,7 +1073,10 @@ fn protection_must_be_removed_in_a_separate_successful_deploy() {
     let world = World::new();
     let original = named("original");
     world.deploy(&original).unwrap();
-    assert!(world.plan(&protected("original")).unwrap().is_noop());
+    let enable = world.plan(&protected("original")).unwrap();
+    assert_eq!(enable.change("Data").unwrap().action, Action::Noop);
+    assert!(!enable.is_noop(), "changing protection needs review");
+    assert!(enable.to_string().contains("enable deletion protection"));
     world.deploy(&protected("original")).unwrap();
     world.cloud.clear_log();
 
@@ -1092,8 +1101,11 @@ fn protection_must_be_removed_in_a_separate_successful_deploy() {
     assert!(world.cloud.log().is_empty());
     assert_eq!(world.cloud.names(), ["original"]);
 
-    assert!(world.plan(&original).unwrap().is_noop());
+    let disable = world.plan(&original).unwrap();
+    assert!(!disable.is_noop());
+    assert!(disable.to_string().contains("disable deletion protection"));
     world.deploy(&original).unwrap();
+    assert!(world.plan(&original).unwrap().is_noop());
     world.deploy(&named("other")).unwrap();
     world.destroy("unit").unwrap();
     assert!(world.cloud.names().is_empty());
@@ -1166,6 +1178,37 @@ fn a_replacement_rechecks_a_name_taken_after_planning() {
 }
 
 #[test]
+fn permission_to_adopt_does_not_approve_an_undisclosed_transfer() {
+    for replacing in [false, true] {
+        let mut world = World::new();
+        world.options.adopt = true;
+        if replacing {
+            world.cloud.state().delete_first = true;
+            world.deploy(&named("original")).unwrap();
+        }
+        let before = world.row("Data");
+        let plan = world.plan(&named("target")).unwrap();
+        world.cloud.insert_foreign("target");
+        world.cloud.clear_log();
+        let err = block_on(world.engine().apply(plan, &ApprovePlanned)).unwrap_err();
+        assert!(err.to_string().contains("review the adoption"), "{err}");
+        assert!(world.cloud.log().is_empty());
+        assert_eq!(world.row("Data"), before);
+        let fresh = world.plan(&named("target")).unwrap();
+        let disclosed = fresh.change("Data").unwrap();
+        assert!(disclosed.adopting);
+        if replacing {
+            assert_eq!(disclosed.action, Action::Replace);
+            assert!(fresh.to_string().contains("adopting an existing target"));
+        } else {
+            assert_eq!(disclosed.action, Action::Adopt);
+        }
+        block_on(world.engine().apply(fresh, &ApprovePlanned)).unwrap();
+        assert_eq!(world.cloud.names(), ["target"]);
+    }
+}
+
+#[test]
 fn a_failed_attempt_does_not_claim_a_later_unowned_object() {
     let world = World::new();
     world.deploy(&named("original")).unwrap();
@@ -1232,6 +1275,8 @@ fn a_replacement_at_the_same_address_needs_delete_first_and_cannot_retain() {
         if delete_first {
             world.deploy(&changed).unwrap();
             assert_eq!(world.cloud.log(), ["delete Data", "create Data"]);
+            // Never hand the replacement attributes of the deleted object.
+            assert!(world.cloud.state().applied_with_attrs.is_empty());
             assert!(world.plan(&changed).unwrap().is_noop());
         } else {
             assert!(
@@ -1269,11 +1314,9 @@ fn the_resource_adoption_policy_wins_over_the_deploy_flag() {
             world.cloud.get("target").unwrap().owner.as_deref(),
             Some("test")
         );
-        // A probe that ran before the delete cannot supply the new object's attrs.
-        assert_eq!(
-            world.cloud.state().applied_with_attrs,
-            if delete_first { vec![] } else { vec!["Data"] }
-        );
+        // The adopted address is distinct from the object we delete.
+        // Its attributes are required to verify the transfer at apply.
+        assert_eq!(world.cloud.state().applied_with_attrs, ["Data"]);
     }
 }
 
@@ -1331,4 +1374,110 @@ fn protection_also_covers_an_update_that_has_not_finished() {
     world.deploy(&named("original")).unwrap();
     world.destroy("unit").unwrap();
     assert!(world.cloud.names().is_empty());
+}
+
+#[test]
+fn an_in_memory_plan_rechecks_all_credential_fingerprints_before_any_write() {
+    for output_only in [false, true] {
+        let world = World::new();
+        let credential = json!({"$secret":"TOKEN"});
+        let app = if output_only {
+            document_with(
+                json!([widget("First", json!({}))]),
+                json!({"value":credential}),
+            )
+        } else {
+            document(json!([
+                widget("First", json!({})),
+                widget(
+                    "Last",
+                    json!({"token":credential, "label":reference("First","name")})
+                )
+            ]))
+        };
+        world.secret("TOKEN", "before-review");
+        let plan = world.plan(&app).unwrap();
+        world.secret("TOKEN", "after-review");
+        let result = block_on(world.engine().apply(plan, &ApproveAll));
+        let Err(error) = result else {
+            panic!("approved stale credential material")
+        };
+        assert_eq!(error.kind(), ErrorKind::Conflict);
+        let message = error.to_string();
+        assert!(message.contains("TOKEN"));
+        assert!(!message.contains("before-review") && !message.contains("after-review"));
+        assert!(world.cloud.log().is_empty());
+        assert!(world.rows("unit").is_empty());
+        world.deploy(&app).unwrap();
+    }
+}
+
+#[test]
+fn plans_distinguish_retention_from_both_orders_of_destructive_replacement() {
+    for (retain, delete_first, action, phrase) in [
+        (
+            false,
+            true,
+            "before_replacement",
+            "delete before replacement",
+        ),
+        (false, false, "after_deployment", "delete after deployment"),
+        (true, false, "retain", "retain"),
+    ] {
+        let world = World::new();
+        world.cloud.state().delete_first = delete_first;
+        world.deploy(&named("previous")).unwrap();
+        let mut updated = named("next");
+        updated["resources"][0]["retain"] = json!(retain);
+        let plan = world.plan(&updated).unwrap();
+        let changes = serde_json::to_value(&plan).unwrap();
+        let removal = &changes["changes"][0]["removals"][0];
+        let display = plan.to_string();
+        assert!(
+            display.contains(&format!("{phrase} \"previous\"")),
+            "{display}"
+        );
+        assert_eq!(removal["disposition"], action);
+        assert_eq!(removal["target"], "previous");
+        let (_, saved) = block_on(world.engine().save(&Document::read(&updated).unwrap())).unwrap();
+        let deleted: Vec<_> = saved
+            .effects()
+            .into_iter()
+            .filter(|e| e.action == Action::Delete)
+            .collect();
+        assert_eq!(deleted.len(), usize::from(!retain));
+        if let Some(old) = deleted.first() {
+            assert_eq!(old.target, "previous");
+            assert_eq!(old.delete_first, delete_first);
+            assert_eq!(removal["instance"], old.instance);
+        }
+    }
+}
+
+#[test]
+fn a_late_decision_cannot_silently_move_deletion_ahead_of_replacement() {
+    let world = World::new();
+    world.cloud.state().foresees_nothing = true;
+    let app = |region: &str| {
+        document(json!([
+            widget("Base", json!({"region": region})),
+            widget(
+                "User",
+                json!({"region": region, "label":reference("Base", "name")})
+            ),
+        ]))
+    };
+    world.deploy(&app("eu")).unwrap();
+    let before = world.row("User").unwrap();
+    let plan = world.plan(&app("us")).unwrap();
+    assert_eq!(plan.change("User").unwrap().action, Action::Replace);
+    assert!(!plan.to_string().contains("delete before replacement"));
+    world.cloud.clear_log();
+    world.cloud.state().delete_first = true;
+    let error = block_on(world.engine().apply(plan, &ApprovePlanned))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("delete before replacement"), "{error}");
+    assert_eq!(world.row("User").unwrap(), before);
+    assert!(!world.cloud.log().iter().any(|entry| entry == "delete User"));
 }

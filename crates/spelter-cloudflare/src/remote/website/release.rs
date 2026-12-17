@@ -59,10 +59,14 @@ impl Release {
         if let Some(assets) = &package.assets {
             copy(assets, &temp.path().join("assets"))?;
         }
+        let mut site = site.clone();
+        if stage == "prod" {
+            site.preview_stages = None;
+        }
         let manifest = Manifest {
             format: 2,
             stage: stage.to_owned(),
-            site: site.clone(),
+            site,
             modules: package.modules.digest.clone(),
             assets: package.assets.as_ref().map(|a| a.digest.clone()),
         };
@@ -87,16 +91,18 @@ impl Release {
         if manifest.format != 2
             || manifest.stage != "prod"
             || site.stack != stack
-            || site.domain != domain
+            || site.domain.as_deref() != Some(domain)
         {
             return Err(Error::invalid(
                 "release does not match the production target",
             ));
         }
-        if site
-            .bindings
-            .values()
-            .any(|b| !matches!(b, Binding::PlainText { .. }))
+        if site.logs.is_some()
+            || site.preview_stages.is_some()
+            || site
+                .bindings
+                .values()
+                .any(|b| !matches!(b, Binding::PlainText { .. }))
         {
             return Err(Error::invalid(
                 "resource access needs a separate reviewed deployment",
@@ -169,13 +175,19 @@ impl Release {
             assets: self.package.assets.clone(),
             cpu_ms: self.site.cpu_ms,
             subrequests: self.site.subrequests,
+            logs: None,
+            workers_dev_subdomain: None,
             vars,
             resources,
         };
         let policy = UpdateSite {
             account: account.into(),
             stack: self.site.stack.clone(),
-            domain: self.site.domain.clone(),
+            domain: self
+                .site
+                .domain
+                .clone()
+                .ok_or_else(|| Error::invalid("publication requires a production domain"))?,
             release: self.evidence,
             digest: expected.digest(),
             permit: Default::default(),

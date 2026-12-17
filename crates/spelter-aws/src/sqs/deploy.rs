@@ -12,18 +12,47 @@ use super::{
 use crate::aws::{describe, is_missing};
 
 fn tags(id: Identity<'_>) -> HashMap<String, String> {
-    [
-        ("spelter:stack", id.stack),
-        ("spelter:stage", id.stage),
-        ("spelter:id", id.id),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .collect()
+    crate::ownership::tags(id).collect()
 }
 
-fn owned(id: Identity<'_>, actual: Option<&HashMap<String, String>>) -> bool {
-    actual.is_some_and(|actual| tags(id).iter().all(|(k, v)| actual.get(k) == Some(v)))
+async fn owns_queue(
+    client: &aws_sdk_sqs::Client,
+    url: &str,
+    id: Identity<'_>,
+    recorded: bool,
+) -> Result<bool> {
+    let resp = client
+        .list_queue_tags()
+        .queue_url(url)
+        .send()
+        .await
+        .map_err(|e| describe(&e))?;
+    Ok(crate::ownership::owns(id, recorded, |key| {
+        resp.tags()?.get(key).map(String::as_str)
+    }))
+}
+
+async fn owns_mapping(
+    client: &aws_sdk_lambda::Client,
+    current: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
+    id: Identity<'_>,
+    known: Option<&SubscriptionAttrs>,
+) -> Result<bool> {
+    if known.is_some_and(|old| Some(old.uuid.as_str()) != current.uuid()) {
+        return Ok(false);
+    }
+    let Some(arn) = current.event_source_mapping_arn() else {
+        return Ok(known.is_some());
+    };
+    let resp = client
+        .list_tags()
+        .resource(arn)
+        .send()
+        .await
+        .map_err(|e| describe(&e))?;
+    Ok(crate::ownership::owns(id, known.is_some(), |key| {
+        resp.tags()?.get(key).map(String::as_str)
+    }))
 }
 
 fn name(id: Identity<'_>, props: &QueueProps) -> String {
@@ -67,6 +96,14 @@ async fn attributes(client: &aws_sdk_sqs::Client, name: String, url: String) -> 
 }
 
 impl Provider<Queue> for Aws {
+    fn describe(&self, _: &spelter::Inspection<'_>) -> spelter::Description {
+        spelter::Description::bindings_only()
+    }
+
+    async fn destination(&self) -> spelter::Result<Option<String>> {
+        self.destination_id().await
+    }
+
     async fn list(&self) -> Result<Vec<QueueAttrs>> {
         let client = aws_sdk_sqs::Client::new(self.config().await);
         let mut pages = client
@@ -110,7 +147,41 @@ impl Provider<Queue> for Aws {
             {
                 return Err(Error::invalid("invalid standard queue name"));
             }
-            forecast = forecast.know(|q| &q.name, &name);
+            // IAM policies and Lambda event sources need the ARN before the
+            // queue exists. The sender also needs its URL. Keep the actual
+            // URL when refreshing a queue with a non-standard endpoint.
+            let aws = self.identity().await?;
+            let arn = format!(
+                "arn:{}:sqs:{}:{}:{name}",
+                aws.partition, aws.region, aws.account_id
+            );
+            forecast = forecast.know(|q| &q.name, &name).know(|q| &q.arn, &arn);
+            if let Some(prior) = request.prior.filter(|prior| prior.attrs.arn == arn) {
+                forecast = forecast.know(|q| &q.url, &prior.attrs.url);
+            } else {
+                let origin = match self.config().await.endpoint_url() {
+                    Some(url) => {
+                        let uri = url.parse::<axum::http::Uri>()?;
+                        if !matches!(uri.scheme_str(), Some("https" | "http"))
+                            || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+                            || uri.query().is_some()
+                        {
+                            return Err(Error::invalid("SQS endpoint must be a public origin"));
+                        }
+                        url.trim_end_matches('/').to_owned()
+                    }
+                    None => {
+                        let domain = if aws.partition == "aws-cn" {
+                            "amazonaws.com.cn"
+                        } else {
+                            "amazonaws.com"
+                        };
+                        format!("https://sqs.{}.{domain}", aws.region)
+                    }
+                };
+                let url = format!("{origin}/{}/{name}", aws.account_id);
+                forecast = forecast.know(|q| &q.url, &url);
+            }
         }
         Ok(forecast)
     }
@@ -121,14 +192,9 @@ impl Provider<Queue> for Aws {
         let Some(url) = url(&client, &name).await? else {
             return Ok(None);
         };
-        let current = client
-            .list_queue_tags()
-            .queue_url(&url)
-            .send()
-            .await
-            .map_err(|e| describe(&e))?;
+        let ours = owns_queue(&client, &url, request.identity, request.attrs.is_some()).await?;
         let attrs = attributes(&client, name, url).await?;
-        Ok(Some(if owned(request.identity, current.tags()) {
+        Ok(Some(if ours {
             Found::Owned(attrs)
         } else {
             Found::Unowned(attrs)
@@ -140,6 +206,9 @@ impl Provider<Queue> for Aws {
         let name = name(request.identity, request.props);
         let timeout = request.props.visibility_timeout.unwrap_or(30);
         let url = match url(&client, &name).await? {
+            None if request.prior.is_some() => {
+                return Err(Error::conflict("the queue disappeared during update"));
+            }
             None => client
                 .create_queue()
                 .queue_name(&name)
@@ -151,6 +220,11 @@ impl Provider<Queue> for Aws {
                 .queue_url
                 .ok_or_else(|| Error::not_ready("waiting for SQS queue URL"))?,
             Some(url) => {
+                if !request.adopting
+                    && !owns_queue(&client, &url, request.identity, request.attrs.is_some()).await?
+                {
+                    return Err(Error::conflict("the queue changed ownership"));
+                }
                 client
                     .tag_queue()
                     .queue_url(&url)
@@ -174,6 +248,12 @@ impl Provider<Queue> for Aws {
                 url
             }
         };
+        // CreateQueue may return an existing queue for matching attributes.
+        if !owns_queue(&client, &url, request.identity, false).await? {
+            return Err(Error::conflict(
+                "SQS returned a queue without the expected ownership tags",
+            ));
+        }
         let mut result = attributes(&client, name, url).await?;
         result.visibility_timeout = timeout;
         Ok(result)
@@ -182,6 +262,9 @@ impl Provider<Queue> for Aws {
     async fn delete(&self, request: Delete<'_, Queue>) -> Result<()> {
         let client = aws_sdk_sqs::Client::new(self.config().await);
         if let Some(url) = url(&client, &name(request.identity, request.props)).await? {
+            if !owns_queue(&client, &url, request.identity, request.attrs.is_some()).await? {
+                return Err(Error::conflict("the queue changed ownership"));
+            }
             client
                 .delete_queue()
                 .queue_url(url)
@@ -239,6 +322,18 @@ fn subscription_attrs(
 }
 
 impl Provider<Subscription> for Aws {
+    fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+        spelter::Description {
+            access: Some(serde_json::json!({
+                "source":r.props["queue_arn"],"function":r.props["function_arn"],
+            })),
+            ..Default::default()
+        }
+    }
+    async fn destination(&self) -> spelter::Result<Option<String>> {
+        self.destination_id().await
+    }
+
     async fn list(&self) -> Result<Vec<SubscriptionAttrs>> {
         let client = aws_sdk_lambda::Client::new(self.config().await);
         let mut pages = client.list_event_source_mappings().into_paginator().send();
@@ -280,17 +375,7 @@ impl Provider<Subscription> for Aws {
             return Ok(None);
         };
         let attrs = subscription_attrs(&m)?;
-        let ours = if let Some(arn) = m.event_source_mapping_arn() {
-            let result = client
-                .list_tags()
-                .resource(arn)
-                .send()
-                .await
-                .map_err(|e| describe(&e))?;
-            owned(request.identity, result.tags())
-        } else {
-            request.attrs.is_some_and(|a| a.uuid == attrs.uuid)
-        };
+        let ours = owns_mapping(&client, &m, request.identity, request.attrs).await?;
         Ok(Some(if ours {
             Found::Owned(attrs)
         } else {
@@ -310,6 +395,15 @@ impl Provider<Subscription> for Aws {
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?
                 .to_owned();
+            if request.adopting {
+                if request.attrs.is_none_or(|old| old.uuid != uuid) {
+                    return Err(Error::conflict(
+                        "the queue subscription changed before adoption",
+                    ));
+                }
+            } else if !owns_mapping(&client, &existing, request.identity, request.attrs).await? {
+                return Err(Error::conflict("the queue subscription changed ownership"));
+            }
             if let Some(arn) = existing.event_source_mapping_arn() {
                 client
                     .tag_resource()
@@ -330,6 +424,11 @@ impl Provider<Subscription> for Aws {
                 .map_err(|e| describe(&e))?;
             uuid
         } else {
+            if request.prior.is_some() {
+                return Err(Error::conflict(
+                    "the queue subscription disappeared during update",
+                ));
+            }
             client
                 .create_event_source_mapping()
                 .event_source_arn(&props.queue_arn)
@@ -359,6 +458,9 @@ impl Provider<Subscription> for Aws {
             let uuid = existing
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?;
+            if !owns_mapping(&client, &existing, request.identity, request.attrs).await? {
+                return Err(Error::conflict("the queue subscription changed ownership"));
+            }
             if existing.state() == Some("Deleting") {
                 return Err(Error::not_ready("waiting for Lambda to detach the queue"));
             }

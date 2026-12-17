@@ -15,14 +15,61 @@ use futures::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
-use spelter_core::{Data, Error, Ref, Result, SECRET_MARKER, Tree};
+use spelter_core::{Data, Error, Hidden, Ref, Result, SECRET_MARKER, Tree};
 
 /// A function the program keeps. The engine asks for its result once the
 /// arguments are known.
 pub(crate) type Function = dyn Fn(Vec<Data>) -> BoxFuture<'static, Result<Data>> + Send + Sync;
 
-/// Reads a named secret from the environment of whoever deploys.
-pub(crate) type SecretReader = fn() -> Result<Secret<String>>;
+/// A build or other computation that independently declared resources share.
+///
+/// Include every input that selects the work in the equality comparison.
+/// Equal requests of the same type share a result within one stack evaluation.
+/// Later evaluations start fresh, even in the same process. For a closure
+/// that you can pass directly to each consumer, use [`Output::compute`].
+pub trait Computation: Eq + Send + Sync + 'static {
+    /// The public value to use in resource inputs.
+    type Output: Serialize;
+
+    /// Run once on demand. Graph inspection alone never calls this.
+    fn run(&self) -> impl Future<Output = Result<Self::Output>> + Send;
+}
+
+pub(crate) trait Shared: std::any::Any + Send + Sync {
+    fn same(&self, other: &dyn Shared) -> bool;
+    fn evaluate(&self) -> BoxFuture<'_, Result<Data>>;
+}
+
+impl<C: Computation> Shared for C {
+    fn same(&self, other: &dyn Shared) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<C>() == Some(self)
+    }
+
+    fn evaluate(&self) -> BoxFuture<'_, Result<Data>> {
+        Box::pin(async move { Ok(Tree::from(serde_json::to_value(self.run().await?)?)) })
+    }
+}
+
+/// Keep type identity as well as a callback. Comparing function addresses
+/// would conflate implementations merged by the linker.
+#[derive(Clone, Copy)]
+pub(crate) struct SecretReader {
+    pub name: &'static str,
+    pub source: std::any::TypeId,
+    pub read: fn() -> Result<Secret<String>>,
+    pub help: Option<&'static str>,
+}
+
+impl SecretReader {
+    pub fn of<S: crate::SecretSource>() -> Self {
+        Self {
+            name: S::NAME,
+            source: std::any::TypeId::of::<S>(),
+            read: S::read,
+            help: S::HELP,
+        }
+    }
+}
 
 /// A place in a value that is filled in later.
 #[derive(Clone)]
@@ -34,10 +81,12 @@ pub(crate) enum Later {
     Concat(Vec<Pending>),
     /// A function of the program applied to arguments.
     Call(Arc<Function>, Vec<Pending>),
+    /// A zero-argument request with typed equality.
+    Shared(Arc<dyn Shared>),
     /// A secret read under this name when the stack is deployed.
-    Named(&'static str, SecretReader),
+    Named(SecretReader),
     /// A secret the program holds.
-    Held(Arc<Json>),
+    Held(Arc<Hidden>),
     /// A value that could not be built. Declaring it reports why.
     Failed(String),
 }
@@ -152,7 +201,6 @@ impl<T> Output<T> {
     /// A value the program works out while the stack is planned, such as
     /// the hash of something it builds. The function runs at most once per
     /// plan and once per deploy, and must give the same result each time.
-    #[doc(hidden)]
     pub fn compute<F, Fut>(function: F) -> Output<T>
     where
         T: Serialize,
@@ -164,6 +212,12 @@ impl<T> Output<T> {
             Box::pin(async move { Ok(Tree::from(serde_json::to_value(future.await?)?)) })
         });
         Output::from_pending(Arc::new(Tree::Leaf(Later::Call(call, Vec::new()))))
+    }
+
+    /// Share a typed request across resources, for example when several
+    /// functions need the same executable. See [`Computation`].
+    pub fn shared(request: impl Computation<Output = T>) -> Self {
+        Self::from_pending(Arc::new(Tree::Leaf(Later::Shared(Arc::new(request)))))
     }
 
     /// Pair this output with another one.
@@ -287,6 +341,35 @@ impl<T> Input<T> {
         ))
     }
 
+    /// Insert an output into an existing field of a serialized input. The
+    /// path uses field names and decimal array indices. Missing paths fail
+    /// during declaration. The provider still sees a typed `T` after resolution.
+    ///
+    /// Provider adapters can preserve a structured manifest for inspection
+    /// while leaving its few computed fields (such as an image digest) open.
+    pub fn with_output<U>(mut self, path: &[&str], value: &Output<U>) -> Result<Self> {
+        if path.is_empty() {
+            return Err(Error::invalid("expected a field path within the input"));
+        }
+        let mut slot = &mut self.pending;
+        for &key in path {
+            slot = match slot {
+                Tree::Map(fields) => fields.get_mut(key),
+                Tree::List(values) => key.parse::<usize>().ok().and_then(|i| values.get_mut(i)),
+                _ => None,
+            }
+            .ok_or_else(|| Error::invalid(format!("missing input field at {}", path.join("."))))?;
+        }
+        if slot.as_plain().is_none() {
+            return Err(Error::invalid(format!(
+                "cannot replace an existing dependency at {}",
+                path.join(".")
+            )));
+        }
+        *slot = (*value.pending).clone();
+        Ok(self)
+    }
+
     /// Forget the type and treat the value as JSON.
     pub fn erase(self) -> Input<Json> {
         Input::from_pending(self.pending)
@@ -346,13 +429,23 @@ impl From<&String> for Input<String> {
     }
 }
 
+// A custom serializer can put the rejected value in its diagnostic.
+// Always cross into the engine with a marked value or a public error.
+impl<T: Serialize> TryFrom<Secret<T>> for Hidden {
+    type Error = Error;
+
+    fn try_from(secret: Secret<T>) -> Result<Self> {
+        serde_json::to_value(secret.into_exposed())
+            .map(Hidden::new)
+            .map_err(|_| Error::invalid("a secret could not be serialized"))
+    }
+}
+
 impl<T: Serialize> From<Secret<T>> for Input<Secret<T>> {
     fn from(secret: Secret<T>) -> Self {
-        Input::from_pending(match serde_json::to_value(&secret.0) {
-            Ok(json) => Tree::Leaf(Later::Held(Arc::new(json))),
-            Err(error) => Tree::Leaf(Later::Failed(format!(
-                "a secret could not be serialized: {error}"
-            ))),
+        Input::from_pending(match Hidden::try_from(secret) {
+            Ok(value) => Tree::Leaf(Later::Held(Arc::new(value))),
+            Err(error) => Tree::Leaf(Later::Failed(error.to_string())),
         })
     }
 }
@@ -367,7 +460,7 @@ impl Input<Secret<String>> {
     /// The secret the type `S` names. Its value is read when the stack is
     /// deployed, never when it is declared.
     pub fn named<S: crate::SecretSource>() -> Self {
-        Input::from_pending(Tree::Leaf(Later::Named(S::NAME, S::read)))
+        Input::from_pending(Tree::Leaf(Later::Named(SecretReader::of::<S>())))
     }
 }
 
@@ -436,7 +529,11 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Secret<T> {
                 self,
                 deserializer: D,
             ) -> Result<Secret<T>, D::Error> {
-                T::deserialize(deserializer).map(Secret)
+                // Serde diagnostics can contain the rejected value verbatim.
+                // Keep the surrounding public field path, never the cause.
+                T::deserialize(deserializer)
+                    .map(Secret)
+                    .map_err(|_| serde::de::Error::custom("secret has an unexpected type"))
             }
         }
 
@@ -575,6 +672,44 @@ mod tests {
         let hidden: Data = Tree::Leaf(spelter_core::Hidden::new(json!("hunter2")));
         let from_hidden: Secret<String> = hidden.into_typed().unwrap();
         assert_eq!(from_hidden.expose(), "hunter2");
+    }
+
+    #[test]
+    fn failed_secret_conversions_never_include_serde_diagnostics() {
+        struct Broken;
+        impl Serialize for Broken {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("synthetic-serialization-canary"))
+            }
+        }
+        let input = Input::<Secret<Broken>>::from(Secret::new(Broken));
+        let Tree::Leaf(Later::Failed(message)) = input.pending else {
+            panic!("accepted invalid secret material");
+        };
+        assert_eq!(message, "a secret could not be serialized");
+
+        let bad = "synthetic-deserialization-canary";
+        let error = serde_json::from_value::<Secret<u32>>(json!(bad)).unwrap_err();
+        assert!(!format!("{error} {error:?}").contains(bad));
+    }
+
+    #[test]
+    fn nested_wiring_requires_a_plain_existing_slot() -> Result<()> {
+        let image: Output<String> = Output::<Json>::reference("Build").field("image");
+        let blank = || Input::<Json>::from(json!({"containers":[{"image":"", "name":"api"}]}));
+        for invalid in [
+            &[][..],
+            &["missing"],
+            &["containers", "1"],
+            &["containers", "no"],
+        ] {
+            assert!(blank().with_output(invalid, &image).is_err());
+        }
+        let path = &["containers", "0", "image"];
+        let wired = || blank().with_output(path, &image);
+        assert!(wired()?.with_output(path, &image).is_err());
+        assert!(wired()?.with_output(&["containers"], &image).is_err());
+        Ok(())
     }
 
     #[test]

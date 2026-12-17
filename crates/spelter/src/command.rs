@@ -2,6 +2,8 @@
 //! Input paths are relative to the command's working directory.
 
 use crate::{Output, Scope};
+#[cfg(not(spelter_function))]
+use ring::digest::{self, Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -37,6 +39,26 @@ impl Artifact {
         })
     }
 
+    /// Read and authenticate the same bytes. Opening the path a second time
+    /// after a digest check would allow a concurrent build to change them.
+    pub fn read_file(&self) -> crate::Result<Vec<u8>> {
+        if !self.path.is_file() {
+            return Err(crate::Error::invalid(format!(
+                "expected an artifact file at {}",
+                self.path.display()
+            )));
+        }
+        let mut contents = Vec::new();
+        let actual = hash_tree(&self.path, |_, bytes| contents.extend_from_slice(bytes))?;
+        if actual != self.digest {
+            return Err(crate::Error::conflict(format!(
+                "artifact changed since it was pinned at {}",
+                self.path.display()
+            )));
+        }
+        Ok(contents)
+    }
+
     /// Read a directory as relative paths and bytes. Only release the bytes
     /// that actually passed the digest check, even if a build runs concurrently.
     pub fn read_dir(&self) -> crate::Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
@@ -63,11 +85,7 @@ impl Artifact {
 
     /// SHA-256 of a byte sequence, for providers that compare file contents.
     pub fn content_digest(bytes: impl AsRef<[u8]>) -> String {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        hex(digest::digest(&SHA256, bytes.as_ref()))
     }
 
     /// The digest on disk, or None if the output has been removed.
@@ -180,7 +198,6 @@ impl Command {
 
     #[cfg(not(spelter_function))]
     fn workspace_digest(&self) -> crate::Result<String> {
-        use sha2::{Digest, Sha256};
         let root = self.cwd.canonicalize()?;
         let output = self.output.as_ref().map(|p| root.join(p));
         let state =
@@ -207,16 +224,16 @@ impl Command {
             }
         }
         files.sort();
-        let mut hash = Sha256::new();
+        let mut hash = Context::new(&SHA256);
         for file in files {
             let name = file
                 .strip_prefix(&root)
                 .expect("file inside working directory")
                 .as_os_str()
                 .as_encoded_bytes();
-            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(&(name.len() as u64).to_le_bytes());
             hash.update(name);
-            hash.update(digest(&file)?);
+            hash.update(digest(&file)?.as_bytes());
         }
         const LOCKS: &[&str] = &[
             "Cargo.lock",
@@ -235,9 +252,9 @@ impl Command {
             .find(|path| path.is_file())
         {
             hash.update(b"lockfile");
-            hash.update(digest(&lock)?);
+            hash.update(digest(&lock)?.as_bytes());
         }
-        Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        Ok(hex(hash.finish()))
     }
 
     #[cfg(not(spelter_function))]
@@ -274,11 +291,10 @@ fn hash_tree(
     path: &std::path::Path,
     mut capture: impl FnMut(&std::path::Path, &[u8]),
 ) -> crate::Result<String> {
-    use sha2::{Digest, Sha256};
     use std::{fs, io::Read, path::Path};
     fn walk(
         path: &Path,
-        hasher: &mut Sha256,
+        hasher: &mut Context,
         capture: &mut impl FnMut(&Path, &[u8]),
     ) -> crate::Result<()> {
         let meta = fs::symlink_metadata(path)
@@ -291,14 +307,14 @@ fn hash_tree(
             names.sort();
             for name in names {
                 let bytes = name.as_encoded_bytes();
-                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
                 hasher.update(bytes);
                 walk(&path.join(name), hasher, capture)?;
             }
-            hasher.update(0u64.to_le_bytes());
+            hasher.update(&0u64.to_le_bytes());
         } else if meta.is_file() {
             hasher.update(b"f");
-            hasher.update(meta.len().to_le_bytes());
+            hasher.update(&meta.len().to_le_bytes());
             let mut file = fs::File::open(path)?;
             let mut buffer = [0; 8192];
             capture(path, &[]);
@@ -318,11 +334,12 @@ fn hash_tree(
         }
         Ok(())
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     walk(path, &mut hasher, &mut capture)?;
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(hex(hasher.finish()))
+}
+
+#[cfg(not(spelter_function))]
+fn hex(digest: digest::Digest) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }

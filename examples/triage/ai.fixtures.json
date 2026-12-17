@@ -1,0 +1,103 @@
+{
+  "calls": [
+    {
+      "model": "@cf/cloudflare/clef-flash",
+      "input": {
+        "model": "clef-flash",
+        "state": "I need a receipt",
+        "questions": {
+          "result": {
+            "type": "choice",
+            "instructions": "Where should we send this support request?",
+            "criteria": {
+              "billing": "Payments and receipts",
+              "bug": "Something broke",
+              "question": "General help"
+            }
+          }
+        }
+      },
+      "output": {
+        "model": "clef-flash",
+        "answers": {
+          "result": {
+            "type": "choice",
+            "choice": "billing",
+            "confidence": 0.9,
+            "probabilities": {
+              "billing": 0.9,
+              "bug": 0.05,
+              "question": 0.05
+            }
+          }
+        }
+      }
+    },
+    {
+      "model": "@cf/cloudflare/clef-flash",
+      "input": {
+        "model": "clef-flash",
+        "state": "The app crashed",
+        "questions": {
+          "result": {
+            "type": "choice",
+            "instructions": "Where should we send this support request?",
+            "criteria": {
+              "billing": "Payments and receipts",
+              "bug": "Something broke",
+              "question": "General help"
+            }
+          }
+        }
+      },
+      "output": {
+        "model": "clef-flash",
+        "answers": {
+          "result": {
+            "type": "choice",
+            "choice": "bug",
+            "confidence": 0.9,
+            "probabilities": {
+              "billing": 0.05,
+              "bug": 0.9,
+              "question": 0.05
+            }
+          }
+        }
+      }
+    },
+    {
+      "model": "@cf/cloudflare/clef-flash",
+      "input": {
+        "model": "clef-flash",
+        "state": "How do I get started?",
+        "questions": {
+          "result": {
+            "type": "choice",
+            "instructions": "Where should we send this support request?",
+            "criteria": {
+              "billing": "Payments and receipts",
+              "bug": "Something broke",
+              "question": "General help"
+            }
+          }
+        }
+      },
+      "output": {
+        "model": "clef-flash",
+        "answers": {
+          "result": {
+            "type": "choice",
+            "choice": "question",
+            "confidence": 0.9,
+            "probabilities": {
+              "billing": 0.05,
+              "bug": 0.05,
+              "question": 0.9
+            }
+          }
+        }
+      }
+    }
+  ]
+}

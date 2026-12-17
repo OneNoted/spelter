@@ -1,0 +1,241 @@
+//! Optional generation for disposable installs. The general workload API
+//! needs only Secret references. No provider path reads a Secret body.
+use std::collections::{BTreeMap, BTreeSet};
+
+use k8s_openapi::api::core::v1::Secret;
+use kube::{
+    Api, ResourceExt as _,
+    api::{DeleteParams, ObjectMeta, PostParams, Preconditions},
+};
+use spelter::{
+    Apply, Delete, Error, Forecast, Found, Handle, Identity, Observe, Planning, Provider,
+    ResourceExt, Result, bail,
+};
+
+use crate::{Kubernetes, Namespace, object::OWNER};
+
+#[spelter::resource("Kubernetes.RandomSecret", attrs = RandomSecretAttrs, provider = Kubernetes)]
+pub struct RandomSecret {
+    #[prop(required, immutable)]
+    pub namespace: String,
+    #[prop(required, immutable)]
+    pub name: String,
+    pub keys: Vec<String>,
+    pub after: Vec<String>,
+}
+
+#[spelter::attrs]
+pub struct RandomSecretAttrs {
+    pub name: String,
+    pub uid: String,
+}
+
+fn validate<'a>(ns: &str, name: &str, keys: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    if !crate::object::dns_label(ns)
+        || name.len() > 253
+        || !name.split('.').all(crate::object::dns_label)
+    {
+        bail!("invalid namespace or Secret name");
+    }
+    let mut seen = BTreeSet::new();
+    for key in keys {
+        if !crate::object::valid_data_key(key) || !seen.insert(key) {
+            bail!("invalid or duplicate Kubernetes Secret key name");
+        }
+    }
+    if seen.is_empty() {
+        bail!("provide one or more Kubernetes Secret keys");
+    }
+    Ok(())
+}
+
+impl Namespace {
+    /// Generate immutable 256-bit credentials on first creation. Values
+    /// are never outputs. To rotate, declare a new name and switch consumers.
+    #[track_caller]
+    pub fn random_secret(&self, name: &str, keys: &[&str]) -> Result<Handle<RandomSecret>> {
+        validate(&self.name, name, keys.iter().copied())?;
+        let keys = keys.iter().copied().collect::<BTreeSet<_>>();
+        let resource = RandomSecret::new(name, &self.name, name)
+            .keys(keys.iter().copied())
+            .after(self.parent.iter().map(|p| &p.name))
+            .adopt_if(false);
+        let handle = self.cx.add(resource);
+        self.catalog.lock().unwrap().secrets.insert(
+            name.into(),
+            crate::namespace::Keys {
+                handle: handle.clone(),
+                keys: keys.into_iter().map(str::to_string).collect(),
+                digest: None,
+            },
+        );
+        Ok(handle)
+    }
+}
+
+impl Kubernetes {
+    async fn secret_api(&self, props: &RandomSecretProps) -> Result<Api<Secret>> {
+        validate(
+            &props.namespace,
+            &props.name,
+            props.keys.iter().map(String::as_str),
+        )?;
+        Ok(Api::namespaced(
+            self.session().await?.client.clone(),
+            &props.namespace,
+        ))
+    }
+}
+
+impl Provider<RandomSecret> for Kubernetes {
+    fn describe(&self, request: &spelter::Inspection<'_>) -> spelter::Description {
+        spelter::Description {
+            access: Some(serde_json::json!({"generateKeys":request.props["keys"]})),
+            ..Default::default()
+        }
+    }
+
+    fn observation(&self) -> spelter::Observation {
+        spelter::Observation::Always
+    }
+
+    fn recreate_missing(&self) -> bool {
+        false
+    }
+
+    async fn destination(&self) -> Result<Option<String>> {
+        Ok(Some(self.session().await?.destination.clone()))
+    }
+    fn physical_key(&self, _: Identity<'_>, props: &RandomSecretProps) -> Result<String> {
+        validate(
+            &props.namespace,
+            &props.name,
+            props.keys.iter().map(String::as_str),
+        )?;
+        Ok(format!("core/Secret/{}/{}", props.namespace, props.name))
+    }
+    async fn plan(&self, req: Planning<'_, RandomSecret>) -> Result<Forecast<RandomSecret>> {
+        let Some(props) = req.props else {
+            return Ok(req.forecast());
+        };
+        if let Some(prior) = req.prior
+            && prior.props.name == props.name
+            && prior.props.keys != props.keys
+        {
+            bail!("generated secrets are immutable. Use a new name and switch consumers");
+        }
+        Ok(req.forecast().know(|out| &out.name, &props.name))
+    }
+
+    async fn observe(
+        &self,
+        req: Observe<'_, RandomSecret>,
+    ) -> Result<Option<Found<RandomSecretAttrs>>> {
+        let Some(meta) = self
+            .secret_api(req.props)
+            .await?
+            .get_metadata_opt(&req.props.name)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let uid = meta
+            .uid()
+            .ok_or_else(|| Error::invalid("missing Secret UID"))?;
+        let owned = meta
+            .annotations()
+            .get(OWNER)
+            .is_some_and(|s| s == req.identity.instance)
+            && req.attrs.is_none_or(|a| a.uid == uid);
+        let attrs = RandomSecretAttrs {
+            name: req.props.name.clone(),
+            uid,
+        };
+        Ok(Some(if owned {
+            Found::Owned(attrs)
+        } else {
+            Found::Unowned(attrs)
+        }))
+    }
+
+    async fn apply(&self, req: Apply<'_, RandomSecret>) -> Result<RandomSecretAttrs> {
+        let name = &req.props.name;
+        if let Some(found) = self
+            .observe(Observe::<RandomSecret> {
+                identity: req.identity,
+                props: req.props,
+                attrs: req.attrs,
+            })
+            .await?
+        {
+            return match found {
+                Found::Owned(attrs) => Ok(attrs),
+                Found::Unowned(_) => Err(Error::conflict("will not take over a Secret")),
+            };
+        }
+        if req.prior.is_some() || req.attrs.is_some() {
+            bail!("generated Secret {name} disappeared. Restore it or rotate to a new name");
+        }
+        let mut keys = BTreeMap::new();
+        for key in &req.props.keys {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes)
+                .map_err(|_| Error::msg("cannot generate a random Secret"))?;
+            keys.insert(key.clone(), crate::sha(&bytes));
+        }
+        let secret = Secret {
+            immutable: Some(true),
+            string_data: Some(keys),
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                annotations: Some(BTreeMap::from([(
+                    OWNER.to_owned(),
+                    req.identity.instance.to_owned(),
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Do not surface errors that might contain the submitted object.
+        let result = self
+            .secret_api(req.props)
+            .await?
+            .create(&PostParams::default(), &secret)
+            .await
+            .map_err(|_| Error::msg(format!("could not create immutable Secret {name}")))?;
+        Ok(RandomSecretAttrs {
+            name: name.clone(),
+            uid: result
+                .uid()
+                .ok_or_else(|| Error::invalid("missing Secret UID"))?,
+        })
+    }
+
+    async fn delete(&self, req: Delete<'_, RandomSecret>) -> Result<()> {
+        let api = self.secret_api(req.props).await?;
+        let Some(meta) = api.get_metadata_opt(&req.props.name).await? else {
+            return Ok(());
+        };
+        if meta
+            .annotations()
+            .get(OWNER)
+            .is_none_or(|value| value != req.identity.instance)
+            || req
+                .attrs
+                .is_some_and(|a| Some(&a.uid) != meta.metadata.uid.as_ref())
+        {
+            return Err(Error::conflict("refusing to delete an unowned Secret"));
+        }
+        let params = DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: meta.uid(),
+                resource_version: meta.resource_version(),
+            }),
+            ..Default::default()
+        };
+        api.delete(&req.props.name, &params)
+            .await
+            .map_err(|_| Error::msg("could not delete generated Secret"))?;
+        Ok(())
+    }
+}

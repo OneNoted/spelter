@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[package.metadata.spelter]
+bin = "jobs"
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 spelter.workspace = true

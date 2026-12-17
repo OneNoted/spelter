@@ -73,3 +73,71 @@ async fn checkout_survives_bad_input() {
         () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("no answer within 30 seconds"),
     }
 }
+
+/// A long-lived host can review the same stack twice after a source edit.
+/// Compile a real executable in an isolated workspace with no AWS calls.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[tokio::test]
+async fn lambda_builds_are_shared_only_within_the_current_declaration() -> spelter::Result<()> {
+    use lambda::{Build, Tool};
+    use spelter::Options;
+    use std::{fs, process::Command};
+
+    if std::env::var_os("SPELTER_TEST_LAMBDA_BUILDS").is_none() {
+        let home = tempfile::tempdir()?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "lambda_builds_are_shared_only_within_the_current_declaration",
+                "--nocapture",
+            ])
+            .current_dir(home.path())
+            .env("SPELTER_DIR", home.path().join(".spelter"))
+            .env("SPELTER_TEST_LAMBDA_BUILDS", "1")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    fs::create_dir("src")?;
+    fs::write(
+        "Cargo.toml",
+        "[workspace]\n[package]\nname=\"shop\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    )?;
+    fs::write("src/main.rs", r#"fn main() { println!("first"); }"#)?;
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .status()?
+            .success()
+    );
+    let build = Build::new()
+        .manifest_dir(std::env::current_dir()?)
+        .bin("shop")
+        .tool(Tool::Cargo);
+    let app = Stack::new("shop").program(move |cx| {
+        let build = build.clone();
+        async move {
+            for id in ["Sale", "Receipt"] {
+                cx.add(Function::new(id).build(build.clone()).events(checkout));
+            }
+            Ok(())
+        }
+    });
+    let opts = Options::stage("test");
+    let codes = |doc: &spelter::Document| {
+        ["Sale", "Receipt"].map(|id| doc.resource(id).unwrap().inputs.props.write()["code"].clone())
+    };
+    let first = codes(&app.closed_document(&opts).await?);
+    assert_eq!(first[0], first[1]);
+    assert!(first[0]["sha256"].is_string());
+    fs::write("src/main.rs", r#"fn main() { println!("changed code"); }"#)?;
+    let next = codes(&app.closed_document(&opts).await?);
+    assert_ne!(first[0]["sha256"], next[0]["sha256"]);
+    assert_eq!(next[0], next[1]);
+    let calls = codes(&app.document(&opts).await?);
+    assert_eq!(calls[0], calls[1], "the two functions must share one build");
+    Ok(())
+}

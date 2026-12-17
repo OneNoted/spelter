@@ -24,15 +24,12 @@ pub(crate) fn secret_key(secret: &SecretRef) -> String {
 }
 
 fn secrets_in(expr: &Expr, into: &mut Vec<SecretRef>) {
-    expr.leaves(&mut |hole| match hole {
-        Hole::Secret(secret) => {
-            if !into.contains(secret) {
-                into.push(secret.clone());
-            }
+    expr.visit_sources(|source, _, _| {
+        if let Hole::Secret(secret) = source
+            && !into.contains(secret)
+        {
+            into.push(secret.clone());
         }
-        Hole::Concat(parts) => parts.iter().for_each(|part| secrets_in(part, into)),
-        Hole::Call(call) => call.args.iter().for_each(|arg| secrets_in(arg, into)),
-        Hole::Ref(_) | Hole::External(_) => {}
     });
 }
 
@@ -100,9 +97,10 @@ fn plain_text(value: &Value) -> Result<String> {
 /// Fills in expressions from what is known about other resources, the
 /// program's secrets and the program's functions.
 pub(crate) struct Resolver<'a> {
+    pub(crate) approval: Option<&'a crate::SavedPlan>,
     pub(crate) imports: &'a crate::imports::Imports,
     pub(crate) program: &'a dyn Program,
-    pub(crate) secrets: &'a BTreeMap<String, Value>,
+    pub(crate) secrets: &'a BTreeMap<String, Hidden>,
 }
 
 impl Resolver<'_> {
@@ -154,7 +152,7 @@ impl Resolver<'_> {
                 None => unknown(),
             }),
             Hole::Secret(secret) => match self.secrets.get(&secret_key(secret)) {
-                Some(value) => Ok(Tree::Leaf(Opaque::Secret(Hidden::new(value.clone())))),
+                Some(value) => Ok(Tree::Leaf(Opaque::Secret(value.clone()))),
                 None => Err(Error::msg(format!(
                     "spelter bug: the secret {secret:?} was not read before it was needed"
                 ))),
@@ -288,14 +286,15 @@ mod tests {
             })
         }
 
-        fn secret<'a>(&'a self, _: &'a SecretRef) -> BoxFuture<'a, Result<Value>> {
-            Box::pin(async { Ok(json!("unused")) })
+        fn secret<'a>(&'a self, _: &'a SecretRef) -> BoxFuture<'a, Result<Hidden>> {
+            Box::pin(async { Ok(Hidden::new(json!("unused"))) })
         }
     }
 
     fn resolve(expr: Value, attrs: &Attrs) -> Partial {
-        let secrets = BTreeMap::from([("named:TOKEN".to_string(), json!("hunter2"))]);
+        let secrets = BTreeMap::from([("named:TOKEN".to_string(), Hidden::new(json!("hunter2")))]);
         let resolver = Resolver {
+            approval: None,
             imports: &BTreeMap::new(),
             program: &Doubler,
             secrets: &secrets,

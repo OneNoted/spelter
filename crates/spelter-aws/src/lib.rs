@@ -16,24 +16,15 @@
 //!   [`s3::ListObjects`]
 //! - [`sqs::SendMessage`] and [`sqs::QueueEventSource`]
 //! - `lambda::InvokeFunction` and `lambda::rpc!` with the `invoke` feature
-//! - [`lambda::SecretValue`], a secret read at start from an encrypted
-//!   parameter only that function may read
+//! - [`lambda::SecretValue`], a secret read at cold start from a pinned
+//!   version of an encrypted parameter
 //!
-//! ```ignore
-//! use std::process::ExitCode;
+//! ```no_run
 //! use spelter::prelude::*;
 //! use spelter_aws::{lambda, s3};
 //!
-//! /// Where notes are stored.
-//! #[derive(Default)]
-//! pub struct Notes;
-//!
-//! impl Declare for Notes {
-//!     type Resource = s3::Bucket;
-//!
-//!     fn declare(self, _: &StackInfo) -> s3::Bucket {
-//!         s3::Bucket::new("Notes")
-//!     }
+//! declare! {
+//!     pub Notes: s3::Bucket = s3::Bucket::new("Notes");
 //! }
 //!
 //! #[derive(Bindings)]
@@ -46,13 +37,11 @@
 //!     Ok(api.notes.get_string(key).await?.unwrap_or_else(|| "no such note".to_string()))
 //! }
 //!
-//! fn main() -> ExitCode {
-//!     Stack::new("notes")
-//!         .program(|cx| async move {
-//!             let api = cx.add(lambda::Function::new("Api").url(true).http(serve));
-//!             Ok(outputs! { url: api.url })
-//!         })
-//!         .main()
+//! fn main() -> App {
+//!     Stack::new("notes").program(|cx| async move {
+//!         let api = cx.add(lambda::Function::new("Api").url(true).http(serve));
+//!         Ok(outputs! { url: api.url })
+//!     })
 //! }
 //! ```
 //!
@@ -64,6 +53,8 @@ mod aws;
 pub mod emulator;
 pub mod iam;
 pub mod lambda;
+#[cfg(not(spelter_function))]
+mod ownership;
 pub mod s3;
 pub mod sqs;
 

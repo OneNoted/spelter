@@ -5,15 +5,22 @@
 //! stand-in for that interface, so a test can start the program exactly
 //! as Lambda would and invoke it:
 //!
-//! ```ignore
-//! let local = LocalLambda::start().await?;
-//! let mut function = tokio::process::Command::new(env!("CARGO_BIN_EXE_my-app"))
-//!     .envs(local.env("Api", "test"))
-//!     .envs(local.wiring(&json!({ "notes": bucket })))
-//!     .kill_on_drop(true)
-//!     .spawn()?;
-//! let response = local.http("GET", "/hello", "").await?;
-//! assert_eq!(response.status, 200);
+//! ```no_run
+//! use spelter_aws::lambda::testing::LocalLambda;
+//! use serde_json::json;
+//!
+//! // Pass env!("CARGO_BIN_EXE_my-app") from the integration test.
+//! async fn exercise(binary: &str, bucket: &str) -> spelter::Result<()> {
+//!     let local = LocalLambda::start().await?;
+//!     let _function = tokio::process::Command::new(binary)
+//!         .envs(local.env("Api", "test"))
+//!         .envs(local.wiring(&json!({ "notes": bucket })))
+//!         .kill_on_drop(true)
+//!         .spawn()?;
+//!     let response = local.http("GET", "/hello", "").await?;
+//!     assert_eq!(response.status, 200);
+//!     Ok(())
+//! }
 //! ```
 //!
 //! One invocation runs at a time. Responses are buffered. The deadline
@@ -27,6 +34,17 @@ mod queue;
 mod session;
 pub(crate) use session::serve_stack;
 pub use session::{FunctionLog, LocalStack, Stream};
+
+/// Run deployment tests with the private emulator's placeholder instead of
+/// cross-compiling the app. Scoped to this future, including nested plans.
+pub async fn with_local_bootstrap<T>(test: impl Future<Output = T>) -> spelter::Result<T> {
+    crate::emulator::config().await?;
+    let bootstrap = std::env::var_os("SPELTER_DEV_BOOTSTRAP")
+        .ok_or_else(|| spelter::Error::invalid("run this test inside dev -- COMMAND"))?;
+    Ok(super::compile::LOCAL_BOOTSTRAP
+        .scope(bootstrap.into(), test)
+        .await)
+}
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -171,12 +189,18 @@ impl LocalLambda {
     }
 
     /// Where the function finds the part of its wiring that is secret: the
-    /// name of a Parameter Store parameter holding it as JSON, by field.
-    pub fn secret_wiring(&self, parameter: &str) -> Vec<(String, String)> {
-        vec![(
-            super::function::SECRETS_ENV.to_string(),
-            parameter.to_string(),
-        )]
+    /// name and version of a Parameter Store SecureString holding it as JSON, by field.
+    pub fn secret_wiring(&self, parameter: &str, version: i64) -> Vec<(String, String)> {
+        vec![
+            (
+                super::function::SECRETS_ENV.to_string(),
+                parameter.to_string(),
+            ),
+            (
+                super::function::SECRETS_VERSION_ENV.to_string(),
+                version.to_string(),
+            ),
+        ]
     }
 
     /// The environment Lambda would start the program with, for the

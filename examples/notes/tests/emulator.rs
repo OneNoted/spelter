@@ -8,8 +8,8 @@ use aws_sdk_ssm::types::ParameterType;
 use spelter::prelude::*;
 use spelter::serde_json::{Value, json};
 use spelter::{Action, MemoryState, Options, SecretSource};
-use spelter_aws::lambda::testing::LocalLambda;
-use spelter_aws::lambda::{self, Build, Function};
+use spelter_aws::lambda::testing::{LocalLambda, with_local_bootstrap};
+use spelter_aws::lambda::{self, Function};
 use spelter_aws::s3;
 
 fn unique(prefix: &str) -> String {
@@ -18,16 +18,6 @@ fn unique(prefix: &str) -> String {
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
     format!("{prefix}-{}-{}", std::process::id(), nanos % 1_000_000)
-}
-
-/// A stand-in for a function's code. Building the real program for Lambda
-/// takes a minute, and the emulator stores a function's code without ever
-/// running it, so a placeholder is enough to exercise the lifecycle. The
-/// runtime test below runs the real program.
-fn placeholder() -> Build {
-    let path = std::env::temp_dir().join(format!("spelter-notes-bootstrap-{}", std::process::id()));
-    std::fs::write(&path, b"#!/bin/sh\necho this is not the real function\n").unwrap();
-    Build::new().prebuilt(path)
 }
 
 /// IAM returns policy documents percent-encoded.
@@ -92,9 +82,94 @@ async fn everything_recorded(app: &spelter::App, options: &Options) -> String {
     )
 }
 
+// Seed the log API explicitly. Local invocations run in a separate process
+// and do not test Lambda's log delivery to CloudWatch.
+async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_config::SdkConfig) {
+    use aws_sdk_cloudwatchlogs::{Client, types::InputLogEvent};
+    use spelter::{LogQuery, futures::TryStreamExt};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let client = Client::new(config);
+    let group = format!("/aws/lambda/{function}");
+    let options = Options::stage("test").include("Api");
+    client
+        .create_log_group()
+        .log_group_name(&group)
+        .send()
+        .await
+        .unwrap();
+    client
+        .create_log_stream()
+        .log_group_name(&group)
+        .log_stream_name("example")
+        .send()
+        .await
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let message = |timestamp, text| {
+        InputLogEvent::builder()
+            .timestamp(timestamp)
+            .message(text)
+            .build()
+            .unwrap()
+    };
+    client
+        .put_log_events()
+        .log_group_name(&group)
+        .log_stream_name("example")
+        .log_events(message(now - 3000, "earlier"))
+        .log_events(message(now - 2000, "latest"))
+        .send()
+        .await
+        .unwrap();
+    let fetch = |query| app.logs(&options, query);
+    let recent = fetch(LogQuery {
+        limit: Some(1),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].id, "Api");
+    assert_eq!(recent[0].source.as_deref(), Some("example"));
+    assert_eq!(recent[0].message, "latest");
+    let tail = fetch(LogQuery {
+        since: Some(SystemTime::now() - Duration::from_secs(60)),
+        tail: true,
+        limit: Some(2),
+    })
+    .await
+    .unwrap()
+    .try_collect::<Vec<_>>();
+    let lines = tokio::time::timeout(Duration::from_secs(10), tail)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        lines.iter().map(|l| l.message.as_str()).collect::<Vec<_>>(),
+        ["earlier", "latest"]
+    );
+    client
+        .delete_log_group()
+        .log_group_name(&group)
+        .send()
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
+async fn deploying_gives_the_function_exactly_what_its_bindings_name() -> Result<()> {
+    with_local_bootstrap(binding_lifecycle()).await
+}
+
+async fn binding_lifecycle() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let token = std::env::var("NOTES_WRITE_TOKEN")
         .expect("scripts/aws-local --test sets NOTES_WRITE_TOKEN");
@@ -111,7 +186,7 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
         .program(move |cx| {
             let memory = program_memory.load(std::sync::atomic::Ordering::SeqCst);
             async move {
-                let api = cx.add(notes::api().build(placeholder()).memory(memory));
+                let api = cx.add(notes::api().memory(memory));
                 let bucket = cx.add(notes::Notes);
                 Ok(outputs! {
                     url: api.url,
@@ -154,6 +229,7 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
     let bucket: String = deployment.output("bucket").unwrap();
     let bucket_arn: String = deployment.output("bucket_arn").unwrap();
     let function: String = deployment.output("function").unwrap();
+    check_log_reader(&app, &function, &config).await;
     let role: String = deployment.output("role").unwrap();
     let parameter: String = deployment.output("secrets").unwrap();
     let url: Option<String> = deployment.output("url").unwrap();
@@ -177,10 +253,7 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
     );
     let planned_bucket = plan.change("Notes").unwrap().target.as_ref().unwrap();
     let object = format!("arn:aws:s3:::{planned_bucket}/*");
-    assert_eq!(
-        grants[0].allow[0]["actions"],
-        json!(["s3:GetObject", "s3:GetObjectVersion"])
-    );
+    assert_eq!(grants[0].allow[0]["actions"], json!(["s3:GetObject"]));
     assert_eq!(grants[0].allow[0]["resources"], json!([object]));
     assert_eq!(grants[0].allow[1]["actions"], json!(["s3:ListBucket"]));
     assert_eq!(grants[2].allow[0]["actions"], json!(["s3:PutObject"]));
@@ -228,22 +301,18 @@ async fn deploying_gives_the_function_exactly_what_its_bindings_name() {
         json!({ "token": token })
     );
 
-    // The role may do what `Api` names, on what it names, and nothing else.
+    // The inline policy covers current notes and the token parameter.
     let objects = format!("{bucket_arn}/*");
     let pairs = granted(&iam, &role).await;
-    assert_eq!(pairs.len(), 5, "{pairs:?}");
+    assert_eq!(pairs.len(), 4, "{pairs:?}");
     assert_eq!(pairs[0], ("s3:GetObject".to_string(), objects.clone()));
-    assert_eq!(
-        pairs[1],
-        ("s3:GetObjectVersion".to_string(), objects.clone())
-    );
-    assert_eq!(pairs[2], ("s3:ListBucket".to_string(), bucket_arn.clone()));
-    assert_eq!(pairs[3], ("s3:PutObject".to_string(), objects));
-    assert_eq!(pairs[4].0, "ssm:GetParameter");
+    assert_eq!(pairs[1], ("s3:ListBucket".to_string(), bucket_arn.clone()));
+    assert_eq!(pairs[2], ("s3:PutObject".to_string(), objects));
+    assert_eq!(pairs[3].0, "ssm:GetParameter");
     assert!(
-        pairs[4].1.ends_with(&format!(":parameter{parameter}")),
+        pairs[3].1.ends_with(&format!(":parameter{parameter}")),
         "{}",
-        pairs[4].1
+        pairs[3].1
     );
 
     // State knows a secret was deployed, and does not know the secret.
@@ -315,10 +384,22 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
         .send()
         .await
         .unwrap();
-    ssm.put_parameter()
+    let pinned = ssm
+        .put_parameter()
         .name(&parameter)
         .value(json!({ "token": "open sesame" }).to_string())
         .r#type(ParameterType::SecureString)
+        .send()
+        .await
+        .unwrap()
+        .version();
+    // Simulate rotation between deployment and a cold start of the old
+    // function. Its bindings must still select the version it approved.
+    ssm.put_parameter()
+        .name(&parameter)
+        .value(json!({ "token": "unreviewed rotation" }).to_string())
+        .r#type(ParameterType::SecureString)
+        .overwrite(true)
         .send()
         .await
         .unwrap();
@@ -333,7 +414,7 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
     )
     .envs(local.env("Api", "test"))
     .envs(local.wiring(&json!({ "read": bucket, "write": bucket })))
-    .envs(local.secret_wiring(&parameter))
+    .envs(local.secret_wiring(&parameter, pinned))
     .env_remove("NOTES_WRITE_TOKEN")
     .kill_on_drop(true)
     .spawn()
@@ -440,7 +521,11 @@ async fn open(_: &Vault, _: lambda::Event<Value>) -> Result<Value, lambda::Error
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn rotating_a_secret_updates_the_parameter_and_restarts_the_function() {
+async fn rotating_a_secret_updates_the_parameter_and_restarts_the_function() -> Result<()> {
+    with_local_bootstrap(rotate_secret()).await
+}
+
+async fn rotate_secret() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let lambda_client = aws_sdk_lambda::Client::new(&config);
     let ssm = aws_sdk_ssm::Client::new(&config);
@@ -450,7 +535,7 @@ async fn rotating_a_secret_updates_the_parameter_and_restarts_the_function() {
     let app = Stack::new(stack.as_str())
         .state(MemoryState::new())
         .program(|cx| async move {
-            let vault = cx.add(Function::new("Vault").build(placeholder()).events(open));
+            let vault = cx.add(Function::new("Vault").events(open));
             Ok(outputs! { function: vault.name, secrets: vault.secrets_parameter })
         });
     let options = Options::stage("test");
@@ -608,7 +693,8 @@ async fn bucket_versioning_drift_repair_and_last_declaration_cleanup() {
             );
             Ok(outputs! { name:bucket.name })
         });
-    let name: String = app.deploy(&options).await.unwrap().output("name").unwrap();
+    let deployment = app.deploy(&options).await.unwrap();
+    let name: String = deployment.output("name").unwrap();
     let buckets = app.list::<s3::Bucket>(&options).await.unwrap();
     let item = buckets.iter().find(|b| b.name == name).unwrap();
     assert_eq!(item.versioning, Some(true));
@@ -631,10 +717,74 @@ async fn bucket_versioning_drift_repair_and_last_declaration_cleanup() {
     let identity = cli(&["--profile", "default", "provider", "aws", "whoami"]);
     assert_eq!(identity["region"], "us-east-1");
     assert!(identity["account"].is_string());
+    assert!(metadata["auth"]["aws"]["setup"].is_string());
+    let auth = cli(&[
+        "--profile",
+        "default",
+        "--backend",
+        "unused",
+        "auth",
+        "status",
+        "aws",
+    ]);
+    assert_eq!(auth["provider"], "aws");
+    assert!(auth["principal"].is_string());
+    assert!(auth["destination"].as_str().unwrap().starts_with(&format!(
+        "aws:{}:us-east-1:",
+        identity["account"].as_str().unwrap()
+    )));
+    let fixed = spelter_aws::Aws::profile("default", "eu-north-1");
+    assert_eq!(
+        fixed.config().await.region().unwrap().as_ref(),
+        "eu-north-1"
+    );
+    let explicit = std::process::Command::new(env!("CARGO_BIN_EXE_notes"))
+        .env_remove("NOTES_WRITE_TOKEN")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "synthetic-should-not-be-used")
+        .args(["--profile", "default", "provider", "aws", "whoami"])
+        .output()
+        .unwrap();
+    assert!(
+        explicit.status.success(),
+        "AWS ignored the requested profile in favor of ambient credentials"
+    );
+    let missing = std::process::Command::new(env!("CARGO_BIN_EXE_notes"))
+        .env_remove("NOTES_WRITE_TOKEN")
+        .args(["--profile", "definitely-missing", "auth", "status", "aws"])
+        .output()
+        .unwrap();
+    assert!(
+        !missing.status.success(),
+        "a missing explicit profile fell back to the environment"
+    );
     let listed = cli(&["list", "AWS.S3.Bucket"]);
     assert!(listed.as_array().unwrap().iter().any(|b| b["name"] == name));
+    let found = cli(&[
+        "list",
+        "AWS.S3.Bucket",
+        "--where",
+        &format!("name={name}"),
+        "--where",
+        "/tags/team=notes",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(found[0]["name"], name);
+    assert_eq!(
+        cli(&[
+            "list",
+            "AWS.S3.Bucket",
+            "--where",
+            &format!("name={name}"),
+            "--where",
+            "/tags/team=other"
+        ]),
+        json!([])
+    );
+    let mut ids = Vec::new();
     for data in ["first", "second"] {
-        client
+        let saved = client
             .put_object()
             .bucket(&name)
             .key("key")
@@ -642,7 +792,20 @@ async fn bucket_versioning_drift_repair_and_last_declaration_cleanup() {
             .send()
             .await
             .unwrap();
+        ids.push(saved.version_id().unwrap().to_owned());
     }
+    let aws = spelter_aws::Aws::from_config(config);
+    let latest = aws
+        .client::<s3::GetObject<notes::Notes>>(&deployment, "Data")
+        .await
+        .unwrap();
+    let history = aws
+        .client::<s3::GetObjectVersion<notes::Notes>>(&deployment, "Data")
+        .await
+        .unwrap();
+    assert_eq!(latest.get("key").await.unwrap().unwrap(), b"second");
+    assert_eq!(history.get("key", &ids[0]).await.unwrap(), b"first");
+    assert!(history.get("key", "missing").await.is_err());
     client
         .delete_object()
         .bucket(&name)
@@ -658,6 +821,8 @@ async fn bucket_versioning_drift_repair_and_last_declaration_cleanup() {
         .unwrap();
     assert_eq!(versions.versions().len(), 2);
     assert_eq!(versions.delete_markers().len(), 1);
+    assert_eq!(latest.get("key").await.unwrap(), None);
+    assert_eq!(history.get("key", &ids[1]).await.unwrap(), b"second");
     assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
     client
         .put_bucket_versioning()
@@ -682,4 +847,131 @@ async fn bucket_versioning_drift_repair_and_last_declaration_cleanup() {
         .program(|_| async { Ok(()) });
     empty.deploy(&options).await.unwrap();
     assert!(client.head_bucket().bucket(name).send().await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_function_cannot_take_or_delete_another_instances_role_or_parameter() -> Result<()> {
+    with_local_bootstrap(check_component_ownership()).await?
+}
+
+async fn check_component_ownership() -> Result<()> {
+    use aws_sdk_ssm::types::ResourceTypeForTagging;
+
+    let config = spelter_aws::emulator::config().await?;
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let ssm = aws_sdk_ssm::Client::new(&config);
+    let iam = aws_sdk_iam::Client::new(&config);
+    let stack = unique("notes-identity");
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |memory| {
+        Stack::new(stack.as_str())
+            .state(state.clone())
+            .program(move |cx| async move {
+                let api = cx.add(notes::api().memory(memory));
+                Ok(outputs! { name: api.name, arn: api.arn, secrets: api.secrets_parameter })
+            })
+    };
+    let deployed = app(256_u32).deploy(&options).await?;
+    let function: String = deployed.output("name")?;
+    let arn: String = deployed.output("arn")?;
+    let parameter: String = deployed.output("secrets")?;
+    let change = app(512_u32);
+    let (_, review) = change.save_plan(&options).await?;
+    let before = change.resources(&options).await?;
+    let owner = before
+        .iter()
+        .find(|r| r.id == "Api")
+        .unwrap()
+        .current
+        .instance
+        .clone();
+    const MARKER: &str = "spelter:instance";
+    for component in ["role", "parameter", "function"] {
+        for instance in ["different", owner.as_str()] {
+            match component {
+                "role" => {
+                    iam.tag_role()
+                        .role_name(&function)
+                        .tags(
+                            aws_sdk_iam::types::Tag::builder()
+                                .key(MARKER)
+                                .value(instance)
+                                .build()?,
+                        )
+                        .send()
+                        .await
+                        .unwrap();
+                }
+                "parameter" => {
+                    ssm.add_tags_to_resource()
+                        .resource_type(ResourceTypeForTagging::Parameter)
+                        .resource_id(&parameter)
+                        .tags(
+                            aws_sdk_ssm::types::Tag::builder()
+                                .key(MARKER)
+                                .value(instance)
+                                .build()?,
+                        )
+                        .send()
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    lambda
+                        .tag_resource()
+                        .resource(&arn)
+                        .tags(MARKER, instance)
+                        .send()
+                        .await
+                        .unwrap();
+                }
+            }
+            if instance != owner {
+                assert!(
+                    change
+                        .apply_saved(&review, review.digest(), false)
+                        .await
+                        .is_err(),
+                    "lost {component} ownership"
+                );
+                assert!(
+                    change.plan(&options).await.is_err(),
+                    "unowned {component} in plan"
+                );
+                assert_eq!(change.resources(&options).await?, before);
+            } else {
+                assert_eq!(change.plan(&options).await?.count(Action::Update), 1);
+            }
+        }
+    }
+    change.apply_saved(&review, review.digest(), false).await?;
+    // Even an interrupted create or delete can leave only an auxiliary
+    // object. Its name must never be treated as evidence of ownership.
+    lambda
+        .delete_function()
+        .function_name(&function)
+        .send()
+        .await
+        .unwrap();
+    let tag = |value: String| {
+        iam.tag_role()
+            .role_name(&function)
+            .tags(
+                aws_sdk_iam::types::Tag::builder()
+                    .key(MARKER)
+                    .value(value)
+                    .build()
+                    .unwrap(),
+            )
+            .send()
+    };
+    tag("different".into()).await.unwrap();
+    assert!(change.destroy(&options).await.is_err());
+    iam.get_role().role_name(&function).send().await.unwrap();
+    ssm.get_parameter().name(&parameter).send().await.unwrap();
+    tag(owner).await.unwrap();
+    change.destroy(&options).await?;
+    Ok(())
 }

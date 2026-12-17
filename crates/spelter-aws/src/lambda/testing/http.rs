@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use super::LocalLambda;
+use tokio::sync::watch::Receiver;
 
 use axum::{
     Router,
@@ -11,12 +12,12 @@ use axum::{
     response::Response,
 };
 
-pub(super) fn router(runtime: Arc<LocalLambda>) -> Router {
+pub(super) fn router(runtime: Receiver<Arc<LocalLambda>>) -> Router {
     Router::new().fallback(forward).with_state(runtime)
 }
 
 async fn forward(
-    State(runtime): State<Arc<LocalLambda>>,
+    State(runtime): State<Receiver<Arc<LocalLambda>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -27,6 +28,7 @@ async fn forward(
         .iter()
         .filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?)))
         .collect();
+    let runtime = runtime.borrow().clone();
     let result = runtime
         .http_with_headers(method.as_str(), path, &headers, &body)
         .await

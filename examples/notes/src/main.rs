@@ -4,8 +4,8 @@
 //! uploads it, and inside Lambda it serves the `Api` function instead of
 //! the command line.
 
-use std::process::ExitCode;
+use spelter::{App, Stack};
 
-fn main() -> ExitCode {
-    notes::stack().main()
+fn main() -> App {
+    Stack::new("notes").program(notes::stack)
 }

@@ -1,18 +1,14 @@
 //! Building the program into the `bootstrap` binary Lambda runs.
 //!
-//! Only a deploy builds. A program built to run as a function is compiled
-//! without this file.
+//! Planning builds and pins the package. Graph inspection and applying a
+//! saved plan skip compilation. A function build excludes this module.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
 
-use sha2::{Digest, Sha256};
 use spelter::{Error, Result, ResultExt};
 use tokio::process::Command;
-use tokio::sync::Mutex;
 use zip::write::SimpleFileOptions;
 
 use super::build::{Build, CodeArtifact, Tool};
@@ -30,10 +26,36 @@ fn spelter_dir() -> PathBuf {
 impl CodeArtifact {
     /// Where the zip is kept between the plan that built it and the apply
     /// that uploads it.
-    pub(crate) fn path(&self) -> PathBuf {
+    fn path(&self) -> PathBuf {
         spelter_dir()
             .join("artifacts")
             .join(format!("{}.zip", self.sha256))
+    }
+
+    /// Verify the local package during preflight and again on the bytes sent
+    /// to Lambda. Never derive a path from an arbitrary string in a document.
+    pub(super) async fn read(&self) -> Result<Vec<u8>> {
+        const MAX_DIRECT_UPLOAD: u64 = 50 * 1024 * 1024;
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::invalid("expected a SHA-256 for the Lambda package"));
+        }
+        if self.size > MAX_DIRECT_UPLOAD {
+            return Err(Error::invalid(format!(
+                "the function's zip is {} MB; Lambda accepts at most 50 MB uploaded directly",
+                self.size / (1024 * 1024)
+            )));
+        }
+        let path = self.path();
+        let zip = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("the built function is missing from {}", path.display()))?;
+        if self.size != zip.len() as u64 || spelter::Artifact::content_digest(&zip) != self.sha256 {
+            return Err(Error::conflict(format!(
+                "the built function at {} changed. Rebuild before deployment",
+                path.display()
+            )));
+        }
+        Ok(zip)
     }
 
     /// The hash the way Lambda reports it: base64 instead of hex.
@@ -65,7 +87,9 @@ fn zip_bootstrap(executable: &[u8]) -> Result<Vec<u8>> {
 }
 
 async fn succeeds(program: &str, arguments: &[&str]) -> bool {
-    Command::new(program)
+    let mut command = Command::new(program);
+    spelter::cargo_environment(command.as_std_mut());
+    command
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -90,28 +114,6 @@ async fn pick_tool(requested: Tool) -> Result<Tool> {
     ))
 }
 
-async fn target_directory(manifest_dir: &Path) -> Result<PathBuf> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(manifest_dir)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("running cargo metadata")?;
-    if !output.status.success() {
-        return Err(Error::msg(format!(
-            "cargo metadata failed in {}: {}",
-            manifest_dir.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    metadata["target_directory"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| Error::msg("cargo metadata did not report a target directory"))
-}
-
 /// Compile `bin` for Lambda and return the path of the executable.
 async fn compile(
     manifest_dir: &Path,
@@ -123,7 +125,10 @@ async fn compile(
         Architecture::X86_64 => "x86_64-unknown-linux-gnu",
         Architecture::Arm64 => "aarch64-unknown-linux-gnu",
     };
-    let target = target_directory(manifest_dir).await?;
+    let mut cargo = std::process::Command::new("cargo");
+    cargo.current_dir(manifest_dir);
+    let workspace = spelter::CargoWorkspace::discover(cargo).await?;
+    let target = workspace.target_directory();
     let mut command = Command::new("cargo");
     let executable = match tool {
         Tool::CargoLambda => {
@@ -144,7 +149,10 @@ async fn compile(
             target.join(triple).join("release").join(bin)
         }
     };
-    as_a_function(&mut command);
+    if !matches!(tool, Tool::CargoLambda) {
+        command.arg("--locked");
+    }
+    workspace.runtime_build(command.as_std_mut());
     // Cargo reports progress on stderr; pass it through so a long first
     // build is not silent.
     let status = command
@@ -162,53 +170,29 @@ async fn compile(
     Ok(executable)
 }
 
-/// The flag that tells every spelter crate it is being built to run as a
-/// function. They then leave out the engine, the command line, providers
-/// and the cloud's control-plane clients: the function is its handlers and
-/// the clients they use.
-const FUNCTION_FLAG: [&str; 2] = ["--cfg", "spelter_function"];
-
-/// Add [`FUNCTION_FLAG`] to whatever compiler flags the build already
-/// has, in the place cargo will read them from.
-fn as_a_function(command: &mut Command) {
-    // cargo reads flags from the first of these that is set and ignores
-    // the rest, so the flag goes where the others are.
-    if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-        let mut flags: Vec<&str> = encoded
-            .split('\x1f')
-            .filter(|flag| !flag.is_empty())
-            .collect();
-        flags.extend(FUNCTION_FLAG);
-        command.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
-    } else if let Ok(flags) = std::env::var("RUSTFLAGS") {
-        command.env("RUSTFLAGS", format!("{flags} {}", FUNCTION_FLAG.join(" ")));
-    } else {
-        // This one is added to the flags in cargo's config files.
-        let existing = std::env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default();
-        command.env(
-            "CARGO_BUILD_RUSTFLAGS",
-            format!("{existing} {}", FUNCTION_FLAG.join(" ")).trim(),
-        );
-    }
-}
-
 /// Only a binary that can deploy contains this text. See `DEPLOYER` in
 /// `spelter`.
 const DEPLOYER: &[u8] = spelter::DEPLOYER.as_bytes();
 
 /// True if an executable was built with the deployer inside.
 fn carries_the_deployer(executable: &[u8]) -> bool {
-    executable
-        .windows(DEPLOYER.len())
-        .any(|window| window == DEPLOYER)
+    memchr::memmem::find(executable, DEPLOYER).is_some()
 }
 
-type Cache = Mutex<HashMap<(PathBuf, String, Architecture), CodeArtifact>>;
+/// Several handlers can share this build, even when declared in different
+/// modules. All options, including the tool, participate in equality.
+#[derive(PartialEq, Eq)]
+pub(super) struct Package {
+    pub build: Build,
+    pub architecture: Architecture,
+}
 
-/// Functions of one stack usually share one binary. Build it once.
-fn cache() -> &'static Cache {
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl spelter::Computation for Package {
+    type Output = CodeArtifact;
+
+    async fn run(&self) -> Result<CodeArtifact> {
+        build(&self.build, self.architecture).await
+    }
 }
 
 tokio::task_local! {
@@ -218,7 +202,7 @@ tokio::task_local! {
 }
 
 /// Build the function's code and store the zip in the artifact directory.
-pub(crate) async fn build(build: &Build, architecture: Architecture) -> Result<CodeArtifact> {
+async fn build(build: &Build, architecture: Architecture) -> Result<CodeArtifact> {
     if let Ok(path) = LOCAL_BOOTSTRAP.try_with(Clone::clone) {
         return package(&path, false).await;
     }
@@ -244,20 +228,12 @@ pub(crate) async fn build(build: &Build, architecture: Architecture) -> Result<C
                         Error::msg("could not determine the name of the running binary")
                     })?,
             };
-            let key = (manifest_dir.clone(), bin.clone(), architecture);
-            let mut cache = cache().lock().await;
-            if let Some(artifact) = cache.get(&key) {
-                return Ok(artifact.clone());
-            }
             let tool = pick_tool(build.tool).await?;
-            let executable = compile(&manifest_dir, &bin, architecture, tool).await?;
-            let artifact = package(&executable, true).await?;
-            cache.insert(key, artifact.clone());
-            return Ok(artifact);
+            compile(&manifest_dir, &bin, architecture, tool).await?
         }
     };
     // A binary the program was handed is the program's business.
-    package(&executable, false).await
+    package(&executable, build.prebuilt.is_none()).await
 }
 
 /// Zip an executable into the artifact directory. `built` says spelter
@@ -270,17 +246,14 @@ async fn package(executable: &Path, built: bool) -> Result<CodeArtifact> {
         return Err(Error::msg(format!(
             "{} was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only: if you set `target.<triple>.rustflags` for the function's target, add the flag there",
             executable.display(),
-            FUNCTION_FLAG.join(" ")
+            spelter::RUNTIME_FLAGS.join(" ")
         )));
     }
     let zipped = tokio::task::spawn_blocking(move || zip_bootstrap(&bytes))
         .await
         .map_err(|error| Error::msg(format!("zipping the function failed: {error}")))??;
     let artifact = CodeArtifact {
-        sha256: Sha256::digest(&zipped)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
+        sha256: spelter::Artifact::content_digest(&zipped),
         size: zipped.len() as u64,
     };
     let path = artifact.path();

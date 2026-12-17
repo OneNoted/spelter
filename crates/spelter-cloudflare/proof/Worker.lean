@@ -76,6 +76,8 @@ structure Change where
   conditional : Bool
   renamed : Bool
   leftovers : Nat
+  removals : Nat
+  lifecycle : Bool
   grants : Nat
   properties : List String
   deriving FromJson
@@ -94,7 +96,8 @@ structure Review where
   deriving FromJson
 
 def simple (c : Change) : Bool :=
-  !c.conditional && !c.renamed && c.leftovers == 0 && c.grants == 0
+  !c.conditional && !c.renamed && c.leftovers == 0 && c.removals == 0 &&
+  !c.lifecycle && c.grants == 0
 
 def mutableProps : List String :=
   ["bundle", "assets", "vars", "cpu_ms", "subrequests", "compatibility_date"]
@@ -123,7 +126,8 @@ def writes (cs : List Change) : List Change :=
 def permitted (t : Target) (c : Change) : Prop :=
     c.id = "Site" ∧ c.kind = "Cloudflare.WorkerScript" ∧
     c.action = "update" ∧ c.target = some t.worker ∧
-    c.conditional = false ∧ c.renamed = false ∧ c.leftovers = 0 ∧ c.grants = 0 ∧
+    c.conditional = false ∧ c.renamed = false ∧ c.leftovers = 0 ∧
+    c.removals = 0 ∧ c.lifecycle = false ∧ c.grants = 0 ∧
     ∀ key ∈ c.properties, key ∈ mutableProps
 
 def confined (t : Target) (cs : List Change) : Prop :=
@@ -135,11 +139,11 @@ private theorem pair (t : Target) (s d : Change)
   simp only [site, simple, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
     beq_iff_eq, List.all_eq_true, List.contains_iff_mem, and_assoc] at hs
   simp only [apex, Bool.and_eq_true, beq_iff_eq] at hd
-  obtain ⟨cond, rename, old, grants, id, kind, addr, action, props⟩ := hs
+  obtain ⟨cond, rename, old, removed, lifecycle, grants, id, kind, addr, action, props⟩ := hs
   have domain := hd.2
   rcases action with update | noop
   · constructor <;> right <;>
-      refine ⟨s, ?_, id, kind, update, addr, cond, rename, old, grants, props⟩ <;>
+      refine ⟨s, ?_, id, kind, update, addr, cond, rename, old, removed, lifecycle, grants, props⟩ <;>
       simp [writes, update, domain]
   · constructor <;> left <;> simp [writes, noop, domain]
 
@@ -185,11 +189,11 @@ theorem unchangedDomain (r : Review) (h : approve r = true) :
   · simp [sd, siteOnly, domainOnly]
   · simp [ds, siteOnly, domainOnly]
 
-/-- A no-op with pending cleanup could still delete something. Check all
-    rows, including those absent from the write list. -/
+/-- A no-op could still clear protection or run pending cleanup.
+    Check all rows, including those absent from the write list. -/
 theorem noSideEffects (r : Review) (h : approve r = true) :
     ∀ c ∈ r.plan.changes, c.conditional = false ∧ c.renamed = false ∧
-      c.leftovers = 0 ∧ c.grants = 0 := by
+      c.leftovers = 0 ∧ c.removals = 0 ∧ c.lifecycle = false ∧ c.grants = 0 := by
   obtain ⟨s, d, order, hs, hd⟩ := unpack r h
   simp only [site, apex, Bool.and_eq_true, and_assoc] at hs hd
   intro c member

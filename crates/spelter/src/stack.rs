@@ -32,24 +32,19 @@ type Provide = Box<dyn Fn(&Scope)>;
 #[cfg(not(spelter_function))]
 type Build = Box<dyn Fn(&str, Option<&std::path::Path>) -> Result<()>>;
 
-/// The starting point of every spelter program.
+/// Choose the stack name, providers and state store before declaring resources.
 ///
 /// ```no_run
-/// use std::process::ExitCode;
 /// use spelter::prelude::*;
 ///
-/// fn main() -> ExitCode {
-///     Stack::new("my-app")
-///         .program(|cx| async move {
-///             // declare resources on `cx` here
-///             let _ = cx;
-///             Ok(outputs! {})
-///         })
-///         .main()
+/// fn main() -> App {
+///     Stack::new("my-app").program(|cx| async move {
+///         Ok(outputs! { stage: cx.stage() })
+///     })
 /// }
 /// ```
 ///
-/// Run the binary with `deploy`, `plan` or `destroy`.
+/// Run the binary with `graph`, `plan`, `deploy` or `destroy`.
 pub struct Stack {
     name: String,
     #[cfg(not(spelter_function))]
@@ -83,14 +78,73 @@ impl Stack {
     /// example to point it at an emulator.
     #[cfg(not(spelter_function))]
     pub fn provide<P: crate::registry::Manages>(mut self, provider: P) -> Self {
-        self.provide
-            .push(Box::new(move |scope| scope.provide(provider.clone())));
+        self.provide.push(Box::new(move |scope| {
+            scope.configure(Default::default(), provider.clone())
+        }));
         self
     }
 
     /// A program built to run as a function has no use for a provider.
     #[cfg(spelter_function)]
     pub fn provide<P>(self, _: P) -> Self {
+        self
+    }
+
+    /// Register the reader for a named secret without evaluating the program.
+    /// Use this on the reviewing host for an external document and when a
+    /// custom source must also be available during saved apply.
+    pub fn provide_secret<S: crate::SecretSource>(self) -> Self {
+        #[cfg(not(spelter_function))]
+        {
+            let mut configured = self;
+            configured
+                .provide
+                .push(Box::new(Scope::provide_secret::<S>));
+            configured
+        }
+        #[cfg(spelter_function)]
+        self
+    }
+
+    /// Register a named provider. Select it with `resource.provider("west")`
+    /// or use `scope.with_provider::<Aws>("west")` for a group of resources.
+    #[cfg(not(spelter_function))]
+    pub fn provide_as<P: crate::Manages>(mut self, name: impl Into<String>, provider: P) -> Self {
+        let config = crate::ProviderConfig {
+            local: false,
+            name: Some(name.into()),
+        };
+        self.provide.push(Box::new(move |scope| {
+            scope.configure(config.clone(), provider.clone())
+        }));
+        self
+    }
+
+    #[cfg(spelter_function)]
+    pub fn provide_as<P>(self, _: impl Into<String>, _: P) -> Self {
+        self
+    }
+
+    /// Register a named local implementation. A missing local name never
+    /// falls back to the default or to a live provider.
+    #[cfg(not(spelter_function))]
+    pub fn provide_local_as<P: crate::Manages>(
+        mut self,
+        name: impl Into<String>,
+        provider: P,
+    ) -> Self {
+        let config = crate::ProviderConfig {
+            local: true,
+            name: Some(name.into()),
+        };
+        self.provide.push(Box::new(move |scope| {
+            scope.configure(config.clone(), provider.clone())
+        }));
+        self
+    }
+
+    #[cfg(spelter_function)]
+    pub fn provide_local_as<P>(self, _: impl Into<String>, _: P) -> Self {
         self
     }
 
@@ -139,8 +193,9 @@ impl Stack {
     /// The program: an async function that declares resources on the scope
     /// it is given and returns the stack's outputs.
     ///
-    /// It runs on every deploy to collect what should exist, and again
-    /// inside each deployed function, so keep it to declarations.
+    /// A normal plan or deployment evaluates this function. Lambda also
+    /// evaluates it to find a handler. Applying a saved plan uses its closed
+    /// document instead. Keep side effects out of the declaration.
     pub fn program<F, Fut, O>(self, program: F) -> App
     where
         F: Fn(Scope) -> Fut + 'static,
@@ -165,17 +220,48 @@ impl Stack {
 /// How to run an operation on a stack.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// Select paths, unique IDs or globs together with their dependencies.
+    pub include: Vec<String>,
+    /// Block these paths, IDs or globs even when required as dependencies.
+    pub exclude: Vec<String>,
     /// The stage to target. Defaults to `$SPELTER_STAGE`, then `live_$USER`.
     pub stage: Option<String>,
     /// Default to registered local providers. An explicit `.remote()` still wins.
     pub local: bool,
     /// Take over resources that exist but were not created by this stack.
     pub adopt: bool,
-    /// Rerun actions even when their inputs are unchanged.
+    /// Check live objects for drift and rerun unchanged actions.
     pub force: bool,
 }
 
 impl Options {
+    /// Add a root to a partial deployment. Multiple includes form a union.
+    pub fn include(mut self, pattern: impl Into<String>) -> Self {
+        self.include.push(pattern.into());
+        self
+    }
+
+    /// Exclude matching resources. Planning fails if a selected resource needs one.
+    pub fn exclude(mut self, pattern: impl Into<String>) -> Self {
+        self.exclude.push(pattern.into());
+        self
+    }
+
+    #[cfg(not(spelter_function))]
+    pub(crate) fn filtered(&self) -> bool {
+        !self.include.is_empty() || !self.exclude.is_empty()
+    }
+
+    #[cfg(not(spelter_function))]
+    fn require_full(&self, operation: &str) -> Result<()> {
+        if self.filtered() {
+            return Err(Error::invalid(format!(
+                "{operation} cannot use --include or --exclude"
+            )));
+        }
+        Ok(())
+    }
+
     /// Options targeting this stage.
     pub fn stage(stage: impl Into<String>) -> Self {
         Options {

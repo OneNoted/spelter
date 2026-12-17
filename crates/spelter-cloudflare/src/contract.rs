@@ -41,6 +41,11 @@ impl Contract {
                 return Err(invalid());
             }
         }
+        if fields.values().filter(|kind| **kind == "Ai").count() > 1 {
+            return Err(Error::invalid(
+                "declare a single Workers AI binding per Worker",
+            ));
+        }
         Ok(Self {
             handler: handler.into(),
             fields: fields
@@ -132,6 +137,9 @@ impl Contract {
 
 fn matches_kind(value: &Binding, kind: &str) -> bool {
     match value {
+        Binding::Ai {} => kind == "Ai",
+        Binding::AiSearch { .. } => kind == "AiSearch",
+        Binding::Vectorize { .. } => kind == "Vectorize",
         Binding::PlainText { text } => match kind {
             "String" => true,
             "bool" => text.parse::<bool>().is_ok(),

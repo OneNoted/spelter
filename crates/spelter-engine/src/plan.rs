@@ -9,18 +9,18 @@ use spelter_core::{Difference, Given, Inputs, Seal, Sealed, Tree};
 use crate::seal::{SECRET, UNKNOWN, Veil, Veiled, show};
 
 /// What a deploy does to one resource.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
-    /// Declared and not yet deployed.
+    /// Declared and absent, including a confirmed target lost to drift.
     Create,
     /// Declared, not in state, and found in the cloud: taken over and
     /// brought to its declared props.
     Adopt,
     /// Deployed, and its props or what it is given changed.
     Update,
-    /// Changed in a way that needs a new resource: the new one is created,
-    /// dependents move to it, then the old one is deleted.
+    /// Needs another generation. See [Change::removals] for which objects
+    /// will be retained or deleted and when.
     Replace,
     /// Deployed and no longer declared.
     Delete,
@@ -89,7 +89,7 @@ impl Action {
 }
 
 /// One prop that differs from the last deploy.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PropChange {
     /// Where the value is, for example `tags.team`.
     pub path: String,
@@ -101,7 +101,7 @@ pub struct PropChange {
 }
 
 /// How what a resource is given changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantKind {
     /// Newly given.
@@ -113,7 +113,7 @@ pub enum GrantKind {
 }
 
 /// One capability a resource gains, loses or keeps in another form.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GrantChange {
     /// The field that holds the capability.
     pub field: String,
@@ -159,13 +159,43 @@ impl fmt::Display for GrantChange {
     }
 }
 
+/// What happens to a generation leaving the stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    /// The provider cannot create a successor beside this object.
+    BeforeReplacement,
+    /// Cleanup starts once all the desired resources have succeeded.
+    AfterDeployment,
+    /// Forget the state entry without touching the object.
+    Retain,
+}
+
+/// A physical generation the deployment will delete or stop managing.
+/// Its provider and destination may differ from the new generation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Removal {
+    pub disposition: Disposition,
+    pub instance: String,
+    #[serde(flatten)]
+    pub provider: spelter_core::ProviderConfig,
+    pub destination: Option<String>,
+    pub target: Option<String>,
+}
+
 /// What a deploy does to one resource, and why.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     /// The resource's ID.
     pub id: String,
     /// Its type, for example `AWS.S3.Bucket`.
     pub kind: String,
+    /// The selected configuration, including its local/remote mode.
+    #[serde(flatten)]
+    pub provider: spelter_core::ProviderConfig,
+    /// Public account/region or cluster identity reported by the provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
     /// The provider's public physical address, when known. Opaque engine
     /// instance IDs are omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,6 +204,10 @@ pub struct Change {
     pub renamed_from: Option<String>,
     /// What happens to it.
     pub action: Action,
+    /// Applying this change takes ownership of an existing object. A
+    /// replacement can also adopt its new target.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopting: bool,
     /// True if the action only happens should a value that is not known
     /// yet turn out to differ. The deploy then does this or nothing.
     pub conditional: bool,
@@ -181,19 +215,39 @@ pub struct Change {
     pub props: Vec<PropChange>,
     /// The capabilities that differ.
     pub grants: Vec<GrantChange>,
-    /// Replaced instances an earlier deploy left behind. This deploy
-    /// deletes them.
+    /// Changes in requested permissions including provider-specific grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::AccessChange>,
+    /// New deletion protection, only when changing the stored policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect: Option<bool>,
+    /// New retention policy, only when changing the stored policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain: Option<bool>,
+    /// Number of already displaced generations awaiting cleanup.
     pub leftovers: usize,
+    /// Displaced generations first, followed by the current one if removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removals: Vec<Removal>,
 }
 
 impl Change {
+    fn changes_management(&self) -> bool {
+        self.protect.is_some() || self.retain.is_some() || self.renamed_from.is_some()
+    }
+
     /// The change as the lines a plan shows for it, with ANSI colors if
     /// `color` is set.
     pub fn render(&self, color: bool) -> String {
+        self.render_in(color, None)
+    }
+
+    fn render_in(&self, color: bool, common: Option<&str>) -> String {
         let paint = Paint { color };
         let note = match (self.action, self.conditional) {
             (Action::Forget, _) => " retained",
             (Action::Adopt, _) => " exists already",
+            _ if self.adopting => " adopting an existing target",
             (_, true) => " if what it depends on changes",
             _ => "",
         };
@@ -204,10 +258,31 @@ impl Change {
             paint.dim(&format!("({})", self.kind)),
             paint.dim(note),
         );
+        if let Some(name) = &self.provider.name {
+            text.push_str(&format!(
+                "    provider {}{name}\n",
+                if self.provider.local { "local " } else { "" }
+            ));
+        } else if self.provider.local {
+            text.push_str("    provider local\n");
+        }
+        if let Some(destination) = &self.destination
+            && Some(destination.as_str()) != common
+        {
+            text.push_str(&format!("    destination {destination}\n"));
+        }
         if let Some(old) = &self.renamed_from {
             text.push_str(&format!("    renamed from {old}\n"));
         }
-        if self.action != Action::Noop
+        if let Some(protect) = self.protect {
+            let verb = if protect { "enable" } else { "disable" };
+            text.push_str(&format!("    {verb} deletion protection\n"));
+        }
+        if let Some(retain) = self.retain {
+            let verb = if retain { "retain" } else { "delete" };
+            text.push_str(&format!("    {verb} on removal\n"));
+        }
+        if (self.action != Action::Noop || self.changes_management())
             && let Some(target) = &self.target
         {
             text.push_str(&format!(
@@ -232,6 +307,101 @@ impl Change {
                 self.leftovers
             );
             text.push_str(&format!("    {}\n", paint.dim(&line)));
+        }
+        // A direct deletion already names the current target above.
+        let count = match self.action {
+            Action::Delete | Action::Forget => self.leftovers,
+            _ => self.removals.len(),
+        };
+        for removal in self.removals.iter().take(count) {
+            let when = match removal.disposition {
+                Disposition::BeforeReplacement => "delete before replacement",
+                Disposition::AfterDeployment => "delete after deployment",
+                Disposition::Retain => "retain",
+            };
+            let target = removal.target.as_ref().unwrap_or(&removal.instance);
+            let mut line = format!("{when} {target:?}");
+            if removal.provider != self.provider {
+                if removal.provider.local {
+                    line.push_str(" via local");
+                }
+                let name = removal.provider.name.as_deref().unwrap_or("default");
+                line.push_str(&format!(" provider {name}"));
+            }
+            if removal.destination != self.destination
+                && let Some(place) = &removal.destination
+            {
+                line.push_str(&format!(" at {place}"));
+            }
+            text.push_str(&format!("    {line}\n"));
+        }
+        if let Some(access) = &self.access {
+            if access.requires_review && !access.unresolved {
+                if access
+                    .after
+                    .as_ref()
+                    .is_some_and(|a| a.additional.is_none())
+                {
+                    text.push_str("    provider permissions unreported\n");
+                } else {
+                    text.push_str("    permissions require review\n");
+                }
+            }
+            let empty = Default::default();
+            let previous = access.before.as_ref().map_or(&empty, |a| &a.secrets);
+            let requested = access.after.as_ref().map_or(&empty, |a| &a.secrets);
+            for (mark, diff) in [
+                ("-", previous.difference(requested)),
+                ("+", requested.difference(previous)),
+            ] {
+                for secret in diff {
+                    text.push_str(&format!(
+                        "    {mark} secret {:?} → {}\n",
+                        secret.name, secret.pointer
+                    ));
+                }
+            }
+            let before = access.before.as_ref().and_then(|a| a.additional.as_ref());
+            let after = access.after.as_ref().and_then(|a| a.additional.as_ref());
+            let new_without_access = access.before.is_none()
+                && after.is_some_and(|v| v.as_object().is_some_and(|m| m.is_empty()));
+            if access.unresolved {
+                text.push_str("    permissions depend on unresolved inputs\n");
+            } else if !new_without_access && !crate::inspection::same_statement(before, after) {
+                if let (Some(before), Some(after)) = (before, after) {
+                    // Show exactly which provider requests changed, even for
+                    // two large policies that would otherwise abbreviate alike.
+                    let mut changes = Vec::new();
+                    collect(
+                        Some(&Tree::from(before.clone())),
+                        Some(&Tree::from(after.clone())),
+                        "provider access".into(),
+                        &mut changes,
+                    );
+                    for change in changes {
+                        let path = change.path;
+                        match (change.before, change.after) {
+                            (Some(old), Some(new)) => {
+                                text.push_str(&format!("    ~ {path}  {old} → {new}\n"))
+                            }
+                            (None, Some(new)) => text.push_str(&format!("    + {path}  {new}\n")),
+                            (Some(old), None) => text.push_str(&format!("    - {path}  {old}\n")),
+                            (None, None) => (),
+                        }
+                    }
+                } else {
+                    let show = |report: Option<&Value>, present: bool| match report {
+                        Some(v) => compact(v),
+                        None if present => "unreported".to_owned(),
+                        None => "none".to_owned(),
+                    };
+                    text.push_str(&format!(
+                        "    provider access  {} → {}\n",
+                        show(before, access.before.is_some()),
+                        show(after, access.after.is_some())
+                    ));
+                }
+            }
         }
         for grant in &self.grants {
             let (mark, action) = match grant.kind {
@@ -272,7 +442,8 @@ pub(crate) struct Work {
     pub(crate) migration: Option<crate::rename::Migration>,
     pub(crate) rows: BTreeMap<String, spelter_core::Row>,
     pub(crate) decided: Vec<Decided>,
-    pub(crate) secrets: BTreeMap<String, Value>,
+    // Plans outlive the resolution pass. Keep no readable credential bytes.
+    pub(crate) secret_pins: BTreeMap<String, Sealed>,
 }
 
 /// What a deploy will do, resource by resource.
@@ -288,8 +459,21 @@ pub struct Plan {
     pub stage: String,
     /// One entry per resource, declared ones first in declaration order.
     pub changes: Vec<Change>,
+    #[serde(
+        rename = "partial",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "partial"
+    )]
+    pub(crate) selection: Option<crate::Selection>,
     #[serde(skip)]
     pub(crate) work: Work,
+}
+
+fn partial<S: serde::Serializer>(
+    scope: &Option<crate::Selection>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(scope.is_some())
 }
 
 impl fmt::Debug for Plan {
@@ -314,18 +498,22 @@ const ORDER: [Action; 8] = [
 ];
 
 impl Plan {
+    /// Partial deployments preserve other resources and the stack outputs.
+    pub fn is_partial(&self) -> bool {
+        self.selection.is_some()
+    }
+
     /// How many resources get this action for certain.
     pub fn count(&self, action: Action) -> usize {
-        self.changes
-            .iter()
-            .filter(|change| change.action == action && !change.conditional)
-            .count()
+        count(&self.changes, action)
     }
 
     /// True if applying the plan changes nothing.
     pub fn is_noop(&self) -> bool {
         self.changes.iter().all(|change| {
-            matches!(change.action, Action::Read | Action::Noop) && change.leftovers == 0
+            matches!(change.action, Action::Read | Action::Noop)
+                && change.removals.is_empty()
+                && !change.changes_management()
         })
     }
 
@@ -336,39 +524,87 @@ impl Plan {
 
     /// The plan as text, with ANSI colors if `color` is set.
     pub fn render(&self, color: bool) -> String {
-        let paint = Paint { color };
-        let mut text = String::new();
-        let mut counts: Vec<String> = ORDER
-            .iter()
-            .filter_map(|&action| {
-                let count = self.count(action);
-                (count > 0).then(|| paint.action(action, &format!("{count} {}", action.summary())))
-            })
-            .collect();
-        for (action, message) in [(Action::Update, "may update"), (Action::Run, "may run")] {
-            let count = self
-                .changes
-                .iter()
-                .filter(|change| change.conditional && change.action == action)
-                .count();
-            if count > 0 {
-                counts.push(paint.action(action, &format!("{count} {message}")));
-            }
-        }
-        let headline = if counts.is_empty() {
-            "no changes".to_string()
-        } else {
-            counts.join(", ")
-        };
-        text.push_str(&format!("{}: {headline}\n", paint.underline("Plan")));
-        if !self.changes.is_empty() {
-            text.push('\n');
-        }
-        for change in &self.changes {
-            text.push_str(&change.render(color));
-        }
-        text
+        render_changes(&self.changes, color, self.is_partial())
     }
+}
+
+fn count(changes: &[Change], action: Action) -> usize {
+    changes
+        .iter()
+        .filter(|change| change.action == action && !change.conditional)
+        .count()
+}
+
+pub(crate) fn render_changes(changes: &[Change], color: bool, partial: bool) -> String {
+    let paint = Paint { color };
+    let mut text = String::new();
+    if partial {
+        text.push_str("Partial deployment. Other resources and stack outputs stay unchanged.\n");
+    }
+    let mut counts: Vec<String> = ORDER
+        .iter()
+        .filter_map(|&action| {
+            let count = count(changes, action);
+            (count > 0).then(|| paint.action(action, &format!("{count} {}", action.summary())))
+        })
+        .collect();
+    for (action, message) in [(Action::Update, "may update"), (Action::Run, "may run")] {
+        let count = changes
+            .iter()
+            .filter(|change| change.conditional && change.action == action)
+            .count();
+        if count > 0 {
+            counts.push(paint.action(action, &format!("{count} {message}")));
+        }
+    }
+    let management = changes
+        .iter()
+        .filter(|change| change.action == Action::Noop && change.changes_management())
+        .count();
+    if management != 0 {
+        counts.push(format!("{management} state change(s)"));
+    }
+    let leftovers: usize = changes.iter().map(|change| change.leftovers).sum();
+    if leftovers != 0 {
+        counts.push(format!("{leftovers} pending cleanup"));
+    }
+    let headline = if counts.is_empty() {
+        "no changes".to_string()
+    } else {
+        counts.join(", ")
+    };
+    text.push_str(&format!("{}: {headline}\n", paint.underline("Plan")));
+    let common = changes
+        .first()
+        .and_then(|first| first.destination.as_deref())
+        .filter(|&dest| {
+            changes.len() > 1
+                && changes
+                    .iter()
+                    .all(|change| change.destination.as_deref() == Some(dest))
+        });
+    if let Some(destination) = common {
+        text.push_str(&format!("Destination  {destination}\n"));
+    }
+    if !changes.is_empty() {
+        text.push('\n');
+    }
+    let mut unchanged = 0;
+    for change in changes {
+        if changes.len() > 6
+            && change.action == Action::Noop
+            && change.removals.is_empty()
+            && !change.changes_management()
+        {
+            unchanged += 1;
+        } else {
+            text.push_str(&change.render_in(color, common));
+        }
+    }
+    if unchanged > 0 {
+        text.push_str(&format!("• {unchanged} unchanged\n"));
+    }
+    text
 }
 
 impl fmt::Display for Plan {
@@ -394,10 +630,20 @@ fn compact(value: &Value) -> String {
         // Keep small structured values such as artifact descriptors intact.
         Value::Array(_) | Value::Object(_) => {
             let json = value.to_string();
-            if json.chars().count() > 256 {
-                "<see plan --json>".to_owned()
-            } else {
+            if json.chars().count() <= 256 {
                 json
+            } else if let Some(fields) = value.as_object() {
+                let keys = fields
+                    .keys()
+                    .map(|k| k.escape_default().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{{} …}} (plan --json for details)", shorten(&keys))
+            } else {
+                format!(
+                    "[{} items] (plan --json for details)",
+                    value.as_array().unwrap().len()
+                )
             }
         }
         other => shorten(&other.to_string()),
@@ -497,7 +743,6 @@ struct Leaf {
 /// List the leaves that differ between two values.
 fn collect(before: Option<&Veiled>, after: Option<&Veiled>, path: String, out: &mut Vec<Leaf>) {
     match (before, after) {
-        (Some(before), Some(after)) if before == after => {}
         (Some(Tree::Map(before)), Some(Tree::Map(after))) => {
             let mut keys: Vec<&String> = before.keys().chain(after.keys()).collect();
             keys.sort();
@@ -521,6 +766,10 @@ fn collect(before: Option<&Veiled>, after: Option<&Veiled>, path: String, out: &
                 );
             }
         }
+        // JSON equality alone equates +0.0 and -0.0. The policy and
+        // approved-input digests distinguish their encodings.
+        (Some(Tree::Number(a)), Some(Tree::Number(b))) if a.to_string() == b.to_string() => {}
+        (Some(a), Some(b)) if !matches!(a, Tree::Number(_)) && a == b => {}
         (None, None) => {}
         (before, after) => out.push(Leaf {
             path,

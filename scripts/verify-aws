@@ -138,7 +138,6 @@ def check_notes(resources, live, cli):
         {
             ("s3:ListBucket", resources["Notes"]["arn"]),
             ("s3:GetObject", objects),
-            ("s3:GetObjectVersion", objects),
             ("s3:PutObject", objects),
             ("ssm:GetParameter", parameter),
         },
@@ -300,13 +299,69 @@ def verify_absent(resources):
         )
 
 
+def reviewed_deploy(package, cli):
+    with tempfile.TemporaryDirectory(prefix="spelter-aws-review-") as directory:
+        root = Path(directory)
+        plan = root / "create.plan"
+        receipt = root / "receipt.json"
+        policy = root / "policy.json"
+        review = cli("plan", "--out", plan, "--json")
+        access = cli("permissions", plan, "--json")
+        policy.write_text(json.dumps(access))
+        options = [plan, "--expect", review["approval"], "--proof", "--policy", policy, "--json"]
+        require(cli("verify", *options)["proof"], "AWS approval failed verification")
+
+        # A Lambda is downstream of its bucket or queue. A broken package
+        # must stop the approved deployment before creating either one.
+        graph = cli("graph", "--plan", plan, "--json")
+        digests = {node["artifacts"]["zip"] for node in graph["nodes"].values()
+                   if node["kind"] == "AWS.Lambda.Function"}
+        require(len(digests) == 1, "Handlers for a package must share one executable")
+        archive = Path(os.environ["SPELTER_DIR"]) / "artifacts" / (digests.pop() + ".zip")
+        original = archive.read_bytes()
+        inventory = ("s3api", "list-buckets") if package == "notes" else ("sqs", "list-queues")
+        before = aws(*inventory)
+        try:
+            archive.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            for reason in ("changed", "missing"):
+                cli("apply", *options, "--receipt", receipt, refused=reason)
+                require(not cli("state", "export")["rows"] and not receipt.exists(),
+                        f"{reason} package left state or a receipt")
+                require(aws(*inventory) == before, f"{reason} package created an upstream resource")
+                archive.unlink(missing_ok=True)
+        finally:
+            archive.write_bytes(original)
+        print(f"Refused changed and missing {package} archives before any writes.", flush=True)
+
+        applied = cli("apply", *options, "--receipt", receipt)
+        require(len(applied["effects"]) == len(review["effects"]) > 0, "Missing AWS effects")
+        checked = cli("verify", *options, "--receipt", receipt)
+        require(checked["observed"] == len(applied["effects"]), "Unexpected AWS receipt")
+        require(not cli("apply", *options)["effects"], "Repeated approved apply wrote to AWS")
+        if package == "notes":
+            secret = os.environ["NOTES_WRITE_TOKEN"]
+            require(all(secret not in file.read_text() for file in [plan, receipt, policy]),
+                    "Secret leaked into AWS evidence")
+            grants = access["resources"]["Api"]["access"]
+            require(grants["secrets"] == [{"name": "NOTES_WRITE_TOKEN", "pointer": "/given/token/wiring"}],
+                    "The review must say which credential the Notes API receives")
+            require("parameter" in grants["additional"] and "publicUrl" in grants["additional"],
+                    "Implicit API grants are missing from the plan")
+        print(f"Verified the saved {package} plan, access and effect receipt.", flush=True)
+
+
 def exercise(package, live):
-    def cli(*command):
+    def cli(*command, refused=None):
         env = dict(os.environ, CARGO_MANIFEST_DIR=str(ROOT / "examples" / package))
         result = subprocess.run(
-            [binary, *command], env=env, check=True, text=True, stdout=subprocess.PIPE
+            [binary, *command], env=env, check=refused is None, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if refused else None,
         )
-        if command[0] in ("state", "plan", "drift"):
+        if refused:
+            require(result.returncode and refused in result.stderr,
+                    f"Expected refusal for a {refused} package")
+            return None
+        if command[0] == "state" or "--json" in command:
             return json.loads(result.stdout)
 
     target = json.loads(
@@ -317,7 +372,10 @@ def exercise(package, live):
     resources = {}
     log_groups = []
     try:
-        cli("deploy", "--yes")
+        if live:
+            cli("deploy", "--yes")
+        else:
+            reviewed_deploy(package, cli)
         rows = cli("state", "export")["rows"]
         resources = {name: row["current"]["attrs"] for name, row in rows.items()}
         for name, row in rows.items():

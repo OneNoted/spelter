@@ -35,7 +35,7 @@ struct Statement {
 enum Access {
     Account {
         cloud: Cloudflare,
-        zone: String,
+        zone: Option<String>,
         name: String,
         path: OnceCell<String>,
     },
@@ -46,24 +46,28 @@ enum Access {
 
 impl Access {
     async fn query(&self, op: &str, params: &[&str]) -> Result<Vec<Value>> {
-        let statements: Vec<Statement> = match self {
-            Self::Account {
-                cloud,
-                zone,
-                name,
-                path,
-            } => {
-                let api = cloud.api().await?;
-                let endpoint = path
+        let statements: Vec<Statement> =
+            match self {
+                Self::Account {
+                    cloud,
+                    zone,
+                    name,
+                    path,
+                } => {
+                    let api = cloud.api().await?;
+                    let endpoint = path
                     .get_or_try_init(|| async {
-                        let account = cloud
+                        let account = match zone {
+                            Some(zone) => cloud
                             .resolve_zone(
                                 zone,
                                 std::env::var("CLOUDFLARE_ACCOUNT_ID").ok(),
                                 std::env::var("CLOUDFLARE_ZONE_ID").ok(),
                             )
                             .await?
-                            .account;
+                            .account,
+                            None => super::selected_account()?,
+                        };
                         let prefix = format!("/accounts/{account}/d1/database");
                         let request = api.request(Method::GET, &prefix).query(&[("name", name)]);
                         let databases: Vec<Database> = api.send(request).await?;
@@ -81,20 +85,20 @@ impl Access {
                         Ok(format!("{prefix}/{}/query", db.uuid))
                     })
                     .await?;
-                api.send(
-                    api.request(Method::POST, endpoint)
-                        .json(&json!({"sql": QUERIES[op], "params":params})),
-                )
-                .await?
-            }
-            Self::Github(api) => {
-                api.send(
-                    api.request(Method::POST, "/v1")
-                        .json(&json!({"op":op,"params":params})),
-                )
-                .await?
-            }
-        };
+                    api.send(
+                        api.request(Method::POST, endpoint)
+                            .json(&json!({"sql": QUERIES[op], "params":params})),
+                    )
+                    .await?
+                }
+                Self::Github(api) => {
+                    api.send(
+                        api.request(Method::POST, "/v1")
+                            .json(&json!({"op":op,"params":params})),
+                    )
+                    .await?
+                }
+            };
         let mut statements = statements.into_iter();
         match (statements.next(), statements.next()) {
             (Some(s), None) if s.success => Ok(s.results),
@@ -127,10 +131,14 @@ pub struct D1State {
 
 impl D1State {
     pub fn new(cloud: Cloudflare, zone: impl Into<String>, database: impl Into<String>) -> Self {
+        Self::for_worker(cloud, Some(zone.into()), database.into())
+    }
+
+    pub(super) fn for_worker(cloud: Cloudflare, zone: Option<String>, name: String) -> Self {
         Self::connect(Access::Account {
             cloud,
-            zone: zone.into(),
-            name: database.into(),
+            zone,
+            name,
             path: OnceCell::new(),
         })
     }
@@ -289,6 +297,16 @@ impl Drop for Guard {
 }
 
 impl StateStore for D1State {
+    fn address(&self) -> Result<String> {
+        match &*self.access {
+            Access::Account { path, .. } => path
+                .get()
+                .map(|p| format!("d1:{p}"))
+                .ok_or_else(|| Error::invalid("read D1 state before reviewing a plan")),
+            Access::Github(api) => Ok(format!("d1:{}", api.base)),
+        }
+    }
+
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
             if matches!(*self.access, Access::Account { .. }) {

@@ -1,4 +1,4 @@
-use spelter_worker::{Bucket, D1, Kv, Queue, Secret, Service, WorkerBindings};
+use spelter_worker::{Ai, Bucket, D1, Kv, Queue, Secret, Service, Vectorize, WorkerBindings};
 
 #[derive(WorkerBindings)]
 pub struct App {
@@ -12,6 +12,9 @@ pub struct App {
     pub clicks: Queue,
     pub search: Service,
     pub token: Secret,
+    #[binding(name = "INFERENCE")]
+    pub ai: Ai,
+    pub docs: Vectorize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,6 +31,8 @@ fn values_and_references_are_the_only_supported_wire_forms() {
         clicks: Queue::new("clicks"),
         search: Service::new("search"),
         token: Secret::new("store-id", "api-key"),
+        ai: Ai,
+        docs: Vectorize::new("support-docs"),
     }
     .into_bindings();
     assert_eq!(
@@ -41,6 +46,8 @@ fn values_and_references_are_the_only_supported_wire_forms() {
             "IMAGES":{"type":"r2_bucket","bucket_name":"images"},
             "CLICKS":{"type":"queue","queue_name":"clicks"},
             "SEARCH":{"type":"service","service":"search"},
+            "INFERENCE":{"type":"ai"},
+            "DOCS":{"type":"vectorize","index_name":"support-docs"},
             "TOKEN":{"type":"secrets_store_secret","store_id":"store-id","secret_name":"api-key"}
         })
     );
@@ -114,4 +121,38 @@ fn an_empty_worker_still_has_a_unique_entry_point() {
     struct Empty {}
     assert!(Empty::CONTRACT.ends_with("::Empty\n"));
     assert!(Empty {}.into_bindings().is_empty());
+}
+
+pub struct PreviewCache(pub Kv);
+
+impl spelter_worker::Adapter for PreviewCache {
+    type Binding = Kv;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn into_binding(self) -> Kv {
+        self.0
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn connect(binding: Kv) -> worker::Result<Self> {
+        Ok(Self(binding))
+    }
+}
+
+#[derive(WorkerBindings)]
+pub struct Preview {
+    pub cache: PreviewCache,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_external_adapter_uses_the_underlying_platform_contract() {
+    assert_eq!(Preview::FIELDS, "CACHE=Kv\n");
+    let worker = Preview {
+        cache: PreviewCache(Kv::new("namespace")),
+    };
+    assert_eq!(
+        worker.into_bindings()["CACHE"],
+        spelter_worker::Binding::KvNamespace {
+            namespace_id: "namespace".into()
+        }
+    );
 }

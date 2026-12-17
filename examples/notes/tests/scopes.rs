@@ -1,5 +1,57 @@
 //! Inspect the actual S3 grants without building a Lambda or contacting AWS.
+use spelter::serde_json::json;
 use spelter::{Options, Stack};
+
+#[tokio::test]
+async fn reading_notes_does_not_authorize_historical_versions() {
+    let graph = Stack::new("demo")
+        .program(notes::stack)
+        .graph(&Options::stage("test"))
+        .await
+        .unwrap();
+    assert_eq!(graph.nodes["Api"].unpinned, ["zip"]);
+    let report = graph.permissions();
+    let read = &report.resources["Api"].access.bindings["read"];
+    assert_eq!(read.as_array().unwrap().len(), 2);
+    assert_eq!(read[0]["actions"], json!(["s3:GetObject"]));
+    assert_eq!(read[1]["actions"], json!(["s3:ListBucket"]));
+}
+
+#[tokio::test]
+async fn a_version_reader_needs_only_the_version_action_on_its_bucket() {
+    use spelter_aws::{lambda, s3};
+
+    #[derive(spelter::Bindings)]
+    struct Archive {
+        history: s3::GetObjectVersion<notes::Notes>,
+    }
+    async fn lookup(
+        archive: &Archive,
+        event: lambda::Event<String>,
+    ) -> Result<Vec<u8>, lambda::Error> {
+        Ok(archive.history.get("entry", &event.payload).await?)
+    }
+
+    let report = Stack::new("demo")
+        .program(|cx| async move {
+            cx.add(lambda::Function::new("Archive").events(lookup));
+            Ok(())
+        })
+        .graph(&Options::stage("test"))
+        .await
+        .unwrap()
+        .permissions();
+    let access = &report.resources["Archive"].access;
+    assert_eq!(access.bindings.len(), 1);
+    assert_eq!(
+        access.bindings["history"],
+        json!([{
+            "actions": ["s3:GetObjectVersion"],
+            "effect": "Allow",
+            "resources": [{ "$concat": [{ "$ref": ["Notes", "arn"] }, "/*"] }]
+        }])
+    );
+}
 
 #[tokio::test]
 async fn each_copy_of_notes_uses_its_own_bucket() {

@@ -172,7 +172,7 @@ impl Provider for Cloud {
             }
             let props = &request.inputs.props;
             let name = match props.get("name") {
-                Some(Tree::Leaf(Opaque::Unknown)) => unknown(),
+                Some(Tree::Leaf(spelter_core::Veil::Unknown)) => unknown(),
                 Some(Tree::String(name)) => Tree::from(name.as_str()),
                 _ => Tree::from(request.identity.physical_name()),
             };
@@ -182,7 +182,7 @@ impl Provider for Cloud {
             };
             let size = match props.get("size") {
                 Some(Tree::Number(size)) => Tree::Number(size.clone()),
-                Some(Tree::Leaf(Opaque::Unknown)) => unknown(),
+                Some(Tree::Leaf(spelter_core::Veil::Unknown)) => unknown(),
                 _ => Tree::from(json!(1)),
             };
             Ok(Planned {
@@ -274,15 +274,24 @@ impl Provider for Cloud {
 
 /// A pretend function. It reports what it was given, so a test can see
 /// what a provider is handed.
-pub struct Functions;
+#[derive(Default)]
+pub struct Functions(Mutex<BTreeMap<String, Value>>);
 
 impl Provider for Functions {
     fn stable_identity(&self, identity: Identity<'_>) -> Option<Value> {
         Some(json!({"name":identity.physical_name()}))
     }
 
-    fn observe<'a>(&'a self, _: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
-        Box::pin(async { Ok(None) })
+    fn observe<'a>(&'a self, req: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&req.identity.physical_name())
+                .cloned()
+                .map(|attrs| Observed { attrs, owned: true }))
+        })
     }
 
     fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
@@ -316,15 +325,23 @@ impl Provider for Functions {
                     )
                 })
                 .collect();
-            Ok(Tree::from(json!({
+            let attrs = json!({
                 "name": request.identity.physical_name(),
                 "given": given,
-            })))
+            });
+            self.0
+                .lock()
+                .unwrap()
+                .insert(request.identity.physical_name(), attrs.clone());
+            Ok(Tree::from(attrs))
         })
     }
 
-    fn delete<'a>(&'a self, _: Delete<'a>) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn delete<'a>(&'a self, req: Delete<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().remove(&req.identity.physical_name());
+            Ok(())
+        })
     }
 }
 
@@ -350,7 +367,7 @@ impl Program for Answers {
         })
     }
 
-    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Value>> {
+    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<spelter_core::Hidden>> {
         Box::pin(async move {
             let SecretRef::Named(name) = secret else {
                 return Err(Error::invalid("this program holds no secrets"));
@@ -359,7 +376,7 @@ impl Program for Answers {
                 .lock()
                 .unwrap()
                 .get(name)
-                .map(|value| json!(value))
+                .map(|value| spelter_core::Hidden::new(json!(value)))
                 .ok_or_else(|| {
                     Error::invalid(format!(
                         "the secret {name} is not set; export it or add it to .env"
@@ -407,7 +424,11 @@ impl World {
     pub fn on(cloud: Cloud, state: MemoryState) -> World {
         let mut providers = Providers::new();
         providers.insert("Test.Widget", Some("test-cloud"), Arc::new(cloud.clone()));
-        providers.insert("Test.Func", Some("test-cloud"), Arc::new(Functions));
+        providers.insert(
+            "Test.Func",
+            Some("test-cloud"),
+            Arc::new(Functions::default()),
+        );
         let slept = Arc::new(Mutex::new(Vec::new()));
         let record = slept.clone();
         // Random bytes come from a counter, so every run names things the

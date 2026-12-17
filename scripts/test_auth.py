@@ -1,0 +1,70 @@
+"""Check CLI dispatch with a private home, synthetic context and stand-in tools."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def check(root):
+    env = {"HOME": str(root), "PATH": str(root), "APP_SECRET": "not-for-tools",
+           "AWS_SECRET_ACCESS_KEY": "not-for-tools", "KUBECONFIG": str(root / "config")}
+    target = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug"
+    marker = root / "invoked"
+    for name in ("aws", "wrangler"):
+        command = root / name
+        command.write_text("""#!/bin/sh
+set -eu
+test -z "${AWS_SECRET_ACCESS_KEY:-}${APP_SECRET:-}${KUBECONFIG:-}" || exit 13
+printf '%s\\n' "$@" > "$HOME/invoked"
+if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
+""")
+        command.chmod(0o700)
+
+    def run(app, *args, ok=True, **extra):
+        marker.unlink(missing_ok=True)
+        result = subprocess.run([target / app, *args], cwd=root, env={**env, **extra},
+                                timeout=10, capture_output=True, text=True)
+        assert (result.returncode == 0) == ok, (args, result.stderr)
+        assert "not-for-tools" not in result.stdout + result.stderr
+        return result.stdout
+
+    metadata = json.loads(run("notes", "providers"))
+    assert metadata["auth"]["aws"]["profiles"] and metadata["auth"]["aws"]["login"]
+    assert not marker.exists()
+    listed = run("notes", "auth", "profiles", "aws", "--profile", "testing", AWS_PROFILE="dev")
+    assert json.loads(listed) == {"provider": "aws", "selected": "testing", "names": ["dev", "testing"]}
+    assert marker.read_text().splitlines() == ["configure", "list-profiles"]
+    run("notes", "auth", "login", "aws", ok=False)
+    assert not marker.exists()
+    run("notes", "auth", "login", "aws", "--profile", "dev", "--scope", "unused", ok=False)
+    assert not marker.exists()
+    run("notes", "auth", "login", "aws", "--profile", "testing")
+    assert marker.read_text().splitlines() == ["sso", "login", "--profile", "testing"]
+
+    for args, extra in [
+        ([], {}),
+        (["--scope=--help"], {}),
+        (["--scope", "account:read"], {"CLOUDFLARE_API_TOKEN": "not-for-tools"}),
+        (["--scope", "account:read", "--profile", "test"], {}),
+    ]:
+        run("triage", "auth", "login", "cloudflare", *args, ok=False, **extra)
+        assert not marker.exists()
+    run("triage", "auth", "login", "cloudflare", "--scope", "account:read", "--scope", "workers:write")
+    assert marker.read_text().splitlines() == ["login", "--scopes", "account:read", "workers:write"]
+    (root / "config").write_text(json.dumps({
+        "kind": "Config", "apiVersion": "v1", "current-context": "unselected",
+        "contexts": [{"name": "dev", "context": {"cluster": "test", "user": "exec"}}],
+        "users": [{"name": "exec", "user": {"exec": {"command": "aws", "args": ["never"]}}}],
+    }))
+    contexts = run("spelter", "auth", "profiles", "kubernetes", SPELTER_KUBE_CONTEXT="dev")
+    assert json.loads(contexts) == {"provider": "kubernetes", "selected": "dev", "names": ["dev"]}
+    assert not marker.exists()
+    run("spelter", "auth", "login", "kubernetes", ok=False)
+    assert not marker.exists()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        check(Path(directory))
+    print("Native profile discovery and login handoffs passed with local fixtures.")

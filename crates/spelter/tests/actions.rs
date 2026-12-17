@@ -214,3 +214,32 @@ async fn default_command_cache_tracks_source_and_parent_lock_but_ignores_build_o
     assert_eq!(count().await, 2);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn artifact_digests_are_compatible_with_saved_builds() -> spelter::Result<()> {
+    use spelter::Artifact;
+    let dir = tempfile::tempdir()?;
+    let app = dir.path().join("app");
+    std::fs::write(&app, b"abc")?;
+    let file = Artifact::from_path(&app)?;
+    let folder = Artifact::from_path(dir.path())?;
+    // SHA-256 over raw bytes, a length-prefixed file, and a tree with one entry.
+    assert_eq!(
+        Artifact::content_digest(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        file.digest,
+        "11b91d99f83eb732f931597827664b77d8a49a1c63ed53fce4a2ed4707f60cf7"
+    );
+    assert_eq!(
+        folder.digest,
+        "063fc3dcfa1fb4e96c86f3f071499c635493d49f1dd28dfe7c1016e97e757bdf"
+    );
+    assert_eq!(file.read_file()?, b"abc");
+    assert_eq!(folder.read_dir()?[std::path::Path::new("app")], b"abc");
+    std::fs::write(&app, b"xyz")?;
+    assert!(folder.read_dir().is_err());
+    assert!(file.read_file().is_err());
+    Ok(())
+}

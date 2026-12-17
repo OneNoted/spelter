@@ -1,38 +1,18 @@
-//! Bindings connect a resource to the function that uses it.
+//! A binding declares the access and configuration a runtime client needs.
 //!
-//! What a function may touch is a type. Each field is one capability on one
-//! resource:
+//! During declaration the provider reads the grants for each field. At
+//! startup, the runtime supplies those fields to the handler. For example,
+//! a Lambda given `s3::GetObject<Photos>` can call `get` on that field.
+//! A call to `put` fails to compile. Code that constructs a separate SDK
+//! client uses the credentials available to that process.
 //!
-//! ```ignore
-//! #[derive(Bindings)]
-//! struct Api {
-//!     read: s3::GetObject<Notes>,
-//!     write: s3::PutObject<Notes>,
-//! }
-//!
-//! async fn serve(api: &Api, request: Request) -> Result<Response<Body>, lambda::Error> {
-//!     let note = api.read.get("shopping").await?;
-//!     // ...
-//! }
-//! ```
-//!
-//! That struct is used twice. While the stack is planned, spelter asks each
-//! field what it needs: the bucket to declare, what the function must be
-//! allowed, and what to pass to the running code. Inside the deployed
-//! function it builds the struct, with a real client per field, and hands
-//! it to the handler.
-//!
-//! Three things follow from the types alone:
-//!
-//! - A client only has the operations its field was granted.
-//!   `api.read.put(...)` does not compile.
-//! - Planning a host records the grant without constructing a client.
-//!   A caller connecting separately to a deployment uses its own credentials.
-//! - A grant no code uses is an unused field, and the compiler says so.
+//! A grant's `allow` statements are what the host must enforce. Its
+//! human-readable label helps explain the request.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -64,6 +44,7 @@ pub trait Host: 'static {
 /// One capability as a program declared it.
 #[derive(Clone)]
 pub(crate) struct Granted {
+    owner: Option<Arc<()>>,
     pub(crate) capability: String,
     pub(crate) may: Option<String>,
     pub(crate) on: Vec<String>,
@@ -73,8 +54,9 @@ pub(crate) struct Granted {
 
 #[derive(Clone)]
 enum Node {
+    Invalid(String),
     One(Granted),
-    Many(BTreeMap<String, Node>),
+    Many(BTreeMap<String, (Node, &'static std::panic::Location<'static>)>),
 }
 
 /// What a binding asks for while the stack is planned: what the host must
@@ -93,6 +75,7 @@ impl<H: Host, W> Grant<H, W> {
     pub fn new(capability: &str, wiring: impl Into<Input<W>>) -> Self {
         Grant {
             node: Node::One(Granted {
+                owner: None,
                 capability: capability.to_string(),
                 may: None,
                 on: Vec::new(),
@@ -108,8 +91,20 @@ impl<H: Host, W> Grant<H, W> {
     /// the resource.
     pub fn may<R: Resource>(mut self, verb: &str, resource: &Handle<R>) -> Self {
         if let Node::One(granted) = &mut self.node {
+            if granted
+                .owner
+                .as_ref()
+                .is_some_and(|o| !Arc::ptr_eq(o, &resource.owner))
+            {
+                self.node =
+                    Node::Invalid("binding targets belong to different stack evaluations".into());
+                return self;
+            }
+            granted.owner = Some(resource.owner.clone());
             granted.may = Some(verb.to_string());
             granted.on.push(resource.id().to_string());
+        } else if matches!(&self.node, Node::Many(_)) {
+            self.node = Node::Invalid("put may on the individual binding, not its group".into());
         }
         self
     }
@@ -118,6 +113,8 @@ impl<H: Host, W> Grant<H, W> {
     pub fn allow(mut self, allow: impl Into<Input<H::Allow>>) -> Self {
         if let Node::One(granted) = &mut self.node {
             granted.allow.push(allow.into().pending);
+        } else if matches!(&self.node, Node::Many(_)) {
+            self.node = Node::Invalid("put allow on the individual binding, not its group".into());
         }
         self
     }
@@ -133,9 +130,30 @@ impl<H: Host> Grant<H, Group> {
     }
 
     /// Add the grant of one field.
-    pub fn field<W>(mut self, name: &str, grant: Grant<H, W>) -> Self {
+    #[track_caller]
+    pub fn field<W>(self, name: &str, grant: Grant<H, W>) -> Self {
+        self.field_at(name, grant, std::panic::Location::caller())
+    }
+
+    /// The derive macro supplies the location of the field identifier.
+    #[doc(hidden)]
+    pub fn field_at<W>(
+        mut self,
+        name: &str,
+        grant: Grant<H, W>,
+        caller: &'static std::panic::Location<'static>,
+    ) -> Self {
         if let Node::Many(fields) = &mut self.node {
-            fields.insert(name.to_string(), grant.node);
+            if name.is_empty() || name.contains('.') {
+                self.node = Node::Invalid(format!(
+                    "invalid binding field {name:?}. Use a group for nested fields"
+                ));
+            } else if fields
+                .insert(name.to_string(), (grant.node, caller))
+                .is_some()
+            {
+                self.node = Node::Invalid(format!("binding field {name:?} is declared twice"));
+            }
         }
         self
     }
@@ -145,34 +163,111 @@ impl<H: Host> Grant<H, Group> {
 /// field that holds it.
 #[derive(Clone, Default)]
 pub struct Given {
+    owner: Option<Arc<()>>,
     pub(crate) by_field: BTreeMap<String, Granted>,
+    pub(crate) locations: BTreeMap<String, &'static std::panic::Location<'static>>,
 }
 
-fn flatten(node: Node, path: String, into: &mut BTreeMap<String, Granted>) {
+fn flatten(node: Node, path: String, into: &mut Given) -> Result<()> {
     match node {
+        Node::Invalid(message) => return Err(Error::invalid(message)),
         Node::One(granted) => {
-            into.insert(path, granted);
+            if let Some(owner) = &granted.owner {
+                into.check_owner(owner)?;
+            }
+            into.by_field.insert(path, granted);
         }
         Node::Many(fields) => {
-            for (name, node) in fields {
+            for (name, (node, caller)) in fields {
                 let path = if path.is_empty() {
                     name
                 } else {
                     format!("{path}.{name}")
                 };
-                flatten(node, path, into);
+                into.locations.insert(path.clone(), caller);
+                flatten(node, path, into)?;
             }
         }
     }
+    Ok(())
 }
 
 impl Given {
+    pub(crate) fn check_owner(&self, owner: &Arc<()>) -> Result<()> {
+        if self.owner.as_ref().is_some_and(|o| !Arc::ptr_eq(o, owner)) {
+            return Err(Error::invalid(
+                "binding belongs to a different stack evaluation",
+            ));
+        }
+        Ok(())
+    }
+
     /// What the bindings `B` ask of a host of kind `H`. Declares whatever
     /// they name on `cx`.
     pub fn of<H: Host, B: Bindings<H>>(cx: &Scope) -> Result<Given> {
-        let mut by_field = BTreeMap::new();
-        flatten(B::grant(cx)?.node, String::new(), &mut by_field);
-        Ok(Given { by_field })
+        let mut given = Given {
+            owner: Some(cx.owner().clone()),
+            ..Default::default()
+        };
+        flatten(B::grant(cx)?.node, String::new(), &mut given)?;
+        Ok(given)
+    }
+}
+
+/// The public part of a capability that a host can render at declaration time.
+/// A provider that needs outputs or secret values must use [`allowed`] at apply.
+pub struct StaticGrant<A> {
+    pub capability: String,
+    pub allow: Vec<A>,
+    pub wiring: serde_json::Value,
+}
+
+impl Given {
+    /// Tie a static binding to the managed resource fulfilling it. Hosts
+    /// that resolve symbolic service names use this to retain field-level
+    /// edges in the graph and to schedule the resource before its consumer.
+    pub fn target<R: Resource>(&mut self, field: &str, handle: &Handle<R>) -> Result<()> {
+        self.check_owner(&handle.owner)?;
+        let grant = self
+            .by_field
+            .get_mut(field)
+            .ok_or_else(|| Error::invalid(format!("no binding at field {field:?}")))?;
+        if !grant.on.iter().any(|id| id == handle.id()) {
+            grant.on.push(handle.id().into());
+        }
+        Ok(())
+    }
+
+    /// Lower bindings into a declarative API such as a Kubernetes pod spec.
+    /// No callbacks run. References, named secrets and held values fail closed.
+    pub fn static_grants<H: Host>(&self) -> Result<BTreeMap<String, StaticGrant<H::Allow>>> {
+        self.by_field
+            .iter()
+            .map(|(field, grant)| {
+                let unresolved = || {
+                    Error::invalid(format!(
+                        "binding {field:?} needs public, static wiring for this host"
+                    ))
+                };
+                let allow = grant
+                    .allow
+                    .iter()
+                    .map(|value| {
+                        Ok(serde_json::from_value(
+                            value.as_plain().ok_or_else(unresolved)?,
+                        )?)
+                    })
+                    .collect::<Result<_>>()?;
+                Ok((
+                    field.clone(),
+                    StaticGrant {
+                        capability: grant.capability.clone(),
+                        allow,
+                        wiring: grant.wiring.as_plain().ok_or_else(unresolved)?,
+                    },
+                ))
+            })
+            .collect()
     }
 }
 
@@ -206,6 +301,8 @@ mod sealed {
 /// A type of wiring: any value that can be written and read back, or a
 /// [`Group`] of them.
 pub trait Wiring: Sized + sealed::Sealed {
+    #[doc(hidden)]
+    const DEFAULT_CONTRACT: BindingContract = BindingContract::Label("");
     #[doc(hidden)]
     fn from_part(part: Option<PartHandle>, path: String) -> Result<Self>;
 }
@@ -252,6 +349,7 @@ impl<T: DeserializeOwned> Wiring for crate::Secret<T> {
 impl sealed::Sealed for Group {}
 
 impl Wiring for Group {
+    const DEFAULT_CONTRACT: BindingContract = BindingContract::Opaque;
     fn from_part(part: Option<PartHandle>, path: String) -> Result<Self> {
         match part {
             Some(PartHandle(Part::Many(fields))) => Ok(Group { fields, path }),
@@ -270,6 +368,7 @@ impl Wiring for Group {
 /// Build the bindings `B` inside a running host, from the wiring the
 /// deploy passed it: by field path, what each capability wired.
 pub async fn connect<H: Host, B: Bindings<H>>(wiring: Wired, env: &H::Env) -> Result<B> {
+    spelter_core::check_binding_paths(&wiring)?;
     let mut root: BTreeMap<String, Part> = BTreeMap::new();
     let mut whole = None;
     for (path, data) in wiring {
@@ -289,7 +388,9 @@ pub async fn connect<H: Host, B: Bindings<H>>(wiring: Wired, env: &H::Env) -> Re
                 .or_insert_with(|| Part::Many(BTreeMap::new()));
             match entry {
                 Part::Many(next) => fields = next,
-                Part::One(_) => break,
+                Part::One(_) => {
+                    return Err(Error::invalid(format!("binding collision at {path:?}")));
+                }
             }
         }
     }
@@ -298,6 +399,7 @@ pub async fn connect<H: Host, B: Bindings<H>>(wiring: Wired, env: &H::Env) -> Re
         None if root.is_empty() => None,
         None => Some(PartHandle(Part::Many(root))),
     };
+    B::CONTRACT.check(part.as_ref().map(|p| &p.0), "")?;
     B::connect(B::Wiring::from_part(part, String::new())?, env).await
 }
 
@@ -313,6 +415,7 @@ pub type Wired = BTreeMap<String, Data>;
 pub fn allowed<H: Host>(
     given: &BTreeMap<String, spelter_core::Given<Hidden>>,
 ) -> Result<(Vec<H::Allow>, Wired)> {
+    spelter_core::check_binding_paths(given)?;
     let mut allow = Vec::new();
     let mut wiring = BTreeMap::new();
     for (field, entry) in given {
@@ -324,10 +427,75 @@ pub fn allowed<H: Host>(
                     ))
                 })?);
             }
+        } else if !matches!(entry.allow, Tree::Null) {
+            return Err(Error::invalid(format!(
+                "the permissions of binding {field:?} must be a list"
+            )));
         }
         wiring.insert(field.clone(), entry.wiring.clone());
     }
     Ok((allow, wiring))
+}
+
+/// The public, static shape of a binding, available in both deploy and
+/// runtime builds. Hosts can compare the compiled artifact to the planner
+/// without starting the application or invoking `grant` in the runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum BindingContract {
+    /// A named group. Each entry identifies a field, its Rust spelling
+    /// and the compiled contract of its type.
+    Fields(
+        &'static str,
+        &'static [(&'static str, &'static str, BindingContract)],
+    ),
+    /// A custom group that performs its own shape checks.
+    Opaque,
+    /// Public metadata for a single capability.
+    Label(&'static str),
+    Number(u64),
+    Group(&'static [BindingContract]),
+}
+
+impl BindingContract {
+    // Check the whole tree before a connector can open its first client.
+    fn check(&self, part: Option<&Part>, path: &str) -> Result<()> {
+        let join = |field: &str| {
+            if path.is_empty() {
+                field.to_string()
+            } else {
+                format!("{path}.{field}")
+            }
+        };
+        match (self, part) {
+            (Self::Opaque, _) => Ok(()),
+            (Self::Fields(_, _), Some(Part::One(_))) => Err(Error::invalid(format!(
+                "expected a group of bindings at `{path}`"
+            ))),
+            (Self::Fields(_, fields), part) => {
+                let supplied = match part {
+                    Some(Part::Many(items)) => Some(items),
+                    _ => None,
+                };
+                if let Some(extra) = supplied
+                    .into_iter()
+                    .flat_map(|m| m.keys())
+                    .find(|key| !fields.iter().any(|(name, _, _)| name == key))
+                {
+                    return Err(Error::invalid(format!(
+                        "unexpected binding at `{}`",
+                        join(extra)
+                    )));
+                }
+                for (name, _, child) in *fields {
+                    child.check(supplied.and_then(|m| m.get(*name)), &join(name))?;
+                }
+                Ok(())
+            }
+            (_, Some(Part::One(_))) => Ok(()),
+            _ => Err(nothing_wired(path)),
+        }
+    }
 }
 
 /// What a function is given: one capability, or a struct or tuple of them.
@@ -340,31 +508,42 @@ pub fn allowed<H: Host>(
 ///
 /// # Writing a capability
 ///
-/// A capability is ordinary code: one `impl` that holds both halves.
+/// Put the grant and client constructor in the same implementation. This
+/// host supplies a map of settings to each process. Its provider must
+/// enforce the requested reads when preparing that map.
 ///
-/// ```ignore
-/// impl<B: Declare<Resource = Bucket> + Default + 'static> Bindings<lambda::Function> for GetObject<B> {
-///     /// What the client needs at run time: the bucket's name.
+/// ```
+/// use spelter::{Bindings, Grant, Host, Result, Scope, bail};
+/// use std::collections::BTreeMap;
+///
+/// struct Site;
+/// impl Host for Site {
+///     type Allow = String;
+///     type Env = BTreeMap<String, String>;
+/// }
+///
+/// struct Title(String);
+///
+/// impl Bindings<Site> for Title {
 ///     type Wiring = String;
 ///
-///     /// While the stack is planned: what to allow, and what to pass on.
-///     fn grant(cx: &Scope) -> Result<Grant<lambda::Function, String>> {
-///         let bucket = cx.resolve::<B>();
-///         Ok(Grant::new("AWS.S3.GetObject", &bucket.name)
-///             .may("read", &bucket)
-///             .allow(Statement::allow(["s3:GetObject"], [interpolate!("{}/*", bucket.arn)])))
+///     fn grant(_: &Scope) -> Result<Grant<Site, String>> {
+///         Ok(Grant::new("Settings.Read", "title").allow("read:title"))
 ///     }
 ///
-///     /// Inside the function: the same value comes back.
-///     async fn connect(bucket: String, env: &lambda::Env) -> Result<Self> {
-///         Ok(GetObject::new(env.s3(), bucket))
+///     async fn connect(key: String, settings: &BTreeMap<String, String>) -> Result<Self> {
+///         let Some(value) = settings.get(&key) else {
+///             bail!("missing setting {key}");
+///         };
+///         Ok(Title(value.clone()))
 ///     }
 /// }
-/// ```
 ///
-/// The wiring has one type on both sides, and spelter carries it from the
-/// deploy to the running code under the name of the field that holds the
-/// capability. There is no environment variable to name twice.
+/// #[derive(Bindings)]
+/// struct Page {
+///     title: Title,
+/// }
+/// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not something a `{H}` can be given",
     label = "not a binding a `{H}` can hold",
@@ -373,6 +552,12 @@ pub fn allowed<H: Host>(
     note = "a function must be given a handler before it can be declared"
 )]
 pub trait Bindings<H: Host>: Sized + 'static {
+    /// Public description of the wiring expected by this compiled type.
+    /// Derive records each field and its nested contract. Custom clients
+    /// should identify any settings that affect the interpretation of their
+    /// wiring. Never include secret material.
+    const CONTRACT: BindingContract = Self::Wiring::DEFAULT_CONTRACT;
+
     /// What is passed from the deploy to the running code. For a struct of
     /// bindings this is [`Group`].
     type Wiring: Wiring;
@@ -386,7 +571,57 @@ pub trait Bindings<H: Host>: Sized + 'static {
     fn connect(wiring: Self::Wiring, env: &H::Env) -> impl Future<Output = Result<Self>>;
 }
 
+/// Construct an application client from one or more typed bindings. The
+/// settings are consumed only when the process starts. The declaration and
+/// permission graph remain those of the original fields.
+///
+/// Use `type Database = Connected<Login>;` to expose only a live client to
+/// handlers. See the Postgres and Redis clients in the Links application.
+pub trait Connector: Sized + 'static {
+    type Client: 'static;
+    fn open(self) -> impl Future<Output = Result<Self::Client>>;
+}
+
+/// A client connected at runtime. Planning only inspects the fields of
+/// `B`. No client constructor runs in the deployer.
+pub struct Connected<B: Connector>(B::Client);
+
+impl<B: Connector> Connected<B> {
+    /// Take ownership, for example when the client needs a mutable connection.
+    pub fn into_inner(self) -> B::Client {
+        self.0
+    }
+}
+
+impl<B: Connector> std::ops::Deref for Connected<B> {
+    type Target = B::Client;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<B: Connector> std::ops::DerefMut for Connected<B> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<H: Host, B: Bindings<H> + Connector> Bindings<H> for Connected<B> {
+    const CONTRACT: BindingContract = B::CONTRACT;
+    type Wiring = B::Wiring;
+
+    fn grant(cx: &Scope) -> Result<Grant<H, Self::Wiring>> {
+        B::grant(cx)
+    }
+
+    async fn connect(wiring: Self::Wiring, env: &H::Env) -> Result<Self> {
+        let settings = B::connect(wiring, env).await?;
+        settings.open().await.map(Self)
+    }
+}
+
 impl<H: Host> Bindings<H> for () {
+    const CONTRACT: BindingContract = BindingContract::Fields("()", &[]);
     type Wiring = Group;
 
     fn grant(_: &Scope) -> Result<Grant<H, Group>> {
@@ -401,6 +636,7 @@ impl<H: Host> Bindings<H> for () {
 macro_rules! tuple_bindings {
     ($(($name:ident, $index:tt)),+) => {
         impl<H: Host, $($name: Bindings<H>),+> Bindings<H> for ($($name,)+) {
+            const CONTRACT: BindingContract = BindingContract::Fields("tuple", &[$((stringify!($index), "", $name::CONTRACT)),+]);
             type Wiring = Group;
 
             fn grant(cx: &Scope) -> Result<Grant<H, Group>> {

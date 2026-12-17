@@ -8,17 +8,40 @@ use std::sync::Arc;
 
 use serde_json::Value as Json;
 use spelter_core::{
-    BoxFuture, Call, Data, Document, Error, Expr, Hole, Inputs, Program, Result, SecretRef, Tree,
+    BoxFuture, Call, Data, Document, Error, Expr, Hidden, Hole, Inputs, Program, Result, SecretRef,
+    Tree,
 };
 
 use crate::binding::Given;
 use crate::resource::{Declaration, RemovalPolicy};
-use crate::value::{Function, Later, Pending, SecretReader};
+use crate::value::{Function, Later, Pending, SecretReader, Shared};
 
 type Check = dyn Fn(&Json) -> Result<bool> + Send + Sync;
 
+enum Operation {
+    Function(Arc<Function>),
+    Shared(Arc<dyn Shared>),
+}
+
+impl Operation {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Function(a), Self::Function(b)) => Arc::ptr_eq(a, b),
+            (Self::Shared(a), Self::Shared(b)) => a.same(&**b),
+            _ => false,
+        }
+    }
+
+    fn run(&self, args: Vec<Data>) -> BoxFuture<'_, Result<Data>> {
+        match self {
+            Self::Function(f) => f(args),
+            Self::Shared(task) => task.evaluate(),
+        }
+    }
+}
+
 struct Callback {
-    function: Arc<Function>,
+    operation: Operation,
     // Zero-argument computations belong to this evaluation, even if the
     // caller constructed the Output once and reuses it across deploys.
     result: tokio::sync::OnceCell<Data>,
@@ -31,11 +54,37 @@ pub(crate) struct Kept {
     closures: Vec<Callback>,
     actions: BTreeMap<String, Arc<Function>>,
     checks: BTreeMap<String, Box<Check>>,
-    held: Vec<Arc<Json>>,
+    held: Vec<Arc<Hidden>>,
     readers: HashMap<&'static str, SecretReader>,
 }
 
 impl Kept {
+    fn register(&mut self, reader: SecretReader, errors: &mut Vec<String>) {
+        let known = self.readers.entry(reader.name).or_insert(reader);
+        if known.source != reader.source {
+            errors.push(format!(
+                "different SecretSource types use the same name {:?}. Use one type per source",
+                reader.name
+            ));
+        }
+    }
+
+    fn intern(&mut self, operation: Operation) -> u32 {
+        if let Some(id) = self
+            .closures
+            .iter()
+            .position(|k| k.operation.same(&operation))
+        {
+            return id as u32;
+        }
+        let id = self.closures.len();
+        self.closures.push(Callback {
+            operation,
+            result: tokio::sync::OnceCell::new(),
+        });
+        id as u32
+    }
+
     /// Turn a value as the program built it into the document's form,
     /// keeping what the document can only point at.
     fn lower(&mut self, pending: &Pending, errors: &mut Vec<String>) -> Expr {
@@ -45,29 +94,20 @@ impl Kept {
             Later::Concat(parts) => Tree::Leaf(Hole::Concat(
                 parts.iter().map(|part| self.lower(part, errors)).collect(),
             )),
-            Later::Call(function, arguments) => {
-                let known = self
-                    .closures
+            Later::Shared(task) => Tree::Leaf(Hole::Call(Call {
+                closure: self.intern(Operation::Shared(task.clone())),
+                args: Vec::new(),
+            })),
+            Later::Call(function, arguments) => Tree::Leaf(Hole::Call(Call {
+                closure: self.intern(Operation::Function(function.clone())),
+                args: arguments
                     .iter()
-                    .position(|kept| Arc::ptr_eq(&kept.function, function));
-                let closure = known.unwrap_or_else(|| {
-                    self.closures.push(Callback {
-                        function: function.clone(),
-                        result: tokio::sync::OnceCell::new(),
-                    });
-                    self.closures.len() - 1
-                });
-                Tree::Leaf(Hole::Call(Call {
-                    closure: closure as u32,
-                    args: arguments
-                        .iter()
-                        .map(|argument| self.lower(argument, errors))
-                        .collect(),
-                }))
-            }
-            Later::Named(name, reader) => {
-                self.readers.insert(name, *reader);
-                Tree::Leaf(Hole::Secret(SecretRef::Named(name.to_string())))
+                    .map(|argument| self.lower(argument, errors))
+                    .collect(),
+            })),
+            Later::Named(reader) => {
+                self.register(*reader, errors);
+                Tree::Leaf(Hole::Secret(SecretRef::Named(reader.name.to_string())))
             }
             Later::Held(value) => {
                 let known = self.held.iter().position(|kept| Arc::ptr_eq(kept, value));
@@ -101,11 +141,11 @@ impl Program for Kept {
         match self.closures.get(closure as usize) {
             Some(call) if args.is_empty() => Box::pin(async move {
                 call.result
-                    .get_or_try_init(|| (call.function)(args))
+                    .get_or_try_init(|| call.operation.run(args))
                     .await
                     .cloned()
             }),
-            Some(call) => (call.function)(args),
+            Some(call) => call.operation.run(args),
             None => Box::pin(async move {
                 Err(Error::msg(format!(
                     "spelter bug: the document calls function {closure}, which the program does not hold"
@@ -114,13 +154,23 @@ impl Program for Kept {
         }
     }
 
-    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Json>> {
+    fn secret_help(&self, name: &str) -> Option<String> {
+        Some(
+            self.readers
+                .get(name)
+                .and_then(|r| r.help)
+                .map(str::to_owned)
+                .unwrap_or_else(crate::secret::help),
+        )
+    }
+
+    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Hidden>> {
         Box::pin(async move {
             match secret {
-                SecretRef::Named(name) => match self.readers.get(name.as_str()) {
-                    Some(read) => Ok(Json::String(read()?.into_exposed())),
-                    None => Ok(Json::String(crate::secret::lookup(name)?.into_exposed())),
-                },
+                SecretRef::Named(name) => Hidden::try_from(match self.readers.get(name.as_str()) {
+                    Some(reader) => (reader.read)()?,
+                    None => crate::secret::lookup(name)?,
+                }),
                 SecretRef::Held(number) => self
                     .held
                     .get(*number as usize)
@@ -138,6 +188,7 @@ impl Program for Kept {
 /// Everything a program has declared so far.
 #[derive(Default)]
 pub(crate) struct Declared {
+    pub(crate) sources: crate::Sources,
     resources: Vec<spelter_core::Resource>,
     index: HashMap<String, usize>,
     kept: Kept,
@@ -147,12 +198,150 @@ pub(crate) struct Declared {
 
 /// Everything a program declared, once it is done.
 pub(crate) struct Collected {
+    pub(crate) selection: Option<spelter_engine::Selection>,
+    pub(crate) sources: crate::Sources,
     pub(crate) document: Document,
     pub(crate) kept: Kept,
     pub(crate) providers: spelter_engine::Providers,
 }
 
+impl Collected {
+    pub(crate) fn select(&mut self, options: &crate::Options) -> Result<()> {
+        self.selection = spelter_engine::Selection::project(
+            &mut self.document,
+            &options.include,
+            &options.exclude,
+        )?;
+        if self.selection.is_some() {
+            let ids: std::collections::BTreeSet<_> = self
+                .document
+                .resources
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect();
+            self.sources.retain(|id, _| ids.contains(id.as_str()));
+        }
+        Ok(())
+    }
+
+    /// An external document has not earned access to the host's environment.
+    /// Check every request before reading the first one.
+    pub(crate) fn require_registered_sources(&self) -> Result<()> {
+        let inputs = self
+            .document
+            .resources
+            .iter()
+            .flat_map(|r| r.secret_inputs());
+        let outputs = self.document.outputs.values().flat_map(Expr::named_secrets);
+        for usage in inputs.chain(outputs) {
+            if !self.kept.readers.contains_key(usage.name.as_str()) {
+                return Err(Error::invalid(format!(
+                    "unregistered secret {:?}. Register the source with Stack::provide_secret on the reviewing host",
+                    usage.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish native build steps before handing a document to the engine.
+    /// No state, secret, resource output or host credential is supplied to
+    /// these functions. As with all native authoring, the program itself
+    /// is trusted. Only the resulting public data crosses the boundary.
+    pub(crate) async fn materialize(&mut self) -> Result<()> {
+        for resource in &mut self.document.resources {
+            let resolve = async {
+                resource.inputs.props = self.kept.freeze(&resource.inputs.props).await?;
+                for grant in resource.inputs.given.values_mut() {
+                    grant.allow = self.kept.freeze(&grant.allow).await?;
+                    grant.wiring = self.kept.freeze(&grant.wiring).await?;
+                }
+                Ok::<_, Error>(())
+            };
+            resolve.await.map_err(|e| e.context(&resource.id))?;
+        }
+        for (name, value) in &mut self.document.outputs {
+            *value = self
+                .kept
+                .freeze(value)
+                .await
+                .map_err(|e| e.context(format!("output {name}")))?;
+        }
+        self.document.check_closed()
+    }
+}
+
+impl Kept {
+    fn freeze<'a>(&'a self, expr: &'a Expr) -> BoxFuture<'a, Result<Expr>> {
+        Box::pin(async move {
+            Ok(match expr {
+                Tree::Map(map) => {
+                    let mut out = BTreeMap::new();
+                    for (key, value) in map {
+                        out.insert(key.clone(), self.freeze(value).await?);
+                    }
+                    Tree::Map(out)
+                }
+                Tree::List(values) => Tree::List(self.freeze_all(values).await?),
+                Tree::Leaf(Hole::Concat(values)) => {
+                    Tree::Leaf(Hole::Concat(self.freeze_all(values).await?))
+                }
+                Tree::Leaf(Hole::Call(call)) => {
+                    let mut args = Vec::new();
+                    for input in &call.args {
+                        let value = self.freeze(input).await?.as_plain().ok_or_else(|| {
+                            Error::invalid(
+                                "a saved plan cannot run a callback on a secret or resource output. Use a typed field or interpolate!",
+                            )
+                        })?;
+                        args.push(Data::from(value));
+                    }
+                    let value =
+                        self.call(call.closure, args)
+                            .await?
+                            .as_plain()
+                            .ok_or_else(|| {
+                                Error::invalid("a build result cannot contain private data")
+                            })?;
+                    Tree::from(value)
+                }
+                other => other.clone(),
+            })
+        })
+    }
+
+    async fn freeze_all(&self, values: &[Expr]) -> Result<Vec<Expr>> {
+        let mut out = Vec::with_capacity(values.len());
+        for value in values {
+            out.push(self.freeze(value).await?);
+        }
+        Ok(out)
+    }
+}
+
 impl Declared {
+    pub(crate) fn provide_secret<S: crate::SecretSource>(&mut self) {
+        self.kept
+            .register(SecretReader::of::<S>(), &mut self.errors);
+    }
+
+    pub(crate) fn origin(
+        &mut self,
+        id: &str,
+        binding: Option<String>,
+        caller: &std::panic::Location<'_>,
+    ) {
+        self.sources
+            .entry(id.to_owned())
+            .or_default()
+            .insert(crate::SourceLocation {
+                binding,
+                file: caller.file().into(),
+                line: caller.line(),
+                column: caller.column(),
+            });
+    }
+
     pub(crate) fn check(&mut self, id: String, valid: Box<Check>) {
         self.kept.checks.insert(id, valid);
     }
@@ -178,6 +367,9 @@ impl Declared {
         declaration: &Declaration,
         given: &Given,
     ) {
+        for (binding, caller) in &given.locations {
+            self.origin(&id, Some(binding.clone()), caller);
+        }
         let inputs = lower(declaration, given, self);
         let former = declaration
             .former
@@ -202,9 +394,12 @@ impl Declared {
                     existing.kind
                 );
                 self.errors.push(message);
-            } else if existing.local != declaration.local.unwrap_or_default() {
+            } else if existing.provider.local != declaration.local.unwrap_or_default() {
                 self.errors
                     .push(format!("{id:?} has conflicting provider modes"));
+            } else if existing.provider.name != declaration.provider {
+                self.errors
+                    .push(format!("{id:?} has conflicting provider configurations"));
             } else if existing.lookup != declaration.lookup {
                 self.errors
                     .push(format!("{id:?} cannot be both managed and read-only"));
@@ -223,7 +418,7 @@ impl Declared {
                 self.errors.push(format!(
                     "{kind} {id:?} is declared twice with different adoption policies"
                 ));
-            } else if !same_inputs(&existing.inputs, &inputs) {
+            } else if !self.kept.same_inputs(&existing.inputs, &inputs) {
                 self.errors.push(format!(
                     "{kind} {id:?} is declared twice with different props"
                 ));
@@ -238,7 +433,10 @@ impl Declared {
             protect,
             adopt: declaration.adopt,
             lookup: declaration.lookup,
-            local: declaration.local.unwrap_or_default(),
+            provider: spelter_core::ProviderConfig {
+                local: declaration.local.unwrap_or_default(),
+                name: declaration.provider.clone(),
+            },
             former,
             inputs,
         });
@@ -281,44 +479,53 @@ impl Declared {
     }
 }
 
-/// True if two values say the same thing. Functions and held secrets are
-/// compared by where they are, not by their number: declaring a resource
-/// twice builds each of them twice.
-fn same(a: &Expr, b: &Expr) -> bool {
-    match (a, b) {
-        (Tree::Leaf(Hole::Call(a)), Tree::Leaf(Hole::Call(b))) => {
-            a.args.len() == b.args.len() && a.args.iter().zip(&b.args).all(|(a, b)| same(a, b))
+impl Kept {
+    /// Declaring a resource twice builds its closures and held secrets twice.
+    /// Shared requests have meaningful equality, so their interned IDs must agree.
+    fn same(&self, a: &Expr, b: &Expr) -> bool {
+        match (a, b) {
+            (Tree::Leaf(Hole::Call(a)), Tree::Leaf(Hole::Call(b))) => {
+                let ordinary = |c: &Call| {
+                    matches!(
+                        self.closures[c.closure as usize].operation,
+                        Operation::Function(_)
+                    )
+                };
+                (a.closure == b.closure || (ordinary(a) && ordinary(b)))
+                    && a.args.len() == b.args.len()
+                    && a.args.iter().zip(&b.args).all(|(a, b)| self.same(a, b))
+            }
+            (Tree::Leaf(Hole::Concat(a)), Tree::Leaf(Hole::Concat(b))) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.same(a, b))
+            }
+            (
+                Tree::Leaf(Hole::Secret(SecretRef::Held(_))),
+                Tree::Leaf(Hole::Secret(SecretRef::Held(_))),
+            ) => true,
+            (Tree::List(a), Tree::List(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.same(a, b))
+            }
+            (Tree::Map(a), Tree::Map(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(key, value)| b.get(key).is_some_and(|other| self.same(value, other)))
+            }
+            (a, b) => a == b,
         }
-        (Tree::Leaf(Hole::Concat(a)), Tree::Leaf(Hole::Concat(b))) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
-        }
-        (
-            Tree::Leaf(Hole::Secret(SecretRef::Held(_))),
-            Tree::Leaf(Hole::Secret(SecretRef::Held(_))),
-        ) => true,
-        (Tree::List(a), Tree::List(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
-        }
-        (Tree::Map(a), Tree::Map(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(key, value)| b.get(key).is_some_and(|other| same(value, other)))
-        }
-        (a, b) => a == b,
     }
-}
 
-fn same_inputs(a: &Inputs<Hole>, b: &Inputs<Hole>) -> bool {
-    same(&a.props, &b.props)
-        && a.given.len() == b.given.len()
-        && a.given.iter().all(|(field, a)| {
-            b.given.get(field).is_some_and(|b| {
-                a.capability == b.capability
-                    && a.on == b.on
-                    && same(&a.allow, &b.allow)
-                    && same(&a.wiring, &b.wiring)
+    fn same_inputs(&self, a: &Inputs<Hole>, b: &Inputs<Hole>) -> bool {
+        self.same(&a.props, &b.props)
+            && a.given.len() == b.given.len()
+            && a.given.iter().all(|(field, a)| {
+                b.given.get(field).is_some_and(|b| {
+                    a.capability == b.capability
+                        && a.on == b.on
+                        && self.same(&a.allow, &b.allow)
+                        && self.same(&a.wiring, &b.wiring)
+                })
             })
-        })
+    }
 }
 
 /// A declaration and what its code is given, in the document's form.

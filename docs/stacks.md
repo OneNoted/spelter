@@ -1,0 +1,522 @@
+# Deploying a Rust stack
+
+Read the [quick start](../README.md) first. See [saved plans](approvals.md) for a separate review and apply, or [providers](providers.md) for writing a resource type.
+
+## Run a stack from the app
+
+Install the Cargo command once from this checkout.
+
+```sh
+cargo install --locked --path crates/cargo-spelter
+```
+
+If you already use another version, build the local command instead. From
+the checkout root, put the release directory first in this shell's path.
+
+```sh
+cargo build --release --locked -p cargo-spelter
+export PATH="$PWD/target/release:$PATH"
+```
+
+In the app, put the resource declarations in ordinary Rust modules. Give
+one entry point responsibility for selecting them, configuring providers
+and state, and returning outputs. Choose one layout. Run `cargo check` to
+update the project's lockfile after changing dependencies. The launcher
+builds with `--locked`.
+
+Run `cargo spelter` to see commands and `cargo spelter plan --help` to
+inspect a command. Both work outside a project and skip compilation.
+Run `cargo spelter doctor` to check Rust before the first build. Add
+`worker`, `kubernetes`, or `aws` for the local tools that a project needs.
+`--json` includes installation hints. A missing optional tool leaves the
+exit code at zero. These checks do not start a development service or
+verify an account.
+
+Run `cargo spelter check` to type-check the deployment binary without
+running it. Generated Workers also check the Wasm library, so a handler
+error hidden by `#[cfg(target_arch = "wasm32")]` still fails the check.
+For an existing Worker, pass `--worker` or set `worker = true` under
+`[package.metadata.spelter]`. Cargo still runs build scripts and procedural
+macros. Type checking skips linking, binding comparison and provider calls.
+
+- If your application binary returns `spelter::App`, set
+  `bin = "notes"` under `[package.metadata.spelter]`, substituting your
+  binary name. See [Notes](../examples/notes/Cargo.toml).
+- Use a Cargo target named `spelter` to import application types. Either put it
+  in `src/bin/spelter.rs` or declare a `[[bin]]` pointing to `spelter.rs` at
+  the root. The launcher passes the target's `required-features`, which
+  lets the application keep deployment dependencies optional.
+- A standalone `spelter.rs` with no Cargo target can use the installed
+  command's SDK and Cloudflare provider. Cargo compiles these sources
+  under `target/spelter`, leaving the app's manifest and lockfile alone.
+
+From the app or any subdirectory, run
+
+```sh
+cargo spelter document --stage prod
+cargo spelter plan --stage prod
+cargo spelter deploy --stage prod
+cargo spelter drift --stage prod --json
+```
+
+The command finds the nearest entry point and runs it from that project
+root. Cargo builds the stack for the host even when the app targets Wasm.
+Each project keeps the executable and build records under
+`target/spelter/host`, including when Cargo normally shares a target
+directory. Only resources selected by the stack and their dependencies enter
+the graph. Adding an unrelated module cannot register another deployment.
+The [CLI tests](../crates/cargo-spelter/tests/entry.rs) exercise all three layouts.
+
+Two checkouts can have the same Cargo package names and different code.
+The host and `test-provider` keep their builds inside the project. Rust
+builds for Lambda and Kubernetes normally use the workspace's `target/`.
+If Cargo uses a custom target directory, Spelter gives each workspace
+its own subdirectory there. The standard Worker builder keeps its Rust
+builds in the workspace. Moving a checkout can cause a fresh build.
+
+The stack and build scripts run as your user. Review them before running
+any command, including `document`. Ignore `target/` and `.spelter/` in Git.
+Use the existing state for a deployed stage, via `SPELTER_DIR` or a shared
+backend. A fresh checkout alone cannot establish ownership.
+
+## Stages
+
+The CLI uses `--stage`, then `SPELTER_STAGE`
+in the process environment or selected env file, then `live_$USER`.
+With `dev` or `--local`, the fallback is `dev_$USER` and declarations default to
+registered local providers. A missing local provider fails. During
+`--local deploy`, explicit `.remote()` resources use their remote provider
+and cleanup follows the provider recorded in state. The isolated `dev`
+server refuses remote declarations. Keep local and remote deployments
+in separate stages to avoid replacing one with the other.
+
+The username keeps its case and unsupported characters become hyphens.
+Existing state stays in its original stage. Use `state stages` to find
+the previous name and pass it explicitly, for example `--stage dev_sam`.
+
+## How it works
+
+**A program declares what should exist.** `cx.add(Notes)` touches nothing.
+It records the bucket and returns a handle. What a program declares is a
+*stack document*: plain data. `cargo run -- document` prints it.
+
+**An engine plans and applies the document.** It compares the document with
+the state of the last deploy, shows the plan, and does what the plan shows.
+A resource that is no longer declared is deleted. The engine knows nothing
+about Rust types, clouds or capabilities, which is what will let a program
+in another language use the same one.
+
+**Outputs order the deploy.** A handle's fields are `Output<T>`: typed values
+that exist once the resource does. Passing one to another resource is what
+makes the second wait for the first.
+
+```rust
+let bucket = cx.add(s3::Bucket::new("Logs"));
+let name = bucket.name.map(|name| name.to_uppercase());   // Output<String>
+let arn = interpolate!("{}/*", bucket.arn);                // Output<String>
+```
+
+**Stages are separate copies.** Each stage has its own state and generated
+physical names (`notes-Api-prod-…`, `notes-Api-dev-sam-…`). Explicit names
+must also be unique if the provider shares them across stages.
+
+**Bindings are types.** `s3::GetObject<Notes>` is the permission, the
+configuration and the client at once. A struct of them composes: one that
+derives `Bindings` can be a field of another, so a service can own its
+infrastructure and a function only needs to hold the service. What a
+capability passes from the deploy to the running code travels under the
+name of the field that holds it, so there is no environment variable to
+name twice.
+
+**Using a deployed resource from your Rust program.** After a successful
+deploy, `deployment.resource::<s3::Bucket>("Notes")?` reads the typed
+attributes. To read a note with your own AWS credentials, connect a client
+to that deployment. Spelter checks the resource kind before connecting.
+
+```rust
+let read = aws.client::<s3::GetObject<notes::Notes>>(&deployment, "Notes").await?;
+let note = read.get("shopping").await?;
+```
+
+**Bindings use the function's scope.** Adding `notes::api()` in scopes
+`Alice` and `Bob` gives each its own bucket, `Alice/Notes` and `Bob/Notes`.
+To share a bucket, bind its handle explicitly.
+
+```rust
+let shared = cx.add(notes::Notes);
+let public = cx.bind::<notes::Notes>(&shared);
+public.scope("Alice").add(notes::api());
+public.scope("Bob").add(notes::api());
+```
+
+**Upgrading a nested application** requires checking the plan. Earlier
+versions implicitly used the root bucket. Keep the original root declaration
+and bind it as above if you want to keep sharing. Otherwise the old bucket
+can appear as a deletion. Binding a handle does not move data.
+
+**A capability is ordinary code.** The [S3 implementation](../crates/spelter-aws/src/s3.rs)
+implements `Bindings<lambda::Function>`. At deployment, `grant` resolves
+the bucket, requests access and names the value to pass to the client.
+At runtime, `connect` receives that value, the bucket name, and constructs
+the S3 client.
+
+From the repository root, inspect what the `read` field actually requests.
+This runs the declaration without contacting AWS.
+
+```sh
+cd examples/notes
+cargo spelter permissions --json | jq '.resources.Api.access.bindings.read'
+```
+
+The first statement allows `s3:GetObject` on objects in the Notes bucket.
+The second allows `s3:ListBucket` on the bucket itself, so a missing key can
+return `None`. Reading a specific object version is a [separate binding](aws.md#reading-object-versions).
+
+**Resource policies travel with the declaration.** For example, protect a
+bucket in production and refuse adoption even when the deploy uses `--adopt`.
+
+```rust
+cx.add(
+    s3::Bucket::new("Logs")
+        .protect_if(cx.stage() == "prod")
+        .adopt_if(false),
+);
+```
+
+- `.protect()` blocks deletion and replacement. To lift protection, deploy
+  the resource under another policy first. The plan shows changes to
+  protection and retention even if the cloud object is unchanged. Check
+  `protect` and `retain` in each JSON change for a new policy value.
+- `.retain()` leaves the physical object behind when the stack forgets it.
+  `.destroy()` selects normal deletion. `.protect_if(false)` preserves the
+  previous choice, and `.retain_if(false)` selects deletion.
+- `.adopt()` allows a takeover for this resource. A known target is checked
+  during planning and again before creation or replacement. If a name only
+  resolves during deployment, its dependencies may already have run.
+  A replacement can also adopt an existing target. Spelter reports this
+  in `adopting` and asks again if a takeover first appears during apply.
+  Noninteractive approval refuses this expansion.
+- `cx.with_removal_policy(RemovalPolicy::Protect)` and
+  `cx.with_adoption(false)` set defaults for a scope and its descendants.
+  An explicit resource policy wins. Conflicting declarations of the same
+  ID are errors.
+
+**Recovery uses physical identity.** The engine records intent before a
+provider changes anything. If a later deploy returns to an earlier name, it
+can restore that generation and take it off the cleanup list.
+
+**The function does not carry the deployer.** Deploying builds the program a
+second time with `--cfg spelter_function`. Under that flag the engine, the
+command line, the providers and the cloud's control-plane clients are not
+compiled. The build checks the result and refuses a binary that still has
+the deployer in it.
+
+## What the compiler checks
+
+Each of these is a mistake that does not compile. Every row is a test: a
+small program under `tests/ui` with the error the compiler must give.
+
+| Mistake | The error (paths shortened) |
+| --- | --- |
+| Declaring a function that has no handler | `` `NoHandler` is not something a `Function` can be given `` |
+| A handler whose first parameter is not a set of bindings | `` `Settings` is not something a `Function` can be given `` |
+| Calling an operation that was not granted, such as `put` on a `GetObject` | ``no method named `put` found for struct `GetObject<B>` `` |
+| [Calling a typed Lambda method with the wrong argument or result type](../crates/spelter-aws/tests/ui/rpc_signature.rs) | ``expected `String`, found integer`` or ``expected `bool`, found `String` `` |
+| Granting something no code uses, with `#![deny(dead_code)]` | ``field `uploads` is never read`` |
+| Printing a secret | `` `spelter::Secret` doesn't implement `std::fmt::Display` `` |
+| Writing a secret out as JSON | ``the trait bound `spelter::Secret: serde::Serialize` is not satisfied`` |
+| Passing a secret to a prop that holds an ordinary value | ``the trait bound `Input<String>: From<Secret>` is not satisfied`` |
+| A provider reading a secret while it plans or deletes | ``no field `token` on type `&WidgetProps` `` |
+| A forecast reading a generated password | ``no field `password` on type `&PublicIssued` `` |
+| A resource type its provider does not list | `` `Pencil` is not in the list of resource types its provider manages `` |
+
+Two more hold by construction and need no error.
+
+- **Planning a function records its grants.** The handler receives its
+  clients at startup. After a deploy, `Aws::client` can also connect to a
+  resource from your machine using your own AWS credentials.
+- **Each declared resource names its provider.** The stack builds it from
+  the environment. If you remove the last declaration of a type, keep its
+  provider available through `Stack::provide` until cleanup finishes.
+
+## Planning and approval
+
+A normal `deploy` plans and applies under the stage lock. Use
+[`plan --out`](approvals.md) to review first and apply later.
+
+- A provider says what a resource's attributes will be before it exists, as
+  far as it can. A bucket's name and ARN follow from its identity, so the
+  plan knows them and can plan everything that uses them exactly.
+- A value nobody can know yet is shown as `<known after deploy>`. A resource
+  that depends on one is planned as "may update": the deploy then updates it
+  or leaves it alone.
+- If a resource needs a larger action, such as a replacement, interactive
+  deploys stop before it and ask. `deploy --yes` stops with an error.
+  Earlier changes remain recorded. Review a new plan before continuing.
+- For known targets, the engine checks the provider's physical addresses
+  again before writing. Changing the directory that resolves a relative
+  path can invalidate a plan even when the declaration is identical.
+
+## Secrets
+
+Use `secret!` to name a value supplied at deploy time. Spelter checks the
+process environment first, then `.env` or the file selected by `--env-file`.
+It reports missing values together before applying changes. A custom
+`SecretSource` can override `read`. Supply a public `HELP` message for
+failed reads. Spelter discards the original reader error and serialization
+diagnostics that could include private values. Register that type on a saved-plan
+host with `Stack::provide_secret::<MySource>()` so the host can read it
+without running the declaration. Use one type per source name. A reader
+must return the same value between planning and execution. Spelter reads
+it again before the first write and refuses a changed value. The in-memory
+plan and saved approval retain fingerprints. Resolution still handles
+the plaintext transiently. A salted fingerprint can permit guessing, so
+use random credentials and keep plans and state private.
+
+For an application that just needs a credential under Kubernetes, prefer
+a [typed key reference](kubernetes.md#application-clients). Only the name and
+key are part of the declaration. The credential stays in the cluster.
+
+- Supplied inputs and stack outputs keep only salted fingerprints in state.
+  A rotation appears as `<secret> → <secret>` in the plan.
+- A Lambda `SecretValue` uses an encrypted Parameter Store parameter.
+  The role grants access to that parameter. The handler fetches the value
+  once per cold start.
+- A `Secret` redacts debug output and cannot be serialized or displayed.
+  Access the value explicitly with `.expose()`. Providers receive the
+  contents of secret props only during apply.
+
+For a password **generated by a provider**, use a direct `Secret<T>` or
+`Option<Secret<T>>` field on a `#[spelter::attrs]` struct. Configure the
+stack with `.state_key(Secret::new(key_bytes))`. Keep the random 32-byte key
+outside the repository and the state store. Supply the same key on each
+deploy and when restoring a snapshot. Spelter encrypts the attribute record
+with AES-256-GCM and binds it to the stack, stage and resource instance.
+The trusted engine authenticates and decrypts the record when restoring
+prior outputs, including during planning for downstream inputs. The
+provider's [planning view](providers.md#observe-objects-that-produce-a-credential)
+contains only public fields. Losing the key prevents recovery.
+See the [copy, rename and tamper tests](../crates/spelter/tests/encrypted.rs).
+
+## Evolving a deployed stack
+
+Use `.renamed_from("Old")` on a declaration to keep the physical resource.
+An ID starting with `/` is relative to the stack root. Other IDs are relative
+to the current scope. A rename can free the old ID for a different object.
+
+```rust,ignore
+let files = cx.add(s3::Bucket::new("Files").renamed_from("Uploads").versioning(true));
+let domain = StackRef::new("network", "prod").output::<String>("domain");
+let shared = cx.lookup(s3::Bucket::new("Shared").name("existing-bucket"));
+```
+
+A lookup never takes ownership. Cross-stack reads use the last deployed
+state. Use `cx.action("Migrate", input, run)` for a deploy step that returns
+a typed output. Include every dependency in the input. Successful results
+are reused until inputs change or you pass `--force`. An interrupted action
+can run again. [Command and build examples](../crates/spelter/tests/actions.rs)
+show how to include file contents and verify the resulting artifact.
+
+Use `plan --json` for a machine-readable review. Inspect `target` for known
+physical addresses, `props` for new or changed inputs and `access` for the
+before and after permissions. `access.requires_review` flags a request
+that Spelter cannot establish was already permitted. For the complete list
+of named secrets, binding statements and additional provider requests,
+inspect `permissions FILE --json`. The JSON omits executable work and secret values. A separate
+`deploy` invocation plans again.
+
+Both plan and deploy accept `--adopt` and `--force`. Run `drift --json` to
+compare observed attributes with the deployed state. Exit 2 means drift,
+3 means an interrupted deploy and 1 means the check failed. `drift --repair`
+uses the last deployed inputs, checks ownership and leaves stack outputs
+alone. It skips actions and private generators. Use `deploy` to supply
+missing secrets, recompute mapped outputs or finish interrupted work.
+
+### Deploy part of a stack
+
+Select one resource by path, unique leaf name, or a quoted glob. Repeat
+`--include` to add another match. A single `*` matches within one path
+component. Use `**` across scopes. The following commands run in `examples/files`.
+
+```sh
+cargo spelter plan --stage demo --include Index
+cargo spelter deploy --stage demo --include Greeting
+cargo spelter state ls --stage demo --json
+cargo spelter deploy --stage demo
+```
+
+`Index` reads `Greeting`, so the first plan includes both. The partial
+deploy creates only `Greeting` on an empty stage. The last deploy adds
+`Index` and writes the stack outputs. An explicit `--exclude Greeting`
+alongside `--include Index` fails and reports the dependency path.
+
+`plan`, `deploy`, `graph`, and `permissions` include dependencies of the
+selected resources. The program still runs to declare the graph.
+Spelter skips deferred builds and secret resolution outside the selection.
+`state ls` matches the stored IDs directly. A partial deploy leaves omitted
+resources and stack outputs alone. Use a full deploy for renames and
+to refresh outputs. See [partial approvals](approvals.md#review-a-partial-deployment)
+for replacement and cleanup rules.
+
+### Use the CLI from a script
+
+`cargo spelter commands` describes the installed SDK as JSON. It includes
+positional arguments, flags, aliases, choices and conflicts. The launcher
+can answer even when a project has a compiler error. Root options apply
+to stack commands. Commands marked `"launcher": true` run in the Cargo tool.
+
+If a project pins another SDK version, run its stack binary with `commands`
+to inspect that version. `cargo spelter providers` lists extensions linked
+into the project's binary. It compiles the stack and skips declaration.
+
+`plan --check` exits 0 when no resource or management change is planned,
+2 when there are changes, and 1 on error. Use `plan --check --json` to
+inspect the changes. `deploy --dry-run --json` also prints a plan.
+`deploy --yes --json` and `destroy --yes --json` approve the initial plan
+and report completed changes. Use [saved approvals](approvals.md) when
+you need to bind permission to a particular review.
+
+On failure, commands with `--json` write a diagnostic to stderr.
+`error.kind` identifies a usage, launcher, or runtime error. Runtime
+errors include the message and the operations that led to it in `context`.
+`cargo spelter check --json` lists the targets that passed in `checked`.
+Compiler diagnostics include a `compiler` object with the target, Rust error
+code and positions. If Cargo fails before reporting a compiler error,
+run without `--json` for its output. External tools can also write plain text to stderr. Read
+command results from stdout and always check the exit code. For example,
+a policy refusal can include [details on stdout](approvals.md).
+
+### Inspecting providers and state
+
+Linked crates register resource types with `manages!` and can add authentication
+checks, commands, dev services and state stores with [`contribute!`](../crates/spelter/src/contributions.rs).
+Inspect them without running the stack program. The last two commands
+contact the selected AWS account.
+
+```sh
+cargo run --locked -p notes -- providers
+cargo run --locked -p files --features postgres -- state backends
+cargo run --locked -p notes -- auth profiles aws
+cargo run --locked -p notes -- --profile sandbox auth status aws
+cargo run --locked -p notes -- --profile sandbox list AWS.S3.Bucket --where /tags/team=notes
+```
+
+`auth status NAME` asks the linked provider to check the default client's
+identity without connecting to state or running the stack program.
+An env file cannot select a profile. See [AWS](aws.md#deploy-to-a-dedicated-account),
+[Kubernetes](kubernetes.md#target-an-existing-cluster) and [Cloudflare](cloudflare.md#check-a-token)
+for provider-specific settings.
+
+`list TYPE --provider NAME` selects a configured provider. Listings include
+unmanaged objects. Use `--where name=value` or a JSON pointer such as
+`--where /tags/team=notes` to match public scalar attributes. Matches must
+satisfy every filter. `--limit N` caps the displayed results after the
+provider has listed the objects. Use `state ls` for the stage's
+records and `state show ID` to inspect one. `state delete ID --yes`
+forgets an unprotected resource with no dependents or unfinished work.
+It leaves the object and stack outputs in place.
+
+### Read application logs
+
+Use the logical ID that `state ls` prints. The CLI checks the recorded
+destination and ownership of each source before it reads any log lines.
+`logs` reads deployed state without evaluating a new declaration.
+
+```sh
+cargo spelter logs --stage demo -r Api --since 30m --limit 20 --json
+cargo spelter logs --stage demo --resource '*/Workload' --tail
+```
+
+History returns the latest 100 lines by default, ordered by time across
+sources. `--tail` starts at the current time and follows arrivals. Use
+`--since` for a duration or an RFC 3339 timestamp with an offset.
+`--limit` caps the combined count. Repeat `-r` or supply comma-separated
+IDs. JSON history is an array. A JSON tail prints one object per line.
+The messages come from application logs and may contain sensitive data.
+See the limits for [Lambda](aws.md#lambda-logs), [Workers](cloudflare.md#stage-urls-and-logs),
+and [Kubernetes](kubernetes.md#workload-logs).
+
+### Moving state
+
+Local files are the default. For shared state pass
+`spelter_postgres::PostgresState::connect(config, tls).await?` to
+`Stack::state` before building the app. Each active stage holds a PostgreSQL
+session lock. Use direct connections or session pooling.
+
+Stop deployments before moving a stage. When both stores are linked, the
+CLI locks both stages, copies and verifies the snapshot, then clears the
+source. On Unix, the `files` example can use an absolute socket directory
+in `SPELTER_POSTGRES_SOCKET`. The process variable `SPELTER_POSTGRES_DATABASE`
+defaults to `postgres`.
+
+```sh
+cargo run --locked -p files --features postgres -- state migrate --stage demo --to postgres --yes
+cargo run --locked -p files --features postgres -- --backend postgres plan --stage demo
+```
+
+`--backend` lasts for one invocation. Keep selecting the destination or
+change the stack's configured store. If interrupted after the copy,
+repeat the original migration before deploying. A different snapshot at
+the destination blocks the transfer.
+
+You can also export from the old store, then configure the same program
+to use the empty destination. Import only trusted snapshots. These commands
+operate on state without changing the cloud.
+
+```sh
+cargo run -- state export --stage demo > stage.json
+# Switch the configured store here.
+cargo run -- state import stage.json --stage demo --yes
+cargo run -- plan --stage demo
+```
+
+Keep the archive private. It contains resource metadata, public values and
+any encrypted attribute records. Resume deployments from a single store.
+
+Local state stores each resource in a separate file. IDs such as `A_/B`,
+`A/_B` and `A___B` are distinct. Spelter uses a digest for ambiguous or
+overlong filenames. The next writer moves an old ambiguous file using the
+ID recorded inside it. If two IDs previously overwrote one file, restore
+the missing row from a backup before deploying.
+
+## Coming from Alchemy
+
+| Alchemy | spelter |
+| --- | --- |
+| `alchemy.run.ts` exporting `Alchemy.Stack(...)` | `fn main() -> App` returning `Stack::new(...).program(...)` |
+| `export const Photos = S3.Bucket("Photos")` | `declare! { pub Photos: s3::Bucket = s3::Bucket::new("Photos"); }` |
+| `yield* S3.Bucket("Logs", { ... })` | `cx.add(s3::Bucket::new("Logs").tags(...))` |
+| `Output.map`, `Output.interpolate` | `output.map(...)`, `interpolate!(...)` |
+| `yield* AWS.S3.GetObject(Photos)` in the constructor | A field `photos: s3::GetObject<Photos>` |
+| A binding's contract and its implementation Layer | One `impl Bindings<Host>` with `grant` and `connect` |
+| A Layer that owns its resources | A struct that derives `Bindings`, used as a field; a trait when there is more than one way to provide it |
+| Constructor Effect returning `{ fetch }` | `.http(serve)` with `async fn serve(api: &Api, request)` |
+| `RuntimeContext` marks what only works inside a handler | The host connects the handler's bindings at startup. A deployment client uses the caller's credentials |
+| A missing provider is a type error | Each resource type names its provider |
+| `RemovalPolicy.protect()`, `RemovalPolicy.retain()` | `.protect()`, `.retain()` |
+| `adopt(true)`, `adopt(false)` | `.adopt()`, `.adopt_if(false)` |
+| `Config.Redacted("API_KEY")` bound as a secret | `secret! { pub ApiKey = "API_KEY"; }` and a `lambda::SecretValue<ApiKey>` field |
+| Secrets in state are encrypted if you configure it | Supplied values are fingerprinted. Generated private attributes require a state key |
+| The bundler ships the same file to the function | Cargo builds the same program for the function, without the deployer |
+| `alchemy deploy --stage prod` | [`cargo spelter deploy --stage prod`](#run-a-stack-from-the-app) or `cargo run -- deploy --stage prod` |
+
+## Testing
+
+Use `app.test()` from an async Rust test. The shared stage defaults to
+`SPELTER_TEST_STAGE` or `test_$USER`. Use `.stage("pr-42")` to override it.
+Call `.deploy().await?` and `.destroy().await?` to manage that shared stage
+across checks. For an isolated copy with automatic teardown, use `.run()`.
+
+```rust,ignore
+app.test().local().run(|deployment| async move {
+    let name = deployment.output::<String>("bucket")?;
+    assert!(!name.is_empty());
+    Ok(())
+}).await?;
+```
+
+Each run appends a random suffix to the stage name. The harness attempts
+cleanup after success, an error or an unwinding panic. Killing the process
+or cancelling its future can leave a stage behind. Protection and retention
+policies still apply. Use `.local()` with a stack that registers local
+providers. The default uses the same providers as a normal deploy.

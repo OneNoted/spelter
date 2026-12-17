@@ -444,8 +444,12 @@ fn expand_resource(arguments: ResourceArgs, mut item: ItemStruct) -> Result<Toke
 /// same fields, each an `Output`. A resource handle dereferences to that
 /// struct, which is what makes `widget.url` an `Output<String>`.
 ///
-/// Do not rename fields with `#[serde(rename)]`; the outputs are looked up
-/// by field name.
+/// For a direct `Secret<T>` or `Option<Secret<T>>` field, the macro also
+/// creates `PublicWidgetAttrs` with just the public fields. Use it for
+/// observation, planning and listing. The authenticated value is available
+/// during an in-place update through `Apply::prior`.
+///
+/// Keep the original field names. Output references use the Rust names.
 #[proc_macro_attribute]
 pub fn attrs(arguments: TokenStream, input: TokenStream) -> TokenStream {
     if !arguments.is_empty() {
@@ -472,6 +476,7 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
     let mut output_values = Vec::new();
     let mut names = Vec::new();
     let mut private = Vec::new();
+    let mut public = Vec::new();
     let mut inserts = Vec::new();
     for field in fields.named.iter_mut() {
         let ident = field.ident.clone().expect("named field");
@@ -486,9 +491,7 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
                 .push(syn::parse_quote!(#[serde(skip_serializing)]));
             private.push(key.clone());
             let wrapped = quote! {
-                ::spelter::Data::Leaf(::spelter::Hidden::new(
-                    ::spelter::serde_json::to_value(secret.into_exposed())?
-                ))
+                ::spelter::Data::Leaf(::spelter::Hidden::try_from(secret)?)
             };
             let leaf = if opt.is_some() {
                 quote! { match self.#ident {
@@ -499,6 +502,8 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
                 quote! {{ let secret = self.#ident; #wrapped }}
             };
             inserts.push(quote! { fields.insert(#key.to_owned(), #leaf); });
+        } else {
+            public.push(field.clone());
         }
         let field_visibility = &field.vis;
         let docs = doc_attributes(&field.attrs);
@@ -522,11 +527,30 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
             }
         }
     });
+    // A provider can observe and compare public metadata without fetching
+    // or inventing a value for a write-only credential.
+    let (public_name, public_type) = if private.is_empty() {
+        (name.clone(), quote! {})
+    } else {
+        let ident = format_ident!("Public{name}");
+        let doc = format!("The public fields of [`{name}`] for observation and planning.");
+        let definition = quote! {
+            #[doc = #doc]
+            #[derive(Clone, Debug, ::spelter::serde::Serialize, ::spelter::serde::Deserialize)]
+            #[serde(crate = "::spelter::serde")]
+            #visibility struct #ident {
+                #(#public,)*
+            }
+        };
+        (ident, definition)
+    };
     let outputs_doc = format!("The fields of [`{name}`], each as an output.");
     Ok(quote! {
         #[derive(Clone, Debug, ::spelter::serde::Serialize, ::spelter::serde::Deserialize)]
         #[serde(crate = "::spelter::serde")]
         #item
+
+        #public_type
 
         #[doc = #outputs_doc]
         #[derive(Clone, Debug)]
@@ -536,6 +560,7 @@ fn expand_attrs(mut item: ItemStruct) -> Result<TokenStream2> {
 
         impl ::spelter::Attrs for #name {
             type Outputs = #outputs_name;
+            type Public = #public_name;
             const FIELDS: &'static [&'static str] = &[#(#names),*];
             #private_data
 
@@ -601,6 +626,17 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         })
         .collect();
 
+    // Each field call carries the source span of the user's field. A
+    // provider can then explain a grant down to its declaration in Rust.
+    let fields = idents
+        .iter()
+        .zip(&names)
+        .zip(&types)
+        .map(|((field, name), ty)| {
+            let origin = quote::quote_spanned!(field.span()=> ::core::panic::Location::caller());
+            quote!(.field_at(#name, <#ty as ::spelter::Bindings<__Host>>::grant(cx)?, #origin))
+        });
+
     // The struct's own parameters come first, so a function can be generic
     // over a service: `struct Api<S> { stock: S }`.
     let mut generics = input.generics.clone();
@@ -618,12 +654,15 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         impl #impl_generics ::spelter::Bindings<__Host> for #name #ty_generics
         #where_clause
         {
+            const CONTRACT: ::spelter::BindingContract = ::spelter::BindingContract::Fields(
+                ::core::concat!(::core::module_path!(), "::", ::core::stringify!(#name)),
+                &[#((#names, ::core::stringify!(#types), <#types as ::spelter::Bindings<__Host>>::CONTRACT),)*]
+            );
             type Wiring = ::spelter::Group;
 
             fn grant(cx: &::spelter::Scope) -> ::spelter::Result<::spelter::Grant<__Host, ::spelter::Group>> {
                 ::core::result::Result::Ok(
-                    ::spelter::Grant::group()
-                        #(.field(#names, <#types as ::spelter::Bindings<__Host>>::grant(cx)?))*
+                    ::spelter::Grant::group() #(#fields)*
                 )
             }
 

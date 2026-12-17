@@ -19,12 +19,300 @@ fn cli(dir: &Path) -> Command {
         .env("CARGO_BUILD_TARGET", "wasm32-unknown-unknown")
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CLOUDFLARE_API_TOKEN", "test-token")
+        .env("KUBECONFIG", "test-config")
+        .env("MY_ARBITRARY_APPLICATION_SECRET", "synthetic")
         .env("SPELTER_FUNCTION", "not-a-deployment");
     command
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
     cli(dir).args(args).output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_dev_shares_jobs_on_first_use_and_rebuilds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package.metadata.spelter]\nbin = 'web'\nworker = true\n",
+    )
+    .unwrap();
+    for (name, script) in [
+        ("wasm-bindgen", "echo 'wasm-bindgen 0.2.130'"),
+        ("web", "echo started"),
+        (
+            "cargo",
+            r#"test -z "$CLOUDFLARE_API_TOKEN$KUBECONFIG$MY_ARBITRARY_APPLICATION_SECRET" || exit 1
+case "$*" in
+    locate-project*) printf '{"root":"%s/Cargo.toml"}\n' "$PWD" ;;
+    *wasm32-unknown-unknown*)
+        echo "wasm $CARGO_BUILD_JOBS" >> builds
+        if test -f broken; then echo 'shared syntax error (wasm)' >&2; exit 1; fi ;;
+    *host-tuple*)
+        echo "native $CARGO_BUILD_JOBS" >> builds
+        if test -f invalid; then echo 'shared syntax error (host)' >&2; exit 1; fi
+        printf '{"reason":"compiler-artifact","target":{"name":"web","kind":["bin"]},"executable":"%s/web"}\n' "$PWD" ;;
+    *) exit 1 ;;
+esac"#,
+        ),
+    ] {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let launch = |args: &[&str], jobs: &str, success: bool, builds: &[&str]| {
+        fs::write(root.join("builds"), "").unwrap();
+        let result = cli(root)
+            .env("CARGO", root.join("cargo"))
+            .env("PATH", root)
+            .env("CARGO_BUILD_JOBS", jobs)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout == b"started\n", success);
+        if !success {
+            let errors = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(errors.matches("shared syntax error").count(), 1, "{errors}");
+            assert_eq!(errors.contains("(host)"), root.join("invalid").exists());
+        }
+        let log = fs::read_to_string(root.join("builds")).unwrap();
+        let mut actual: Vec<_> = log.lines().collect();
+        actual.sort_unstable();
+        assert_eq!(actual, builds);
+    };
+    launch(&["plan"], "5", true, &["native 5"]);
+    assert!(
+        cli(root)
+            .env("CARGO", root.join("missing"))
+            .args(["dev", "--help"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    launch(&["dev"], "1", true, &["native 1"]);
+    launch(
+        &["dev", "--", "test", "--help"],
+        "5",
+        true,
+        &["native 3", "wasm 2"],
+    );
+    fs::write(root.join("broken"), "").unwrap();
+    launch(&["dev"], "5", false, &["native 3", "wasm 2"]);
+    fs::write(root.join("invalid"), "").unwrap();
+    launch(&["dev"], "5", false, &["native 3", "wasm 2"]);
+    fs::remove_file(root.join("invalid")).unwrap();
+    fs::create_dir_all(root.join("target/spelter/host")).unwrap();
+    launch(&["dev"], "5", true, &["native 5"]);
+    launch(
+        &["dev", "--", "test", "--prepare"],
+        "5",
+        true,
+        &["native 5"],
+    );
+    launch(&["dev", "--prepare"], "5", false, &["native 3", "wasm 2"]);
+}
+
+#[test]
+fn installed_help_and_command_discovery_never_require_a_working_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let inspect = |args: &[&str]| {
+        let out = cli(root)
+            .env("CARGO", root.join("missing-toolchain"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let outside = inspect(&["commands"]);
+    fs::write(root.join("Cargo.toml"), "[invalid").unwrap();
+    fs::write(
+        root.join("spelter.rs"),
+        "compile_error!(\"must not build\");",
+    )
+    .unwrap();
+    for (args, text) in [
+        (&[][..], "new worker"),
+        (&["--help"][..], "doctor"),
+        (&["--help"], "deploy"),
+        (&["check", "--help"], "--worker"),
+        (&["dev", "--help"], "--prepare"),
+        (&["--stage", "review", "plan", "-h"], "--include"),
+        (&["state", "ls", "--help"], "--exclude"),
+        (&["new", "worker", "--help"], "--ai"),
+    ] {
+        assert!(inspect(args).contains(text), "{args:?} missing {text}");
+    }
+    let catalog: Value = serde_json::from_str(&outside).unwrap();
+    assert_eq!(inspect(&["commands", "--json"]), outside);
+    let tools = &catalog["commands"];
+    assert_eq!(tools["new"]["launcher"], true);
+    assert_eq!(tools["check"]["launcher"], true);
+    assert!(tools["plan"].get("launcher").is_none());
+    assert_eq!(
+        tools["new"]["commands"]["worker"]["options"]["--ai"]["takes_value"],
+        false
+    );
+    assert_eq!(
+        tools["test-provider"]["options"]["--env"]["repeatable"],
+        true
+    );
+    assert_eq!(tools["deploy"]["options"]["--include"]["repeatable"], true);
+    assert_eq!(tools["logs"]["options"]["--tail"]["short"], "-t");
+    assert_eq!(
+        tools["doctor"]["arguments"][0]["choices"],
+        json!(["worker", "kubernetes", "aws"])
+    );
+    assert!(
+        tools["plan"]["options"]["--destroy"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--include"))
+    );
+    assert!(!root.join("target").exists());
+    assert!(!root.join(".spelter").exists());
+}
+
+#[test]
+fn doctor_explains_missing_tools_before_trying_to_build_a_broken_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("Cargo.toml"), "[invalid").unwrap();
+    let result = cli(root)
+        .env("PATH", root)
+        .args(["doctor", "worker", "--json"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["ready"], false);
+    assert_eq!(report["target"], "worker");
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["tool"] == "worker-build"
+        && c["required"] == true
+        && c["ok"] == false
+        && c["hint"].as_str().unwrap().contains("cargo install")));
+    assert!(!root.join("target").exists());
+    assert!(!run(root, &["doctor", "typo"]).status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_flags_aws_cli_v1_before_lambda_packaging() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (version, ok) in [("1.46.1", false), ("2.43.7", true)] {
+        let aws = root.join("aws");
+        fs::write(&aws, format!(
+            "#!/bin/sh\ntest \"$1\" = --version || exit 1\necho aws-cli/{version} Python/3.14.10 private\n"
+        )).unwrap();
+        fs::set_permissions(aws, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = cli(root)
+            .env("PATH", root)
+            .env_remove("AWS_EMULATOR_BIN")
+            .args(["doctor", "aws", "--json"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let aws = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["tool"] == "aws")
+            .unwrap();
+        assert_eq!(aws["version"], version);
+        assert_eq!(aws["ok"], ok);
+        assert_eq!(aws["required"], false);
+        assert!(!report.to_string().contains("private"));
+        if !ok {
+            assert!(aws["hint"].as_str().unwrap().contains("AWS CLI v2"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_the_project_lock_and_reports_only_versions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "[[package]]\nname = \"wasm-bindgen\"\nversion = \"0.2.111\"",
+    )
+    .unwrap();
+    fs::write(src.join("libstd-test.rlib"), "").unwrap();
+    let install = |tool: &str, version: &str| {
+        let path = root.join(tool);
+        fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+test -z "$CLOUDFLARE_API_TOKEN$KUBECONFIG$MY_ARBITRARY_APPLICATION_SECRET" || exit 1
+case "$1" in
+    --print) pwd ;;
+    --version) echo '{tool} {version} do-not-print-this' ;;
+    *) exit 1 ;;
+esac
+"#,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for (name, version) in [
+        ("rustc", "1.96.1"),
+        ("cargo", "1.96.1"),
+        ("node", "v24.11.0"),
+        ("worker-build", "0.9.0"),
+        ("wrangler", "4.156.0"),
+        ("wasm-bindgen", "0.2.100"),
+    ] {
+        install(name, version);
+    }
+    let check = || {
+        cli(&src)
+            .env("PATH", root)
+            .args(["doctor", "worker", "--json"])
+            .output()
+            .unwrap()
+    };
+    let result = check();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("do-not-print-this"));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    let fast = checks.iter().find(|c| c["tool"] == "wasm-bindgen").unwrap();
+    assert_eq!(fast["required"], false);
+    assert_eq!(fast["ok"], false);
+    assert_eq!(fast["version"], "0.2.100");
+    assert!(fast["hint"].as_str().unwrap().contains("--version 0.2.111"));
+    install("rustc", "1.84.0");
+    assert!(!check().status.success());
 }
 
 fn document(dir: &Path, stage: &str) -> Value {
@@ -70,6 +358,9 @@ fn standalone_stack_only_collects_selected_resources_and_leaves_the_app_alone() 
         use spelter_cloudflare::Cloudflare;
         fn main() -> std::process::ExitCode {
             assert!(option_env!("CLOUDFLARE_API_TOKEN").is_none());
+            assert!(option_env!("KUBECONFIG").is_none());
+            assert!(option_env!("MY_ARBITRARY_APPLICATION_SECRET").is_none());
+            assert_eq!(std::env::var("MY_ARBITRARY_APPLICATION_SECRET").unwrap(), "synthetic");
             let cloud = Cloudflare::with_wrangler();
             let zone = cloud.zone("example.org");
             Stack::new("web").provide(cloud).program(move |cx| {
@@ -141,6 +432,9 @@ fn a_cargo_managed_entry_runs_at_the_project_root_and_preserves_exit_codes() {
         fn main() {
             assert!(std::path::Path::new("Cargo.toml").is_file());
             assert!(option_env!("CLOUDFLARE_API_TOKEN").is_none());
+            assert!(option_env!("KUBECONFIG").is_none());
+            assert!(option_env!("MY_ARBITRARY_APPLICATION_SECRET").is_none());
+            assert_eq!(std::env::var("MY_ARBITRARY_APPLICATION_SECRET").unwrap(), "synthetic");
             assert!(std::env::var_os("SPELTER_FUNCTION").is_none());
             assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["drift", "--json"]);
             std::process::exit(2);
@@ -148,6 +442,13 @@ fn a_cargo_managed_entry_runs_at_the_project_root_and_preserves_exit_codes() {
     "#,
     )
     .unwrap();
+    // Executing the host here would trip the argument assertion in main.
+    let check = run(&nested, &["check", "--json"]);
+    assert!(check.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&check.stdout).unwrap(),
+        json!({"checked":["host"]})
+    );
     let result = run(&nested, &["drift", "--json"]);
     assert_eq!(
         result.status.code(),
@@ -156,11 +457,34 @@ fn a_cargo_managed_entry_runs_at_the_project_root_and_preserves_exit_codes() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(!root.join("target/spelter/Cargo.toml").exists());
+    fs::write(
+        nested.join("spelter.rs"),
+        "fn main() { let _: u32 = false; /* private-source */ }",
+    )
+    .unwrap();
+    let failed = run(&nested, &["plan", "--json"]);
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(!stderr.contains("private-source"));
+    let diagnostics: Vec<Value> = stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        diagnostics.iter().any(|d| d["compiler"]["code"] == "E0308"
+            && d["compiler"]["target"] == "host"
+            && d["compiler"]["positions"][0]["line"] == 1
+            && d["compiler"]["positions"][0]["file"] == "src/bin/spelter.rs"),
+        "{stderr}"
+    );
+    assert_eq!(diagnostics.last().unwrap()["error"]["kind"], "launcher");
     fs::write(root.join("spelter.rs"), "compile_error!(\"unexpected\");").unwrap();
     let error = run(root, &["deploy", "--yes"]);
     assert!(!error.status.success());
     assert!(String::from_utf8_lossy(&error.stderr).contains("two Spelter entry points"));
-    assert!(!run(root, &["--help"]).status.success());
+    // Built-in help remains available even when both entry points exist.
+    assert!(run(root, &["--help"]).status.success());
 }
 
 #[test]
@@ -179,7 +503,7 @@ fn nested_repositories_cannot_pick_up_a_parent_stack() {
 }
 
 #[test]
-fn shared_cargo_caches_cannot_substitute_another_projects_stack() {
+fn shared_cargo_caches_cannot_substitute_another_projects_stack_or_conformance_tests() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for name in ["one", "two"] {
@@ -200,20 +524,34 @@ fn shared_cargo_caches_cannot_substitute_another_projects_stack() {
             format!("fn main() {{ println!({name:?}); }}"),
         )
         .unwrap();
+        fs::create_dir(project.join("tests")).unwrap();
+        fs::write(
+            project.join("tests/conformance.rs"),
+            format!("#[test] fn from_{name}() {{}}"),
+        )
+        .unwrap();
     }
     for expected in ["one", "two", "one"] {
-        let result = cli(&root.join(expected))
-            .env("CARGO_TARGET_DIR", root.join("shared-target"))
-            .env("CARGO_BUILD_BUILD_DIR", root.join("shared-build"))
-            .arg("document")
-            .output()
-            .unwrap();
+        let run = |arg: &str| {
+            let result = cli(&root.join(expected))
+                .env("CARGO_TARGET_DIR", root.join("shared-target"))
+                .env("CARGO_BUILD_BUILD_DIR", root.join("shared-build"))
+                .arg(arg)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap()
+        };
+        assert_eq!(run("document").trim(), expected);
+        let suite = run("test-provider");
         assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+            suite.contains(&format!("from_{expected} ... ok")),
+            "{suite}"
         );
-        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
     }
 }
 
@@ -262,4 +600,117 @@ required-features = ["deploy"]
     );
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "app");
     assert!(!root.join("target/spelter/Cargo.toml").exists());
+}
+
+#[test]
+fn an_existing_binary_is_an_explicit_entry_without_a_second_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    let manifest = root.join("Cargo.toml");
+    let source = r#"
+[workspace]
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2024"
+[package.metadata.spelter]
+bin = "app"
+[features]
+deploy = []
+[[bin]]
+name = "app"
+path = "src/main.rs"
+required-features = ["deploy"]
+"#;
+    fs::write(&manifest, source).unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname='app'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/main.rs"), r#"fn main() { println!("{} {}",env!("CARGO_BIN_NAME"),std::env::args().nth(1).unwrap()); }"#).unwrap();
+    let result = run(&root.join("src"), &["plan"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "app plan");
+    fs::write(
+        &manifest,
+        source.replace("bin = \"app\"", "bin = \"--help\""),
+    )
+    .unwrap();
+    assert!(!run(root, &["plan"]).status.success());
+    fs::write(&manifest, source).unwrap();
+    fs::write(root.join("spelter.rs"), "fn main(){}").unwrap();
+    assert!(!run(root, &["plan"]).status.success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_the_launcher_during_the_first_build_keeps_dev_reentry_working() {
+    use std::os::unix::fs::MetadataExt;
+
+    // A copy temporarily opens the executable for writing. Concurrent forks
+    // can inherit that descriptor until exec and make the launch fail with
+    // ETXTBSY. Give the fixture its own directory entry on the same volume.
+    let installed = Path::new(env!("CARGO_BIN_EXE_cargo-spelter"));
+    let dir = tempfile::tempdir_in(installed.parent().unwrap()).unwrap();
+    let root = dir.path();
+    let launcher = root.join("cargo-spelter");
+    fs::hard_link(installed, &launcher).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2024"
+[[bin]]
+name = "spelter"
+path = "spelter.rs"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname='app'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main() {
+        std::fs::copy("cargo-spelter", "update").unwrap();
+        std::fs::rename("update", "cargo-spelter").unwrap();
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("spelter.rs"),
+        r#"fn main() {
+        let path = std::env::var_os("SPELTER_CARGO_LAUNCHER").unwrap();
+        assert!(std::path::Path::new(&path).is_file(), "{path:?}");
+    }"#,
+    )
+    .unwrap();
+    let result = Command::new(&launcher)
+        .current_dir(root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .arg("dev")
+        .output()
+        .unwrap();
+    assert_ne!(
+        launcher.metadata().unwrap().ino(),
+        installed.metadata().unwrap().ino(),
+        "the build script must actually replace the launcher"
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

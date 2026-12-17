@@ -179,7 +179,7 @@ impl Emulator {
                 s => Err(Error::msg(format!("local command exited with {s}"))),
             },
             status = self.server.wait() => Err(Error::msg(format!("AWS Emulator stopped with {}",status?))),
-            signal = shutdown() => signal,
+            signal = spelter::shutdown_signal() => signal,
         };
         #[cfg(unix)]
         if let Some(group) = group {
@@ -195,26 +195,11 @@ impl Emulator {
     }
 }
 
-async fn shutdown() -> Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result?,
-            _ = terminate.recv() => (),
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
-    Ok(())
-}
-
 pub(crate) async fn dev(app: &App, dev: Dev) -> Result<()> {
     let (program, args) = match dev.target {
         DevTarget::Prepare { .. } => {
             return Err(Error::invalid(
-                "--prepare is only available for local Workers",
+                "Lambda dev prepares the stack in its private emulator automatically",
             ));
         }
         DevTarget::Stack { function, port } => {
@@ -238,9 +223,12 @@ pub(crate) async fn dev(app: &App, dev: Dev) -> Result<()> {
     };
     let mut emulator = tokio::select! {
         result = Emulator::start() => result?,
-        signal = shutdown() => return signal,
+        signal = spelter::shutdown_signal() => return signal,
     };
     let mut command = emulator.command(program);
+    if let Some(launcher) = env::var_os("SPELTER_CARGO_LAUNCHER") {
+        command.env("SPELTER_CARGO_LAUNCHER", launcher);
+    }
     command.args(args);
     command
         .env("SPELTER_STAGE", &dev.stage)

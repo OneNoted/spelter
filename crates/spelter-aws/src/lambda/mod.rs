@@ -3,23 +3,15 @@
 //! A [`Function`] carries its code. What it may touch is a type, and its
 //! handler is an async function of that type:
 //!
-//! ```ignore
+//! ```no_run
 //! use spelter::prelude::*;
 //! use spelter_aws::{lambda, s3};
 //!
-//! /// Where photos are stored.
-//! #[derive(Default)]
-//! pub struct Photos;
-//!
-//! impl Declare for Photos {
-//!     type Resource = s3::Bucket;
-//!
-//!     fn declare(self, _: &StackInfo) -> s3::Bucket {
-//!         s3::Bucket::new("Photos")
-//!     }
+//! declare! {
+//!     pub Photos: s3::Bucket = s3::Bucket::new("Photos");
 //! }
 //!
-//! /// Everything the API is given. Nothing else is in its role's policy.
+//! /// Application dependencies. The execution role also permits logging.
 //! #[derive(Bindings)]
 //! struct Api {
 //!     photos: s3::GetObject<Photos>,
@@ -33,7 +25,7 @@
 //!     })
 //! }
 //!
-//! pub fn api() -> lambda::Function<Api> {
+//! fn api() -> lambda::Function<Api> {
 //!     lambda::Function::new("Api").url(true).http(serve)
 //! }
 //! ```

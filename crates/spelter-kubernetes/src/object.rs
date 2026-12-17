@@ -1,0 +1,908 @@
+use std::time::Duration;
+
+use kube::{
+    Api, ResourceExt,
+    api::{DeleteParams, DynamicObject, Patch, PatchParams, PostParams, Preconditions},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use spelter::{
+    Apply, Delete, Error, Forecast, Found, Identity, Observe, Planning, Provider, Result, bail,
+};
+use tokio::time::{Instant, sleep};
+
+use crate::Kubernetes;
+
+pub(crate) const OWNER: &str = "spelter.run/owner";
+
+/// A single, public object with a stable name. There is deliberately no
+/// constructor for Secret bodies. Use a secretKeyRef or a mounted volume.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "Value")]
+pub struct Manifest(Value);
+
+pub(crate) fn dns_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// Kubernetes applies the same syntax to Secret and ConfigMap keys.
+pub(crate) fn valid_data_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 253
+        && key != "."
+        && !key.starts_with("..")
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+impl TryFrom<Value> for Manifest {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        for pointer in ["/apiVersion", "/kind", "/metadata/name"] {
+            if value
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                bail!("Kubernetes object needs {pointer}");
+            }
+        }
+        let manifest = Self(value);
+        let value = &manifest.0;
+        if value["apiVersion"] == "v1" && manifest.kind() == "ConfigMap" {
+            for field in ["data", "binaryData"] {
+                if value[field].is_null() {
+                    continue;
+                }
+                let Some(entries) = value[field].as_object() else {
+                    bail!("ConfigMap {} needs an object at {field}", manifest.name());
+                };
+                for key in entries.keys() {
+                    if !valid_data_key(key) {
+                        bail!("ConfigMap {} has an invalid key {key:?}", manifest.name());
+                    }
+                    if field == "binaryData" && value["data"].get(key).is_some() {
+                        bail!(
+                            "ConfigMap {} repeats key {key:?} in data and binaryData",
+                            manifest.name()
+                        );
+                    }
+                }
+            }
+        }
+        if manifest.kind().eq_ignore_ascii_case("Secret") || manifest.kind().ends_with("List") {
+            bail!("declare individual public objects and refer to existing Secrets by name");
+        }
+        if manifest.kind().eq_ignore_ascii_case("Namespace")
+            && matches!(
+                manifest.name(),
+                "default" | "kube-public" | "kube-system" | "kube-node-lease"
+            )
+        {
+            bail!("use an existing namespace for reserved Kubernetes namespaces");
+        }
+        let metadata = &value["metadata"];
+        for field in ["annotations", "labels"] {
+            if let Some(map) = metadata.get(field).filter(|v| !v.is_null())
+                && !map
+                    .as_object()
+                    .is_some_and(|values| values.values().all(Value::is_string))
+            {
+                bail!("metadata.{field} must be a map of string values");
+            }
+        }
+        if manifest.version().starts_with('/') || manifest.version().matches('/').count() > 1 {
+            bail!("invalid Kubernetes apiVersion");
+        }
+        for field in [
+            "generateName",
+            "uid",
+            "resourceVersion",
+            "managedFields",
+            "deletionTimestamp",
+            "generation",
+        ] {
+            if metadata.get(field).is_some_and(|field| !field.is_null()) {
+                bail!("remove server metadata.{field} before declaring a Kubernetes object");
+            }
+        }
+        if metadata["annotations"].get(OWNER).is_some()
+            || metadata["annotations"]
+                .get("kubectl.kubernetes.io/last-applied-configuration")
+                .is_some()
+        {
+            bail!("remove ownership and last-applied annotations");
+        }
+        if metadata
+            .get("namespace")
+            .is_some_and(|ns| !ns.as_str().is_some_and(dns_label))
+        {
+            bail!("Kubernetes namespace must be a DNS label of 1–63 characters");
+        }
+        if !value["status"].is_null() {
+            bail!("Kubernetes status is managed by the controller");
+        }
+        for part in [
+            manifest.name(),
+            manifest.namespace().unwrap_or("-"),
+            manifest.kind(),
+            manifest.group_version().1,
+        ] {
+            if !part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+                || matches!(part, "" | "." | "..")
+            {
+                bail!("invalid Kubernetes name, version or kind");
+            }
+        }
+        let group = manifest.group_version().0;
+        if !group
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+            || matches!(group, "." | "..")
+        {
+            bail!("invalid Kubernetes API group");
+        }
+        Ok(manifest)
+    }
+}
+
+impl Manifest {
+    /// Accept a native k8s-openapi type or the equivalent JSON value.
+    pub fn new(object: impl Serialize) -> Result<Self> {
+        serde_json::to_value(object)?.try_into()
+    }
+
+    pub fn as_json(&self) -> &Value {
+        &self.0
+    }
+    pub fn name(&self) -> &str {
+        self.0["metadata"]["name"].as_str().unwrap()
+    }
+    pub fn namespace(&self) -> Option<&str> {
+        self.0["metadata"]["namespace"].as_str()
+    }
+    pub fn kind(&self) -> &str {
+        self.0["kind"].as_str().unwrap()
+    }
+    pub fn version(&self) -> &str {
+        self.0["apiVersion"].as_str().unwrap()
+    }
+    pub(crate) fn group_version(&self) -> (&str, &str) {
+        self.version()
+            .split_once('/')
+            .unwrap_or(("", self.version()))
+    }
+    // Changing the API version of an object does not allocate another object.
+    pub(crate) fn key(&self) -> String {
+        let group = self.group_version().0;
+        format!(
+            "{}/{}/{}/{}",
+            if group.is_empty() { "core" } else { group },
+            self.kind(),
+            self.namespace().unwrap_or("-"),
+            self.name()
+        )
+    }
+
+    fn desired(&self, owner: &str) -> Value {
+        let mut desired = self.0.clone();
+        desired["metadata"]["annotations"][OWNER] = json!(owner);
+        desired
+    }
+}
+
+/// One graph node for each object, including objects expanded from charts.
+/// Dependencies are ordinary references and are never sent to the API.
+#[spelter::resource("Kubernetes.Object", attrs = ObjectAttrs, provider = Kubernetes)]
+pub struct Object {
+    #[prop(required)]
+    pub manifest: Manifest,
+    pub after: Vec<String>,
+    /// The CRD that this object depends on, when installed in one graph.
+    pub definition: Option<String>,
+}
+
+#[spelter::attrs]
+pub struct ObjectAttrs {
+    pub name: String,
+    pub uid: String,
+    pub digest: String,
+    pub ready: bool,
+}
+
+// Compare only the fields declared by this stack. Kubernetes defaults fields
+// and controllers add list elements, labels, annotations and status.
+fn project(shape: &Value, actual: &Value) -> Value {
+    match (shape, actual) {
+        (Value::Object(fields), Value::Object(_)) => fields
+            .keys()
+            .map(|name| (name.clone(), project(&shape[name], &actual[name])))
+            .collect(),
+        (Value::Array(fields), Value::Array(values))
+            if !fields.is_empty() && fields.iter().all(|f| f["name"].is_string()) =>
+        {
+            fields
+                .iter()
+                .map(|field| {
+                    let found = values.iter().find(|value| value["name"] == field["name"]);
+                    project(field, found.unwrap_or(&Value::Null))
+                })
+                .collect()
+        }
+        (Value::Array(fields), Value::Array(values)) if fields.len() == values.len() => fields
+            .iter()
+            .zip(values)
+            .map(|(field, value)| project(field, value))
+            .collect(),
+        _ => actual.clone(),
+    }
+}
+
+fn classify(error: kube::Error) -> Error {
+    if let kube::Error::Api(status) = &error {
+        match status.code {
+            409 => {
+                return Error::conflict(format!(
+                    "Kubernetes conflict (no force) — {}",
+                    status.message
+                ));
+            }
+            429 | 503 => return Error::not_ready(format!("Kubernetes is busy ({})", status.code)),
+            _ => {}
+        }
+    }
+    error.into()
+}
+
+fn readiness(manifest: &Manifest, object: &DynamicObject) -> Result<bool> {
+    let status = &object.data["status"];
+    let condition = |kind: &str, truth: &str| {
+        status["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["type"] == kind && c["status"] == truth)
+    };
+    let observed = || {
+        status["observedGeneration"].as_i64().unwrap_or_default()
+            >= object.metadata.generation.unwrap_or_default()
+    };
+    let replicas = || object.data["spec"]["replicas"].as_u64().unwrap_or(1);
+    let count = |field: &str| status[field].as_u64().unwrap_or(0);
+    let ready = match (manifest.group_version().0, manifest.kind()) {
+        ("apps", "Deployment") => {
+            if !observed() {
+                return Ok(false);
+            }
+            if let Some(failed) = condition("Progressing", "False")
+                && failed["reason"] == "ProgressDeadlineExceeded"
+            {
+                bail!(
+                    "rollout of {} exceeded its progress deadline",
+                    manifest.key()
+                );
+            }
+            [
+                "updatedReplicas",
+                "replicas",
+                "availableReplicas",
+                "readyReplicas",
+            ]
+            .iter()
+            .all(|field| count(field) == replicas())
+        }
+        ("apps", "StatefulSet") => {
+            observed()
+                && count("readyReplicas") == replicas()
+                && count("updatedReplicas") == replicas()
+        }
+        ("apps", "DaemonSet") => {
+            observed()
+                && ["numberReady", "numberAvailable", "updatedNumberScheduled"]
+                    .iter()
+                    .all(|field| count(field) == count("desiredNumberScheduled"))
+        }
+        ("batch", "Job") => {
+            if let Some(failed) = condition("Failed", "True") {
+                bail!("Job {} failed ({})", manifest.name(), failed["reason"]);
+            }
+            condition("Complete", "True").is_some() || condition("Suspended", "True").is_some()
+        }
+        ("apiextensions.k8s.io", "CustomResourceDefinition") => {
+            condition("Established", "True").is_some()
+        }
+        ("", "Namespace") => status["phase"] == "Active",
+        ("", "Pod") if status["phase"] == "Failed" => bail!("Pod {} failed", manifest.name()),
+        ("", "Pod") => condition("Ready", "True").is_some() || status["phase"] == "Succeeded",
+        _ => true,
+    };
+    Ok(ready)
+}
+
+fn owned(object: &DynamicObject, owner: &str, attrs: Option<&ObjectAttrs>) -> bool {
+    object.annotations().get(OWNER).is_some_and(|o| o == owner)
+        && attrs.is_none_or(|a| object.metadata.uid.as_deref() == Some(&a.uid))
+}
+
+// Report the path in the admission projection without disclosing a
+// substituted command argument, environment value or credential reference.
+fn differing_field(before: &Value, after: &Value) -> String {
+    match (before, after) {
+        (Value::Object(a), Value::Object(b)) => {
+            if let Some(key) = a
+                .keys()
+                .chain(b.keys())
+                .find(|key| a.get(*key) != b.get(*key))
+            {
+                return format!(".{key}{}", differing_field(&before[key], &after[key]));
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            let i = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+            return format!("[{i}]{}", differing_field(&before[i], &after[i]));
+        }
+        _ => {}
+    }
+    String::new()
+}
+
+fn check_admission(manifest: &Manifest, live: &Value) -> Result<()> {
+    use crate::inspect::admission_fields;
+    let declared = admission_fields(manifest.as_json());
+    let admitted = admission_fields(live);
+    if declared != admitted {
+        let field = match (&declared, &admitted) {
+            (Some(before), Some(after)) => differing_field(before, after),
+            _ => String::new(),
+        };
+        return Err(Error::conflict(format!(
+            "{}{field} has an undeclared change after admission. Check the owning controller or policy",
+            manifest.key()
+        )));
+    }
+    Ok(())
+}
+
+fn attributes(manifest: &Manifest, object: &DynamicObject) -> Result<ObjectAttrs> {
+    let live = serde_json::to_value(object)?;
+    let data = project(&manifest.0, &live);
+    // Keep ownership observable so an operator can still remove the object.
+    // A changed control must participate even if all declared fields match.
+    let digest = if check_admission(manifest, &live).is_err() {
+        crate::sha(&serde_json::to_vec(&(
+            "admission changed",
+            data,
+            crate::inspect::admission_fields(&live),
+        ))?)
+    } else {
+        crate::sha(&serde_json::to_vec(&data)?)
+    };
+    Ok(ObjectAttrs {
+        name: manifest.name().into(),
+        uid: object
+            .metadata
+            .uid
+            .clone()
+            .ok_or_else(|| Error::invalid("Kubernetes did not return a UID"))?,
+        digest,
+        // A failed rollout must still be observable and deletable.
+        ready: readiness(manifest, object).unwrap_or(false),
+    })
+}
+
+async fn submit(
+    api: &Api<DynamicObject>,
+    manifest: &Manifest,
+    owner: &str,
+    current: Option<&DynamicObject>,
+    dry_run: bool,
+) -> Result<DynamicObject> {
+    let manager = format!("spelter-{owner}");
+    let mut desired = manifest.desired(owner);
+    let object = if let Some(current) = current {
+        if current.metadata.deletion_timestamp.is_some() {
+            return Err(Error::not_ready(format!(
+                "{} is terminating",
+                manifest.key()
+            )));
+        }
+        // Never take a field from another manager. The resourceVersion
+        // turns a race between our ownership check and the PATCH into 409.
+        desired["metadata"]["resourceVersion"] = json!(
+            current
+                .metadata
+                .resource_version
+                .as_ref()
+                .ok_or_else(|| Error::invalid("missing resourceVersion"))?
+        );
+        desired["metadata"]["uid"] = json!(
+            current
+                .metadata
+                .uid
+                .as_ref()
+                .ok_or_else(|| Error::invalid("missing UID"))?
+        );
+        let mut params = PatchParams::apply(&manager).validation_strict();
+        params.dry_run = dry_run;
+        api.patch(manifest.name(), &params, &Patch::Apply(desired))
+            .await
+            .map_err(classify)
+    } else {
+        // POST rather than an upsert. If someone occupied the target after
+        // GET, creation must fail without modifying their object.
+        let params = PostParams {
+            dry_run,
+            field_manager: Some(manager),
+        };
+        let resource = serde_json::from_value(desired)?;
+        api.create(&params, &resource).await.map_err(classify)
+    }?;
+    check_admission(manifest, &serde_json::to_value(&object)?)?;
+    Ok(object)
+}
+
+// Kubernetes considers POST (Update) and SSA (Apply) separate managers,
+// even with identical names. Transfer just *our* POST entry, atomically,
+// while it still belongs to the exact revision returned by the server.
+// A lost acknowledgement is safe. Every retry inspects the live entry.
+async fn finish_create(
+    api: &Api<DynamicObject>,
+    manifest: &Manifest,
+    owner: &str,
+    mut object: DynamicObject,
+) -> Result<DynamicObject> {
+    let manager = format!("spelter-{owner}");
+    let uid = object.metadata.uid.clone();
+    for _ in 0..8 {
+        if object.metadata.uid != uid || !owned(&object, owner, None) {
+            return Err(Error::conflict(format!(
+                "{} changed ownership during creation",
+                manifest.key()
+            )));
+        }
+        let fields = object
+            .metadata
+            .managed_fields
+            .as_deref()
+            .unwrap_or_default();
+        let ours = |entry: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry| {
+            entry.manager.as_ref() == Some(&manager)
+                && entry.subresource.as_deref().unwrap_or_default().is_empty()
+        };
+        let Some(index) = fields
+            .iter()
+            .position(|f| ours(f) && f.operation.as_deref() == Some("Update"))
+        else {
+            return Ok(object);
+        };
+        let path = format!("/metadata/managedFields/{index}");
+        let change = if fields
+            .iter()
+            .any(|f| ours(f) && f.operation.as_deref() == Some("Apply"))
+        {
+            json!({"op":"remove","path":path})
+        } else {
+            json!({"op":"replace","path":format!("{path}/operation"),"value":"Apply"})
+        };
+        let operations = json!([
+            {"op":"test","path":"/metadata/uid","value":object.metadata.uid},
+            {"op":"test","path":"/metadata/resourceVersion","value":object.metadata.resource_version},
+            {"op":"test","path":format!("{path}/manager"),"value":manager},
+            {"op":"test","path":format!("{path}/operation"),"value":"Update"},
+            change,
+        ]);
+        match api
+            .patch(
+                manifest.name(),
+                &PatchParams::default(),
+                &Patch::<Value>::Json(serde_json::from_value(operations)?),
+            )
+            .await
+        {
+            Ok(updated) => return Ok(updated),
+            // Controllers can write status immediately, particularly on CRDs.
+            // Retry only when a read confirms the revision really did advance.
+            Err(kube::Error::Api(status)) if matches!(status.code, 409 | 422) => {
+                let fresh = api.get(manifest.name()).await.map_err(classify)?;
+                if fresh.metadata.resource_version == object.metadata.resource_version {
+                    return Err(classify(kube::Error::Api(status)));
+                }
+                object = fresh;
+            }
+            Err(error) => return Err(classify(error)),
+        }
+    }
+    Err(Error::conflict(format!(
+        "{} kept changing during creation",
+        manifest.key()
+    )))
+}
+
+fn without_status(mut object: DynamicObject) -> DynamicObject {
+    object.metadata.resource_version = None;
+    if let Some(fields) = &mut object.metadata.managed_fields {
+        fields.retain(|entry| entry.subresource.as_deref() != Some("status"));
+        if fields.is_empty() {
+            object.metadata.managed_fields = None;
+        }
+    }
+    if let Some(data) = object.data.as_object_mut() {
+        data.remove("status");
+    }
+    object
+}
+
+async fn delete_revision(api: &Api<DynamicObject>, object: &DynamicObject) -> Result<()> {
+    let uid = object.uid().ok_or_else(|| Error::invalid("missing UID"))?;
+    let name = object.name_any();
+    let mut revision = object.resource_version();
+    for _ in 0..8 {
+        let version = revision.ok_or_else(|| Error::invalid("missing resourceVersion"))?;
+        let params = DeleteParams {
+            preconditions: Some(Preconditions {
+                resource_version: Some(version.clone()),
+                uid: Some(uid.clone()),
+            }),
+            ..DeleteParams::foreground()
+        };
+        match api.delete(&name, &params).await {
+            Ok(_) => return Ok(()),
+            Err(kube::Error::Api(status)) if status.code == 404 => return Ok(()),
+            Err(kube::Error::Api(status)) if status.code == 409 => {
+                // Controllers can report status between GET and DELETE.
+                // Pin each attempt to a revision of the same reviewed object.
+                let Some(fresh) = api.get_opt(&name).await.map_err(classify)? else {
+                    return Ok(());
+                };
+                revision = fresh.resource_version();
+                if revision.as_ref() == Some(&version)
+                    || without_status(fresh) != without_status(object.clone())
+                {
+                    return Err(classify(kube::Error::Api(status)));
+                }
+            }
+            Err(error) => return Err(classify(error)),
+        }
+    }
+    Err(Error::conflict(format!(
+        "{name} kept changing during deletion"
+    )))
+}
+
+impl Kubernetes {
+    async fn wait_ready(
+        &self,
+        api: &Api<DynamicObject>,
+        manifest: &Manifest,
+        mut object: DynamicObject,
+        owner: &str,
+    ) -> Result<ObjectAttrs> {
+        let start = Instant::now();
+        let uid = object.metadata.uid.clone();
+        loop {
+            if object.metadata.uid != uid
+                || !owned(&object, owner, None)
+                || object.metadata.deletion_timestamp.is_some()
+            {
+                return Err(Error::conflict(format!(
+                    "{} changed owner during rollout",
+                    manifest.key()
+                )));
+            }
+            if readiness(manifest, &object)? {
+                check_admission(manifest, &serde_json::to_value(&object)?)?;
+                return attributes(manifest, &object);
+            }
+            if start.elapsed() >= self.timeout {
+                bail!(
+                    "{} did not become ready in {:?}. Check pod events and logs",
+                    manifest.key(),
+                    self.timeout
+                );
+            }
+            sleep(Duration::from_millis(500)).await;
+            object = api.get(manifest.name()).await.map_err(classify)?;
+        }
+    }
+}
+
+impl Provider<Object> for Kubernetes {
+    fn logs(
+        &self,
+        target: Observe<'_, Object>,
+        query: spelter::LogQuery,
+    ) -> Result<Option<spelter::LogStream>> {
+        crate::logs::source(self, target, query)
+    }
+
+    fn describe(&self, request: &spelter::Inspection<'_>) -> spelter::Description {
+        crate::inspect::object(request)
+    }
+
+    fn observation(&self) -> spelter::Observation {
+        spelter::Observation::Always
+    }
+
+    async fn destination(&self) -> Result<Option<String>> {
+        Ok(Some(self.session().await?.destination.clone()))
+    }
+
+    fn physical_key(&self, _: Identity<'_>, props: &ObjectProps) -> Result<String> {
+        Ok(props.manifest.key())
+    }
+
+    async fn observe(&self, req: Observe<'_, Object>) -> Result<Option<Found<ObjectAttrs>>> {
+        let manifest = &req.props.manifest;
+        if !self.definition_present(req.props).await? {
+            return Ok(None);
+        }
+        let api = self.api(manifest).await?;
+        let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? else {
+            return Ok(None);
+        };
+        let attrs = attributes(manifest, &object)?;
+        Ok(Some(if owned(&object, req.identity.instance, req.attrs) {
+            Found::Owned(attrs)
+        } else {
+            Found::Unowned(attrs)
+        }))
+    }
+
+    async fn plan(&self, req: Planning<'_, Object>) -> Result<Forecast<Object>> {
+        let Some(props) = req.props else {
+            return Ok(req.forecast());
+        };
+        let manifest = &props.manifest;
+        let name = manifest.name().to_owned();
+        if req
+            .prior
+            .is_some_and(|prior| prior.props.manifest.key() != manifest.key())
+        {
+            return Ok(Forecast::<Object>::replace().know(|out| &out.name, &name));
+        }
+        if !self.definition_present(props).await? {
+            return Ok(req.forecast().know(|out| &out.name, &name));
+        }
+        let api = self.api(manifest).await?;
+        let current = api.get_opt(&name).await.map_err(classify)?;
+        if let (Some(prior), Some(current)) = (req.prior, &current)
+            && !owned(current, req.identity.instance, Some(prior.attrs))
+        {
+            return Err(Error::conflict(format!(
+                "{} changed ownership or UID",
+                manifest.key()
+            )));
+        }
+        // A planned namespace is not created by dry-run. Defer validation
+        // only for its children, then repeat when planning under the lock.
+        let waiting_for_ns = current.is_none()
+            && manifest
+                .namespace()
+                .is_some_and(|ns| props.after.iter().any(|dep| dep == ns));
+        if !waiting_for_ns || self.namespace_exists(manifest.namespace().unwrap()).await? {
+            submit(
+                &api,
+                manifest,
+                req.identity.instance,
+                current.as_ref(),
+                true,
+            )
+            .await?;
+        }
+        Ok(req.forecast().know(|out| &out.name, &name))
+    }
+
+    async fn apply(&self, req: Apply<'_, Object>) -> Result<ObjectAttrs> {
+        let manifest = &req.props.manifest;
+        let api = self.api(manifest).await?;
+        let current = api.get_opt(manifest.name()).await.map_err(classify)?;
+        if req.prior.is_some() && current.is_none() {
+            return Err(Error::conflict(format!(
+                "{} disappeared during an update. Plan again",
+                manifest.key()
+            )));
+        }
+        if let Some(object) = &current {
+            let adopting = req.adopting
+                && manifest.kind() != "Namespace"
+                && !object.annotations().contains_key(OWNER)
+                && req
+                    .attrs
+                    .is_some_and(|attrs| object.metadata.uid.as_deref() == Some(&attrs.uid));
+            if !adopting && !owned(object, req.identity.instance, req.attrs) {
+                return Err(Error::conflict(format!(
+                    "{} changed ownership or UID",
+                    manifest.key()
+                )));
+            }
+        }
+        // A planned namespace or CRD may not have existed during review.
+        // Re-run admission against the exact object version about to change.
+        submit(
+            &api,
+            manifest,
+            req.identity.instance,
+            current.as_ref(),
+            true,
+        )
+        .await?;
+        let object = submit(
+            &api,
+            manifest,
+            req.identity.instance,
+            current.as_ref(),
+            false,
+        )
+        .await?;
+        let object = finish_create(&api, manifest, req.identity.instance, object).await?;
+        self.wait_ready(&api, manifest, object, req.identity.instance)
+            .await
+    }
+
+    async fn delete(&self, req: Delete<'_, Object>) -> Result<()> {
+        if !self.definition_present(req.props).await? {
+            return Ok(());
+        }
+        let manifest = &req.props.manifest;
+        let api = self.api(manifest).await?;
+        let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? else {
+            return Ok(());
+        };
+        if !owned(&object, req.identity.instance, req.attrs) {
+            return Err(Error::conflict(format!(
+                "refusing to delete {} after an ownership or UID change",
+                manifest.key()
+            )));
+        }
+        if object.metadata.deletion_timestamp.is_none() {
+            delete_revision(&api, &object).await?;
+        }
+        let start = Instant::now();
+        while let Some(remaining) = api.get_opt(manifest.name()).await.map_err(classify)? {
+            if remaining.metadata.uid != object.metadata.uid {
+                break;
+            }
+            if start.elapsed() >= self.timeout {
+                bail!("{} is still terminating. Check finalizers", manifest.key());
+            }
+            sleep(Duration::from_millis(300)).await;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod admission {
+    use super::*;
+
+    #[tokio::test]
+    async fn delete_retries_only_if_the_controller_updated_status() -> Result<()> {
+        use k8s_openapi::api::apps::v1::Deployment;
+        use kube::{Client, Config, api::ApiResource};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_partial_json, method},
+        };
+
+        let current = json!({
+            "apiVersion":"apps/v1","kind":"Deployment",
+            "metadata":{"name":"api","uid":"original","resourceVersion":"11",
+                "annotations":{OWNER:"mine"}},
+            "spec":{"replicas":2}, "status":{"readyReplicas":1}
+        });
+        for change in ["status", "uid", "owner", "spec", "unchanged"] {
+            let server = MockServer::start().await;
+            let api = Api::namespaced_with(
+                Client::try_from(Config::new(server.uri().parse().unwrap()))?,
+                "test",
+                &ApiResource::erase::<Deployment>(&()),
+            );
+            let mut next = current.clone();
+            next["metadata"]["resourceVersion"] = json!("12");
+            next["status"]["readyReplicas"] = json!(2);
+            next["metadata"]["managedFields"] =
+                json!([{"manager":"controller","subresource":"status"}]);
+            match change {
+                "uid" => next["metadata"]["uid"] = json!("other"),
+                "owner" => next["metadata"]["annotations"][OWNER] = json!("theirs"),
+                "spec" => next["spec"]["replicas"] = json!(1),
+                "unchanged" => next = current.clone(),
+                _ => {}
+            }
+            let revision = |version| {
+                body_partial_json(json!({
+                    "preconditions":{"uid":"original","resourceVersion":version},
+                    "propagationPolicy":"Foreground"
+                }))
+            };
+            Mock::given(method("DELETE"))
+                .and(revision("11"))
+                .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+                    "apiVersion":"v1","kind":"Status","status":"Failure","reason":"Conflict",
+                    "code":409, "message":"resourceVersion conflict"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&next))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(revision("12"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&next))
+                .expect(u64::from(change == "status"))
+                .mount(&server)
+                .await;
+            let result = delete_revision(&api, &serde_json::from_value(current.clone())?).await;
+            assert_eq!(result.is_ok(), change == "status", "{change} {result:?}");
+            server.verify().await;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn executable_identity_and_inputs_cannot_be_substituted() -> Result<()> {
+        for field in ["containers", "initContainers", "ephemeralContainers"] {
+            let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod"},
+                "spec":{field:[{"name":"web","image":"web","command":["server"],
+                    "args":["start"],"env":[{"name":"MODE","value":"dev"}]}]}});
+            let manifest = Manifest::new(&pod)?;
+            let mut actual = pod.clone();
+            actual["spec"][field][0]["terminationMessagePath"] = json!("/dev/termination-log");
+            actual["spec"]["serviceAccountName"] = json!("default");
+            check_admission(&manifest, &actual)?;
+            for path in ["image", "command/0", "args/0", "env/0/value"] {
+                let mut changed = actual.clone();
+                *changed
+                    .pointer_mut(&format!("/spec/{field}/0/{path}"))
+                    .unwrap() = json!("unexpected-value");
+                let err = check_admission(&manifest, &changed)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&format!("{field}.web.")), "{err}");
+                assert!(!err.contains("unexpected-value"));
+            }
+            actual["spec"][field][0]["env"] = json!([
+                {"name":"MODE","value":"dev"},
+                {"name":"OTHER","valueFrom":{"secretKeyRef":{"name":"unexpected-value","key":"pass"}}}
+            ]);
+            let err = check_admission(&manifest, &actual).unwrap_err().to_string();
+            assert!(
+                err.contains("env[1]") && !err.contains("unexpected-value"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn policy_defaults_are_equivalent_but_new_routes_are_not() -> Result<()> {
+        let policy = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
+            "metadata":{"name":"network"},"spec":{"ingress":[{"ports":[{"port":80}]}]}});
+        let manifest = Manifest::new(&policy)?;
+        let mut actual = policy;
+        actual["spec"]["policyTypes"] = json!(["Ingress"]);
+        actual["spec"]["podSelector"] = json!({});
+        actual["spec"]["ingress"][0]["ports"][0]["protocol"] = json!("TCP");
+        check_admission(&manifest, &actual)?;
+        actual["spec"]["ingress"][0]["ports"][0]["port"] = json!(81);
+        assert!(check_admission(&manifest, &actual).is_err());
+        let mut route = json!({"apiVersion":"networking.k8s.io/v1","kind":"Ingress",
+            "metadata":{"name":"traffic"},"spec":{"rules":[{"host":"web.test"}]}});
+        let manifest = Manifest::new(&route)?;
+        route["spec"]["rules"][0]["host"] = json!("public.test");
+        assert!(check_admission(&manifest, &route).is_err());
+        Ok(())
+    }
+}
