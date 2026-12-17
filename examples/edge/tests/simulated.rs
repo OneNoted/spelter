@@ -57,10 +57,11 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
                 ("NOTES", "kv_namespace"),
                 ("RECEIPTS", "kv_namespace"),
                 ("SPELTER_FUNCTION", "plain_text"),
+                ("SPELTER_QUEUES", "plain_text"),
                 ("SPELTER_STAGE", "plain_text"),
             ]
         );
-        assert_eq!(account.consumers[queue].values().collect::<Vec<_>>(), [api]);
+        assert_eq!(&account.consumers[queue].script, api);
         let (_, gateway) = account
             .scripts
             .iter()
@@ -88,6 +89,7 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
     app().destroy(&options).await.unwrap();
     let account = account.lock().unwrap();
     assert!(account.scripts.is_empty() && account.kv.is_empty() && account.queues.is_empty());
-    assert!(account.consumers.values().all(|c| c.is_empty()));
-    assert!(account.claims.is_empty());
+    assert!(account.consumers.is_empty());
+    // Nothing the program did not declare was made in the account.
+    assert!(account.databases.is_empty());
 }

@@ -50,13 +50,20 @@ fixture!(Buckets);
 fixture!(Databases);
 fixture!(Indexes);
 
-fn title(revision: Revision) -> &'static str {
-    match revision {
-        Revision::Initial => "conformance-notes",
-        Revision::Updated => "conformance-notes-renamed",
-        Revision::Replaced => "conformance-notes-eu",
-    }
+// Every revision but one is named by Spelter: a name generated for the
+// instance is how the provider knows its own object when the reply to its
+// creation was lost. The foreign object of each fixture sits at a name the
+// program fixes by hand, where Spelter claims nothing it cannot show.
+
+/// True when `name` is one Spelter generated for the resource `id` of the
+/// conformance stack: `conformance-{id}-test-` and the instance's suffix.
+fn generated(id: &str, name: &str) -> bool {
+    name.strip_prefix(&format!("conformance-{id}-test-"))
+        .is_some_and(|suffix| !suffix.is_empty())
 }
+
+const KV_RENAMED: &str = "conformance-notes-renamed";
+const KV_FOREIGN: &str = "conformance-notes";
 
 impl ProviderFixture for Namespaces {
     type Resource = kv::Namespace;
@@ -66,24 +73,38 @@ impl ProviderFixture for Namespaces {
     }
 
     fn resource(&self, revision: Revision) -> kv::Namespace {
-        let namespace = kv::Namespace::new("Notes").title(title(revision));
+        let namespace = kv::Namespace::new("Notes");
         match revision {
+            Revision::Initial => namespace,
+            // A rename keeps the namespace: it is found by its ID.
+            Revision::Updated => namespace.title(KV_RENAMED),
             Revision::Replaced => namespace.jurisdiction("eu"),
-            _ => namespace,
         }
+    }
+
+    fn foreign_target(&self) -> kv::Namespace {
+        kv::Namespace::new("Notes").title(KV_FOREIGN)
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
         let account = self.0.lock();
         let found: Vec<_> = account.kv.values().cloned().collect();
-        let want: Vec<_> = expected
-            .map(|revision| simulator::Kv {
-                title: title(revision).to_owned(),
-                jurisdiction: (revision == Revision::Replaced).then(|| "eu".to_owned()),
-            })
-            .into_iter()
-            .collect();
-        assert_eq!(found, want);
+        match expected {
+            None => assert!(found.is_empty(), "{found:?}"),
+            Some(revision) => {
+                let [ns] = found.as_slice() else {
+                    panic!("expected one namespace, found {found:?}");
+                };
+                match revision {
+                    Revision::Updated => assert_eq!(ns.title, KV_RENAMED),
+                    _ => assert!(generated("notes", &ns.title), "{}", ns.title),
+                }
+                assert_eq!(
+                    ns.jurisdiction.as_deref(),
+                    (revision == Revision::Replaced).then_some("eu")
+                );
+            }
+        }
         Ok(())
     }
 
@@ -93,11 +114,10 @@ impl ProviderFixture for Namespaces {
         Ok(())
     }
 
-    async fn remove(&self, revision: Revision) -> Result<()> {
+    async fn remove(&self, _: Revision) -> Result<()> {
         let mut account = self.0.lock();
-        let before = account.kv.len();
-        account.kv.retain(|_, ns| ns.title != title(revision));
-        assert_eq!(account.kv.len(), before - 1);
+        assert_eq!(account.kv.len(), 1);
+        account.kv.clear();
         Ok(())
     }
 
@@ -106,7 +126,7 @@ impl ProviderFixture for Namespaces {
         account.kv.insert(
             "f".repeat(32),
             simulator::Kv {
-                title: title(Revision::Initial).into(),
+                title: KV_FOREIGN.into(),
                 jurisdiction: None,
             },
         );
@@ -115,17 +135,15 @@ impl ProviderFixture for Namespaces {
 
     async fn check_foreign_and_remove(&self) -> Result<()> {
         let foreign = self.0.lock().kv.remove(&"f".repeat(32)).unwrap();
-        assert_eq!(foreign.title, title(Revision::Initial));
+        assert_eq!(foreign.title, KV_FOREIGN);
         Ok(())
     }
 }
 
-fn queue_name(revision: Revision) -> &'static str {
-    match revision {
-        Revision::Replaced => "conformance-jobs-2",
-        _ => "conformance-jobs",
-    }
-}
+/// A queue is replaced only when its name changes, so its replacement has
+/// a name fixed by hand.
+const QUEUE_REPLACED: &str = "conformance-jobs-2";
+const QUEUE_FOREIGN: &str = "conformance-jobs";
 
 impl ProviderFixture for Queues {
     type Resource = queues::Queue<String>;
@@ -135,24 +153,41 @@ impl ProviderFixture for Queues {
     }
 
     fn resource(&self, revision: Revision) -> queues::Queue<String> {
-        let queue = queues::Queue::new("Jobs").name(queue_name(revision));
+        let queue = queues::Queue::new("Jobs");
         match revision {
             Revision::Initial => queue,
-            _ => queue.delivery_delay(5u32),
+            Revision::Updated => queue.delivery_delay(5u32),
+            Revision::Replaced => queue.name(QUEUE_REPLACED).delivery_delay(5u32),
         }
+    }
+
+    fn foreign_target(&self) -> queues::Queue<String> {
+        queues::Queue::new("Jobs").name(QUEUE_FOREIGN)
+    }
+
+    fn recovers_lost_create(&self, revision: Revision) -> bool {
+        revision != Revision::Replaced
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
         let found: Vec<_> = self.0.lock().queues.values().cloned().collect();
-        let want: Vec<_> = expected
-            .map(|revision| simulator::Queue {
-                name: queue_name(revision).into(),
-                delivery_delay: (revision != Revision::Initial).then_some(5),
-                message_retention_period: None,
-            })
-            .into_iter()
-            .collect();
-        assert_eq!(found, want);
+        match expected {
+            None => assert!(found.is_empty(), "{found:?}"),
+            Some(revision) => {
+                let [queue] = found.as_slice() else {
+                    panic!("expected one queue, found {found:?}");
+                };
+                match revision {
+                    Revision::Replaced => assert_eq!(queue.name, QUEUE_REPLACED),
+                    _ => assert!(generated("jobs", &queue.name), "{}", queue.name),
+                }
+                assert_eq!(
+                    queue.delivery_delay,
+                    (revision != Revision::Initial).then_some(5)
+                );
+                assert_eq!(queue.message_retention_period, None);
+            }
+        }
         Ok(())
     }
 
@@ -167,11 +202,10 @@ impl ProviderFixture for Queues {
         Ok(())
     }
 
-    async fn remove(&self, revision: Revision) -> Result<()> {
+    async fn remove(&self, _: Revision) -> Result<()> {
         let mut account = self.0.lock();
-        let before = account.queues.len();
-        account.queues.retain(|_, q| q.name != queue_name(revision));
-        assert_eq!(account.queues.len(), before - 1);
+        assert_eq!(account.queues.len(), 1);
+        account.queues.clear();
         Ok(())
     }
 
@@ -179,7 +213,7 @@ impl ProviderFixture for Queues {
         self.0.lock().queues.insert(
             "f".repeat(32),
             simulator::Queue {
-                name: queue_name(Revision::Initial).into(),
+                name: QUEUE_FOREIGN.into(),
                 delivery_delay: None,
                 message_retention_period: Some(60),
             },
@@ -194,12 +228,7 @@ impl ProviderFixture for Queues {
     }
 }
 
-fn bucket_name(revision: Revision) -> &'static str {
-    match revision {
-        Revision::Replaced => "conformance-files-2",
-        _ => "conformance-files",
-    }
-}
+const BUCKET_FOREIGN: &str = "conformance-files";
 
 impl ProviderFixture for Buckets {
     type Resource = r2::Bucket;
@@ -209,11 +238,18 @@ impl ProviderFixture for Buckets {
     }
 
     fn resource(&self, revision: Revision) -> r2::Bucket {
-        let bucket = r2::Bucket::new("Files").name(bucket_name(revision));
+        let bucket = r2::Bucket::new("Files");
         match revision {
             Revision::Initial => bucket,
-            _ => bucket.storage_class(r2::StorageClass::InfrequentAccess),
+            Revision::Updated => bucket.storage_class(r2::StorageClass::InfrequentAccess),
+            Revision::Replaced => bucket
+                .storage_class(r2::StorageClass::InfrequentAccess)
+                .location("weur"),
         }
+    }
+
+    fn foreign_target(&self) -> r2::Bucket {
+        r2::Bucket::new("Files").name(BUCKET_FOREIGN)
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
@@ -222,20 +258,27 @@ impl ProviderFixture for Buckets {
             .lock()
             .buckets
             .iter()
-            .map(|(name, b)| (name.clone(), b.storage_class.clone()))
+            .map(|(name, b)| (name.clone(), b.clone()))
             .collect();
-        let want: Vec<_> = expected
-            .map(|revision| {
+        match expected {
+            None => assert!(found.is_empty(), "{found:?}"),
+            Some(revision) => {
+                let [(name, bucket)] = found.as_slice() else {
+                    panic!("expected one bucket, found {found:?}");
+                };
+                assert!(generated("files", name), "{name}");
                 let class = if revision == Revision::Initial {
                     "Standard"
                 } else {
                     "InfrequentAccess"
                 };
-                (bucket_name(revision).to_owned(), class.to_owned())
-            })
-            .into_iter()
-            .collect();
-        assert_eq!(found, want);
+                assert_eq!(bucket.storage_class, class);
+                assert_eq!(
+                    bucket.location.as_deref(),
+                    (revision == Revision::Replaced).then_some("weur")
+                );
+            }
+        }
         Ok(())
     }
 
@@ -250,46 +293,35 @@ impl ProviderFixture for Buckets {
         Ok(())
     }
 
-    async fn remove(&self, revision: Revision) -> Result<()> {
-        assert!(
-            self.0
-                .lock()
-                .buckets
-                .remove(bucket_name(revision))
-                .is_some()
-        );
+    async fn remove(&self, _: Revision) -> Result<()> {
+        let mut account = self.0.lock();
+        assert_eq!(account.buckets.len(), 1);
+        account.buckets.clear();
         Ok(())
     }
 
     async fn create_foreign(&self) -> Result<()> {
         self.0.lock().buckets.insert(
-            bucket_name(Revision::Initial).into(),
+            BUCKET_FOREIGN.into(),
             simulator::Bucket {
                 storage_class: "Standard".into(),
                 location: Some("weur".into()),
+                objects: 3,
             },
         );
         Ok(())
     }
 
     async fn check_foreign_and_remove(&self) -> Result<()> {
-        let foreign = self
-            .0
-            .lock()
-            .buckets
-            .remove(bucket_name(Revision::Initial))
-            .unwrap();
+        let foreign = self.0.lock().buckets.remove(BUCKET_FOREIGN).unwrap();
         assert_eq!(foreign.location.as_deref(), Some("weur"));
+        assert_eq!(foreign.objects, 3);
         Ok(())
     }
 }
 
-fn database_name(revision: Revision) -> &'static str {
-    match revision {
-        Revision::Replaced => "conformance-db-2",
-        _ => "conformance-db",
-    }
-}
+const DATABASE_FOREIGN: &str = "conformance-db";
+const DATABASE_FOREIGN_ID: &str = "ffffffff-0000-4000-8000-ffffffffffff";
 
 impl ProviderFixture for Databases {
     type Resource = d1::Database;
@@ -299,77 +331,75 @@ impl ProviderFixture for Databases {
     }
 
     fn resource(&self, revision: Revision) -> d1::Database {
-        let database = d1::Database::new("Orders").name(database_name(revision));
+        let database = d1::Database::new("Orders");
         match revision {
             Revision::Initial => database,
-            _ => database.read_replication(true),
+            Revision::Updated => database.read_replication(true),
+            Revision::Replaced => database.read_replication(true).location("weur"),
         }
     }
 
+    fn foreign_target(&self) -> d1::Database {
+        d1::Database::new("Orders").name(DATABASE_FOREIGN)
+    }
+
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
-        let account = self.0.lock();
-        let found: Vec<_> = account.user_databases().map(|(_, db)| db.clone()).collect();
-        let want: Vec<_> = expected
-            .map(|revision| simulator::Database {
-                name: database_name(revision).into(),
-                read_replication: revision != Revision::Initial,
-            })
-            .into_iter()
-            .collect();
-        assert_eq!(found, want);
+        let found: Vec<_> = self.0.lock().databases.values().cloned().collect();
+        match expected {
+            None => assert!(found.is_empty(), "{found:?}"),
+            Some(revision) => {
+                let [db] = found.as_slice() else {
+                    panic!("expected one database, found {found:?}");
+                };
+                assert!(generated("orders", &db.name), "{}", db.name);
+                assert_eq!(db.read_replication, revision != Revision::Initial);
+                assert_eq!(
+                    db.location.as_deref(),
+                    (revision == Revision::Replaced).then_some("weur")
+                );
+            }
+        }
         Ok(())
     }
 
     async fn drift(&self) -> Result<()> {
-        let mut account = self.0.lock();
-        let db = account
+        self.0
+            .lock()
             .databases
             .values_mut()
-            .find(|db| db.name == database_name(Revision::Replaced))
-            .unwrap();
-        db.read_replication = false;
+            .next()
+            .unwrap()
+            .read_replication = false;
         Ok(())
     }
 
-    async fn remove(&self, revision: Revision) -> Result<()> {
+    async fn remove(&self, _: Revision) -> Result<()> {
         let mut account = self.0.lock();
-        let before = account.databases.len();
-        account
-            .databases
-            .retain(|_, db| db.name != database_name(revision));
-        assert_eq!(account.databases.len(), before - 1);
+        assert_eq!(account.databases.len(), 1);
+        account.databases.clear();
         Ok(())
     }
 
     async fn create_foreign(&self) -> Result<()> {
         self.0.lock().databases.insert(
-            "ffffffff-0000-4000-8000-ffffffffffff".into(),
+            DATABASE_FOREIGN_ID.into(),
             simulator::Database {
-                name: database_name(Revision::Initial).into(),
+                name: DATABASE_FOREIGN.into(),
                 read_replication: true,
+                location: None,
             },
         );
         Ok(())
     }
 
     async fn check_foreign_and_remove(&self) -> Result<()> {
-        let foreign = self
-            .0
-            .lock()
-            .databases
-            .remove("ffffffff-0000-4000-8000-ffffffffffff")
-            .unwrap();
+        let foreign = self.0.lock().databases.remove(DATABASE_FOREIGN_ID).unwrap();
         assert!(foreign.read_replication);
         Ok(())
     }
 }
 
-fn index_name(revision: Revision) -> &'static str {
-    match revision {
-        Revision::Replaced => "conformance-docs-two",
-        _ => "conformance-docs",
-    }
-}
+const INDEX_FOREIGN: &str = "conformance-docs";
 
 impl ProviderFixture for Indexes {
     type Resource = vectorize::Index;
@@ -379,15 +409,18 @@ impl ProviderFixture for Indexes {
     }
 
     fn resource(&self, revision: Revision) -> vectorize::Index {
-        let index = vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine)
-            .name(index_name(revision));
+        let slug = BTreeMap::from([("slug".to_owned(), vectorize::MetadataType::String)]);
         match revision {
-            Revision::Initial => index,
-            _ => index.metadata_indexes(BTreeMap::from([(
-                "slug".to_owned(),
-                vectorize::MetadataType::String,
-            )])),
+            Revision::Initial => vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine),
+            Revision::Updated => vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine)
+                .metadata_indexes(slug),
+            Revision::Replaced => vectorize::Index::new("Docs", 3u32, vectorize::Metric::Cosine)
+                .metadata_indexes(slug),
         }
+    }
+
+    fn foreign_target(&self) -> vectorize::Index {
+        vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine).name(INDEX_FOREIGN)
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
@@ -396,31 +429,26 @@ impl ProviderFixture for Indexes {
             .lock()
             .indexes
             .iter()
-            .map(|(name, i)| {
-                (
-                    name.clone(),
-                    i.dimensions,
-                    i.metric.clone(),
-                    i.metadata.clone(),
-                )
-            })
+            .map(|(name, i)| (name.clone(), i.clone()))
             .collect();
-        let want: Vec<_> = expected
-            .map(|revision| {
+        match expected {
+            None => assert!(found.is_empty(), "{found:?}"),
+            Some(revision) => {
+                let [(name, index)] = found.as_slice() else {
+                    panic!("expected one index, found {found:?}");
+                };
+                assert!(generated("docs", name), "{name}");
                 let metadata = match revision {
                     Revision::Initial => BTreeMap::new(),
                     _ => BTreeMap::from([("slug".to_owned(), "string".to_owned())]),
                 };
-                (
-                    index_name(revision).to_owned(),
-                    2,
-                    "cosine".to_owned(),
-                    metadata,
-                )
-            })
-            .into_iter()
-            .collect();
-        assert_eq!(found, want);
+                let dimensions = if revision == Revision::Replaced { 3 } else { 2 };
+                assert_eq!(
+                    (index.dimensions, index.metric.as_str(), &index.metadata),
+                    (dimensions, "cosine", &metadata)
+                );
+            }
+        }
         Ok(())
     }
 
@@ -436,14 +464,16 @@ impl ProviderFixture for Indexes {
         Ok(())
     }
 
-    async fn remove(&self, revision: Revision) -> Result<()> {
-        assert!(self.0.lock().indexes.remove(index_name(revision)).is_some());
+    async fn remove(&self, _: Revision) -> Result<()> {
+        let mut account = self.0.lock();
+        assert_eq!(account.indexes.len(), 1);
+        account.indexes.clear();
         Ok(())
     }
 
     async fn create_foreign(&self) -> Result<()> {
         self.0.lock().indexes.insert(
-            index_name(Revision::Initial).into(),
+            INDEX_FOREIGN.into(),
             simulator::Index {
                 dimensions: 768,
                 metric: "euclidean".into(),
@@ -455,12 +485,7 @@ impl ProviderFixture for Indexes {
     }
 
     async fn check_foreign_and_remove(&self) -> Result<()> {
-        let foreign = self
-            .0
-            .lock()
-            .indexes
-            .remove(index_name(Revision::Initial))
-            .unwrap();
+        let foreign = self.0.lock().indexes.remove(INDEX_FOREIGN).unwrap();
         assert_eq!(foreign.dimensions, 768);
         Ok(())
     }

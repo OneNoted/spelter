@@ -233,7 +233,12 @@ mod tests {
         assert!(contract.validate(&env).is_err());
         env.insert("N".into(), Binding::PlainText { text: "255".into() });
         contract.validate(&env).unwrap();
-        env.insert("EXTRA".into(), Binding::D1 { id: "extra".into() });
+        env.insert(
+            "EXTRA".into(),
+            Binding::D1 {
+                database_id: "extra".into(),
+            },
+        );
         assert!(contract.validate(&env).is_err());
     }
 }

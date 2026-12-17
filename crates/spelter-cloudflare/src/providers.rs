@@ -12,7 +12,7 @@ use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::d1::{Database, DatabaseAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
 use crate::local::{self, LocalWorker};
-use crate::queues::{Queue, QueueAttrs};
+use crate::queues::{Consumer, ConsumerAttrs, Queue, QueueAttrs};
 use crate::r2::{Bucket, BucketAttrs};
 use crate::secrets::{Secret, SecretAttrs};
 use crate::vectorize::{Index, IndexAttrs};
@@ -61,6 +61,19 @@ impl<T: 'static> Standing for Queue<T> {
             account_id: None,
             delivery_delay: props.delivery_delay,
             message_retention_period: props.message_retention_period,
+        }
+    }
+}
+
+impl Standing for Consumer {
+    const KIND: &'static str = "consumers";
+    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> ConsumerAttrs {
+        ConsumerAttrs {
+            queue: props.queue.clone(),
+            script: props.script.clone(),
+            consumer_id: None,
+            queue_id: None,
+            account_id: None,
         }
     }
 }
@@ -259,6 +272,65 @@ macro_rules! lookup_provider {
 }
 
 lookup_provider!(SearchInstance, crate::remote::find_search_instance);
+
+/// A queue's consumer. Its physical key is the queue: a queue has one
+/// consumer, so two Workers that consume one queue claim the same object
+/// and the plan refuses them.
+impl Provider<Consumer> for Cloudflare {
+    fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+        spelter::Description {
+            access: Some(serde_json::json!({ "manages": r.props })),
+            ..Default::default()
+        }
+    }
+
+    fn physical_key(
+        &self,
+        _: spelter::Identity<'_>,
+        props: &crate::queues::ConsumerProps,
+    ) -> Result<String> {
+        let address = format!("queue-consumer/{}", props.queue);
+        if self.is_local() {
+            return Ok(address);
+        }
+        Ok(format!("{}/{address}", self.account_id()?))
+    }
+
+    async fn plan(&self, request: Planning<'_, Consumer>) -> Result<Forecast<Consumer>> {
+        if let Some(props) = request.props {
+            crate::queues::check_consumer(props)?;
+        }
+        if self.is_local() {
+            return local_plan(request).await;
+        }
+        self.consumer_plan(request)
+    }
+
+    async fn observe(
+        &self,
+        request: Observe<'_, Consumer>,
+    ) -> Result<Option<Found<ConsumerAttrs>>> {
+        if self.is_local() {
+            return local_observe(request);
+        }
+        self.consumer_observe(request).await
+    }
+
+    async fn apply(&self, request: Apply<'_, Consumer>) -> Result<ConsumerAttrs> {
+        crate::queues::check_consumer(request.props)?;
+        if self.is_local() {
+            return local_apply(request);
+        }
+        self.consumer_apply(request).await
+    }
+
+    async fn delete(&self, request: Delete<'_, Consumer>) -> Result<()> {
+        if self.is_local() {
+            return local::delete(<Consumer as Standing>::KIND, request.identity);
+        }
+        self.consumer_delete(request).await
+    }
+}
 lookup_provider!(Secret, crate::remote::find_secret);
 
 impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
@@ -303,20 +375,22 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     }
 
     async fn plan(&self, request: Planning<'_, Worker<B>>) -> Result<Forecast<Worker<B>>> {
+        let owner = crate::remote::owner_tag(request.identity);
         if !self.is_local() {
             let name = crate::remote::script_name(request.identity);
             let mut forecast = request
                 .forecast()
                 .know(|w| &w.name, &name)
+                .know(|w| &w.owner, &owner)
                 .know(|w| &w.account_id, &Some(self.account_id()?))
                 .know(|w| &w.config, &None)
                 .know(|w| &w.fixtures, &None)
                 .unknown(|w| &w.digest)
-                .unknown(|w| &w.version)
-                .unknown(|w| &w.consumes);
+                .unknown(|w| &w.version);
             if let Some(props) = request.props {
                 forecast = forecast
                     .know(|w| &w.public, &props.public)
+                    .know(|w| &w.service, &crate::remote::service_name(&name, props))
                     .know(|w| &w.url, &self.worker_url(&name, props.public).await?);
             }
             return Ok(forecast);
@@ -326,24 +400,24 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         let mut forecast = request
             .forecast()
             .know(|w| &w.name, &name)
+            .know(|w| &w.owner, &owner)
             .know(|w| &w.url, &None)
             .know(|w| &w.version, &None)
             .know(|w| &w.account_id, &None)
             .know(|w| &w.config, &Some(config.to_string_lossy().into_owned()))
-            .know(|w| &w.consumes, &Vec::new())
             .unknown(|w| &w.digest)
             .unknown(|w| &w.fixtures);
         if let Some(props) = request.props {
-            forecast = forecast.know(|w| &w.public, &props.public);
+            forecast = forecast
+                .know(|w| &w.public, &props.public)
+                .know(|w| &w.service, &crate::remote::service_name(&name, props));
         }
         Ok(forecast)
     }
 
     async fn observe(&self, request: Observe<'_, Worker<B>>) -> Result<Option<Found<WorkerAttrs>>> {
         if !self.is_local() {
-            return self
-                .worker_observe(request.identity, request.props, request.attrs)
-                .await;
+            return self.worker_observe(request.identity, request.props).await;
         }
         let name = local::name(request.identity);
         let Some(digest) = LocalWorker::digest_on_disk(&name)? else {
@@ -357,13 +431,14 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             None
         };
         let attrs = WorkerAttrs {
+            service: crate::remote::service_name(&name, request.props),
+            owner: crate::remote::owner_tag(request.identity),
             name,
             url: None,
             digest,
             version: None,
             account_id: None,
             config: Some(config.to_string_lossy().into_owned()),
-            consumes: Vec::new(),
             public: request.props.public,
             fixtures,
         };
@@ -378,7 +453,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         let (allow, _) = allowed::<Worker>(request.given)?;
         if !self.is_local() {
             return self
-                .worker_apply(request.identity, request.props, allow, request.attrs)
+                .worker_apply(request.identity, request.props, allow)
                 .await;
         }
         let worker = LocalWorker::new(request.identity, request.props, allow)?;
@@ -387,18 +462,19 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             fixtures: worker.fixtures()?,
             digest: worker.digest(),
             config: Some(worker.config.to_string_lossy().into_owned()),
+            service: crate::remote::service_name(&worker.name, request.props),
+            owner: crate::remote::owner_tag(request.identity),
             name: worker.name,
             url: None,
             version: None,
             account_id: None,
-            consumes: Vec::new(),
             public: request.props.public,
         })
     }
 
     async fn delete(&self, request: Delete<'_, Worker<B>>) -> Result<()> {
         if !self.is_local() {
-            return self.worker_delete(request.identity, request.attrs).await;
+            return self.worker_delete(request.identity).await;
         }
         LocalWorker::delete(&local::name(request.identity))
     }

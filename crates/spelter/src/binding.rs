@@ -218,6 +218,20 @@ impl Given {
         Ok(given)
     }
 
+    /// What one grant gives a host of kind `H`, as its only capability.
+    ///
+    /// A host uses this for a grant it builds from settings rather than
+    /// from a type, such as how a Worker's queue is delivered, and places
+    /// the result with [`Given::nest`]. Declares whatever it names on `cx`.
+    pub fn grant<H: Host, W>(cx: &Scope, grant: Grant<H, W>) -> Result<Given> {
+        let mut given = Given {
+            owner: Some(cx.owner().clone()),
+            ..Default::default()
+        };
+        flatten(grant.node, String::new(), &mut given)?;
+        Ok(given)
+    }
+
     /// True when nothing is given.
     pub fn is_empty(&self) -> bool {
         self.by_field.is_empty()

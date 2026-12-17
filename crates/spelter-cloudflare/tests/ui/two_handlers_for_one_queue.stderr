@@ -1,0 +1,15 @@
+error[E0283]: type annotations needed
+  --> tests/ui/two_handlers_for_one_queue.rs:13:67
+   |
+13 |     pub Consume: Worker<()> = Worker::new("Consume").handler(one).handler(two);
+   |                                                                   ^^^^^^^ cannot infer type of the type parameter `I` declared on the method `handler`
+   |
+   = note: multiple `impl`s satisfying `(Jobs, (Jobs, ())): OnlyOnce<Jobs, _>` found in the `spelter_cloudflare` crate:
+           - impl<Queue, Head, Rest, I> OnlyOnce<Queue, There<I>> for (Head, Rest)
+             where Rest: OnlyOnce<Queue, I>;
+           - impl<Queue, Rest> OnlyOnce<Queue, Here> for (Queue, Rest);
+   = note: required for `Draft<(), Free, (Jobs, ())>` to implement `Fill<spelter_cloudflare::worker::slot::Queue<Jobs>, _>`
+help: consider specifying the generic arguments
+   |
+13 |     pub Consume: Worker<()> = Worker::new("Consume").handler(one).handler::<Batch<Jobs>, _, Result<(), Box<(dyn StdError + 'static)>>, I>(two);
+   |                                                                          ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++

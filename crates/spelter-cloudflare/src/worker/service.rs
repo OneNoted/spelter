@@ -49,20 +49,26 @@ where
     /// The binding's name.
     type Wiring = String;
 
+    /// The Worker the program settles `W` on must have an HTTP handler.
+    /// That is checked on the settled Worker, through what it reports, so
+    /// a scope that binds `W` to another Worker is checked too.
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = binding_name_of::<W>();
-        if !W::default().declare(cx.info()).serves_http() {
-            return Err(spelter::Error::invalid(format!(
-                "the service binding {name} calls a Worker that has no HTTP handler"
-            )));
-        }
         let target = cx.resolve::<W>();
+        let binding = name.clone();
+        let service = target.service.try_map(move |service: Option<String>| {
+            service.ok_or_else(|| {
+                spelter::Error::invalid(format!(
+                    "the service binding {binding} calls a Worker that has no HTTP handler; give it one, or bind a Worker that has one"
+                ))
+            })
+        });
         Ok(Grant::new("Cloudflare.Worker.Service", name.clone())
             .may("call", &target)
             .allow(Allow::binding(
                 &name,
                 "service",
-                [("service", Input::from(&target.name).erase())],
+                [("service", Input::from(service).erase())],
             )))
     }
 

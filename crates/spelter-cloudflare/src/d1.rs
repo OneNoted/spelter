@@ -83,7 +83,7 @@ where
             .allow(Allow::binding(
                 &name,
                 "d1",
-                [("id", Input::from(&database.id).erase())],
+                [("database_id", Input::from(&database.id).erase())],
             )))
     }
 

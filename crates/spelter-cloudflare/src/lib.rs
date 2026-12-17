@@ -108,6 +108,7 @@ spelter::manages!(
     Cloudflare: worker::Worker<()>,
     kv::Namespace,
     queues::Queue<()>,
+    queues::Consumer,
     r2::Bucket,
     d1::Database,
     vectorize::Index,

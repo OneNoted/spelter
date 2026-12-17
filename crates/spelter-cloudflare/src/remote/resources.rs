@@ -2,14 +2,16 @@
 //! namespaces, queues, R2 buckets, D1 databases and Vectorize indexes,
 //! and the AI Search instances and Secrets Store secrets a stack looks up.
 //!
-//! None of these carries tags, so ownership cannot live on the object.
-//! It lives in claims: before the provider creates an object it claims
-//! its name for the resource instance, in a small D1 database in the
-//! account (`spelter-claims`), and it releases the claim when it deletes
-//! the object. D1 is strongly consistent. An object at a claimed name is
-//! ours even when the reply to its creation was lost; an object nobody
-//! claimed, or someone else claimed, is not, and is never changed or
-//! deleted without adoption.
+//! None of these carries tags, so ownership follows from the name and from
+//! state. A name Spelter generates ends in the suffix of the instance the
+//! engine chose when it planned the create, and the engine records that
+//! instance before it asks for the object, so an object found under
+//! exactly that name is this resource's own, even when the reply to its
+//! creation was lost. An object whose ID, or for R2 and Vectorize whose
+//! name, state recorded is this resource's too. Anything else, such as an
+//! object found under a name the program fixed by hand, is not this
+//! stack's until a deploy adopts it. A domain is this stack's when it
+//! routes to a script that carries its Worker's owner tag.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -33,30 +35,10 @@ use crate::secrets::{Secret, SecretAttrs};
 use crate::vectorize::{Index, IndexAttrs, MetadataType};
 use crate::worker::{Domain, DomainAttrs};
 
-/// The database that holds the account's claims.
-pub(crate) const CLAIMS_DATABASE: &str = "spelter-claims";
-pub(crate) const CLAIMS_INIT: &str = "CREATE TABLE IF NOT EXISTS claims (kind TEXT NOT NULL, name TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY (kind, name))";
-pub(crate) const CLAIMS_TAKE: &str = "INSERT INTO claims (kind, name, owner) VALUES (?1, ?2, ?3) ON CONFLICT (kind, name) DO NOTHING";
-pub(crate) const CLAIMS_ADOPT: &str = "INSERT INTO claims (kind, name, owner) VALUES (?1, ?2, ?3) ON CONFLICT (kind, name) DO UPDATE SET owner = excluded.owner";
-pub(crate) const CLAIMS_READ: &str = "SELECT owner FROM claims WHERE kind = ?1 AND name = ?2";
-pub(crate) const CLAIMS_RELEASE: &str =
-    "DELETE FROM claims WHERE kind = ?1 AND name = ?2 AND owner = ?3";
-
-fn owner(identity: Identity<'_>) -> String {
-    format!("spelter-owner-{}", identity.instance)
-}
-
 /// A name for a new object, from the stack, stage and ID: lowercase
 /// letters, digits and hyphens, as every one of these services accepts.
 fn generated(identity: Identity<'_>, max: usize) -> String {
     identity.physical_name_with(&NameOptions::default().lowercase().max_length(max))
-}
-
-#[derive(Deserialize)]
-struct Statement {
-    success: bool,
-    #[serde(default)]
-    results: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -65,118 +47,6 @@ struct D1Record {
     name: String,
     #[serde(default)]
     read_replication: Option<Value>,
-}
-
-impl Cloudflare {
-    /// The account's claims database, found or created once.
-    async fn claims_endpoint(&self, api: &Api, account: &str) -> Result<&str> {
-        self.claims
-            .get_or_try_init(|| async {
-                let prefix = format!("/accounts/{account}/d1/database");
-                let find = || async {
-                    let request = api
-                        .request(Method::GET, &prefix)
-                        .query(&[("name", CLAIMS_DATABASE)]);
-                    let found: Vec<D1Record> = api.send(request).await?;
-                    Ok::<_, Error>(found.into_iter().find(|db| db.name == CLAIMS_DATABASE))
-                };
-                let database = match find().await? {
-                    Some(database) => database,
-                    None => {
-                        let created: Result<D1Record> = api
-                            .send(
-                                api.request(Method::POST, &prefix)
-                                    .json(&json!({"name": CLAIMS_DATABASE})),
-                            )
-                            .await;
-                        match created {
-                            Ok(created) => created,
-                            // Another deployer created it first.
-                            Err(_) => find().await?.ok_or_else(|| {
-                                Error::msg("could not create the account's claims database")
-                            })?,
-                        }
-                    }
-                };
-                let endpoint = format!("{prefix}/{}/query", database.uuid);
-                run(api, &endpoint, CLAIMS_INIT, &[]).await?;
-                Ok(endpoint)
-            })
-            .await
-            .map(String::as_str)
-    }
-
-    async fn claim(
-        &self,
-        api: &Api,
-        account: &str,
-        sql: &str,
-        params: &[&str],
-    ) -> Result<Vec<Value>> {
-        let endpoint = self.claims_endpoint(api, account).await?;
-        run(api, endpoint, sql, params).await
-    }
-
-    /// Who claims `kind` `name`, if anyone does.
-    async fn claimant(
-        &self,
-        api: &Api,
-        account: &str,
-        kind: &str,
-        name: &str,
-    ) -> Result<Option<String>> {
-        let rows = self.claim(api, account, CLAIMS_READ, &[kind, name]).await?;
-        Ok(rows
-            .first()
-            .and_then(|row| row["owner"].as_str())
-            .map(str::to_owned))
-    }
-
-    /// Claim `kind` `name` for `owner`, or take it over when adopting.
-    async fn take(
-        &self,
-        api: &Api,
-        account: &str,
-        kind: &str,
-        name: &str,
-        owner: &str,
-        adopting: bool,
-    ) -> Result<()> {
-        let sql = if adopting { CLAIMS_ADOPT } else { CLAIMS_TAKE };
-        self.claim(api, account, sql, &[kind, name, owner]).await?;
-        match self.claimant(api, account, kind, name).await? {
-            Some(claimant) if claimant == owner => Ok(()),
-            _ => Err(Error::conflict(format!(
-                "{name} belongs to another stack. Use --adopt to take it over"
-            ))),
-        }
-    }
-
-    async fn release(
-        &self,
-        api: &Api,
-        account: &str,
-        kind: &str,
-        name: &str,
-        owner: &str,
-    ) -> Result<()> {
-        self.claim(api, account, CLAIMS_RELEASE, &[kind, name, owner])
-            .await
-            .map(drop)
-    }
-}
-
-async fn run(api: &Api, endpoint: &str, sql: &str, params: &[&str]) -> Result<Vec<Value>> {
-    let statements: Vec<Statement> = api
-        .send(
-            api.request(Method::POST, endpoint)
-                .json(&json!({"sql": sql, "params": params})),
-        )
-        .await?;
-    match statements.into_iter().next() {
-        Some(statement) if statement.success => Ok(statement.results),
-        _ => Err(Error::msg("a claim query failed")),
-    }
 }
 
 /// Every page of a list: `page` and `per_page` until a short page.
@@ -205,13 +75,31 @@ async fn pages<T: serde::de::DeserializeOwned>(
 }
 
 /// The lifecycle of one kind through the REST API. The provider's own
-/// flow, the same for every kind, adds the account and the claims.
+/// flow, the same for every kind, adds the account and ownership.
 pub(crate) trait Remote: Resource {
-    /// The kind a claim names.
+    /// The kind, in a physical key.
     const KIND: &'static str;
 
-    /// The name the object has: what a claim is for.
+    /// The name the object has.
     fn name(identity: Identity<'_>, props: &Self::Props) -> String;
+
+    /// True when Spelter generated the name, rather than the program
+    /// fixing it by hand.
+    fn generated(props: &Self::Props) -> bool;
+
+    /// True when `found` is the object state recorded as `recorded`.
+    fn same(found: &PublicAttrs<Self>, recorded: &PublicAttrs<Self>) -> bool;
+
+    /// Whether the object says itself that it is this stack's, beside its
+    /// name and state. Only a domain can: by the script it routes to.
+    fn vouches(
+        _: &Api,
+        _: &str,
+        _: &Self::Props,
+        _: &PublicAttrs<Self>,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
 
     /// The address a rollback compares: the name, unless the object keeps
     /// its identity when renamed.
@@ -309,6 +197,26 @@ impl Cloudflare {
         Ok(R::forecast(&request, &name, &account, forecast))
     }
 
+    /// Whether `found` is this resource's: under the name Spelter
+    /// generated for this instance, the object state recorded, or one
+    /// that vouches for itself.
+    async fn owns<R: Remote>(
+        api: &Api,
+        account: &str,
+        identity: Identity<'_>,
+        props: &R::Props,
+        found: &PublicAttrs<R>,
+        recorded: Option<&PublicAttrs<R>>,
+    ) -> Result<bool> {
+        if R::generated(props) && R::found_name(found) == R::name(identity, props) {
+            return Ok(true);
+        }
+        if recorded.is_some_and(|recorded| R::same(found, recorded)) {
+            return Ok(true);
+        }
+        R::vouches(api, account, props, found).await
+    }
+
     pub(crate) async fn remote_observe<R: Remote>(
         &self,
         request: Observe<'_, R>,
@@ -323,16 +231,15 @@ impl Cloudflare {
         let Some(found) = R::find(api, &account, &name, request.attrs).await? else {
             return Ok(None);
         };
-        // A claim is for the name the object was given. Found renamed out
-        // of band, it is still the object that name was claimed for.
-        let ours = Some(owner(request.identity));
-        let mut owned = self.claimant(api, &account, R::KIND, &name).await? == ours;
-        if !owned && R::found_name(&found) != name {
-            owned = self
-                .claimant(api, &account, R::KIND, R::found_name(&found))
-                .await?
-                == ours;
-        }
+        let owned = Self::owns::<R>(
+            api,
+            &account,
+            request.identity,
+            request.props,
+            &found,
+            request.attrs,
+        )
+        .await?;
         Ok(Some(if owned {
             Found::Owned(found)
         } else {
@@ -351,37 +258,27 @@ impl Cloudflare {
         same_account(request.attrs.and_then(Accounted::account), &account)?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        let ours = owner(request.identity);
-        self.take(api, &account, R::KIND, &name, &ours, request.adopting)
-            .await?;
-        let attrs = match R::find(api, &account, &name, request.attrs).await? {
-            None if request.prior.is_some() => {
-                return Err(Error::not_found(format!(
-                    "{name} no longer exists. Plan again to create it"
-                )));
-            }
-            None => R::create(api, &account, &name, request.props).await?,
+        match R::find(api, &account, &name, request.attrs).await? {
+            None if request.prior.is_some() => Err(Error::not_found(format!(
+                "{name} no longer exists. Plan again to create it"
+            ))),
+            None => R::create(api, &account, &name, request.props).await,
             Some(found) => {
-                let previous = R::found_name(&found).to_owned();
-                if previous != name
-                    && self
-                        .claimant(api, &account, R::KIND, &previous)
-                        .await?
-                        .is_some_and(|claimant| claimant != ours)
-                {
-                    return Err(Error::conflict(format!(
-                        "{previous} belongs to another stack"
-                    )));
+                let owned = Self::owns::<R>(
+                    api,
+                    &account,
+                    request.identity,
+                    request.props,
+                    &found,
+                    request.attrs,
+                )
+                .await?;
+                if !owned && !request.adopting {
+                    return Err(not_ours::<R>(R::found_name(&found)));
                 }
-                let attrs = R::update(api, &account, &name, request.props, found).await?;
-                if previous != name {
-                    self.release(api, &account, R::KIND, &previous, &ours)
-                        .await?;
-                }
-                attrs
+                R::update(api, &account, &name, request.props, found).await
             }
-        };
-        Ok(attrs)
+        }
     }
 
     pub(crate) async fn remote_delete<R: Remote>(&self, request: Delete<'_, R>) -> Result<()>
@@ -392,23 +289,35 @@ impl Cloudflare {
         same_account(request.attrs.and_then(Accounted::account), &account)?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        let ours = owner(request.identity);
-        if let Some(found) = R::find(api, &account, &name, request.attrs).await? {
-            let found_name = R::found_name(&found).to_owned();
-            let claimed = |claimed: Option<String>| claimed.as_deref() == Some(ours.as_str());
-            if !claimed(self.claimant(api, &account, R::KIND, &name).await?)
-                && !claimed(self.claimant(api, &account, R::KIND, &found_name).await?)
-            {
-                return Err(Error::conflict(format!(
-                    "refusing to delete {found_name}, which this stack does not own"
-                )));
-            }
-            R::delete(api, &account, &found).await?;
-            self.release(api, &account, R::KIND, &found_name, &ours)
-                .await?;
+        let Some(found) = R::find(api, &account, &name, request.attrs).await? else {
+            return Ok(());
+        };
+        if !Self::owns::<R>(
+            api,
+            &account,
+            request.identity,
+            request.props,
+            &found,
+            request.attrs,
+        )
+        .await?
+        {
+            return Err(Error::conflict(format!(
+                "refusing to delete {}: nothing shows that this stack created it. Deploy with --adopt to take it over first, or delete it by hand",
+                R::found_name(&found)
+            )));
         }
-        self.release(api, &account, R::KIND, &name, &ours).await
+        R::delete(api, &account, &found).await
     }
+}
+
+/// The error for an object that exists under a name the program fixed by
+/// hand, and that nothing shows this stack created.
+fn not_ours<R: Remote>(name: &str) -> Error {
+    Error::conflict(format!(
+        "{} {name} already exists, and nothing shows that this stack created it: Cloudflare keeps no owner on it, and the name was fixed by hand rather than generated for this stack. If it is this stack's, for example after a deploy that lost Cloudflare's reply, deploy with --adopt to take it over",
+        R::TYPE
+    ))
 }
 
 #[derive(Deserialize)]
@@ -438,6 +347,14 @@ impl Remote for Namespace {
             .title
             .clone()
             .unwrap_or_else(|| generated(identity, 512))
+    }
+
+    fn generated(props: &Self::Props) -> bool {
+        props.title.is_none()
+    }
+
+    fn same(found: &NamespaceAttrs, recorded: &NamespaceAttrs) -> bool {
+        found.id == recorded.id
     }
 
     fn found_name(attrs: &NamespaceAttrs) -> &str {
@@ -505,9 +422,11 @@ impl Remote for Namespace {
     }
 
     async fn delete(api: &Api, account: &str, found: &NamespaceAttrs) -> Result<()> {
-        let path = format!("/accounts/{account}/storage/kv/namespaces/{}", found.id);
-        let _: Value = api.send(api.request(Method::DELETE, &path)).await?;
-        Ok(())
+        api.delete(&format!(
+            "/accounts/{account}/storage/kv/namespaces/{}",
+            found.id
+        ))
+        .await
     }
 
     fn forecast(
@@ -578,6 +497,14 @@ impl<T: 'static> Remote for Queue<T> {
             .unwrap_or_else(|| generated(identity, 63))
     }
 
+    fn generated(props: &Self::Props) -> bool {
+        props.name.is_none()
+    }
+
+    fn same(found: &QueueAttrs, recorded: &QueueAttrs) -> bool {
+        found.id.is_some() && found.id == recorded.id
+    }
+
     fn found_name(attrs: &QueueAttrs) -> &str {
         &attrs.name
     }
@@ -588,7 +515,12 @@ impl<T: 'static> Remote for Queue<T> {
         name: &str,
         _: Option<&QueueAttrs>,
     ) -> Result<Option<QueueAttrs>> {
-        let all: Vec<QueueRecord> = pages(api, &format!("/accounts/{account}/queues"), &[]).await?;
+        let all: Vec<QueueRecord> = pages(
+            api,
+            &format!("/accounts/{account}/queues"),
+            &[("name", name)],
+        )
+        .await?;
         Ok(all
             .into_iter()
             .find(|q| q.queue_name == name)
@@ -642,10 +574,8 @@ impl<T: 'static> Remote for Queue<T> {
             .id
             .as_deref()
             .ok_or_else(|| Error::msg("a queue without an ID"))?;
-        let _: Value = api
-            .send(api.request(Method::DELETE, &format!("/accounts/{account}/queues/{id}")))
-            .await?;
-        Ok(())
+        api.delete(&format!("/accounts/{account}/queues/{id}"))
+            .await
     }
 
     fn forecast(
@@ -695,6 +625,15 @@ impl Remote for Bucket {
             .name
             .clone()
             .unwrap_or_else(|| generated(identity, 63))
+    }
+
+    fn generated(props: &Self::Props) -> bool {
+        props.name.is_none()
+    }
+
+    /// A bucket has no ID beside its name.
+    fn same(found: &BucketAttrs, recorded: &BucketAttrs) -> bool {
+        found.name == recorded.name
     }
 
     fn found_name(attrs: &BucketAttrs) -> &str {
@@ -761,10 +700,11 @@ impl Remote for Bucket {
         Ok(updated.attrs(account))
     }
 
+    /// Cloudflare refuses to delete a bucket that holds objects. The error
+    /// says so; Spelter never empties a bucket.
     async fn delete(api: &Api, account: &str, found: &BucketAttrs) -> Result<()> {
-        let path = format!("/accounts/{account}/r2/buckets/{}", found.name);
-        let _: Value = api.send(api.request(Method::DELETE, &path)).await?;
-        Ok(())
+        api.delete(&format!("/accounts/{account}/r2/buckets/{}", found.name))
+            .await
     }
 
     fn forecast(
@@ -817,6 +757,14 @@ impl Remote for Database {
             .unwrap_or_else(|| generated(identity, 64))
     }
 
+    fn generated(props: &Self::Props) -> bool {
+        props.name.is_none()
+    }
+
+    fn same(found: &DatabaseAttrs, recorded: &DatabaseAttrs) -> bool {
+        found.id == recorded.id
+    }
+
     fn found_name(attrs: &DatabaseAttrs) -> &str {
         &attrs.name
     }
@@ -833,10 +781,15 @@ impl Remote for Database {
             &[("name", name)],
         )
         .await?;
-        Ok(all
-            .into_iter()
-            .find(|db| db.name == name)
-            .map(|db| db.attrs(account)))
+        let Some(listed) = all.into_iter().find(|db| db.name == name) else {
+            return Ok(None);
+        };
+        // A list leaves out read replication; only the database itself
+        // says it.
+        let database: D1Record = api
+            .get(&format!("/accounts/{account}/d1/database/{}", listed.uuid))
+            .await?;
+        Ok(Some(database.attrs(account)))
     }
 
     async fn create(
@@ -881,9 +834,8 @@ impl Remote for Database {
     }
 
     async fn delete(api: &Api, account: &str, found: &DatabaseAttrs) -> Result<()> {
-        let path = format!("/accounts/{account}/d1/database/{}", found.id);
-        let _: Value = api.send(api.request(Method::DELETE, &path)).await?;
-        Ok(())
+        api.delete(&format!("/accounts/{account}/d1/database/{}", found.id))
+            .await
     }
 
     fn forecast(
@@ -950,6 +902,15 @@ impl Remote for Index {
             .unwrap_or_else(|| generated(identity, 64))
     }
 
+    fn generated(props: &Self::Props) -> bool {
+        props.name.is_none()
+    }
+
+    /// An index has no ID beside its name.
+    fn same(found: &IndexAttrs, recorded: &IndexAttrs) -> bool {
+        found.name == recorded.name
+    }
+
     fn found_name(attrs: &IndexAttrs) -> &str {
         &attrs.name
     }
@@ -1011,6 +972,7 @@ impl Remote for Index {
             ));
         }
         let base = format!("/accounts/{account}/vectorize/v2/indexes/{name}/metadata_index");
+        let mut changed = false;
         for (property, kind) in &found.metadata_indexes {
             if props.metadata_indexes.get(property) != Some(kind) {
                 let _: Value = api
@@ -1019,6 +981,7 @@ impl Remote for Index {
                             .json(&json!({"propertyName": property})),
                     )
                     .await?;
+                changed = true;
             }
         }
         for (property, kind) in &props.metadata_indexes {
@@ -1029,7 +992,20 @@ impl Remote for Index {
                             .json(&json!({"propertyName": property, "indexType": kind})),
                     )
                     .await?;
+                changed = true;
             }
+        }
+        // Vectorize applies these changes later: each answers with the ID
+        // of a mutation. Report the index once it lists what was asked for.
+        let mut pause = std::time::Duration::from_millis(250);
+        while changed && metadata_indexes(api, account, name).await? != props.metadata_indexes {
+            if pause > std::time::Duration::from_secs(8) {
+                return Err(Error::not_ready(format!(
+                    "waiting for Vectorize to apply the metadata index changes of {name}"
+                )));
+            }
+            tokio::time::sleep(pause).await;
+            pause *= 2;
         }
         Ok(IndexAttrs {
             metadata_indexes: props.metadata_indexes.clone(),
@@ -1038,9 +1014,11 @@ impl Remote for Index {
     }
 
     async fn delete(api: &Api, account: &str, found: &IndexAttrs) -> Result<()> {
-        let path = format!("/accounts/{account}/vectorize/v2/indexes/{}", found.name);
-        let _: Value = api.send(api.request(Method::DELETE, &path)).await?;
-        Ok(())
+        api.delete(&format!(
+            "/accounts/{account}/vectorize/v2/indexes/{}",
+            found.name
+        ))
+        .await
     }
 
     fn forecast(
@@ -1078,9 +1056,9 @@ impl DomainRecord {
     }
 }
 
-/// The active zone of the account that holds `hostname`: the hostname
-/// itself, or the nearest name above it.
-async fn zone_for(api: &Api, account: &str, hostname: &str) -> Result<String> {
+/// The active zone of the account that holds `hostname`, the hostname
+/// itself or the nearest name above it: its ID and name.
+async fn zone_for(api: &Api, account: &str, hostname: &str) -> Result<(String, String)> {
     #[derive(Deserialize)]
     struct Zone {
         id: String,
@@ -1096,7 +1074,7 @@ async fn zone_for(api: &Api, account: &str, hostname: &str) -> Result<String> {
         ]);
         let zones: Vec<Zone> = api.send(request).await?;
         if let Some(zone) = zones.into_iter().find(|zone| zone.name == name) {
-            return Ok(zone.id);
+            return Ok((zone.id, zone.name));
         }
     }
     Err(Error::invalid(format!(
@@ -1131,6 +1109,36 @@ impl Remote for Domain {
         props.hostname.clone()
     }
 
+    fn generated(_: &Self::Props) -> bool {
+        false
+    }
+
+    fn same(found: &DomainAttrs, recorded: &DomainAttrs) -> bool {
+        found.id == recorded.id
+    }
+
+    /// A domain is this stack's when it routes to a script that carries
+    /// the owner tag of the Worker it goes with.
+    async fn vouches(
+        api: &Api,
+        account: &str,
+        props: &Self::Props,
+        found: &DomainAttrs,
+    ) -> Result<bool> {
+        let path = format!(
+            "/accounts/{account}/workers/scripts/{}/script-settings",
+            found.worker
+        );
+        let settings: Value = match api.get(&path).await {
+            Ok(settings) => settings,
+            Err(error) if error.kind() == spelter::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(settings["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| tag == &props.owner)))
+    }
+
     fn found_name(attrs: &DomainAttrs) -> &str {
         attrs.url.trim_start_matches("https://")
     }
@@ -1158,14 +1166,14 @@ impl Remote for Domain {
         props: &Self::Props,
     ) -> Result<DomainAttrs> {
         valid_hostname(name)?;
-        let zone = zone_for(api, account, name).await?;
+        let (zone_id, zone_name) = zone_for(api, account, name).await?;
         let path = format!("/accounts/{account}/workers/domains");
         let created: DomainRecord = api
             .send(api.request(Method::PUT, &path).json(&json!({
                 "hostname": name,
                 "service": props.worker,
-                "zone_id": zone,
-                "environment": "production",
+                "zone_id": zone_id,
+                "zone_name": zone_name,
             })))
             .await?;
         Ok(created.attrs(account))
@@ -1185,9 +1193,8 @@ impl Remote for Domain {
     }
 
     async fn delete(api: &Api, account: &str, found: &DomainAttrs) -> Result<()> {
-        let path = format!("/accounts/{account}/workers/domains/{}", found.id);
-        let _: Value = api.send(api.request(Method::DELETE, &path)).await?;
-        Ok(())
+        api.delete(&format!("/accounts/{account}/workers/domains/{}", found.id))
+            .await
     }
 
     fn forecast(

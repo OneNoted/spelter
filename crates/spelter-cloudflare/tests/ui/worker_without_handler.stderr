@@ -7,15 +7,16 @@ error[E0277]: a Worker needs a handler
 5 | | }
   | |_- required by a bound introduced by this call
   |
-  = help: the trait `Handled` is not implemented for `(Free, Free, Free)`
+  = help: the trait `Handled` is not implemented for `(Free, (), Free)`
   = note: attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request)` or another event
-  = help: the following other types implement trait `Handled`:
-            (Free, Free, Taken)
-            (Free, Taken, Free)
-            (Free, Taken, Taken)
-            (Taken, Free, Free)
-            (Taken, Free, Taken)
-            (Taken, Taken, Free)
-            (Taken, Taken, Taken)
+help: the following other types implement trait `Handled`
+ --> src/worker.rs
+  |
+  | impl<Q, S> Handled for (slot::Taken, Q, S) {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(Taken, Q, S)`
+  | impl<Queue, Rest, S> Handled for (slot::Free, (Queue, Rest), S) {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(Free, (Queue, Rest), S)`
+  | impl Handled for (slot::Free, (), slot::Taken) {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(Free, (), Taken)`
   = note: required for `Worker<()>` to implement `From<Draft<()>>`
   = note: required for `Draft<()>` to implement `Into<Worker<()>>`

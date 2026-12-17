@@ -140,7 +140,9 @@ impl Cloud {
         }
         assert_eq!(auth, "Bearer test-credential");
         let name = self.worker_name.as_deref().unwrap_or("demo");
-        let normalized = path.replacen(&format!("scripts/{name}"), "scripts/demo", 1);
+        let normalized = path
+            .replacen(&format!("scripts/{name}"), "scripts/demo", 1)
+            .replacen(&format!("workers/{name}/"), "workers/demo/", 1);
         match (method, normalized.as_str()) {
             ("GET", "subdomain") => ok(json!({"subdomain":self.account_subdomain})),
             ("POST", "workers") => {
@@ -195,7 +197,7 @@ impl Cloud {
             ("GET", "scripts/demo/deployments") => ok(json!({
                 "deployments":[{"versions":[{"percentage":100,"version_id":"ab12"}]}]
             })),
-            ("GET", "scripts/demo/versions/ab12") => ok(json!({
+            ("GET", "workers/demo/versions/ab12") => ok(json!({
                 "annotations":self.metadata.as_ref().unwrap()["annotations"]
             })),
             ("POST" | "GET", "scripts/demo/subdomain") => {

@@ -1,17 +1,23 @@
-//! A simulated Cloudflare account: the REST API of KV namespaces, queues,
-//! R2 buckets, D1 databases, Vectorize indexes, AI Search instances and
-//! Secrets Store secrets, as their API reference describes them. Tests
-//! inspect and edit its state directly, as someone out of band would.
+//! A simulated Cloudflare account: the REST API of Worker scripts, queues
+//! and their consumers, KV namespaces, R2 buckets, D1 databases, Vectorize
+//! indexes, domains, AI Search instances and Secrets Store secrets, as
+//! Cloudflare's API reference describes them. Tests inspect and edit its
+//! state directly, as someone out of band would.
+//!
+//! Where the reference says something a careless client gets wrong, the
+//! simulator does it too: lists come in pages, a list of D1 databases
+//! leaves out read replication, a delete of a queue, a consumer or a
+//! domain answers without a `result`, a queue takes one consumer, a
+//! bucket that holds objects cannot be deleted, a script that a domain, a
+//! queue or another script's service binding still uses cannot be deleted
+//! without `force`, the deprecated script version endpoint carries no
+//! annotations, and Vectorize applies metadata index changes later.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
-
-use super::resources::{
-    CLAIMS_ADOPT, CLAIMS_DATABASE, CLAIMS_INIT, CLAIMS_READ, CLAIMS_RELEASE, CLAIMS_TAKE,
-};
 
 pub const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -28,16 +34,28 @@ pub struct Queue {
     pub message_retention_period: Option<u32>,
 }
 
+/// The Worker that a queue delivers to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Consumer {
+    pub id: String,
+    pub script: String,
+    pub settings: Value,
+    pub dead_letter_queue: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bucket {
     pub storage_class: String,
     pub location: Option<String>,
+    /// How many objects it holds.
+    pub objects: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Database {
     pub name: String,
     pub read_replication: bool,
+    pub location: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,11 +75,23 @@ pub struct Script {
     pub schedules: Vec<String>,
 }
 
+impl Script {
+    /// The Workers its service bindings call.
+    fn calls(&self) -> impl Iterator<Item = &str> {
+        self.metadata["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|binding| binding["type"] == "service")
+            .filter_map(|binding| binding["service"].as_str())
+    }
+}
+
 #[derive(Default)]
 pub struct Account {
     pub scripts: BTreeMap<String, Script>,
-    /// Queue ID to the scripts that consume it, by consumer ID.
-    pub consumers: BTreeMap<String, BTreeMap<String, String>>,
+    /// Queue ID to the Worker it delivers to. A queue has one consumer.
+    pub consumers: BTreeMap<String, Consumer>,
     /// The account's `workers.dev` subdomain.
     pub subdomain: Option<String>,
     /// Active zones, by ID.
@@ -73,7 +103,9 @@ pub struct Account {
     pub buckets: BTreeMap<String, Bucket>,
     pub databases: BTreeMap<String, Database>,
     pub indexes: BTreeMap<String, Index>,
-    pub claims: BTreeMap<(String, String), String>,
+    /// Metadata index changes Vectorize has accepted and not yet applied:
+    /// the index, the property, and its new type or `None` to remove it.
+    pub pending_metadata: Vec<(String, String, Option<String>)>,
     pub search_instances: Vec<String>,
     pub secrets: BTreeMap<String, Vec<String>>,
     /// Every write, as `METHOD path`.
@@ -84,6 +116,12 @@ pub struct Account {
 fn ok(result: Value) -> ResponseTemplate {
     ResponseTemplate::new(200)
         .set_body_json(json!({"success": true, "errors": [], "messages": [], "result": result}))
+}
+
+/// A success without a `result` key, as a delete of a queue, a consumer
+/// or a domain answers.
+fn done() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": []}))
 }
 
 fn fail(status: u16, code: u64) -> ResponseTemplate {
@@ -99,19 +137,42 @@ fn query(req: &Request, key: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
+/// One page of `items`, with `page` and `per_page` from the request,
+/// `per_page` within `low..=high` and `default` when absent. `None` when
+/// `per_page` is out of range, which Cloudflare refuses.
+fn page(
+    req: &Request,
+    items: Vec<Value>,
+    default: usize,
+    (low, high): (usize, usize),
+) -> Option<ResponseTemplate> {
+    let per_page = query(req, "per_page")
+        .map(|n| n.parse().unwrap())
+        .unwrap_or(default);
+    if !(low..=high).contains(&per_page) {
+        return None;
+    }
+    let page: usize = query(req, "page").map(|n| n.parse().unwrap()).unwrap_or(1);
+    let total = items.len();
+    let slice: Vec<Value> = items
+        .into_iter()
+        .skip((page.max(1) - 1) * per_page)
+        .take(per_page)
+        .collect();
+    Some(ResponseTemplate::new(200).set_body_json(json!({
+        "success": true, "errors": [], "messages": [], "result": slice,
+        "result_info": {"page": page, "per_page": per_page, "count": slice.len(), "total_count": total},
+    })))
+}
+
 impl Account {
     fn id(&mut self, width: usize) -> String {
         self.next += 1;
         format!("{:0width$x}", self.next)
     }
 
-    /// The claims database, which the provider creates on first use.
-    pub fn user_databases(&self) -> impl Iterator<Item = (&String, &Database)> {
-        self.databases
-            .iter()
-            .filter(|(_, db)| db.name != CLAIMS_DATABASE)
-    }
-
+    /// How the reference shows a database on its own. A list leaves out
+    /// read replication.
     fn database_json(id: &str, db: &Database) -> Value {
         json!({
             "uuid": id, "name": db.name, "version": "production", "created_at": "2026-12-17T00:00:00Z",
@@ -119,16 +180,23 @@ impl Account {
         })
     }
 
-    fn consumers_json(&self, id: &str) -> Vec<Value> {
-        self.consumers
-            .get(id)
-            .into_iter()
-            .flatten()
-            .map(|(consumer, script)| json!({"consumer_id": consumer, "script_name": script, "type": "worker"}))
-            .collect()
+    fn listed_database_json(id: &str, db: &Database) -> Value {
+        json!({"uuid": id, "name": db.name, "version": "production", "created_at": "2026-12-17T00:00:00Z", "file_size": 0})
     }
 
-    fn queue_json(id: &str, q: &Queue) -> Value {
+    fn consumer_json(&self, queue: &str) -> Option<Value> {
+        let consumer = self.consumers.get(queue)?;
+        Some(json!({
+            "consumer_id": consumer.id,
+            "script_name": consumer.script,
+            "type": "worker",
+            "queue_name": self.queues.get(queue).map(|q| q.name.clone()),
+            "settings": consumer.settings,
+            "dead_letter_queue": consumer.dead_letter_queue.clone().unwrap_or_default(),
+        }))
+    }
+
+    fn queue_json(&self, id: &str, q: &Queue) -> Value {
         let mut settings = json!({});
         if let Some(delay) = q.delivery_delay {
             settings["delivery_delay"] = json!(delay);
@@ -136,43 +204,49 @@ impl Account {
         if let Some(retention) = q.message_retention_period {
             settings["message_retention_period"] = json!(retention);
         }
-        json!({"queue_id": id, "queue_name": q.name, "settings": settings, "consumers": [], "producers": []})
+        let consumers: Vec<Value> = self.consumer_json(id).into_iter().collect();
+        json!({
+            "queue_id": id, "queue_name": q.name, "settings": settings,
+            "consumers_total_count": consumers.len(), "consumers": consumers, "producers": [],
+        })
     }
 
-    fn claims_query(&mut self, body: &Value) -> ResponseTemplate {
-        let sql = body["sql"].as_str().unwrap_or_default();
-        let params: Vec<String> = body["params"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| p.as_str().unwrap_or_default().to_owned())
-            .collect();
-        let key = |params: &[String]| (params[0].clone(), params[1].clone());
-        let results = match sql {
-            CLAIMS_INIT => vec![],
-            CLAIMS_TAKE => {
-                self.claims.entry(key(&params)).or_insert(params[2].clone());
-                vec![]
+    /// A consumer as a request sets it, keeping the ID.
+    fn consumer_from(id: String, body: &Value) -> Consumer {
+        Consumer {
+            id,
+            script: body["script_name"].as_str().unwrap().to_owned(),
+            settings: body.get("settings").cloned().unwrap_or(json!({})),
+            dead_letter_queue: body["dead_letter_queue"].as_str().map(str::to_owned),
+        }
+    }
+
+    fn check_consumer(&self, body: &Value) -> Option<ResponseTemplate> {
+        assert_eq!(body["type"], "worker");
+        let script = body["script_name"].as_str().unwrap();
+        if !self.scripts.contains_key(script) {
+            return Some(fail(400, 11001));
+        }
+        let limits = [
+            ("batch_size", 1, 100),
+            ("max_retries", 0, 100),
+            ("max_wait_time_ms", 0, 60_000),
+            ("retry_delay", 0, 86_400),
+            ("max_concurrency", 1, 250),
+        ];
+        for (key, low, high) in limits {
+            if let Some(value) = body["settings"][key].as_u64()
+                && !(low..=high).contains(&value)
+            {
+                return Some(fail(400, 11004));
             }
-            CLAIMS_ADOPT => {
-                self.claims.insert(key(&params), params[2].clone());
-                vec![]
-            }
-            CLAIMS_READ => self
-                .claims
-                .get(&key(&params))
-                .map(|owner| json!({"owner": owner}))
-                .into_iter()
-                .collect(),
-            CLAIMS_RELEASE => {
-                if self.claims.get(&key(&params)) == Some(&params[2]) {
-                    self.claims.remove(&key(&params));
-                }
-                vec![]
-            }
-            other => panic!("unexpected claim query {other}"),
-        };
-        ok(json!([{"success": true, "results": results, "meta": {}}]))
+        }
+        if let Some(name) = body["dead_letter_queue"].as_str()
+            && !self.queues.values().any(|q| q.name == name)
+        {
+            return Some(fail(404, 11000));
+        }
+        None
     }
 
     pub fn respond(&mut self, req: &Request) -> ResponseTemplate {
@@ -196,18 +270,22 @@ impl Account {
             req.headers["authorization"].to_str().unwrap(),
             "Bearer test-credential"
         );
-        if method != "GET" && !path.ends_with("/query") {
+        if method != "GET" {
             self.writes.push(format!("{method} {path}"));
         }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let segments: Vec<&str> = path.split('/').collect();
+        let refused = || fail(400, 10001);
         match (method.as_str(), segments.as_slice()) {
             // KV namespaces.
-            ("GET", ["storage", "kv", "namespaces"]) => ok(json!(self
-                .kv
-                .iter()
-                .map(|(id, ns)| json!({"id": id, "title": ns.title, "jurisdiction": ns.jurisdiction}))
-                .collect::<Vec<_>>())),
+            ("GET", ["storage", "kv", "namespaces"]) => {
+                let items = self
+                    .kv
+                    .iter()
+                    .map(|(id, ns)| json!({"id": id, "title": ns.title, "jurisdiction": ns.jurisdiction}))
+                    .collect();
+                page(req, items, 20, (1, 1000)).unwrap_or_else(refused)
+            }
             ("POST", ["storage", "kv", "namespaces"]) => {
                 let title = body["title"].as_str().unwrap().to_owned();
                 if self.kv.values().any(|ns| ns.title == title) {
@@ -223,21 +301,31 @@ impl Account {
                 match self.kv.get_mut(*id) {
                     Some(ns) => {
                         ns.title = title;
-                        ok(Value::Null)
+                        ok(json!({}))
                     }
                     None => fail(404, 10013),
                 }
             }
             ("DELETE", ["storage", "kv", "namespaces", id]) => match self.kv.remove(*id) {
-                Some(_) => ok(Value::Null),
+                Some(_) => ok(json!({})),
                 None => fail(404, 10013),
             },
             // Queues.
-            ("GET", ["queues"]) => ok(json!(self
-                .queues
-                .iter()
-                .map(|(id, q)| Self::queue_json(id, q))
-                .collect::<Vec<_>>())),
+            ("GET", ["queues"]) => {
+                let names: Vec<String> = req
+                    .url
+                    .query_pairs()
+                    .filter(|(k, _)| k == "name")
+                    .map(|(_, v)| v.into_owned())
+                    .collect();
+                let items = self
+                    .queues
+                    .iter()
+                    .filter(|(_, q)| names.is_empty() || names.contains(&q.name))
+                    .map(|(id, q)| self.queue_json(id, q))
+                    .collect();
+                page(req, items, 100, (1, 500)).unwrap_or_else(refused)
+            }
             ("POST", ["queues"]) => {
                 let name = body["queue_name"].as_str().unwrap().to_owned();
                 if self.queues.values().any(|q| q.name == name) {
@@ -251,56 +339,81 @@ impl Account {
                         .as_u64()
                         .map(|v| v as u32),
                 };
-                let json = Self::queue_json(&id, &queue);
+                let json = self.queue_json(&id, &queue);
                 self.queues.insert(id, queue);
                 ok(json)
             }
-            ("PATCH", ["queues", id]) => match self.queues.get_mut(*id) {
-                Some(q) => {
-                    if let Some(delay) = body["settings"]["delivery_delay"].as_u64() {
-                        q.delivery_delay = Some(delay as u32);
-                    }
-                    if let Some(retention) = body["settings"]["message_retention_period"].as_u64() {
-                        q.message_retention_period = Some(retention as u32);
-                    }
-                    let json = Self::queue_json(id, q);
-                    ok(json)
+            ("PATCH", ["queues", id]) => {
+                let Some(q) = self.queues.get_mut(*id) else {
+                    return fail(404, 11000);
+                };
+                if let Some(delay) = body["settings"]["delivery_delay"].as_u64() {
+                    q.delivery_delay = Some(delay as u32);
                 }
-                None => fail(404, 11000),
-            },
+                if let Some(retention) = body["settings"]["message_retention_period"].as_u64() {
+                    q.message_retention_period = Some(retention as u32);
+                }
+                let q = q.clone();
+                ok(self.queue_json(id, &q))
+            }
             ("GET", ["queues", id]) => match self.queues.get(*id) {
-                Some(q) => {
-                    let mut json = Self::queue_json(id, q);
-                    json["consumers"] = json!(self.consumers_json(id));
-                    ok(json)
+                Some(q) => ok(self.queue_json(id, q)),
+                None => fail(404, 11000),
+            },
+            ("DELETE", ["queues", id]) => match self.queues.remove(*id) {
+                Some(_) => {
+                    self.consumers.remove(*id);
+                    done()
                 }
                 None => fail(404, 11000),
             },
+            // A queue's consumer.
+            ("GET", ["queues", id, "consumers"]) => {
+                if !self.queues.contains_key(*id) {
+                    return fail(404, 11000);
+                }
+                ok(json!(self.consumer_json(id).into_iter().collect::<Vec<_>>()))
+            }
             ("POST", ["queues", id, "consumers"]) => {
                 if !self.queues.contains_key(*id) {
                     return fail(404, 11000);
                 }
-                let script = body["script_name"].as_str().unwrap().to_owned();
-                if !self.scripts.contains_key(&script) {
-                    return fail(400, 11001);
+                if let Some(refusal) = self.check_consumer(&body) {
+                    return refusal;
+                }
+                // A queue delivers to one Worker.
+                if self.consumers.contains_key(*id) {
+                    return fail(409, 11007);
                 }
                 let consumer = self.id(32);
                 self.consumers
-                    .entry(id.to_string())
-                    .or_default()
-                    .insert(consumer.clone(), script.clone());
-                ok(json!({"consumer_id": consumer, "script_name": script, "type": "worker"}))
+                    .insert(id.to_string(), Self::consumer_from(consumer, &body));
+                ok(self.consumer_json(id).unwrap())
+            }
+            ("PUT", ["queues", id, "consumers", consumer]) => {
+                if !self.queues.contains_key(*id) {
+                    return fail(404, 11000);
+                }
+                if let Some(refusal) = self.check_consumer(&body) {
+                    return refusal;
+                }
+                // Replaces the consumer, or creates it if it does not exist.
+                if self.consumers.get(*id).is_some_and(|c| c.id != *consumer) {
+                    return fail(409, 11007);
+                }
+                self.consumers
+                    .insert(id.to_string(), Self::consumer_from(consumer.to_string(), &body));
+                ok(self.consumer_json(id).unwrap())
             }
             ("DELETE", ["queues", id, "consumers", consumer]) => {
-                match self.consumers.get_mut(*id).and_then(|c| c.remove(*consumer)) {
-                    Some(_) => ok(Value::Null),
-                    None => fail(404, 11000),
+                match self.consumers.get(*id) {
+                    Some(c) if c.id == *consumer => {
+                        self.consumers.remove(*id);
+                        done()
+                    }
+                    _ => fail(404, 11000),
                 }
             }
-            ("DELETE", ["queues", id]) => match self.queues.remove(*id) {
-                Some(_) => ok(Value::Null),
-                None => fail(404, 11000),
-            },
             // R2 buckets.
             ("GET", ["r2", "buckets"]) => {
                 let contains = query(req, "name_contains").unwrap_or_default();
@@ -319,6 +432,7 @@ impl Account {
                 let bucket = Bucket {
                     storage_class: body["storageClass"].as_str().unwrap_or("Standard").to_owned(),
                     location: body["locationHint"].as_str().map(str::to_owned),
+                    objects: 0,
                 };
                 let json = json!({"name": name, "storage_class": bucket.storage_class, "location": bucket.location});
                 self.buckets.insert(name, bucket);
@@ -334,20 +448,30 @@ impl Account {
                     None => fail(404, 10006),
                 }
             }
-            ("DELETE", ["r2", "buckets", name]) => match self.buckets.remove(*name) {
-                Some(_) => ok(Value::Null),
+            ("DELETE", ["r2", "buckets", name]) => match self.buckets.get(*name) {
+                // A bucket that holds objects is not deleted.
+                Some(bucket) if bucket.objects > 0 => fail(409, 10008),
+                Some(_) => {
+                    self.buckets.remove(*name);
+                    ok(json!({}))
+                }
                 None => fail(404, 10006),
             },
-            // D1 databases, including the provider's claims.
+            // D1 databases.
             ("GET", ["d1", "database"]) => {
                 let name = query(req, "name").unwrap_or_default();
-                ok(json!(self
+                let items = self
                     .databases
                     .iter()
                     .filter(|(_, db)| db.name.contains(&name))
-                    .map(|(id, db)| Self::database_json(id, db))
-                    .collect::<Vec<_>>()))
+                    .map(|(id, db)| Self::listed_database_json(id, db))
+                    .collect();
+                page(req, items, 1000, (10, 10_000)).unwrap_or_else(refused)
             }
+            ("GET", ["d1", "database", id]) => match self.databases.get(*id) {
+                Some(db) => ok(Self::database_json(id, db)),
+                None => fail(404, 7404),
+            },
             ("POST", ["d1", "database"]) => {
                 let name = body["name"].as_str().unwrap().to_owned();
                 if self.databases.values().any(|db| db.name == name) {
@@ -357,18 +481,11 @@ impl Account {
                 let db = Database {
                     name,
                     read_replication: body["read_replication"]["mode"] == "auto",
+                    location: body["primary_location_hint"].as_str().map(str::to_owned),
                 };
                 let json = Self::database_json(&id, &db);
                 self.databases.insert(id, db);
                 ok(json)
-            }
-            ("POST", ["d1", "database", id, "query"]) => {
-                assert_eq!(
-                    self.databases.get(*id).map(|db| db.name.as_str()),
-                    Some(CLAIMS_DATABASE),
-                    "only the claims database is queried"
-                );
-                self.claims_query(&body)
             }
             ("PATCH", ["d1", "database", id]) => match self.databases.get_mut(*id) {
                 Some(db) => {
@@ -403,32 +520,38 @@ impl Account {
                 ok(json!({"name": name}))
             }
             ("GET", ["vectorize", "v2", "indexes", name, "metadata_index", "list"]) => {
-                match self.indexes.get(*name) {
-                    Some(i) => ok(json!({"metadataIndexes": i
-                        .metadata
-                        .iter()
-                        .map(|(p, t)| json!({"propertyName": p, "indexType": t}))
-                        .collect::<Vec<_>>()})),
-                    None => fail(404, 3000),
-                }
-            }
-            ("POST", ["vectorize", "v2", "indexes", name, "metadata_index", action]) => {
-                let Some(index) = self.indexes.get_mut(*name) else {
+                let Some(index) = self.indexes.get(*name) else {
                     return fail(404, 3000);
                 };
-                let property = body["propertyName"].as_str().unwrap().to_owned();
-                match *action {
-                    "create" => {
-                        index
-                            .metadata
-                            .insert(property, body["indexType"].as_str().unwrap().to_owned());
+                let listed = ok(json!({"metadataIndexes": index
+                    .metadata
+                    .iter()
+                    .map(|(p, t)| json!({"propertyName": p, "indexType": t}))
+                    .collect::<Vec<_>>()}));
+                // What was accepted shows from the next read on.
+                for (index, property, kind) in std::mem::take(&mut self.pending_metadata) {
+                    if let Some(index) = self.indexes.get_mut(&index) {
+                        match kind {
+                            Some(kind) => index.metadata.insert(property, kind),
+                            None => index.metadata.remove(&property),
+                        };
                     }
-                    "delete" => {
-                        index.metadata.remove(&property);
-                    }
-                    other => panic!("unexpected metadata index action {other}"),
                 }
-                ok(json!({"mutationId": "m"}))
+                listed
+            }
+            ("POST", ["vectorize", "v2", "indexes", name, "metadata_index", action]) => {
+                if !self.indexes.contains_key(*name) {
+                    return fail(404, 3000);
+                }
+                let property = body["propertyName"].as_str().unwrap().to_owned();
+                let kind = match *action {
+                    "create" => Some(body["indexType"].as_str().unwrap().to_owned()),
+                    "delete" => None,
+                    other => panic!("unexpected metadata index action {other}"),
+                };
+                self.pending_metadata.push((name.to_string(), property, kind));
+                let mutation = format!("{:0>8}-0000-4000-8000-{:0>12}", self.id(8), self.next);
+                ok(json!({"mutationId": mutation}))
             }
             ("DELETE", ["vectorize", "v2", "indexes", name]) => match self.indexes.remove(*name) {
                 Some(_) => ok(Value::Null),
@@ -446,6 +569,14 @@ impl Account {
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                     .find(|json| json.get("main_module").is_some())
                     .expect("the upload carries its metadata");
+                for binding in metadata["bindings"].as_array().into_iter().flatten() {
+                    if binding["type"] == "d1" {
+                        assert!(
+                            binding.get("database_id").is_some() && binding.get("id").is_none(),
+                            "a D1 binding names its database with database_id"
+                        );
+                    }
+                }
                 let modules = text
                     .split("form-data; name=\"")
                     .skip(1)
@@ -466,8 +597,13 @@ impl Account {
                 Some(_) => ok(json!({"deployments": [{"versions": [{"percentage": 100, "version_id": "ab12"}]}]})),
                 None => fail(404, 10007),
             },
-            ("GET", ["workers", "scripts", name, "versions", _]) => match self.scripts.get(*name) {
-                Some(script) => ok(json!({"annotations": script.metadata["annotations"]})),
+            // Deprecated, and without the version's annotations.
+            ("GET", ["workers", "scripts", name, "versions", id]) => match self.scripts.get(*name) {
+                Some(_) => ok(json!({"id": id, "number": 1, "metadata": {"source": "api"}, "resources": {}})),
+                None => fail(404, 10007),
+            },
+            ("GET", ["workers", "workers", name, "versions", id]) => match self.scripts.get(*name) {
+                Some(script) => ok(json!({"id": id, "number": 1, "annotations": script.metadata["annotations"]})),
                 None => fail(404, 10007),
             },
             ("GET" | "POST", ["workers", "scripts", name, "subdomain"]) => {
@@ -480,6 +616,14 @@ impl Account {
                 }
                 ok(json!({"enabled": script.workers_dev, "previews_enabled": false}))
             }
+            ("GET", ["workers", "scripts", name, "schedules"]) => match self.scripts.get(*name) {
+                Some(script) => ok(json!({"schedules": script
+                    .schedules
+                    .iter()
+                    .map(|cron| json!({"cron": cron}))
+                    .collect::<Vec<_>>()})),
+                None => fail(404, 10007),
+            },
             ("PUT", ["workers", "scripts", name, "schedules"]) => {
                 let Some(script) = self.scripts.get_mut(*name) else {
                     return fail(404, 10007);
@@ -496,9 +640,16 @@ impl Account {
                 if self.domains.values().any(|(_, service, _)| service == name) {
                     return fail(400, 100117);
                 }
-                let consumed = self.consumers.values().flat_map(|c| c.values()).any(|s| s == name);
-                if consumed {
+                if self.consumers.values().any(|c| c.script == *name) {
                     return fail(400, 11002);
+                }
+                let force = query(req, "force").as_deref() == Some("true");
+                let called = self
+                    .scripts
+                    .iter()
+                    .any(|(other, script)| other != name && script.calls().any(|s| s == *name));
+                if called && !force {
+                    return fail(400, 10064);
                 }
                 match self.scripts.remove(*name) {
                     Some(_) => ok(Value::Null),
@@ -507,19 +658,24 @@ impl Account {
             }
             // Worker domains.
             ("GET", ["workers", "domains"]) => {
-                let hostname = query(req, "hostname").unwrap_or_default();
+                let hostname = query(req, "hostname");
+                let service = query(req, "service");
                 ok(json!(self
                     .domains
                     .iter()
-                    .filter(|(_, (host, _, _))| *host == hostname)
-                    .map(|(id, (host, service, zone))| json!({"id": id, "hostname": host, "service": service, "zone_id": zone, "environment": "production", "enabled": true}))
+                    .filter(|(_, (host, s, _))| hostname.as_ref().is_none_or(|h| h == host) && service.as_ref().is_none_or(|v| v == s))
+                    .map(|(id, (host, service, zone))| json!({"id": id, "hostname": host, "service": service, "zone_id": zone, "zone_name": self.zones.get(zone), "enabled": true}))
                     .collect::<Vec<_>>()))
             }
             ("PUT", ["workers", "domains"]) => {
                 let hostname = body["hostname"].as_str().unwrap().to_owned();
                 let zone = body["zone_id"].as_str().unwrap().to_owned();
-                let zone_name = self.zones.get(&zone).expect("a known zone");
-                assert!(hostname == *zone_name || hostname.ends_with(&format!(".{zone_name}")));
+                let zone_name = self.zones.get(&zone).expect("a known zone").clone();
+                assert!(hostname == zone_name || hostname.ends_with(&format!(".{zone_name}")));
+                if let Some(name) = body["zone_name"].as_str() {
+                    assert_eq!(name, zone_name, "the zone name matches its ID");
+                }
+                assert!(body.get("environment").is_none(), "environment is deprecated");
                 let service = body["service"].as_str().unwrap().to_owned();
                 assert!(self.scripts.contains_key(&service), "a domain for a missing Worker");
                 let existing = self
@@ -529,25 +685,29 @@ impl Account {
                     .map(|(id, _)| id.clone());
                 let id = existing.unwrap_or_else(|| self.id(32));
                 self.domains.insert(id.clone(), (hostname.clone(), service.clone(), zone.clone()));
-                ok(json!({"id": id, "hostname": hostname, "service": service, "zone_id": zone, "environment": "production"}))
+                ok(json!({"id": id, "hostname": hostname, "service": service, "zone_id": zone, "zone_name": zone_name, "enabled": true}))
             }
             ("DELETE", ["workers", "domains", id]) => match self.domains.remove(*id) {
-                Some(_) => ok(Value::Null),
+                Some(_) => done(),
                 None => fail(404, 100116),
             },
             // Looked up, never managed.
-            ("GET", ["ai-search", "namespaces", "default", "instances"]) => ok(json!(self
-                .search_instances
-                .iter()
-                .map(|id| json!({"id": id}))
-                .collect::<Vec<_>>())),
-            ("GET", ["secrets_store", "stores", store, "secrets"]) => ok(json!(self
-                .secrets
-                .get(*store)
-                .into_iter()
-                .flatten()
-                .map(|name| json!({"id": name, "name": name, "status": "active"}))
-                .collect::<Vec<_>>())),
+            ("GET", ["ai-search", "namespaces", "default", "instances"]) => {
+                let items = self.search_instances.iter().map(|id| json!({"id": id})).collect();
+                page(req, items, 20, (1, 100)).unwrap_or_else(refused)
+            }
+            ("GET", ["secrets_store", "stores", store, "secrets"]) => {
+                let search = query(req, "search").unwrap_or_default();
+                let items = self
+                    .secrets
+                    .get(*store)
+                    .into_iter()
+                    .flatten()
+                    .filter(|name| name.contains(&search))
+                    .map(|name| json!({"id": name, "name": name, "status": "active", "store_id": store}))
+                    .collect();
+                page(req, items, 20, (1, 100)).unwrap_or_else(refused)
+            }
             _ => panic!("unexpected Cloudflare call {method} {path}"),
         }
     }

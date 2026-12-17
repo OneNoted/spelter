@@ -8,7 +8,8 @@
 //! - [`Request`]: HTTP, from a service binding, a custom domain or its
 //!   `workers.dev` address.
 //! - [`queues::Batch<Q>`](crate::queues::Batch): messages from the queue
-//!   `Q`. Adding the Worker makes it the consumer of `Q`.
+//!   `Q`. Adding the Worker makes it the consumer of `Q`. A Worker can
+//!   consume several queues, with one handler for each.
 //! - [`cron::Tick`](crate::cron::Tick): a schedule, set with
 //!   [`Draft::cron`].
 //!
@@ -32,8 +33,9 @@
 //! }
 //! ```
 //!
-//! A Worker has at most one handler per kind of event, and at least one:
-//! a second HTTP handler, or a Worker with none, does not compile.
+//! A Worker has at most one handler per type of event, and at least one:
+//! a second HTTP handler, a second handler for one queue, or a Worker with
+//! none, does not compile.
 //! Several Workers in one stack are one module: Cloudflare tells the
 //! module which Worker it is, and the module runs that one's handlers.
 
@@ -58,7 +60,7 @@ pub use service::Service;
 
 use crate::binding::Allow;
 use crate::cron::Tick;
-use crate::queues::Delivered;
+use crate::queues::{Consumption, Delivered};
 
 /// What a handler fails with. Anything that is a [`std::error::Error`],
 /// and text, converts into it with `?`.
@@ -85,34 +87,22 @@ pub struct NoHandler(());
 pub type Respond<B, E, O> =
     Arc<dyn for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, Result<O>> + Send + Sync>;
 
-/// What a trigger asks of the Worker beside its bindings.
-type Delivery = fn(&Scope) -> spelter::Result<Given>;
-
-/// What a Worker's handlers are, by kind of event.
+/// What a Worker's handlers are, by type of event.
 #[doc(hidden)]
 pub struct Handlers<B> {
     pub(crate) fetch: Option<Respond<B, Request, Response>>,
-    pub(crate) queue: Option<Respond<B, Delivered, ()>>,
+    /// One handler for each queue the Worker consumes, by the queue's
+    /// key: its binding name, such as `CHANGES`.
+    pub(crate) queues: Vec<(String, Respond<B, Delivered, ()>)>,
     pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
-    /// What each trigger asks of the Worker beside its bindings, by the
-    /// name it is given under.
-    deliveries: Vec<(&'static str, Delivery)>,
-}
-
-impl<B> Handlers<B> {
-    /// Ask for `delivery` beside the bindings, under `name`.
-    pub(crate) fn add_delivery(&mut self, name: &'static str, delivery: Delivery) {
-        self.deliveries.push((name, delivery));
-    }
 }
 
 impl<B> Default for Handlers<B> {
     fn default() -> Self {
         Handlers {
             fetch: None,
-            queue: None,
+            queues: Vec::new(),
             scheduled: None,
-            deliveries: Vec::new(),
         }
     }
 }
@@ -121,9 +111,8 @@ impl<B> Clone for Handlers<B> {
     fn clone(&self) -> Self {
         Handlers {
             fetch: self.fetch.clone(),
-            queue: self.queue.clone(),
+            queues: self.queues.clone(),
             scheduled: self.scheduled.clone(),
-            deliveries: self.deliveries.clone(),
         }
     }
 }
@@ -142,6 +131,8 @@ pub struct Worker<B = NoHandler> {
     pub(crate) handlers: Handlers<B>,
     crons: Vec<String>,
     domains: Vec<String>,
+    /// The queues it consumes, in the order their handlers were attached.
+    pub(crate) consumes: Vec<Consumption>,
     /// The wiring, worked out inside the running Worker from the same
     /// declarations the deploy used.
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
@@ -149,29 +140,41 @@ pub struct Worker<B = NoHandler> {
 }
 
 /// A Worker while its handlers are being attached. The type tracks which
-/// kinds of event already have one, so that a second handler for the same
-/// kind does not compile. It becomes a [`Worker`] once it has at least one.
-pub struct Draft<B, F = slot::Free, Q = slot::Free, S = slot::Free> {
-    worker: Worker<B>,
+/// events already have one, so that a second handler for the same event
+/// does not compile. It becomes a [`Worker`] once it has at least one.
+///
+/// `F` and `S` say whether it has an HTTP and a scheduled handler. `Q`
+/// lists the queues it consumes, the queue of the latest handler first:
+/// `()` for none, `(Changes, ())` for one.
+pub struct Draft<B, F = slot::Free, Q = (), S = slot::Free> {
+    pub(crate) worker: Worker<B>,
     slots: Slots<F, Q, S>,
 }
 
-/// Which kinds of event a [`Draft`] handles, as types only.
+/// Which events a [`Draft`] handles, as types only.
 type Slots<F, Q, S> = PhantomData<fn() -> (F, Q, S)>;
 
-/// Which kinds of event a [`Draft`] handles. The names appear in the
-/// compiler's message when a kind is handled twice.
+/// Which events a [`Draft`] handles. The names appear in the compiler's
+/// message when an event is handled twice.
 pub mod slot {
+    use std::marker::PhantomData;
+
     /// No handler for this kind of event yet.
     pub struct Free;
     /// A handler for this kind of event.
     pub struct Taken;
     /// HTTP requests.
     pub struct Fetch;
-    /// Batches from a queue.
-    pub struct QueueBatch;
+    /// Batches from the queue `Q`.
+    pub struct Queue<Q>(PhantomData<fn() -> Q>);
     /// A schedule.
     pub struct Schedule;
+
+    /// Where a queue is in a [`Draft`](super::Draft)'s list: its head.
+    pub struct Here;
+    /// Where a queue is in a [`Draft`](super::Draft)'s list: in its tail,
+    /// at `I`.
+    pub struct There<I>(PhantomData<fn() -> I>);
 }
 
 // `new` gives the builder a Worker becomes once it has a handler, as
@@ -194,6 +197,7 @@ impl Worker {
                 handlers: Handlers::default(),
                 crons: Vec::new(),
                 domains: Vec::new(),
+                consumes: Vec::new(),
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -230,7 +234,7 @@ where
 /// - [`Request`], HTTP.
 /// - [`queues::Batch<Q>`](crate::queues::Batch), messages from the queue
 ///   `Q`. The Worker becomes `Q`'s consumer, and the plan says it may
-///   consume `Q`.
+///   consume `Q`. A Worker takes one such handler for each queue.
 /// - [`cron::Tick`](crate::cron::Tick), the Worker's schedule.
 #[diagnostic::on_unimplemented(
     message = "a Worker cannot be started with `{Self}`",
@@ -246,7 +250,7 @@ pub trait Trigger: Sized + 'static {
     type Out: 'static;
 
     #[doc(hidden)]
-    fn attach<B: 'static>(handlers: &mut Handlers<B>, respond: Respond<B, Self, Self::Out>);
+    fn attach<B: 'static>(worker: &mut Worker<B>, respond: Respond<B, Self, Self::Out>);
 }
 
 /// What a handler of the event `E` may return.
@@ -269,8 +273,8 @@ impl Trigger for Request {
     type Slot = slot::Fetch;
     type Out = Response;
 
-    fn attach<B: 'static>(handlers: &mut Handlers<B>, respond: Respond<B, Self, Response>) {
-        handlers.fetch = Some(respond);
+    fn attach<B: 'static>(worker: &mut Worker<B>, respond: Respond<B, Self, Response>) {
+        worker.handlers.fetch = Some(respond);
     }
 }
 
@@ -287,33 +291,69 @@ impl Answer<Request> for Response {
 }
 
 /// A [`Draft`] that can take a handler for `Slot`: one that does not have
-/// one yet.
+/// one yet. `I` is where a queue's handler goes; the compiler works it out.
 #[diagnostic::on_unimplemented(
     message = "this Worker already has a handler for `{Slot}`",
     label = "a second handler for the same kind of event",
-    note = "a Worker has one handler per kind of event; route inside that handler instead"
+    note = "a Worker has one handler per type of event; route inside that handler instead"
 )]
-pub trait Fill<Slot> {
+pub trait Fill<Slot, I> {
     /// The draft once it has the handler.
     type Then;
     #[doc(hidden)]
     fn fill(self) -> Self::Then;
 }
 
-macro_rules! fill {
-    ($slot:ty, [$($free:ident),*], $from:ty => $to:ty) => {
-        impl<B, $($free),*> Fill<$slot> for $from {
-            type Then = $to;
-            fn fill(self) -> $to {
-                Draft { worker: self.worker, slots: PhantomData }
-            }
+impl<B, Q, S> Fill<slot::Fetch, ()> for Draft<B, slot::Free, Q, S> {
+    type Then = Draft<B, slot::Taken, Q, S>;
+    fn fill(self) -> Self::Then {
+        Draft {
+            worker: self.worker,
+            slots: PhantomData,
         }
-    };
+    }
 }
 
-fill!(slot::Fetch, [Q, S], Draft<B, slot::Free, Q, S> => Draft<B, slot::Taken, Q, S>);
-fill!(slot::QueueBatch, [F, S], Draft<B, F, slot::Free, S> => Draft<B, F, slot::Taken, S>);
-fill!(slot::Schedule, [F, Q], Draft<B, F, Q, slot::Free> => Draft<B, F, Q, slot::Taken>);
+impl<B, F, Q> Fill<slot::Schedule, ()> for Draft<B, F, Q, slot::Free> {
+    type Then = Draft<B, F, Q, slot::Taken>;
+    fn fill(self) -> Self::Then {
+        Draft {
+            worker: self.worker,
+            slots: PhantomData,
+        }
+    }
+}
+
+/// A queue's handler joins the list. The queue must then be in the list
+/// exactly once: a second handler for it leaves the compiler two places
+/// to find it, and it refuses the program (E0283, "type annotations
+/// needed", naming `OnlyOnce`).
+impl<B, F, Q, S, Queue, I> Fill<slot::Queue<Queue>, I> for Draft<B, F, Q, S>
+where
+    (Queue, Q): OnlyOnce<Queue, I>,
+{
+    type Then = Draft<B, F, (Queue, Q), S>;
+    fn fill(self) -> Self::Then {
+        Draft {
+            worker: self.worker,
+            slots: PhantomData,
+        }
+    }
+}
+
+/// A list of queues in which `Queue` is at exactly one place, `I`.
+///
+/// When `Queue` is in the list twice, both places answer and the compiler
+/// cannot choose: a Worker with two handlers for one queue does not
+/// compile.
+pub trait OnlyOnce<Queue, I> {}
+
+impl<Queue, Rest> OnlyOnce<Queue, slot::Here> for (Queue, Rest) {}
+
+impl<Queue, Head, Rest, I> OnlyOnce<Queue, slot::There<I>> for (Head, Rest) where
+    Rest: OnlyOnce<Queue, I>
+{
+}
 
 /// A set of handler kinds with at least one handler: what a Worker needs
 /// to be declared.
@@ -324,31 +364,19 @@ fill!(slot::Schedule, [F, Q], Draft<B, F, Q, slot::Free> => Draft<B, F, Q, slot:
 )]
 pub trait Handled {}
 
-macro_rules! handled {
-    ($(($f:ident, $q:ident, $s:ident)),*) => {
-        $(impl Handled for (slot::$f, slot::$q, slot::$s) {})*
-    };
-}
-
-handled!(
-    (Taken, Free, Free),
-    (Free, Taken, Free),
-    (Free, Free, Taken),
-    (Taken, Taken, Free),
-    (Taken, Free, Taken),
-    (Free, Taken, Taken),
-    (Taken, Taken, Taken)
-);
+impl<Q, S> Handled for (slot::Taken, Q, S) {}
+impl<Queue, Rest, S> Handled for (slot::Free, (Queue, Rest), S) {}
+impl Handled for (slot::Free, (), slot::Taken) {}
 
 impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
     /// Attach a handler: a plain `async fn` whose first argument is what
     /// the Worker is given and whose second is the event. The event
     /// chooses the trigger; see [`Trigger`]. What the handler may return
     /// depends on it; see [`Answer`].
-    pub fn handler<E, H, O>(self, handler: H) -> <Self as Fill<E::Slot>>::Then
+    pub fn handler<E, H, O, I>(self, handler: H) -> <Self as Fill<E::Slot, I>>::Then
     where
         E: Trigger,
-        Self: Fill<E::Slot>,
+        Self: Fill<E::Slot, I>,
         H: for<'a> Handler<'a, B, E, Reply = O> + Send + Sync + 'static,
         O: Answer<E> + 'static,
     {
@@ -358,7 +386,7 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
             Box::pin(async move { (*handler)(given, event).await.answer() })
         }));
         let mut draft = self;
-        E::attach(&mut draft.worker.handlers, respond);
+        E::attach(&mut draft.worker, respond);
         let events = draft.worker.events();
         draft
             .worker
@@ -392,6 +420,78 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
     pub fn logs(mut self, enabled: bool) -> Self {
         self.worker.declaration.set::<bool>("logs", enabled);
         self
+    }
+}
+
+/// What every resource declaration accepts, on a Worker whose handlers
+/// are still being attached: the same as [`spelter::ResourceExt`].
+impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
+    fn with(mut self, change: impl FnOnce(Worker<B>) -> Worker<B>) -> Self {
+        self.worker = change(self.worker);
+        self
+    }
+
+    /// The ID: the name of the Worker within its scope.
+    pub fn id(&self) -> &str {
+        self.worker.declaration.id()
+    }
+
+    /// Select a configuration registered with `Stack::provide_as`.
+    pub fn provider(self, name: impl Into<String>) -> Self {
+        self.with(|worker| worker.provider(name))
+    }
+
+    /// Deploy this Worker through the local provider registered on the
+    /// stack.
+    pub fn local(self) -> Self {
+        self.with(ResourceExt::local)
+    }
+
+    /// Use the normal provider, even in a local scope.
+    pub fn remote(self) -> Self {
+        self.with(ResourceExt::remote)
+    }
+
+    /// Claim state under a previous ID relative to the current scope. Its
+    /// domains and queue consumers are renamed with it.
+    pub fn renamed_from(self, previous: impl Into<String>) -> Self {
+        self.with(|worker| worker.renamed_from(previous))
+    }
+
+    /// Take over an existing script of this name.
+    pub fn adopt(self) -> Self {
+        self.with(ResourceExt::adopt)
+    }
+
+    /// Take over an existing script of this name, or not.
+    pub fn adopt_if(self, adopt: bool) -> Self {
+        self.with(|worker| worker.adopt_if(adopt))
+    }
+
+    /// Refuse to delete or replace the Worker, its domains and consumers.
+    pub fn protect(self) -> Self {
+        self.with(ResourceExt::protect)
+    }
+
+    /// Protect the Worker, or not.
+    pub fn protect_if(self, protect: bool) -> Self {
+        self.with(|worker| worker.protect_if(protect))
+    }
+
+    /// Leave the Worker, its domains and consumers in place when they
+    /// leave the stack.
+    pub fn retain(self) -> Self {
+        self.with(ResourceExt::retain)
+    }
+
+    /// Retain the Worker, or not.
+    pub fn retain_if(self, retain: bool) -> Self {
+        self.with(|worker| worker.retain_if(retain))
+    }
+
+    /// Delete the Worker when it leaves the stack, whatever its scope says.
+    pub fn destroy(self) -> Self {
+        self.with(ResourceExt::destroy)
     }
 }
 
@@ -433,6 +533,9 @@ pub struct DomainAttrs {
 
 /// A hostname that routes to a Worker. A Worker with
 /// [`Draft::domain`] declares one beside itself.
+///
+/// A domain is this stack's when it routes to a script that carries the
+/// owner tag of the Worker it goes with.
 #[spelter::resource("Cloudflare.Worker.Domain", attrs = DomainAttrs, provider = crate::Cloudflare)]
 pub struct Domain {
     /// The hostname. Changing it replaces the domain.
@@ -441,6 +544,9 @@ pub struct Domain {
     /// The script the hostname routes to.
     #[prop(required)]
     pub worker: String,
+    /// The owner tag of that script.
+    #[prop(required)]
+    pub owner: String,
 }
 
 impl<B: 'static, F, Q> Draft<B, F, Q, slot::Taken> {
@@ -491,16 +597,10 @@ where
 }
 
 impl<B> Worker<B> {
-    /// True when the Worker has an HTTP handler, so that a service binding
-    /// can call it.
-    pub fn serves_http(&self) -> bool {
-        self.handlers.fetch.is_some()
-    }
-
     fn events(&self) -> Vec<String> {
         [
             ("fetch", self.handlers.fetch.is_some()),
-            ("queue", self.handlers.queue.is_some()),
+            ("queue", !self.handlers.queues.is_empty()),
             ("scheduled", self.handlers.scheduled.is_some()),
         ]
         .into_iter()
@@ -519,6 +619,14 @@ pub struct WorkerAttrs {
     pub url: Option<String>,
     /// The content digest of what was deployed: the module and settings.
     pub digest: String,
+    /// The tag that marks the script as this stack's: `spelter-owner-`
+    /// and the Worker's instance.
+    #[serde(default)]
+    pub owner: String,
+    /// The name a service binding calls it by: its name when it has an
+    /// HTTP handler, `None` when it has none.
+    #[serde(default)]
+    pub service: Option<String>,
     /// The version Cloudflare serves. `None` in local Wrangler.
     #[serde(default)]
     pub version: Option<String>,
@@ -528,9 +636,6 @@ pub struct WorkerAttrs {
     /// The generated Wrangler configuration, in local development.
     #[serde(default)]
     pub config: Option<String>,
-    /// The IDs of the queues this Worker consumes, as Cloudflare reported.
-    #[serde(default)]
-    pub consumes: Vec<String>,
     /// Served on the internet at its `workers.dev` address.
     #[serde(default)]
     pub public: bool,
@@ -592,12 +697,22 @@ where
         Ok(())
     }
 
-    /// The handlers' bindings, and beside them what the triggers need.
+    /// The handlers' bindings, and beside them what the triggers need:
+    /// for each queue it consumes, the queue and how it is delivered.
     fn given(&self, cx: &Scope) -> spelter::Result<Given> {
         let handler = Given::of::<Worker, B>(cx)?;
         let mut deliveries = Given::default();
-        for (name, delivery) in &self.handlers.deliveries {
-            deliveries = deliveries.join(delivery(cx)?.nest(name)?)?;
+        for (index, consumption) in self.consumes.iter().enumerate() {
+            if let Some(other) = self.consumes[..index]
+                .iter()
+                .find(|other| other.key == consumption.key)
+            {
+                return Err(spelter::Error::invalid(format!(
+                    "the Worker consumes two queues named {} ({} and {}); a queue handler is found by that name, so rename one of the declarations",
+                    consumption.key, other.queue_type, consumption.queue_type
+                )));
+            }
+            deliveries = deliveries.join(consumption.grant(cx)?.nest(&consumption.key)?)?;
         }
         if deliveries.is_empty() {
             return Ok(handler);
@@ -610,6 +725,9 @@ where
         handler.join(deliveries.nest(DELIVERY_FIELD)?)
     }
 
+    /// Its domains and the consumer of each queue it handles, declared as
+    /// it was: `ApiDomain`, `ApiDomain2` and `ApiChangesConsumer` for the
+    /// Worker `Api`.
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
         let id = this.id().rsplit('/').next().unwrap_or_default();
         for (index, hostname) in self.domains.iter().enumerate() {
@@ -622,7 +740,11 @@ where
                 format!("{id}Domain{suffix}"),
                 hostname.as_str(),
                 &this.name,
+                &this.owner,
             ));
+        }
+        for consumption in &self.consumes {
+            consumption.declare(cx, id, &this.name);
         }
         // Inside the running Worker, the wiring follows from the same
         // declarations: every binding is named after what it reaches.
@@ -662,6 +784,7 @@ impl<B> Clone for Worker<B> {
             handlers: self.handlers.clone(),
             crons: self.crons.clone(),
             domains: self.domains.clone(),
+            consumes: self.consumes.clone(),
             wiring: self.wiring.clone(),
         }
     }

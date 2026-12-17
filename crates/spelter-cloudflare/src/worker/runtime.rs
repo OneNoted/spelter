@@ -28,7 +28,8 @@ const STAGE: &str = "SPELTER_STAGE";
 
 trait Dispatch {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'static, super::Result<Response>>;
-    fn queue(&self, batch: Delivered) -> LocalBoxFuture<'static, super::Result<()>>;
+    /// A batch for the handler whose key is `key`.
+    fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, super::Result<()>>;
     fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, super::Result<()>>;
 }
 
@@ -51,9 +52,10 @@ impl<B: 'static> Dispatch for Ready<B> {
         Box::pin(async move { respond(&given, request).await })
     }
 
-    fn queue(&self, batch: Delivered) -> LocalBoxFuture<'static, super::Result<()>> {
-        let Some(respond) = self.handlers.queue.clone() else {
-            return missing("queue");
+    fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, super::Result<()>> {
+        let Some((_, respond)) = self.handlers.queues.iter().find(|(k, _)| k == key).cloned()
+        else {
+            return missing(&format!("{key} queue"));
         };
         let given = self.given.clone();
         Box::pin(async move { respond(&given, batch).await })
@@ -99,6 +101,18 @@ pub(super) async fn install<B: Bindings<Worker>>(
 
 fn text(env: &Env, name: &str) -> Option<String> {
     env.var(name).ok().map(|value| value.to_string())
+}
+
+/// The key of the handler for batches from the queue `queue`, as the
+/// provider recorded it in the Worker's variables.
+fn queue_key(env: &Env, queue: &str) -> super::Result<String> {
+    let handlers: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&text(env, crate::binding::QUEUES_VAR).unwrap_or_default())
+            .map_err(|_| "this Worker was not deployed as the consumer of any queue")?;
+    handlers
+        .get(queue)
+        .cloned()
+        .ok_or_else(|| format!("this Worker has no handler for the queue {queue}").into())
 }
 
 unsafe extern "C" {
@@ -155,7 +169,9 @@ async fn queue(
     _: ::worker::Context,
 ) -> ::worker::Result<()> {
     let ready = ready(&env).await.map_err(failed)?;
-    ready.queue(Delivered::new(batch)).await.map_err(failed)
+    let batch = Delivered::new(batch);
+    let key = queue_key(&env, &batch.queue).map_err(failed)?;
+    ready.queue(&key, batch).await.map_err(failed)
 }
 
 #[::worker::event(scheduled)]

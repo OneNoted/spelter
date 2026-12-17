@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use spelter::{Artifact, Error, Found, Identity, NameOptions, Result};
 
 use crate::ai::Fixtures;
-use crate::binding::{Allow, Allowed, Binding, Delivery};
+use crate::binding::{Allow, Allowed, Binding, Delivery, QUEUES_VAR, queue_handlers};
 use crate::worker::WorkerProps;
 
 /// Where local development keeps what the provider writes.
@@ -203,6 +203,9 @@ impl LocalWorker {
         let mut vars = BTreeMap::new();
         vars.insert("SPELTER_FUNCTION".to_owned(), identity.id.to_owned());
         vars.insert("SPELTER_STAGE".to_owned(), identity.stage.to_owned());
+        if let Some(queues) = queue_handlers(&deliveries) {
+            vars.insert(QUEUES_VAR.to_owned(), queues);
+        }
         let (mut kv, mut d1, mut r2, mut producers, mut services) =
             (vec![], vec![], vec![], vec![], vec![]);
         let mut stand_ins = StandIns::default();
@@ -214,8 +217,8 @@ impl LocalWorker {
                 Binding::KvNamespace { namespace_id } => {
                     kv.push(json!({"binding": name, "id": namespace_id}));
                 }
-                Binding::D1 { id } => {
-                    d1.push(json!({"binding": name, "database_id": id, "database_name": id}));
+                Binding::D1 { database_id } => {
+                    d1.push(json!({"binding": name, "database_id": database_id, "database_name": database_id}));
                 }
                 Binding::R2Bucket { bucket_name } => {
                     r2.push(json!({"binding": name, "bucket_name": bucket_name}));
@@ -236,11 +239,39 @@ impl LocalWorker {
                 }
             }
         }
+        // A batch waits a second at most unless the program says otherwise,
+        // so that a local session answers at once.
         let consumers: Vec<Value> = deliveries
             .iter()
-            .map(|Delivery::QueueConsumer { queue_name, .. }| {
-                json!({"queue": queue_name, "max_batch_timeout": 1})
-            })
+            .map(
+                |Delivery::QueueConsumer {
+                     queue_name,
+                     batch_size,
+                     batch_window,
+                     max_retries,
+                     retry_delay,
+                     max_concurrency,
+                     dead_letter_queue,
+                     ..
+                 }| {
+                    let mut consumer =
+                        json!({"queue": queue_name, "max_batch_timeout": batch_window.unwrap_or(1)});
+                    for (key, value) in [
+                        ("max_batch_size", batch_size),
+                        ("max_retries", max_retries),
+                        ("retry_delay", retry_delay),
+                        ("max_concurrency", max_concurrency),
+                    ] {
+                        if let Some(value) = value {
+                            consumer[key] = json!(value);
+                        }
+                    }
+                    if let Some(queue) = dead_letter_queue {
+                        consumer["dead_letter_queue"] = json!(queue);
+                    }
+                    consumer
+                },
+            )
             .collect();
         let module = std::path::absolute(props.module.path.join("index.js"))?;
         let entry = if stand_ins.is_empty() {

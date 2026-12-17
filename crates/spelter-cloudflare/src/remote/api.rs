@@ -15,8 +15,6 @@ pub struct Cloudflare {
     token_env: Option<String>,
     local: bool,
     account: Option<String>,
-    /// The query endpoint of the account's ownership claims, once found.
-    pub(super) claims: Arc<OnceCell<String>>,
     pub(super) publication: Option<Arc<std::sync::OnceLock<super::Permit>>>,
 }
 
@@ -155,7 +153,6 @@ impl Cloudflare {
             token_env: None,
             local: false,
             account: None,
-            claims: Arc::default(),
             publication: None,
         }
     }
@@ -256,6 +253,13 @@ impl Api {
         self.send(self.request(Method::GET, path)).await
     }
 
+    /// Delete what `path` names. Cloudflare answers a successful delete
+    /// with or without a `result`; neither carries anything.
+    pub(super) async fn delete(&self, path: &str) -> Result<()> {
+        let _: Value = self.send(self.request(Method::DELETE, path)).await?;
+        Ok(())
+    }
+
     pub(super) async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
         let response = request.send().await?;
         let status = response.status();
@@ -264,8 +268,16 @@ impl Api {
             return Ok(serde_json::from_value(Value::Null)?);
         }
         let mut envelope: Value = response.json().await.unwrap_or_default();
-        if status.is_success() && envelope["success"] == true && envelope.get("result").is_some() {
-            return serde_json::from_value(envelope["result"].take())
+        // A successful delete of a queue, a consumer or a domain has no
+        // `result` at all, and other deletes have `"result": null`. Both
+        // read as nothing; a caller that expects a value is told it is
+        // missing.
+        if status.is_success() && envelope["success"] == true {
+            let result = envelope
+                .get_mut("result")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
+            return serde_json::from_value(result)
                 .map_err(|_| Error::msg(format!("unexpected Cloudflare response for {path}")));
         }
         // Error messages from uploads can include user code or binding values.

@@ -112,7 +112,9 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
         .await
         .unwrap();
     let account = account.lock().unwrap();
-    assert!(account.scripts.is_empty() && account.domains.is_empty() && account.claims.is_empty());
+    assert!(account.scripts.is_empty() && account.domains.is_empty());
+    // Nothing the program did not declare was made in the account.
+    assert!(account.databases.is_empty() && account.kv.is_empty());
 }
 
 mod every_binding {
@@ -213,7 +215,7 @@ mod every_binding {
             let notes = account.kv.keys().next().unwrap().clone();
             let jobs = account.queues.values().next().unwrap().name.clone();
             let files = account.buckets.keys().next().unwrap().clone();
-            let (orders, _) = account.user_databases().next().unwrap();
+            let (orders, _) = account.databases.iter().next().unwrap();
             let docs = account.indexes.keys().next().unwrap().clone();
             (
                 front.clone(),
@@ -262,5 +264,463 @@ mod every_binding {
         for field in ["main_module", "compatibility_date"] {
             assert_eq!(ours[field], expected[field], "{field}");
         }
+    }
+}
+
+/// Queues, their consumers and what a Worker names, deployed against the
+/// simulated account.
+mod consumers {
+    use super::*;
+    use crate::{kv, queues};
+
+    spelter::declare! {
+        pub Jobs: queues::Queue<String> = queues::Queue::new("Jobs");
+        pub Mail: queues::Queue<String> = queues::Queue::new("Mail");
+        pub Failed: queues::Queue<String> = queues::Queue::new("Failed");
+        pub Notes: kv::Namespace = kv::Namespace::new("Notes").title("hand-named-notes");
+    }
+
+    async fn jobs(_: &(), _: queues::Batch<Jobs>) -> worker::Result<()> {
+        Ok(())
+    }
+
+    async fn mail(_: &(), _: queues::Batch<Mail>) -> worker::Result<()> {
+        Ok(())
+    }
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        program: impl Fn(Scope) + Send + Sync + 'static,
+    ) -> spelter::App {
+        let program = std::sync::Arc::new(program);
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                program(cx);
+                async { Ok(()) }
+            })
+    }
+
+    /// Run with one module, the same for every call, as one build is.
+    async fn prebuilt<T>(future: impl Future<Output = T>) -> T {
+        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
+            std::sync::OnceLock::new();
+        let (_, module) = MODULE.get_or_init(|| {
+            let dir = module();
+            let artifact = Artifact::from_path(dir.path()).unwrap();
+            (dir, artifact)
+        });
+        crate::build::PREBUILT.scope(module.clone(), future).await
+    }
+
+    use std::future::Future;
+
+    #[tokio::test]
+    async fn one_worker_consumes_two_queues_each_with_its_own_settings() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let worker = || {
+            Worker::new("Inbox")
+                .handler(jobs)
+                .batch_size(50)
+                .batch_window(2)
+                .max_retries(5)
+                .dead_letter_queue::<Failed>()
+                .handler(mail)
+                .max_concurrency(3)
+        };
+        let options = Options::stage("prod");
+        let plan = prebuilt(
+            app(&server, &state, move |cx| {
+                cx.add(worker());
+            })
+            .plan(&options),
+        )
+        .await
+        .unwrap();
+        for id in [
+            "InboxJobsConsumer",
+            "InboxMailConsumer",
+            "Jobs",
+            "Mail",
+            "Failed",
+        ] {
+            assert_eq!(plan.change(id).unwrap().action, Action::Create, "{id}");
+        }
+        prebuilt(
+            app(&server, &state, move |cx| {
+                cx.add(worker());
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        {
+            let account = account.lock().unwrap();
+            let queue = |name: &str| {
+                account
+                    .queues
+                    .iter()
+                    .find(|(_, q)| q.name.contains(&format!("-{name}-")))
+                    .map(|(id, q)| (id.clone(), q.name.clone()))
+                    .unwrap()
+            };
+            let (jobs_id, jobs_name) = queue("jobs");
+            let (mail_id, mail_name) = queue("mail");
+            let (_, failed_name) = queue("failed");
+            let (script, upload) = account.scripts.iter().next().unwrap();
+            let jobs = &account.consumers[&jobs_id];
+            assert_eq!(&jobs.script, script);
+            assert_eq!(
+                jobs.settings,
+                serde_json::json!({"batch_size": 50, "max_wait_time_ms": 2000, "max_retries": 5})
+            );
+            assert_eq!(
+                jobs.dead_letter_queue.as_deref(),
+                Some(failed_name.as_str())
+            );
+            let mail = &account.consumers[&mail_id];
+            assert_eq!(mail.settings, serde_json::json!({"max_concurrency": 3}));
+            // The Worker is told which handler each queue's batches go to.
+            let queues = upload.metadata["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["name"] == "SPELTER_QUEUES")
+                .unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let queues: serde_json::Value = serde_json::from_str(&queues).unwrap();
+            assert_eq!(
+                queues,
+                serde_json::json!({jobs_name: "JOBS", mail_name: "MAIL"})
+            );
+        }
+        let writes = account.lock().unwrap().writes.len();
+        let again = prebuilt(
+            app(&server, &state, move |cx| {
+                cx.add(worker());
+            })
+            .plan(&options),
+        )
+        .await
+        .unwrap();
+        assert!(again.is_noop(), "{again}");
+        assert_eq!(account.lock().unwrap().writes.len(), writes);
+        prebuilt(app(&server, &state, |_| {}).destroy(&options))
+            .await
+            .unwrap();
+        let account = account.lock().unwrap();
+        assert!(account.consumers.is_empty() && account.queues.is_empty());
+        assert!(account.scripts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_workers_that_consume_one_queue_are_refused_while_planning() {
+        let (server, account) = simulator::account().await;
+        let error = prebuilt(
+            app(&server, &MemoryState::new(), |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+                cx.add(Worker::new("Audit").handler(jobs));
+            })
+            .plan(&Options::stage("prod")),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("ApiJobsConsumer") && error.contains("AuditJobsConsumer"),
+            "{error}"
+        );
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn settings_cloudflare_does_not_take_are_refused_while_planning() {
+        let (server, _account) = simulator::account().await;
+        let error = prebuilt(
+            app(&server, &MemoryState::new(), |cx| {
+                cx.add(Worker::new("Api").handler(jobs).batch_size(500));
+            })
+            .plan(&Options::stage("prod")),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("batch_size") && error.contains("1 through 100"),
+            "{error}"
+        );
+    }
+
+    /// A renamed Worker keeps its consumer, and a Worker that takes the
+    /// queue over moves the consumer in place: the queue always has one,
+    /// and Cloudflare, which takes one consumer per queue, never refuses.
+    #[tokio::test]
+    async fn a_queue_moves_to_a_renamed_or_another_worker_without_a_gap() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let queue_id = || {
+            account
+                .lock()
+                .unwrap()
+                .queues
+                .keys()
+                .next()
+                .unwrap()
+                .clone()
+        };
+        prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Old").handler(jobs).batch_size(5));
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        let queue = queue_id();
+        let consumer = account.lock().unwrap().consumers[&queue].clone();
+
+        // Renamed: the script keeps its name, the consumer its ID.
+        let before = account.lock().unwrap().writes.len();
+
+        let renamed = prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(
+                    Worker::new("New")
+                        .handler(jobs)
+                        .batch_size(5)
+                        .renamed_from("Old"),
+                );
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        // The consumer is moved in state, not created or deleted.
+        assert!(
+            renamed
+                .changes
+                .iter()
+                .all(|(id, action)| !id.contains("Consumer")
+                    || matches!(action, Action::Noop | Action::Update)),
+            "{:?}",
+            renamed.changes
+        );
+        {
+            let account = account.lock().unwrap();
+            assert_eq!(account.consumers[&queue], consumer);
+            assert!(
+                account.writes[before..]
+                    .iter()
+                    .all(|write| !write.contains("/consumers")),
+                "{:?}",
+                &account.writes[before..]
+            );
+        }
+
+        // Taken over by another Worker, which names the consumer it had.
+        let before = account.lock().unwrap().writes.len();
+        prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("New").handler(super::serve));
+                cx.add(
+                    Worker::new("Next")
+                        .handler(jobs)
+                        .batch_size(5)
+                        .consumer_renamed_from("NewJobsConsumer"),
+                );
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        let account = account.lock().unwrap();
+        let moved = &account.consumers[&queue];
+        assert_eq!(moved.id, consumer.id, "the consumer was replaced");
+        assert!(moved.script.contains("-next-"), "{}", moved.script);
+        let consumer_writes: Vec<_> = account.writes[before..]
+            .iter()
+            .filter(|write| write.contains("/consumers"))
+            .collect();
+        assert_eq!(consumer_writes.len(), 1, "{consumer_writes:?}");
+        assert!(consumer_writes[0].starts_with("PUT "));
+    }
+
+    /// A namespace found under a title the program fixed by hand is not
+    /// taken: nothing shows this stack made it.
+    #[tokio::test]
+    async fn an_object_under_a_name_fixed_by_hand_is_not_taken_without_adoption() {
+        #[derive(spelter::Bindings)]
+        struct Reads {
+            #[allow(dead_code)]
+            notes: kv::Store<Notes>,
+        }
+        async fn read(_: &Reads, _: Request) -> worker::Result<Response> {
+            Ok(Response::ok(""))
+        }
+        let (server, account) = simulator::account().await;
+        account.lock().unwrap().kv.insert(
+            "f".repeat(32),
+            simulator::Kv {
+                title: "hand-named-notes".into(),
+                jurisdiction: None,
+            },
+        );
+        let state = MemoryState::new();
+        let program = |cx: Scope| {
+            cx.add(Worker::new("Reader").handler(read));
+        };
+        let dir = module();
+        std::fs::write(
+            dir.path().join("index_bg.wasm"),
+            crate::build::evidence(&<Reads as spelter::Bindings<Worker>>::CONTRACT),
+        )
+        .unwrap();
+        let module = Artifact::from_path(dir.path()).unwrap();
+        let error = crate::build::PREBUILT
+            .scope(
+                module.clone(),
+                app(&server, &state, program).deploy(&Options::stage("prod")),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--adopt"), "{error}");
+        assert_eq!(account.lock().unwrap().kv.len(), 1);
+        assert!(account.lock().unwrap().scripts.is_empty());
+        let mut adopt = Options::stage("prod");
+        adopt.adopt = true;
+        crate::build::PREBUILT
+            .scope(module.clone(), app(&server, &state, program).deploy(&adopt))
+            .await
+            .unwrap();
+        // With nothing but state, a destroy removes what the stack has.
+        crate::build::PREBUILT
+            .scope(
+                module,
+                app(&server, &state, |_| {}).destroy(&Options::stage("prod")),
+            )
+            .await
+            .unwrap();
+        let account = account.lock().unwrap();
+        assert!(account.kv.is_empty() && account.scripts.is_empty());
+    }
+
+    /// A service binding is checked against the Worker the program settles
+    /// its type on, even one a scope binds by hand.
+    #[tokio::test]
+    async fn a_service_binding_to_a_worker_without_http_is_refused_while_planning() {
+        spelter::declare! {
+            pub Backend: Worker<()> = Worker::new("Backend").handler(super::serve);
+        }
+        #[derive(spelter::Bindings)]
+        struct Calls {
+            #[allow(dead_code)]
+            backend: worker::Service<Backend>,
+        }
+        async fn call(_: &Calls, _: Request) -> worker::Result<Response> {
+            Ok(Response::ok(""))
+        }
+        let (server, _account) = simulator::account().await;
+        let dir = module();
+        std::fs::write(
+            dir.path().join("index_bg.wasm"),
+            crate::build::evidence(&<Calls as spelter::Bindings<Worker>>::CONTRACT),
+        )
+        .unwrap();
+        let module = Artifact::from_path(dir.path()).unwrap();
+        let plan = |bind: bool| {
+            let program = move |cx: Scope| {
+                let scope = if bind {
+                    let quiet = cx.add(Worker::new("Quiet").handler(super::tick));
+                    cx.scope("front").bind::<Backend>(&quiet)
+                } else {
+                    cx.scope("front")
+                };
+                scope.add(Worker::new("Front").handler(call));
+            };
+            let app = app(&server, &MemoryState::new(), program);
+            let module = module.clone();
+            async move {
+                crate::build::PREBUILT
+                    .scope(module, app.plan(&Options::stage("prod")))
+                    .await
+            }
+        };
+        plan(false).await.unwrap();
+        let error = plan(true).await.unwrap_err().to_string();
+        assert!(error.contains("no HTTP handler"), "{error}");
+    }
+
+    /// A domain follows its Worker: renamed with it, and retained with it.
+    #[tokio::test]
+    async fn a_domain_is_renamed_and_retained_with_its_worker() {
+        let (server, account) = simulator::account().await;
+        account
+            .lock()
+            .unwrap()
+            .zones
+            .insert("z".repeat(32), "example.com".into());
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(
+                    Worker::new("Site")
+                        .handler(super::serve)
+                        .domain("example.com"),
+                );
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        let plan = prebuilt(
+            app(&server, &state, |cx| {
+                cx.with_removal_policy(spelter::RemovalPolicy::Retain).add(
+                    Worker::new("Web")
+                        .handler(super::serve)
+                        .domain("example.com")
+                        .renamed_from("Site"),
+                );
+            })
+            .plan(&options),
+        )
+        .await
+        .unwrap();
+        let domain = plan.change("WebDomain").unwrap();
+        assert_eq!(domain.renamed_from.as_deref(), Some("SiteDomain"));
+        assert_eq!(domain.retain, Some(true));
+        prebuilt(
+            app(&server, &state, |cx| {
+                cx.with_removal_policy(spelter::RemovalPolicy::Retain).add(
+                    Worker::new("Web")
+                        .handler(super::serve)
+                        .domain("example.com")
+                        .renamed_from("Site"),
+                );
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        let removed = prebuilt(app(&server, &state, |_| {}).deploy(&options))
+            .await
+            .unwrap();
+        assert!(
+            removed
+                .changes
+                .contains(&("WebDomain".to_owned(), Action::Forget)),
+            "{:?}",
+            removed.changes
+        );
+        let account = account.lock().unwrap();
+        assert_eq!(account.domains.len(), 1);
+        assert_eq!(account.scripts.len(), 1);
     }
 }

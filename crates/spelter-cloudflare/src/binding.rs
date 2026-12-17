@@ -20,7 +20,7 @@ pub enum Binding {
         text: String,
     },
     D1 {
-        id: String,
+        database_id: String,
     },
     KvNamespace {
         namespace_id: String,
@@ -54,17 +54,50 @@ pub struct Allowed {
 
 /// What a Worker's trigger asks for beside its bindings. A queue consumer
 /// is not something the code reads from its environment: Cloudflare
-/// delivers the queue's batches to the Worker.
+/// delivers the queue's batches to the Worker, and tells it which queue a
+/// batch is from by the queue's name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Delivery {
     QueueConsumer {
         queue_name: String,
-        /// The queue's ID, where the service has one. Local queues are
-        /// known by name alone.
+        /// The key of the handler the queue's batches go to.
+        handler: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        queue_id: Option<String>,
+        batch_size: Option<u32>,
+        /// Seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_window: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<u32>,
+        /// Seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_delay: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrency: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dead_letter_queue: Option<String>,
     },
+}
+
+/// The plain variable that tells a Worker which handler each queue's
+/// batches go to: a JSON object from queue name to handler key.
+pub(crate) const QUEUES_VAR: &str = "SPELTER_QUEUES";
+
+/// The value of [`QUEUES_VAR`] for these deliveries, or `None` when the
+/// Worker consumes no queue.
+pub(crate) fn queue_handlers(deliveries: &[Delivery]) -> Option<String> {
+    let map: std::collections::BTreeMap<&str, &str> = deliveries
+        .iter()
+        .map(
+            |Delivery::QueueConsumer {
+                 queue_name,
+                 handler,
+                 ..
+             }| { (queue_name.as_str(), handler.as_str()) },
+        )
+        .collect();
+    (!map.is_empty()).then(|| serde_json::to_string(&map).unwrap_or_default())
 }
 
 /// What a capability or a trigger asks of a Worker.
@@ -127,14 +160,19 @@ pub(crate) fn binding_name(name: &str) -> String {
 /// The binding name of a declaration type: its `declare!` name, or the
 /// last segment of its Rust path when it has none.
 pub(crate) fn binding_name_of<D: spelter::Declare>() -> String {
-    let name = if D::NAME.is_empty() {
+    binding_name(declared_name::<D>())
+}
+
+/// The name a declaration type was given: `Notes` for
+/// `declare! { pub Notes: ... }`, or the last segment of its Rust path.
+pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
+    if D::NAME.is_empty() {
         let full = std::any::type_name::<D>();
         let base = full.split('<').next().unwrap_or(full);
         base.rsplit("::").next().unwrap_or(base)
     } else {
         D::NAME
-    };
-    binding_name(name)
+    }
 }
 
 #[cfg(test)]
@@ -171,8 +209,10 @@ mod tests {
             serde_json::from_value::<Allowed>(json!({"name":"X","type":"secret_text","text":"no"}))
                 .is_err()
         );
-        let consumer: Allow =
-            serde_json::from_value(json!({"type":"queue_consumer","queue_name":"jobs"})).unwrap();
+        let consumer: Allow = serde_json::from_value(
+            json!({"type":"queue_consumer","queue_name":"jobs","handler":"JOBS","batch_size":5}),
+        )
+        .unwrap();
         assert!(matches!(consumer, Allow::Delivery(_)));
     }
 }

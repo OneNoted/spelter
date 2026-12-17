@@ -769,7 +769,7 @@ mod tests {
         site.bindings.insert(
             "DB".to_owned(),
             Binding::D1 {
-                id: "another".to_owned(),
+                database_id: "another".to_owned(),
             },
         );
         Release::save(&added, "prod", &site, &package).unwrap();

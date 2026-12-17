@@ -36,7 +36,27 @@
 //! ```
 //!
 //! A Worker whose handler takes a [`Batch<Q>`] is `Q`'s consumer: adding
-//! it subscribes it, and the plan says it may consume `Q`.
+//! it declares the [`Consumer`] beside it, and the plan says it may
+//! consume `Q`. A Worker can consume several queues, one handler each,
+//! and a queue has one consumer. How a queue's messages are delivered is
+//! set right after its handler:
+//!
+//! ```no_run
+//! # use spelter::prelude::*;
+//! # use spelter_cloudflare::{queues, worker::{self, Worker}};
+//! # #[derive(serde::Serialize, serde::Deserialize)]
+//! # pub struct Change { key: String }
+//! # async fn consume(_: &(), _: queues::Batch<Changes>) -> worker::Result<()> { Ok(()) }
+//! declare! {
+//!     pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
+//!     pub Failed: queues::Queue<Change> = queues::Queue::new("Failed");
+//!     pub Audit: Worker<()> = Worker::new("Audit")
+//!         .handler(consume)
+//!         .batch_size(50)
+//!         .max_retries(5)
+//!         .dead_letter_queue::<Failed>();
+//! }
+//! ```
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -47,8 +67,8 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Data, Declaration, Given, Grant, Input};
 
-use crate::binding::{Allow, binding_name_of};
-use crate::worker::{self, Answer, Env, Error, Handlers, Trigger, Worker, slot};
+use crate::binding::{Allow, binding_name_of, declared_name};
+use crate::worker::{self, Answer, Draft, Env, Error, Trigger, Worker, slot};
 
 /// What a deployed queue reports.
 #[spelter::attrs]
@@ -223,48 +243,318 @@ where
     }
 }
 
-/// What a consumer asks for: Cloudflare delivers `Q`'s batches to the
-/// Worker. It is not a client.
-struct Consume<Q>(PhantomData<fn() -> Q>);
+/// What a deployed consumer reports.
+#[spelter::attrs]
+pub struct ConsumerAttrs {
+    /// The name of the queue it consumes.
+    pub queue: String,
+    /// The Worker script it delivers to.
+    pub script: String,
+    /// Its ID on Cloudflare. `None` in local Wrangler.
+    #[serde(default)]
+    pub consumer_id: Option<String>,
+    /// The queue's ID on Cloudflare. `None` in local Wrangler.
+    #[serde(default)]
+    pub queue_id: Option<String>,
+    /// The account it is in. `None` in local Wrangler.
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
 
-impl<Q, T> Bindings<Worker> for Consume<Q>
-where
-    Q: Declare<Resource = Queue<T>> + Default + 'static,
-    T: 'static,
-{
-    type Wiring = String;
+/// What delivers a queue's messages to a Worker. A Worker with a handler
+/// for the queue declares it beside itself, as `ApiChangesConsumer` for
+/// the Worker `Api` and the queue `Changes`; it is never declared by hand.
+///
+/// A queue has at most one consumer. Two Workers that consume one queue
+/// are refused when the stack is planned, because their consumers claim
+/// the same queue. To move a queue to another Worker without a moment in
+/// which nothing consumes it, rename the Worker with `renamed_from`, or
+/// give the new Worker `.consumer_renamed_from("OldChangesConsumer")`:
+/// the consumer is then changed in place to deliver to the new script.
+#[spelter::resource("Cloudflare.Queue.Consumer", attrs = ConsumerAttrs, provider = crate::Cloudflare)]
+pub struct Consumer {
+    /// The name of the queue. Changing it replaces the consumer.
+    #[prop(required, immutable)]
+    pub queue: String,
+    /// The Worker script the queue delivers to.
+    #[prop(required)]
+    pub script: String,
+    /// The most messages in one batch, 1 through 100.
+    pub batch_size: Option<u32>,
+    /// The longest a batch waits to fill, in seconds, 0 through 60.
+    pub batch_window: Option<u32>,
+    /// How often a message is retried, 0 through 100.
+    pub max_retries: Option<u32>,
+    /// How long a retried message waits, in seconds, 0 through 86,400.
+    pub retry_delay: Option<u32>,
+    /// The most batches handled at once, 1 through 250.
+    pub max_concurrency: Option<u32>,
+    /// The name of the queue that receives messages that ran out of
+    /// retries.
+    pub dead_letter_queue: Option<String>,
+}
 
-    fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
-        let queue = cx.resolve::<Q>();
-        Ok(
-            Grant::new("Cloudflare.Queue.Consume", binding_name_of::<Q>())
-                .may("consume", &queue)
-                .allow(Input::fields([
-                    ("type", Input::from("queue_consumer".to_owned()).erase()),
-                    ("queue_name", Input::from(&queue.name).erase()),
-                    ("queue_id", Input::from(&queue.id).erase()),
-                ])),
-        )
+/// Refuse a consumer whose settings Cloudflare does not take, or that
+/// sends a queue's failed messages back to the same queue.
+#[cfg(not(spelter_function))]
+pub(crate) fn check_consumer(props: &ConsumerProps) -> spelter::Result<()> {
+    Settings {
+        batch_size: props.batch_size,
+        batch_window: props.batch_window,
+        max_retries: props.max_retries,
+        retry_delay: props.retry_delay,
+        max_concurrency: props.max_concurrency,
+        ..Settings::default()
+    }
+    .check(&props.queue)?;
+    if props.dead_letter_queue.as_ref() == Some(&props.queue) {
+        return Err(spelter::Error::invalid(format!(
+            "the queue {} is its own dead-letter queue; name another queue",
+            props.queue
+        )));
+    }
+    Ok(())
+}
+
+/// The name of a dead-letter queue, settled from where its Worker was
+/// added.
+type DeadLetter = fn(&Scope) -> spelter::Output<String>;
+
+/// How a queue's messages reach the Worker that consumes it.
+#[derive(Clone, Default)]
+pub(crate) struct Settings {
+    batch_size: Option<u32>,
+    batch_window: Option<u32>,
+    max_retries: Option<u32>,
+    retry_delay: Option<u32>,
+    max_concurrency: Option<u32>,
+    /// The dead-letter queue's name, once the program settles its type.
+    dead_letter: Option<DeadLetter>,
+    /// IDs its consumer had before.
+    former: Vec<String>,
+}
+
+/// Each setting with the range Cloudflare's API reference for queue
+/// consumers and its limits give it.
+const RANGES: [(&str, u32, u32, &str); 5] = [
+    ("batch_size", 1, 100, "messages"),
+    ("batch_window", 0, 60, "seconds"),
+    ("max_retries", 0, 100, "retries"),
+    ("retry_delay", 0, 86_400, "seconds"),
+    ("max_concurrency", 1, 250, "batches at once"),
+];
+
+impl Settings {
+    fn values(&self) -> [Option<u32>; 5] {
+        [
+            self.batch_size,
+            self.batch_window,
+            self.max_retries,
+            self.retry_delay,
+            self.max_concurrency,
+        ]
     }
 
-    async fn connect(_: String, _: &Env) -> spelter::Result<Self> {
-        Ok(Consume(PhantomData))
+    fn check(&self, queue: &str) -> spelter::Result<()> {
+        for ((name, low, high, unit), value) in RANGES.iter().zip(self.values()) {
+            if let Some(value) = value
+                && !(*low..=*high).contains(&value)
+            {
+                return Err(spelter::Error::invalid(format!(
+                    "the consumer of {queue} sets {name} to {value}; Cloudflare takes {low} through {high} {unit}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
-fn consume<Q, T>(cx: &Scope) -> spelter::Result<Given>
+/// A queue a Worker consumes: the handler's key, and how the queue is
+/// delivered.
+#[derive(Clone)]
+pub(crate) struct Consumption {
+    /// The queue's binding name, such as `CHANGES`. The Worker is told
+    /// which queue a batch is from by it.
+    pub(crate) key: String,
+    /// The queue's declared name, such as `Changes`, which names its
+    /// consumer.
+    name: &'static str,
+    /// The queue's Rust type, for messages.
+    pub(crate) queue_type: &'static str,
+    pub(crate) settings: Settings,
+    grant: fn(&Scope, &Consumption) -> spelter::Result<Given>,
+    declare: fn(&Scope, &str, &spelter::Output<String>, &Consumption),
+}
+
+impl Consumption {
+    /// What the Worker is given to consume the queue: the right to, which
+    /// the plan shows, and how the queue is delivered.
+    pub(crate) fn grant(&self, cx: &Scope) -> spelter::Result<Given> {
+        (self.grant)(cx, self)
+    }
+
+    /// Declare the consumer of the queue beside the Worker `worker`, whose
+    /// script is `script`.
+    pub(crate) fn declare(&self, cx: &Scope, worker: &str, script: &spelter::Output<String>) {
+        (self.declare)(cx, worker, script, self)
+    }
+}
+
+fn consume_grant<Q, T>(cx: &Scope, consumption: &Consumption) -> spelter::Result<Given>
 where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
     T: 'static,
 {
-    Given::of::<Worker, Consume<Q>>(cx)
+    let settings = &consumption.settings;
+    settings.check(consumption.queue_type)?;
+    let queue = cx.resolve::<Q>();
+    let mut fields = vec![
+        ("type", Input::from("queue_consumer".to_owned()).erase()),
+        ("queue_name", Input::from(&queue.name).erase()),
+        ("handler", Input::from(consumption.key.clone()).erase()),
+    ];
+    for ((name, ..), value) in RANGES.iter().zip(settings.values()) {
+        if let Some(value) = value {
+            fields.push((name, Input::from(value).erase()));
+        }
+    }
+    if let Some(dead_letter) = settings.dead_letter {
+        fields.push(("dead_letter_queue", Input::from(dead_letter(cx)).erase()));
+    }
+    Given::grant::<Worker, String>(
+        cx,
+        Grant::new("Cloudflare.Queue.Consume", consumption.key.clone())
+            .may("consume", &queue)
+            .allow(Input::fields(fields)),
+    )
+}
+
+fn declare_consumer<Q, T>(
+    cx: &Scope,
+    worker: &str,
+    script: &spelter::Output<String>,
+    consumption: &Consumption,
+) where
+    Q: Declare<Resource = Queue<T>> + Default + 'static,
+    T: 'static,
+{
+    let queue = cx.resolve::<Q>();
+    let settings = &consumption.settings;
+    let mut consumer = Consumer::new(
+        format!("{worker}{}Consumer", consumption.name),
+        &queue.name,
+        script,
+    );
+    if let Some(value) = settings.batch_size {
+        consumer = consumer.batch_size(value);
+    }
+    if let Some(value) = settings.batch_window {
+        consumer = consumer.batch_window(value);
+    }
+    if let Some(value) = settings.max_retries {
+        consumer = consumer.max_retries(value);
+    }
+    if let Some(value) = settings.retry_delay {
+        consumer = consumer.retry_delay(value);
+    }
+    if let Some(value) = settings.max_concurrency {
+        consumer = consumer.max_concurrency(value);
+    }
+    if let Some(dead_letter) = settings.dead_letter {
+        consumer = consumer.dead_letter_queue(dead_letter(cx));
+    }
+    for previous in &settings.former {
+        consumer = consumer.renamed_from(previous.clone());
+    }
+    cx.add(consumer);
+}
+
+/// How the queue of the latest queue handler is delivered. These methods
+/// exist only right after a handler that takes a [`Batch`], and set how
+/// that handler's queue reaches the Worker. Cloudflare's defaults hold for
+/// what is not set.
+impl<B, F, Q, Rest, S, T> Draft<B, F, (Q, Rest), S>
+where
+    Q: Declare<Resource = Queue<T>> + Default + 'static,
+    T: 'static,
+{
+    fn settings(&mut self) -> &mut Settings {
+        &mut self
+            .worker
+            .consumes
+            .last_mut()
+            .expect("a Worker with a queue handler consumes a queue")
+            .settings
+    }
+
+    /// The most messages in one batch, 1 through 100. Cloudflare's default
+    /// is 10.
+    pub fn batch_size(mut self, messages: u32) -> Self {
+        self.settings().batch_size = Some(messages);
+        self
+    }
+
+    /// The longest Cloudflare waits for a batch to fill before it delivers
+    /// it, in seconds, 0 through 60. Cloudflare's default is 5.
+    pub fn batch_window(mut self, seconds: u32) -> Self {
+        self.settings().batch_window = Some(seconds);
+        self
+    }
+
+    /// How often a message whose batch failed, or that the handler
+    /// retried, is delivered again, 0 through 100. Cloudflare's default is
+    /// 3. After that it goes to the [dead-letter queue](Self::dead_letter_queue),
+    /// or is dropped.
+    pub fn max_retries(mut self, retries: u32) -> Self {
+        self.settings().max_retries = Some(retries);
+        self
+    }
+
+    /// How long a retried message waits before it is delivered again, in
+    /// seconds, 0 through 86,400.
+    pub fn retry_delay(mut self, seconds: u32) -> Self {
+        self.settings().retry_delay = Some(seconds);
+        self
+    }
+
+    /// The most batches of this queue the Worker handles at once, 1
+    /// through 250. Without it, Cloudflare scales to its own limit.
+    pub fn max_concurrency(mut self, batches: u32) -> Self {
+        self.settings().max_concurrency = Some(batches);
+        self
+    }
+
+    /// Send messages that ran out of retries to the queue `D`, which
+    /// carries the same messages. Without one, they are dropped.
+    pub fn dead_letter_queue<D>(mut self) -> Self
+    where
+        D: Declare<Resource = Queue<T>> + Default + 'static,
+    {
+        self.settings().dead_letter = Some(|cx| cx.resolve::<D>().name.clone());
+        self
+    }
+
+    /// Claim the state of this queue's consumer under an ID it had before,
+    /// relative to the Worker's scope; a leading slash starts at the root
+    /// of the stack. Call it repeatedly with the most recent ID first.
+    ///
+    /// The consumer's ID is the Worker's ID, the queue's name and
+    /// `Consumer`, as in `ApiChangesConsumer`. Renaming the Worker renames
+    /// it without this. When another Worker takes over the queue, say the
+    /// consumer it had, `OldChangesConsumer`: the consumer then delivers to
+    /// this Worker from the moment it is deployed, and the queue is never
+    /// without one.
+    pub fn consumer_renamed_from(mut self, previous: impl Into<String>) -> Self {
+        self.settings().former.push(previous.into());
+        self
+    }
 }
 
 /// A batch as Cloudflare delivered it, before it is read as a queue's
 /// messages.
 #[doc(hidden)]
 pub struct Delivered {
-    queue: String,
+    pub(crate) queue: String,
     items: Vec<Item>,
 }
 
@@ -415,10 +705,10 @@ where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
     T: 'static,
 {
-    type Slot = slot::QueueBatch;
+    type Slot = slot::Queue<Q>;
     type Out = ();
 
-    fn attach<B: 'static>(handlers: &mut Handlers<B>, respond: worker::Respond<B, Self, ()>) {
+    fn attach<B: 'static>(worker: &mut Worker<B>, respond: worker::Respond<B, Self, ()>) {
         let delivered: worker::Respond<B, Delivered, ()> =
             Arc::new(responder(move |given: &B, delivered: Delivered| {
                 respond(
@@ -429,8 +719,16 @@ where
                     },
                 )
             }));
-        handlers.queue = Some(delivered);
-        handlers.add_delivery("consume", consume::<Q, T>);
+        let key = binding_name_of::<Q>();
+        worker.handlers.queues.push((key.clone(), delivered));
+        worker.consumes.push(Consumption {
+            key,
+            name: declared_name::<Q>(),
+            queue_type: std::any::type_name::<Q>(),
+            settings: Settings::default(),
+            grant: consume_grant::<Q, T>,
+            declare: declare_consumer::<Q, T>,
+        });
     }
 }
 

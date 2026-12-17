@@ -59,7 +59,31 @@ pub trait ProviderFixture: Clone + 'static {
     fn drift(&self) -> impl Future<Output = Result<()>>;
     /// Remove the managed object directly, without invoking provider code.
     fn remove(&self, revision: Revision) -> impl Future<Output = Result<()>>;
-    /// Create an object at the initial address that the stack does not own.
+    /// The declaration whose address [`create_foreign`](Self::create_foreign)
+    /// takes. The initial revision by default.
+    ///
+    /// A provider that names its objects after the instance the engine
+    /// chooses, and knows its own by that name, can be offered no foreign
+    /// object at the initial address: nothing outside can know it. Such a
+    /// fixture names the object by hand here, and the suite checks that a
+    /// declaration of that name refuses the foreign object.
+    fn foreign_target(&self) -> Self::Resource {
+        self.resource(Revision::Initial)
+    }
+    /// Whether a create of this revision whose acknowledgement was lost is
+    /// recovered without adoption. True by default.
+    ///
+    /// A provider whose objects carry no owner can recognise its own only
+    /// by a name it generated for the instance. Under a name the program
+    /// fixed by hand, it cannot tell its object from someone else's. Such
+    /// a fixture answers false for a revision with such a name, and the
+    /// suite checks that the restarted deploy is refused with a message
+    /// that names `--adopt`, and that adopting recovers it.
+    fn recovers_lost_create(&self, _revision: Revision) -> bool {
+        true
+    }
+    /// Create an object at the address of [`foreign_target`](Self::foreign_target)
+    /// that the stack does not own.
     fn create_foreign(&self) -> impl Future<Output = Result<()>>;
     /// Confirm the foreign object is unchanged and remove it.
     fn check_foreign_and_remove(&self) -> impl Future<Output = Result<()>>;
@@ -90,11 +114,20 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
                 async { Ok(()) }
             })
     };
-    let initial = app(Initial, false);
     let id = fixture.resource(Initial).id().to_owned();
+    let foreign = {
+        let f = fixture.clone();
+        Stack::new("conformance")
+            .provide(f.provider())
+            .state(state.clone())
+            .program(move |cx| {
+                cx.add(f.foreign_target());
+                async { Ok(()) }
+            })
+    };
     fixture.check(None).await?;
     fixture.create_foreign().await?;
-    let rejected = initial.plan(&options).await;
+    let rejected = foreign.plan(&options).await;
     fixture.check_foreign_and_remove().await?;
     let error = rejected
         .err()
@@ -130,7 +163,11 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
         // Simulate process restart. The only continuity is the backend and
         // the service itself, never a cached resource handle.
         let restarted = app(revision, false);
-        restarted.deploy(&options).await?;
+        if action == Action::Update || fixture.recovers_lost_create(revision) {
+            restarted.deploy(&options).await?;
+        } else {
+            recover_by_adoption(&restarted, &options).await?;
+        }
         fixture.check(Some(revision)).await?;
         public(restarted.export_state(&options).await?)?;
         review(&restarted, &options, &id, Action::Noop).await?;
@@ -187,7 +224,11 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
         state.arm();
         state.assert_interrupted(final_app.deploy(&refresh).await)?;
         // A new server identity must survive a lost create acknowledgement.
-        app(Replaced, false).deploy(&refresh).await?;
+        if fixture.recovers_lost_create(Replaced) {
+            app(Replaced, false).deploy(&refresh).await?;
+        } else {
+            recover_by_adoption(&app(Replaced, false), &refresh).await?;
+        }
         fixture.check(Some(Replaced)).await?;
         review(&final_app, &refresh, &id, Action::Noop).await?;
     } else {
@@ -207,6 +248,22 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     if !final_app.resources(&options).await?.is_empty() {
         return Err(Error::invalid("destroy left state behind"));
     }
+    Ok(())
+}
+
+/// A create whose acknowledgement was lost, under a name the provider
+/// cannot recognise as its own: the deploy is refused and names
+/// `--adopt`, and adopting recovers it.
+async fn recover_by_adoption(app: &App, options: &Options) -> Result<()> {
+    let refused = app.deploy(options).await.err().ok_or_else(|| {
+        Error::invalid("a lost create under a name fixed by hand was taken over without adoption")
+    })?;
+    if !refused.to_string().contains("--adopt") {
+        return Err(refused.context("expected the refusal to name --adopt"));
+    }
+    let mut adopt = options.clone();
+    adopt.adopt = true;
+    app.deploy(&adopt).await?;
     Ok(())
 }
 
@@ -264,6 +321,27 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
         state.arm();
         state.assert_interrupted(app(None).apply_saved(&file, digest, false).await)?;
         public(app(None).export_state(&options).await?)?;
+        if let Some(revision) = revision
+            && expected != Action::Update
+            && !fixture.recovers_lost_create(revision)
+        {
+            // The approval did not cover adoption: replaying it is refused,
+            // and an adopting deploy, reviewed anew, recovers.
+            let refused = app(None)
+                .apply_saved(&file, digest, false)
+                .await
+                .err()
+                .ok_or_else(|| {
+                    Error::invalid("an approval took over an object it cannot show it created")
+                })?;
+            if !refused.to_string().contains("--adopt") {
+                return Err(refused.context("expected the refusal to name --adopt"));
+            }
+            recover_by_adoption(&app(Some(revision)), &options).await?;
+            fixture.check(Some(revision)).await?;
+            previous = Some(revision);
+            continue;
+        }
         for retry in [false, true] {
             let host = app(None);
             let (_, receipt) = host.apply_saved(&file, digest, false).await?;

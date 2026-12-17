@@ -15,7 +15,7 @@
 //! }
 //! ```
 
-use crate::worker::{self, Answer, Error, Handlers, Respond, Trigger, slot};
+use crate::worker::{self, Answer, Error, Respond, Trigger, Worker, slot};
 
 /// One run of a schedule.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,8 +50,8 @@ impl Trigger for Tick {
     type Slot = slot::Schedule;
     type Out = ();
 
-    fn attach<B: 'static>(handlers: &mut Handlers<B>, respond: Respond<B, Self, ()>) {
-        handlers.scheduled = Some(respond);
+    fn attach<B: 'static>(worker: &mut Worker<B>, respond: Respond<B, Self, ()>) {
+        worker.handlers.scheduled = Some(respond);
     }
 }
 

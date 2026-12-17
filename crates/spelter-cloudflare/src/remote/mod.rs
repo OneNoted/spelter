@@ -1,6 +1,7 @@
 mod api;
 mod assets;
 mod build;
+mod consumer;
 mod d1;
 mod domain;
 mod logs;
@@ -32,7 +33,7 @@ pub use domain::*;
 pub(crate) use resources::{Remote, find_search_instance, find_secret};
 use website::Permit;
 pub use website::{Release, Website};
-pub(crate) use worker::script_name;
+pub(crate) use worker::{owner_tag, script_name, service_name};
 pub use zone::Zone;
 
 /// The managed target of a domain. The version can change without moving the domain.
@@ -372,7 +373,14 @@ impl Service {
                         "expected one active Worker version serving all traffic",
                     ));
                 }
-                let info: Value = api.get(&format!("{path}/versions/{id}")).await?;
+                // The script's own version endpoint is deprecated and
+                // leaves out the annotations; the Workers API keeps them.
+                let info: Value = api
+                    .get(&format!(
+                        "/accounts/{}/workers/workers/{}/versions/{id}",
+                        self.account_id, self.name
+                    ))
+                    .await?;
                 let digest = info["annotations"]["workers/message"]
                     .as_str()
                     .and_then(|message| message.strip_prefix("spelter:"))
