@@ -223,6 +223,19 @@ impl Kubernetes {
         let api = Api::<CustomResourceDefinition>::all(self.session().await?.client.clone());
         Ok(api.get_opt(name).await?.is_some())
     }
+    /// The architecture of each node, as kubelet reports it.
+    pub(crate) async fn node_architectures(&self) -> Result<Vec<String>> {
+        let api =
+            Api::<k8s_openapi::api::core::v1::Node>::all(self.session().await?.client.clone());
+        Ok(api
+            .list(&Default::default())
+            .await
+            .context("listing the cluster's nodes to choose the image architecture")?
+            .into_iter()
+            .filter_map(|node| Some(node.status?.node_info?.architecture))
+            .collect())
+    }
+
     pub(crate) async fn namespace_exists(&self, name: &str) -> Result<bool> {
         let api =
             Api::<k8s_openapi::api::core::v1::Namespace>::all(self.session().await?.client.clone());

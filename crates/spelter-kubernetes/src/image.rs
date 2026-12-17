@@ -121,7 +121,8 @@ pub struct RustImage {
     package: Option<String>,
     repository: Option<String>,
     release: bool,
-    architecture: String,
+    /// None selects the architecture that the cluster's nodes run.
+    architecture: Option<String>,
     features: Vec<String>,
     defaults: bool,
     linker: Option<String>,
@@ -130,19 +131,65 @@ pub struct RustImage {
 #[derive(PartialEq, Eq)]
 struct ImageBuild {
     image: RustImage,
-    target: &'static str,
-    architecture: &'static str,
     repository: String,
     local: bool,
+    dev: bool,
 }
 
 impl spelter::Computation for ImageBuild {
     type Output = Built;
 
     async fn run(&self) -> Result<Built> {
+        // A dev session runs kind on this machine. Otherwise ask the cluster
+        // that the default client selects. Delivery checks the nodes again.
+        let nodes = match &self.image.architecture {
+            None if !self.dev => match Kubernetes::default().selected() {
+                Ok(_) => Kubernetes::default().node_architectures().await?,
+                Err(_) => vec![],
+            },
+            _ => vec![],
+        };
+        let (target, architecture) = choose_architecture(
+            self.image.architecture.as_deref(),
+            &nodes,
+            std::env::consts::ARCH,
+        )?;
         self.image
-            .compile(self.target, self.architecture, &self.repository, self.local)
+            .compile(target, architecture, &self.repository, self.local)
             .await
+    }
+}
+
+/// The Rust target and OCI architecture of an image: the one requested,
+/// otherwise the one that every node runs, otherwise this machine's. A
+/// cluster whose nodes differ needs an explicit choice.
+fn choose_architecture(
+    requested: Option<&str>,
+    nodes: &[String],
+    host: &str,
+) -> Result<(&'static str, &'static str)> {
+    let supported = |arch: &str| match arch {
+        "x86_64" | "amd64" => Ok(("x86_64-unknown-linux-musl", "amd64")),
+        "aarch64" | "arm64" => Ok(("aarch64-unknown-linux-musl", "arm64")),
+        arch => bail!("unsupported Kubernetes container architecture {arch}"),
+    };
+    if let Some(requested) = requested {
+        return supported(requested);
+    }
+    let mut kinds = nodes.iter().map(String::as_str).collect::<Vec<_>>();
+    kinds.sort_unstable();
+    kinds.dedup();
+    match kinds.as_slice() {
+        [] => supported(host),
+        [only] => supported(only).map_err(|_| {
+            Error::invalid(format!(
+                "the cluster's nodes run {only}, which RustImage cannot build for"
+            ))
+        }),
+        several => bail!(
+            "the cluster's nodes run {}. Choose one with RustImage::architecture and schedule the pods on matching nodes",
+            several.join(" and ")
+        ),
     }
 }
 
@@ -150,6 +197,7 @@ impl spelter::Computation for ImageBuild {
 pub(crate) struct Built {
     pub reference: String,
     executable: Artifact,
+    architecture: String,
     processes: Vec<Descriptor>,
 }
 
@@ -218,7 +266,7 @@ impl RustImage {
             package: None,
             repository: None,
             release: false,
-            architecture: std::env::consts::ARCH.into(),
+            architecture: None,
             features: vec![],
             defaults: true,
             linker: None,
@@ -237,8 +285,10 @@ impl RustImage {
         self.release = true;
         self
     }
+    /// Build for amd64 or arm64 instead of the architecture that every
+    /// node of the cluster runs.
     pub fn architecture(mut self, arch: impl Into<String>) -> Self {
-        self.architecture = arch.into();
+        self.architecture = Some(arch.into());
         self
     }
     /// Select a linker for the Linux target. For pure Rust musl
@@ -261,11 +311,10 @@ impl RustImage {
     /// A development session always selects local delivery.
     #[track_caller]
     pub fn build(self, cx: &Scope) -> Result<Image> {
-        let (target, architecture) = match self.architecture.as_str() {
-            "x86_64" | "amd64" => ("x86_64-unknown-linux-musl", "amd64"),
-            "aarch64" | "arm64" => ("aarch64-unknown-linux-musl", "arm64"),
-            arch => bail!("unsupported Kubernetes container architecture {arch}"),
-        };
+        if let Some(requested) = &self.architecture {
+            choose_architecture(Some(requested), &[], std::env::consts::ARCH)?;
+        }
+        let dev = matches!(cx.phase(), Phase::Dev);
         let registry = if matches!(cx.phase(), Phase::Dev) {
             None
         } else {
@@ -280,10 +329,9 @@ impl RustImage {
         let id = format!("{}-image", self.binary);
         let built = Output::shared(ImageBuild {
             image: self,
-            target,
-            architecture,
             repository: repo.clone(),
             local,
+            dev,
         });
         let digest = built.map(|image| image.reference);
         let delivered = cx.add(
@@ -291,7 +339,7 @@ impl RustImage {
                 id,
                 &digest,
                 built.map(|image| image.executable),
-                architecture,
+                built.map(|image| image.architecture),
             )
             .kind(local)
             // Content-addressed layers are shared by stacks. Record retention
@@ -392,6 +440,7 @@ impl RustImage {
         Ok(Built {
             reference,
             executable: artifact,
+            architecture: architecture.to_owned(),
             processes,
         })
     }
@@ -566,6 +615,15 @@ impl Provider<Delivery> for Kubernetes {
         if props.kind {
             self.kind_cluster().await?;
         }
+        let nodes = self.node_architectures().await?;
+        if !nodes.is_empty() && !nodes.contains(&props.architecture) {
+            bail!(
+                "{} is built for {}, which no node of the cluster runs ({}). Choose the architecture with RustImage::architecture",
+                props.reference,
+                props.architecture,
+                nodes.join(", ")
+            );
+        }
         props.archive()?;
         Ok(req.forecast().know(|out| &out.reference, &props.reference))
     }
@@ -622,6 +680,40 @@ impl Provider<Delivery> for Kubernetes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_follows_the_nodes_unless_they_disagree() {
+        let nodes = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let arm = ("aarch64-unknown-linux-musl", "arm64");
+        let x86 = ("x86_64-unknown-linux-musl", "amd64");
+        // An x86 laptop deploying to an arm64 cluster builds for arm64.
+        assert_eq!(
+            choose_architecture(None, &nodes(&["arm64"; 3]), "x86_64").unwrap(),
+            arm
+        );
+        assert_eq!(
+            choose_architecture(None, &nodes(&["amd64"]), "aarch64").unwrap(),
+            x86
+        );
+        // Without a cluster to ask, as in a dev session, build for this machine.
+        assert_eq!(choose_architecture(None, &[], "aarch64").unwrap(), arm);
+        // An explicit choice wins, also on a cluster whose nodes differ.
+        let mixed = nodes(&["amd64", "arm64", "amd64"]);
+        assert_eq!(
+            choose_architecture(Some("arm64"), &mixed, "x86_64").unwrap(),
+            arm
+        );
+        let error = choose_architecture(None, &mixed, "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("amd64 and arm64") && error.contains("RustImage::architecture"),
+            "{error}"
+        );
+        let error = choose_architecture(None, &nodes(&["s390x"]), "x86_64").unwrap_err();
+        assert!(error.to_string().contains("s390x"), "{error}");
+        assert!(choose_architecture(Some("riscv64"), &[], "x86_64").is_err());
+    }
     #[test]
     fn deterministic_and_bound_to_binary_and_platform() {
         let a = pack(b"binary", "test/a", "amd64", true).unwrap();
