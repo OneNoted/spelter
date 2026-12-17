@@ -1,4 +1,4 @@
-import Protocol
+import Recovery
 #print axioms Spelter.wellFormed
 #print axioms Spelter.noOrphan
 #print axioms Spelter.releaseOnly
@@ -6,3 +6,8 @@ import Protocol
 #print axioms Spelter.retainedSurvives
 #print axioms Spelter.retiredExit
 #print axioms Spelter.protectedCurrent
+#print axioms Spelter.acceptedPath
+#print axioms Spelter.recoveryConverges
+#print axioms Spelter.availability
+#print axioms Spelter.editedRetries
+#print axioms Spelter.initialSound

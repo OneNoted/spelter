@@ -20,6 +20,7 @@ structure Old where
 
 structure Saved where
   id : Nat
+  revision : Nat -- index of the last confirmed or attempted inputs
   status : Status
   current : Target
   old : List Old
@@ -119,7 +120,7 @@ def allows (w : World) : Event → Prop
   | .save next =>
     ((∃ s, next = some s ∧ reserve w.cloud s ∧
         (∀ x ∈ names w.row, x ∈ names next) ∧
-        (∀ x, protects w.row x → s.current = x ∧ s.status ≠ .delete ∧
+        (∀ prev ∈ w.row, prev.protect = true → s.current = prev.current ∧ s.status ≠ .delete ∧
           (s.protect = true ∨ s.status = .live))) ∨
      (∃ x, w.deleted = some x ∧ remove w.row x next))
   | .apply x => writing w.row x
@@ -402,7 +403,8 @@ private theorem protectedStep {w e x} (ok : allows w e) (p : protects w.row x)
   | save =>
     refine ⟨?_, by simp [discharge]⟩
     rcases ok with ⟨s,rfl,_,_,guard⟩ | ⟨_,_,rm⟩
-    · obtain ⟨m,_,keep⟩ := guard x p
+    · obtain ⟨b,eq,t,rfl⟩ := p
+      obtain ⟨m,_,keep⟩ := guard b eq t
       refine ⟨s,rfl,?_,m⟩
       rcases keep with keep | live
       · exact keep
@@ -423,5 +425,25 @@ theorem protectedCurrent {w v es x} (ok : Path w es v) (p : protects w.row x)
     obtain ⟨last,all⟩ := ih q (fun e h => no e (.tail _ h))
     exact ⟨last,by simp [ne]; exact all⟩
   | crash _ ih => exact ih p no
+
+-- The native trace checker runs the same predicate the induction uses.
+instance (r x n) : Decidable (remove r x n) := by unfold remove; infer_instance
+instance (r x b) : Decidable (cleanup r x b) := by unfold cleanup; infer_instance
+instance (r) : Decidable (exclusive r) := by unfold exclusive; infer_instance
+instance (r) : Decidable (layout r) := by unfold layout; infer_instance
+instance (c s) : Decidable (reserve c s) := by unfold reserve; infer_instance
+instance (r x) : Decidable (writing r x) := by unfold writing; infer_instance
+instance (w e) : Decidable (allows w e) := by cases e <;> unfold allows <;> infer_instance
+
+def accepted (w : World) : List Event → Bool
+  | [] => true
+  | e :: es => decide (allows w e) && accepted (perform w e) es
+
+theorem acceptedPath {w es} (ok : accepted w es = true) : Path w es (run w es) := by
+  induction es generalizing w with
+  | nil => exact .nil _
+  | cons e es ih =>
+    simp only [accepted, Bool.and_eq_true, decide_eq_true_eq] at ok
+    exact .more ok.1 (ih ok.2)
 
 end Spelter
