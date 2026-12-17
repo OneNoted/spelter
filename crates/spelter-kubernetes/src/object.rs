@@ -15,19 +15,15 @@ use spelter::{
 };
 use tokio::time::{Instant, sleep};
 
-use crate::Kubernetes;
-use k8s_openapi::api::apps::v1::ReplicaSet;
+use crate::{
+    Kubernetes,
+    rollout::{Restarts, deployment, rolling_deployment},
+};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
 
 pub(crate) const OWNER: &str = "spelter.run/owner";
 /// The versions of the Secrets that a long-running pod template reads.
 pub(crate) const SECRETS: &str = "spelter.run/secrets";
-fn deployment(manifest: &Manifest) -> bool {
-    manifest.group_version().0 == "apps" && manifest.kind() == "Deployment"
-}
-
-fn rolling_deployment(manifest: &Manifest) -> bool {
-    deployment(manifest) && manifest.as_json()["spec"]["strategy"]["type"] != "Recreate"
-}
 
 /// Secrets read by a pod template whose containers keep running. Kubelet
 /// resolves a Secret only when a container starts. A Job's new pods
@@ -396,6 +392,19 @@ fn recreatable(manifest: &Manifest, live: &Value, cause: &StatusCause) -> bool {
     }
 }
 
+/// Create `desired` as a dry run. Nothing is stored.
+async fn try_create(
+    api: &Api<DynamicObject>,
+    owner: &str,
+    desired: Value,
+) -> Result<kube::Result<DynamicObject>> {
+    let params = PostParams {
+        dry_run: true,
+        field_manager: Some(format!("spelter-{owner}")),
+    };
+    Ok(api.create(&params, &serde_json::from_value(desired)?).await)
+}
+
 /// An update that Kubernetes refuses. If it would accept the same object
 /// new, the refusal is about changing it in place.
 async fn refused(
@@ -403,28 +412,20 @@ async fn refused(
     manifest: &Manifest,
     owner: &str,
     status: &Status,
-) -> Error {
-    let params = PostParams {
-        dry_run: true,
-        field_manager: Some(format!("spelter-{owner}")),
-    };
-    let created = match serde_json::from_value(manifest.desired(owner)) {
-        Ok(object) => api.create(&params, &object).await,
-        Err(error) => return error.into(),
-    };
-    match created {
+) -> Result<Error> {
+    match try_create(api, owner, manifest.desired(owner)).await? {
         // Validation and admission run before the name is checked.
         Err(kube::Error::Api(new)) if new.code == 409 => {}
-        Err(error) => return classify(error),
+        Err(error) => return Ok(classify(error)),
         Ok(_) => {}
     }
-    in_place(
+    Ok(in_place(
         manifest,
         status,
         "Kubernetes takes that only in a new object, and Spelter recreates one only where \
          nothing it holds is lost. Declare a new object beside it, or delete it yourself if \
          what it holds can go, and deploy again",
-    )
+    ))
 }
 
 // Describe a refusal by object, field and kind of problem only. The API
@@ -435,22 +436,13 @@ async fn refused(
 // validation (422) states rules worth quoting.
 fn describe(status: &Status) -> String {
     let details = status.details.as_ref();
-    let subject = details
-        .map(|d| [d.kind.as_str(), d.name.as_str()])
-        .into_iter()
-        .flatten()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let subject = match details {
+        Some(d) if !d.name.is_empty() => format!("{} {}", d.kind, d.name),
+        _ => "the request".into(),
+    };
     let mut text = format!(
-        "Kubernetes refused {} ({} {})",
-        if subject.is_empty() {
-            "the request"
-        } else {
-            &subject
-        },
-        status.code,
-        status.reason
+        "Kubernetes refused {subject} ({} {})",
+        status.code, status.reason
     );
     for (i, cause) in details.iter().flat_map(|d| &d.causes).enumerate() {
         let problem = match cause.reason.as_str() {
@@ -479,7 +471,7 @@ fn describe(status: &Status) -> String {
     text
 }
 
-fn classify(error: kube::Error) -> Error {
+pub(crate) fn classify(error: kube::Error) -> Error {
     let kube::Error::Api(status) = &error else {
         return error.into();
     };
@@ -671,20 +663,13 @@ async fn submit(
         }
         // Never take a field from another manager. The resourceVersion
         // turns a race between our ownership check and the PATCH into 409.
-        desired["metadata"]["resourceVersion"] = json!(
-            current
-                .metadata
-                .resource_version
-                .as_ref()
-                .ok_or_else(|| Error::invalid("missing resourceVersion"))?
-        );
-        desired["metadata"]["uid"] = json!(
-            current
-                .metadata
-                .uid
-                .as_ref()
-                .ok_or_else(|| Error::invalid("missing UID"))?
-        );
+        let (Some(version), Some(uid)) =
+            (&current.metadata.resource_version, &current.metadata.uid)
+        else {
+            bail!("{} has no resourceVersion or UID", manifest.key());
+        };
+        desired["metadata"]["resourceVersion"] = json!(version);
+        desired["metadata"]["uid"] = json!(uid);
         let mut params = PatchParams::apply(&manager).validation_strict();
         params.dry_run = dry_run;
         match api
@@ -718,7 +703,7 @@ async fn submit(
 
 /// Validate a replacement while an earlier generation still holds the name.
 /// A server-generated name lets the API server and admission check the whole
-/// object as a create. Nothing is stored.
+/// object as a create, and returns it for the admission check.
 async fn validate_fresh(api: &Api<DynamicObject>, manifest: &Manifest, owner: &str) -> Result<()> {
     let mut desired = manifest.desired(owner);
     let metadata = desired["metadata"].as_object_mut().unwrap();
@@ -727,14 +712,7 @@ async fn validate_fresh(api: &Api<DynamicObject>, manifest: &Manifest, owner: &s
         "generateName".into(),
         json!(format!("{}-", manifest.name())),
     );
-    let params = PostParams {
-        dry_run: true,
-        field_manager: Some(format!("spelter-{owner}")),
-    };
-    let object = api
-        .create(&params, &serde_json::from_value(desired)?)
-        .await
-        .map_err(classify)?;
+    let object = try_create(api, owner, desired).await?.map_err(classify)?;
     check_admission(manifest, &serde_json::to_value(&object)?)
 }
 
@@ -762,8 +740,7 @@ async fn finish_create(
             .managed_fields
             .as_deref()
             .unwrap_or_default();
-        let ours = |entry: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry,
-                    operation: &str| {
+        let ours = |entry: &ManagedFieldsEntry, operation: &str| {
             entry.manager.as_ref() == Some(&manager)
                 && entry.operation.as_deref() == Some(operation)
         };
@@ -878,126 +855,18 @@ async fn delete_revision(
     )))
 }
 
-/// Restart counts of a Deployment's current containers, by pod UID and
-/// container name, taken before a write. Only later restarts count, and
-/// a new revision's pods start from zero.
-type Restarts = BTreeMap<(String, String), i32>;
-
 impl Kubernetes {
-    /// Whether the workload's own Service still routes to these pods. On
-    /// removal Spelter deletes the Service first, so a Service that still
-    /// selects them means the Deployment is being replaced.
-    async fn serving(&self, manifest: &Manifest) -> Result<bool> {
-        let Some(namespace) = manifest.namespace() else {
-            return Ok(false);
-        };
-        let api = Api::<k8s_openapi::api::core::v1::Service>::namespaced(
-            self.session().await?.client.clone(),
-            namespace,
-        );
-        let Some(service) = api.get_opt(manifest.name()).await.map_err(classify)? else {
-            return Ok(false);
-        };
-        let labels = &manifest.as_json()["spec"]["template"]["metadata"]["labels"];
-        let selector = service
-            .spec
-            .and_then(|spec| spec.selector)
-            .unwrap_or_default();
-        Ok(!selector.is_empty() && selector.iter().all(|(key, value)| labels[key] == **value))
-    }
-
-    // A Deployment's selector is fixed, so changing it replaces the
-    // Deployment, deleting the old one first. The old pods then:
-    //
-    //   old        new        new ready            new never ready
-    //   rolling*   rolling    serve until then     keep serving, deploy fails
-    //   rolling*   recreate   stop before it starts; nothing serves if it fails
-    //   rolling    any        stop with the old Deployment, before the new starts
-    //   recreate   any        stop with the old Deployment, before the new starts
-    //
-    // * while the old Deployment's own Service still selects its pods. It is
-    // then deleted without its ReplicaSets, which keep running without a
-    // controller (`left_behind`). Every apply of a Deployment of that name
-    // releases them, whatever its strategy, so a deploy stopped at any point
-    // converges on the next. Deleting it, for example on removal after its
-    // Service has gone, releases them too. A new Deployment that leaves its
-    // count to kubectl or an autoscaler starts with as many pods as they ran.
-
-    /// The ReplicaSets that a deleted Deployment of this name left running:
-    /// no controller, the owner annotation that the Deployment controller
-    /// copied from Spelter's Deployment, and the name it gives them.
-    async fn left_behind(&self, manifest: &Manifest) -> Result<(Api<ReplicaSet>, Vec<ReplicaSet>)> {
-        let namespace = manifest.namespace().unwrap_or("default");
-        let api = Api::<ReplicaSet>::namespaced(self.session().await?.client.clone(), namespace);
-        let name = manifest.name();
-        let sets = api.list(&Default::default()).await.map_err(classify)?;
-        let sets = sets
-            .items
-            .into_iter()
-            .filter(|set| {
-                let meta = &set.metadata;
-                let hash = meta
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get("pod-template-hash"));
-                crate::logs::controller(meta).is_none()
-                    && meta
-                        .annotations
-                        .as_ref()
-                        .is_some_and(|a| a.contains_key(OWNER))
-                    && hash.is_some_and(|hash| {
-                        let kept = name.len().min(252 - hash.len());
-                        meta.name.as_deref() == Some(&format!("{}-{hash}", &name[..kept]))
-                    })
-            })
-            .collect();
-        Ok((api, sets))
-    }
-
-    /// Delete these ReplicaSets and their pods, and with `wait`, wait until
-    /// the pods have stopped.
-    async fn release(
+    /// Poll `done` until it holds, for at most the provider's timeout.
+    pub(crate) async fn until<F: Future<Output = Result<bool>>>(
         &self,
+        what: &str,
         manifest: &Manifest,
-        (api, sets): &(Api<ReplicaSet>, Vec<ReplicaSet>),
-        wait: bool,
+        mut done: impl FnMut() -> F,
     ) -> Result<()> {
-        let uids = sets
-            .iter()
-            .filter_map(|set| set.metadata.uid.clone())
-            .collect::<Vec<_>>();
-        for (set, uid) in sets.iter().zip(&uids) {
-            let params = DeleteParams {
-                preconditions: Some(Preconditions {
-                    uid: Some(uid.clone()),
-                    resource_version: None,
-                }),
-                ..DeleteParams::foreground()
-            };
-            match api.delete(&set.name_any(), &params).await {
-                Err(kube::Error::Api(status)) if status.code == 404 => {}
-                result => {
-                    result.map_err(classify)?;
-                }
-            }
-        }
         let start = Instant::now();
-        while wait
-            && api
-                .list_metadata(&Default::default())
-                .await
-                .map_err(classify)?
-                .items
-                .iter()
-                .any(|set| {
-                    set.metadata
-                        .uid
-                        .as_ref()
-                        .is_some_and(|uid| uids.contains(uid))
-                })
-        {
+        while !done().await? {
             if start.elapsed() >= self.timeout {
-                bail!("the old pods of {} are still stopping", manifest.key());
+                bail!("{}: timed out waiting for {what}", manifest.key());
             }
             sleep(Duration::from_millis(300)).await;
         }
@@ -1029,171 +898,6 @@ impl Kubernetes {
             versions.insert(name, version);
         }
         Ok(Some(crate::sha(&serde_json::to_vec(&versions)?)))
-    }
-
-    /// The pods of a Deployment's current revision that are not being removed.
-    async fn revision_pods(
-        &self,
-        manifest: &Manifest,
-        deployment: &DynamicObject,
-    ) -> Result<
-        Option<(
-            Api<k8s_openapi::api::core::v1::Pod>,
-            Vec<k8s_openapi::api::core::v1::Pod>,
-        )>,
-    > {
-        use k8s_openapi::api::{apps::v1::ReplicaSet, core::v1::Pod};
-        use kube::api::ListParams;
-        const REVISION: &str = "deployment.kubernetes.io/revision";
-        let (Some(namespace), Some(revision), Some(uid)) = (
-            manifest.namespace(),
-            deployment.annotations().get(REVISION),
-            &deployment.metadata.uid,
-        ) else {
-            return Ok(None);
-        };
-        let Some(labels) = deployment.data["spec"]["selector"]["matchLabels"].as_object() else {
-            return Ok(None);
-        };
-        let selector = labels
-            .iter()
-            .filter_map(|(key, value)| Some(format!("{key}={}", value.as_str()?)))
-            .collect::<Vec<_>>()
-            .join(",");
-        let controlled = |meta: &kube::core::ObjectMeta, owner: &str| {
-            meta.owner_references
-                .iter()
-                .flatten()
-                .any(|r| r.controller == Some(true) && r.uid == owner)
-        };
-        let client = self.session().await?.client.clone();
-        let list = ListParams::default().labels(&selector);
-        let sets = Api::<ReplicaSet>::namespaced(client.clone(), namespace)
-            .list_metadata(&list)
-            .await
-            .map_err(classify)?;
-        let Some(current) = sets
-            .items
-            .iter()
-            .find(|set| {
-                controlled(&set.metadata, uid)
-                    && set
-                        .metadata
-                        .annotations
-                        .as_ref()
-                        .and_then(|a| a.get(REVISION))
-                        == Some(revision)
-            })
-            .and_then(|set| set.metadata.uid.clone())
-        else {
-            return Ok(None);
-        };
-        let api = Api::<Pod>::namespaced(client, namespace);
-        let pods = api
-            .list(&list)
-            .await
-            .map_err(classify)?
-            .items
-            .into_iter()
-            // A pod being removed, for example by a scale-down, stops on purpose.
-            .filter(|pod| {
-                controlled(&pod.metadata, &current) && pod.metadata.deletion_timestamp.is_none()
-            })
-            .collect();
-        Ok(Some((api, pods)))
-    }
-
-    /// Restart counts before a write to this Deployment.
-    async fn restarts(
-        &self,
-        manifest: &Manifest,
-        current: Option<&DynamicObject>,
-    ) -> Result<Restarts> {
-        let mut counts = Restarts::new();
-        let Some(current) = current else {
-            return Ok(counts);
-        };
-        for pod in self
-            .revision_pods(manifest, current)
-            .await?
-            .map(|(_, pods)| pods)
-            .unwrap_or_default()
-        {
-            let uid = pod.metadata.uid.unwrap_or_default();
-            for status in pod
-                .status
-                .and_then(|s| s.container_statuses)
-                .into_iter()
-                .flatten()
-            {
-                counts.insert((uid.clone(), status.name), status.restart_count);
-            }
-        }
-        Ok(counts)
-    }
-
-    /// A container that exits during a rollout does not become healthy by
-    /// waiting for the progress deadline. Report its exit and last output.
-    async fn check_containers(
-        &self,
-        manifest: &Manifest,
-        deployment: &DynamicObject,
-        baseline: &Restarts,
-    ) -> Result<()> {
-        use kube::api::LogParams;
-        let Some((pods, current)) = self.revision_pods(manifest, deployment).await? else {
-            return Ok(());
-        };
-        for pod in current {
-            let (Some(name), Some(pod_uid)) = (&pod.metadata.name, &pod.metadata.uid) else {
-                continue;
-            };
-            let statuses = pod.status.and_then(|s| s.container_statuses);
-            for status in statuses.into_iter().flatten() {
-                let key = (pod_uid.clone(), status.name.clone());
-                let before = baseline.get(&key).copied().unwrap_or(0);
-                let now = status.state.as_ref().and_then(|s| s.terminated.as_ref());
-                let last = status
-                    .last_state
-                    .as_ref()
-                    .and_then(|s| s.terminated.as_ref());
-                let exited = match (now, last) {
-                    (Some(now), _) if now.exit_code != 0 => now,
-                    (_, Some(last)) if status.restart_count > before => last,
-                    _ => continue,
-                };
-                // After a restart, the failed run's output is the previous log.
-                let params = LogParams {
-                    container: Some(status.name.clone()),
-                    previous: now.is_none(),
-                    tail_lines: Some(10),
-                    limit_bytes: Some(4096),
-                    ..Default::default()
-                };
-                let output = pods.logs(name, &params).await.unwrap_or_default();
-                let output = output
-                    .lines()
-                    .map(|line| format!("\n  | {line}"))
-                    .collect::<String>();
-                bail!(
-                    "{}: container {} in pod {name} stopped with exit code {}{} during the rollout. Last log lines:{}",
-                    manifest.key(),
-                    status.name,
-                    exited.exit_code,
-                    exited
-                        .reason
-                        .as_deref()
-                        .map(|r| format!(" ({r})"))
-                        .unwrap_or_default(),
-                    if output.is_empty() {
-                        " none".into()
-                    } else {
-                        output
-                    },
-                );
-            }
-        }
-        Ok(())
     }
 
     async fn wait_ready(
@@ -1336,11 +1040,11 @@ impl Provider<Object> for Kubernetes {
             .await?;
             if let Err(status) = submitted {
                 let live = serde_json::to_value(&current)?;
-                let causes = status.details.iter().flat_map(|d| &d.causes);
+                let causes: Vec<_> = status.details.iter().flat_map(|d| &d.causes).collect();
                 if req.prior.is_some()
-                    && causes.clone().next().is_some()
+                    && !causes.is_empty()
                     && causes
-                        .into_iter()
+                        .iter()
                         .all(|cause| recreatable(manifest, &live, cause))
                 {
                     // The plan's changed props name the fields. The same name
@@ -1349,7 +1053,7 @@ impl Provider<Object> for Kubernetes {
                         Forecast::<Object>::replace_delete_first().know(|out| &out.name, &name)
                     );
                 }
-                return Err(refused(&api, manifest, req.identity.instance, &status).await);
+                return Err(refused(&api, manifest, req.identity.instance, &status).await?);
             }
         }
         Ok(req.forecast().know(|out| &out.name, &name))
@@ -1392,32 +1096,20 @@ impl Provider<Object> for Kubernetes {
         // Re-run admission against the exact object version about to change.
         let secrets = self.secret_versions(manifest).await?;
         let secrets = secrets.as_deref();
-        submit(
-            &api,
-            manifest,
-            req.identity.instance,
-            current.as_ref(),
-            true,
-            secrets,
-        )
-        .await?
-        .map_err(|status| in_place(manifest, &status, "Plan again"))?;
+        let write = async |dry_run| {
+            let owner = req.identity.instance;
+            submit(&api, manifest, owner, current.as_ref(), dry_run, secrets)
+                .await?
+                .map_err(|status| in_place(manifest, &status, "Plan again"))
+        };
+        write(true).await?;
         if let Some(left) = &left
             && !rolling
         {
             // recreate(): the old pods stop before the new ones start.
             self.release(manifest, left, true).await?;
         }
-        let mut object = submit(
-            &api,
-            manifest,
-            req.identity.instance,
-            current.as_ref(),
-            false,
-            secrets,
-        )
-        .await?
-        .map_err(|status| in_place(manifest, &status, "Plan again"))?;
+        let mut object = write(false).await?;
         let count = left.iter().flat_map(|(_, sets)| sets);
         let count: i32 = count.filter_map(|set| set.spec.as_ref()?.replicas).sum();
         if current.is_none() && count > 1 && manifest.as_json()["spec"]["replicas"].is_null() {
@@ -1472,16 +1164,12 @@ impl Provider<Object> for Kubernetes {
             if object.metadata.deletion_timestamp.is_none() {
                 delete_revision(&api, &object, handover).await?;
             }
-            let start = Instant::now();
-            while let Some(remaining) = api.get_opt(manifest.name()).await.map_err(classify)? {
-                if remaining.metadata.uid != object.metadata.uid {
-                    break;
-                }
-                if start.elapsed() >= self.timeout {
-                    bail!("{} is still terminating. Check finalizers", manifest.key());
-                }
-                sleep(Duration::from_millis(300)).await;
-            }
+            let (api, uid) = (&api, &object.metadata.uid);
+            self.until("its deletion. Check finalizers", manifest, || async move {
+                let remaining = api.get_opt(manifest.name()).await.map_err(classify)?;
+                Ok(remaining.is_none_or(|left| left.metadata.uid != *uid))
+            })
+            .await?;
         }
         if deployment(manifest) && !handover {
             // Including what an earlier, failed replacement left serving.
@@ -1565,104 +1253,73 @@ mod admission {
     }
 
     #[test]
-    fn rejected_objects_are_described_by_field_without_values() -> Result<()> {
-        let status = |code: u16, reason: &str, field: &str, message: &str| {
-            serde_json::from_value::<kube::core::Status>(json!({
-                "code":code,"reason":"Invalid","message":format!("Job.batch \"once\" is invalid: {message}"),
-                "details":{"name":"once","group":"batch","kind":"Job",
-                    "causes":[{"reason":reason,"field":field,"message":message}]}
-            }))
-        };
-        let template = status(
-            422,
-            "FieldValueInvalid",
-            "spec.template",
-            r#"Invalid value: {"Env":[{"Name":"TOKEN","Value":"plain-env-value"}]}: field is immutable"#,
-        )?;
-        let pod = status(
-            422,
-            "FieldValueForbidden",
-            "spec",
-            "Forbidden: pod updates may not change fields other than `spec.containers[*].image`\n-  \"plain-env-value\"",
-        )?;
-        let port = status(
-            422,
-            "FieldValueInvalid",
-            "spec.template.spec.containers[0].ports[0].containerPort",
-            "Invalid value: 70000: must be between 1 and 65535, inclusive",
-        )?;
-        for (status, expected) in [
-            (template, "spec.template: invalid value"),
+    fn refusals_are_described_by_field_without_values() -> Result<()> {
+        // A webhook's message, or the API server's, that repeats what was sent.
+        let echo = "TOKEN=plain-env-value 70000";
+        let cases = [
             (
-                pod,
-                "spec: Forbidden: pod updates may not change fields other than",
+                "422 Invalid",
+                "FieldValueInvalid",
+                "spec.template",
+                "Job once (422 Invalid): spec.template: invalid value",
             ),
-            (port, "containerPort: invalid value"),
-        ] {
+            (
+                "422 Invalid",
+                "FieldValueInvalid",
+                "spec.template.spec.containers[0].ports[0].containerPort",
+                "containerPort: invalid value",
+            ),
+            // The API server's own rules are quoted, but not past their first line.
+            (
+                "422 Invalid",
+                "FieldValueForbidden",
+                "spec",
+                "spec: Forbidden: pod updates may not change fields",
+            ),
+            (
+                "400 BadRequest",
+                "FieldValueInvalid",
+                "spec.template",
+                "Job once (400 BadRequest): spec.template: invalid value",
+            ),
+            (
+                "403 Forbidden",
+                "FieldValueForbidden",
+                "spec",
+                "Job once (403 Forbidden): spec: forbidden. Check what",
+            ),
+            (
+                "409 Conflict",
+                "",
+                "",
+                "Job once (409 Conflict). Spelter does not force",
+            ),
+        ];
+        for (refusal, reason, field, expected) in cases {
+            let (code, refusal) = refusal.split_once(' ').unwrap();
+            let message = if code == "422" {
+                format!("Forbidden: pod updates may not change fields other than `image`\n{echo}")
+            } else {
+                format!("admission webhook denied the request: {echo}")
+            };
+            let causes = match field {
+                "" => json!([]),
+                _ => json!([{"reason":reason,"field":field,"message":message}]),
+            };
+            let status = serde_json::from_value::<Status>(json!({
+                "code":code.parse::<u16>()?,"reason":refusal,"message":message,
+                "details":{"name":"once","group":"batch","kind":"Job","causes":causes}
+            }))?;
             let text = classify(kube::Error::Api(Box::new(status))).to_string();
-            assert!(
-                text.contains("Job once (422 Invalid)") && text.contains(expected),
-                "{text}"
-            );
+            assert!(text.contains(expected), "{text}");
             assert!(
                 !text.contains("plain-env") && !text.contains("70000"),
                 "{text}"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn other_refusals_never_echo_the_api_message() -> Result<()> {
-        let refusal = |code: u16, reason: &str, message: &str, details: Value| {
-            serde_json::from_value::<Status>(json!({
-                "code":code,"reason":reason,"message":message,"details":details
-            }))
-        };
-        let job = json!({"name":"once","group":"batch","kind":"jobs"});
-        for (status, expected) in [
-            (
-                refusal(
-                    400,
-                    "BadRequest",
-                    "admission webhook \"policy.example\" denied the request: TOKEN=plain-env-value is not allowed",
-                    json!(null),
-                )?,
-                "Kubernetes refused the request (400 BadRequest)",
-            ),
-            (
-                refusal(
-                    403,
-                    "Forbidden",
-                    "admission webhook \"policy.example\" denied the request: image plain-env-value",
-                    job.clone(),
-                )?,
-                "Kubernetes refused jobs once (403 Forbidden)",
-            ),
-            (
-                refusal(
-                    409,
-                    "AlreadyExists",
-                    "jobs.batch \"once\" plain-env-value",
-                    job.clone(),
-                )?,
-                "Kubernetes refused jobs once (409 AlreadyExists)",
-            ),
-            (
-                refusal(
-                    400,
-                    "BadRequest",
-                    "plain-env-value",
-                    json!({"name":"once","kind":"jobs",
-                    "causes":[{"reason":"FieldValueInvalid","field":"spec.template","message":"plain-env-value"}]}),
-                )?,
-                "spec.template: invalid value",
-            ),
-        ] {
-            let text = classify(kube::Error::Api(Box::new(status))).to_string();
-            assert!(text.contains(expected), "{text}");
-            assert!(!text.contains("plain-env-value"), "{text}");
-        }
+        let bare = json!({"code":400,"reason":"BadRequest","message":echo});
+        let text = classify(kube::Error::Api(Box::new(serde_json::from_value(bare)?))).to_string();
+        assert_eq!(text, "Kubernetes refused the request (400 BadRequest)");
         Ok(())
     }
 

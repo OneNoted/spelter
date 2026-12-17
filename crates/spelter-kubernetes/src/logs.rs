@@ -57,11 +57,9 @@ pub(crate) fn source(
             let targets = if kind == "Pod" {
                 vec![(name, uid)]
             } else {
-                let owners = owners(client, &namespace, &kind, uid).await?;
-                pods.list_metadata(&Default::default())
+                controlled_pods(client, &namespace, &kind, uid, |_| true)
                     .await?
                     .into_iter()
-                    .filter(|pod| controlled(&pod.metadata, &owners))
                     .filter_map(|pod| Some((pod.metadata.name?, pod.metadata.uid?)))
                     .collect()
             };
@@ -93,36 +91,51 @@ pub(crate) fn controller(meta: &ObjectMeta) -> Option<&str> {
         .map(|owner| owner.uid.as_str())
 }
 
-fn controlled(meta: &ObjectMeta, owners: &BTreeSet<String>) -> bool {
-    controller(meta).is_some_and(|uid| owners.contains(uid))
-}
-
-async fn owners(
+/// The pods that the workload with this UID controls, directly or through
+/// those of its ReplicaSets or Jobs that `child` accepts.
+pub(crate) async fn controlled_pods(
     client: Client,
     namespace: &str,
     kind: &str,
     uid: String,
-) -> Result<BTreeSet<String>> {
-    let root = BTreeSet::from([uid]);
-    let children: Vec<_> = match kind {
-        "Deployment" => Api::<ReplicaSet>::namespaced(client, namespace)
-            .list_metadata(&Default::default())
-            .await?
-            .into_iter()
-            .map(|r| r.metadata)
-            .collect(),
-        "CronJob" => Api::<Job>::namespaced(client, namespace)
-            .list_metadata(&Default::default())
-            .await?
-            .into_iter()
-            .map(|r| r.metadata)
-            .collect(),
-        _ => return Ok(root),
+    child: impl Fn(&ObjectMeta) -> bool,
+) -> kube::Result<Vec<Pod>> {
+    let list = Default::default();
+    let children: Option<Vec<ObjectMeta>> = match kind {
+        "Deployment" => Some(
+            Api::<ReplicaSet>::namespaced(client.clone(), namespace)
+                .list_metadata(&list)
+                .await?
+                .into_iter()
+                .map(|set| set.metadata)
+                .collect(),
+        ),
+        "CronJob" => Some(
+            Api::<Job>::namespaced(client.clone(), namespace)
+                .list_metadata(&list)
+                .await?
+                .into_iter()
+                .map(|job| job.metadata)
+                .collect(),
+        ),
+        // Other workloads control their pods directly.
+        _ => None,
     };
-    Ok(children
+    let owners: BTreeSet<String> = match children {
+        Some(children) => children
+            .into_iter()
+            .filter(|meta| controller(meta) == Some(uid.as_str()) && child(meta))
+            .filter_map(|meta| meta.uid)
+            .collect(),
+        None => BTreeSet::from([uid]),
+    };
+    let pods = Api::<Pod>::namespaced(client, namespace)
+        .list(&list)
+        .await?;
+    Ok(pods
+        .items
         .into_iter()
-        .filter(|m| controlled(m, &root))
-        .filter_map(|m| m.uid)
+        .filter(|pod| controller(&pod.metadata).is_some_and(|uid| owners.contains(uid)))
         .collect())
 }
 

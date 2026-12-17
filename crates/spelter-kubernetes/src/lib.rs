@@ -38,6 +38,8 @@ mod kind;
 mod logs;
 #[cfg(feature = "deploy")]
 mod object;
+#[cfg(feature = "deploy")]
+mod rollout;
 
 #[cfg(feature = "deploy")]
 pub use cluster::Kubernetes;
