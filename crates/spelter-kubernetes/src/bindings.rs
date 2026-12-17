@@ -264,6 +264,8 @@ macro_rules! secret_key {
 
 /// Bind one public ConfigMap entry without giving a pod a Kubernetes API
 /// token. Managed ConfigMaps trigger a rollout when their contents change.
+/// Declare the ConfigMap in the workload's namespace, in any order, or
+/// borrow it with `Namespace::existing_config_map`.
 #[macro_export]
 macro_rules! config_key {
     ($vis:vis $name:ident, $map:literal, $key:literal $(,)?) => {

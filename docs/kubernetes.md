@@ -166,15 +166,16 @@ an explicit route through an existing ingress controller.
   and supplies `SERVICE`, `PORT` and an optional HTTP `READINESS` path.
   Deploy it with `ns.deploy(image.deployment::<Api>())?`. Put a
   `Service<Api>` field on each caller. Spelter connects it to the private
-  address and keeps the server's own bindings on the server. Declare the
-  service before its consumers. See the [Links gateway](../examples/links/src/gateway.rs).
+  address and keeps the server's own bindings on the server. Declarations
+  may come in any order. See the [Links gateway](../examples/links/src/gateway.rs).
 - For a third-party image, `service!(pub Api, "api", 8080)` declares a client type. Deploy the
-  Service in this namespace before its consumers. Use
+  Service in the same namespace. Use
   `Deployment::service::<Api>(image)` to share the name and port, or
   `ns.existing_service("api", 8080)?` to borrow it.
 - `config_key!(Greeting, "settings", "message")` reads a public ConfigMap
   key. Changes to a managed ConfigMap update the pod template and roll the
-  consumer.
+  consumer. Borrow a ConfigMap that another owner manages with
+  `ns.existing_config_map("settings")?`.
 - `secret_key!(Token, "api-token", "token")` mounts a key from an existing
   Secret. `generated_key!(Token, "api-token", "token")` requests a new
   immutable Secret when first used. The stack never gets the value.

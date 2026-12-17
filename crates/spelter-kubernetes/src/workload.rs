@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use spelter::{Bindings, Given, Handle, Input, Output, Result, Scope, bail};
 
-use crate::{Access, Namespace, Object, Pod, namespace::dns};
+use crate::{
+    Access, Namespace, Object, Pod,
+    namespace::{Catalog, Place, dns},
+};
 
 /// A container reference and, for locally built images, its delivery dependency.
 #[derive(Clone)]
@@ -301,11 +304,11 @@ impl<K> Workload<K> {
 }
 
 impl<K> Workload<K> {
-    /// Resolve symbolic binding requests while all their typed field paths
-    /// are still available. Keep a dependency for untyped env keys as well.
+    /// Wire the binding requests that need no other declaration: injected
+    /// variables, ConfigMap reads, the wiring table and generated keys.
+    /// Return each binding's access, to resolve once the namespace is complete.
     #[track_caller]
-    fn resolve_bindings(&mut self, bindings: &mut Given, ns: &Namespace) -> Result<Option<String>> {
-        let mut fields = BTreeMap::new();
+    fn request(&mut self, bindings: &Given, ns: &Namespace) -> Result<Vec<(String, Access)>> {
         if self.env.keys().any(|key| key.starts_with("SPELTER_")) {
             bail!("SPELTER_ environment variables are reserved for pod bindings");
         }
@@ -335,69 +338,45 @@ impl<K> Workload<K> {
         for (name, key) in generated.chain(environment).collect::<BTreeSet<_>>() {
             ns.random_secret(name, &[key])?;
         }
-        let catalog = ns.catalog.lock().unwrap();
+        let mut fields = BTreeMap::new();
+        let mut accesses = Vec::new();
         for (field, grant) in grants {
             for access in grant.allow {
-                match access {
-                    Access::Service { name, port } => {
-                        let Some(service) = catalog.services.get(&name) else {
-                            bail!(
-                                "binding {field} needs Service {name} declared first. Use existing_service for a borrowed Service"
-                            );
-                        };
-                        if port != service.port {
-                            bail!(
-                                "binding {field} needs {name}:{port}, which serves port {}",
-                                service.port
-                            );
-                        }
-                        if let Some(handle) = &service.handle {
-                            bindings.target(&field, handle)?;
-                            self.dependencies.push(handle.name.clone());
-                        }
-                    }
+                match &access {
+                    Access::Service { .. } => {}
                     Access::SecretKey {
                         name,
                         key,
                         variable,
                         generated,
-                    } => {
-                        if let Some(source) = catalog.secrets.get(&name) {
-                            bindings.target(&field, &source.handle)?;
-                        }
-                        self.inject(
-                            &field,
-                            "SPELTER_KEY_",
-                            variable,
-                            Variable::Secret {
-                                name,
-                                key,
-                                generated,
-                            },
-                        )?;
-                    }
+                    } => self.inject(
+                        &field,
+                        "SPELTER_KEY_",
+                        variable.clone(),
+                        Variable::Secret {
+                            name: name.clone(),
+                            key: key.clone(),
+                            generated: *generated,
+                        },
+                    )?,
                     Access::ConfigKey {
                         name,
                         key,
                         variable,
-                    } => {
-                        if let Some(source) = catalog.configs.get(&name) {
-                            bindings.target(&field, &source.handle)?;
-                        }
-                        self.inject(
-                            &field,
-                            "SPELTER_CONFIG_",
-                            variable,
-                            Variable::Config { name, key },
-                        )?;
-                    }
+                    } => self.inject(
+                        &field,
+                        "SPELTER_CONFIG_",
+                        variable.clone(),
+                        Variable::Config {
+                            name: name.clone(),
+                            key: key.clone(),
+                        },
+                    )?,
                     Access::ConfigMap { name } => {
-                        if let Some(source) = catalog.configs.get(&name) {
-                            bindings.target(&field, &source.handle)?;
-                        }
-                        self.read_maps.insert(name);
+                        self.read_maps.insert(name.clone());
                     }
                 }
+                accesses.push((field.clone(), access));
             }
             fields.insert(field, grant.wiring);
         }
@@ -407,19 +386,83 @@ impl<K> Workload<K> {
                 Variable::Plain(serde_json::to_string(&fields)?),
             );
         }
+        for item in self.env.values() {
+            if let Variable::Secret { name, key, .. } | Variable::Config { name, key } = item
+                && !crate::object::valid_data_key(key)
+            {
+                let kind = if matches!(item, Variable::Secret { .. }) {
+                    "Secret"
+                } else {
+                    "ConfigMap"
+                };
+                bail!("{kind} {name} has an invalid key {key:?}");
+            }
+        }
+        Ok(accesses)
+    }
+
+    /// Resolve names against everything the program declared in the
+    /// namespace: targets and dependencies for the graph, and a digest of
+    /// managed ConfigMaps so that a change rolls the workload.
+    fn link(
+        &mut self,
+        bindings: &mut Given,
+        accesses: Vec<(String, Access)>,
+        catalog: &Catalog,
+    ) -> Result<Option<String>> {
+        for (field, access) in accesses {
+            let who = format!("binding {field}");
+            match access {
+                Access::Service { name, port } => {
+                    let Some(service) = catalog.services.get(&name) else {
+                        return Err(missing(
+                            &who,
+                            "Service",
+                            &format!("{name}:{port}"),
+                            &name,
+                            catalog.services.keys(),
+                            &format!("existing_service({name:?}, {port})"),
+                        ));
+                    };
+                    if port != service.port {
+                        bail!(
+                            "binding {field} needs {name}:{port}, which serves port {}",
+                            service.port
+                        );
+                    }
+                    if let Some(handle) = &service.handle {
+                        bindings.target(&field, handle)?;
+                        self.dependencies.push(handle.name.clone());
+                    }
+                }
+                // A key defined with secret_key! names an existing Secret.
+                Access::SecretKey { name, .. } => {
+                    if let Some(source) = catalog.secrets.get(&name) {
+                        bindings.target(&field, &source.handle)?;
+                    }
+                }
+                Access::ConfigKey { name, .. } | Access::ConfigMap { name } => {
+                    if let Some(source) = config_source(&who, &name, catalog)? {
+                        bindings.target(&field, &source.handle)?;
+                    }
+                }
+            }
+        }
         let mut config_digests = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        for item in self.env.values() {
+        for (variable, item) in &self.env {
             match item {
                 Variable::Secret { name, key, .. } => {
-                    if let Some(source) = key_source("Secret", name, key, &catalog.secrets)?
+                    if let Some(source) =
+                        key_source("Secret", name, key, catalog.secrets.get(name))?
                         && seen.insert(source.handle.id())
                     {
                         self.dependencies.push(source.handle.name.clone());
                     }
                 }
                 Variable::Config { name, key } => {
-                    if let Some(source) = key_source("ConfigMap", name, key, &catalog.configs)?
+                    let source = config_source(variable, name, catalog)?;
+                    if let Some(source) = key_source("ConfigMap", name, key, source)?
                         && seen.insert(source.handle.id())
                     {
                         self.dependencies.push(source.handle.name.clone());
@@ -430,7 +473,7 @@ impl<K> Workload<K> {
             }
         }
         for name in &self.read_maps {
-            if let Some(source) = catalog.configs.get(name)
+            if let Some(source) = config_source("read_config_map", name, catalog)?
                 && seen.insert(source.handle.id())
             {
                 self.dependencies.push(source.handle.name.clone());
@@ -466,16 +509,72 @@ fn key_source<'a, R: spelter::Resource>(
     kind: &str,
     name: &str,
     key: &str,
-    catalog: &'a BTreeMap<String, crate::namespace::Keys<R>>,
+    source: Option<&'a crate::namespace::Keys<R>>,
 ) -> Result<Option<&'a crate::namespace::Keys<R>>> {
-    if !crate::object::valid_data_key(key) {
-        bail!("{kind} {name} has an invalid key {key:?}");
-    }
-    let source = catalog.get(name);
     if source.is_some_and(|s| !s.keys.contains(key)) {
         bail!("{kind} {name} has no key {key}");
     }
     Ok(source)
+}
+
+/// A managed ConfigMap, nothing for a borrowed one, or an error for a name
+/// that the namespace neither declares nor borrows.
+fn config_source<'a>(
+    who: &str,
+    name: &str,
+    catalog: &'a Catalog,
+) -> Result<Option<&'a crate::namespace::Keys<Object>>> {
+    if let Some(source) = catalog.configs.get(name) {
+        return Ok(Some(source));
+    }
+    if catalog.borrowed_configs.contains(name) {
+        return Ok(None);
+    }
+    Err(missing(
+        who,
+        "ConfigMap",
+        name,
+        name,
+        catalog.configs.keys(),
+        &format!("existing_config_map({name:?})"),
+    ))
+}
+
+/// Say whether an unknown name is probably a typo of something declared in
+/// the namespace, or an object that someone else manages.
+fn missing<'a>(
+    who: &str,
+    kind: &str,
+    wanted: &str,
+    name: &str,
+    declared: impl Iterator<Item = &'a String>,
+    borrow: &str,
+) -> spelter::Error {
+    let nearest = declared
+        .map(|candidate| (distance(candidate, name), candidate))
+        .filter(|(d, _)| *d <= 2.min(name.len() / 2))
+        .min();
+    let unknown =
+        format!("{who} needs {kind} {wanted}, which this namespace neither declares nor borrows");
+    spelter::Error::invalid(match nearest {
+        Some((_, candidate)) => format!("{unknown}: did you mean {kind} {candidate}?"),
+        None => format!("{unknown}. If another owner manages it, borrow it with {borrow}"),
+    })
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b = b.as_bytes();
+    let mut row = (0..=b.len()).collect::<Vec<_>>();
+    for (i, x) in a.bytes().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let substitute = previous + usize::from(x != *y);
+            previous = row[j + 1];
+            row[j + 1] = substitute.min(previous + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
 }
 
 #[derive(Clone, PartialEq)]
@@ -536,6 +635,10 @@ mod sealed {
     use spelter::Result;
     pub trait Spec {
         fn render(self, name: &str, template: Value) -> Result<(Value, Option<u16>)>;
+        /// The port of the Service that a Deployment exposes.
+        fn port(&self) -> Option<u16> {
+            None
+        }
         /// A long-running process with no network check to answer.
         fn reports_ready(&self) -> bool {
             false
@@ -570,6 +673,10 @@ fn labels(name: &str) -> Value {
 impl sealed::Spec for Server {
     fn reports_ready(&self) -> bool {
         self.port.is_none()
+    }
+
+    fn port(&self) -> Option<u16> {
+        self.port
     }
 
     fn render(self, name: &str, mut template: Value) -> Result<(Value, Option<u16>)> {
@@ -663,76 +770,30 @@ impl sealed::Spec for Schedule {
     }
 }
 
-impl Namespace {
-    /// Expand a typed workload into visible, separately managed objects.
-    #[track_caller]
-    pub fn deploy<K: sealed::Spec>(&self, mut app: Workload<K>) -> Result<Deployed> {
-        let name = dns(&app.id);
-        let scope = self.cx.scope(&app.id);
-        if app.user.is_none_or(|uid| uid <= 0) {
-            bail!("workloads must use a non-root UID");
-        }
-        if app.image.reference.trim().is_empty() {
-            bail!("missing container image for {name}");
-        }
-        if let Some((_, delivered)) = &app.image.build {
-            app.dependencies.push(delivered.clone());
-        }
+/// What a deferred workload declaration needs besides the workload.
+struct Assembly<'a> {
+    place: &'a Place,
+    scope: &'a Scope,
+    name: &'a str,
+    process: Option<crate::process::Descriptor>,
+    runtime_ready: bool,
+}
 
-        let (process, mut bindings) = match app.process.take() {
-            Some((descriptor, grants)) => {
-                if app.grants.is_some() || !app.command.is_empty() {
-                    bail!("typed process {name} supplies its own command and bindings");
-                }
-                app.args.insert(0, descriptor.name.clone());
-                (Some(descriptor), grants(&self.cx)?)
-            }
-            None => (
-                None,
-                app.grants
-                    .map(|grant| grant(&self.cx))
-                    .transpose()?
-                    .unwrap_or_default(),
-            ),
-        };
-        let config_digest = app.resolve_bindings(&mut bindings, self)?;
-        // Only an image built here is known to have the dispatcher at /app.
-        let runtime_ready =
-            process.is_some() && app.image.build.is_some() && app.kind.reports_ready();
-        if runtime_ready {
-            app.env.insert(
-                crate::process::READY_FILE.into(),
-                Variable::Plain(format!("{RUNTIME_DIRECTORY}/ready")),
-            );
-        }
+impl Assembly<'_> {
+    fn complete<K: sealed::Spec>(
+        self,
+        mut app: Workload<K>,
+        mut bindings: Given,
+        accesses: Vec<(String, Access)>,
+        catalog: &Catalog,
+    ) -> Result<()> {
+        let name = self.name;
+        let config_digest = app.link(&mut bindings, accesses, catalog)?;
         let env = app
             .env
             .into_iter()
             .map(|(key, value)| value.render(key))
             .collect::<Vec<_>>();
-        let account = self.add(
-            &scope,
-            "Account",
-            json!({
-                "apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":name},
-                "automountServiceAccountToken":false
-            }),
-            vec![],
-        )?;
-        app.dependencies.push(account.name.clone());
-        let access_api = !app.read_maps.is_empty();
-        if access_api {
-            let role = self.add(&scope, "Role", json!({
-                "apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":name},
-                "rules":[{"apiGroups":[""],"resources":["configmaps"],"resourceNames":app.read_maps,"verbs":["get"]}]
-            }),vec![])?;
-            let binding = self.add(&scope,"RoleBinding",json!({
-                "apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":name},
-                "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":name},
-                "subjects":[{"kind":"ServiceAccount","name":name,"namespace":self.name}]
-            }),vec![account.name.clone(),role.name.clone()])?;
-            app.dependencies.push(binding.name.clone());
-        }
         let mut container = json!({
             "name":name,"image":app.image.reference,"imagePullPolicy":"IfNotPresent",
             "securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":!app.writable,
@@ -756,8 +817,8 @@ impl Namespace {
             container["resources"]["limits"]["memory"] = amount;
         }
         let mut template = json!({
-            "metadata":{"labels":labels(&name)},
-            "spec":{"serviceAccountName":name,"automountServiceAccountToken":access_api,
+            "metadata":{"labels":labels(name)},
+            "spec":{"serviceAccountName":name,"automountServiceAccountToken":!app.read_maps.is_empty(),
                 "enableServiceLinks":false,"securityContext":{"runAsNonRoot":true,
                     "runAsUser":app.user,"seccompProfile":{"type":"RuntimeDefault"}},
                 "containers":[container]}
@@ -765,10 +826,67 @@ impl Namespace {
         if let Some(digest) = config_digest {
             template["metadata"]["annotations"]["spelter.run/config"] = json!(digest);
         }
-        if runtime_ready {
+        if self.runtime_ready {
             runtime_readiness(&mut template);
         }
-        let (manifest, port) = app.kind.render(&name, template)?;
+        let (manifest, _) = app.kind.render(name, template)?;
+        let manifest = self.place.manifest("Workload", manifest)?;
+        self.place.bound(
+            self.scope,
+            "Workload",
+            app.image.pin(name.to_owned(), manifest, self.process)?,
+            app.dependencies,
+            bindings,
+        )?;
+        Ok(())
+    }
+}
+
+impl Namespace {
+    /// Expand a typed workload into visible, separately managed objects.
+    ///
+    /// The ConfigMaps, Secrets and Services that the workload binds may be
+    /// declared before or after it. The workload itself is completed once
+    /// the program has returned and the namespace is no longer in use.
+    #[track_caller]
+    pub fn deploy<K: sealed::Spec + Send + 'static>(
+        &self,
+        mut app: Workload<K>,
+    ) -> Result<Deployed> {
+        let name = dns(&app.id);
+        // Deferred declarations keep the caller's source location.
+        let scope = self.cx.scope(&app.id).at_caller();
+        if app.user.is_none_or(|uid| uid <= 0) {
+            bail!("workloads must use a non-root UID");
+        }
+        if app.image.reference.trim().is_empty() {
+            bail!("missing container image for {name}");
+        }
+        if let Some((_, delivered)) = &app.image.build {
+            app.dependencies.push(delivered.clone());
+        }
+
+        let (process, bindings) = match app.process.take() {
+            Some((descriptor, grants)) => {
+                if app.grants.is_some() || !app.command.is_empty() {
+                    bail!("typed process {name} supplies its own command and bindings");
+                }
+                app.args.insert(0, descriptor.name.clone());
+                (Some(descriptor), grants(&self.cx)?)
+            }
+            None => (
+                None,
+                app.grants
+                    .map(|grant| grant(&self.cx))
+                    .transpose()?
+                    .unwrap_or_default(),
+            ),
+        };
+        let accesses = app.request(&bindings, self)?;
+        let port = app.kind.port();
+        if port == Some(0) {
+            bail!("service port must not be zero");
+        }
         if let Some(server) = &process
             && server.port != 0
             && port != Some(server.port)
@@ -778,14 +896,40 @@ impl Namespace {
                 server.port
             );
         }
-        let manifest = self.manifest("Workload", manifest)?;
-        let workload = self.bound(
+        // Only an image built here is known to have the dispatcher at /app.
+        let runtime_ready =
+            process.is_some() && app.image.build.is_some() && app.kind.reports_ready();
+        if runtime_ready {
+            app.env.insert(
+                crate::process::READY_FILE.into(),
+                Variable::Plain(format!("{RUNTIME_DIRECTORY}/ready")),
+            );
+        }
+        let account = self.add(
             &scope,
-            "Workload",
-            app.image.pin(name.clone(), manifest, process)?,
-            app.dependencies,
-            bindings,
+            "Account",
+            json!({
+                "apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":name},
+                "automountServiceAccountToken":false
+            }),
+            vec![],
         )?;
+        app.dependencies.push(account.name.clone());
+        if !app.read_maps.is_empty() {
+            let role = self.add(&scope, "Role", json!({
+                "apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":name},
+                "rules":[{"apiGroups":[""],"resources":["configmaps"],"resourceNames":app.read_maps,"verbs":["get"]}]
+            }),vec![])?;
+            let binding = self.add(&scope,"RoleBinding",json!({
+                "apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":name},
+                "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":name},
+                "subjects":[{"kind":"ServiceAccount","name":name,"namespace":self.name}]
+            }),vec![account.name.clone(),role.name.clone()])?;
+            app.dependencies.push(binding.name.clone());
+        }
+        // Declared once the namespace is complete. The stack checks that
+        // a declaration with this ID exists when it collects the program.
+        let workload = scope.reference::<Object>("Workload");
         let service = if let Some(port) = port {
             let service = self.add(&scope, "Service", json!({
                 "apiVersion":"v1","kind":"Service","metadata":{"name":name},
@@ -810,6 +954,20 @@ impl Namespace {
         } else {
             None
         };
+        let place = self.place();
+        let id = name.clone();
+        self.deferred.push(Box::new(move |catalog| {
+            let assembled = Assembly {
+                place: &place,
+                scope: &scope,
+                name: &id,
+                process,
+                runtime_ready,
+            };
+            if let Err(error) = assembled.complete(app, bindings, accesses, catalog) {
+                place.report(&scope, "Workload", &id, error);
+            }
+        }));
         Ok(Deployed {
             workload,
             service,

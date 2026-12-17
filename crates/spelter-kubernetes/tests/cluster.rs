@@ -1117,6 +1117,71 @@ spec:
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes() -> Result<()> {
+    use spelter_kubernetes::Deployment;
+    let ns = format!("order-{}", std::process::id());
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |greeting: &'static str| {
+        let name = ns.clone();
+        Stack::new("order")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name)?;
+                    ns.deploy(
+                        Deployment::new("web", ALPINE)
+                            .config_key("GREETING", "page", "greeting")
+                            .command(["sh", "-c", IDLE]),
+                    )?;
+                    ns.config_map("page", [("greeting", greeting)])?;
+                    Ok(())
+                }
+            })
+    };
+    let greeting = || {
+        let pods = kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "pods",
+            "-l",
+            "app.kubernetes.io/name=web",
+            "--field-selector=status.phase=Running",
+            "-o",
+            "name",
+        ]);
+        let pods = pods.lines().collect::<Vec<_>>();
+        assert_eq!(pods.len(), 1, "{pods:?}");
+        kubectl(&["-n", &ns, "exec", pods[0], "--", "printenv", "GREETING"])
+    };
+    app("hello").deploy(&options).await?;
+    assert_eq!(greeting().trim(), "hello");
+    let next = app("hi");
+    let plan = next.plan(&options).await?;
+    assert_eq!(plan.change("page").unwrap().action, Action::Update);
+    assert_eq!(
+        plan.change("web/Workload").unwrap().action,
+        Action::Update,
+        "{}",
+        plan.render(false)
+    );
+    next.deploy(&options).await?;
+    wait_for("the old pod to stop", || {
+        kubectl(&["-n", &ns, "get", "pods", "-o", "name"])
+            .lines()
+            .count()
+            == 1
+    });
+    assert_eq!(greeting().trim(), "hi");
+    next.destroy(&options).await?;
+    Ok(())
+}
+
 // Use the same public fixture as an external provider. Inspect the live
 // objects independently through kubectl, including the superseded name.
 mod conformance {

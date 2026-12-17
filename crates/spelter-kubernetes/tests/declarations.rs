@@ -589,3 +589,99 @@ async fn only_an_explicit_replica_count_is_declared() -> Result<()> {
     assert!(error.to_string().contains("autoscaled"), "{error}");
     Ok(())
 }
+
+#[tokio::test]
+async fn declaration_order_does_not_change_the_document() -> Result<()> {
+    fn app(consumers_first: bool) -> spelter::App {
+        Stack::new("blog").program(move |cx| async move {
+            let ns = Namespace::stage(&cx)?;
+            let reference = format!("example/api@sha256:{}", "0123456789abcdef".repeat(4));
+            let consumer = || {
+                Deployment::new("api", reference.clone())
+                    .bindings::<spelter::Connected<Api>>()
+                    .port(8080)
+            };
+            if consumers_first {
+                ns.deploy(consumer())?;
+            }
+            ns.random_secret("database", &["reader", "writer"])?;
+            ns.config_map("settings", [("message", "hi")])?;
+            ns.deploy(Deployment::service::<Store>("postgres:18"))?;
+            if !consumers_first {
+                ns.deploy(consumer())?;
+            }
+            Ok(())
+        })
+    }
+    // The document lists resources in declaration order. Compare by ID.
+    async fn resources(consumers_first: bool) -> Result<Value> {
+        let doc = app(consumers_first)
+            .document(&Options::stage("dev"))
+            .await?
+            .write();
+        let mut resources = doc["resources"].as_array().unwrap().clone();
+        resources.sort_by_key(|r| r["id"].as_str().unwrap().to_owned());
+        Ok(Value::Array(resources))
+    }
+    let expected = resources(false).await?;
+    assert_eq!(resources(true).await?, expected);
+    let api = expected
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "api/Workload")
+        .unwrap();
+    assert!(api["props"]["manifest"]["spec"]["template"]["metadata"]["annotations"]
+        ["spelter.run/config"]
+        .is_string());
+    let graph = app(true).graph(&Options::stage("dev")).await?;
+    let explain = graph.explain("api/Workload", &[])?;
+    for (id, field) in [
+        ("settings", "message"),
+        ("database", "password"),
+        ("store/Service", "store"),
+    ] {
+        assert!(
+            explain
+                .dependencies
+                .iter()
+                .any(|e| e.to == id && e.bindings == [field]),
+            "{id}"
+        );
+    }
+    Ok(())
+}
+
+config_key!(Misspelled, "setings", "message");
+config_key!(Shared, "shared-settings", "message");
+
+#[tokio::test]
+async fn an_undeclared_config_map_must_be_declared_or_borrowed_explicitly() -> Result<()> {
+    async fn error<B: Bindings<spelter_kubernetes::Pod> + 'static>(borrow: bool) -> Option<String> {
+        let app = Stack::new("blog").program(move |cx| async move {
+            let ns = Namespace::stage(&cx)?;
+            ns.deploy(Deployment::new("api", "api").bindings::<B>())?;
+            ns.config_map("settings", [("message", "hi")])?;
+            if borrow {
+                ns.existing_config_map("shared-settings")?;
+            }
+            Ok(())
+        });
+        let result = app.document(&Options::stage("dev")).await;
+        result.err().map(|e| e.to_string())
+    }
+    // A near miss of a declared name is probably a typo.
+    let typo = error::<Misspelled>(false).await.unwrap();
+    assert!(
+        typo.contains("setings") && typo.contains("did you mean ConfigMap settings"),
+        "{typo}"
+    );
+    // Nothing similar is declared, so it probably belongs to someone else.
+    let foreign = error::<Shared>(false).await.unwrap();
+    assert!(
+        foreign.contains(r#"existing_config_map("shared-settings")"#),
+        "{foreign}"
+    );
+    assert_eq!(error::<Shared>(true).await, None);
+    Ok(())
+}
