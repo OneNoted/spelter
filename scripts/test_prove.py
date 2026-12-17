@@ -121,7 +121,7 @@ theorem right_stage : stack.report.stage = "demo" := by decide
         ("Unknown", "", ["nobody_deletes_notes", "nobody_reads_old_versions",
                          "may do anything", "s3:RestoreObject"]),
     ]:
-        other = f'cx.add(lambda::Function::new("Other"){url}.http(other));'
+        other = f'cx.add(lambda::Function::new("Other").handler(other){url});'
         handler = f"""
 async fn other(_: &{client}, _: Request) -> Result<Response<Body>, lambda::Error> {{
     respond(200, "ok")
