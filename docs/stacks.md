@@ -138,21 +138,37 @@ let read = aws.client::<s3::GetObject<notes::Notes>>(&deployment, "Notes").await
 let note = read.get("shopping").await?;
 ```
 
-**Bindings use the function's scope.** Adding `notes::api()` in scopes
-`Alice` and `Bob` gives each its own bucket, `Alice/Notes` and `Bob/Notes`.
-To share a bucket, bind its handle explicitly.
+**A declared type lives where it is added.** A capability that names
+`notes::Notes` uses the bucket its own scope adds, or the nearest scope
+above it. If no scope on the way to the root adds one, the bucket is
+declared at the root. Moving a function into a scope never gives it a new,
+empty bucket. The answer is settled when the program has finished, so the
+order of the calls does not matter. Each tenant below adds its own bucket,
+`Alice/Notes` and `Bob/Notes`.
 
 ```rust
-let shared = cx.add(notes::Notes);
+for tenant in ["Alice", "Bob"] {
+    let tenant = cx.scope(tenant);
+    tenant.add(notes::Notes);
+    tenant.add(notes::api());
+}
+```
+
+To give a part of the program a particular bucket, bind its handle. Child
+scopes inherit the binding, and sibling scopes do not see it.
+
+```rust
+let shared = cx.add(spelter_aws::s3::Bucket::new("PublicNotes"));
 let public = cx.bind::<notes::Notes>(&shared);
 public.scope("Alice").add(notes::api());
 public.scope("Bob").add(notes::api());
 ```
 
 **Upgrading a nested application** requires checking the plan. Earlier
-versions implicitly used the root bucket. Keep the original root declaration
-and bind it as above if you want to keep sharing. Otherwise the old bucket
-can appear as a deletion. Binding a handle does not move data.
+versions gave a function in a scope that adds no bucket a bucket of its own
+in that scope. It now uses the one at the root, and the scoped bucket can
+appear as a deletion. Add the type in that scope to keep it. Changing which
+bucket a capability uses does not move data.
 
 **A capability is ordinary code.** The [S3 implementation](../crates/spelter-aws/src/s3.rs)
 implements `Bindings<lambda::Function>`. At deployment, `grant` resolves

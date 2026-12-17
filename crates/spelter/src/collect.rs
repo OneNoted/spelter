@@ -3,7 +3,9 @@
 //! This is the deploying half of a scope. A program built to run as a
 //! function does not have it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::any::TypeId;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::Location;
 use std::sync::Arc;
 
 use serde_json::Value as Json;
@@ -13,7 +15,8 @@ use spelter_core::{
 };
 
 use crate::binding::Given;
-use crate::resource::{Declaration, RemovalPolicy};
+use crate::resource::{Declaration, Declare, RemovalPolicy};
+use crate::scope::Scope;
 use crate::value::{Function, Later, Pending, SecretReader, Shared};
 
 type Check = dyn Fn(&Json) -> Result<bool> + Send + Sync;
@@ -185,6 +188,156 @@ impl Program for Kept {
     }
 }
 
+/// Which resource a capability that names a declared type uses.
+///
+/// A type lives where it is added: the scope that adds it and every scope
+/// below use that one. Nothing is decided while the program runs, so the
+/// order of its calls does not matter. A capability gets a placeholder,
+/// and the document is rewritten once the program has finished.
+#[derive(Default)]
+pub(crate) struct Targets {
+    /// The IDs each scope gave each declared type.
+    added: HashMap<(TypeId, Vec<String>), BTreeSet<String>>,
+    /// What was asked for, in order. The index is the placeholder.
+    wanted: Vec<Wanted>,
+    asked: HashMap<(TypeId, Vec<String>), usize>,
+}
+
+struct Wanted {
+    declared_as: TypeId,
+    name: &'static str,
+    path: Vec<String>,
+    declare: fn(&Scope) -> String,
+    origins: Vec<&'static Location<'static>>,
+}
+
+/// What a placeholder stands for, once the program has finished.
+pub(crate) enum Settled {
+    /// The ID of what a scope added.
+    Added(String),
+    /// Nothing on the way to the root adds the type. Declare it there.
+    Declare {
+        declare: fn(&Scope) -> String,
+        origins: Vec<&'static Location<'static>>,
+    },
+}
+
+fn declare_at_root<D: Declare + Default + 'static>(root: &Scope) -> String {
+    root.add(D::default()).id().to_owned()
+}
+
+impl Targets {
+    /// The ID a capability is handed until the program has finished. No
+    /// declared ID can look like it.
+    pub(crate) fn placeholder(index: usize) -> String {
+        format!("?{index}")
+    }
+
+    /// Remember that the scope at `path` added `D` as `id`.
+    pub(crate) fn added(&mut self, declared_as: TypeId, path: &[String], id: &str) {
+        self.added
+            .entry((declared_as, path.to_vec()))
+            .or_default()
+            .insert(id.to_owned());
+    }
+
+    /// A capability in the scope at `path` names `D`.
+    pub(crate) fn want<D: Declare + Default + 'static>(
+        &mut self,
+        path: &[String],
+        origin: Option<&'static Location<'static>>,
+    ) -> String {
+        let key = (TypeId::of::<D>(), path.to_vec());
+        let index = *self.asked.entry(key).or_insert_with(|| {
+            self.wanted.push(Wanted {
+                declared_as: TypeId::of::<D>(),
+                name: std::any::type_name::<D>(),
+                path: path.to_vec(),
+                declare: declare_at_root::<D>,
+                origins: Vec::new(),
+            });
+            self.wanted.len() - 1
+        });
+        let wanted = &mut self.wanted[index];
+        if let Some(origin) = origin
+            && !wanted.origins.contains(&origin)
+        {
+            wanted.origins.push(origin);
+        }
+        Self::placeholder(index)
+    }
+
+    /// Settle the placeholder `index`: the nearest scope at or above the
+    /// one that asked that adds the type, or the root. `None` once every
+    /// placeholder is settled.
+    pub(crate) fn settle(&mut self, index: usize) -> Option<std::result::Result<Settled, String>> {
+        let wanted = self.wanted.get_mut(index)?;
+        let found = (0..=wanted.path.len()).rev().find_map(|depth| {
+            self.added
+                .get(&(wanted.declared_as, wanted.path[..depth].to_vec()))
+                .map(|ids| (depth, ids))
+        });
+        Some(match found {
+            Some((_, ids)) if ids.len() == 1 => Ok(Settled::Added(
+                ids.iter().next().cloned().unwrap_or_default(),
+            )),
+            Some((depth, ids)) => Err(format!(
+                "{} is added more than once in {}, as {}. A capability that names the type cannot choose. Add it once, or bind one with Scope::bind",
+                wanted.name,
+                match depth {
+                    0 => "the root of the stack".to_string(),
+                    _ => format!("scope {:?}", wanted.path[..depth].join("/")),
+                },
+                ids.iter()
+                    .map(|id| format!("{id:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" and "),
+            )),
+            None => Ok(Settled::Declare {
+                declare: wanted.declare,
+                origins: std::mem::take(&mut wanted.origins),
+            }),
+        })
+    }
+}
+
+/// Point every reference to a placeholder at what it stands for.
+fn rename(expr: &mut Expr, settled: &HashMap<String, String>) {
+    match expr {
+        Tree::Map(map) => map.values_mut().for_each(|value| rename(value, settled)),
+        Tree::List(values) => values.iter_mut().for_each(|value| rename(value, settled)),
+        Tree::Leaf(Hole::Ref(reference)) => {
+            if let Some(id) = settled.get(&reference.resource) {
+                reference.resource.clone_from(id);
+            }
+        }
+        Tree::Leaf(Hole::Concat(parts)) => parts.iter_mut().for_each(|part| rename(part, settled)),
+        Tree::Leaf(Hole::Call(call)) => call.args.iter_mut().for_each(|arg| rename(arg, settled)),
+        _ => (),
+    }
+}
+
+fn mentions(expr: &Expr, id: &str) -> bool {
+    match expr {
+        Tree::Map(map) => map.values().any(|value| mentions(value, id)),
+        Tree::List(values) => values.iter().any(|value| mentions(value, id)),
+        Tree::Leaf(Hole::Ref(reference)) => reference.resource == id,
+        Tree::Leaf(Hole::Concat(parts)) => parts.iter().any(|part| mentions(part, id)),
+        Tree::Leaf(Hole::Call(call)) => call.args.iter().any(|arg| mentions(arg, id)),
+        _ => false,
+    }
+}
+
+fn uses(resource: &spelter_core::Resource, id: &str) -> bool {
+    resource.id != id
+        && (mentions(&resource.inputs.props, id)
+            || resource.inputs.given.values().any(|grant| {
+                grant.on.iter().any(|on| on == id)
+                    || mentions(&grant.allow, id)
+                    || mentions(&grant.wiring, id)
+            }))
+}
+
 /// Everything a program has declared so far.
 #[derive(Default)]
 pub(crate) struct Declared {
@@ -194,6 +347,8 @@ pub(crate) struct Declared {
     kept: Kept,
     pub(crate) errors: Vec<String>,
     pub(crate) references: Vec<(String, &'static str)>,
+    /// Declared at the root because a capability named their type.
+    pub(crate) implicit: Vec<String>,
 }
 
 /// Everything a program declared, once it is done.
@@ -449,10 +604,38 @@ impl Declared {
         stack: &str,
         stage: &str,
         outputs: Vec<(String, Pending)>,
+        settled: &HashMap<String, String>,
     ) -> Result<(Document, Kept)> {
         let mut resolved = BTreeMap::new();
         for (name, value) in &outputs {
-            resolved.insert(name.clone(), self.kept.lower(value, &mut self.errors));
+            let mut value = self.kept.lower(value, &mut self.errors);
+            rename(&mut value, settled);
+            resolved.insert(name.clone(), value);
+        }
+        for resource in &mut self.resources {
+            rename(&mut resource.inputs.props, settled);
+            for grant in resource.inputs.given.values_mut() {
+                rename(&mut grant.allow, settled);
+                rename(&mut grant.wiring, settled);
+                for id in &mut grant.on {
+                    if let Some(settled) = settled.get(id) {
+                        id.clone_from(settled);
+                    }
+                }
+                let mut seen = BTreeSet::new();
+                grant.on.retain(|id| seen.insert(id.clone()));
+            }
+        }
+        // A resource declared for a capability goes just before the first
+        // resource that uses it, so a plan reads in the order of the deploy.
+        for id in std::mem::take(&mut self.implicit) {
+            let Some(at) = self.resources.iter().position(|r| r.id == id) else {
+                continue;
+            };
+            if let Some(user) = self.resources[..at].iter().position(|r| uses(r, &id)) {
+                let resource = self.resources.remove(at);
+                self.resources.insert(user, resource);
+            }
         }
         for (id, kind) in self.references.drain(..) {
             if self

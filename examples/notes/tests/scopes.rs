@@ -95,7 +95,9 @@ async fn sharing_a_bucket_is_explicit_and_does_not_affect_siblings() {
     for (id, bucket) in [
         ("Alice/Api", "PublicNotes"),
         ("Bob/Api", "PublicNotes"),
-        ("Private/Api", "Private/Notes"),
+        // Nothing on the way to the root adds Notes for this one, so it
+        // uses the bucket at the root.
+        ("Private/Api", "Notes"),
     ] {
         let api = doc.resources.iter().find(|r| r.id == id).unwrap();
         assert_eq!(api.upstream().into_iter().collect::<Vec<_>>(), [bucket]);
@@ -120,5 +122,39 @@ async fn explicit_sharing_preserves_the_original_root_bucket_and_its_grants() {
         let api = doc.resource(id).unwrap();
         assert_eq!(api.inputs.given["read"].on, ["Notes"]);
         assert_eq!(api.inputs.given["write"].on, ["Notes"]);
+    }
+}
+
+/// The reviewer's case: one declared bucket, functions in two scopes, and
+/// the root adds it. Moving a function into a scope keeps its bucket, and
+/// the order of the calls does not matter.
+#[tokio::test]
+async fn functions_in_scopes_share_the_bucket_the_root_adds_in_either_order() {
+    for root_first in [true, false] {
+        let app = Stack::new("demo").program(move |cx| async move {
+            if root_first {
+                cx.add(notes::Notes);
+            }
+            cx.scope("api").add(notes::api());
+            cx.scope("admin").add(notes::api());
+            if !root_first {
+                cx.add(notes::Notes);
+            }
+            Ok(())
+        });
+        let doc = app.document(&Options::stage("test")).await.unwrap();
+        let buckets: Vec<_> = doc
+            .resources
+            .iter()
+            .filter(|r| r.kind == "AWS.S3.Bucket")
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(buckets, ["Notes"], "root first: {root_first}");
+        for id in ["api/Api", "admin/Api"] {
+            let api = doc.resource(id).unwrap();
+            for grant in ["read", "write"] {
+                assert_eq!(api.inputs.given[grant].on, ["Notes"]);
+            }
+        }
     }
 }

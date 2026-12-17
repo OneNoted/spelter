@@ -438,11 +438,13 @@ The [grant tests](../examples/notes/tests/scopes.rs) check both sets.
 handed the type `grant` wired. A struct of capabilities gets the same trait
 from `#[derive(Bindings)]`; its wiring is a group, by field.
 
-`cx.resolve::<B>()` declares the resource in the host's scope unless a
-`cx.bind::<B>(&handle)` override selects a resource from the same stack
-evaluation. Children inherit the override. Sibling scopes are independent.
-A scope can also supply adoption and removal defaults for the resources
-it declares, including those brought in by capabilities.
+`cx.resolve::<B>()` finds the resource a capability uses: the one a
+`cx.bind::<B>(&handle)` override selects, else the one the nearest scope
+at or above the host's adds, else one declared at the root of the stack.
+It is settled when the program has finished, so the order of the calls
+does not matter. Children inherit an override. Sibling scopes are
+independent. A scope can also supply adoption and removal defaults for the
+resources it adds.
 
 Both halves stay in the program, so anyone can write a capability in their
 own crate, and a library can ship a service with the infrastructure and

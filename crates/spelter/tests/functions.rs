@@ -617,13 +617,16 @@ async fn a_binding_cannot_use_a_handle_from_another_evaluation() {
 }
 
 #[tokio::test]
-async fn scoped_policies_cover_implicit_resources_and_allow_explicit_overrides() {
+async fn scoped_policies_cover_what_the_scope_adds_and_allow_explicit_overrides() {
     let app = Stack::new("test").program(|cx| async move {
         let local = cx
             .with_removal_policy(RemovalPolicy::Protect)
             .with_adoption(false)
             .scope("local");
         local.add(api().retain());
+        // The capability's widget lives where it is added, with the
+        // scope's policies.
+        local.add(Inventory);
         local.add(Widget::new("Inherited").protect_if(false));
         local.add(Widget::new("ShortLived").destroy().adopt());
         cx.add(Widget::new("Outside"));
@@ -636,9 +639,128 @@ async fn scoped_policies_cover_implicit_resources_and_allow_explicit_overrides()
     };
     assert_eq!(policy("local/Inventory"), (true, false, Some(false)));
     assert_eq!(policy("local/Api"), (false, true, Some(false)));
+    assert_eq!(
+        doc.resource("local/Api").unwrap().inputs.given["inventory"].on,
+        ["local/Inventory"]
+    );
     assert_eq!(policy("local/Inherited"), (true, false, Some(false)));
     assert_eq!(policy("local/ShortLived"), (false, false, Some(true)));
     assert_eq!(policy("Outside"), (false, false, None));
+}
+
+#[tokio::test]
+async fn a_type_no_scope_adds_lives_at_the_root_with_the_roots_policies() {
+    let app = Stack::new("test").program(|cx| async move {
+        let local = cx
+            .with_removal_policy(RemovalPolicy::Protect)
+            .scope("local");
+        local.add(api());
+        Ok(())
+    });
+    let doc = app.document(&options()).await.unwrap();
+    let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["Inventory", "local/Api"]);
+    let inventory = doc.resource("Inventory").unwrap();
+    assert_eq!((inventory.protect, inventory.retain), (false, false));
+    assert_eq!(
+        doc.resource("local/Api").unwrap().inputs.given["inventory"].on,
+        ["Inventory"]
+    );
+}
+
+/// Functions in two scopes name the same declared type, and the root adds
+/// it. Whatever the order of the calls, there is one widget, at the root.
+#[tokio::test]
+async fn a_declared_type_lives_where_it_is_added_whatever_the_order() {
+    for root_first in [true, false] {
+        let app = Stack::new("test").program(move |cx| async move {
+            if root_first {
+                cx.add(Inventory);
+            }
+            cx.scope("api").add(api());
+            cx.scope("admin").add(Func::new("Admin").serve(handle));
+            if !root_first {
+                cx.add(Inventory);
+            }
+            Ok(())
+        });
+        let doc = app.document(&options()).await.unwrap();
+        let mut ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            ["Inventory", "admin/Admin", "api/Api"],
+            "root first: {root_first}"
+        );
+        for function in ["api/Api", "admin/Admin"] {
+            let function = doc.resource(function).unwrap();
+            assert_eq!(function.inputs.given["inventory"].on, ["Inventory"]);
+            assert_eq!(
+                function.upstream().into_iter().collect::<Vec<_>>(),
+                ["Inventory"]
+            );
+        }
+    }
+}
+
+/// The nearest scope that adds the type wins, wherever the call that adds
+/// it comes in the program.
+#[tokio::test]
+async fn the_nearest_scope_that_adds_a_type_supplies_it() {
+    for add_last in [false, true] {
+        let app = Stack::new("test").program(move |cx| async move {
+            let team = cx.scope("team");
+            if !add_last {
+                team.add(Inventory);
+            }
+            team.scope("api").add(api());
+            cx.scope("other").add(api());
+            cx.add(Inventory);
+            if add_last {
+                team.add(Inventory);
+            }
+            Ok(())
+        });
+        let doc = app.document(&options()).await.unwrap();
+        let on = |id| {
+            doc.resource(id).unwrap().inputs.given["inventory"]
+                .on
+                .clone()
+        };
+        assert_eq!(on("team/api/Api"), ["team/Inventory"]);
+        assert_eq!(on("other/Api"), ["Inventory"]);
+        assert_eq!(doc.resources.len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn a_scope_that_adds_a_type_twice_under_different_ids_is_refused() {
+    #[derive(Default)]
+    struct Spare(&'static str);
+    impl Declare for Spare {
+        type Resource = Widget;
+        fn declare(self, _: &StackInfo) -> Widget {
+            Widget::new(if self.0.is_empty() { "Spare" } else { self.0 })
+        }
+    }
+    #[derive(Bindings)]
+    struct Uses {
+        spare: ReadWidget<Spare>,
+    }
+    fn serve(uses: &Uses, request: &str) -> String {
+        format!("{request}: {}", uses.spare.describe())
+    }
+    let app = Stack::new("test").program(|cx| async move {
+        cx.add(Spare("Left"));
+        cx.add(Spare("Right"));
+        cx.add(Func::new("User").serve(serve));
+        Ok(())
+    });
+    let error = app.document(&options()).await.unwrap_err().to_string();
+    assert!(
+        error.contains("added more than once in the root of the stack, as \"Left\" and \"Right\""),
+        "{error}"
+    );
 }
 
 struct Peer<const LEFT: bool>(String);

@@ -33,8 +33,9 @@ A provider name alone says little about which operations and options work.
   A failed update cannot lift protection. Finishing cleanup of an older
   generation can proceed while the current one is protected.
 - [x] [Namespaced bindings][namespaces]. Instantiate the notes application
-  twice. Each API reads and writes its own bucket. Bind both to an explicit
-  handle and verify that another sibling still gets its own bucket.
+  twice, each adding its bucket. Each API reads and writes its own bucket.
+  Bind both to an explicit handle and verify that a sibling that adds no
+  bucket uses the one at the root, whatever the order of the calls.
 - [x] **Spelter recovery check.** Deploy A, attempt B, then request A again.
   Keep A's original identity, remove B if owned, and get an empty next plan.
   Exercise failure both before B exists and after B has been created.

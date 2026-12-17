@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use spelter_core::invalid_id;
 
 #[cfg(not(spelter_function))]
-use crate::collect::{Collected, Declared};
+use crate::collect::{Collected, Declared, Targets};
 #[cfg(not(spelter_function))]
 use crate::registry::{Manages, Registry};
 use crate::resource::{Declare, Handle, RemovalPolicy, Resource, Run, StackInfo};
@@ -44,6 +44,8 @@ struct Shared {
     run: Mutex<Option<Run>>,
     #[cfg(not(spelter_function))]
     declared: Mutex<Declared>,
+    #[cfg(not(spelter_function))]
+    targets: Mutex<Targets>,
     #[cfg(not(spelter_function))]
     registry: Mutex<Registry>,
 }
@@ -84,6 +86,8 @@ impl Scope {
                 run: Mutex::new(None),
                 #[cfg(not(spelter_function))]
                 declared: Mutex::new(Declared::default()),
+                #[cfg(not(spelter_function))]
+                targets: Mutex::new(Targets::default()),
                 #[cfg(not(spelter_function))]
                 registry: Mutex::new(Registry::default()),
             }),
@@ -227,13 +231,25 @@ impl Scope {
         scope
     }
 
-    /// Resolve a capability's target. A binding can select an existing
-    /// handle with [`Scope::bind`]. Otherwise declare it in the host's scope.
+    /// The resource a capability naming `D` uses from this scope.
+    ///
+    /// [`Scope::bind`] selects one explicitly. Otherwise it is the `D` that
+    /// this scope or the nearest scope above it adds. If no scope on the way
+    /// to the root adds one, `D` is declared at the root of the stack. The
+    /// answer is settled when the program has finished, so the order of the
+    /// calls in the program does not matter.
     pub fn resolve<D: Declare + Default + 'static>(&self) -> Handle<D::Resource> {
-        match self.bindings.get(&TypeId::of::<D>()) {
-            Some(id) => Handle::new(id, &self.shared.owner),
-            None => self.add(D::default()),
+        if let Some(id) = self.bindings.get(&TypeId::of::<D>()) {
+            return Handle::new(id, &self.shared.owner);
         }
+        #[cfg(not(spelter_function))]
+        if !self.is_runtime() {
+            let placeholder = locked(&self.shared.targets).want::<D>(&self.path, self.origin);
+            return Handle::new(&placeholder, &self.shared.owner);
+        }
+        // Inside a function nothing is recorded, and nothing asks.
+        let id = D::default().declare(self.info()).declaration().id.clone();
+        Handle::new(&id, &self.shared.owner)
     }
 
     /// Refer to a resource declared elsewhere in this scope, even when
@@ -322,10 +338,12 @@ impl Scope {
 
     /// Read an existing object through its provider. Its attributes and
     /// bindings work like any handle. The stack never adopts or deletes it.
-    pub fn lookup<D: Declare>(&self, declaration: D) -> Handle<D::Resource> {
+    /// Capabilities that name `D` in this scope and below use it.
+    #[track_caller]
+    pub fn lookup<D: Declare + 'static>(&self, declaration: D) -> Handle<D::Resource> {
         let mut resource = declaration.declare(self.info());
         resource.declaration_mut().lookup = true;
-        self.add(resource)
+        self.insert(TypeId::of::<D>(), resource)
     }
 
     /// Declare that a resource should exist and get a typed handle to it.
@@ -333,17 +351,22 @@ impl Scope {
     /// Nothing is created here. The engine compares everything declared with
     /// the last deploy and applies the difference. Declaring the same
     /// resource twice is the same as declaring it once.
+    ///
+    /// Capabilities that name `D` in this scope and in the scopes below it
+    /// use this resource. See [`Scope::resolve`].
     #[track_caller]
-    pub fn add<D: Declare>(&self, declaration: D) -> Handle<D::Resource> {
-        let mut resource = declaration.declare(self.info());
+    pub fn add<D: Declare + 'static>(&self, declaration: D) -> Handle<D::Resource> {
+        let resource = declaration.declare(self.info());
+        self.insert(TypeId::of::<D>(), resource)
+    }
+
+    #[track_caller]
+    fn insert<R: Resource>(&self, declared_as: TypeId, mut resource: R) -> Handle<R> {
         let declaration = resource.declaration_mut();
         declaration.local.get_or_insert(self.local);
         #[cfg(not(spelter_function))]
         if declaration.provider.is_none() {
-            declaration.provider = self
-                .providers
-                .get(&TypeId::of::<<D::Resource as Resource>::Provider>())
-                .cloned();
+            declaration.provider = self.providers.get(&TypeId::of::<R::Provider>()).cloned();
         }
         if !declaration.lookup {
             declaration.removal = declaration.removal.or(self.removal);
@@ -361,8 +384,14 @@ impl Scope {
                     *run = resource.run();
                 }
             }
-            Phase::Plan | Phase::Dev => self.record(id, &local, resource),
+            Phase::Plan | Phase::Dev => {
+                #[cfg(not(spelter_function))]
+                locked(&self.shared.targets).added(declared_as, &self.path, &id);
+                self.record(id, &local, resource);
+            }
         }
+        #[cfg(spelter_function)]
+        let _ = declared_as;
         handle
     }
 
@@ -389,11 +418,16 @@ impl Scope {
             return;
         }
         // Asked before anything is locked: what a resource's code is given
-        // may declare other resources.
+        // may declare other resources. Those remember where it was declared.
+        let caller = self.origin.unwrap_or(std::panic::Location::caller());
         let given = if resource.declaration().lookup {
             Ok(crate::Given::default())
         } else {
-            resource.given(self).and_then(|given| {
+            let at = Scope {
+                origin: Some(caller),
+                ..self.clone()
+            };
+            resource.given(&at).and_then(|given| {
                 given.check_owner(self.owner())?;
                 Ok(given)
             })
@@ -404,11 +438,7 @@ impl Scope {
             locked(&self.shared.registry).ensure::<R>();
         }
         let mut declared = locked(&self.shared.declared);
-        declared.origin(
-            &id,
-            None,
-            self.origin.unwrap_or(std::panic::Location::caller()),
-        );
+        declared.origin(&id, None, caller);
         match given {
             Ok(given) => declared.record(id, kind, resource.declaration(), &given),
             Err(error) => declared.errors.push(format!("{kind} {id:?}: {error}")),
@@ -461,10 +491,12 @@ impl Scope {
         &self,
         outputs: Vec<(String, Pending)>,
     ) -> spelter_core::Result<Collected> {
+        let targets = self.settle();
         let (document, kept) = locked(&self.shared.declared).finish(
             &self.shared.info.name,
             &self.shared.info.stage,
             outputs,
+            &targets,
         )?;
         Ok(Collected {
             selection: None,
@@ -473,6 +505,49 @@ impl Scope {
             kept,
             providers: locked(&self.shared.registry).by_kind.clone(),
         })
+    }
+
+    /// Decide which resource each capability named by type uses, now that
+    /// the program has said everything it adds. A type that no scope on the
+    /// way to the root adds is declared at the root, and what that declares
+    /// is settled in turn.
+    #[cfg(not(spelter_function))]
+    fn settle(&self) -> std::collections::HashMap<String, String> {
+        let root = self.root();
+        let mut settled = std::collections::HashMap::new();
+        let mut next = 0;
+        loop {
+            // Never hold the lock while declaring: that asks for more.
+            let Some(step) = locked(&self.shared.targets).settle(next) else {
+                break;
+            };
+            next += 1;
+            let id = match step {
+                Ok(crate::collect::Settled::Added(id)) => id,
+                Ok(crate::collect::Settled::Declare { declare, origins }) => {
+                    let mut origins = origins.into_iter();
+                    let at = Scope {
+                        origin: origins.next(),
+                        ..root.clone()
+                    };
+                    let id = declare(&at);
+                    let mut declared = locked(&self.shared.declared);
+                    for origin in origins {
+                        declared.origin(&id, None, origin);
+                    }
+                    if !declared.implicit.contains(&id) {
+                        declared.implicit.push(id.clone());
+                    }
+                    id
+                }
+                Err(error) => {
+                    locked(&self.shared.declared).errors.push(error);
+                    continue;
+                }
+            };
+            settled.insert(crate::collect::Targets::placeholder(next - 1), id);
+        }
+        settled
     }
 
     /// The code of the function this process is, if the program declared it.
