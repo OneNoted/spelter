@@ -38,6 +38,17 @@ pub struct BucketAttrs {
     /// The account it is in. `None` in local Wrangler.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// The storage class new objects get.
+    #[serde(default)]
+    pub storage_class: Option<StorageClass>,
+}
+
+/// The storage class of new objects in a bucket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StorageClass {
+    #[default]
+    Standard,
+    InfrequentAccess,
 }
 
 /// An R2 bucket.
@@ -52,6 +63,8 @@ pub struct Bucket {
     /// chooses if omitted. Changing it replaces the bucket.
     #[prop(immutable)]
     pub location: Option<String>,
+    /// The storage class new objects get. `Standard` if omitted.
+    pub storage_class: Option<StorageClass>,
 }
 
 /// The capability to read, write, list and delete the objects of the

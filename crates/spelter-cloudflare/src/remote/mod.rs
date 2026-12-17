@@ -4,6 +4,7 @@ mod build;
 mod d1;
 mod domain;
 mod logs;
+mod resources;
 mod website;
 mod zone;
 
@@ -27,6 +28,7 @@ use assets::Assets;
 pub use build::{BrowserWasm, WorkerBuild};
 pub use d1::D1State;
 pub use domain::*;
+pub(crate) use resources::{Remote, find_search_instance, find_secret};
 use website::Permit;
 pub use website::{Release, Website};
 pub use zone::Zone;
@@ -619,5 +621,9 @@ impl Provider<WorkerScript> for Cloudflare {
     }
 }
 
+#[cfg(test)]
+mod conformance;
+#[cfg(test)]
+mod simulator;
 #[cfg(test)]
 mod tests;

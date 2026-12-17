@@ -39,6 +39,9 @@ pub struct NamespaceAttrs {
     /// The account it is in. `None` in local Wrangler.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Where its data is kept, if restricted.
+    #[serde(default)]
+    pub jurisdiction: Option<String>,
 }
 
 /// A Workers KV namespace.
@@ -55,6 +58,10 @@ pub struct Namespace {
     /// The namespace's title, unique in the account. Generated from the
     /// stack, stage and ID if omitted. Changing it renames the namespace.
     pub title: Option<String>,
+    /// Keep the data in this jurisdiction: `eu`, `fedramp` or `us`.
+    /// Changing it replaces the namespace.
+    #[prop(immutable)]
+    pub jurisdiction: Option<String>,
 }
 
 /// The capability to read, write, list and delete the keys of the

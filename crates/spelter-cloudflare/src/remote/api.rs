@@ -14,6 +14,9 @@ pub struct Cloudflare {
     wrangler: bool,
     token_env: Option<String>,
     local: bool,
+    account: Option<String>,
+    /// The query endpoint of the account's ownership claims, once found.
+    pub(super) claims: Arc<OnceCell<String>>,
     pub(super) publication: Option<Arc<std::sync::OnceLock<super::Permit>>>,
 }
 
@@ -30,6 +33,24 @@ impl Cloudflare {
     /// True for the local stand-in of [`Cloudflare::local`].
     pub fn is_local(&self) -> bool {
         self.local
+    }
+
+    /// Manage resources in this account. Without it, the provider reads
+    /// `CLOUDFLARE_ACCOUNT_ID`.
+    pub fn account(mut self, id: impl Into<String>) -> Self {
+        self.account = Some(id.into());
+        self
+    }
+
+    /// The account resources are managed in.
+    pub(crate) fn account_id(&self) -> Result<String> {
+        match &self.account {
+            Some(id) => {
+                super::validate_id(id)?;
+                Ok(id.clone())
+            }
+            None => super::selected_account(),
+        }
     }
 
     /// Use the current Wrangler login if CLOUDFLARE_API_TOKEN is unset.
@@ -131,6 +152,8 @@ impl Cloudflare {
             wrangler: false,
             token_env: None,
             local: false,
+            account: None,
+            claims: Arc::default(),
             publication: None,
         }
     }
@@ -196,7 +219,7 @@ spelter::contribute!(spelter::AuthProvider {
     }),
 });
 
-pub(super) struct Api {
+pub(crate) struct Api {
     http: Client,
     pub(super) base: String,
     token: String,

@@ -22,6 +22,7 @@
 //! }
 //! ```
 
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use ::worker::js_sys::{Promise, futures::JsFuture};
@@ -52,6 +53,18 @@ pub struct IndexAttrs {
     /// The account it is in. `None` in local Wrangler.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// The metadata properties queries can filter on, and their types.
+    #[serde(default)]
+    pub metadata_indexes: BTreeMap<String, MetadataType>,
+}
+
+/// The type of a metadata property an index filters on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataType {
+    String,
+    Number,
+    Boolean,
 }
 
 /// A Vectorize v2 index.
@@ -71,6 +84,9 @@ pub struct Index {
     /// A description shown in the dashboard.
     #[prop(immutable)]
     pub description: Option<String>,
+    /// Metadata properties queries can filter on, at most ten. Adding or
+    /// removing one changes the index in place.
+    pub metadata_indexes: BTreeMap<String, MetadataType>,
 }
 
 /// The capability to query and change the vectors of the index `I`.

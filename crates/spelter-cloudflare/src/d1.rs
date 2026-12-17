@@ -39,6 +39,9 @@ pub struct DatabaseAttrs {
     /// The account it is in. `None` in local Wrangler.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Whether Cloudflare places read replicas around the world.
+    #[serde(default)]
+    pub read_replication: Option<bool>,
 }
 
 /// A D1 database.
@@ -52,6 +55,9 @@ pub struct Database {
     /// chooses if omitted. Changing it replaces the database.
     #[prop(immutable)]
     pub location: Option<String>,
+    /// Let Cloudflare place read replicas around the world. Off if
+    /// omitted.
+    pub read_replication: Option<bool>,
 }
 
 /// The capability to run SQL against the database `D`: reads, writes and

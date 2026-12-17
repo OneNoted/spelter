@@ -34,6 +34,7 @@ impl Standing for Namespace {
             id: local::id(&title),
             title,
             account_id: None,
+            jurisdiction: props.jurisdiction.clone(),
         }
     }
 }
@@ -45,6 +46,8 @@ impl<T: 'static> Standing for Queue<T> {
             name: props.name.clone().unwrap_or_else(|| local::name(identity)),
             id: None,
             account_id: None,
+            delivery_delay: props.delivery_delay,
+            message_retention_period: props.message_retention_period,
         }
     }
 }
@@ -55,6 +58,7 @@ impl Standing for Bucket {
         BucketAttrs {
             name: props.name.clone().unwrap_or_else(|| local::name(identity)),
             account_id: None,
+            storage_class: props.storage_class,
         }
     }
 }
@@ -67,6 +71,7 @@ impl Standing for Database {
             id: local::id(&name),
             name,
             account_id: None,
+            read_replication: props.read_replication,
         }
     }
 }
@@ -77,6 +82,7 @@ impl Standing for Index {
         IndexAttrs {
             name: props.name.clone().unwrap_or_else(|| local::name(identity)),
             account_id: None,
+            metadata_indexes: props.metadata_indexes.clone(),
         }
     }
 }
@@ -133,8 +139,7 @@ fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<PublicAttrs<R>> {
     Ok(attrs)
 }
 
-/// The remote halves of these resources are managed through Cloudflare's
-/// REST API, resource by resource.
+/// The remote half of the Worker resource is not wired yet.
 fn remote<R: spelter::Resource>(cloud: &Cloudflare) -> Result<&Cloudflare> {
     let _ = cloud;
     Err(Error::invalid(format!(
@@ -143,15 +148,40 @@ fn remote<R: spelter::Resource>(cloud: &Cloudflare) -> Result<&Cloudflare> {
     )))
 }
 
-macro_rules! stand_in_provider {
+/// A resource the provider creates: a local stand-in, or the REST API.
+macro_rules! managed_provider {
     ($resource:ty $(, $generic:ident)?) => {
         impl$(<$generic: 'static>)? Provider<$resource> for Cloudflare {
+            /// The provider needs to create, change and delete exactly what
+            /// the props describe, and nothing else in the account.
+            fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+                spelter::Description {
+                    access: Some(serde_json::json!({ "manages": r.props })),
+                    ..Default::default()
+                }
+            }
+
+            fn physical_key(
+                &self,
+                identity: spelter::Identity<'_>,
+                props: &<$resource as spelter::Resource>::Props,
+            ) -> Result<String> {
+                let address = <$resource as crate::remote::Remote>::address(identity, props);
+                if self.is_local() {
+                    return Ok(address);
+                }
+                Ok(format!(
+                    "{}/{}/{address}",
+                    self.account_id()?,
+                    <$resource as crate::remote::Remote>::KIND
+                ))
+            }
+
             async fn plan(&self, request: Planning<'_, $resource>) -> Result<Forecast<$resource>> {
                 if self.is_local() {
                     return local_plan(request).await;
                 }
-                remote::<$resource>(self)?;
-                Ok(request.forecast())
+                self.remote_plan(request).await
             }
 
             async fn observe(
@@ -161,36 +191,70 @@ macro_rules! stand_in_provider {
                 if self.is_local() {
                     return local_observe(request);
                 }
-                remote::<$resource>(self)?;
-                Ok(None)
+                self.remote_observe(request).await
             }
 
             async fn apply(&self, request: Apply<'_, $resource>) -> Result<PublicAttrs<$resource>> {
                 if self.is_local() {
                     return local_apply(request);
                 }
-                remote::<$resource>(self)?;
-                Err(Error::invalid("unreachable"))
+                self.remote_apply(request).await
             }
 
             async fn delete(&self, request: Delete<'_, $resource>) -> Result<()> {
                 if self.is_local() {
                     return local::delete(<$resource as Standing>::KIND, request.identity);
                 }
-                remote::<$resource>(self)?;
-                Ok(())
+                self.remote_delete(request).await
             }
         }
     };
 }
 
-stand_in_provider!(Namespace);
-stand_in_provider!(Queue<T>, T);
-stand_in_provider!(Bucket);
-stand_in_provider!(Database);
-stand_in_provider!(Index);
-stand_in_provider!(SearchInstance);
-stand_in_provider!(Secret);
+managed_provider!(Namespace);
+managed_provider!(Queue<T>, T);
+managed_provider!(Bucket);
+managed_provider!(Database);
+managed_provider!(Index);
+
+/// Something outside the stack that the program looks up: never created,
+/// changed or deleted.
+macro_rules! lookup_provider {
+    ($resource:ty, $find:path) => {
+        impl Provider<$resource> for Cloudflare {
+            async fn plan(&self, request: Planning<'_, $resource>) -> Result<Forecast<$resource>> {
+                local_plan(request).await
+            }
+
+            async fn observe(
+                &self,
+                request: Observe<'_, $resource>,
+            ) -> Result<Option<Found<PublicAttrs<$resource>>>> {
+                if self.is_local() {
+                    return local_observe(request);
+                }
+                $find(self, request).await
+            }
+
+            async fn apply(&self, _: Apply<'_, $resource>) -> Result<PublicAttrs<$resource>> {
+                Err(Error::invalid(format!(
+                    "Spelter does not create {}; declare it with `cx.lookup`",
+                    <$resource as spelter::Resource>::TYPE
+                )))
+            }
+
+            async fn delete(&self, _: Delete<'_, $resource>) -> Result<()> {
+                Err(Error::invalid(format!(
+                    "Spelter does not delete {}, which it only looks up",
+                    <$resource as spelter::Resource>::TYPE
+                )))
+            }
+        }
+    };
+}
+
+lookup_provider!(SearchInstance, crate::remote::find_search_instance);
+lookup_provider!(Secret, crate::remote::find_secret);
 
 impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {

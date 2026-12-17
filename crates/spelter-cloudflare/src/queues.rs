@@ -62,6 +62,12 @@ pub struct QueueAttrs {
     /// The account it is in. `None` in local Wrangler.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Seconds every message waits before delivery.
+    #[serde(default)]
+    pub delivery_delay: Option<u32>,
+    /// Seconds an unconsumed message is kept.
+    #[serde(default)]
+    pub message_retention_period: Option<u32>,
 }
 
 /// A Cloudflare queue whose messages are `T`, as JSON.
@@ -79,6 +85,14 @@ pub struct QueueProps {
     /// Omit for a name generated from the stack, stage and ID.
     #[serde(default)]
     pub name: Option<String>,
+    /// Seconds every message waits before delivery. Cloudflare's default
+    /// if omitted.
+    #[serde(default)]
+    pub delivery_delay: Option<u32>,
+    /// Seconds an unconsumed message is kept. Cloudflare's default if
+    /// omitted.
+    #[serde(default)]
+    pub message_retention_period: Option<u32>,
 }
 
 impl<T> Queue<T> {
@@ -93,6 +107,19 @@ impl<T> Queue<T> {
     /// The queue's name. Changing it replaces the queue.
     pub fn name(mut self, name: impl Into<Input<String>>) -> Self {
         self.declaration.set::<String>("name", name);
+        self
+    }
+
+    /// Seconds every message waits before it is delivered.
+    pub fn delivery_delay(mut self, seconds: impl Into<Input<u32>>) -> Self {
+        self.declaration.set::<u32>("delivery_delay", seconds);
+        self
+    }
+
+    /// Seconds an unconsumed message is kept before it is dropped.
+    pub fn message_retention_period(mut self, seconds: impl Into<Input<u32>>) -> Self {
+        self.declaration
+            .set::<u32>("message_retention_period", seconds);
         self
     }
 }
