@@ -121,6 +121,18 @@ mod tests {
     use super::failed;
 
     #[test]
+    fn a_handler_error_reaches_the_caller_with_its_type_and_message() {
+        let body = serde_json::to_vec(&crate::lambda::diagnose(crate::lambda::Error::from(
+            "the queue is full",
+        )))
+        .unwrap();
+        assert_eq!(
+            failed("publish", "Unhandled", &body).to_string(),
+            "publish failed (Unhandled, HandlerError): the queue is full"
+        );
+    }
+
+    #[test]
     fn a_function_error_keeps_the_message_the_function_gave() {
         let body = br#"{"errorType":"&alloc::string::String","errorMessage":"the queue is full"}"#;
         assert_eq!(

@@ -351,7 +351,11 @@ impl App {
             },
             false,
         );
-        (self.program)(scope.clone()).await?;
+        (self.program)(scope.clone()).await.map_err(|error| {
+            error.context(format!(
+                "the stack program failed while the function {function:?} was starting. The program also runs when a function starts, to find its handler, so its body should only declare: read files and call services inside handlers"
+            ))
+        })?;
         scope.settle();
         let Some(run) = scope.take_run() else {
             return Err(Error::msg(format!(

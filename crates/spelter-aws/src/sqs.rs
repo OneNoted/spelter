@@ -532,7 +532,7 @@ where
     Err: Into<Diagnostic> + core::marker::Send,
 {
     async fn answer(self) -> std::result::Result<BatchResponse, Diagnostic> {
-        self.map_err(Into::into)
+        self.map_err(lambda::diagnose)
     }
 }
 

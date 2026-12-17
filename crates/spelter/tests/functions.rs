@@ -439,6 +439,26 @@ async fn a_function_started_without_its_wiring_says_what_is_missing() {
     );
 }
 
+/// A program that reads a file the function does not have fails when the
+/// function starts, and says that the program runs there too.
+#[tokio::test]
+async fn a_program_that_fails_when_a_function_starts_says_why_it_ran() {
+    let app = Stack::new("test").program(|cx| async move {
+        let motto = std::fs::read_to_string("motto-that-is-not-there.txt")?;
+        cx.add(Widget::new("Sign").label(motto));
+        cx.add(api());
+        Ok(())
+    });
+    let error = app.serve("Api").await.unwrap_err().to_string();
+    assert!(
+        error.starts_with(
+            "the stack program failed while the function \"Api\" was starting. The program also runs when a function starts, to find its handler, so its body should only declare: read files and call services inside handlers: "
+        ),
+        "{error}"
+    );
+    assert!(error.contains("No such file or directory"), "{error}");
+}
+
 #[tokio::test]
 async fn serving_a_function_the_program_does_not_declare_is_an_error() {
     let cloud = Cloud::default();

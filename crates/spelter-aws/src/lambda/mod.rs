@@ -71,8 +71,8 @@ pub use function::{
     NoHandler, NoReply, SecretValue, Variable,
 };
 pub use lambda_http::{self, Body, Request, RequestExt, Response};
-pub use lambda_runtime::{self, Context};
-pub use trigger::{Answer, Trigger, context};
+pub use lambda_runtime::{self, Context, Diagnostic};
+pub use trigger::{Answer, HANDLER_ERROR, Trigger, context, diagnose};
 #[cfg(feature = "sqs")]
 pub(crate) use trigger::{Respond, serve_events};
 

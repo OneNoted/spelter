@@ -142,6 +142,52 @@ async fn a_function_the_program_only_names_answers() {
     handler.kill().await.unwrap();
 }
 
+async fn refuse(_: &(), order: String) -> Result<String, lambda::Error> {
+    Err(format!("{order} is out of stock").into())
+}
+
+/// A handler's error reaches its caller with a type the caller can match
+/// on and the message the handler gave.
+#[tokio::test]
+async fn a_handler_error_reaches_the_caller_by_name() {
+    if std::env::var_os("SPELTER_TEST_REFUSE").is_some() {
+        let app = Stack::new("shop").program(|cx| async move {
+            cx.add(Function::new("Refuse").handler(refuse));
+            Ok(())
+        });
+        app.serve("Refuse").await.unwrap();
+        return;
+    }
+    let local = LocalLambda::start().await.unwrap();
+    let mut handler = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_handler_error_reaches_the_caller_by_name",
+            "--nocapture",
+        ])
+        .env("SPELTER_TEST_REFUSE", "1")
+        .envs(local.env("Refuse", "test"))
+        .envs(local.wiring(&json!({})))
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let order = json!("tea");
+    tokio::select! {
+        reply = local.invoke(&order) => {
+            let error = reply.unwrap_err().to_string();
+            assert!(
+                error.contains(r#"{"errorType":"HandlerError","errorMessage":"tea is out of stock"}"#),
+                "{error}"
+            );
+        }
+        stopped = handler.wait() => panic!("the function stopped: {stopped:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("no answer within 30 seconds"),
+    }
+    handler.kill().await.unwrap();
+}
+
 /// A long-lived host can review the same stack twice after a source edit.
 /// Compile a real executable in an isolated workspace with no AWS calls.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]

@@ -173,7 +173,7 @@ where
     async fn answer(self) -> std::result::Result<Response<Body>, Diagnostic> {
         match self {
             Ok(response) => Ok(response.into_response().await),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(diagnose(error)),
         }
     }
 }
@@ -201,8 +201,29 @@ where
     Err: Into<Diagnostic> + Send,
 {
     async fn answer(self) -> std::result::Result<R, Diagnostic> {
-        self.map_err(Into::into)
+        self.map_err(diagnose)
     }
+}
+
+/// The type a caller is told a handler's error has when the handler did
+/// not choose one.
+pub const HANDLER_ERROR: &str = "HandlerError";
+
+/// What Lambda tells a caller about a handler's error.
+///
+/// Lambda's runtime names an error after the Rust type it was converted
+/// from, which for a handler's [`lambda::Error`](crate::lambda::Error) is
+/// `&alloc::boxed::Box<dyn core::error::Error + Send + Sync>`: nothing a
+/// caller can use. Such an error is named [`HANDLER_ERROR`] instead, and
+/// keeps its message. A handler that returns a [`Diagnostic`] it built
+/// chooses the type itself.
+pub fn diagnose(error: impl Into<Diagnostic>) -> Diagnostic {
+    let mut diagnostic = error.into();
+    // The runtime's own conversions name the borrowed value's type.
+    if diagnostic.error_type.starts_with('&') {
+        diagnostic.error_type = HANDLER_ERROR.to_string();
+    }
+    diagnostic
 }
 
 /// Serve events that arrive as JSON of the type `A`, which `decode` turns
@@ -232,4 +253,26 @@ where
         let runtime: LocalBoxFuture<'_, _> = Box::pin(lambda_runtime::run(service));
         runtime.await.map_err(serve_failed)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Diagnostic, HANDLER_ERROR, diagnose};
+
+    #[test]
+    fn a_handler_error_is_named_for_callers() {
+        let error: crate::lambda::Error = "the queue is full".into();
+        assert_eq!(
+            diagnose(error),
+            Diagnostic {
+                error_type: HANDLER_ERROR.into(),
+                error_message: "the queue is full".into(),
+            }
+        );
+        let chosen = Diagnostic {
+            error_type: "QueueFull".into(),
+            error_message: "try later".into(),
+        };
+        assert_eq!(diagnose(chosen.clone()), chosen);
+    }
 }
