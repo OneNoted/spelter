@@ -167,6 +167,43 @@ RBAC inference. Separate plan approval is still required for the exact
 operations, code, inputs and deletions. The permission file alone cannot
 authorize deployment.
 
+### Prove a property of the declaration
+
+Put a trusted Lean file named `spelter.lean` in the project root. For
+example, [Notes](../examples/notes/spelter.lean) forbids runtime deletion.
+
+```lean
+import Spelter
+open Spelter
+
+theorem nobody_deletes_notes :
+    ∀ p ∈ stack.principals, ¬ stack.mayDelete p "Notes" := by decide
+```
+
+Run `cargo spelter prove --stage demo` with the pinned Lean toolchain.
+Pass another trusted file with `cargo spelter prove review.lean --stage demo`.
+A failed theorem prints its name and Lean's diagnostic and fails the command.
+`cargo spelter permissions --lean` exports the generated stack module.
+[Jobs](../examples/jobs/spelter.lean) shows exact sender and receiver lists.
+
+The proof concerns the access the current program asks its providers to
+apply, as they report it. It trusts the program, provider disclosure, report
+projection and decoding. A provider can under-report. The proof cannot
+establish cloud enforcement, network reachability or handler behavior.
+Unknown requests print a diagnostic and grant the principal every modeled
+action on every target. See the [library](../crates/spelter-engine/proof/README.md)
+for supported statements, managed policy assumptions and proof boundaries.
+
+The [Notes emulator test](../examples/notes/tests/emulator.rs)
+`deploying_gives_the_function_exactly_what_its_bindings_name` compares the
+inline IAM policy with four expected action/resource pairs. The [Jobs test](../examples/jobs/tests/queue.rs)
+`a_queue_binds_both_lambdas_and_owns_its_mapping` checks two consumer actions.
+Neither verifies managed policy contents or general provider fidelity.
+
+Both the Rust project and the selected Lean file can run code. Protect the
+policy in CI. This command works without a plan and grants no deployment
+approval. Keep the resolved allowlist and approval checks for deployment.
+
 ### Inspect a refusal
 
 `verify FILE --policy access.json --json` returns the complete comparison
