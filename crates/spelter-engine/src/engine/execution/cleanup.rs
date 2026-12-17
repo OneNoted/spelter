@@ -4,7 +4,9 @@ use super::super::{Engine, Event, approval};
 use super::{Doomed, Rows};
 use crate::plan::Action;
 use futures_util::future::join_all;
-use spelter_core::{Delete, Error, ErrorKind, Identity, Observe, Result, Retired, Row, Transition};
+use spelter_core::{
+    Delete, DeleteReason, Error, ErrorKind, Identity, Observe, Result, Retired, Row, Transition,
+};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -20,7 +22,8 @@ impl Engine<'_> {
                 return Ok(());
             };
             if !row.retain() {
-                self.delete_retired(rows, &row, &old, true).await?;
+                self.delete_retired(rows, &row, &old, DeleteReason::MakingWay)
+                    .await?;
             }
             rows.record(
                 id,
@@ -39,10 +42,12 @@ impl Engine<'_> {
         rows: &Rows<'_>,
         row: &Row,
         old: &Retired,
-        before_replacement: bool,
+        reason: DeleteReason,
     ) -> Result<()> {
+        let before_replacement = reason == DeleteReason::MakingWay;
         let provider = self.provider_of(row, old.provider())?;
         let request = Delete {
+            reason,
             identity: Identity {
                 stack: rows.stack,
                 stage: rows.stage,
@@ -176,7 +181,8 @@ impl Engine<'_> {
         for old in row.retired() {
             // Retained objects stay in the cloud; only the record goes.
             if !row.retain() {
-                self.delete_retired(rows, row, old, false).await?;
+                self.delete_retired(rows, row, old, DeleteReason::Replaced)
+                    .await?;
             }
             rows.record(
                 row.id(),
@@ -193,7 +199,8 @@ impl Engine<'_> {
             Action::Forget
         } else {
             let current = row.current().clone().retire(false);
-            self.delete_retired(rows, row, &current, false).await?;
+            self.delete_retired(rows, row, &current, DeleteReason::Removed)
+                .await?;
             Action::Delete
         };
         rows.record(row.id(), Transition::Forget).await?;

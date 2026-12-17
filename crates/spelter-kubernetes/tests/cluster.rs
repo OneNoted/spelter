@@ -1682,6 +1682,92 @@ async fn a_recreate_successor_stops_the_old_pods_before_its_own_start() -> Resul
     Ok(())
 }
 
+/// The web Service, and a rolling Deployment that depends on it, so that a
+/// destroy deletes the Deployment while its Service still selects the pods.
+/// A rendered chart orders its objects this way.
+fn web_behind_its_service(ns: &str, state: &MemoryState, workload: bool) -> spelter::App {
+    let name = ns.to_owned();
+    Stack::new("labels")
+        .provide(Kubernetes::context(context()))
+        .state(state.clone())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let web = Namespace::existing(&cx.scope("web"), name);
+                let labels = json!({"app.kubernetes.io/name":"web"});
+                let service = web.apply("Service", json!({"apiVersion":"v1","kind":"Service",
+                    "metadata":{"name":"web"},
+                    "spec":{"selector":labels,"ports":[{"name":"app","port":8080,"targetPort":"app"}]}}))?;
+                if workload {
+                    let mut deployment = json!({
+                        "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},
+                        "spec":{"replicas":2,"strategy":{"type":"RollingUpdate"},"minReadySeconds":3,
+                            "progressDeadlineSeconds":120,"selector":{"matchLabels":labels},
+                            "template":{"metadata":{"labels":labels},"spec":{
+                                "automountServiceAccountToken":false,
+                                "containers":[{"name":"web","image":ALPINE,
+                                    "command":["sh","-c",SERVE],
+                                    "ports":[{"name":"app","containerPort":8080}],
+                                    "readinessProbe":{"tcpSocket":{"port":"app"},"periodSeconds":2}}]}}}
+                    });
+                    deployment["metadata"]["namespace"] = json!(web.name());
+                    cx.scope("web").add(
+                        spelter_kubernetes::Object::new(
+                            "Workload",
+                            spelter_kubernetes::Manifest::new(deployment)?,
+                        )
+                        .after([service.name.clone()]),
+                    );
+                }
+                Ok(())
+            }
+        })
+}
+
+fn web_replica_sets(ns: &str) -> usize {
+    let sets: serde_json::Value =
+        serde_json::from_str(&kubectl(&["-n", ns, "get", "replicasets", "-o", "json"])).unwrap();
+    sets["items"].as_array().unwrap().len()
+}
+
+/// Only a replacement keeps the old pods serving. A Deployment that is
+/// removed, or whose stage is destroyed, takes its pods with it, even while
+/// a Service of its name still selects them.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_removed_deployment_takes_its_pods_while_its_service_still_selects_them() -> Result<()> {
+    let ns = format!("handover-removed-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let options = Options::stage("test");
+
+    // Removed from the program. The Service stays.
+    let state = MemoryState::new();
+    web_behind_its_service(&ns, &state, true)
+        .deploy(&options)
+        .await?;
+    wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
+    let service_only = web_behind_its_service(&ns, &state, false);
+    service_only.deploy(&options).await?;
+    wait_for("the removed Deployment's pods to go", || {
+        web_pods(&ns).is_empty() && web_replica_sets(&ns) == 0
+    });
+    assert!(service_only.plan(&options).await?.is_noop());
+    assert_eq!(service_only.drift(&options).await?.exit_code(), 0);
+    service_only.destroy(&options).await?;
+
+    // Destroyed. The Deployment depends on the Service, so it goes first.
+    let state = MemoryState::new();
+    let both = web_behind_its_service(&ns, &state, true);
+    both.deploy(&options).await?;
+    wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
+    both.destroy(&options).await?;
+    wait_for("the destroyed stack's pods to go", || {
+        web_pods(&ns).is_empty() && web_replica_sets(&ns) == 0
+    });
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn new_pods_that_never_become_ready_leave_the_old_ones_serving() -> Result<()> {

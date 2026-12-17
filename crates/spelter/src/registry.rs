@@ -462,6 +462,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
             let known = request.attrs.map(public::<R>).transpose()?;
             self.provider
                 .delete(Delete {
+                    reason: request.reason,
                     identity: request.identity,
                     props: &props,
                     attrs: known.as_ref(),

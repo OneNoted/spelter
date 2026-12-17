@@ -1183,8 +1183,11 @@ impl Provider<Object> for Kubernetes {
         let api = self.api(manifest).await?;
         // Replacing a rolling Deployment, for example to change its selector,
         // must not take its Service down. Its pods keep serving until the
-        // replacement is available. A Recreate Deployment stops first.
-        let handover = rolling_deployment(manifest) && self.serving(manifest).await?;
+        // replacement is available. A Recreate Deployment stops first. The
+        // engine says whether a replacement follows. A removal or a destroy
+        // takes the pods with it.
+        let handover =
+            rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
         if let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? {
             if !owned(&object, req.identity.instance, req.attrs) {
                 return Err(Error::conflict(format!(

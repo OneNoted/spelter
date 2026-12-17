@@ -2,10 +2,7 @@
 //! its pods over when a changed selector replaces it.
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::{
-    apps::v1::ReplicaSet,
-    core::v1::{Pod, Service},
-};
+use k8s_openapi::api::{apps::v1::ReplicaSet, core::v1::Pod};
 use kube::{
     Api, ResourceExt,
     api::{DeleteParams, DynamicObject, Preconditions},
@@ -31,43 +28,23 @@ pub(crate) fn rolling_deployment(manifest: &Manifest) -> bool {
 pub(crate) type Restarts = BTreeMap<(String, String), i32>;
 
 impl Kubernetes {
-    /// Whether the workload's own Service still routes to these pods. On
-    /// removal Spelter deletes the Service first, so a Service that still
-    /// selects them means the Deployment is being replaced.
-    pub(crate) async fn serving(&self, manifest: &Manifest) -> Result<bool> {
-        let Some(namespace) = manifest.namespace() else {
-            return Ok(false);
-        };
-        let api = Api::<Service>::namespaced(self.session().await?.client.clone(), namespace);
-        let Some(service) = api.get_opt(manifest.name()).await.map_err(classify)? else {
-            return Ok(false);
-        };
-        let labels = &manifest.as_json()["spec"]["template"]["metadata"]["labels"];
-        let selector = service
-            .spec
-            .and_then(|spec| spec.selector)
-            .unwrap_or_default();
-        Ok(!selector.is_empty() && selector.iter().all(|(key, value)| labels[key] == **value))
-    }
-
     // A Deployment's selector is fixed, so changing it replaces the
     // Deployment, deleting the old one first. The old pods then:
     //
     //   old        new        new ready            new never ready
-    //   rolling*   rolling    serve until then     keep serving, deploy fails
-    //   rolling*   recreate   stop before it starts; nothing serves if it fails
-    //   rolling    any        stop with the old Deployment, before the new starts
+    //   rolling    rolling    serve until then     keep serving, deploy fails
+    //   rolling    recreate   stop before it starts; nothing serves if it fails
     //   recreate   any        stop with the old Deployment, before the new starts
     //
-    // * while the old Deployment's own Service still selects its pods. It is
-    // then deleted without its ReplicaSets, which keep running without a
-    // controller (`left_behind`). Every apply of a Deployment of that name
-    // releases them, whatever its strategy, so a deploy stopped at any point
-    // converges on the next. Deleting it, for example on removal after its
-    // Service has gone, releases them too. A new Deployment that leaves its
+    // The engine says when a replacement follows (`DeleteReason::MakingWay`).
+    // A rolling Deployment is then deleted without its ReplicaSets, which keep
+    // running without a controller (`left_behind`). Every apply of a
+    // Deployment of that name releases them, whatever its strategy, so a
+    // deploy stopped at any point converges on the next. A Deployment that is
+    // removed, or whose stage is destroyed, takes its pods with it, and so
+    // does any later delete of that name. A new Deployment that leaves its
     // count to kubectl or an autoscaler starts with as many pods as they ran,
-    // so an autoscaled workload keeps its capacity through the change. In
-    // the rows without `*` it starts with one pod until the autoscaler acts.
+    // so an autoscaled workload keeps its capacity through the change.
 
     /// The ReplicaSets that a deleted Deployment of this name left running:
     /// no controller, the owner annotation that the Deployment controller

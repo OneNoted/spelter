@@ -229,9 +229,28 @@ pub struct Apply<'a> {
     pub attrs: Option<&'a Value>,
 }
 
+/// Why the engine deletes one generation of a resource.
+///
+/// A provider needs this where taking the old object away and putting the
+/// new one in its place are not the same call, for example to keep the old
+/// one serving until its successor is ready. It must not guess it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteReason {
+    /// The resource is gone from the program, or its stage is destroyed.
+    /// Nothing takes its place.
+    Removed,
+    /// A newer generation of the same resource already exists elsewhere.
+    Replaced,
+    /// A newer generation is about to be created in this one's place. It
+    /// could not exist beside this one, so this one goes first.
+    MakingWay,
+}
+
 /// Delete a resource.
 #[derive(Clone, Copy, Debug)]
 pub struct Delete<'a> {
+    /// Why it is deleted.
+    pub reason: DeleteReason,
     /// Which resource.
     pub identity: Identity<'a>,
     /// The props it was deployed with, with secrets as fingerprints.

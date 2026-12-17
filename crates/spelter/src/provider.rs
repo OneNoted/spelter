@@ -10,7 +10,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 
 use serde::Serialize;
-use spelter_core::{Effect, Hidden, Identity, Opaque, Partial, Result, Tree};
+use spelter_core::{DeleteReason, Effect, Hidden, Identity, Opaque, Partial, Result, Tree};
 
 use crate::resource::{Attrs, Resource};
 use crate::value::Output;
@@ -252,6 +252,9 @@ pub struct Apply<'a, R: Resource> {
 
 /// The input of [`Provider::delete`].
 pub struct Delete<'a, R: Resource> {
+    /// Why it is deleted: removed for good, already replaced, or making
+    /// way for a successor that is about to be created in its place.
+    pub reason: DeleteReason,
     /// Which instance of which resource.
     pub identity: Identity<'a>,
     /// The props it was deployed with.
