@@ -177,6 +177,33 @@ pub trait Resource: Sized + 'static {
     /// `cx` is otherwise the scope the parent was added to: a capability
     /// that a companion names by type is settled from there, as the
     /// parent's own capabilities are.
+    ///
+    /// # What every host that runs code follows
+    ///
+    /// Lambda is the first host built this way (`spelter_aws::lambda::Trigger`),
+    /// and the others copy its shape. A resource that runs code follows four
+    /// rules:
+    ///
+    /// 1. **Companions follow their parent.** What delivers an event to the
+    ///    code, such as an event source mapping, is declared here and never
+    ///    beside the resource by hand, and follows it as described above.
+    /// 2. **A trigger's grant goes under a reserved field.** What the host
+    ///    needs for an event to reach the code is joined to the handler's
+    ///    bindings in [`given`](Resource::given) with [`Given::nest`] under
+    ///    a field that starts with `@`. [`Grant::field`](crate::Grant::field)
+    ///    refuses such names, so the running code can drop those fields
+    ///    before it connects the handler's bindings and lose nothing.
+    /// 3. **Handlers are found by the same rule at deploy and run time.** The
+    ///    running artifact evaluates the program with
+    ///    [`App::serve`](crate::App::serve), which settles the declared types
+    ///    the program names as the deployer does, and runs the resource whose
+    ///    ID the platform gives it through [`run`](Resource::run). A host
+    ///    finds its handler no other way, so a function the program only
+    ///    names is found as it was deployed.
+    /// 4. **One handler per event type.** Code is given as plain functions
+    ///    of the bindings and one event, and the event's type chooses what
+    ///    starts it. A resource takes at most one handler for each type of
+    ///    event.
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
         let _ = (cx, this);
     }

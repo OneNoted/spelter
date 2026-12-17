@@ -1,0 +1,10 @@
+error[E0119]: conflicting implementations of trait `Trigger` for type `Tick`
+  --> tests/ui/trigger_for_an_event_that_deserializes.rs:15:1
+   |
+15 | impl Trigger for Tick {
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: conflicting implementation in crate `spelter_aws`:
+           - impl<T, R> Trigger<R> for T
+             where T: DeserializeOwned, T: std::marker::Send, T: 'static, R: Serialize, R: std::marker::Send, R: 'static;
+   = note: upstream crates may add a new impl of trait `_::_serde::Serialize` for type `spelter_aws::lambda::NoReply` in future versions

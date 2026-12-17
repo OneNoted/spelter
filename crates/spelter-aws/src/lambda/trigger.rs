@@ -15,7 +15,8 @@ use super::function::{Function, NoHandler, NoReply, serve_failed};
 
 /// How the runtime reaches a handler: borrow what the function is given,
 /// hand it one event, and get back what Lambda sends to the caller.
-#[doc(hidden)]
+///
+/// [`Trigger::serve`] is handed one and passes it to [`serve_events`].
 pub type Respond<B, E, O> = Arc<
     dyn for<'a> Fn(&'a B, E) -> BoxFuture<'a, std::result::Result<O, Diagnostic>> + Send + Sync,
 >;
@@ -33,11 +34,92 @@ pub type Respond<B, E, O> = Arc<
 ///   function answers with `R`, and
 ///   [`lambda::Invoke`](crate::lambda) calls it with those types.
 ///
+/// # A trigger of your own
+///
 /// A new kind of event is one implementation of this trait, beside the
-/// type, and an [`Answer`] for what its handler returns. It can ask the
-/// function's role for what Lambda needs to deliver the event, and
-/// declare resources beside the function, such as an event source
-/// mapping.
+/// type, in any crate, and an [`Answer`] for what its handler returns. It
+/// can ask the function's role for what Lambda needs to deliver the event
+/// ([`grant`](Trigger::grant)), declare what delivers it beside the
+/// function ([`companions`](Trigger::companions)), and keep settings that
+/// methods on the function set ([`Options`](Trigger::Options), changed
+/// through [`Function::options_mut`] from an extension trait).
+///
+/// Every event Lambda delivers arrives as JSON, so
+/// [`serve`](Trigger::serve) hands [`serve_events`] a function from that
+/// JSON to the event. [`context`] then works inside the handler, and a
+/// handler's error reaches the caller as [`diagnose`] names it.
+///
+/// The event type itself must not implement `Deserialize`. Any type that
+/// does is already an event, one a caller invokes the function with (the
+/// implementation for `T: DeserializeOwned` below), so implementing this
+/// trait for it fails with E0119. Deserialize a private type and turn it
+/// into the event in `serve`, as [`sqs::Batch`](crate::sqs::Batch) does:
+///
+/// ```
+/// use serde::Deserialize;
+/// use spelter::futures::future::LocalBoxFuture;
+/// use spelter_aws::lambda::{self, Answer, Diagnostic, Respond, Trigger};
+///
+/// /// The time a schedule fired.
+/// pub struct Tick {
+///     pub time: String,
+/// }
+///
+/// /// How a tick arrives.
+/// #[derive(Deserialize)]
+/// struct Scheduled {
+///     time: String,
+/// }
+///
+/// impl Trigger for Tick {
+///     type Out = ();
+///     type Options = ();
+///
+///     fn serve<B: Send + Sync + 'static>(
+///         given: B,
+///         respond: Respond<B, Self, ()>,
+///     ) -> LocalBoxFuture<'static, spelter::Result<()>> {
+///         lambda::serve_events(given, |event: Scheduled| Tick { time: event.time }, respond)
+///     }
+/// }
+///
+/// impl Answer<Tick> for Result<(), lambda::Error> {
+///     async fn answer(self) -> Result<(), Diagnostic> {
+///         self.map_err(lambda::diagnose)
+///     }
+/// }
+///
+/// async fn tick(_: &(), tick: Tick) -> Result<(), lambda::Error> {
+///     println!("ticked at {}", tick.time);
+///     Ok(())
+/// }
+///
+/// let clock: lambda::Function<(), Tick> = lambda::Function::new("Clock").handler(tick);
+/// # let _ = clock;
+/// ```
+///
+/// # What every host follows
+///
+/// Lambda is the first host built this way, and others copy its shape.
+/// These are the rules, for this trait and for a host's own:
+///
+/// 1. **Companions follow their parent.** What delivers an event is
+///    declared in [`companions`](Trigger::companions), and is declared as
+///    the function is: its removal policy, protection, adoption, provider,
+///    local mode and renames. Its ID begins with the function's.
+/// 2. **A trigger's grant goes under a reserved field.** What the role
+///    needs for the event to arrive is placed beside the handler's
+///    bindings under `@event`. A binding field cannot start with `@`, and
+///    the running code drops those fields before it connects the
+///    handler's bindings.
+/// 3. **Handlers are found by the same rule at deploy and run time.** The
+///    running artifact runs the program, settles the types it names as
+///    the deployer does, and runs the resource whose ID the platform gives
+///    it. A function the program only names is declared by both.
+/// 4. **One handler per event type.** A function's code is a plain
+///    function of its bindings and one event, and the event's type chooses
+///    the trigger. Lambda takes one handler; a host with several takes one
+///    for each type of event.
 #[diagnostic::on_unimplemented(
     message = "a function whose handler takes `{Self}` cannot answer with `{R}`",
     label = "not an event a Lambda function can be started with",
@@ -45,8 +127,8 @@ pub type Respond<B, E, O> = Arc<
     note = "a function invoked with JSON takes a type that implements `Deserialize`, and its reply type, which implements `Serialize`, is the third parameter of `lambda::Function`"
 )]
 pub trait Trigger<R = NoReply>: Sized + Send + 'static {
-    /// What Lambda sends back for one event.
-    #[doc(hidden)]
+    /// What Lambda sends back for one event: what [`Answer::answer`]
+    /// gives [`serve`](Trigger::serve). `()` for an event nothing waits on.
     type Out: Send + 'static;
 
     /// What a program can say about how this event reaches the function,
@@ -76,7 +158,8 @@ pub trait Trigger<R = NoReply>: Sized + Send + 'static {
     }
 
     /// Run the Lambda runtime with this handler until the process ends.
-    #[doc(hidden)]
+    /// Pass `given` and `respond` to [`serve_events`] with a function from
+    /// the event's JSON to the event.
     fn serve<B: Send + Sync + 'static>(
         given: B,
         respond: Respond<B, Self, Self::Out>,
@@ -98,8 +181,8 @@ pub trait Trigger<R = NoReply>: Sized + Send + 'static {
     note = "a function invoked with JSON returns `Result<R, lambda::Error>`, and `R` is the third parameter of `lambda::Function`"
 )]
 pub trait Answer<E: Trigger<R>, R = NoReply>: Send + Sized {
-    /// What Lambda sends back.
-    #[doc(hidden)]
+    /// What Lambda sends back. Turn an error into what a caller is told
+    /// with [`diagnose`].
     fn answer(self) -> impl Future<Output = std::result::Result<E::Out, Diagnostic>> + Send;
 }
 
@@ -227,8 +310,12 @@ pub fn diagnose(error: impl Into<Diagnostic>) -> Diagnostic {
 }
 
 /// Serve events that arrive as JSON of the type `A`, which `decode` turns
-/// into what the handler takes.
-pub(crate) fn serve_events<A, B, E, O>(
+/// into what the handler takes, until the process ends.
+///
+/// This is how every [`Trigger`] serves: each event runs `respond` with
+/// what the function is given, and inside it [`context`] is the
+/// invocation's.
+pub fn serve_events<A, B, E, O>(
     given: B,
     decode: fn(A) -> E,
     respond: Respond<B, E, O>,

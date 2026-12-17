@@ -304,6 +304,15 @@ Two consequences follow, and both are deliberate.
   names, through `lambda::Invoke<F>` for example, is deployed and finds its
   handler when it starts.
 
+A host that runs code follows four rules, written out on
+[`Resource::companions`](../crates/spelter/src/resource.rs) and on
+`lambda::Trigger`: companions follow their parent; a trigger's grant goes
+under a reserved `@` field; handlers are found by the same rule at deploy
+and run time; one handler per event type. A trigger written outside
+`spelter-aws` implements `lambda::Trigger` and serves with
+`lambda::serve_events`; its event type deserializes a private type rather
+than implementing `Deserialize` itself.
+
 What each host still does differently, as of 2026-12-17:
 
 | | Lambda | Workers | Kubernetes |

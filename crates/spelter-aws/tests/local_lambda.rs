@@ -188,6 +188,76 @@ async fn a_handler_error_reaches_the_caller_by_name() {
     handler.kill().await.unwrap();
 }
 
+/// An event of this crate's own: the time a schedule fired. A trigger
+/// written outside `spelter-aws`, the way its documentation says.
+struct Tick {
+    time: String,
+}
+
+#[derive(Deserialize)]
+struct Scheduled {
+    time: String,
+}
+
+impl lambda::Trigger for Tick {
+    type Out = String;
+    type Options = ();
+
+    fn serve<B: Send + Sync + 'static>(
+        given: B,
+        respond: lambda::Respond<B, Self, String>,
+    ) -> spelter::futures::future::LocalBoxFuture<'static, spelter::Result<()>> {
+        lambda::serve_events(given, |event: Scheduled| Tick { time: event.time }, respond)
+    }
+}
+
+impl lambda::Answer<Tick> for Result<String, lambda::Error> {
+    async fn answer(self) -> Result<String, lambda::Diagnostic> {
+        self.map_err(lambda::diagnose)
+    }
+}
+
+async fn tock(_: &(), tick: Tick) -> Result<String, lambda::Error> {
+    let context = lambda::context().ok_or("a handler runs within an invocation")?;
+    Ok(format!("{} {}", tick.time, context.request_id))
+}
+
+/// A trigger defined outside the crate serves its event, and its handler
+/// sees the invocation it answers.
+#[tokio::test]
+async fn a_trigger_of_another_crate_serves_and_sees_its_invocation() {
+    if std::env::var_os("SPELTER_TEST_TICK").is_some() {
+        let app = Stack::new("clock").program(|cx| async move {
+            cx.add(Function::new("Clock").handler(tock));
+            Ok(())
+        });
+        app.serve("Clock").await.unwrap();
+        return;
+    }
+    let local = LocalLambda::start().await.unwrap();
+    let mut handler = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_trigger_of_another_crate_serves_and_sees_its_invocation",
+            "--nocapture",
+        ])
+        .env("SPELTER_TEST_TICK", "1")
+        .envs(local.env("Clock", "test"))
+        .envs(local.wiring(&json!({})))
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let event = json!({ "time": "noon" });
+    tokio::select! {
+        reply = local.invoke(&event) => assert_eq!(reply.unwrap(), json!("noon local-1")),
+        stopped = handler.wait() => panic!("the function stopped: {stopped:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("no answer within 30 seconds"),
+    }
+    handler.kill().await.unwrap();
+}
+
 /// A long-lived host can review the same stack twice after a source edit.
 /// Compile a real executable in an isolated workspace with no AWS calls.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]

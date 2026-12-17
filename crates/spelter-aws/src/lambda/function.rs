@@ -309,10 +309,13 @@ impl Host for Function {
 }
 
 impl<B, E: Trigger<R>, R> Function<B, E, R> {
-    /// What the program said about how the event reaches the function. A
-    /// trigger's own methods on `Function` change it.
-    #[cfg(feature = "sqs")]
-    pub(crate) fn options_mut(&mut self) -> &mut E::Options {
+    /// What the program said about how the event reaches the function: the
+    /// trigger's [`Options`](Trigger::Options).
+    ///
+    /// The trigger's own methods change it, such as
+    /// `sqs::Batch`'s `batch_size`. A trigger defined in another crate
+    /// adds such methods with an extension trait for `Function<B, E>`.
+    pub fn options_mut(&mut self) -> &mut E::Options {
         &mut self.options
     }
 

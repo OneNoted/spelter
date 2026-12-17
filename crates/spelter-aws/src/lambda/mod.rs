@@ -72,9 +72,7 @@ pub use function::{
 };
 pub use lambda_http::{self, Body, Request, RequestExt, Response};
 pub use lambda_runtime::{self, Context, Diagnostic};
-pub use trigger::{Answer, HANDLER_ERROR, Trigger, context, diagnose};
-#[cfg(feature = "sqs")]
-pub(crate) use trigger::{Respond, serve_events};
+pub use trigger::{Answer, HANDLER_ERROR, Respond, Trigger, context, diagnose, serve_events};
 
 /// The error type handlers return: any boxed error. spelter errors and AWS
 /// SDK errors both convert into it with `?`.
