@@ -303,6 +303,8 @@ impl Namespace {
             }
             if cluster {
                 declaration = declaration.adopt_if(false);
+            } else {
+                declaration = self.follow(declaration);
             }
             let handle = scope.add(declaration);
             current.push(handle.name.clone());

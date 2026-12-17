@@ -328,8 +328,11 @@ A scope's policy only makes this stronger: a protecting scope protects
 them, and a destroying scope does not destroy them. To let one go, say so
 on it: `ns.apply_with("cache", claim, RemovalPolicy::Destroy)`,
 `Object::new(...).destroy()`, or `.destroy()` on a dedicated namespace. A
-chart's objects take Helm's policy. Delete a retained object yourself
-once its data may go.
+namespace that may go takes everything in it, so what holds data in it
+goes too, and a plan lists each such object as deleted rather than call
+one retained. Say `.destroy()` when the namespace is created, before
+anything is added to it. A chart's objects take Helm's policy. Delete a
+retained object yourself once its data may go.
 
 ## Reconciliation
 

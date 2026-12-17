@@ -81,7 +81,14 @@ pub struct Namespace {
     pub(crate) parent: Option<Handle<Object>>,
     /// What the program chose for a dedicated namespace's removal. It is
     /// declared once the program has finished, with this choice.
-    removal: Arc<Mutex<Option<RemovalPolicy>>>,
+    removal: Arc<Mutex<Removal>>,
+}
+
+#[derive(Default)]
+struct Removal {
+    chosen: Option<RemovalPolicy>,
+    /// Something that holds data was declared in it.
+    holds_data: bool,
 }
 
 impl Namespace {
@@ -114,7 +121,7 @@ impl Namespace {
         let (scope, removal) = (at_caller(cx), ns.removal.clone());
         cx.on_settle(move || {
             let namespace = Object::new("Namespace", manifest).adopt_if(false);
-            let chosen = *removal.lock().unwrap();
+            let chosen = removal.lock().unwrap().chosen;
             scope.add(match chosen {
                 Some(policy) => removal_policy(namespace, policy),
                 None => namespace,
@@ -126,7 +133,10 @@ impl Namespace {
 
     /// Delete a dedicated namespace, and everything in it, when its stage
     /// is destroyed or it is removed, instead of retaining it. For a stage
-    /// whose data may go with it, such as a demo.
+    /// whose data may go with it, such as a demo. What holds data in it
+    /// then goes too, and a plan lists each, rather than call one retained
+    /// that the namespace's deletion takes anyway. Say it when the
+    /// namespace is created, before anything is added to it.
     pub fn destroy(self) -> Self {
         self.removal_policy(RemovalPolicy::Destroy)
     }
@@ -137,8 +147,30 @@ impl Namespace {
     }
 
     fn removal_policy(self, policy: RemovalPolicy) -> Self {
-        *self.removal.lock().unwrap() = Some(policy);
+        let mut removal = self.removal.lock().unwrap();
+        if removal.holds_data && policy == RemovalPolicy::Destroy {
+            let name = self.name.clone();
+            self.cx.on_settle(move || {
+                bail!("namespace {name} is to be destroyed, but something that holds data was added to it first and would be retained while the namespace takes it. Say .destroy() when you create the namespace, before you add to it")
+            });
+        }
+        removal.chosen = Some(policy);
+        drop(removal);
         self
+    }
+
+    /// An object declared in this namespace. In a namespace that may go,
+    /// what holds data goes with it.
+    pub(crate) fn follow(&self, object: Object) -> Object {
+        if !object.holds_data() {
+            return object;
+        }
+        let mut removal = self.removal.lock().unwrap();
+        removal.holds_data = true;
+        match removal.chosen {
+            Some(RemovalPolicy::Destroy) => object.destroy(),
+            _ => object,
+        }
     }
 
     /// Give each stage a dedicated namespace. Preserve case and separators
@@ -210,7 +242,7 @@ impl Namespace {
     ) -> Result<Handle<Object>> {
         let manifest = self.manifest(id, serde_json::to_value(object)?)?;
         let object = Object::new(id, manifest).after(self.parent.iter().map(|p| &p.name));
-        Ok(self.cx.add(removal_policy(object, removal)))
+        Ok(self.cx.add(removal_policy(self.follow(object), removal)))
     }
 
     #[track_caller]
@@ -260,7 +292,7 @@ impl Namespace {
         if let Some(parent) = &self.parent {
             deps.push(parent.name.clone());
         }
-        Ok(cx.add(Object::new(id, manifest).after(deps)))
+        Ok(cx.add(self.follow(Object::new(id, manifest).after(deps))))
     }
 
     pub(crate) fn manifest(&self, id: &str, mut object: Value) -> Result<Manifest> {

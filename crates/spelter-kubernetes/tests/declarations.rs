@@ -899,3 +899,46 @@ async fn what_cannot_be_recreated_is_retained_unless_the_program_says_otherwise(
     assert!(!namespace.retain && !namespace.protect);
     Ok(())
 }
+
+/// A namespace that may go takes everything in it, so what holds data in
+/// it goes too, and a plan says so for each claim rather than retain one
+/// that the namespace's deletion takes anyway.
+#[tokio::test]
+async fn what_holds_data_follows_a_namespace_that_may_go() -> Result<()> {
+    let claim = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"data"},
+        "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}});
+    let app = {
+        let claim = claim.clone();
+        Stack::new("data").program(move |cx| {
+            let claim = claim.clone();
+            async move {
+                let ns = Namespace::stage(&cx)?.destroy();
+                ns.apply("data", claim)?;
+                Ok(())
+            }
+        })
+    };
+    let document = app.document(&Options::stage("dev")).await?;
+    for id in ["Namespace", "data"] {
+        let resource = document.resource(id).unwrap();
+        assert!(!resource.retain && !resource.protect, "{id}");
+    }
+
+    // Saying so after something is in it would leave that retained.
+    let late = Stack::new("data").program(move |cx| {
+        let claim = claim.clone();
+        async move {
+            let ns = Namespace::stage(&cx)?;
+            ns.apply("data", claim)?;
+            let _ = ns.destroy();
+            Ok(())
+        }
+    });
+    let error = late
+        .document(&Options::stage("dev"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("before"), "{error}");
+    Ok(())
+}

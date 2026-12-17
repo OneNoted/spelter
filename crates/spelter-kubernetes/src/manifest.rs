@@ -258,6 +258,11 @@ impl IntoManifest for Input<Manifest> {
 }
 
 impl Object {
+    /// Whether deleting it loses what cannot be recreated.
+    pub(crate) fn holds_data(&self) -> bool {
+        self.holds_data
+    }
+
     /// Declare a `Kubernetes.Object` with this ID: its name within the stack.
     pub fn new(id: impl Into<String>, manifest: impl IntoManifest) -> Self {
         let (manifest, holds_data) = manifest.into_manifest();

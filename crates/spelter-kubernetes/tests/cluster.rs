@@ -1375,6 +1375,41 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
     Ok(())
 }
 
+/// A namespace the program lets go takes its claims, and the plan says
+/// each goes rather than call one retained.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> Result<()> {
+    let ns = format!("letgo-{}", std::process::id());
+    let name = ns.clone();
+    let options = Options::stage("test");
+    let app = Stack::new("letgo")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let namespace = Namespace::dedicated(&cx, name)?.destroy();
+                namespace.apply(
+                    "data",
+                    json!({"apiVersion":"v1","kind":"PersistentVolumeClaim",
+                    "metadata":{"name":"data"},"spec":{"accessModes":["ReadWriteOnce"],
+                        "resources":{"requests":{"storage":"1Mi"}}}}),
+                )?;
+                Ok(())
+            }
+        });
+    app.deploy(&options).await?;
+    let plan = app.plan_destroy(&options).await?;
+    for id in ["Namespace", "data"] {
+        let change = plan.change(id).unwrap();
+        assert_eq!(change.action, Action::Delete, "{}", plan.render(false));
+    }
+    app.destroy(&options).await?;
+    assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes() -> Result<()> {
