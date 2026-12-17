@@ -49,6 +49,12 @@ pub trait Trigger<R = NoReply>: Sized + Send + 'static {
     #[doc(hidden)]
     type Out: Send + 'static;
 
+    /// What a program can say about how this event reaches the function,
+    /// beside the function's own props: for a queue, how messages are
+    /// batched and what its subscription was called before. Methods on
+    /// [`Function`] for this event set it. `()` for most events.
+    type Options: Default + 'static;
+
     /// What the function's role must allow for Lambda to deliver this
     /// event. Most events need nothing.
     fn grant(cx: &Scope) -> Result<Given> {
@@ -61,12 +67,12 @@ pub trait Trigger<R = NoReply>: Sized + Send + 'static {
     /// mode and renames (see [`Resource::companions`](spelter::Resource::companions)).
     /// Name it with the function's ID followed by what it is, as in
     /// `ConsumeSubscription`. Most events need nothing.
-    fn companions<B>(cx: &Scope, function: &Handle<Function<B, Self, R>>)
+    fn companions<B>(cx: &Scope, function: &Handle<Function<B, Self, R>>, options: &Self::Options)
     where
         B: Bindings<Function> + Send + Sync,
         R: 'static,
     {
-        let _ = (cx, function);
+        let _ = (cx, function, options);
     }
 
     /// Run the Lambda runtime with this handler until the process ends.
@@ -129,6 +135,7 @@ async fn within<T>(context: Option<Context>, work: impl Future<Output = T>) -> T
 #[doc(hidden)]
 impl Trigger for NoHandler {
     type Out = ();
+    type Options = ();
 
     fn serve<B: Send + Sync + 'static>(
         _: B,
@@ -140,6 +147,7 @@ impl Trigger for NoHandler {
 
 impl Trigger for Request {
     type Out = Response<Body>;
+    type Options = ();
 
     fn serve<B: Send + Sync + 'static>(
         given: B,
@@ -176,6 +184,7 @@ where
     R: Serialize + Send + 'static,
 {
     type Out = R;
+    type Options = ();
 
     fn serve<B: Send + Sync + 'static>(
         given: B,

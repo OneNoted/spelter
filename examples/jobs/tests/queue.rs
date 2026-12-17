@@ -1,5 +1,6 @@
-use spelter::{MemoryState, Options, Stack, serde_json::json};
+use spelter::{Action, MemoryState, Options, Stack, serde_json::json};
 use spelter_aws::lambda::testing::{LocalLambda, with_local_bootstrap};
+use spelter_aws::{lambda, sqs};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -352,6 +353,108 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
         stopped = local.wait() => panic!("a dev service exited: {stopped:?}"),
         () = tokio::time::sleep(Duration::from_secs(12)) => panic!("undelivered jobs: {:?}", counts().await),
     }
+}
+
+/// What a consumer was given before its event chose its trigger: the
+/// right to poll the queue, as a binding of its own.
+struct PollJobs;
+
+impl spelter::Bindings<lambda::Function> for PollJobs {
+    type Wiring = String;
+
+    fn grant(cx: &spelter::Scope) -> spelter::Result<spelter::Grant<lambda::Function, String>> {
+        let queue = cx.resolve::<jobs::Jobs>();
+        Ok(spelter::Grant::new("AWS.SQS.QueueEventSource", &queue.arn)
+            .may("consume", &queue)
+            .allow(spelter_aws::iam::Statement::allow(
+                [
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage",
+                    "sqs:GetQueueAttributes",
+                ],
+                [&queue.arn],
+            )))
+    }
+
+    async fn connect(_: String, _: &lambda::Env) -> spelter::Result<Self> {
+        Ok(PollJobs)
+    }
+}
+
+async fn poll(_: &PollJobs, _: String) -> Result<String, lambda::Error> {
+    Ok(String::new())
+}
+
+async fn drain(_: &(), batch: sqs::Batch<jobs::Jobs>) -> sqs::BatchResponse {
+    batch
+        .process(|_| async { Ok::<_, lambda::Error>(()) })
+        .await
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_consumer_keeps_the_mapping_its_program_named() {
+    with_local_bootstrap(upgrade()).await.unwrap();
+}
+
+/// A consumer deployed when the program named its mapping `Delivery`
+/// upgrades to one whose event declares the mapping: the plan renames the
+/// mapping, replaces nothing, and leaves nothing to do.
+async fn upgrade() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let client = aws_sdk_lambda::Client::new(&config);
+    let state = MemoryState::new();
+    let options = Options::stage("upgrade");
+    let before = Stack::new("jobs")
+        .state(state.clone())
+        .program(|cx| async move {
+            let queue = cx.add(jobs::Jobs);
+            let consumer = cx.add(lambda::Function::new("Consume").handler(poll));
+            cx.add(sqs::Subscription::new(
+                "Delivery",
+                &queue.arn,
+                &consumer.arn,
+            ));
+            Ok(spelter::outputs! { arn: queue.arn })
+        });
+    let deployment = before.deploy(&options).await.unwrap();
+    let uuid = deployment.resources["Delivery"]["uuid"].clone();
+    let after = Stack::new("jobs")
+        .state(state.clone())
+        .program(|cx| async move {
+            let queue = cx.add(jobs::Jobs);
+            cx.add(
+                lambda::Function::new("Consume")
+                    .handler(drain)
+                    .subscription_renamed_from("Delivery"),
+            );
+            Ok(spelter::outputs! { arn: queue.arn })
+        });
+    let plan = after.plan(&options).await.unwrap();
+    let mapping = plan.change("ConsumeSubscription").unwrap();
+    assert_eq!(mapping.renamed_from.as_deref(), Some("Delivery"), "{plan}");
+    assert!(plan.change("Delivery").is_none(), "{plan}");
+    for change in &plan.changes {
+        assert!(
+            !matches!(
+                change.action,
+                Action::Create | Action::Adopt | Action::Replace | Action::Delete
+            ),
+            "{plan}"
+        );
+    }
+    let deployment = after.deploy(&options).await.unwrap();
+    assert_eq!(deployment.resources["ConsumeSubscription"]["uuid"], uuid);
+    assert!(after.plan(&options).await.unwrap().is_noop());
+    let arn: String = deployment.output("arn").unwrap();
+    let mappings = client
+        .list_event_source_mappings()
+        .event_source_arn(&arn)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mappings.event_source_mappings().len(), 1);
+    after.destroy(&options).await.unwrap();
 }
 
 // The SDK contract is shared with external providers. Use SQS operations

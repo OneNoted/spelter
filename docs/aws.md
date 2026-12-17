@@ -131,7 +131,10 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
 - A handler that takes `sqs::Batch<Jobs>` consumes `Jobs`. Adding it lets
   its role poll and delete from `Jobs` and declares its event source
   mapping, `ConsumeSubscription`, beside it. A batch yields `Job`s; a body
-  that is not a `Job` is retried on its own.
+  that is not a `Job` is retried on its own. A consumer deployed when the
+  program named its mapping, as in `.subscribe(&cx, "Delivery")`, keeps it
+  with `.subscription_renamed_from("Delivery")`: the next deploy renames
+  the mapping instead of creating it again.
 - A handler that takes anything else that deserializes is invoked with it.
   Its declared type names the reply: `lambda::Function<Publisher, Job,
   String>`. A caller holds `lambda::Invoke<Publish>`, whose `invoke` takes a

@@ -202,3 +202,21 @@ async fn a_consumers_mapping_follows_the_consumer() {
     // The queue is not the consumer's companion: it keeps the default.
     assert_eq!(doc.resource("Jobs").unwrap().provider.name, None);
 }
+
+/// A consumer that named its mapping itself says what it was called.
+#[tokio::test]
+async fn a_consumer_names_what_its_mapping_was_called() {
+    let app = Stack::new("jobs").program(|cx| async move {
+        cx.scope("team").add(
+            lambda::Function::new("Drain")
+                .handler(drain)
+                .subscription_renamed_from("Delivery"),
+        );
+        Ok(spelter::outputs! {})
+    });
+    let doc = app.document(&Options::stage("test")).await.unwrap();
+    assert_eq!(
+        doc.resource("team/DrainSubscription").unwrap().former,
+        ["team/Delivery"]
+    );
+}

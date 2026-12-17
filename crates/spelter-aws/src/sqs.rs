@@ -387,6 +387,34 @@ where
     }
 }
 
+/// How a queue's messages reach its consumer. Set it with the methods of
+/// a [`Function`] whose handler takes a [`Batch`].
+#[derive(Default)]
+pub struct Delivery {
+    former: Vec<String>,
+}
+
+impl<B, Q, T> Function<B, Batch<Q>>
+where
+    Q: Declare<Resource = Queue<T>> + Default + 'static,
+    T: 'static,
+{
+    /// Claim the state of this consumer's subscription, its event source
+    /// mapping, under an ID it had before. Relative to the function's
+    /// scope; a leading slash starts at the root of the stack.
+    ///
+    /// The subscription's ID is the function's ID followed by
+    /// `Subscription`. A consumer deployed when the program named the
+    /// subscription itself, as in `.subscribe(&cx, "Delivery")`, says that
+    /// name here, and its mapping is renamed instead of created again.
+    /// Renaming the function renames the subscription without this. Call
+    /// it repeatedly with the most recent ID first.
+    pub fn subscription_renamed_from(mut self, previous: impl Into<String>) -> Self {
+        self.options_mut().former.push(previous.into());
+        self
+    }
+}
+
 /// A consumer of `Q` may poll and delete from it, and has an event source
 /// mapping that reports partial batch failures.
 impl<Q, T> Trigger for Batch<Q>
@@ -395,22 +423,24 @@ where
     T: 'static,
 {
     type Out = BatchResponse;
+    type Options = Delivery;
 
     fn grant(cx: &Scope) -> Result<Given> {
         Given::of::<Function, Consume<Q>>(cx)
     }
 
-    fn companions<B>(cx: &Scope, function: &Handle<Function<B, Self>>)
+    fn companions<B>(cx: &Scope, function: &Handle<Function<B, Self>>, delivery: &Delivery)
     where
         B: Bindings<Function> + core::marker::Send + Sync,
     {
         let queue = cx.resolve::<Q>();
         let id = function.id().rsplit('/').next().unwrap_or_default();
-        cx.add(Subscription::new(
-            format!("{id}Subscription"),
-            &queue.arn,
-            &function.arn,
-        ));
+        let mut subscription =
+            Subscription::new(format!("{id}Subscription"), &queue.arn, &function.arn);
+        for previous in &delivery.former {
+            subscription = subscription.renamed_from(previous.clone());
+        }
+        cx.add(subscription);
     }
 
     fn serve<B: core::marker::Send + Sync + 'static>(

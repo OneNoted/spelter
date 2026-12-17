@@ -73,7 +73,7 @@ struct Failure {
 impl<F, B, E, R> Invoke<F>
 where
     F: Declare<Resource = Function<B, E, R>>,
-    E: Serialize,
+    E: Trigger<R> + Serialize,
     R: DeserializeOwned,
 {
     /// Invoke the function with `event` and wait for its reply. A function

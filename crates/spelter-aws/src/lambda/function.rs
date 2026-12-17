@@ -230,11 +230,16 @@ const HANDLER_FIELD: &str = "@handler";
 ///
 /// Everything but the handler has a default: 256 MB, a 10 second timeout,
 /// x86-64, no URL. A function without a handler cannot be declared.
-pub struct Function<B = NoHandler, E = NoHandler, R = NoReply> {
+pub struct Function<B = NoHandler, E = NoHandler, R = NoReply>
+where
+    E: Trigger<R>,
+{
     declaration: Declaration,
     build: Build,
     architecture: Architecture,
     serve: Option<ServeFn<B>>,
+    /// What the program said about how the event reaches the function.
+    options: E::Options,
     event: PhantomData<fn(E) -> R>,
 }
 
@@ -251,6 +256,7 @@ impl Function {
             build: Build::default(),
             architecture: Architecture::default(),
             serve: None,
+            options: (),
             event: PhantomData,
         }
         .with_code()
@@ -280,6 +286,7 @@ impl Function {
             build: self.build,
             architecture: self.architecture,
             serve: Some(Arc::new(move |given: B| E::serve(given, respond.clone()))),
+            options: E::Options::default(),
             event: PhantomData,
         }
     }
@@ -299,7 +306,14 @@ impl Host for Function {
     type Env = Env;
 }
 
-impl<B, E, R> Function<B, E, R> {
+impl<B, E: Trigger<R>, R> Function<B, E, R> {
+    /// What the program said about how the event reaches the function. A
+    /// trigger's own methods on `Function` change it.
+    #[cfg(feature = "sqs")]
+    pub(crate) fn options_mut(&mut self) -> &mut E::Options {
+        &mut self.options
+    }
+
     /// The function's code is a prop like any other: the hash of what the
     /// program builds. It is worked out when the stack is planned, so the
     /// build runs then.
@@ -448,7 +462,7 @@ where
     }
 
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
-        E::companions(cx, this);
+        E::companions(cx, this, &self.options);
     }
 
     fn run(self) -> Option<Run> {
