@@ -42,6 +42,8 @@ use spelter_engine::{
 
 #[path = "simulation/features.rs"]
 mod features;
+#[path = "simulation/mixed.rs"]
+mod mixed;
 
 const PASSWORD: &str = "generated-secret-78425";
 
@@ -671,6 +673,15 @@ struct ThingSpec {
     region: u64,
     size: u64,
     uses: Uses,
+    lifecycle: Lifecycle,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Lifecycle {
+    former: Option<String>,
+    peer: Option<usize>,
+    retain: bool,
+    protect: bool,
 }
 
 type Spec = Vec<ThingSpec>;
@@ -740,6 +751,7 @@ fn edit(rng: &mut Rng, spec: &mut Spec, next_id: &mut usize) {
                         region: rng.below(3) as u64,
                         size: 1 + rng.below(4) as u64,
                         uses,
+                        lifecycle: Lifecycle::default(),
                     },
                 );
                 *next_id += 1;
@@ -790,7 +802,17 @@ fn document(spec: &Spec) -> Document {
                     });
                 }
             }
-            json!({ "id": thing.id, "type": "Sim.Thing", "props": props })
+            let mut resource = json!({ "id": thing.id, "type": "Sim.Thing", "props": props,
+                "retain": thing.lifecycle.retain, "protect": thing.lifecycle.protect });
+            if let Some(old) = &thing.lifecycle.former {
+                resource["renamedFrom"] = json!([old]);
+            }
+            if let Some(index) = thing.lifecycle.peer {
+                let peer = &spec[index].id;
+                resource["given"] = json!({"peer":{"capability":"Sim.Peer","on":[peer],"allow":[],
+                    "wiring":{"$ref":[peer,"name"]}}});
+            }
+            resource
         })
         .collect();
     let outputs: BTreeMap<&String, Value> = spec
@@ -934,7 +956,9 @@ impl Machine {
             let name = name.as_ref().expect("checked above");
             let object = &cloud[name];
             if world.durable.rows.get(&thing.id).is_none_or(|row| {
-                row.current().instance() != object.instance
+                row.retain() != thing.lifecycle.retain
+                    || row.protect() != thing.lifecycle.protect
+                    || row.current().instance() != object.instance
                     || row.current().attrs().and_then(|a| a["name"].as_str()) != Some(name)
             }) {
                 return Err(format!(
@@ -947,7 +971,14 @@ impl Machine {
                 Uses::NameOf(index) => names[*index].clone().unwrap_or_default(),
                 Uses::SizeOf(index) => format!("size {}", spec[*index].size),
             };
-            if (object.region, object.size, &object.label) != (thing.region, thing.size, &label) {
+            let peer = thing.lifecycle.peer.and_then(|i| names[i].as_deref());
+            if (
+                object.region,
+                object.size,
+                &object.label,
+                object.peer.as_deref(),
+            ) != (thing.region, thing.size, &label, peer)
+            {
                 return Err(format!(
                     "{name} is {object:?}, the document says region {}, size {}, label {label:?}",
                     thing.region, thing.size
@@ -1404,6 +1435,7 @@ fn the_same_saved_plan_recovers_at_every_durable_boundary() {
                 region,
                 size,
                 uses: Uses::Nothing,
+                lifecycle: Lifecycle::default(),
             }];
             // Deleting first is only safe on a standalone object.
             if !delete_first {
@@ -1412,6 +1444,7 @@ fn the_same_saved_plan_recovers_at_every_durable_boundary() {
                     region: 1,
                     size,
                     uses: Uses::NameOf(0),
+                    lifecycle: Lifecycle::default(),
                 });
             }
             things
