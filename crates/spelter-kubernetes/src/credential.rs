@@ -50,25 +50,77 @@ fn validate<'a>(ns: &str, name: &str, keys: impl IntoIterator<Item = &'a str>) -
 }
 
 impl Namespace {
+    /// Replace a generated Secret with new random values without renaming it
+    /// in source. Start at 1 and raise the number for each later rotation.
+    /// Rotation N creates a new Secret `NAME.rN`, moves every workload that
+    /// reads it in the same deploy, then deletes the old one. Deployments
+    /// roll and Jobs run again. A consumer that stores the value, such as a
+    /// database password, must accept the new one.
+    pub fn rotate_secret(&self, name: &str, rotation: u32) -> Result<()> {
+        validate(&self.name, name, ["key"])?;
+        let mut catalog = self.catalog.lock().unwrap();
+        if catalog
+            .rotations
+            .insert(name.into(), rotation)
+            .is_some_and(|other| other != rotation)
+        {
+            bail!("Secret {name} has two different rotations");
+        }
+        let cx = self.cx.at_caller();
+        let place = self.place();
+        let name = name.to_owned();
+        self.deferred.push(Box::new(move |catalog| {
+            if !catalog.secrets.contains_key(&name) {
+                let error = Error::invalid(format!(
+                    "rotate_secret names {name}, which no generated key in namespace {} uses",
+                    place.name
+                ));
+                place.fail(&cx, &name, error);
+            }
+        }));
+        Ok(())
+    }
+
     /// Generate immutable 256-bit credentials on first creation. Values
-    /// are never outputs. To rotate, declare a new name and switch consumers.
+    /// are never outputs. Rotate them with [`Namespace::rotate_secret`].
     #[track_caller]
     pub fn random_secret(&self, name: &str, keys: &[&str]) -> Result<Handle<RandomSecret>> {
         validate(&self.name, name, keys.iter().copied())?;
-        let keys = keys.iter().copied().collect::<BTreeSet<_>>();
-        let resource = RandomSecret::new(name, &self.name, name)
-            .keys(keys.iter().copied())
-            .after(self.parent.iter().map(|p| &p.name))
-            .adopt_if(false);
-        let handle = self.cx.add(resource);
-        self.catalog.lock().unwrap().secrets.insert(
+        let keys = keys
+            .iter()
+            .map(|key| key.to_string())
+            .collect::<BTreeSet<_>>();
+        let mut catalog = self.catalog.lock().unwrap();
+        if let Some(existing) = catalog.secrets.get(name) {
+            if existing.keys != keys {
+                bail!(
+                    "Secret {name} is generated with keys {:?} and {:?}. Use separate names for independent credentials",
+                    existing.keys,
+                    keys
+                );
+            }
+            return Ok(existing.handle.clone());
+        }
+        // Declared once the namespace is complete, with its rotation.
+        let handle = self.cx.reference::<RandomSecret>(name);
+        catalog.secrets.insert(
             name.into(),
             crate::namespace::Keys {
                 handle: handle.clone(),
-                keys: keys.into_iter().map(str::to_string).collect(),
+                keys: keys.clone(),
                 digest: None,
             },
         );
+        let cx = self.cx.at_caller();
+        let (namespace, parent) = (self.name.clone(), self.parent.clone());
+        let name = name.to_owned();
+        self.deferred.push(Box::new(move |catalog| {
+            let resource = RandomSecret::new(&name, namespace, catalog.secret_name(&name))
+                .keys(keys)
+                .after(parent.iter().map(|p| &p.name))
+                .adopt_if(false);
+            cx.add(resource);
+        }));
         Ok(handle)
     }
 }
@@ -118,11 +170,15 @@ impl Provider<RandomSecret> for Kubernetes {
         let Some(props) = req.props else {
             return Ok(req.forecast());
         };
+        // A rotation changes the immutable name, which plans a replacement.
         if let Some(prior) = req.prior
             && prior.props.name == props.name
             && prior.props.keys != props.keys
         {
-            bail!("generated secrets are immutable. Use a new name and switch consumers");
+            bail!(
+                "generated secrets are immutable. Rotate {} with Namespace::rotate_secret to change its keys",
+                props.name
+            );
         }
         Ok(req.forecast().know(|out| &out.name, &props.name))
     }

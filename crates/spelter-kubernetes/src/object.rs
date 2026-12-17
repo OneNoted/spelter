@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use kube::{
     Api, ResourceExt,
@@ -14,6 +17,47 @@ use tokio::time::{Instant, sleep};
 use crate::Kubernetes;
 
 pub(crate) const OWNER: &str = "spelter.run/owner";
+/// The versions of the Secrets that a long-running pod template reads.
+pub(crate) const SECRETS: &str = "spelter.run/secrets";
+
+/// Secrets read by a pod template whose containers keep running. Kubelet
+/// resolves a Secret only when a container starts. A Job's new pods
+/// already read the current value.
+fn secret_names(manifest: &Manifest) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if manifest.group_version().0 != "apps"
+        || !matches!(manifest.kind(), "Deployment" | "StatefulSet" | "DaemonSet")
+    {
+        return names;
+    }
+    let spec = &manifest.as_json()["spec"]["template"]["spec"];
+    let mut add = |name: &Value| {
+        if let Some(name) = name.as_str() {
+            names.insert(name.to_owned());
+        }
+    };
+    for field in ["initContainers", "containers"] {
+        for container in spec[field].as_array().into_iter().flatten() {
+            for var in container["env"].as_array().into_iter().flatten() {
+                add(&var["valueFrom"]["secretKeyRef"]["name"]);
+            }
+            for source in container["envFrom"].as_array().into_iter().flatten() {
+                add(&source["secretRef"]["name"]);
+            }
+        }
+    }
+    for volume in spec["volumes"].as_array().into_iter().flatten() {
+        add(&volume["secret"]["secretName"]);
+        for source in volume["projected"]["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            add(&source["secret"]["name"]);
+        }
+    }
+    names
+}
 
 /// A single, public object with a stable name. There is deliberately no
 /// constructor for Secret bodies. Use a secretKeyRef or a mounted volume.
@@ -506,9 +550,14 @@ fn check_admission(manifest: &Manifest, live: &Value) -> Result<()> {
     Ok(())
 }
 
-fn attributes(manifest: &Manifest, object: &DynamicObject) -> Result<ObjectAttrs> {
+fn attributes(
+    manifest: &Manifest,
+    object: &DynamicObject,
+    secrets: Option<&str>,
+) -> Result<ObjectAttrs> {
     let live = serde_json::to_value(object)?;
     let data = project(&manifest.0, &live);
+    let rolled = live["spec"]["template"]["metadata"]["annotations"][SECRETS].as_str();
     // Keep ownership observable so an operator can still remove the object.
     // A changed control must participate even if all declared fields match.
     let digest = if check_admission(manifest, &live).is_err() {
@@ -517,6 +566,9 @@ fn attributes(manifest: &Manifest, object: &DynamicObject) -> Result<ObjectAttrs
             data,
             crate::inspect::admission_fields(&live),
         ))?)
+    } else if secrets.is_some() && secrets != rolled {
+        // A Secret changed after the pods started. Plan another rollout.
+        crate::sha(&serde_json::to_vec(&("secrets changed", data))?)
     } else {
         crate::sha(&serde_json::to_vec(&data)?)
     };
@@ -541,9 +593,13 @@ async fn submit(
     owner: &str,
     current: Option<&DynamicObject>,
     dry_run: bool,
+    secrets: Option<&str>,
 ) -> Result<std::result::Result<DynamicObject, Vec<String>>> {
     let manager = format!("spelter-{owner}");
     let mut desired = manifest.desired(owner);
+    if let Some(secrets) = secrets {
+        desired["spec"]["template"]["metadata"]["annotations"][SECRETS] = json!(secrets);
+    }
     let object = if let Some(current) = current {
         if current.metadata.deletion_timestamp.is_some() {
             return Err(Error::not_ready(format!(
@@ -753,6 +809,33 @@ async fn delete_revision(api: &Api<DynamicObject>, object: &DynamicObject) -> Re
 type Restarts = Option<BTreeMap<(String, String), i32>>;
 
 impl Kubernetes {
+    /// The current version of each Secret that a long-running pod template
+    /// reads, as one digest. A new version must change the template to reach
+    /// running pods. Only names, UIDs and resourceVersions enter the digest,
+    /// never anything derived from a Secret's data.
+    async fn secret_versions(&self, manifest: &Manifest) -> Result<Option<String>> {
+        let names = secret_names(manifest);
+        let Some(namespace) = manifest.namespace().filter(|_| !names.is_empty()) else {
+            return Ok(None);
+        };
+        let api = Api::<k8s_openapi::api::core::v1::Secret>::namespaced(
+            self.session().await?.client.clone(),
+            namespace,
+        );
+        let mut versions = BTreeMap::new();
+        for name in names {
+            let found = api.get_metadata_opt(&name).await.map_err(|error| {
+                classify(error).context(format!(
+                    "reading the version of Secret {name}, which {} reads",
+                    manifest.key()
+                ))
+            })?;
+            let version = found.map(|meta| (meta.metadata.uid, meta.metadata.resource_version));
+            versions.insert(name, version);
+        }
+        Ok(Some(crate::sha(&serde_json::to_vec(&versions)?)))
+    }
+
     /// A container that exits during a rollout does not become healthy by
     /// waiting for the progress deadline. Report its exit and last output.
     async fn check_containers(
@@ -875,6 +958,7 @@ impl Kubernetes {
         manifest: &Manifest,
         mut object: DynamicObject,
         owner: &str,
+        secrets: Option<&str>,
     ) -> Result<ObjectAttrs> {
         let start = Instant::now();
         let uid = object.metadata.uid.clone();
@@ -897,7 +981,7 @@ impl Kubernetes {
             }
             if ready? {
                 check_admission(manifest, &serde_json::to_value(&object)?)?;
-                return attributes(manifest, &object);
+                return attributes(manifest, &object, secrets);
             }
             if start.elapsed() >= self.timeout {
                 bail!(
@@ -946,7 +1030,8 @@ impl Provider<Object> for Kubernetes {
         let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? else {
             return Ok(None);
         };
-        let attrs = attributes(manifest, &object)?;
+        let secrets = self.secret_versions(manifest).await?;
+        let attrs = attributes(manifest, &object, secrets.as_deref())?;
         Ok(Some(if owned(&object, req.identity.instance, req.attrs) {
             Found::Owned(attrs)
         } else {
@@ -997,12 +1082,14 @@ impl Provider<Object> for Kubernetes {
         if replacing {
             validate_fresh(&api, manifest, req.identity.instance).await?;
         } else if !waiting_for_ns || self.namespace_exists(manifest.namespace().unwrap()).await? {
+            let secrets = self.secret_versions(manifest).await?;
             let submitted = submit(
                 &api,
                 manifest,
                 req.identity.instance,
                 current.as_ref(),
                 true,
+                secrets.as_deref(),
             )
             .await?;
             match submitted {
@@ -1046,12 +1133,15 @@ impl Provider<Object> for Kubernetes {
         }
         // A planned namespace or CRD may not have existed during review.
         // Re-run admission against the exact object version about to change.
+        let secrets = self.secret_versions(manifest).await?;
+        let secrets = secrets.as_deref();
         submit(
             &api,
             manifest,
             req.identity.instance,
             current.as_ref(),
             true,
+            secrets,
         )
         .await?
         .map_err(|fields| in_place(manifest, &fields))?;
@@ -1061,11 +1151,12 @@ impl Provider<Object> for Kubernetes {
             req.identity.instance,
             current.as_ref(),
             false,
+            secrets,
         )
         .await?
         .map_err(|fields| in_place(manifest, &fields))?;
         let object = finish_create(&api, manifest, req.identity.instance, object).await?;
-        self.wait_ready(&api, manifest, object, req.identity.instance)
+        self.wait_ready(&api, manifest, object, req.identity.instance, secrets)
             .await
     }
 

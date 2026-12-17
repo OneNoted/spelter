@@ -21,6 +21,22 @@ pub(crate) struct Catalog {
     pub configs: BTreeMap<String, Keys<Object>>,
     /// ConfigMaps that another owner manages, borrowed by name.
     pub borrowed_configs: BTreeSet<String>,
+    /// The requested rotation of generated Secrets, by name.
+    pub rotations: BTreeMap<String, u32>,
+}
+
+impl Catalog {
+    /// The Kubernetes name of a Secret. A generated Secret at rotation N
+    /// is a new object named `NAME.rN`, so that pods never see the old
+    /// value under the new name, even from kubelet's cache.
+    pub(crate) fn secret_name(&self, name: &str) -> String {
+        match self.rotations.get(name) {
+            Some(rotation) if *rotation > 0 && self.secrets.contains_key(name) => {
+                format!("{name}.r{rotation}")
+            }
+            _ => name.to_owned(),
+        }
+    }
 }
 
 type Task = Box<dyn FnOnce(&Catalog) + Send>;
@@ -103,6 +119,11 @@ impl Place {
         if let Ok(manifest) = self.manifest(id, placeholder) {
             cx.add(Object::new(id, manifest));
         }
+        self.fail(cx, id, error);
+    }
+
+    /// Fail collection with an error under this ID.
+    pub(crate) fn fail(&self, cx: &Scope, id: &str, error: Error) {
         cx.add(Unresolved {
             declaration: Declaration::new(id),
             error: error.to_string(),

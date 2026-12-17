@@ -792,7 +792,21 @@ impl Assembly<'_> {
         let env = app
             .env
             .into_iter()
-            .map(|(key, value)| value.render(key))
+            .map(|(key, value)| match value {
+                // A rotated generated Secret has a new name. Pods that read
+                // it change with it, so Deployments roll and Jobs run again.
+                Variable::Secret {
+                    name,
+                    key: secret_key,
+                    generated,
+                } => Variable::Secret {
+                    name: catalog.secret_name(&name),
+                    key: secret_key,
+                    generated,
+                }
+                .render(key),
+                value => value.render(key),
+            })
             .collect::<Vec<_>>();
         let mut container = json!({
             "name":name,"image":app.image.reference,"imagePullPolicy":"IfNotPresent",
@@ -831,13 +845,9 @@ impl Assembly<'_> {
         }
         let (manifest, _) = app.kind.render(name, template)?;
         let manifest = self.place.manifest("Workload", manifest)?;
-        self.place.bound(
-            self.scope,
-            "Workload",
-            app.image.pin(name.to_owned(), manifest, self.process)?,
-            app.dependencies,
-            bindings,
-        )?;
+        let manifest = app.image.pin(name.to_owned(), manifest, self.process)?;
+        self.place
+            .bound(self.scope, "Workload", manifest, app.dependencies, bindings)?;
         Ok(())
     }
 }

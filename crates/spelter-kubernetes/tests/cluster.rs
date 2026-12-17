@@ -1182,6 +1182,117 @@ async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes()
     Ok(())
 }
 
+spelter_kubernetes::generated_key!(Session, "session", "key");
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
+    use spelter_kubernetes::Deployment;
+    let ns = format!("rotate-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "create",
+        "secret",
+        "generic",
+        "api-token",
+        "--from-literal=token=first",
+    ]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |rotation: Option<u32>| {
+        let name = ns.clone();
+        Stack::new("rotate")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::existing(&cx, name);
+                    ns.deploy(
+                        Deployment::new("web", ALPINE)
+                            .secret_key("TOKEN", "api-token", "token")
+                            .secret::<Session>("SESSION")
+                            .command(["sh", "-c", IDLE]),
+                    )?;
+                    if let Some(rotation) = rotation {
+                        ns.rotate_secret("session", rotation)?;
+                    }
+                    Ok(())
+                }
+            })
+    };
+    let env = |variable: &str| {
+        let pods = kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "pods",
+            "-l",
+            "app.kubernetes.io/name=web",
+            "-o",
+            "name",
+        ]);
+        let pods = pods.lines().collect::<Vec<_>>();
+        assert_eq!(pods.len(), 1, "{pods:?}");
+        kubectl(&["-n", &ns, "exec", pods[0], "--", "printenv", variable])
+            .trim()
+            .to_owned()
+    };
+    let settle = || {
+        wait_for("one pod", || {
+            kubectl(&["-n", &ns, "get", "pods", "-o", "name"])
+                .lines()
+                .count()
+                == 1
+        })
+    };
+    let first = app(None);
+    first.deploy(&options).await?;
+    assert_eq!(env("TOKEN"), "first");
+    let session = env("SESSION");
+
+    // Another owner updates the borrowed Secret in place.
+    kubectl(&[
+        "-n",
+        &ns,
+        "patch",
+        "secret",
+        "api-token",
+        "-p",
+        &json!({"stringData":{"token":"second"}}).to_string(),
+    ]);
+    assert_eq!(first.drift(&options).await?.exit_code(), 2);
+    let plan = first.plan(&options).await?;
+    assert_eq!(
+        plan.change("web/Workload").unwrap().action,
+        Action::Update,
+        "{}",
+        plan.render(false)
+    );
+    first.deploy(&options).await?;
+    settle();
+    assert_eq!(env("TOKEN"), "second");
+    assert_eq!(env("SESSION"), session);
+    assert!(first.plan(&options).await?.is_noop());
+
+    // Rotate the generated key without renaming it.
+    let rotated = app(Some(1));
+    let plan = rotated.plan(&options).await?;
+    assert_eq!(plan.change("session").unwrap().action, Action::Replace);
+    assert_eq!(plan.change("web/Workload").unwrap().action, Action::Update);
+    rotated.deploy(&options).await?;
+    settle();
+    assert_ne!(env("SESSION"), session);
+    assert_eq!(env("TOKEN"), "second");
+    assert!(rotated.plan(&options).await?.is_noop());
+    assert_eq!(rotated.drift(&options).await?.exit_code(), 0);
+    rotated.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
 // Use the same public fixture as an external provider. Inspect the live
 // objects independently through kubectl, including the superseded name.
 mod conformance {
