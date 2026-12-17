@@ -288,13 +288,16 @@ or a second binary, and needs no `crate-type` line or metadata table.
 Two consequences follow, and both are deliberate.
 
 - **The stack program also runs when the artifact starts**, to find the
-  handler. Scope methods do nothing then. Anything else in the body, such as
-  reading a file, runs again inside the host. Alchemy has the same rule and
+  handler. Scope methods record nothing then. Anything else in the body, such
+  as reading a file, runs again inside the host. Alchemy has the same rule and
   calls the two times Construction and Runtime. Keep the body declarative.
 - **A declared type lives where it is added.** If a scope adds it, that
   scope and everything under it use that one. If nothing adds it, it lives
   at the root of the stack. Moving a function into a scope never gives it a
-  new, empty bucket.
+  new, empty bucket. The deployer and the running artifact apply this rule
+  in the same place, `Scope::settle`, so a function that the program only
+  names, through `lambda::Invoke<F>` for example, is deployed and finds its
+  handler when it starts.
 
 What each host still does differently, as of 2026-12-17:
 

@@ -336,6 +336,11 @@ impl App {
 
     /// Run as the deployed function `function`: find its code in the
     /// program and serve until the process ends.
+    ///
+    /// The function is found by the rule the deployer declared it by: the
+    /// program runs, what it names but never adds is declared at the root,
+    /// and the function is the resource, added or declared that way, whose
+    /// ID is `function`.
     pub async fn serve(&self, function: &str) -> Result<()> {
         let stage = self.stage(&Options::default())?;
         let scope = Scope::new(
@@ -347,6 +352,7 @@ impl App {
             false,
         );
         (self.program)(scope.clone()).await?;
+        scope.settle();
         let Some(run) = scope.take_run() else {
             return Err(Error::msg(format!(
                 "this program does not declare a function named {function:?}"

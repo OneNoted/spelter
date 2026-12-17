@@ -82,6 +82,66 @@ async fn checkout_survives_bad_input() {
     }
 }
 
+async fn echo(_: &(), text: String) -> Result<String, lambda::Error> {
+    Ok(format!("echo {text}"))
+}
+
+spelter::declare! {
+    Echo: Function<(), String, String> = Function::new("Echo").handler(echo);
+}
+
+#[derive(spelter::Bindings)]
+struct Caller {
+    echo: lambda::Invoke<Echo>,
+}
+
+async fn call(caller: &Caller, text: String) -> Result<String, lambda::Error> {
+    Ok(caller.echo.invoke(&text).await?)
+}
+
+/// The program adds only `Call`. `Echo` is declared because `Call` may
+/// invoke it, and the process Lambda starts as `Echo` finds its handler.
+#[tokio::test]
+async fn a_function_the_program_only_names_answers() {
+    let app = Stack::new("named").program(|cx| async move {
+        cx.add(Function::new("Call").handler(call));
+        Ok(())
+    });
+    if std::env::var_os("SPELTER_TEST_NAMED").is_some() {
+        app.serve("Echo").await.unwrap();
+        return;
+    }
+    let doc = app
+        .document(&spelter::Options::stage("test"))
+        .await
+        .unwrap();
+    let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["Echo", "Call"]);
+
+    let local = LocalLambda::start().await.unwrap();
+    let mut handler = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_function_the_program_only_names_answers",
+            "--nocapture",
+        ])
+        .env("SPELTER_TEST_NAMED", "1")
+        .envs(local.env("Echo", "test"))
+        .envs(local.wiring(&json!({})))
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let hello = json!("hello");
+    tokio::select! {
+        reply = local.invoke(&hello) => assert_eq!(reply.unwrap(), json!("echo hello")),
+        stopped = handler.wait() => panic!("the function did not start: {stopped:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("no answer within 30 seconds"),
+    }
+    handler.kill().await.unwrap();
+}
+
 /// A long-lived host can review the same stack twice after a source edit.
 /// Compile a real executable in an isolated workspace with no AWS calls.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]

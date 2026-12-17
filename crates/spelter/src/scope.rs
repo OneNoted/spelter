@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use spelter_core::invalid_id;
 
 #[cfg(not(spelter_function))]
-use crate::collect::{Collected, Declared, Targets};
+use crate::collect::{Collected, Declared};
 #[cfg(not(spelter_function))]
 use crate::registry::{Manages, Registry};
 use crate::resource::{Declare, Handle, RemovalPolicy, Resource, Run, StackInfo};
+use crate::settle::{Settled, Targets};
 #[cfg(not(spelter_function))]
 use crate::value::Pending;
 
@@ -44,7 +45,7 @@ struct Shared {
     run: Mutex<Option<Run>>,
     #[cfg(not(spelter_function))]
     declared: Mutex<Declared>,
-    #[cfg(not(spelter_function))]
+    /// What the program added and named, to settle once it has finished.
     targets: Mutex<Targets>,
     #[cfg(not(spelter_function))]
     registry: Mutex<Registry>,
@@ -86,7 +87,6 @@ impl Scope {
                 run: Mutex::new(None),
                 #[cfg(not(spelter_function))]
                 declared: Mutex::new(Declared::default()),
-                #[cfg(not(spelter_function))]
                 targets: Mutex::new(Targets::default()),
                 #[cfg(not(spelter_function))]
                 registry: Mutex::new(Registry::default()),
@@ -237,19 +237,18 @@ impl Scope {
     /// this scope or the nearest scope above it adds. If no scope on the way
     /// to the root adds one, `D` is declared at the root of the stack. The
     /// answer is settled when the program has finished, so the order of the
-    /// calls in the program does not matter.
+    /// calls in the program does not matter. It is settled the same way
+    /// when the program deploys and when it runs inside a function.
     pub fn resolve<D: Declare + Default + 'static>(&self) -> Handle<D::Resource> {
         if let Some(id) = self.bindings.get(&TypeId::of::<D>()) {
             return Handle::new(id, &self.shared.owner);
         }
         #[cfg(not(spelter_function))]
-        if !self.is_runtime() {
-            let placeholder = locked(&self.shared.targets).want::<D>(&self.path, self.origin);
-            return Handle::new(&placeholder, &self.shared.owner);
-        }
-        // Inside a function nothing is recorded, and nothing asks.
-        let id = D::default().declare(self.info()).declaration().id.clone();
-        Handle::new(&id, &self.shared.owner)
+        let origin = self.origin;
+        #[cfg(spelter_function)]
+        let origin = None;
+        let placeholder = locked(&self.shared.targets).want::<D>(&self.path, origin);
+        Handle::new(&placeholder, &self.shared.owner)
     }
 
     /// Refer to a resource declared elsewhere in this scope, even when
@@ -386,10 +385,15 @@ impl Scope {
         };
         #[cfg(spelter_function)]
         let companions = self;
+        locked(&self.shared.targets).added(declared_as, &self.path, &id);
         match &self.shared.phase {
             Phase::Runtime { function } => {
-                // A companion can be code that runs too.
                 if !lookup {
+                    // What the code is given names declared types. The
+                    // deployer declares those that nothing adds when it
+                    // settles them, so the function must name them too.
+                    let _ = resource.given(&companions);
+                    // A companion can be code that runs too.
                     resource.companions(&companions, &handle);
                 }
                 let mut run = locked(&self.shared.run);
@@ -398,16 +402,12 @@ impl Scope {
                 }
             }
             Phase::Plan | Phase::Dev => {
-                #[cfg(not(spelter_function))]
-                locked(&self.shared.targets).added(declared_as, &self.path, &id);
                 self.record(id, &local, &resource);
                 if !lookup {
                     resource.companions(&companions, &handle);
                 }
             }
         }
-        #[cfg(spelter_function)]
-        let _ = declared_as;
         handle
     }
 
@@ -533,8 +533,12 @@ impl Scope {
     /// the program has said everything it adds. A type that no scope on the
     /// way to the root adds is declared at the root, and what that declares
     /// is settled in turn.
-    #[cfg(not(spelter_function))]
-    fn settle(&self) -> std::collections::HashMap<String, String> {
+    ///
+    /// This is the one place the rule is applied. The deployer calls it
+    /// before it writes the document, and the running artifact calls it
+    /// before it looks for its handler, so a function that the program
+    /// only names is declared by the one and found by the other.
+    pub(crate) fn settle(&self) -> std::collections::HashMap<String, String> {
         let root = self.root();
         let mut settled = std::collections::HashMap::new();
         let mut next = 0;
@@ -545,31 +549,46 @@ impl Scope {
             };
             next += 1;
             let id = match step {
-                Ok(crate::collect::Settled::Added(id)) => id,
-                Ok(crate::collect::Settled::Declare { declare, origins }) => {
+                Ok(Settled::Added(id)) => id,
+                Ok(Settled::Declare { declare, origins }) => {
                     let mut origins = origins.into_iter();
-                    let at = Scope {
+                    #[cfg(not(spelter_function))]
+                    let root = Scope {
                         origin: origins.next(),
                         ..root.clone()
                     };
-                    let id = declare(&at);
-                    let mut declared = locked(&self.shared.declared);
-                    for origin in origins {
-                        declared.origin(&id, None, origin);
+                    let id = declare(&root);
+                    #[cfg(not(spelter_function))]
+                    {
+                        let mut declared = locked(&self.shared.declared);
+                        for origin in origins {
+                            declared.origin(&id, None, origin);
+                        }
+                        if !declared.implicit.contains(&id) {
+                            declared.implicit.push(id.clone());
+                        }
                     }
-                    if !declared.implicit.contains(&id) {
-                        declared.implicit.push(id.clone());
-                    }
+                    #[cfg(spelter_function)]
+                    let _ = origins.next();
                     id
                 }
                 Err(error) => {
-                    locked(&self.shared.declared).errors.push(error);
+                    self.refuse(error);
                     continue;
                 }
             };
-            settled.insert(crate::collect::Targets::placeholder(next - 1), id);
+            settled.insert(Targets::placeholder(next - 1), id);
         }
         settled
+    }
+
+    /// Record a mistake in the program, for the deployer to report. A
+    /// function only runs what a deploy accepted, so it reports none.
+    fn refuse(&self, error: String) {
+        #[cfg(not(spelter_function))]
+        locked(&self.shared.declared).errors.push(error);
+        #[cfg(spelter_function)]
+        let _ = error;
     }
 
     /// The code of the function this process is, if the program declared it.

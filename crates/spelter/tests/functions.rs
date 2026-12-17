@@ -454,6 +454,64 @@ async fn serving_a_function_the_program_does_not_declare_is_an_error() {
     );
 }
 
+/// The capability to call the function the type `F` declares.
+struct Call<F>(String, PhantomData<fn() -> F>);
+
+impl<F: Declare<Resource = Func<(), Text>> + Default + 'static> Bindings<Func> for Call<F> {
+    type Wiring = String;
+
+    fn grant(cx: &Scope) -> Result<Grant<Func, String>> {
+        let function = cx.resolve::<F>();
+        Ok(Grant::new("Test.Call", &function.name).may("call", &function))
+    }
+
+    async fn connect(name: String, _: &PlatformEnv) -> Result<Self> {
+        Ok(Call(name, PhantomData))
+    }
+}
+
+async fn echo(_: &(), text: Text) -> String {
+    format!("echo {}", text.0)
+}
+
+async fn caller(call: &Call<Echo>, _: Text) -> String {
+    format!("calls {}", call.0)
+}
+
+#[derive(Default)]
+struct Echo;
+
+impl Declare for Echo {
+    type Resource = Func<(), Text>;
+
+    fn declare(self, _: &StackInfo) -> Func<(), Text> {
+        Func::new("Echo").handler(echo)
+    }
+}
+
+/// A program adds only the caller. The function it calls is declared at
+/// the root because a capability names it, and the process started as that
+/// function finds its handler by the same rule.
+#[tokio::test]
+async fn a_function_the_program_only_names_is_deployed_and_can_start() {
+    let cloud = Cloud::default();
+    let state = MemoryState::new();
+    let app = stack(&cloud, &state).program(|cx| async move {
+        cx.add(Func::new("Caller").handler(caller));
+        Ok(())
+    });
+    let doc = app.document(&options()).await.unwrap();
+    let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["Echo", "Caller"]);
+    assert_eq!(
+        doc.resource("Caller").unwrap().inputs.given[""].on,
+        ["Echo"]
+    );
+    assert_eq!(run(&app, "Echo", &BTreeMap::new()).await, ["echo ping"]);
+    let wiring = BTreeMap::from([(String::new(), json!("echo-name"))]);
+    assert_eq!(run(&app, "Caller", &wiring).await, ["calls echo-name"]);
+}
+
 #[tokio::test]
 async fn a_scope_can_bind_a_capability_to_an_existing_resource() {
     let cloud = Cloud::default();

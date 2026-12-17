@@ -76,6 +76,7 @@ mod registry;
 mod resource;
 mod scope;
 mod secret;
+mod settle;
 mod stack;
 #[cfg(not(spelter_function))]
 pub mod testing;
