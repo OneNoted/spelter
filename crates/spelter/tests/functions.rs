@@ -55,6 +55,8 @@ struct NoHandler;
 struct Func<B = NoHandler> {
     declaration: Declaration,
     handler: Option<fn(&B, &str) -> String>,
+    /// Whether the function keeps a log, a widget that goes with it.
+    logged: bool,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +70,7 @@ impl Func {
         Func {
             declaration: Declaration::new(id),
             handler: None,
+            logged: false,
         }
     }
 }
@@ -78,11 +81,18 @@ impl<B> Func<B> {
         self
     }
 
+    /// Keep a log: a widget declared with the function, in its scope.
+    fn logged(mut self) -> Self {
+        self.logged = true;
+        self
+    }
+
     /// Give the function a handler.
     fn serve<B2>(self, handler: fn(&B2, &str) -> String) -> Func<B2> {
         Func {
             declaration: self.declaration,
             handler: Some(handler),
+            logged: self.logged,
         }
     }
 }
@@ -118,6 +128,13 @@ impl<B: Bindings<Func>> Resource for Func<B> {
 
     fn given(&self, cx: &Scope) -> Result<Given> {
         Given::of::<Func, B>(cx)
+    }
+
+    fn companions(&self, cx: &Scope, this: &Handle<Self>) {
+        if self.logged {
+            let id = format!("{}Log", self.declaration.id());
+            cx.add(Widget::new(id).label(interpolate!("log of {}", this.name)));
+        }
     }
 
     fn run(self) -> Option<Run> {
@@ -863,4 +880,56 @@ async fn providers_cannot_attach_same_named_targets_from_a_different_evaluation(
         err.to_string().contains("different stack evaluation"),
         "{err}"
     );
+}
+
+/// What `cx.add` runs for a resource can declare more resources: here a
+/// function's log. They land in the same scope, with its policies and
+/// wherever the call comes in the program.
+#[tokio::test]
+async fn a_resource_declares_its_companions_in_the_scope_it_is_added_to() {
+    let app = Stack::new("test").program(|cx| async move {
+        let team = cx.with_removal_policy(RemovalPolicy::Retain).scope("team");
+        team.add(Inventory);
+        team.add(api().logged());
+        Ok(())
+    });
+    let doc = app.document(&options()).await.unwrap();
+    let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["team/Inventory", "team/Api", "team/ApiLog"]);
+    let log = doc.resource("team/ApiLog").unwrap();
+    assert!(log.retain, "the companion has its scope's policies");
+    assert_eq!(log.upstream().into_iter().collect::<Vec<_>>(), ["team/Api"]);
+    assert_eq!(
+        doc.write()["resources"][2]["props"]["label"],
+        json!({ "$concat": ["log of ", { "$ref": ["team/Api", "name"] }] })
+    );
+
+    // Declaring the function twice declares its companions once.
+    let twice = Stack::new("test").program(|cx| async move {
+        cx.add(api().logged());
+        cx.add(api().logged());
+        Ok(())
+    });
+    assert_eq!(twice.document(&options()).await.unwrap().resources.len(), 3);
+}
+
+#[tokio::test]
+async fn a_companion_deploys_after_what_it_goes_with_and_leaves_with_it() {
+    let cloud = Cloud::default();
+    let state = MemoryState::new();
+    let with_log = stack(&cloud, &state).program(|cx| async move {
+        cx.add(api().logged());
+        Ok(())
+    });
+    with_log.deploy(&options()).await.unwrap();
+    assert_eq!(cloud.names().len(), 2);
+    assert!(with_log.plan(&options()).await.unwrap().is_noop());
+    let without = stack(&cloud, &state).program(|cx| async move {
+        cx.add(api());
+        Ok(())
+    });
+    let plan = without.plan(&options()).await.unwrap();
+    assert_eq!(plan.change("ApiLog").unwrap().action, Action::Delete);
+    without.deploy(&options()).await.unwrap();
+    assert_eq!(cloud.names().len(), 1);
 }

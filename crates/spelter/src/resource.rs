@@ -149,6 +149,16 @@ pub trait Resource: Sized + 'static {
     fn run(self) -> Option<Run> {
         None
     }
+
+    /// Declare the resources that go with this one, on `cx`: the scope it
+    /// was added to, with that scope's policies. `this` is its handle.
+    ///
+    /// [`Scope::add`] calls this after declaring the resource itself. A
+    /// Lambda function that consumes a queue declares its event source
+    /// mapping here. Most resources have none.
+    fn companions(&self, cx: &Scope, this: &Handle<Self>) {
+        let _ = (cx, this);
+    }
 }
 
 /// A resource's code, ready to run inside the deployed process until it

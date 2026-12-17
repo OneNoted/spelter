@@ -377,17 +377,33 @@ impl Scope {
         segments.push(local.clone());
         let id = segments.join("/");
         let handle = Handle::new(&id, &self.shared.owner);
+        let lookup = resource.declaration().lookup;
+        // What goes with the resource is declared from where it was added.
+        #[cfg(not(spelter_function))]
+        let companions = Scope {
+            origin: Some(self.origin.unwrap_or(std::panic::Location::caller())),
+            ..self.clone()
+        };
+        #[cfg(spelter_function)]
+        let companions = self;
         match &self.shared.phase {
             Phase::Runtime { function } => {
+                // A companion can be code that runs too.
+                if !lookup {
+                    resource.companions(&companions, &handle);
+                }
                 let mut run = locked(&self.shared.run);
-                if !resource.declaration().lookup && *function == id && run.is_none() {
+                if !lookup && *function == id && run.is_none() {
                     *run = resource.run();
                 }
             }
             Phase::Plan | Phase::Dev => {
                 #[cfg(not(spelter_function))]
                 locked(&self.shared.targets).added(declared_as, &self.path, &id);
-                self.record(id, &local, resource);
+                self.record(id, &local, &resource);
+                if !lookup {
+                    resource.companions(&companions, &handle);
+                }
             }
         }
         #[cfg(spelter_function)]
@@ -397,14 +413,14 @@ impl Scope {
 
     /// A program built to run as a function has nothing to record.
     #[cfg(spelter_function)]
-    fn record<R: Resource>(&self, _: String, _: &str, _: R) {
+    fn record<R: Resource>(&self, _: String, _: &str, _: &R) {
         let _ = invalid_id;
     }
 
     /// Record a declaration for the document.
     #[cfg(not(spelter_function))]
     #[track_caller]
-    fn record<R: Resource>(&self, id: String, local: &str, resource: R) {
+    fn record<R: Resource>(&self, id: String, local: &str, resource: &R) {
         let kind = R::TYPE;
         let problem = if local.contains('/') {
             Some("an ID may not contain '/'; use `Scope::scope` for a namespace".to_string())
