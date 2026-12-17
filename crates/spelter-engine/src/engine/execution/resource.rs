@@ -48,7 +48,12 @@ impl Engine<'_> {
         approver: &dyn Approver,
         reservation: Option<&Reservation>,
     ) -> Result<(Action, Data)> {
-        let partial = resolver.inputs(&resource.inputs, attrs).await?;
+        let partial = if let Some(before) = rows.repair {
+            let sealed = crate::drift::rewire(&before[&resource.id], before, &rows.rows.borrow())?;
+            crate::drift::recover(&sealed, &resource.id)?
+        } else {
+            resolver.inputs(&resource.inputs, attrs).await?
+        };
         let inputs = complete_inputs(&partial).ok_or_else(|| {
             Error::msg(format!(
                 "the inputs of {} depend on a value that is still unknown after everything it depends on was deployed",
@@ -66,7 +71,10 @@ impl Engine<'_> {
         let sealed = settled_inputs(&veiled).ok_or_else(|| {
             Error::msg("spelter bug: resolved inputs still hold an unknown value")
         })?;
-        let upstream: Vec<String> = resource.upstream().into_iter().collect();
+        let upstream: Vec<String> = rows.repair.map_or_else(
+            || resource.upstream().into_iter().collect(),
+            |before| before[&resource.id].current.upstream.clone(),
+        );
         let identity = |instance| Identity {
             stack: &document.stack,
             stage: &document.stage,
@@ -79,7 +87,10 @@ impl Engine<'_> {
                 "actual inputs differ from the approved inputs",
             ));
         }
-        if reservation.is_some() && decided.expect.as_ref() != Some(&sealed) {
+        if rows.repair.is_none()
+            && reservation.is_some()
+            && decided.expect.as_ref() != Some(&sealed)
+        {
             return Err(Error::conflict(
                 "the inputs of a binding cycle changed after planning. Plan again",
             ));
@@ -204,7 +215,41 @@ impl Engine<'_> {
 
         // An unknown input can resolve to a replacement. Decide that before
         // checking the target, including when the plan expected an update.
-        let (action, delete_first, instance) = if let Some(row) = &row
+        let (action, delete_first, instance) = if let Some(before) = rows.repair {
+            let old = &before[&resource.id];
+            let current = identity(&old.current.instance);
+            let key = provider.physical_key(current, &sealed.props)?;
+            if key != provider.physical_key(current, &old.current.inputs.props)? {
+                return Err(Error::conflict("repair needs a replacement. Run deploy"));
+            }
+            if old.current.access.is_some() {
+                let access = crate::inspection::inspect(
+                    provider,
+                    &sealed,
+                    &key,
+                    old.current.destination.as_deref(),
+                )
+                .access;
+                if !crate::inspection::same_statement(access.as_ref(), old.current.access.as_ref())
+                {
+                    return Err(Error::conflict(
+                        "repair needs different permissions. Review a new plan",
+                    ));
+                }
+            }
+            let action = if sealed != old.current.inputs {
+                let drift = if planned.action == Action::Create {
+                    crate::Drift::Missing
+                } else {
+                    crate::Drift::Changed
+                };
+                self.repair_action(current, old, resource, &veiled, drift)
+                    .await?
+            } else {
+                planned.action
+            };
+            (action, false, decided.instance.clone())
+        } else if let Some(row) = &row
             && can_settle(row, resource)
             && decided.expect.as_ref() != Some(&sealed)
         {

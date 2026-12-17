@@ -70,6 +70,28 @@ fn check_refs(expr: &Expr, peers: &BTreeSet<String>, reserved: &Reservations) ->
 
 impl Graph {
     pub fn new(document: &Document) -> Result<Self> {
+        Self::build(document, |r| r.upstream())
+    }
+
+    /// Recorded edges include computed inputs whose original expressions
+    /// are no longer available. Only schedule producers in this repair.
+    pub fn recorded(document: &Document, rows: &BTreeMap<String, Row>) -> Result<Self> {
+        let ids: BTreeSet<_> = document.resources.iter().map(|r| &r.id).collect();
+        Self::build(document, |r| {
+            rows[&r.id]
+                .current
+                .upstream
+                .iter()
+                .filter(|id| ids.contains(*id))
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn build(
+        document: &Document,
+        dependencies: impl Fn(&spelter_core::Resource) -> BTreeSet<String>,
+    ) -> Result<Self> {
         let n = document.resources.len();
         let indices: BTreeMap<_, _> = document
             .resources
@@ -80,7 +102,7 @@ impl Graph {
         let mut edges = vec![vec![]; n];
         let mut reverse = vec![vec![]; n];
         for (i, r) in document.resources.iter().enumerate() {
-            for id in r.upstream() {
+            for id in dependencies(r) {
                 let &j = indices.get(&id).ok_or_else(|| {
                     Error::invalid(format!("{} depends on undeclared {id}", r.id))
                 })?;

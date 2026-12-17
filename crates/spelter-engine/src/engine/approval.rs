@@ -657,7 +657,7 @@ impl SavedPlan {
     }
 }
 
-pub(super) struct Guard<'a> {
+pub(crate) struct Guard<'a> {
     saved: &'a SavedPlan,
     previous: Vec<AuthorizedEffect>,
     allowed: Vec<AuthorizedEffect>,

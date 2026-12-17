@@ -636,6 +636,7 @@ impl Engine<'_> {
             selection: self.options.selection.clone(),
             changes,
             work: Work {
+                repair: false,
                 claims,
                 document: document.clone(),
                 rows: saved,

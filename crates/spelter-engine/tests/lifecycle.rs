@@ -1508,3 +1508,26 @@ fn only_the_state_machine_assigns_lifecycle_status() {
     check(&root.join("src"));
     check(&root.join("../spelter-core/src"));
 }
+
+#[test]
+fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
+    let world = World::new();
+    let app = document(json!([widget("Main", json!({"name":"main","size":3}))]));
+    world.deploy(&app).unwrap();
+    let original = world.row("Main").unwrap();
+    world.cloud.state().widgets.get_mut("main").unwrap().size = 8;
+    block_on(world.engine().repair("test", "unit")).unwrap();
+    assert_eq!(world.cloud.state().updates_with_prior, ["Main"]);
+    assert_eq!(world.cloud.get("main").unwrap().size, 3);
+
+    world.cloud.state().widgets.clear();
+    world.cloud.fail(&["Main"]);
+    assert!(block_on(world.engine().repair("test", "unit")).is_err());
+    let pending = world.row("Main").unwrap();
+    assert_eq!(pending.status, Status::Pending(Step::Create));
+    assert_eq!(pending.current.instance, original.current.instance);
+    assert!(pending.current.attrs.is_none());
+    world.cloud.fail(&[]);
+    world.deploy(&app).unwrap();
+    assert!(world.plan(&app).unwrap().is_noop());
+}

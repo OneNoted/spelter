@@ -435,6 +435,8 @@ pub(crate) struct Decided {
 /// What the engine keeps from planning so that a deploy does what was
 /// planned.
 pub(crate) struct Work {
+    /// A repair replays only the recorded subgraph and preserves stack outputs.
+    pub(crate) repair: bool,
     pub(crate) document: spelter_core::Document,
     pub(crate) claims: crate::engine::Claims,
     pub(crate) reserved: crate::graph::Reservations,

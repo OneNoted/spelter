@@ -49,6 +49,7 @@ pub struct CloudState {
     pub foresees_nothing: bool,
     pub delete_first: bool,
     pub applied_with_attrs: Vec<String>,
+    pub updates_with_prior: Vec<String>,
     pub in_flight: usize,
     pub most_in_flight: usize,
 }
@@ -207,6 +208,9 @@ impl Provider for Cloud {
             Pause(false).await;
             let mut cloud = self.state();
             cloud.in_flight -= 1;
+            if request.prior.is_some() {
+                cloud.updates_with_prior.push(id.to_owned());
+            }
             if request.attrs.is_some() {
                 cloud.applied_with_attrs.push(id.to_owned());
             }

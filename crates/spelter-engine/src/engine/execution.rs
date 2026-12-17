@@ -31,6 +31,7 @@ struct CyclePlan<'a> {
 
 /// The rows of a stage while a deploy works on them.
 struct Rows<'a> {
+    repair: Option<&'a BTreeMap<String, Row>>,
     token: &'a str,
     guard: Option<&'a approval::Guard<'a>>,
     engine: &'a Engine<'a>,
@@ -110,6 +111,33 @@ impl Rows<'_> {
     /// Take one step in a resource's lifecycle and save the result. The
     /// caller does what the step stands for only after this returns.
     async fn record(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
+        // A consumer cannot look safe to replay if a repair changes its
+        // source and crashes before the consumer is rewired.
+        if let Some(before) = self.repair
+            && let Transition::Confirm { attrs, .. } = &transition
+        {
+            for (consumer, links) in &self.links {
+                if links.iter().any(|link| {
+                    link.source.resource == id
+                        && crate::drift::changed_value(link, &before[id], attrs).is_some()
+                }) && let Some(row) = self.get(consumer)
+                    && row.status == spelter_core::Status::Live
+                {
+                    self.save(
+                        consumer,
+                        Transition::Update {
+                            upstream: row.current.upstream,
+                            protect: row.protect,
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
+        self.save(id, transition).await
+    }
+
+    async fn save(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
         let mut next = step(self.rows.borrow().get(id), transition)?;
         if let (Some(guard), Some(row)) = (self.guard, &mut next) {
             guard.checkpoint(row)?;
@@ -329,7 +357,7 @@ impl Engine<'_> {
         Ok(resolved)
     }
 
-    pub(super) async fn execute(
+    pub(crate) async fn execute(
         &self,
         token: &str,
         plan: Plan,
@@ -349,7 +377,12 @@ impl Engine<'_> {
             ));
         }
         let document = &work.document;
-        let mut graph = Graph::new(document)?;
+        let repair = work.repair.then(|| work.rows.clone());
+        let mut graph = if let Some(before) = &repair {
+            Graph::recorded(document, before)?
+        } else {
+            Graph::new(document)?
+        };
         let secrets = self.secrets(document).await?;
         self.pin_secrets(&secrets, Some(&work.secret_pins))?;
         let resolver = Resolver {
@@ -413,6 +446,7 @@ impl Engine<'_> {
                 .await?;
         }
         let rows = Rows {
+            repair: repair.as_ref(),
             token,
             guard,
             engine: self,
@@ -423,12 +457,28 @@ impl Engine<'_> {
             secret_inputs: document
                 .resources
                 .iter()
-                .map(|r| (r.id.clone(), r.secret_inputs()))
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        repair.as_ref().map_or_else(
+                            || r.secret_inputs(),
+                            |rows| rows[&r.id].current.secret_inputs.clone(),
+                        ),
+                    )
+                })
                 .collect(),
             links: document
                 .resources
                 .iter()
-                .map(|r| (r.id.clone(), crate::drift::links(r)))
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        repair.as_ref().map_or_else(
+                            || crate::drift::links(r),
+                            |rows| rows[&r.id].links.clone(),
+                        ),
+                    )
+                })
                 .collect(),
         };
         let attrs: RefCell<Attrs> = RefCell::new(Attrs::new());
@@ -546,7 +596,7 @@ impl Engine<'_> {
             let mut doomed = Vec::new();
             for (id, row) in rows.rows.borrow().iter() {
                 let orphan = !declared.contains(id.as_str());
-                if orphan && selection.is_some() {
+                if orphan && (selection.is_some() || work.repair) {
                     continue;
                 }
                 if !orphan && row.retired.is_empty() {
@@ -569,7 +619,7 @@ impl Engine<'_> {
             }
             self.delete_all(&rows, doomed, &mut done, &mut failures)
                 .await;
-        } else if selection.is_none() {
+        } else if selection.is_none() && !work.repair {
             let pending = rows
                 .rows
                 .borrow()
@@ -616,7 +666,7 @@ impl Engine<'_> {
         let outputs: Data = Tree::Map(outputs);
         // An output may be a secret. The record of it is sealed like
         // everything else in state; the caller still gets the value.
-        if selection.is_none() {
+        if selection.is_none() && !work.repair {
             let recorded: Option<Sealed> = settled(&seal(&known(&outputs), None, self.runtime)?);
             self.state
                 .put_outputs(

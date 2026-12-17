@@ -112,7 +112,7 @@ impl Claims {
         .collect()
     }
 
-    pub(super) async fn collect(
+    pub(crate) async fn collect(
         engine: &Engine<'_>,
         doc: &Document,
         rows: &BTreeMap<String, Row>,

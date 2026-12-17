@@ -603,6 +603,29 @@ impl<'e> Engine<'e> {
         Ok(pins)
     }
 
+    /// Reuse normal planning for an observed drift and for late rewiring.
+    /// A repair is never authority to replace an object.
+    pub(crate) async fn repair_action(
+        &self,
+        identity: Identity<'_>,
+        row: &Row,
+        resource: &Resource,
+        inputs: &Inputs<Veil>,
+        observed: Drift,
+    ) -> Result<Action> {
+        let provider = self.provider_of(row, &row.current.provider)?;
+        let decision = self
+            .settle(identity, provider, row, inputs, resource, Some(observed))
+            .await?;
+        if decision.action == Action::Replace {
+            return Err(Error::conflict(format!(
+                "{} needs a replacement. Run deploy",
+                row.id
+            )));
+        }
+        Ok(decision.action)
+    }
+
     /// What new inputs do to a resource that is live or half updated.
     async fn settle(
         &self,
@@ -648,7 +671,8 @@ impl<'e> Engine<'e> {
         let mut absent = false;
         let observation = provider.observation();
         if observation != spelter_core::Observation::StateOnly
-            && (interrupted
+            && (checked.is_some()
+                || interrupted
                 || !diff.is_empty()
                 || self.options.force
                 || !provider.recreate_missing()
