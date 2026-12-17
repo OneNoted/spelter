@@ -234,7 +234,7 @@ public JSON. `cargo spelter providers` lists linked types and extensions.
   and `exclude` to empty vectors for a full deployment. At the engine
   level, use `selection: None` for the full document. Both options types
   support `..Default::default()`.
-- Code that matches `spelter_worker::Binding` exhaustively needs cases for
+- Code that matches `spelter_cloudflare::Binding` exhaustively needs cases for
   `Ai`, `AiSearch` and `Vectorize`. Check the [access each one grants](workers-ai.md)
   before forwarding the binding.
 - For public-only attribute structs, `#[spelter::attrs]` sets

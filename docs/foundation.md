@@ -213,8 +213,8 @@ trait when there is more than one way to provide it.
 ### One shape on every host
 
 **This is the target. It was set on 2026-12-17 after a review found three
-authoring models.** Lambda is on it. Workers and Kubernetes are not
-there yet; the table at the end says what each still does differently.
+authoring models.** Lambda and Workers are on it. Kubernetes is not there
+yet; the table at the end says what each still does differently.
 
 A program is written the same way whatever runs it. The reference is
 Alchemy, where every runtime is an ID, props, and a constructor that binds
@@ -317,11 +317,11 @@ What each host still does differently, as of 2026-12-17:
 
 | | Lambda | Workers | Kubernetes |
 | --- | --- | --- | --- |
-| Resources are created by the provider | Yes | No. KV, queues, D1, R2 and indexes are pasted in by ID | Yes |
-| A field is one `impl Bindings<Host>` | Yes | No. A second model with its own derive | Yes, through four macros |
-| Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | No. A trait on the struct, behind `cfg(target_arch)` | No. A trait with consts on the struct |
-| The event type chooses the trigger | Yes, through `lambda::Trigger`. A function invoked with JSON names its reply as a third type parameter | No | Not applicable |
-| One `main`, no `cfg` | Yes | No. Two `main`s and target tables | No. A `deploy` feature, two `main`s or `spelter.rs`, and `dispatch!` |
+| Resources are created by the provider | Yes | Yes. KV namespaces, queues, R2 buckets, D1 databases and Vectorize indexes through the REST API, with ownership claims in the account; AI Search instances and Secrets Store secrets are looked up | Yes |
+| A field is one `impl Bindings<Host>` | Yes | Yes. Named after the declaration it reaches | Yes, through four macros |
+| Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | Yes. `.handler(f)`, at most one per kind of event and at least one, checked by the compiler | No. A trait with consts on the struct |
+| The event type chooses the trigger | Yes, through `lambda::Trigger`. A function invoked with JSON names its reply as a third type parameter | Yes, through `worker::Trigger`: a request, `queues::Batch<Q>` (which makes the Worker `Q`'s consumer), or `cron::Tick` | Not applicable |
+| One `main`, no `cfg` | Yes | Yes. The binary itself is built for WebAssembly; one module serves every Worker of the stack | No. A `deploy` feature, two `main`s or `spelter.rs`, and `dispatch!` |
 
 ### Who owns what
 
@@ -356,14 +356,16 @@ A package can also name an existing binary in Cargo metadata. A standalone
 Worker entry uses the bundled SDK. All these paths run native Rust with
 the caller’s filesystem access. They make no promise of pure declaration.
 
-For Workers, the application type itself is the interface. A
-[derive](../crates/spelter-macros/src/worker.rs) builds a native declaration
-and a Wasm entry point. The handler receives its dependencies as fields on
-`&self`. Features own groups of fields and can be composed by value. The
-final Wasm carries the handler identity, names and types. Comparing it to
-the native declaration catches target-specific changes even when both
-targets compile. A custom section identifies what the module declares.
-It cannot attest to the behaviour of its code.
+A package whose `src/main.rs` uses Spelter is its own entry point. For
+Workers, that binary is also the module: it is
+[built for WebAssembly](../crates/spelter-cloudflare/src/build.rs) with
+`--cfg spelter_function`, and its entry points find the declared Worker by
+running the stack program. In a WebAssembly build `#[derive(Bindings)]`
+records each struct's fields and types in a custom section; each Worker
+compares it with the native declaration before upload, which catches
+target-specific changes even when both targets compile. The section
+identifies what the module was compiled with. It cannot attest to the
+behaviour of its code.
 
 `cargo spelter build --stage prod --out release` creates a portable
 artifact with public settings and content digests. Paths, build steps,

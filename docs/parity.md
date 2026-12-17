@@ -263,9 +263,9 @@ creates billable resources and exposes a public Notes URL. See the
   from the app during planning. Share the build across modules and assets.
   [Check](../crates/spelter-cloudflare/src/remote/tests.rs) that a move between
   checkouts with identical bytes produces no writes and a code edit plans an update.
-- [x] Derive [typed Worker entry points](../crates/spelter-worker/tests/contract.rs)
-  and compare the final Wasm with the native declaration. Put a preview
-  flag in the feature that uses it. Build the browser Wasm without a shell script.
+- [x] Declare Workers in the stack with [handlers checked by the compiler](../crates/spelter-cloudflare/tests/ui)
+  and compare the bindings recorded in the final Wasm with the native
+  declaration. Build the browser Wasm without a shell script.
 - [x] Follow typed service references from a local root. Run separate
   builds for the gateway and API, consume a typed queue and use
   `dev -- COMMAND` to exercise the handler over HTTP.
@@ -276,7 +276,7 @@ creates billable resources and exposes a public Notes URL. See the
   chat, streamed bytes, embeddings, AI Search queries and indexing status,
   and a Vectorize index with
   [local fixtures](../scripts/test_worker_ai.py). Run the release modules
-  through `workerd` with [local HTTP and RPC services](../crates/spelter-worker/tests/fixtures/models.mjs).
+  through `workerd` with [local HTTP and RPC services](../crates/spelter-cloudflare/tests/fixtures/models.mjs).
   Check upload metadata against Wrangler's dry run and opt-in public stage
   URLs against a simulated API.
 - [x] Use the [shared Lean check](../crates/spelter-cloudflare/src/remote/website.rs)

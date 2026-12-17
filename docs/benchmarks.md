@@ -183,7 +183,7 @@ installation, toolchain setup and generating the projects.
 The script clears inherited `CARGO_PROFILE_DEV_DEBUG` and `CARGO_INCREMENTAL`
 overrides. Generated projects keep debug information for the application crate
 and omit it for dependencies (`[profile.dev.package."*"] debug = 0`). The
-[Worker builder](../crates/spelter-worker/src/build.rs) disables debug
+[Worker builder](../crates/spelter-cloudflare/src/build.rs) disables debug
 information for Wasm in development. For comparisons with earlier runs,
 `--no-debug` disables dev debug information for the whole application and
 enables incremental builds.

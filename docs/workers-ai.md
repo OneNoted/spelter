@@ -1,13 +1,14 @@
 # Workers AI in a Rust Worker
 
 The [Triage application](../examples/triage) routes messages to billing,
-bug reports, or general help. Its local version uses recorded answers.
-You can run every example request without a Cloudflare account.
+bug reports, or general help. Its local version and its tests use
+recorded answers. You can run every example request without a Cloudflare
+account or a charge.
 
 ## Try the application
 
-Install the [Worker tools](cloudflare.md#local-services). In a directory
-where you keep Rust projects, run the following commands.
+Install the Worker tools (`cargo spelter doctor worker` lists them). In a
+directory where you keep Rust projects, run:
 
 ```sh
 cargo spelter new worker support-desk --ai --sdk bundled
@@ -16,148 +17,151 @@ cargo spelter permissions --json
 cargo spelter dev --port 8787
 ```
 
-`--sdk bundled` keeps the SDK sources in the new project. The permission
-report lists one binding under
-`resources.Site.access.additional.resources`. Its name is `AI` and its
-type is `ai`. Leave the server running. In another terminal, try a request.
+`--sdk bundled` keeps the SDK sources in the new project. The project has
+`src/lib.rs`, `src/main.rs` with `fn main() -> App`, `ai.fixtures.json` and
+`tests/route.rs`; its `Cargo.toml` lists `spelter` and `spelter-cloudflare`.
+The permission report lists the Worker `Inbox` with one binding under
+`access.bindings.ai`: `{"name": "AI", "type": "ai"}`. Leave the server
+running and, in another terminal:
 
 ```sh
 curl --data 'I need a receipt' http://127.0.0.1:8787
 ```
 
-You should see `billing`. Try `The app crashed` to get `bug`.
-Edit the message in the first call in `ai.fixtures.json`. Save the file,
-then send that exact message to the same URL. An unrecorded message
-causes the call to fail.
+You should see `billing`. Try `The app crashed` to get `bug`. Edit the
+message in the first call in `ai.fixtures.json`, save, and send that exact
+message: the Worker reloads with the new fixtures. An unrecorded message
+fails the call.
 
-To check an edit without starting the server, run `cargo spelter check`.
-It checks both the deployment binary and the Wasm handler. Use `dev` to
-also check that the compiled handler and its bindings agree.
+`cargo test` runs the handler natively against the same fixtures.
+`cargo spelter check` type-checks the stack and its WebAssembly build.
 
 ## How the binding works
 
-The [handler](../examples/triage/src/lib.rs) declares its dependencies.
+The [handler](../examples/triage/src/lib.rs) is a plain `async fn`. What it
+is given is a struct with one capability:
 
 ```rust
-use spelter_worker::{Ai, Worker};
-
-#[derive(Worker)]
+#[derive(Bindings)]
 pub struct Inbox {
-    pub ai: Ai,
+    pub ai: ai::Run,
+}
+
+pub async fn route(deps: &Inbox, request: Request) -> worker::Result<Response> {
+    let message = request.text().await?;
+    let route = deps
+        .ai
+        .model("@cf/cloudflare/clef-flash")
+        .choose(&message, "Where should we send this support request?", &[
+            ("billing", "Payments and receipts"),
+            ("bug", "Something broke"),
+            ("question", "General help"),
+        ])
+        .await?;
+    Ok(Response::ok(route.choice))
+}
+
+pub async fn stack(cx: Scope) -> Result<Outputs> {
+    let inbox = cx.add(Worker::new("Inbox").handler(route));
+    Ok(outputs! { worker: inbox.name })
 }
 ```
 
-The native [entry point](../examples/triage/src/main.rs) passes
-`Inbox { ai: Ai }` to `Website::private`. The Wasm handler receives a
-client in the same field. The handler passes the customer message and
-the routing instructions in separate fields to
+The field is the binding and the client. The customer message and the
+routing instructions travel in separate fields to
 [Clef Flash](https://developers.cloudflare.com/workers-ai/models/clef-flash/).
+`choose` checks that the answer is one of the named options with valid
+probabilities.
+
+`ai::Run` grants inference on the account: every model and gateway, billed
+to the account, whichever the code names. Cloudflare allows one AI binding
+per Worker, named `AI`. `model(name)` also offers `prompt`, `chat`,
+`stream`, `embed`, `embed_many`, `run::<T>(input)` for a model-specific
+input and `run_bytes` for binary or streamed output; `.gateway(id)` routes
+through an existing AI Gateway. `models(filter)` reads the catalog. A
+stream is a `worker::Body`: return it as a response body or read it with
+`bytes().await`.
+
+A native test hands the handler a client that answers from recorded calls:
 
 ```rust
-let model = self.ai.model("@cf/cloudflare/clef-flash");
-let route = model.choose(
-    &message,
-    "Where should we send this support request?",
-    &[
-        ("billing", "Payments and receipts"),
-        ("bug", "Something broke"),
-        ("question", "General help"),
-    ],
-).await?;
+let inbox = Inbox { ai: ai::Run::fixtures(include_str!("../ai.fixtures.json"))? };
+let response = route(&inbox, Request::post("/", "I need a receipt")).await?;
 ```
 
-`choose` checks that the selected answer belongs to the declared choices
-and that each choice has a probability in range. The application still
-decides what to do with a prediction.
-
-The [client](../crates/spelter-worker/src/ai.rs) also supports these calls.
-
-| Method | Expected model contract |
-| --- | --- |
-| `prompt(text)` | A prompt and a string in `response` |
-| `chat(messages)` | `AiMessage::System`, `User`, or `Assistant` messages and a string in `response` |
-| `stream(messages)` | A readable stream. Forward the raw events with `worker::Response::from_stream` and the model's content type |
-| `embed(text)`, `embed_many(texts)` | One finite vector per text in `data` |
-| `run::<T>(input)` | A serializable input and a response that deserializes as `T` |
-| `run_bytes(input)` | Binary or streamed output |
-
-Use `self.ai.models(filter)` to list models. To route a call through an
-existing [AI Gateway](https://developers.cloudflare.com/ai-gateway/integrations/worker-binding-methods/),
-use `self.ai.model(name).gateway(id)`.
-
-**A deployed Worker gets the account's Workers AI binding.** The model name,
-gateway, and choices in your Rust code describe calls. They do not restrict
-the binding. Review the handler and the [resolved permission report](approvals.md)
-before deployment. Deployments use the native
-[Workers AI binding](https://developers.cloudflare.com/workers-ai/configuration/bindings/).
-Calls can send data to Cloudflare and incur charges.
+The fixture reader is left out of the Worker module.
 
 ## Search a collection of documents
 
 If you already use [Cloudflare AI Search](https://developers.cloudflare.com/ai-search/api/search/workers-binding/),
-add `pub help: spelter_worker::AiSearch` to `Inbox`. In the native
-entry point, pass `spelter_worker::AiSearch::new("help-center")`.
-The instance must exist in the account's default namespace. It requires a
-Worker compatibility date of 2026-03-27 or later. This single instance
-binding works independently of `Ai` and `Vectorize`.
-
-Use `self.help.info().await?` to read the instance configuration and
-indexing status. `self.help.stats().await?` reports [indexing progress](https://developers.cloudflare.com/ai-search/api/instances/workers-binding/#stats).
-For example, `completed` and `failed` count items, and `queued` counts
-items waiting to be processed. An absent counter is `None`. A query with
-no matches alone cannot tell you whether indexing has finished.
+declare the instance and look it up; Spelter never creates, changes or
+deletes it. It must be in the account's default namespace and needs a
+compatibility date of 2026-03-27 or later.
 
 ```rust
-let results = self.help.search(&message, 3).await?;
-for chunk in results.chunks {
-    // The score and text belong to this passage in the source document.
-    let source = chunk.item.key;
+spelter::declare! {
+    pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
 }
+
+#[derive(Bindings)]
+pub struct Inbox {
+    pub ai: ai::Run,
+    pub help: ai::Search<Help>,
+}
+
+// in the stack:
+cx.lookup(Help);
 ```
 
-To ask the instance to generate an answer, use `self.help.chat(messages)`
-or `self.help.stream(messages)` with the same `AiMessage` type as Workers
-AI. A chat answer contains `content` and the retrieved `chunks`. Retrieval
-alone cannot tell you whether the model used a particular passage.
-
-The permission report records the instance name. Cloudflare's binding also
-allows [management operations](https://developers.cloudflare.com/ai-search/api/instances/workers-binding/).
-The Rust client exposes instance information, indexing progress, search
-and chat. Review the whole grant.
+`deps.help.info()` reads the instance configuration and indexing status,
+and `stats()` reports [indexing progress](https://developers.cloudflare.com/ai-search/api/instances/workers-binding/#stats);
+an absent counter is `None`. `search(query, limit)` returns passages with
+scores and source keys. `chat(messages)` and `stream(messages)` ask the
+instance's chat model to answer from the index; a chat answer carries the
+retrieved chunks, which do not say which ones the model used. Cloudflare's
+binding also allows the instance's management operations; the permission
+report names the instance.
 
 ## Search your own vectors
 
-Add a `pub docs: spelter_worker::Vectorize` field to `Inbox`. In the native
-entry point, initialize it with `spelter_worker::Vectorize::new("support")`.
-This binds an existing [Vectorize v2 index](https://developers.cloudflare.com/vectorize/reference/client-api/)
-in the Worker account. It grants access to the whole index, including writes.
-Spelter does not provision the index.
-
-Choose the same embedding model and dimensions that you used to index
-the documents. In the handler, ask for the closest matches.
+A Vectorize index is a resource the provider creates:
 
 ```rust
-let embedding = self.ai.model(model_name).embed(&message).await?;
-let matches = self.docs.query(&embedding, 3).await?;
+spelter::declare! {
+    pub Docs: vectorize::Index = vectorize::Index::new("Docs", 768u32, vectorize::Metric::Cosine);
+}
+
+#[derive(Bindings)]
+pub struct Inbox {
+    pub ai: ai::Run,
+    pub docs: vectorize::Vectors<Docs>,
+}
 ```
 
-`describe` returns dimensions and the current record count. Use
-`get::<Tags>` to fetch records by ID. `query` and `query_by_id` return
-IDs and scores. `query_with_metadata::<Tags>` also decodes the stored
-metadata. `insert`, `upsert`, and `delete` return a mutation ID. Use
-`upsert` to replace a record and its metadata. Remote changes become
-searchable asynchronously.
+Dimensions, metric and name are fixed when the index is created; changing
+one replaces the index. `metadata_indexes` can change in place. The binding
+grants the whole index, writes included. Use the same embedding model and
+dimensions that indexed the documents:
+
+```rust
+let embedding = deps.ai.model(model_name).embed(&message).await?;
+let matches = deps.docs.query(&embedding, 3).await?;
+```
+
+`describe` returns dimensions and the record count, `get::<Tags>` fetches
+records by ID, `query` and `query_by_id` return IDs and scores, and
+`query_with_metadata::<Tags>` decodes stored metadata. `insert`, `upsert`
+and `delete` return a mutation ID; remote changes become searchable
+asynchronously.
 
 ## Local fixture format
 
-Spelter injects local clients into the dev build. It never gives those
-clients a remote binding. Cloudflare's own Workers AI development mode
+Local development gives the Worker local clients for Workers AI, AI Search
+and Vectorize, never a remote binding: Cloudflare's own AI development mode
 [can run paid inference remotely](https://developers.cloudflare.com/workers-ai/configuration/bindings/).
-The local client matches `model`, `input`, and the optional `gateway` exactly.
-Each call must have one of `output`, `bytes`, or `error`.
-
-For example, set `model_name` to `"local-embed"` for this **local** test.
-The synthetic index has two dimensions.
+The fixtures are `ai.fixtures.json` beside the package, or the file named
+by `SPELTER_AI_FIXTURES`. A call matches `model`, `input` and the optional
+`gateway` exactly, and has one of `output`, `bytes` or `error`.
 
 ```json
 {
@@ -180,53 +184,30 @@ The synthetic index has two dimensions.
 }
 ```
 
-`DOCS` is the binding name. The local index uses exact cosine similarity.
-Writes are visible immediately and reset when the isolate reloads.
-The optional `models` array supplies the local catalog. To simulate an AI
-Search instance, set `searches.HELP` to an array of recorded calls keyed
-by `method`. Include `input` for `search` and `chatCompletions`. Omit it
-for `info` and `stats`. Each call needs one of `output`, `bytes` or
-`error`. See the
-[fixture data](../scripts/test_worker_ai.py) and
-[executable examples](../crates/spelter-worker/tests/fixtures/inference.rs) for streaming, errors,
-catalog queries, gateway routing, and index updates.
+`DOCS` is the binding name, named after the declaration. The local index
+uses exact cosine similarity; writes are visible at once and reset when the
+isolate reloads. The optional `models` array supplies the catalog. To
+simulate an AI Search instance, set `searches.HELP` to recorded calls keyed
+by `method`, with `input` for `search` and `chatCompletions` and none for
+`info` and `stats`. An invalid fixture file stops the local build with the
+position of the error and without echoing its contents.
 
-Use synthetic data. The local module cache contains the fixtures.
-`SPELTER_AI_FIXTURES` selects a different file. A missing match or a missing
-index fails locally. A malformed file leaves the previous build serving.
-The release build omits the local clients and fixtures. Keep them outside
-public assets. The standard builder rejects an asset directory that includes
-the selected fixture or overlaps the module cache. It cannot detect copies
-made by application code or custom build scripts.
+Fixture data lives only in a local entry module beside the Worker's local
+configuration. The module that is deployed never contains it, nor the code
+that reads it.
 
-## Check the production modules locally
+## Check the deployable module locally
 
-`scripts/check edge` builds the [starter](../examples/triage) and a
-[second handler](../crates/spelter-worker/tests/fixtures/inference.rs).
-Both run from the release JavaScript and Wasm in `workerd`. The
-[test configuration](../scripts/test_worker_ai.py) connects the runtime's
-AI and Vectorize clients to local HTTP services. A local Worker handles
-AI Search calls over RPC. The [service checks](../crates/spelter-worker/tests/fixtures/models.mjs)
-verify request fields, gateway selection, streaming and error handling
-without using the development fixtures.
-
-The replies are synthetic. These checks cannot confirm the responses of
-a live model, the time it takes a remote index to update, or which
-bindings an account can use.
+`cargo spelter document --closed --stage prod` builds the module a deploy
+would upload and names its directory, without credentials or a plan.
+[scripts/test_worker_ai.py](../scripts/test_worker_ai.py) loads that module
+in `workerd` with the Workers AI, AI Search and Vectorize bindings a
+deployed Worker gets, answers their HTTP and RPC calls from
+[local services](../crates/spelter-cloudflare/tests/fixtures/models.mjs),
+and checks that no fixture or developer path reached the module.
 
 ## Review a deployment
 
-For a remote plan, set `CLOUDFLARE_ACCOUNT_ID` and
-[configure access](cloudflare.md#check-a-token). The generated Worker has
-no public domain or preview URL. Inspect the saved plan before applying it.
-
-```sh
-review=$(mktemp -d)
-cargo spelter plan --stage review --out "$review/site.plan" --json
-cargo spelter permissions "$review/site.plan" --json
-```
-
-Use the [shared approval flow](approvals.md) to review the plan and the
-requested permissions. A policy without the AI binding refuses the addition.
-The separate [production publisher](../crates/spelter-cloudflare/proof)
-only permits public text bindings. It cannot deliver an AI Worker.
+`cargo spelter permissions --stage prod --json` shows each Worker's
+bindings by field. A Vectorize or AI Search binding names the declared
+resource it reaches; the review resolves the names.

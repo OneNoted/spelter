@@ -22,7 +22,7 @@ runtime and check the exact name in the log before removing anything.
 | `scripts/check lambda` | Lean, AWS Emulator, AWS CLI v2 and Cargo Lambda or cargo-zigbuild with Zig. Checks uploaded release packages, grants, updates, drift and teardown. On Linux x86-64 it runs both packaged binaries against the local runtime. |
 | `scripts/check proof` | Lean 4.35.0 on PATH or installed with elan. Checks the [shared approval proof](../crates/spelter-engine/proof), the [production policy](../crates/spelter-cloudflare/proof), theorem dependencies, refusals and publisher against a simulated API. |
 | `scripts/check kubernetes` | Linux x86-64, Docker or rootless Podman, kind, kubectl, Helm, skopeo, OpenSSL, curl, Lean and the Rust musl target. Runs real clusters, an independent generated app, a private TLS registry, a restricted publisher, Links, recovery, cleanup and reload. |
-| `scripts/check edge` | Node.js 24, npm, Wrangler, `workerd`, `worker-build`, and the Wasm target. CI installs `npm install --global wrangler@4.156.0 workerd@1.20261023.1`. Install the matching `wasm-bindgen-cli` to exercise both dev build paths. Checks typed bindings, GitHub identity, conditional SQL, KV, queues, reload, drift, and a generated AI application. Compares Worker upload metadata for AI and persisted logs with Wrangler's dry run. |
+| `scripts/check edge` | Node.js 24, npm, Wrangler, `workerd`, and the Wasm target. CI installs `npm install --global wrangler@4.156.0 workerd@1.20261023.1`. The module build uses the wasm-bindgen library; no CLI is needed. Checks typed bindings, GitHub identity, conditional SQL, KV, queues, reload, drift, and a generated AI application. Compares Worker upload metadata for every binding kind and persisted logs with Wrangler's dry run. |
 
 The simulation prints a seed when it fails. Run one case again with
 `SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`.
@@ -55,7 +55,7 @@ to the upstream behaviours they cover and tracks the remaining work.
 | Deployed Notes API | [HTTP checks](../scripts/notes-check) verified binary readback, rejected unauthorized writes and confirmed the previous token stopped working after rotation |
 | Lambda calls, SQS subscriptions and partial retries | [Local Jobs tests](../examples/jobs/tests/queue.rs) check mixed batches and queue drain. The [live AWS check](../scripts/verify-aws) matched both message IDs in CloudWatch and saw the failed job succeed on its second delivery |
 | Workers, service bindings, KV and queue delivery | [Two Rust Workers](../examples/edge) running together in local Wrangler |
-| Workers AI, AI Search and Vectorize | [A generated project](../scripts/test_worker_ai.py) checks dev fixtures and two production builds. [Triage](../crates/spelter-worker/tests/fixtures/release.mjs) and [the other clients](../crates/spelter-worker/tests/fixtures/models.mjs) run in `workerd` with its AI and Vectorize bindings. Local services answer the HTTP and AI Search RPC calls. |
+| Workers AI, AI Search and Vectorize | [A generated project](../scripts/test_worker_ai.py) checks dev fixtures and two production builds. [Triage](../crates/spelter-cloudflare/tests/fixtures/release.mjs) and [the other clients](../crates/spelter-cloudflare/tests/fixtures/models.mjs) run in `workerd` with its AI and Vectorize bindings. Local services answer the HTTP and AI Search RPC calls. |
 | Log history and tail | [Reader tests](../crates/spelter/tests/logs.rs), an AWS emulator, [pod logs on kind](../scripts/test_kubernetes.py), and a simulated Workers Logs API |
 | Partial deployment | [Dependency checks](../crates/spelter/tests/selection.rs), [CLI checks](../examples/files/tests/cli.rs) and [a Kubernetes update](../scripts/test_kubernetes.py). A denied policy leaves the ConfigMap revision unchanged. The allowed retry verifies the receipt for the single approved change. |
 | Deployed Rust Worker, static assets and custom domain | [Sharing](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs) on Cloudflare. [Provider tests](../crates/spelter-cloudflare/src/remote/tests.rs) cover lost replies and ownership changes |
@@ -186,7 +186,6 @@ charts and admission see the [Kubernetes guide](kubernetes.md).
 | `crates/spelter-macros` | `#[spelter::resource]`, `#[spelter::attrs]` and `#[derive(Bindings)]` |
 | `crates/spelter-aws` | S3, Lambda, SQS, subscriptions and runtime bindings |
 | `crates/spelter-cloudflare` | Local Wrangler configuration, Rust builds, Workers, assets, custom domains and D1 state |
-| `crates/spelter-worker` | One typed environment for native deployments and Wasm handlers |
 | `crates/spelter-kubernetes` | Kubernetes workloads, raw objects, chart rendering, images and local development |
 | `state-worker` | Stage-scoped access to state for GitHub Actions |
 | `crates/spelter-postgres` | Shared state with stage locking |

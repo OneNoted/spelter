@@ -33,15 +33,16 @@ exit code at zero. These checks do not start a development service or
 verify an account.
 
 Run `cargo spelter check` to type-check the deployment binary without
-running it. Generated Workers also check the Wasm library, so a handler
-error hidden by `#[cfg(target_arch = "wasm32")]` still fails the check.
-For an existing Worker, pass `--worker` or set `worker = true` under
-`[package.metadata.spelter]`. Cargo still runs build scripts and procedural
+running it. A stack that depends on `spelter-cloudflare` also checks its
+WebAssembly build, so code that only the Worker build compiles still
+fails the check. Pass `--worker` to check that build for any stack. Cargo still runs build scripts and procedural
 macros. Type checking skips linking, binding comparison and provider calls.
 
-- If your application binary returns `spelter::App`, set
-  `bin = "notes"` under `[package.metadata.spelter]`, substituting your
-  binary name. See [Notes](../examples/notes/Cargo.toml).
+- A package whose `src/main.rs` returns `spelter::App` and which depends on
+  `spelter` is found as it is. See [Edge Notes](../examples/edge/Cargo.toml).
+- If another binary returns `spelter::App`, set `bin = "notes"` under
+  `[package.metadata.spelter]`, substituting your binary name. See
+  [Notes](../examples/notes/Cargo.toml).
 - Use a Cargo target named `spelter` to import application types. Either put it
   in `src/bin/spelter.rs` or declare a `[[bin]]` pointing to `spelter.rs` at
   the root. The launcher passes the target's `required-features`, which

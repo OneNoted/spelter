@@ -84,8 +84,6 @@ jobs:
         if: matrix.suite == 'edge'
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo install --locked worker-build --version 0.9.0
-          cargo install --locked wasm-bindgen-cli --version 0.2.130
           npm install --global wrangler@4.156.0 workerd@1.20261023.1
       - run: scripts/check ${{ matrix.suite }}
       - name: Deploy production Lambda packages to a private emulator
