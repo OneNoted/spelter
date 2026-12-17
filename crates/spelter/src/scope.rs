@@ -88,6 +88,8 @@ struct Parent {
 }
 
 impl Parent {
+    // A program built to run as a function has no provider to name.
+    #[cfg_attr(spelter_function, allow(clippy::extra_unused_type_parameters))]
     fn of<R: Resource>(id: &str, declaration: &Declaration) -> Self {
         Parent {
             id: id.to_owned(),
@@ -106,6 +108,8 @@ impl Parent {
 
     /// Declare a companion the way its parent is declared. See
     /// [`Resource::companions`] for the rules.
+    // A program built to run as a function has no provider to name.
+    #[cfg_attr(spelter_function, allow(clippy::extra_unused_type_parameters))]
     fn lend<R: Resource>(
         &self,
         id: &str,
@@ -376,6 +380,8 @@ impl Scope {
 
     /// What this scope gives a resource of type `R` that it adds, and the
     /// root of the stack does not.
+    // A program built to run as a function has no provider to name.
+    #[cfg_attr(spelter_function, allow(clippy::extra_unused_type_parameters))]
     fn settings<R: Resource>(&self) -> Vec<String> {
         let mut settings = Vec::new();
         if let Some(policy) = self.removal.filter(|p| *p != RemovalPolicy::Destroy) {
