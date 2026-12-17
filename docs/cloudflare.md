@@ -39,7 +39,7 @@ async fn gateway(deps: &GatewayDeps, request: Request) -> worker::Result<Respons
 }
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
-    cx.add(Api);
+    // The API comes with the gateway, which names it.
     let gateway = cx.add(Worker::new("Gateway").handler(gateway).public());
     Ok(outputs! { url: gateway.url })
 }
@@ -53,7 +53,13 @@ fn main() -> App {
 The crate's `Cargo.toml` lists `spelter`, `spelter-cloudflare` and what its
 own code uses. It has no `cfg`, no second `main`, no target tables, no
 `crate-type` and no metadata table. [Edge Notes](../examples/edge) is this
-program; [Triage](../examples/triage) is a Worker given Workers AI.
+program, with an R2 archive, a D1 history and a nightly schedule added;
+[Triage](../examples/triage) is a Worker given Workers AI.
+
+A type a capability names is declared where it is added, or at the root of
+the stack when nothing adds it, by the same rule in the deployer and in the
+running module (`Scope::settle`). So a Worker the program only names, as
+`Api` above through `Service<Api>`, is deployed and finds its handlers.
 
 ## Handlers and triggers
 
@@ -65,16 +71,54 @@ The second argument of a handler chooses what starts the Worker:
 | `queues::Batch<Q>` | Messages from the queue `Q`. The Worker becomes its consumer | `worker::Result<()>` |
 | `cron::Tick` | The schedules given with `.cron("0 * * * *")` | `worker::Result<()>` |
 
-A Worker has at most one handler per kind of event and at least one. A
-second HTTP handler, a Worker with no handler, `.public()` without an HTTP
-handler, and `.cron()` without a scheduled handler do not compile. The
+A Worker has one handler per type of event and at least one; it can consume
+several queues, one handler each. A second HTTP handler, a second handler
+for one queue, a Worker with no handler, `.public()` without an HTTP
+handler, `.cron()` without a scheduled handler, and consumer settings
+without a queue handler do not compile. The
 [compile-fail tests](../crates/spelter-cloudflare/tests/ui) hold the
 messages.
 
+A failed scheduled handler fails its run: the error rejects the promise
+handed to `waitUntil`, which Cloudflare records as the run's status. A
+failed queue handler retries the batch; a failed HTTP handler answers 500.
+`spelter_cloudflare::log!("{key} changed")` writes a line to the Worker's
+log on Cloudflare and in Wrangler, and to standard error in a native test.
+`println!` writes nowhere in a Worker.
+
+### Queue consumers
+
+A Worker whose handler takes `queues::Batch<Q>` declares the consumer of
+`Q` beside itself, as `ApiChangesConsumer`: a resource that follows the
+Worker's removal policy, adoption, local mode and renames. Right after the
+queue's handler, `.batch_size(n)` (1 to 100), `.batch_window(seconds)` (0
+to 60), `.max_retries(n)` (0 to 100), `.retry_delay(seconds)`,
+`.max_concurrency(n)` (1 to 250) and `.dead_letter_queue::<D>()` set how
+that queue is delivered, with the ranges Cloudflare's API takes.
+
+A queue has one consumer. Two Workers that consume one queue are refused
+when the stack is planned: their consumers claim the same queue. A renamed
+Worker keeps its consumer. A Worker that takes a queue over from another
+names the consumer it had, `.consumer_renamed_from("OldChangesConsumer")`,
+and the consumer is moved to the new script in place, so the queue always
+delivers.
+
+## Testing handlers
+
 `Request` and `Response` are the `http` crate's types with a body a test
-can build from bytes, so a handler runs in an ordinary native test:
-`route(&deps, Request::post("/", "I need a receipt")).await`. See
+can build from bytes, and every capability has a form in memory with the
+`testing` feature: `kv::Store::memory()`, `queues::Send::memory()` (read
+back with `sent()`), `r2::Objects::memory()`, `d1::Sql::memory()` (SQLite,
+the engine D1 runs), `vectorize::Vectors::memory(metric)` and
+`Service::answering(|request| ...)`. A handler then runs in an ordinary
+native test; see the tests in [Edge Notes](../examples/edge/src/lib.rs) and
 [Triage's test](../examples/triage/tests/route.rs).
+
+```toml
+[dev-dependencies]
+spelter-cloudflare = { version = "0.1", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+```
 
 ## Capabilities
 
@@ -84,18 +128,24 @@ it reaches, so `kv::Store<Notes>` is `NOTES`. A Cloudflare binding gives the
 Worker the whole resource; the capability says so, and none pretends to be
 narrower than the platform enforces.
 
-| Field | Reaches | The Worker may | Client |
-| --- | --- | --- | --- |
-| `kv::Store<N>` | `kv::Namespace`, created | read and write every key | `KvStore` |
-| `queues::Send<Q>` | `queues::Queue<T>`, created | send `T` | `send`, `send_batch` |
-| `r2::Objects<B>` | `r2::Bucket`, created | read and write every object | `Bucket` |
-| `d1::Sql<D>` | `d1::Database`, created | run any SQL | `D1Database` |
-| `vectorize::Vectors<I>` | `vectorize::Index`, created | query, insert, upsert and delete | typed client |
-| `worker::Service<W>` | another declared Worker with an HTTP handler | call it | `fetch` |
-| `vars::Var<V>` | a value declared with `vars!` | read it; it is public | the value |
-| `secrets::Value<S>` | a Secrets Store secret, looked up | read its value at run time | `get` |
-| `ai::Run` | Workers AI on the account | run any model, billed to the account | typed client |
-| `ai::Search<S>` | an AI Search instance, looked up | search, chat and manage it | typed client |
+| Field | Reaches | The Worker may | Client | In memory for tests |
+| --- | --- | --- | --- | --- |
+| `kv::Store<N>` | `kv::Namespace`, created | read and write every key | `get`, `put`, `delete`, `list` | `memory()` |
+| `queues::Send<Q>` | `queues::Queue<T>`, created | send `T` | `send`, `send_batch` | `memory()`, `sent()` |
+| `r2::Objects<B>` | `r2::Bucket`, created | read and write every object | `get`, `put`, `delete`, `list` | `memory()` |
+| `d1::Sql<D>` | `d1::Database`, created | run any SQL | `execute`, `query`, `first` | `memory()`: SQLite |
+| `vectorize::Vectors<I>` | `vectorize::Index`, created | query, insert, upsert and delete | typed client | `memory(metric)` |
+| `worker::Service<W>` | another declared Worker with an HTTP handler | call it | `fetch` | `answering(f)` |
+| `vars::Var<V>` | a value declared with `vars!` | read it; it is public | the value | `Var::new(value)` |
+| `secrets::Value<S>` | a Secrets Store secret, looked up | read its value at run time | `get` | none |
+| `ai::Run` | Workers AI on the account | run any model, billed to the account | typed client | recorded calls |
+| `ai::Search<S>` | an AI Search instance, looked up | search, chat and manage it | typed client | recorded calls |
+
+`binding()` on KV, R2 and D1 gives workers-rs's own binding for what these
+methods leave out, such as expiry or ranges; it is `None` in memory. A
+service binding is checked against the Worker its type settles on, so a
+scope that binds another Worker without an HTTP handler is refused while
+planning.
 
 Something that exists and that Spelter must not manage is looked up, not
 named by a string: `cx.lookup(Help)` with
@@ -114,8 +164,22 @@ reached through their service bindings. No credentials, no account, no
 application `wrangler.toml` or `.dev.vars`. Edits rebuild the module and
 reload Wrangler on the same URL; editing the fixtures reloads too.
 
+Schedules do not run by themselves in local Wrangler, and Wrangler's own
+advice reaches only the first Worker of a session. When it is ready, `dev`
+prints one command per schedule that runs it in the right Worker, through
+Wrangler's local explorer:
+
+```sh
+curl -X POST 'http://127.0.0.1:8788/cdn-cgi/local/explorer/api/local/scheduled?worker=edge-notes-api-dev-…' \
+  -H 'content-type: application/json' -d '{"cron":"0 3 * * *"}'
+```
+
 `cargo spelter dev --prepare` writes the configurations and prints them.
 `cargo spelter check` type-checks the stack and its WebAssembly build.
+`cargo spelter build --out DIR` builds the module for upload and checks it
+against every Worker's bindings, with local stand-ins and no credentials.
+`cargo spelter doctor` in a Worker project checks the wasm32 target, Node
+and Wrangler.
 
 ## How the module is built
 
@@ -134,29 +198,50 @@ The two builds of one program can disagree, for example through
 in a WebAssembly build, each struct's fields and their types, and each Worker
 checks the built module against what the deployer declared before anything
 is uploaded or served. A module built with the deployer inside is refused.
+Everything the program links must build for `wasm32-unknown-unknown`; when a
+dependency does not, the build names it.
+
+The stack program also runs when a Worker starts, to find its handlers, so
+its body should only declare. A program that reads a file or calls a
+service in its body fails there, and the error says so.
 
 ## Deploying
 
 `cargo spelter deploy` creates the resources through Cloudflare's REST API,
 named from the stack, stage and ID unless a name is given, and uploads each
-Worker: the module, its bindings, the two plain bindings that say which
-Worker it is, its queue consumers, its cron schedules and, with `.public()`,
-its `workers.dev` route. `.domain("api.example.com")` routes any hostname in
-an active zone of the account, not only the apex; the domain is a resource
-of its own. A Worker is private by default.
+Worker: the module, its bindings, the plain bindings that say which Worker
+it is and which handler each consumed queue's batches go to, its cron
+schedules and, with `.public()`, its `workers.dev` route. Queue consumers
+are resources of their own, declared beside their Worker.
+`.domain("api.example.com")` routes any hostname in an active zone of the
+account, not only the apex; the domain is a resource of its own that
+follows its Worker. A Worker is private by default.
+
+A plan says what a replacement or deletion deletes with the object: every
+key and value of a KV namespace, every table and row of a D1 database,
+every vector of a Vectorize index, every message a queue has not
+delivered. It says nothing for an R2 bucket: Cloudflare refuses to delete a
+bucket that holds an object and Spelter never empties one, so such a
+deletion fails and the objects stay.
 
 Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, or configure
 `Cloudflare::default().account(id)` with `Stack::provide`.
 
-KV namespaces, queues, R2 buckets and D1 databases carry no tags, so
-ownership is a claim. Before it creates an object the provider claims its
-name for the resource instance in a D1 database in the account,
-`spelter-claims`, and it releases the claim when it deletes the object. An
-object at a claimed name is found again after a lost reply; one that nobody
-claimed, or another stack claimed, is refused unless the deploy adopts it.
-Worker scripts carry an ownership tag as before. A resource records its
-account, and one deployed in another account is refused rather than left
-behind.
+KV namespaces, queues, R2 buckets, D1 databases and Vectorize indexes carry
+no tags, so ownership follows from the name and from state, and nothing is
+kept anywhere else. A name Spelter generates ends in the suffix of the
+instance the engine chose when it planned the create, and the engine records
+that instance in state before it asks for the object; an object found under
+exactly that name is this resource's, even when Cloudflare's reply to the
+create was lost. An object whose ID state recorded (for R2 and Vectorize,
+whose name) is this resource's too. A domain is this stack's when it routes
+to a script that carries its Worker's owner tag, and Worker scripts carry
+that tag. Anything else is refused unless the deploy adopts it. The limit:
+a create of an object under a name the program fixed by hand, whose reply
+was lost, cannot be told from someone else's object of that name, so the
+next deploy refuses it and says to run it again with `--adopt`. A resource
+records its account, and one deployed in another account is refused rather
+than left behind.
 
 The upload metadata matches what `wrangler deploy --dry-run` sends for every
 binding kind; [the comparison](../crates/spelter-cloudflare/src/remote/deploy_tests.rs)
@@ -193,8 +278,12 @@ in `prod`, the `CustomDomain` `Apex`, with the same props as before, so an
 existing site plans as unchanged for the same build. Its releases,
 `cargo spelter build --stage prod --out release`, the
 [protected publisher](../crates/spelter-cloudflare/proof) and its Lean
-policy are unchanged; the build writes the binding contract the publisher
-checks into the module, after checking the module against the declaration.
+policy are unchanged. A release holds the reviewed record of the handler's
+bindings: each struct's fields and types as the derive records them, and
+the binding and kind each field is given. The publisher reads the record
+the module itself carries, `spelter.bindings.v1`, compares it with the
+reviewed one struct by struct, and refuses a module that wants a binding
+the reviewed plan lacks.
 
 ```rust
 vars! { pub ShowDates: bool = true; }
