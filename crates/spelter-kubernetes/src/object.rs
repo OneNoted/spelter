@@ -19,6 +19,15 @@ use crate::Kubernetes;
 pub(crate) const OWNER: &str = "spelter.run/owner";
 /// The versions of the Secrets that a long-running pod template reads.
 pub(crate) const SECRETS: &str = "spelter.run/secrets";
+/// Marks the ReplicaSets of a replaced Deployment, by Deployment name,
+/// that keep serving until the replacement is available.
+const RETIRED: &str = "spelter.run/retired";
+
+fn rolling_deployment(manifest: &Manifest) -> bool {
+    manifest.group_version().0 == "apps"
+        && manifest.kind() == "Deployment"
+        && manifest.as_json()["spec"]["strategy"]["type"] != "Recreate"
+}
 
 /// Secrets read by a pod template whose containers keep running. Kubelet
 /// resolves a Secret only when a container starts. A Job's new pods
@@ -767,7 +776,13 @@ fn without_status(mut object: DynamicObject) -> DynamicObject {
     object
 }
 
-async fn delete_revision(api: &Api<DynamicObject>, object: &DynamicObject) -> Result<()> {
+/// Delete exactly this revision. Orphaning leaves a Deployment's
+/// ReplicaSets and pods running for its successor to retire.
+async fn delete_revision(
+    api: &Api<DynamicObject>,
+    object: &DynamicObject,
+    orphan: bool,
+) -> Result<()> {
     let uid = object.uid().ok_or_else(|| Error::invalid("missing UID"))?;
     let name = object.name_any();
     let mut revision = object.resource_version();
@@ -778,7 +793,11 @@ async fn delete_revision(api: &Api<DynamicObject>, object: &DynamicObject) -> Re
                 resource_version: Some(version.clone()),
                 uid: Some(uid.clone()),
             }),
-            ..DeleteParams::foreground()
+            ..if orphan {
+                DeleteParams::orphan()
+            } else {
+                DeleteParams::foreground()
+            }
         };
         match api.delete(&name, &params).await {
             Ok(_) => return Ok(()),
@@ -809,6 +828,154 @@ async fn delete_revision(api: &Api<DynamicObject>, object: &DynamicObject) -> Re
 type Restarts = Option<BTreeMap<(String, String), i32>>;
 
 impl Kubernetes {
+    /// Whether the workload's own Service still routes to these pods. On
+    /// removal Spelter deletes the Service first, so a Service that still
+    /// selects them means the Deployment is being replaced.
+    async fn serving(&self, manifest: &Manifest) -> Result<bool> {
+        let Some(namespace) = manifest.namespace() else {
+            return Ok(false);
+        };
+        let api = Api::<k8s_openapi::api::core::v1::Service>::namespaced(
+            self.session().await?.client.clone(),
+            namespace,
+        );
+        let Some(service) = api.get_opt(manifest.name()).await.map_err(classify)? else {
+            return Ok(false);
+        };
+        let labels = &manifest.as_json()["spec"]["template"]["metadata"]["labels"];
+        let selector = service
+            .spec
+            .and_then(|spec| spec.selector)
+            .unwrap_or_default();
+        Ok(!selector.is_empty() && selector.iter().all(|(key, value)| labels[key] == **value))
+    }
+
+    /// Settle the ReplicaSets that a deleted Deployment left behind. While a
+    /// replacement rolls out they keep serving under the retired mark.
+    /// Otherwise they go now, with their pods. The owner annotation, which
+    /// the Deployment controller copies, identifies them after a crash.
+    async fn retire_replicas(&self, manifest: &Manifest, owner: &str, keep: bool) -> Result<()> {
+        use k8s_openapi::api::apps::v1::ReplicaSet;
+        let Some(namespace) = manifest.namespace() else {
+            return Ok(());
+        };
+        let api = Api::<ReplicaSet>::namespaced(self.session().await?.client.clone(), namespace);
+        let mut deleted = Vec::new();
+        for set in api
+            .list_metadata(&Default::default())
+            .await
+            .map_err(classify)?
+        {
+            let annotations = set.metadata.annotations.clone().unwrap_or_default();
+            let retired = annotations.get(RETIRED).map(String::as_str) == Some(manifest.name());
+            let orphaned = annotations.get(OWNER).map(String::as_str) == Some(owner);
+            let controlled = set
+                .metadata
+                .owner_references
+                .iter()
+                .flatten()
+                .any(|r| r.controller == Some(true));
+            let (Some(name), Some(uid)) = (&set.metadata.name, &set.metadata.uid) else {
+                continue;
+            };
+            if controlled || !(retired || orphaned) {
+                continue;
+            }
+            if keep {
+                if !retired {
+                    let mark = json!({"metadata":{"annotations":{RETIRED:manifest.name()}}});
+                    api.patch_metadata(name, &PatchParams::default(), &Patch::Merge(mark))
+                        .await
+                        .map_err(classify)?;
+                }
+            } else {
+                let params = DeleteParams {
+                    preconditions: Some(Preconditions {
+                        uid: Some(uid.clone()),
+                        resource_version: None,
+                    }),
+                    ..DeleteParams::foreground()
+                };
+                match api.delete(name, &params).await {
+                    Err(kube::Error::Api(status)) if status.code == 404 => {}
+                    result => {
+                        result.map_err(classify)?;
+                    }
+                }
+                deleted.push(uid.clone());
+            }
+        }
+        let start = Instant::now();
+        while api
+            .list_metadata(&Default::default())
+            .await
+            .map_err(classify)?
+            .items
+            .iter()
+            .any(|set| {
+                set.metadata
+                    .uid
+                    .as_ref()
+                    .is_some_and(|uid| deleted.contains(uid))
+            })
+        {
+            if start.elapsed() >= self.timeout {
+                bail!(
+                    "the old ReplicaSets of {} are still terminating",
+                    manifest.key()
+                );
+            }
+            sleep(Duration::from_millis(300)).await;
+        }
+        Ok(())
+    }
+
+    /// Remove what a replaced Deployment left serving, now that its
+    /// replacement is available.
+    async fn release_retired(&self, manifest: &Manifest) -> Result<()> {
+        use k8s_openapi::api::apps::v1::ReplicaSet;
+        let Some(namespace) = manifest.namespace() else {
+            return Ok(());
+        };
+        let api = Api::<ReplicaSet>::namespaced(self.session().await?.client.clone(), namespace);
+        for set in api
+            .list_metadata(&Default::default())
+            .await
+            .map_err(classify)?
+        {
+            let retired = set
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(RETIRED))
+                .is_some_and(|name| name == manifest.name());
+            let controlled = set
+                .metadata
+                .owner_references
+                .iter()
+                .flatten()
+                .any(|r| r.controller == Some(true));
+            if let (true, false, Some(name), Some(uid)) =
+                (retired, controlled, &set.metadata.name, &set.metadata.uid)
+            {
+                let params = DeleteParams {
+                    preconditions: Some(Preconditions {
+                        uid: Some(uid.clone()),
+                        resource_version: None,
+                    }),
+                    ..DeleteParams::background()
+                };
+                match api.delete(name, &params).await {
+                    Err(kube::Error::Api(status)) if status.code == 404 => {}
+                    result => {
+                        result.map_err(classify)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The current version of each Secret that a long-running pod template
     /// reads, as one digest. A new version must change the template to reach
     /// running pods. Only names, UIDs and resourceVersions enter the digest,
@@ -1156,8 +1323,13 @@ impl Provider<Object> for Kubernetes {
         .await?
         .map_err(|fields| in_place(manifest, &fields))?;
         let object = finish_create(&api, manifest, req.identity.instance, object).await?;
-        self.wait_ready(&api, manifest, object, req.identity.instance, secrets)
-            .await
+        let attrs = self
+            .wait_ready(&api, manifest, object, req.identity.instance, secrets)
+            .await?;
+        if rolling_deployment(manifest) {
+            self.release_retired(manifest).await?;
+        }
+        Ok(attrs)
     }
 
     async fn delete(&self, req: Delete<'_, Object>) -> Result<()> {
@@ -1166,27 +1338,34 @@ impl Provider<Object> for Kubernetes {
         }
         let manifest = &req.props.manifest;
         let api = self.api(manifest).await?;
-        let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? else {
-            return Ok(());
-        };
-        if !owned(&object, req.identity.instance, req.attrs) {
-            return Err(Error::conflict(format!(
-                "refusing to delete {} after an ownership or UID change",
-                manifest.key()
-            )));
-        }
-        if object.metadata.deletion_timestamp.is_none() {
-            delete_revision(&api, &object).await?;
-        }
-        let start = Instant::now();
-        while let Some(remaining) = api.get_opt(manifest.name()).await.map_err(classify)? {
-            if remaining.metadata.uid != object.metadata.uid {
-                break;
+        // Replacing a rolling Deployment, for example to change its selector,
+        // must not take its Service down. Its pods keep serving until the
+        // replacement is available. A Recreate Deployment stops first.
+        let handover = rolling_deployment(manifest) && self.serving(manifest).await?;
+        if let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? {
+            if !owned(&object, req.identity.instance, req.attrs) {
+                return Err(Error::conflict(format!(
+                    "refusing to delete {} after an ownership or UID change",
+                    manifest.key()
+                )));
             }
-            if start.elapsed() >= self.timeout {
-                bail!("{} is still terminating. Check finalizers", manifest.key());
+            if object.metadata.deletion_timestamp.is_none() {
+                delete_revision(&api, &object, handover).await?;
             }
-            sleep(Duration::from_millis(300)).await;
+            let start = Instant::now();
+            while let Some(remaining) = api.get_opt(manifest.name()).await.map_err(classify)? {
+                if remaining.metadata.uid != object.metadata.uid {
+                    break;
+                }
+                if start.elapsed() >= self.timeout {
+                    bail!("{} is still terminating. Check finalizers", manifest.key());
+                }
+                sleep(Duration::from_millis(300)).await;
+            }
+        }
+        if manifest.group_version().0 == "apps" && manifest.kind() == "Deployment" {
+            self.retire_replicas(manifest, req.identity.instance, handover)
+                .await?;
         }
         Ok(())
     }
@@ -1256,7 +1435,8 @@ mod admission {
                 .expect(u64::from(change == "status"))
                 .mount(&server)
                 .await;
-            let result = delete_revision(&api, &serde_json::from_value(current.clone())?).await;
+            let result =
+                delete_revision(&api, &serde_json::from_value(current.clone())?, false).await;
             assert_eq!(result.is_ok(), change == "status", "{change} {result:?}");
             server.verify().await;
         }

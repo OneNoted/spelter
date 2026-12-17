@@ -1293,6 +1293,182 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn spelter_labels_keep_foreign_pods_out_and_upgrade_without_downtime() -> Result<()> {
+    use spelter_kubernetes::Deployment;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    const SERVE: &str =
+        "trap 'exit 0' TERM; while :; do nc -l -p 8080 </dev/null >/dev/null & wait $!; done";
+    let ns = format!("labels-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    // The objects deploy() produced before Spelter labels, under the same IDs.
+    let old = {
+        let name = ns.clone();
+        Stack::new("labels")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let web = Namespace::existing(&cx.scope("web"), name);
+                    let labels = json!({"app.kubernetes.io/name":"web"});
+                    web.apply("Account", json!({"apiVersion":"v1","kind":"ServiceAccount",
+                        "metadata":{"name":"web"},"automountServiceAccountToken":false}))?;
+                    let workload = web.apply("Workload", json!({
+                        "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},
+                        "spec":{"replicas":2,"strategy":{"type":"RollingUpdate"},"minReadySeconds":3,
+                            "progressDeadlineSeconds":120,"selector":{"matchLabels":labels},
+                            "template":{"metadata":{"labels":labels},"spec":{
+                                "serviceAccountName":"web","automountServiceAccountToken":false,
+                                "containers":[{"name":"web","image":ALPINE,
+                                    "command":["sh","-c",SERVE],
+                                    "ports":[{"name":"app","containerPort":8080}],
+                                    "readinessProbe":{"tcpSocket":{"port":"app"},"periodSeconds":2}}]}}}
+                    }))?;
+                    let service = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"web"},
+                        "spec":{"selector":labels,"ports":[{"name":"app","port":8080,"targetPort":"app"}]}});
+                    let service = spelter_kubernetes::Manifest::new({
+                        let mut s = service;
+                        s["metadata"]["namespace"] = json!(web.name());
+                        s
+                    })?;
+                    cx.scope("web").add(
+                        spelter_kubernetes::Object::new("Service", service)
+                            .after([workload.name.clone()]),
+                    );
+                    Ok(())
+                }
+            })
+    };
+    let new = {
+        let name = ns.clone();
+        Stack::new("labels")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    Namespace::existing(&cx, name).deploy(
+                        Deployment::new("web", ALPINE)
+                            .replicas(2)
+                            .port(8080)
+                            .writable_root()
+                            .command(["sh", "-c", SERVE]),
+                    )?;
+                    Ok(())
+                }
+            })
+    };
+    let ready_endpoints = {
+        let ns = ns.clone();
+        move || {
+            kubectl(&[
+                "-n",
+                &ns,
+                "get",
+                "endpointslices",
+                "-l",
+                "kubernetes.io/service-name=web",
+                "-o",
+                "jsonpath={range .items[*].endpoints[?(@.conditions.ready==true)]}{.targetRef.name}{\"\\n\"}{end}",
+            ])
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        }
+    };
+    old.deploy(&options).await?;
+    wait_for("two endpoints", || ready_endpoints().len() == 2);
+
+    // A pod from another release that happens to share the common label.
+    kubectl(&[
+        "-n",
+        &ns,
+        "run",
+        "intruder",
+        "--image",
+        ALPINE,
+        "--labels=app.kubernetes.io/name=web",
+        "--",
+        "sh",
+        "-c",
+        SERVE,
+    ]);
+    wait_for("the intruder to be served", || {
+        ready_endpoints().iter().any(|pod| pod == "intruder")
+    });
+
+    let plan = new.plan(&options).await?;
+    assert_eq!(
+        plan.change("web/Workload").unwrap().action,
+        Action::Replace,
+        "{}",
+        plan.render(false)
+    );
+    // Watch the Service throughout the upgrade, apart from the intruder.
+    let watching = Arc::new(AtomicBool::new(true));
+    let lowest = Arc::new(AtomicUsize::new(usize::MAX));
+    let watcher = {
+        let (watching, lowest, ready) = (watching.clone(), lowest.clone(), ready_endpoints.clone());
+        std::thread::spawn(move || {
+            while watching.load(Ordering::SeqCst) {
+                let count = ready().iter().filter(|pod| *pod != "intruder").count();
+                lowest.fetch_min(count, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
+    let upgraded = new.deploy(&options).await;
+    watching.store(false, Ordering::SeqCst);
+    watcher.join().unwrap();
+    upgraded?;
+    assert!(
+        lowest.load(Ordering::SeqCst) >= 1,
+        "the Service had no ready endpoint during the upgrade"
+    );
+    let served = ready_endpoints();
+    assert_eq!(served.len(), 2, "{served:?}");
+    assert!(!served.iter().any(|pod| pod == "intruder"), "{served:?}");
+    let selector = kubectl(&[
+        "-n",
+        &ns,
+        "get",
+        "service",
+        "web",
+        "-o",
+        "jsonpath={.spec.selector}",
+    ]);
+    assert!(selector.contains("spelter.run/workload"), "{selector}");
+    // The old ReplicaSet does not outlive the upgrade.
+    wait_for("the old pods to stop", || {
+        kubectl(&["-n", &ns, "get", "pods", "-o", "name"])
+            .lines()
+            .count()
+            == 3
+    });
+    assert_eq!(
+        kubectl(&["-n", &ns, "get", "replicasets", "-o", "name"])
+            .lines()
+            .count(),
+        1
+    );
+    assert!(new.plan(&options).await?.is_noop());
+    assert_eq!(new.drift(&options).await?.exit_code(), 0);
+    new.destroy(&options).await?;
+    assert!(
+        kubectl(&["-n", &ns, "get", "replicasets", "-o", "name"]).is_empty(),
+        "destroy left a ReplicaSet"
+    );
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
 // Use the same public fixture as an external provider. Inspect the live
 // objects independently through kubectl, including the superseded name.
 mod conformance {

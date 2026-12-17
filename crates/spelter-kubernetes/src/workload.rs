@@ -666,8 +666,47 @@ fn runtime_readiness(template: &mut Value) {
     }]);
 }
 
-fn labels(name: &str) -> Value {
-    json!({"app.kubernetes.io/name":name})
+/// Pod labels and selectors. The common name label alone is shared with
+/// charts and other releases. Spelter's own labels keep their pods out.
+fn labels(cx: &Scope, name: &str) -> Value {
+    json!({
+        "app.kubernetes.io/name":name,
+        "spelter.run/stack":label_value(cx.stack()),
+        "spelter.run/stage":label_value(cx.stage()),
+        "spelter.run/workload":label_value(name),
+    })
+}
+
+/// A label value of at most 63 characters. Names that do not fit keep a
+/// readable prefix and a digest, as dns() does for object names.
+fn label_value(value: &str) -> String {
+    let valid = value.len() <= 63
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        && value
+            .bytes()
+            .next()
+            .is_none_or(|c| c.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .last()
+            .is_none_or(|c| c.is_ascii_alphanumeric());
+    if valid {
+        return value.to_owned();
+    }
+    let prefix = value
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(52)
+        .collect::<String>();
+    let prefix = prefix.trim_matches('-');
+    let digest = &crate::sha(value.as_bytes())[..10];
+    if prefix.is_empty() {
+        digest.to_owned()
+    } else {
+        format!("{prefix}-{digest}")
+    }
 }
 
 impl sealed::Spec for Server {
@@ -716,7 +755,7 @@ impl sealed::Spec for Server {
             "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":name},
             "spec":{"strategy":{"type":strategy},
                 "minReadySeconds":MIN_READY,"progressDeadlineSeconds":self.progress_deadline_seconds,
-                "selector":{"matchLabels":labels(name)},"template":template}
+                "selector":{"matchLabels":template["metadata"]["labels"]},"template":template}
         });
         // Declaring the field makes this stack its owner, and server-side
         // apply then refuses every plan once kubectl or an autoscaler scales.
@@ -831,7 +870,7 @@ impl Assembly<'_> {
             container["resources"]["limits"]["memory"] = amount;
         }
         let mut template = json!({
-            "metadata":{"labels":labels(name)},
+            "metadata":{"labels":labels(self.scope, name)},
             "spec":{"serviceAccountName":name,"automountServiceAccountToken":!app.read_maps.is_empty(),
                 "enableServiceLinks":false,"securityContext":{"runAsNonRoot":true,
                     "runAsUser":app.user,"seccompProfile":{"type":"RuntimeDefault"}},
@@ -943,7 +982,7 @@ impl Namespace {
         let service = if let Some(port) = port {
             let service = self.add(&scope, "Service", json!({
                 "apiVersion":"v1","kind":"Service","metadata":{"name":name},
-                "spec":{"selector":labels(&name),"ports":[{"name":"app","port":port,"targetPort":"app"}]}
+                "spec":{"selector":labels(&self.cx, &name),"ports":[{"name":"app","port":port,"targetPort":"app"}]}
             }), vec![workload.name.clone()])?;
             let mut catalog = self.catalog.lock().unwrap();
             if catalog
