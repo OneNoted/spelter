@@ -249,6 +249,36 @@ fn installed_help_and_command_discovery_never_require_a_working_stack() {
     assert!(!root.join(".spelter").exists());
 }
 
+/// In a Worker project, doctor checks what a Worker needs without being
+/// told: the WebAssembly target and Wrangler.
+#[test]
+fn doctor_checks_a_worker_project_for_the_worker_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"edge\"\nversion = \"0.1.0\"\n\n[dependencies]\nspelter-cloudflare = \"0.1\"\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let result = cli(&root.join("src"))
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["target"], "worker");
+    let tools: Vec<&str> = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| check["tool"].as_str().unwrap())
+        .collect();
+    assert!(
+        tools.contains(&"wasm32-unknown-unknown") && tools.contains(&"wrangler"),
+        "{tools:?}"
+    );
+}
+
 #[test]
 fn doctor_explains_missing_tools_before_trying_to_build_a_broken_project() {
     let dir = tempfile::tempdir().unwrap();
@@ -559,7 +589,13 @@ fn nested_repositories_cannot_pick_up_a_parent_stack() {
     fs::create_dir_all(nested.join(".git")).unwrap();
     let error = run(&nested, &["deploy", "--yes"]);
     assert!(!error.status.success());
-    assert!(String::from_utf8_lossy(&error.stderr).contains("no stack found"));
+    let message = String::from_utf8_lossy(&error.stderr);
+    assert!(message.contains("no stack found"), "{message}");
+    // It names where a stack usually is, and how to start one.
+    assert!(
+        message.contains("src/main.rs") && message.contains("cargo spelter new"),
+        "{message}"
+    );
     assert!(run(&nested, &["--help"]).status.success());
     assert!(!root.join("target").exists());
 }

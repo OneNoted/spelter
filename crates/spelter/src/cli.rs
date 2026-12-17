@@ -353,7 +353,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         other => other.map(Some),
     };
     match cli.command {
-        Command::Build { out } => app.build(&options, out.as_deref())?,
+        Command::Build { out } => app.build(&options, out.as_deref()).await?,
         Command::Dev {
             function,
             provider,

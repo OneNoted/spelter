@@ -216,7 +216,41 @@ fn checks(target: Option<Target>) -> Vec<Check> {
     checks
 }
 
+/// The kind of project in the current directory or above, by the provider
+/// crate its manifest depends on. A broken or missing manifest is no
+/// project: doctor still checks the toolchain.
+fn detect() -> Option<Target> {
+    let mut dir = env::current_dir().ok()?;
+    loop {
+        if let Ok(text) = fs::read_to_string(dir.join("Cargo.toml"))
+            && let Ok(manifest) = toml::from_str::<toml::Table>(&text)
+            && manifest.contains_key("package")
+        {
+            let depends = |name: &str| {
+                ["dependencies", "dev-dependencies", "build-dependencies"]
+                    .iter()
+                    .filter_map(|table| manifest.get(*table)?.as_table())
+                    .any(|table| table.contains_key(name))
+            };
+            return [
+                ("spelter-cloudflare", Target::Worker),
+                ("spelter-kubernetes", Target::Kubernetes),
+                ("spelter-aws", Target::Aws),
+            ]
+            .into_iter()
+            .find(|(name, _)| depends(name))
+            .map(|(_, target)| target);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
 pub fn run(target: Option<Target>, json: bool) -> io::Result<ExitCode> {
+    // In a project, check what it deploys with: a Worker project needs the
+    // WebAssembly target and Wrangler.
+    let target = target.or_else(detect);
     let checks = checks(target);
     let ready = checks.iter().all(|c| c.ok || !c.required);
     if json {

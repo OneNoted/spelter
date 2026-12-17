@@ -65,8 +65,9 @@ mod command;
 mod contributions;
 #[cfg(not(spelter_function))]
 pub use contributions::{
-    AuthIdentity, AuthLogin, AuthProfiles, AuthProvider, Contribution, Dev, DevService, DevTarget,
-    ProviderCommand, StateBackend, login_environment, profile, profile_for,
+    AuthIdentity, AuthLogin, AuthProfiles, AuthProvider, BuildService, Contribution, Dev,
+    DevService, DevTarget, ProviderBuild, ProviderCommand, StateBackend, login_environment,
+    profile, profile_for,
 };
 mod macros;
 mod provider;

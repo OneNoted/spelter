@@ -308,14 +308,21 @@ impl App {
         self
     }
 
-    /// Produce artifacts without planning or touching state.
+    /// Produce artifacts without planning or touching state: the build the
+    /// program registered with [`App::on_build`], or else what each linked
+    /// provider builds, such as the module of the stack's Workers.
     #[cfg(not(spelter_function))]
-    pub fn build(&self, options: &Options, out: Option<&std::path::Path>) -> Result<()> {
-        let build = self
-            .build
-            .as_ref()
-            .ok_or_else(|| Error::invalid("this stack has no standalone build"))?;
-        build(&self.stage(options)?, out)
+    pub async fn build(&self, options: &Options, out: Option<&std::path::Path>) -> Result<()> {
+        let stage = self.stage(options)?;
+        if let Some(build) = &self.build {
+            return build(&stage, out);
+        }
+        if crate::contributions::provider_builds(self, &stage, out).await? {
+            return Ok(());
+        }
+        Err(Error::invalid(
+            "this stack has nothing to build: none of its providers builds an artifact",
+        ))
     }
 
     /// The name of the stack.

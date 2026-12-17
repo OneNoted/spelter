@@ -120,6 +120,15 @@ def run(args, temp):
     if gateway.read_bytes() != original:
         raise SystemExit("Failed to restore a missing Worker configuration.")
     print("Verified repair of both changed and missing Worker configurations.")
+    # A release build of the module needs no credentials.
+    env.pop("CLOUDFLARE_API_TOKEN", None)
+    env.pop("CLOUDFLARE_ACCOUNT_ID", None)
+    out = temp / "release"
+    cli("build", "--out", str(out))
+    wasm = (out / "index_bg.wasm").read_bytes()
+    if not (out / "index.js").is_file() or b"spelter.bindings.v1" not in wasm:
+        raise SystemExit("The release build did not produce the module with its bindings record.")
+    print("Verified a release build of the module without credentials.")
 
 
 if __name__ == "__main__":

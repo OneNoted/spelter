@@ -255,7 +255,7 @@ impl Project<'_> {
 fn stack(start: &Path) -> io::Result<Project<'_>> {
     project(start)?.ok_or_else(|| {
         io::Error::other(
-            "no stack found. Add spelter.rs, src/bin/spelter.rs or package.metadata.spelter.bin",
+            "no stack found here. A stack is the `main` in src/main.rs of a package that depends on spelter; spelter.rs, src/bin/spelter.rs or package.metadata.spelter.bin name another. Start one with `cargo spelter new worker my-app`",
         )
     })
 }

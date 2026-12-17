@@ -118,6 +118,34 @@ struct Message {
     filenames: Vec<PathBuf>,
     #[serde(default)]
     target: Option<Target>,
+    #[serde(default)]
+    message: Option<Diagnostic>,
+}
+
+#[derive(Deserialize)]
+struct Diagnostic {
+    level: String,
+    #[serde(default)]
+    rendered: Option<String>,
+}
+
+/// Why building `bin` for WebAssembly failed, from the crates the compiler
+/// reported errors in.
+fn failure(bin: &str, failed: &[String]) -> String {
+    let theirs: Vec<&String> = failed.iter().filter(|name| *name != bin).collect();
+    if theirs.is_empty() {
+        return format!(
+            "building `{bin}` for WebAssembly failed in its own code; the compiler output is above. The program is also built for wasm32-unknown-unknown to run as its Workers, so it must compile there as well"
+        );
+    }
+    let names = theirs
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "building `{bin}` for WebAssembly failed in {names}, which the program links; the compiler output is above. A Worker's module is the program built for wasm32-unknown-unknown, so everything the program links must build there, without threads, files, sockets or native libraries. Remove the dependency, or use one that supports wasm32"
+    )
 }
 
 #[derive(Deserialize)]
@@ -148,7 +176,9 @@ fn compile(
         bin,
         "--target",
         "wasm32-unknown-unknown",
-        "--message-format=json-render-diagnostics",
+        // Diagnostics come as JSON, so a failure can name the crate; each
+        // is printed as the compiler rendered it.
+        "--message-format=json-diagnostic-rendered-ansi",
     ]);
     if !local {
         command.arg("--release");
@@ -164,18 +194,29 @@ fn compile(
         .stderr(Stdio::inherit())
         .output()
         .context("running cargo")?;
-    if !output.status.success() {
-        return Err(Error::msg(format!(
-            "building `{bin}` for WebAssembly failed; the compiler output is above"
-        )));
-    }
     let mut module = None;
+    let mut failed = Vec::new();
     for line in output
         .stdout
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
     {
-        let message: Message = serde_json::from_slice(line)?;
+        let Ok(message) = serde_json::from_slice::<Message>(line) else {
+            continue;
+        };
+        if message.reason == "compiler-message"
+            && let Some(diagnostic) = &message.message
+        {
+            if let Some(rendered) = &diagnostic.rendered {
+                eprint!("{rendered}");
+            }
+            if diagnostic.level == "error"
+                && let Some(target) = &message.target
+                && !failed.contains(&target.name)
+            {
+                failed.push(target.name.clone());
+            }
+        }
         if message.reason == "compiler-artifact"
             && let Some(target) = &message.target
             && target.name == bin
@@ -186,6 +227,9 @@ fn compile(
                 .into_iter()
                 .find(|path| path.extension().is_some_and(|e| e == "wasm"));
         }
+    }
+    if !output.status.success() {
+        return Err(Error::msg(failure(bin, &failed)));
     }
     module.ok_or_else(|| Error::msg(format!("Cargo did not report a module for `{bin}`")))
 }
@@ -694,6 +738,15 @@ mod tests {
             compiled_fields(&wasm).unwrap()["app::A"],
             [("x".to_owned(), "u8".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_failed_build_names_the_crate_that_does_not_build_for_wasm32() {
+        let theirs = failure("edge", &["mio".into(), "edge".into()]);
+        assert!(theirs.contains("failed in `mio`"), "{theirs}");
+        assert!(theirs.contains("everything the program links must build there"));
+        let own = failure("edge", &["edge".into()]);
+        assert!(own.contains("in its own code"), "{own}");
     }
 
     #[test]

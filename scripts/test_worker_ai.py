@@ -105,6 +105,47 @@ def probe(phase):
         raise ValueError(phase)
 
 
+QUEUE = """
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Ticket {
+    pub text: String,
+}
+
+spelter::declare! {
+    pub Tickets: spelter_cloudflare::queues::Queue<Ticket> =
+        spelter_cloudflare::queues::Queue::new("Tickets");
+}
+
+#[derive(Bindings)]
+pub struct Filing {
+    pub tickets: spelter_cloudflare::queues::Send<Tickets>,
+}
+
+pub async fn file(
+    deps: &Filing,
+    batch: spelter_cloudflare::queues::Batch<Tickets>,
+) -> worker::Result<()> {
+    for message in batch.messages() {
+        deps.tickets.send(&message?.body).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod queue {
+    use super::*;
+
+    #[tokio::test]
+    async fn queue_consumer_runs_natively() {
+        let deps = Filing { tickets: spelter_cloudflare::queues::Send::memory() };
+        let batch = spelter_cloudflare::queues::Batch::new([Ticket { text: "hi".into() }]);
+        file(&deps, batch).await.unwrap();
+        assert_eq!(deps.tickets.sent().len(), 1);
+    }
+}
+"""
+
+
 def check(base):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("SPELTER_", "CLOUDFLARE_", "CF_", "CARGO_TARGET_", "CARGO_BUILD_BUILD_DIR"))}
@@ -145,6 +186,12 @@ def check(base):
     diagnostics = [json.loads(line).get("compiler", {}) for line in failure.splitlines()]
     assert any(d.get("code") == "E0308" and d["target"] == "wasm32-unknown-unknown"
                and d["positions"][0]["file"] == "src/lib.rs" for d in diagnostics)
+    # A user who adds a queue needs nothing more in the manifest: the
+    # message type derives serde, and the consumer compiles for both
+    # targets and is tested natively with the queue in memory.
+    handler.write_text(original + QUEUE)
+    assert json.loads(run("check", "--json"))["checked"] == ["host", "wasm32-unknown-unknown"]
+    subprocess.run(["cargo", "test", "--quiet", "--", "queue"], cwd=app, env=env, check=True, timeout=600)
     handler.write_text(original)
     assert json.loads(run("check", "--json"))["checked"] == ["host", "wasm32-unknown-unknown"]
     graph = json.loads(run("permissions", "--stage", "prod", "--json"))

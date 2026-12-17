@@ -123,6 +123,39 @@ pub struct Contribution {
 
 inventory::collect!(Contribution);
 
+/// What `cargo spelter build` runs for a stack that registers no build of
+/// its own with [`App::on_build`](crate::App::on_build): the stage, and
+/// where to put what it builds. It must not need provider credentials.
+pub type BuildService = for<'a> fn(
+    &'a crate::App,
+    &'a str,
+    Option<&'a std::path::Path>,
+) -> LocalBoxFuture<'a, Result<()>>;
+
+/// A standalone build supplied by a linked provider crate, for the kinds
+/// of resource it manages, such as the module of a stack's Workers.
+/// Register one with [`crate::contribute!`].
+pub struct ProviderBuild {
+    pub name: &'static str,
+    pub build: BuildService,
+}
+
+inventory::collect!(ProviderBuild);
+
+/// Run every linked provider's standalone build.
+pub(crate) async fn provider_builds(
+    app: &crate::App,
+    stage: &str,
+    out: Option<&std::path::Path>,
+) -> Result<bool> {
+    let mut built = false;
+    for provider in inventory::iter::<ProviderBuild> {
+        (provider.build)(app, stage, out).await?;
+        built = true;
+    }
+    Ok(built)
+}
+
 /// Register a [`Contribution`] or [`AuthProvider`] with the CLI.
 #[macro_export]
 macro_rules! contribute {

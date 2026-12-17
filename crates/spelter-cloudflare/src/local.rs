@@ -20,8 +20,17 @@ use crate::ai::Fixtures;
 use crate::binding::{Allow, Allowed, Binding, Delivery, QUEUES_VAR, queue_handlers};
 use crate::worker::WorkerProps;
 
+tokio::task_local! {
+    /// Where a standalone build keeps the local stand-ins it deploys to,
+    /// apart from a development session's.
+    pub(crate) static ROOT: PathBuf;
+}
+
 /// Where local development keeps what the provider writes.
 pub(crate) fn root() -> PathBuf {
+    if let Ok(root) = ROOT.try_with(Clone::clone) {
+        return root;
+    }
     std::env::var_os("SPELTER_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".spelter"))

@@ -27,6 +27,69 @@ spelter::contribute!(spelter::Contribution {
     commands: &[],
 });
 
+spelter::contribute!(spelter::ProviderBuild {
+    name: "cloudflare",
+    build: |app, stage, out| Box::pin(build(app, stage, out)),
+});
+
+/// Build the module every Worker of the stack runs, for upload, without
+/// credentials: the stack is deployed to local stand-ins in a scratch
+/// directory, which builds the module and checks it against every
+/// Worker's bindings. With `out`, the module's files are copied there.
+async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let store = LocalState::new(scratch.path().join("state"));
+    let live = crate::local::ROOT
+        .scope(
+            scratch.path().to_path_buf(),
+            crate::build::LOCAL.scope(false, app.deploy_dev(stage, Cloudflare::local(), &store)),
+        )
+        .await?;
+    let workers = live.resources_of::<Worker<()>>()?;
+    let Some(attrs) = workers.values().next() else {
+        // A stack without Workers has nothing for this provider to build.
+        return Ok(());
+    };
+    let config = attrs
+        .config
+        .as_ref()
+        .ok_or_else(|| Error::msg("the built Worker has no configuration"))?;
+    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config)?)?;
+    let module = config["main"]
+        .as_str()
+        .and_then(|main| Path::new(main).parent())
+        .ok_or_else(|| Error::msg("the built Worker names no module"))?
+        .to_path_buf();
+    let names: Vec<&str> = workers.keys().copied().collect();
+    match out {
+        Some(out) => {
+            if out.try_exists()? {
+                return Err(Error::conflict(format!(
+                    "{} already exists. Choose a new directory",
+                    out.display()
+                )));
+            }
+            let artifact = spelter::Artifact::from_path(&module)?;
+            for (path, bytes) in artifact.read_dir()? {
+                let dest = out.join(path);
+                std::fs::create_dir_all(dest.parent().unwrap())?;
+                std::fs::write(dest, bytes)?;
+            }
+            eprintln!(
+                "Built the module of {} into {}",
+                names.join(", "),
+                out.display()
+            );
+        }
+        None => eprintln!(
+            "Built the module of {} at {}",
+            names.join(", "),
+            module.display()
+        ),
+    }
+    Ok(())
+}
+
 fn state(root: &Path) -> LocalState {
     LocalState::new(root.join("dev/state"))
 }

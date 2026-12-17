@@ -148,11 +148,11 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
 fn new_worker(out: &Path, package: &str, sdk: &Path, ai: bool) -> io::Result<()> {
     let spelter = toml_path(sdk)?;
     let cloud = toml_path(&sdk.with_file_name("spelter-cloudflare"))?;
-    let tests = if ai {
-        "\n[dev-dependencies]\ntokio = { version = \"1\", features = [\"macros\", \"rt\"] }\n"
-    } else {
-        ""
-    };
+    // A queue's messages are serde types, and a handler's unit test uses
+    // the capabilities in memory.
+    let tests = format!(
+        "\n[dev-dependencies]\nspelter-cloudflare = {{ path = {cloud}, features = [\"testing\"] }}\ntokio = {{ version = \"1\", features = [\"macros\", \"rt\"] }}\n"
+    );
     // One `main`, the same for the deployer and the Worker. No target
     // tables, no crate type, no metadata.
     let manifest = format!(
@@ -169,6 +169,7 @@ exclude = ["vendor"]
 debug = 0
 
 [dependencies]
+serde = {{ version = "1", features = ["derive"] }}
 spelter = {{ path = {spelter} }}
 spelter-cloudflare = {{ path = {cloud} }}
 {tests}"#
