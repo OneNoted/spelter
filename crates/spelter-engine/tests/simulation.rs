@@ -40,6 +40,11 @@ use spelter_engine::{
     Providers, Row, Runtime, Sealed, Silent, StateStore, Status,
 };
 
+#[path = "simulation/features.rs"]
+mod features;
+
+const PASSWORD: &str = "generated-secret-78425";
+
 /// How the pretend cloud names its objects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Naming {
@@ -86,6 +91,7 @@ struct Object {
     region: u64,
     size: u64,
     label: String,
+    peer: Option<String>,
 }
 
 /// Everything durable: the cloud and the state store, plus the switch that
@@ -95,6 +101,7 @@ struct Durable {
     cloud: BTreeMap<String, Object>,
     rows: BTreeMap<String, Row>,
     outputs: Option<Sealed>,
+    action: Option<Value>,
     /// Keys the cloud has handed out.
     keys: u64,
     /// Provider calls so far, which decides the faults.
@@ -104,6 +111,10 @@ struct Durable {
 #[derive(Default)]
 struct World {
     owner: Option<String>,
+    lose_at: Option<usize>,
+    takeover: Option<Durable>,
+    refused: bool,
+    trace: Vec<&'static str>,
     durable: Durable,
     /// Durable effects performed so far in this run.
     effects: usize,
@@ -116,8 +127,9 @@ struct World {
 
 impl World {
     fn write(&mut self, token: &str) -> Result<()> {
-        self.effect()?;
+        self.effect("write")?;
         if self.owner.as_deref() != Some(token) {
+            self.refused = true;
             return Err(Error::conflict("lost stage lock"));
         }
         Ok(())
@@ -131,12 +143,19 @@ impl World {
     }
 
     /// Called just before every durable effect.
-    fn effect(&mut self) -> Result<()> {
+    fn effect(&mut self, kind: &'static str) -> Result<()> {
         self.alive()?;
         if self.crash_after == Some(self.effects) {
             self.dead = true;
             return Err(Error::msg("the process died"));
         }
+        if self.lose_at == Some(self.effects) {
+            // B takes the stage. A can finish an in-flight cloud call, but
+            // cannot change the checkpoint B started from, even on drop.
+            self.owner = Some("successor".into());
+            self.takeover = Some(self.durable.clone());
+        }
+        self.trace.push(kind);
         self.effects += 1;
         Ok(())
     }
@@ -144,6 +163,8 @@ impl World {
 
 #[derive(Clone)]
 struct Sim {
+    private: bool,
+    version: u32,
     world: Arc<Mutex<World>>,
     shape: Shape,
 }
@@ -222,8 +243,30 @@ fn regional_name(identity: &Identity<'_>, region: u64) -> String {
 }
 
 impl Provider for Sim {
+    fn stable_identity(&self, id: Identity<'_>) -> Option<Value> {
+        (self.shape.naming == Naming::Engine).then(|| json!({"name":id.physical_name()}))
+    }
+
+    fn generates_secrets(&self) -> bool {
+        self.private
+    }
+
+    fn version(&self) -> u32 {
+        self.version
+    }
+
+    fn upgrade(&self, record: spelter_core::Upgrade<'_>) -> Result<()> {
+        if let Tree::Map(props) = record.props
+            && let Some(size) = props.remove("oldSize")
+        {
+            props.insert("size".into(), size);
+        }
+        Ok(())
+    }
+
     fn physical_key(&self, identity: Identity<'_>, props: &Sealed) -> Result<String> {
         Ok(match self.shape.naming {
+            Naming::Engine => identity.physical_name(),
             Naming::Fixed => identity.id.to_owned(),
             Naming::Region => regional_name(&identity, number(props.get("region")).unwrap()),
             _ => identity.instance.to_owned(),
@@ -241,8 +284,14 @@ impl Provider for Sim {
                     number(request.props.get("region")).unwrap(),
                 )
                 .map(|key| Observed {
-                    attrs: attrs(&key, world.durable.cloud[&key].size),
-                    owned: true,
+                    attrs: {
+                        let mut result = attrs(&key, world.durable.cloud[&key].size);
+                        if self.private {
+                            result["password"] = json!("<secret>");
+                        }
+                        result
+                    },
+                    owned: !world.durable.cloud[&key].owner.is_empty(),
                 }))
         })
     }
@@ -299,28 +348,59 @@ impl Provider for Sim {
                 return Err(Error::not_ready("the pretend cloud is busy"));
             }
             let props = &request.inputs.props;
-            let size = number(props.get("size")).unwrap_or(0);
+            let size = number(props.get("size").or_else(|| props.get("oldSize"))).unwrap_or(0);
             let desired = Object {
                 owner: request.identity.id.to_string(),
                 instance: request.identity.instance.to_string(),
                 region: number(props.get("region")).unwrap_or(0),
                 size,
+                peer: request
+                    .inputs
+                    .given
+                    .get("peer")
+                    .and_then(|g| g.wiring.as_str())
+                    .map(str::to_owned),
                 label: props
                     .get("label")
                     .and_then(Tree::as_str)
                     .unwrap_or_default()
                     .to_string(),
             };
+            world.effect("apply")?;
+            let saved = world.durable.rows.get(request.identity.id);
+            if !saved.is_some_and(|r| {
+                matches!(r.status, Status::Pending(_))
+                    && r.current.instance == request.identity.instance
+            }) {
+                world
+                    .violations
+                    .push("provider called without durable intent".into());
+            } else if saved.unwrap().status == Status::Pending(spelter_core::Step::Update)
+                && request.prior.is_none()
+            {
+                world.violations.push("update without prior".into());
+            }
+            if self.private
+                && request.prior.is_some()
+                && request
+                    .previous
+                    .and_then(|data| data.get("password"))
+                    .map(Tree::expose)
+                    != Some(json!(PASSWORD))
+            {
+                world.violations.push("lost private attribute".into());
+            }
             let key = match self.find(&world, &request.identity, desired.region) {
                 Some(key) => {
+                    if world.durable.cloud[&key].owner.is_empty() && !request.adopting {
+                        return Err(Error::conflict("foreign object without adoption"));
+                    }
                     if world.durable.cloud[&key] != desired {
-                        world.effect()?;
                         world.durable.cloud.insert(key.clone(), desired);
                     }
                     key
                 }
                 None => {
-                    world.effect()?;
                     let key = match self.shape.naming {
                         Naming::Engine => request.identity.physical_name(),
                         Naming::Fixed => request.identity.id.to_owned(),
@@ -337,7 +417,16 @@ impl Provider for Sim {
             if matches!(fault, Fault::LoseAnswer) {
                 return Err(Error::msg("the answer was lost on the way back"));
             }
-            Ok(Tree::from(attrs(&key, size)))
+            let mut result = Tree::from(attrs(&key, size));
+            if self.private
+                && let Tree::Map(values) = &mut result
+            {
+                values.insert(
+                    "password".into(),
+                    Tree::Leaf(spelter_core::Hidden::new(json!(PASSWORD))),
+                );
+            }
+            Ok(result)
         })
     }
 
@@ -351,6 +440,7 @@ impl Provider for Sim {
             if matches!(fault, Fault::NotReady) {
                 return Err(Error::not_ready("the pretend cloud is busy"));
             }
+            world.effect("delete")?;
             let Some(key) = self.find(
                 &world,
                 &request.identity,
@@ -358,7 +448,6 @@ impl Provider for Sim {
             ) else {
                 return Err(Error::not_found("there is no such object"));
             };
-            world.effect()?;
             let pointing: Vec<String> = world
                 .durable
                 .cloud
@@ -414,6 +503,22 @@ impl StateStore for Sim {
             let world = self.world();
             world.alive()?;
             Ok(world.durable.rows.values().cloned().collect())
+        })
+    }
+
+    fn replace_rows<'a>(
+        &'a self,
+        token: &'a str,
+        _: &'a str,
+        _: &'a str,
+        rows: &'a BTreeMap<String, Row>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut world = self.world();
+            world.write(token)?;
+            spelter_core::StateArchive::check_rows(rows)?;
+            world.durable.rows.clone_from(rows);
+            Ok(())
         })
     }
 
@@ -476,9 +581,16 @@ impl StateStore for Sim {
 }
 
 /// The program side: function 1 turns a size into a label.
-struct Labels;
+impl Program for Sim {
+    fn action<'a>(&'a self, _: &'a str, input: Data) -> BoxFuture<'a, Result<Data>> {
+        Box::pin(async move {
+            let mut world = self.world();
+            world.effect("action")?;
+            world.durable.action = Some(input.expose());
+            Ok(input)
+        })
+    }
 
-impl Program for Labels {
     fn call<'a>(&'a self, closure: u32, args: Vec<Data>) -> BoxFuture<'a, Result<Data>> {
         Box::pin(async move {
             assert_eq!(closure, 1);
@@ -671,6 +783,8 @@ struct Machine {
 impl Machine {
     fn new(seed: u64, shape: Shape) -> Machine {
         let sim = Sim {
+            private: false,
+            version: 0,
             world: Arc::new(Mutex::new(World::default())),
             shape,
         };
@@ -702,7 +816,7 @@ impl Machine {
         Engine {
             providers: &self.providers,
             state: &self.sim,
-            program: &Labels,
+            program: &self.sim,
             reporter: &Silent,
             runtime: &self.runtime,
             options: Options::default(),
@@ -739,6 +853,11 @@ impl Machine {
     fn restore(&self, durable: &Durable, crash_after: Option<usize>) {
         let mut world = self.sim.world();
         world.durable = durable.clone();
+        world.lose_at = None;
+        world.owner = None;
+        world.takeover = None;
+        world.refused = false;
+        world.trace.clear();
         world.effects = 0;
         world.crash_after = crash_after;
         world.dead = false;
@@ -749,6 +868,8 @@ impl Machine {
         let mut world = self.sim.world();
         world.dead = false;
         world.crash_after = None;
+        world.lose_at = None;
+        world.owner = None;
     }
 
     /// What must hold after any successful deploy of `spec`.

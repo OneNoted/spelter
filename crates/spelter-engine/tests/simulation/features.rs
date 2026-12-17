@@ -1,0 +1,452 @@
+//! Focused edits on the same machine and fault switch as the random walks.
+use super::*;
+use spelter_engine::{ApproveAll, SavedPlan, Selection};
+use std::collections::BTreeSet;
+
+fn app(resources: Value) -> Document {
+    Document::read(&json!({"spelter":1,"stack":"sim","stage":"sim","resources":resources})).unwrap()
+}
+
+fn thing(id: &str, region: u64, size: u64) -> Value {
+    json!({"id":id,"type":"Sim.Thing","props":{"region":region,"size":size}})
+}
+
+fn client(id: &str) -> Value {
+    let mut r = thing("Client", 1, 1);
+    r["props"]["label"] = json!({"$ref":[id,"name"]});
+    r
+}
+
+fn pair(a: u64, b: u64) -> Document {
+    let node = |id, peer, region| {
+        let mut r = thing(id, region, 1);
+        r["given"] = json!({"peer":{"capability":"Sim.Peer","on":[peer],"allow":[],
+            "wiring":{"$ref":[peer,"name"]}}});
+        r
+    };
+    app(json!([node("A", "B", a), node("B", "A", b), client("A")]))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Deploy,
+    Rollback,
+    Destroy,
+    Repair,
+    Select,
+    Saved,
+    Upgrade,
+    Adopt,
+    Retain,
+    Protect,
+}
+
+struct Edit {
+    name: &'static str,
+    before: Document,
+    after: Document,
+    op: Operation,
+}
+
+fn cases() -> Vec<Edit> {
+    use Operation::*;
+    let mut edits = Vec::new();
+    let mut add = |name, before, after, op| {
+        edits.push(Edit {
+            name,
+            before,
+            after,
+            op,
+        })
+    };
+    let empty = || Document::empty("sim", "sim");
+    let old = || app(json!([thing("Old", 1, 1), client("Old")]));
+    let moved = |size| {
+        let mut r = thing("New", 1, size);
+        r["renamedFrom"] = json!(["Old"]);
+        app(json!([r, client("New")]))
+    };
+    add("rename", old(), moved(1), Deploy);
+    add("rename-update", old(), moved(2), Deploy);
+    add("rename-rollback", old(), moved(2), Rollback);
+    add("cycle-one", pair(1, 1), pair(2, 1), Deploy);
+    add("cycle-both", pair(1, 1), pair(2, 2), Deploy);
+    add("cycle-rollback", pair(1, 1), pair(2, 2), Rollback);
+    add("destroy", old(), empty(), Destroy);
+    add("repair", old(), old(), Repair);
+    let partial = |size| {
+        app(json!([
+            thing("Data", 1, size),
+            client("Data"),
+            thing("Lone", 1, size)
+        ]))
+    };
+    add("selection", partial(1), partial(2), Select);
+    add("saved-rename", old(), moved(2), Saved);
+    add("saved-cycle", pair(1, 1), pair(2, 1), Saved);
+    add(
+        "saved-replace-delete",
+        app(json!([
+            thing("Gone", 1, 1),
+            thing("Data", 1, 1),
+            client("Data")
+        ])),
+        app(json!([thing("Data", 2, 1), client("Data")])),
+        Saved,
+    );
+    let db = |region, size| {
+        let mut r = thing("Db", region, size);
+        r["type"] = json!("Sim.Db");
+        app(json!([r, client("Db")]))
+    };
+    add("encrypted-update", db(1, 1), db(1, 2), Deploy);
+    add("encrypted-replace", db(1, 1), db(2, 2), Deploy);
+    add("encrypted-destroy", db(1, 1), empty(), Destroy);
+    let action = |input| {
+        app(json!([{"id":"Once","type":"spelter.Action","retain":true,"props":{"input":input}}]))
+    };
+    add("action-create", empty(), action(1), Deploy);
+    add("action-update", action(1), action(2), Deploy);
+    let legacy = json!({"id":"Data","type":"Sim.Thing","props":{"region":1,"oldSize":2}});
+    add(
+        "upgrade",
+        app(json!([legacy])),
+        app(json!([thing("Data", 1, 2)])),
+        Upgrade,
+    );
+    let mut adopted = thing("Data", 1, 2);
+    adopted["adopt"] = json!(true);
+    add("adoption", empty(), app(json!([adopted])), Adopt);
+    let mut kept = thing("Data", 1, 1);
+    kept["retain"] = json!(true);
+    add("retain", app(json!([kept])), empty(), Retain);
+    let protected = |size| {
+        let mut r = thing("Data", 1, size);
+        r["protect"] = json!(true);
+        app(json!([r]))
+    };
+    add("protect", protected(1), protected(2), Protect);
+    edits
+}
+
+impl Edit {
+    fn prepare(&self) -> (Machine, Durable, Option<Value>) {
+        let mut machine = Machine::new(
+            72,
+            Shape {
+                naming: if self.op == Operation::Adopt {
+                    Naming::Region
+                } else {
+                    Naming::Engine
+                },
+                forecast: Forecast::Exact,
+                faults: false,
+                delete_first: false,
+            },
+        );
+        machine.runtime = machine.runtime.clone().state_key([7; 32]);
+        machine.providers.insert(
+            "Sim.Db",
+            None,
+            Arc::new(Sim {
+                private: true,
+                ..machine.sim.clone()
+            }),
+        );
+        block_on(machine.engine().deploy(&self.before, &ApproveAll)).unwrap();
+        match self.op {
+            Operation::Upgrade => machine.providers.insert(
+                "Sim.Thing",
+                None,
+                Arc::new(Sim {
+                    version: 1,
+                    ..machine.sim.clone()
+                }),
+            ),
+            Operation::Repair => {
+                let mut world = machine.sim.world();
+                // Both paths in one graph. The producer exists but has drifted,
+                // while the consumer must forget the lost object's attributes.
+                world.durable.cloud.retain(|_, o| o.owner != "Client");
+                world.durable.cloud.values_mut().next().unwrap().size = 99;
+            }
+            Operation::Adopt => {
+                machine.sim.world().durable.cloud.insert(
+                    "Data-1".into(),
+                    Object {
+                        owner: String::new(),
+                        instance: "foreign".into(),
+                        region: 1,
+                        size: 9,
+                        label: String::new(),
+                        peer: None,
+                    },
+                );
+            }
+            _ => {}
+        }
+        let saved = (self.op == Operation::Saved).then(|| {
+            let (_, saved) = block_on(machine.engine().save(&self.after)).unwrap();
+            serde_json::to_value(saved).unwrap()
+        });
+        let base = machine.snapshot();
+        (machine, base, saved)
+    }
+
+    fn run(&self, m: &Machine, saved: Option<&Value>) -> Result<()> {
+        let mut engine = m.engine();
+        match self.op {
+            Operation::Saved => {
+                let plan = SavedPlan::read(saved.unwrap().clone())?;
+                let (_, receipt) = block_on(engine.apply_saved(&plan, plan.digest(), false))?;
+                plan.verify_receipt(&receipt)?;
+            }
+            Operation::Repair => {
+                block_on(engine.repair("sim", "sim"))?;
+            }
+            Operation::Destroy => {
+                block_on(engine.destroy("sim", "sim", &ApproveAll))?;
+            }
+            Operation::Select => {
+                let mut doc = self.after.clone();
+                engine.options.selection = Selection::project(&mut doc, &["Client".into()], &[])?;
+                block_on(engine.deploy(&doc, &ApproveAll))?;
+            }
+            _ => {
+                block_on(engine.deploy(&self.after, &ApproveAll))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self, m: &Machine, base: &Durable, doc: &Document) -> Result<()> {
+        let plan = block_on(m.engine().plan(doc))?;
+        if !plan.is_noop() {
+            return Err(Error::msg(format!("next plan: {plan}")));
+        }
+        let world = m.sim.world();
+        if !world.violations.is_empty() {
+            return Err(Error::msg(world.violations.join(", ")));
+        }
+        let state = &world.durable;
+        check_public(state)?;
+        let mut names = BTreeSet::new();
+        if state.rows.len() != doc.resources.len() {
+            return Err(Error::msg("wrong row count"));
+        }
+        for r in &doc.resources {
+            let row = &state.rows[&r.id];
+            let g = &row.current;
+            if row.status != Status::Live
+                || !row.retired.is_empty()
+                || row.protect != r.protect
+                || row.retain != r.retain
+                || row
+                    .links
+                    .iter()
+                    .map(|link| link.source.resource.clone())
+                    .collect::<BTreeSet<_>>()
+                    != r.upstream()
+            {
+                return Err(Error::msg(format!("{} is not settled", row.id)));
+            }
+            let attrs = g.attrs.as_ref().unwrap();
+            if r.kind == spelter_core::ACTION {
+                if Some(&attrs["result"]) != state.action.as_ref()
+                    || attrs["result"] != r.inputs.props.get("input").unwrap().write()
+                {
+                    return Err(Error::msg("wrong action result"));
+                }
+                continue;
+            }
+            let name = attrs["name"].as_str().unwrap();
+            let object = state
+                .cloud
+                .get(name)
+                .ok_or_else(|| Error::msg("missing object"))?;
+            let props = &g.inputs.props;
+            let peer = g
+                .inputs
+                .given
+                .get("peer")
+                .and_then(|given| given.wiring.as_str());
+            if !names.insert(name)
+                || object.owner != row.id
+                || g.instance != object.instance
+                || Some(object.region) != number(props.get("region"))
+                || Some(object.size) != number(props.get("size"))
+                || attrs["size"] != object.size
+                || object.label
+                    != props
+                        .get("label")
+                        .and_then(Tree::as_str)
+                        .unwrap_or_default()
+                || object.peer.as_deref() != peer
+                || (r.kind == "Sim.Db") != g.encrypted_attrs.is_some()
+                || (self.op == Operation::Upgrade && g.version != 1)
+            {
+                return Err(Error::msg(format!("cloud and state disagree on {}", r.id)));
+            }
+            for link in &row.links {
+                let source = &state.rows[&link.source.resource].current;
+                if g.inputs.write().pointer(&link.pointer)
+                    != Some(&source.attrs.as_ref().unwrap()["name"])
+                {
+                    return Err(Error::msg("stale reference"));
+                }
+            }
+        }
+        if self.op == Operation::Retain {
+            if state.cloud != base.cloud {
+                return Err(Error::msg("retained object changed"));
+            }
+        } else if names.len() != state.cloud.len() {
+            return Err(Error::msg("orphaned object"));
+        }
+        Ok(())
+    }
+
+    fn recover(&self, m: &Machine, base: &Durable, saved: Option<&Value>) -> Result<()> {
+        let doc = if self.op == Operation::Rollback {
+            &self.before
+        } else {
+            &self.after
+        };
+        match self.op {
+            Operation::Saved => self.run(m, saved)?,
+            Operation::Repair => {
+                // A death before the first checkpoint needs another refresh.
+                // A pending row, on the other hand, needs the program.
+                let mut engine = m.engine();
+                engine.options.force = true;
+                block_on(engine.deploy(doc, &ApproveAll))?;
+            }
+            Operation::Select => {
+                self.run(m, saved)?;
+                self.check_selection(m, base)?;
+                block_on(m.engine().deploy(doc, &ApproveAll))?;
+            }
+            _ => {
+                block_on(m.engine().deploy(doc, &ApproveAll))?;
+            }
+        }
+        self.check(m, base, doc)
+    }
+
+    fn check_selection(&self, m: &Machine, base: &Durable) -> Result<()> {
+        let state = m.snapshot();
+        if state.rows["Lone"] != base.rows["Lone"]
+            || state.outputs != base.outputs
+            || state.rows["Data"].current.attrs.as_ref().unwrap()["size"] != 2
+        {
+            return Err(Error::msg(
+                "partial deployment crossed or missed its selection",
+            ));
+        }
+        Ok(())
+    }
+
+    fn interrupt(
+        &self,
+        m: &Machine,
+        base: &Durable,
+        saved: Option<&Value>,
+        point: usize,
+        lost: bool,
+    ) -> Result<()> {
+        m.restore(base, (!lost).then_some(point));
+        if lost {
+            m.sim.world().lose_at = Some(point);
+        }
+        let outcome = self.run(m, saved);
+        {
+            let world = m.sim.world();
+            if outcome.is_ok() {
+                return Err(Error::msg("interruption did not stop deploy"));
+            }
+            if lost {
+                let Some(taken) = &world.takeover else {
+                    return Err(Error::msg("missed takeover"));
+                };
+                if outcome.unwrap_err().kind() != spelter_core::ErrorKind::Conflict
+                    || !world.refused
+                    || world.owner.as_deref() != Some("successor")
+                    || world.durable.rows != taken.rows
+                    || world.durable.outputs != taken.outputs
+                {
+                    return Err(Error::msg("stale writer escaped fence"));
+                }
+            } else if !world.dead {
+                return Err(Error::msg("missed crash"));
+            }
+            check_public(&world.durable)?;
+            if self.op == Operation::Repair
+                && let Some(row) = world.durable.rows.get("Client")
+                && matches!(row.status, Status::Pending(_))
+                && (row.status != Status::Pending(spelter_core::Step::Create)
+                    || row.current.attrs.is_some())
+            {
+                return Err(Error::msg("recreation kept the lost object"));
+            }
+        }
+        m.revive();
+        if self.op == Operation::Protect
+            && block_on(m.engine().destroy("sim", "sim", &ApproveAll)).is_ok()
+        {
+            return Err(Error::msg("protection was lost"));
+        }
+        self.recover(m, base, saved)
+    }
+}
+
+fn check_public(state: &Durable) -> Result<()> {
+    let wire = serde_json::to_string(&(&state.rows, &state.outputs))?;
+    if wire.contains(PASSWORD) {
+        return Err(Error::msg("secret in state"));
+    }
+    Ok(())
+}
+
+#[test]
+fn feature_crashes_and_takeovers() {
+    let mut failures = Vec::new();
+    for edit in cases() {
+        let (m, base, saved) = edit.prepare();
+        m.restore(&base, None);
+        edit.run(&m, saved.as_ref())
+            .unwrap_or_else(|e| panic!("{}: {e}", edit.name));
+        let trace = m.sim.world().trace.clone();
+        let writes = trace.iter().filter(|&&kind| kind == "write").count();
+        assert!(writes > 0);
+        let clean = if edit.op == Operation::Select {
+            edit.check_selection(&m, &base)
+        } else {
+            edit.check(&m, &base, &edit.after)
+        };
+        if let Err(e) = clean {
+            failures.push(format!("{} clean: {e}", edit.name));
+        }
+        let start = failures.len();
+        for (point, kind) in trace.iter().enumerate() {
+            for lost in [false, true] {
+                if let Err(e) = edit.interrupt(&m, &base, saved.as_ref(), point, lost) {
+                    failures.push(format!("{} {kind} {point} lost={lost}: {e}", edit.name));
+                }
+            }
+        }
+        println!(
+            "{}: {writes} writes, {} calls, {} crashes, {} takeovers, {} failures",
+            edit.name,
+            trace.len() - writes,
+            trace.len(),
+            trace.len(),
+            failures.len() - start
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} problems:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
