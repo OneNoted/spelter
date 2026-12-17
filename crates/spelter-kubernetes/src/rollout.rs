@@ -65,7 +65,9 @@ impl Kubernetes {
     // releases them, whatever its strategy, so a deploy stopped at any point
     // converges on the next. Deleting it, for example on removal after its
     // Service has gone, releases them too. A new Deployment that leaves its
-    // count to kubectl or an autoscaler starts with as many pods as they ran.
+    // count to kubectl or an autoscaler starts with as many pods as they ran,
+    // so an autoscaled workload keeps its capacity through the change. In
+    // the rows without `*` it starts with one pod until the autoscaler acts.
 
     /// The ReplicaSets that a deleted Deployment of this name left running:
     /// no controller, the owner annotation that the Deployment controller
