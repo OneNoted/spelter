@@ -215,7 +215,8 @@ def check_jobs(resources, live):
         {
             ("sqs:" + action, queue["arn"])
             for action in ("ReceiveMessage", "DeleteMessage", "GetQueueAttributes")
-        },
+        }
+        | {("s3:PutObject", resources["Archive"]["arn"] + "/*")},
     )
     mapping = aws("lambda", "get-event-source-mapping", "--uuid", resources["ConsumeSubscription"]["uuid"])
     require(
@@ -289,14 +290,15 @@ def verify_absent(resources):
             resources["Jobs"]["name"],
             missing=("AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist"),
         )
-    if "Notes" in resources:
-        gone(
-            "s3api",
-            "head-bucket",
-            "--bucket",
-            resources["Notes"]["name"],
-            missing=("404", "NoSuchBucket", "NotFound"),
-        )
+    for name in ("Notes", "Archive"):
+        if name in resources:
+            gone(
+                "s3api",
+                "head-bucket",
+                "--bucket",
+                resources[name]["name"],
+                missing=("404", "NoSuchBucket", "NotFound"),
+            )
 
 
 def reviewed_deploy(package, cli):
