@@ -127,10 +127,26 @@ pub fn vendor(root: &Path, extra: &[&str]) -> io::Result<()> {
                 )
             )
         {
-            install(&dir.join(name), contents)?;
+            match std::str::from_utf8(contents) {
+                Ok(manifest) if name.ends_with("Cargo.toml") => install(
+                    &dir.join(name),
+                    without_dev_dependencies(manifest).as_bytes(),
+                )?,
+                _ => install(&dir.join(name), contents)?,
+            };
         }
     }
     Ok(())
+}
+
+/// A generated project never builds the SDK's own tests, whose fixtures
+/// the launcher does not carry.
+fn without_dev_dependencies(manifest: &str) -> String {
+    let Some((head, rest)) = manifest.split_once("\n[dev-dependencies]\n") else {
+        return manifest.to_owned();
+    };
+    let tail = rest.find("\n[").map_or("\n", |next| &rest[next..]);
+    format!("{head}{tail}")
 }
 
 /// Keep deployment dependencies, including the native TLS stack, out of the
