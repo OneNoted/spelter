@@ -302,7 +302,16 @@ async fn temporary_files_and_empty_recovery_records_do_not_resurrect_stages() {
         std::env::temp_dir().join(format!("spelter-state-interrupted-{}", std::process::id()));
     let stage = path.join("stages/unit");
     fs::create_dir_all(stage.join("resources")).unwrap();
-    fs::write(stage.join("resources/Old.json.tmp"), b"incomplete").unwrap();
+    let abandoned = [
+        "resources/Old.json.tmp",
+        "outputs.json.tmp",
+        "restore.json.tmp",
+        "migration.json.tmp",
+    ];
+    for name in abandoned {
+        fs::write(stage.join(name), b"incomplete").unwrap();
+    }
+    fs::write(stage.join("keep.tmp"), b"unrelated").unwrap();
     let store = LocalState::new(&path);
     assert!(store.stages("stages").await.unwrap().is_empty());
     let cleared = spelter::StateArchive::empty("stages", "unit");
@@ -314,6 +323,14 @@ async fn temporary_files_and_empty_recovery_records_do_not_resurrect_stages() {
     .unwrap();
     assert!(store.stages("stages").await.unwrap().is_empty());
     let lock = store.lock("stages", "unit").await.unwrap();
+    for name in abandoned {
+        assert!(!stage.join(name).exists(), "{name}");
+    }
+    assert!(stage.join("keep.tmp").exists());
+    let active = stage.join("outputs.json.tmp");
+    fs::write(&active, b"active").unwrap();
+    assert!(store.lock("stages", "unit").await.is_err());
+    assert_eq!(fs::read(active).unwrap(), b"active");
     assert!(store.stages("stages").await.unwrap().is_empty());
     drop(lock);
     fs::remove_dir_all(path).unwrap();

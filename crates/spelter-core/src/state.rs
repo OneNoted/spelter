@@ -984,6 +984,7 @@ fn lock_file(file: std::fs::File, stack: &str, stage: &str) -> Result<StageFileL
 /// `.spelter/state/{stack}/{stage}/resources/{id}.json`.
 ///
 /// This is the default. It suits one person; a team needs a shared store.
+/// On Windows the directory entry is not flushed after a rename.
 #[derive(Clone)]
 pub struct LocalState {
     root: PathBuf,
@@ -1000,7 +1001,7 @@ struct LocalGuard {
 
 impl LocalGuard {
     fn check(&self) -> Result<std::sync::MutexGuard<'_, LocalOwners>> {
-        let owners = self.store.writers.lock().unwrap();
+        let owners = self.store.owners();
         if owners
             .get(&self.key)
             .is_none_or(|(owner, _)| owner != &self.token)
@@ -1023,6 +1024,12 @@ impl Drop for LocalGuard {
 }
 
 impl LocalState {
+    fn owners(&self) -> std::sync::MutexGuard<'_, LocalOwners> {
+        self.writers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// State under `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         LocalState {
@@ -1270,6 +1277,18 @@ impl StateStore for LocalState {
             file.sync_all()?;
             sync_parent(&path)?;
             let held = lock_file(file, stack, stage)?;
+            // Only the lock holder can know these are abandoned writes.
+            for dir in [&directory, &directory.join("resources")] {
+                for path in read_directory(dir)? {
+                    if path
+                        .file_name()
+                        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".json.tmp"))
+                        && !path.is_dir()
+                    {
+                        remove_if_present(&path)?;
+                    }
+                }
+            }
             if let Some(archive) = self.restoring(stack, stage)? {
                 self.finish_restore(&archive)?;
             }
@@ -1279,10 +1298,7 @@ impl StateStore for LocalState {
             self.migrate_filenames(stack, stage)?;
             let token = local_token();
             let key = key(stack, stage);
-            self.writers
-                .lock()
-                .unwrap()
-                .insert(key.clone(), (token.clone(), held));
+            self.owners().insert(key.clone(), (token.clone(), held));
             Ok(Box::new(LocalGuard {
                 store: self.clone(),
                 key,
@@ -1920,6 +1936,22 @@ mod tests {
             assert_eq!(store.list("app", "prod").await.unwrap(), [live]);
             assert_eq!(store.outputs("app", "prod").await.unwrap(), Some(output));
         });
+    }
+
+    #[test]
+    fn a_poisoned_writer_registry_still_releases_the_file_lock() {
+        let directory = std::env::temp_dir().join(format!("spelter-poison-{}", std::process::id()));
+        let store = LocalState::new(&directory);
+        let lock = block_on(store.lock("app", "prod")).unwrap();
+        let panic = std::panic::catch_unwind(|| {
+            let _registry = store.owners();
+            panic!("interrupted local write");
+        });
+        assert!(panic.is_err());
+        assert!(store.writers.is_poisoned());
+        drop(lock);
+        drop(block_on(store.lock("app", "prod")).unwrap());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

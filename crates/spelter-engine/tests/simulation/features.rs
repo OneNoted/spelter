@@ -335,8 +335,20 @@ impl Edit {
                 .filter(|(name, _)| !names.contains(name.as_str()))
                 .map(|(name, object)| (name.clone(), object.clone()))
                 .collect();
-            if kept != base.cloud {
-                return Err(Error::msg("retained object changed"));
+            let data = base.rows["Data"].current();
+            let name = data.attrs().unwrap()["name"].as_str().unwrap();
+            if kept != base.cloud
+                || kept.len() != 1
+                || kept.get(name).is_none_or(|object| {
+                    object.owner != "Data"
+                        || object.instance != data.instance()
+                        || object.region != 1
+                        || object.size != 1
+                })
+            {
+                return Err(Error::msg(
+                    "the original retained object was lost or changed",
+                ));
             }
         } else if names.len() != state.cloud.len() {
             return Err(Error::msg("orphaned object"));
