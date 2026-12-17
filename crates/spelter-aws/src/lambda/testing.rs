@@ -36,6 +36,26 @@ mod session;
 pub(crate) use session::serve_stack;
 pub use session::{FunctionLog, LocalStack, Stream};
 
+/// Connect the bindings `B` from the environment Lambda hands one version
+/// of a function, exactly as a cold start of that version does: the plain
+/// wiring from the environment, the secret wiring from the parameter
+/// version it names, then each field's client. An error is the one that
+/// version would fail to start with.
+///
+/// The emulator does not run Rust functions. A test that must know whether
+/// a deployed version would start reads its environment and calls this.
+pub async fn cold_start<B>(
+    config: &aws_config::SdkConfig,
+    environment: &std::collections::HashMap<String, String>,
+) -> spelter::Result<B>
+where
+    B: spelter::Bindings<super::Function>,
+{
+    let wiring = super::function::wiring(config, |name| environment.get(name).cloned()).await?;
+    let wiring = super::function::handler_wiring(wiring);
+    spelter::connect::<super::Function, B>(wiring, &super::Env::new(config.clone())).await
+}
+
 /// Run deployment tests with the private emulator's placeholder instead of
 /// cross-compiling the app. Scoped to this future, including nested plans.
 pub async fn with_local_bootstrap<T>(test: impl Future<Output = T>) -> spelter::Result<T> {

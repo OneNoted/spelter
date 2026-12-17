@@ -233,7 +233,36 @@ async fn binding_lifecycle() {
     let role: String = deployment.output("role").unwrap();
     let parameter: String = deployment.output("secrets").unwrap();
     let url: Option<String> = deployment.output("url").unwrap();
-    assert!(url.is_some_and(|url| url.starts_with("http")));
+    assert!(url.as_ref().is_some_and(|url| url.starts_with("http")));
+    // Callers reach the version behind the alias: its URL is the one
+    // reported, and `$LATEST` has none.
+    let alias = lambda_client
+        .get_alias()
+        .function_name(&function)
+        .name("live")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        deployment.resources["Api"]["arn"].as_str(),
+        alias.alias_arn()
+    );
+    let on_alias = lambda_client
+        .get_function_url_config()
+        .function_name(&function)
+        .qualifier("live")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(Some(on_alias.function_url()), url.as_deref());
+    assert!(
+        lambda_client
+            .get_function_url_config()
+            .function_name(&function)
+            .send()
+            .await
+            .is_err()
+    );
     s3_client
         .head_bucket()
         .bucket(&bucket)
@@ -875,7 +904,12 @@ async fn check_component_ownership() -> Result<()> {
     };
     let deployed = app(256_u32).deploy(&options).await?;
     let function: String = deployed.output("name")?;
+    // Tags are the function's, not its alias's.
     let arn: String = deployed.output("arn")?;
+    let arn = arn
+        .strip_suffix(":live")
+        .expect("callers use the alias")
+        .to_owned();
     let parameter: String = deployed.output("secrets")?;
     let change = app(512_u32);
     let (_, review) = change.save_plan(&options).await?;
@@ -974,4 +1008,362 @@ async fn check_component_ownership() -> Result<()> {
     tag(owner).await.unwrap();
     change.destroy(&options).await?;
     Ok(())
+}
+
+/// Reads notes. One version of the code.
+#[derive(Bindings)]
+struct Reader {
+    #[allow(dead_code)]
+    read: s3::GetObject<notes::Notes>,
+}
+
+/// Reads and writes notes. The next version of the code, with a binding
+/// more: neither starts with the other's wiring.
+#[derive(Bindings)]
+struct Writer {
+    #[allow(dead_code)]
+    read: s3::GetObject<notes::Notes>,
+    #[allow(dead_code)]
+    write: s3::PutObject<notes::Notes>,
+}
+
+async fn ignore<B>(_: &B, _: Value) -> Result<Value, lambda::Error> {
+    Ok(Value::Null)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Code {
+    Reader,
+    Writer,
+}
+
+impl Code {
+    fn other(self) -> Code {
+        match self {
+            Code::Reader => Code::Writer,
+            Code::Writer => Code::Reader,
+        }
+    }
+}
+
+/// An HTTP client that lets a number of calls that change something
+/// through, then never answers another one: the deploying process was
+/// killed. Reads always go through.
+mod killed {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    use aws_smithy_runtime_api::client::http::{
+        HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
+    };
+    use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct Cut {
+        inner: SharedHttpConnector,
+        budget: Arc<AtomicIsize>,
+        hung: Arc<Notify>,
+    }
+
+    /// Whether a request changes something: a Lambda or S3 call that is
+    /// not a GET, or an IAM, STS, SSM or CloudWatch Logs action that does
+    /// not read.
+    fn changes(request: &HttpRequest) -> bool {
+        let target = request
+            .headers()
+            .get("x-amz-target")
+            .map(|t| t.rsplit('.').next().unwrap_or(t).to_owned());
+        let action = request
+            .body()
+            .bytes()
+            .and_then(|body| std::str::from_utf8(body).ok())
+            .and_then(|body| {
+                body.split('&')
+                    .find_map(|pair| pair.strip_prefix("Action="))
+                    .map(str::to_owned)
+            });
+        match target.or(action) {
+            Some(operation) => !["Get", "List", "Describe"]
+                .iter()
+                .any(|read| operation.starts_with(read)),
+            None => !matches!(request.method(), "GET" | "HEAD"),
+        }
+    }
+
+    impl HttpConnector for Cut {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            if changes(&request) && self.budget.fetch_sub(1, Ordering::SeqCst) <= 0 {
+                self.hung.notify_one();
+                return HttpConnectorFuture::new(std::future::pending());
+            }
+            self.inner.call(request)
+        }
+    }
+
+    /// `config` with a client that lets `calls` changing calls through.
+    /// The notification fires when the next one is held.
+    pub fn after(
+        calls: isize,
+        config: &aws_config::SdkConfig,
+    ) -> (aws_config::SdkConfig, Arc<Notify>) {
+        // The client the SDK would choose, which trusts the emulator's
+        // certificate through SSL_CERT_FILE.
+        let inner = config.http_client().unwrap_or_else(|| {
+            use aws_smithy_http_client::tls;
+            aws_smithy_http_client::Builder::new()
+                .tls_provider(tls::Provider::Rustls(
+                    tls::rustls_provider::CryptoMode::AwsLc,
+                ))
+                .build_https()
+        });
+        let budget = Arc::new(AtomicIsize::new(calls));
+        let hung = Arc::new(Notify::new());
+        let held = hung.clone();
+        let client = http_client_fn(move |settings, components| {
+            SharedHttpConnector::new(Cut {
+                inner: inner.http_connector(settings, components),
+                budget: budget.clone(),
+                hung: held.clone(),
+            })
+        });
+        (config.to_builder().http_client(client).build(), hung)
+    }
+}
+
+/// Start, as a cold start would, the version of the function a caller of
+/// `arn` reaches now. `codes` tells which code each published hash is.
+async fn reached(
+    config: &aws_config::SdkConfig,
+    arn: &str,
+    codes: &[(String, Code)],
+) -> Result<Code> {
+    use base64::Engine;
+    use lambda::testing::cold_start;
+    let live = aws_sdk_lambda::Client::new(config)
+        .get_function_configuration()
+        .function_name(arn)
+        .send()
+        .await?;
+    let hash: String = base64::engine::general_purpose::STANDARD
+        .decode(live.code_sha256().unwrap_or_default())?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let code = codes
+        .iter()
+        .find(|(known, _)| *known == hash)
+        .map(|(_, code)| *code)
+        .ok_or_else(|| spelter::Error::msg(format!("callers reach unknown code {hash}")))?;
+    let environment = live
+        .environment()
+        .and_then(|e| e.variables())
+        .cloned()
+        .unwrap_or_default();
+    match code {
+        Code::Reader => cold_start::<Reader>(config, &environment).await.map(drop),
+        Code::Writer => cold_start::<Writer>(config, &environment).await.map(drop),
+    }
+    .map_err(|error| {
+        error.context(format!(
+            "a cold start of the {code:?} code that {arn} reaches"
+        ))
+    })?;
+    Ok(code)
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn callers_reach_new_code_and_wiring_together_even_when_a_deploy_is_killed() -> Result<()> {
+    // Each code is a prebuilt file of its own, so no placeholder.
+    rewire().await
+}
+
+/// A deploy that changes a function's code and its bindings never lets a
+/// caller reach one without the other: not while it runs, not when it is
+/// killed between any two calls that change something, and the next
+/// deploy finishes what the killed one began.
+async fn rewire() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let lambda_client = aws_sdk_lambda::Client::new(&config);
+    let iam = aws_sdk_iam::Client::new(&config);
+    let folder = tempfile_folder();
+    let build = |code: Code| {
+        let path = folder.join(format!("{code:?}"));
+        std::fs::write(&path, format!("#!/bin/sh\n# {code:?}\nexit 1\n")).unwrap();
+        lambda::Build::new().prebuilt(path)
+    };
+    let (reader, writer) = (build(Code::Reader), build(Code::Writer));
+    let state = MemoryState::new();
+    let stack = unique("notes-rewire");
+    let options = Options::stage("test");
+    let app = |code: Code, config: aws_config::SdkConfig| {
+        let (reader, writer) = (reader.clone(), writer.clone());
+        Stack::new(stack.as_str())
+            .state(state.clone())
+            .provide(spelter_aws::Aws::from_config(config))
+            .program(move |cx| {
+                let (reader, writer) = (reader.clone(), writer.clone());
+                async move {
+                    cx.add(notes::Notes);
+                    macro_rules! api {
+                        ($bindings:ty, $build:expr) => {{
+                            let api = cx.add(
+                                Function::new("Api")
+                                    .handler(ignore::<$bindings>)
+                                    .build($build)
+                                    .timeout(1u32),
+                            );
+                            outputs! { arn: api.arn, code: api.code_sha256, role: api.role_name, function: api.name }
+                        }};
+                    }
+                    Ok(match code {
+                        Code::Reader => api!(Reader, reader),
+                        Code::Writer => api!(Writer, writer),
+                    })
+                }
+            })
+    };
+    // Both codes' hashes, from plans of a stage that has nothing, so that
+    // a caller reaching either is recognised at any moment.
+    let mut codes = Vec::new();
+    for code in [Code::Reader, Code::Writer] {
+        let plan = app(code, config.clone())
+            .plan(&Options::stage("hashes"))
+            .await?;
+        let hash = plan
+            .change("Api")
+            .and_then(|change| change.props.iter().find(|p| p.path == "code"))
+            .and_then(|prop| prop.after.as_ref()?["sha256"].as_str().map(str::to_owned))
+            .expect("the plan names the code's hash");
+        codes.push((hash, code));
+    }
+    assert_ne!(codes[0].0, codes[1].0);
+    let deployed = app(Code::Reader, config.clone()).deploy(&options).await?;
+    assert_eq!(deployed.output::<String>("code")?, codes[0].0);
+    let arn: String = deployed.output("arn")?;
+    let role: String = deployed.output("role")?;
+    let function: String = deployed.output("function")?;
+    assert!(arn.ends_with(":live"), "{arn}");
+
+    // The deploy that changes code and bindings, with callers starting the
+    // function all the while.
+    let running = std::sync::atomic::AtomicBool::new(true);
+    let (deployed, starts) = tokio::join!(
+        async {
+            let deployed = app(Code::Writer, config.clone()).deploy(&options).await;
+            running.store(false, std::sync::atomic::Ordering::SeqCst);
+            deployed
+        },
+        async {
+            let mut seen = Vec::new();
+            while running.load(std::sync::atomic::Ordering::SeqCst) {
+                seen.push(
+                    reached(&config, &arn, &codes)
+                        .await
+                        .map_err(|e| e.to_string()),
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            seen
+        }
+    );
+    assert_eq!(deployed?.output::<String>("code")?, codes[1].0);
+    assert!(starts.len() > 5, "only {} cold starts", starts.len());
+    let failed: Vec<_> = starts.iter().filter_map(|s| s.as_ref().err()).collect();
+    assert!(failed.is_empty(), "failed cold starts: {failed:?}");
+    assert_eq!(reached(&config, &arn, &codes).await?, Code::Writer);
+    // The check can fail: each code refuses the other's wiring.
+    let latest = lambda_client
+        .get_function_configuration()
+        .function_name(&arn)
+        .send()
+        .await?;
+    let environment = latest
+        .environment()
+        .and_then(|e| e.variables())
+        .unwrap()
+        .clone();
+    assert!(
+        lambda::testing::cold_start::<Reader>(&config, &environment)
+            .await
+            .is_err()
+    );
+
+    let mut current = Code::Writer;
+    let mut kills = 0;
+    for calls in 0.. {
+        let target = current.other();
+        let (cut, hung) = killed::after(calls, &config);
+        let killable = app(target, cut);
+        let finished = tokio::select! {
+            result = killable.deploy(&options) => { result?; true }
+            () = hung.notified() => false,
+        };
+        // Whatever the killed deploy left, callers start.
+        let after_kill = reached(&config, &arn, &codes)
+            .await
+            .map_err(|e| e.context(format!("after a kill at call {calls}")))?;
+        if !finished {
+            kills += 1;
+            // The next deploy finishes what the killed one began.
+            app(target, config.clone()).deploy(&options).await?;
+        } else {
+            assert_eq!(after_kill, target);
+        }
+        assert_eq!(
+            reached(&config, &arn, &codes).await?,
+            target,
+            "after a kill at call {calls}"
+        );
+        let plan = app(target, config.clone()).plan(&options).await?;
+        assert!(plan.is_noop(), "after a kill at call {calls}: {plan}");
+        // The role allows exactly what the reached code needs.
+        let writes = granted(&iam, &role)
+            .await
+            .iter()
+            .any(|(action, _)| action == "s3:PutObject");
+        assert_eq!(
+            writes,
+            target == Code::Writer,
+            "after a kill at call {calls}"
+        );
+        let versions = lambda_client
+            .list_versions_by_function()
+            .function_name(&function)
+            .send()
+            .await?;
+        let published = versions
+            .versions()
+            .iter()
+            .filter(|v| v.version() != Some("$LATEST"))
+            .count();
+        assert!(
+            published <= 3,
+            "{published} versions after a kill at call {calls}"
+        );
+        current = target;
+        if finished {
+            break;
+        }
+    }
+    println!("killed {kills} deploys, one at each call that changes something");
+    assert!(kills >= 6, "the deploys were killed at {kills} points only");
+    app(current, config.clone()).destroy(&options).await?;
+    assert!(
+        lambda_client
+            .get_function()
+            .function_name(&function)
+            .send()
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+/// A folder under the target directory for files a test writes.
+fn tempfile_folder() -> std::path::PathBuf {
+    let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(unique("code"));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
 }

@@ -39,6 +39,9 @@ pub struct Aws {
     inner: Arc<Inner>,
     #[cfg(all(not(spelter_function), feature = "sqs"))]
     pub(crate) local_delivery: bool,
+    /// Handlers run on this machine, against an emulator, not in Lambda.
+    #[cfg(not(spelter_function))]
+    pub(crate) local: bool,
     #[cfg(not(spelter_function))]
     profile: Option<(String, aws_config::Region)>,
 }
@@ -86,6 +89,7 @@ impl Aws {
         Self {
             #[cfg(feature = "sqs")]
             local_delivery: true,
+            local: true,
             ..Self::from_config(config)
         }
     }
@@ -94,6 +98,8 @@ impl Aws {
         Aws {
             #[cfg(all(not(spelter_function), feature = "sqs"))]
             local_delivery: false,
+            #[cfg(not(spelter_function))]
+            local: false,
             #[cfg(not(spelter_function))]
             profile: None,
             inner: Arc::new(Inner {

@@ -5,6 +5,9 @@
 
 mod components;
 mod logs;
+mod release;
+
+pub(crate) use release::ALIAS;
 
 use crate::ownership::INSTANCE;
 use components::Components;
@@ -116,12 +119,89 @@ async fn ensure_role(
     Ok(arn)
 }
 
+/// What a role's inline policy allows now.
+#[derive(Clone, Default)]
+struct Granted {
+    /// The statements in the shape this provider writes.
+    statements: Vec<Statement>,
+    /// The policy also holds something else. No deploy wrote it, so no
+    /// version of the function relies on it, and the next write drops it.
+    foreign: bool,
+}
+
+/// What the role's inline policy allows now.
+async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Result<Granted> {
+    let document = match iam
+        .get_role_policy()
+        .role_name(role)
+        .policy_name(INLINE_POLICY)
+        .send()
+        .await
+    {
+        Ok(policy) => policy.policy_document().to_owned(),
+        Err(error) if is_missing(&error) => return Ok(Granted::default()),
+        Err(error) => {
+            return Err(describe(&error).context(format!("reading the policy of role {role}")));
+        }
+    };
+    // IAM returns the document percent-encoded.
+    let document = percent_encoding::percent_decode_str(&document).decode_utf8_lossy();
+    let document: serde_json::Value = serde_json::from_str(&document)
+        .map_err(|_| Error::invalid(format!("the policy of role {role} is not JSON")))?;
+    let list = |value: &serde_json::Value| -> Option<Vec<String>> {
+        match value {
+            serde_json::Value::String(one) => Some(vec![one.clone()]),
+            serde_json::Value::Array(many) => {
+                many.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+            }
+            _ => None,
+        }
+    };
+    let statements = match &document["Statement"] {
+        serde_json::Value::Array(statements) => statements.clone(),
+        one @ serde_json::Value::Object(_) => vec![one.clone()],
+        _ => Vec::new(),
+    };
+    let read: Vec<Statement> = statements
+        .iter()
+        .filter_map(|statement| {
+            let object = statement.as_object()?;
+            if object
+                .keys()
+                .any(|k| !matches!(k.as_str(), "Effect" | "Action" | "Resource"))
+            {
+                return None;
+            }
+            Some(Statement {
+                effect: match object.get("Effect")?.as_str()? {
+                    "Allow" => crate::iam::Effect::Allow,
+                    "Deny" => crate::iam::Effect::Deny,
+                    _ => return None,
+                },
+                actions: list(object.get("Action")?)?,
+                resources: list(object.get("Resource")?)?,
+            })
+        })
+        .collect();
+    Ok(Granted {
+        foreign: read.len() != statements.len(),
+        statements: read,
+    })
+}
+
+/// Make the role's inline policy allow `statements`, writing only if it
+/// does not already.
 async fn sync_policy(
     iam: &aws_sdk_iam::Client,
     role: &str,
     statements: &[Statement],
+    live: &Granted,
 ) -> Result<()> {
-    match policy_document(statements) {
+    let wanted = policy_document(statements);
+    if !live.foreign && wanted == policy_document(&live.statements) {
+        return Ok(());
+    }
+    match wanted {
         Some(document) => {
             iam.put_role_policy()
                 .role_name(role)
@@ -271,23 +351,89 @@ where
     }
 }
 
-async fn remove_url(lambda: &aws_sdk_lambda::Client, name: &str) -> Result<()> {
-    match lambda
-        .delete_function_url_config()
+/// The statements of a function's resource policy, by ID, for one
+/// qualifier: the alias, or `None` for `$LATEST`.
+async fn statements(
+    lambda: &aws_sdk_lambda::Client,
+    name: &str,
+    qualifier: Option<&str>,
+) -> Result<Vec<String>> {
+    let policy = match lambda
+        .get_policy()
         .function_name(name)
+        .set_qualifier(qualifier.map(str::to_owned))
         .send()
         .await
     {
-        Ok(_) => {}
-        Err(error) if is_missing(&error) => {}
+        Ok(policy) => policy.policy().unwrap_or_default().to_owned(),
+        Err(error) if is_missing(&error) => return Ok(Vec::new()),
         Err(error) => {
-            return Err(describe(&error).context(format!("removing the URL of function {name}")));
+            return Err(describe(&error).context(format!("reading the policy of function {name}")));
+        }
+    };
+    let policy: serde_json::Value = serde_json::from_str(&policy)
+        .map_err(|_| Error::invalid(format!("the policy of function {name} is not JSON")))?;
+    Ok(policy["Statement"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|statement| statement["Sid"].as_str().map(str::to_owned))
+        .collect())
+}
+
+async fn url_of(
+    lambda: &aws_sdk_lambda::Client,
+    name: &str,
+    qualifier: Option<&str>,
+) -> Result<Option<String>> {
+    match lambda
+        .get_function_url_config()
+        .function_name(name)
+        .set_qualifier(qualifier.map(str::to_owned))
+        .send()
+        .await
+    {
+        Ok(config) => Ok(Some(config.function_url().to_string())),
+        Err(error) if is_missing(&error) => Ok(None),
+        Err(error) => {
+            Err(describe(&error).context(format!("looking up the URL of function {name}")))
         }
     }
+}
+
+/// Remove the public URL of one qualifier and the two statements that
+/// open it, reading first so that nothing is written when there is none.
+async fn remove_url(
+    lambda: &aws_sdk_lambda::Client,
+    name: &str,
+    qualifier: Option<&str>,
+) -> Result<()> {
+    if url_of(lambda, name, qualifier).await?.is_some() {
+        match lambda
+            .delete_function_url_config()
+            .function_name(name)
+            .set_qualifier(qualifier.map(str::to_owned))
+            .send()
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if is_missing(&error) => {}
+            Err(error) => {
+                return Err(
+                    describe(&error).context(format!("removing the URL of function {name}"))
+                );
+            }
+        }
+    }
+    let present = statements(lambda, name, qualifier).await?;
     for statement in [URL_STATEMENT, URL_INVOKE_STATEMENT] {
+        if !present.iter().any(|id| id == statement) {
+            continue;
+        }
         match lambda
             .remove_permission()
             .function_name(name)
+            .set_qualifier(qualifier.map(str::to_owned))
             .statement_id(statement)
             .send()
             .await
@@ -303,34 +449,24 @@ async fn remove_url(lambda: &aws_sdk_lambda::Client, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Give the alias a public URL, or take it away. A URL from before
+/// aliases, which reached `$LATEST`, goes either way.
 async fn sync_url(
     lambda: &aws_sdk_lambda::Client,
     name: &str,
     wanted: bool,
 ) -> Result<Option<String>> {
-    let live = match lambda
-        .get_function_url_config()
-        .function_name(name)
-        .send()
-        .await
-    {
-        Ok(config) => Some(config.function_url().to_string()),
-        Err(error) if is_missing(&error) => None,
-        Err(error) => {
-            return Err(describe(&error).context(format!("looking up the URL of function {name}")));
-        }
-    };
     if !wanted {
-        if live.is_some() {
-            remove_url(lambda, name).await?;
-        }
+        remove_url(lambda, name, Some(ALIAS)).await?;
+        remove_url(lambda, name, None).await?;
         return Ok(None);
     }
-    let url = match live {
+    let url = match url_of(lambda, name, Some(ALIAS)).await? {
         Some(url) => url,
         None => lambda
             .create_function_url_config()
             .function_name(name)
+            .qualifier(ALIAS)
             .auth_type(FunctionUrlAuthType::None)
             .send()
             .await
@@ -340,10 +476,12 @@ async fn sync_url(
             .function_url()
             .to_string(),
     };
-    // A public URL needs both statements on the function's policy.
+    // A public URL needs both statements on the alias's policy.
+    let present = statements(lambda, name, Some(ALIAS)).await?;
     let invoke_url = lambda
         .add_permission()
         .function_name(name)
+        .qualifier(ALIAS)
         .statement_id(URL_STATEMENT)
         .action(URL_ACTION)
         .principal("*")
@@ -351,14 +489,21 @@ async fn sync_url(
     let invoke_function = lambda
         .add_permission()
         .function_name(name)
+        .qualifier(ALIAS)
         .statement_id(URL_INVOKE_STATEMENT)
         .action(URL_INVOKE_ACTION)
         .principal("*")
         .invoked_via_function_url(true);
-    for permission in [invoke_url, invoke_function] {
+    for (id, permission) in [
+        (URL_STATEMENT, invoke_url),
+        (URL_INVOKE_STATEMENT, invoke_function),
+    ] {
+        if present.iter().any(|present| present == id) {
+            continue;
+        }
         match permission.send().await {
             Ok(_) => {}
-            // The statement is already there from an earlier deploy.
+            // Added since it was read.
             Err(error) if code(&error) == Some("ResourceConflictException") => {}
             Err(error) => {
                 return Err(
@@ -367,6 +512,7 @@ async fn sync_url(
             }
         }
     }
+    remove_url(lambda, name, None).await?;
     Ok(Some(url))
 }
 
@@ -378,12 +524,13 @@ fn function_name(identity: &Identity<'_>) -> String {
 }
 
 impl Aws {
-    /// Everything about a function that follows from its name.
+    /// Everything about a function that follows from its name: the ARN
+    /// callers use, its alias's, and its role's.
     async fn function_arns(&self, name: &str) -> Result<(String, String)> {
         let identity = self.identity().await?;
         Ok((
             format!(
-                "arn:{}:lambda:{}:{}:function:{name}",
+                "arn:{}:lambda:{}:{}:function:{name}:{ALIAS}",
                 identity.partition, identity.region, identity.account_id
             ),
             format!(
@@ -403,49 +550,86 @@ fn environment_hash(vars: &HashMap<String, String>) -> Result<String> {
         .collect())
 }
 
+/// The configuration of one version of a function, as far as its
+/// attributes go.
+struct Serving {
+    code_sha256: Option<String>,
+    role: Option<String>,
+    architecture: Option<SdkArchitecture>,
+    memory: Option<i32>,
+    timeout: Option<i32>,
+    env: HashMap<String, String>,
+}
+
+macro_rules! serving {
+    ($configuration:expr) => {{
+        let c = $configuration;
+        Serving {
+            code_sha256: c.code_sha256().map(str::to_owned),
+            role: c.role().map(str::to_owned),
+            architecture: c.architectures().first().cloned(),
+            memory: c.memory_size(),
+            timeout: c.timeout(),
+            env: c
+                .environment()
+                .and_then(|e| e.variables())
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }};
+}
+
+/// What callers of a function reach: the version its alias points at, or
+/// `$LATEST` for one deployed before aliases.
 async fn live_attrs(
     lambda: &aws_sdk_lambda::Client,
-    live: &aws_sdk_lambda::types::FunctionConfiguration,
+    latest: &aws_sdk_lambda::types::FunctionConfiguration,
 ) -> Result<FunctionAttrs> {
     use base64::Engine;
-    let name = live
+    let name = latest
         .function_name()
         .ok_or_else(|| Error::invalid("Lambda omitted the function name"))?;
-    let url = match lambda
-        .get_function_url_config()
-        .function_name(name)
-        .send()
-        .await
-    {
-        Ok(config) => Some(config.function_url().to_string()),
-        Err(error) if is_missing(&error) => None,
-        Err(error) => return Err(describe(&error).context(format!("looking up the URL of {name}"))),
+    let unqualified = latest.function_arn().unwrap_or_default();
+    let (live, arn, qualifier) = match release::alias(lambda, name).await? {
+        Some((version, _)) => {
+            let live = lambda
+                .get_function_configuration()
+                .function_name(name)
+                .qualifier(&version)
+                .send()
+                .await
+                .map_err(|error| {
+                    describe(&error).context(format!("reading version {version} of {name}"))
+                })?;
+            (
+                serving!(&live),
+                format!("{unqualified}:{ALIAS}"),
+                Some(ALIAS),
+            )
+        }
+        None => (serving!(latest), unqualified.to_owned(), None),
     };
-    let empty = HashMap::new();
-    let env = live
-        .environment()
-        .and_then(|e| e.variables())
-        .unwrap_or(&empty);
+    let url = url_of(lambda, name, qualifier).await?;
     let code = base64::engine::general_purpose::STANDARD
-        .decode(live.code_sha256().unwrap_or_default())
+        .decode(live.code_sha256.unwrap_or_default())
         .map_err(|_| Error::invalid("invalid Lambda code hash"))?;
-    let role = live.role().unwrap_or_default();
-    let architecture = match live.architectures().first() {
+    let role = live.role.unwrap_or_default();
+    let architecture = match live.architecture {
         Some(SdkArchitecture::Arm64) => Architecture::Arm64,
         Some(SdkArchitecture::X8664) | None => Architecture::X86_64,
         Some(_) => return Err(Error::invalid("unsupported Lambda architecture")),
     };
     Ok(FunctionAttrs {
-        arn: live.function_arn().unwrap_or_default().into(),
+        arn,
         role_name: role.rsplit('/').next().unwrap_or_default().into(),
-        role_arn: role.into(),
         url,
         code_sha256: code.iter().map(|b| format!("{b:02x}")).collect(),
-        memory: live.memory_size().unwrap_or_default() as u32,
-        timeout: live.timeout().unwrap_or_default() as u32,
+        memory: live.memory.unwrap_or_default() as u32,
+        timeout: live.timeout.unwrap_or_default() as u32,
         architecture,
-        environment_sha256: environment_hash(env)?,
-        secrets_parameter: env.get(SECRETS_ENV).cloned(),
+        environment_sha256: environment_hash(&live.env)?,
+        secrets_parameter: live.env.get(SECRETS_ENV).cloned(),
+        role_arn: role,
         name: name.into(),
     })
 }
@@ -510,8 +694,9 @@ where
         self.destination_id().await
     }
 
+    /// 2: callers reach the function through its alias.
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     async fn list(&self) -> Result<Vec<FunctionAttrs>> {
@@ -569,7 +754,12 @@ where
         let mut forecast = request.forecast();
         if let Some(prior) = request.prior {
             forecast = forecast.attrs(prior.attrs);
-            if request.changes.prop("url") || request.changes.unknown("url") {
+            // A function deployed before aliases gets its URL on the
+            // alias, which is a new one.
+            if request.changes.prop("url")
+                || request.changes.unknown("url")
+                || prior.attrs.arn != arn
+            {
                 forecast = forecast.unknown(|function| &function.url);
             }
             if request.changes.given() {
@@ -659,9 +849,9 @@ where
             ));
         }
 
-        // The role and its policy come first: the function cannot be
-        // created without a role, and should never run without its
-        // permissions.
+        // The role comes first: the function cannot be created without
+        // one. Its policy grows to what the version callers reach now and
+        // the new one both need; see `release` for the whole sequence.
         let role_arn = ensure_role(
             &iam,
             &name,
@@ -670,7 +860,12 @@ where
             parts.role,
         )
         .await?;
-        sync_policy(&iam, &name, &statements).await?;
+        let granted = granted(&iam, &name).await?;
+        let widened = Granted {
+            statements: [granted.statements.as_slice(), &statements].concat(),
+            foreign: false,
+        };
+        sync_policy(&iam, &name, &widened.statements, &granted).await?;
 
         let memory = props.memory.unwrap_or(256) as i32;
         let timeout = props.timeout.unwrap_or(10) as i32;
@@ -682,82 +877,96 @@ where
             .set_variables(Some(env.clone()))
             .build();
 
-        let live = parts.function;
-        let arn = match live {
-            None => {
-                lambda
-                    .create_function()
-                    .function_name(&name)
-                    .tags(INSTANCE, request.identity.instance)
-                    .runtime(Runtime::Providedal2023)
-                    .handler("bootstrap")
-                    .role(&role_arn)
-                    .architectures(architecture.clone())
-                    .memory_size(memory)
-                    .timeout(timeout)
-                    .environment(environment.clone())
-                    .code(FunctionCode::builder().zip_file(Blob::new(zip)).build())
-                    .send()
-                    .await
-                    // A role created moments ago is not usable yet; see
-                    // `waits_for_iam`.
-                    .map_err(|error| {
-                        describe(&error).context(format!("creating function {name}"))
-                    })?;
-                // The next call finds the function and goes on from there.
-                return Err(Error::not_ready(format!(
-                    "Lambda is creating function {name}"
-                )));
-            }
-            Some(live) => {
-                ready(&live)?;
-                let same_code = live.code_sha256() == Some(artifact.sha256_base64().as_str())
-                    && live.architectures() == [architecture.clone()];
-                if !same_code {
-                    lambda
-                        .update_function_code()
-                        .function_name(&name)
-                        .zip_file(Blob::new(zip))
-                        .architectures(architecture.clone())
-                        .send()
-                        .await
-                        .map_err(|error| {
-                            busy(&error, format!("uploading the code of function {name}"))
-                        })?;
-                    // Configure it once Lambda has taken the code.
-                    return Err(Error::not_ready(format!(
-                        "Lambda is taking the new code of function {name}"
-                    )));
-                }
-                let live_env = live
-                    .environment()
-                    .and_then(|environment| environment.variables());
-                let same_configuration = live.memory_size() == Some(memory)
-                    && live.timeout() == Some(timeout)
-                    && live.role() == Some(role_arn.as_str())
-                    && live_env == Some(&env);
-                if !same_configuration {
-                    lambda
-                        .update_function_configuration()
-                        .function_name(&name)
-                        .role(&role_arn)
-                        .memory_size(memory)
-                        .timeout(timeout)
-                        .environment(environment)
-                        .send()
-                        .await
-                        .map_err(|error| busy(&error, format!("configuring function {name}")))?;
-                    return Err(Error::not_ready(format!(
-                        "Lambda is taking the new configuration of function {name}"
-                    )));
-                }
-                live.function_arn().map(str::to_string).ok_or_else(|| {
-                    Error::msg(format!("Lambda did not return the ARN of function {name}"))
-                })?
-            }
+        // Make `$LATEST` what this deploy wants. Each change is one pass:
+        // the next one starts once Lambda has taken it.
+        let Some(latest) = parts.function else {
+            lambda
+                .create_function()
+                .function_name(&name)
+                .tags(INSTANCE, request.identity.instance)
+                .runtime(Runtime::Providedal2023)
+                .handler("bootstrap")
+                .role(&role_arn)
+                .architectures(architecture.clone())
+                .memory_size(memory)
+                .timeout(timeout)
+                .environment(environment)
+                .code(FunctionCode::builder().zip_file(Blob::new(zip)).build())
+                .send()
+                .await
+                // A role created moments ago is not usable yet; see
+                // `waits_for_iam`.
+                .map_err(|error| describe(&error).context(format!("creating function {name}")))?;
+            return Err(Error::not_ready(format!(
+                "Lambda is creating function {name}"
+            )));
         };
-        let url = sync_url(&lambda, &name, props.url).await?;
+        ready(&latest)?;
+        let code_sha256 = artifact.sha256_base64();
+        let same_code = latest.code_sha256() == Some(code_sha256.as_str())
+            && latest.architectures() == [architecture.clone()];
+        if !same_code {
+            lambda
+                .update_function_code()
+                .function_name(&name)
+                .zip_file(Blob::new(zip))
+                .architectures(architecture.clone())
+                .send()
+                .await
+                .map_err(|error| busy(&error, format!("uploading the code of function {name}")))?;
+            return Err(Error::not_ready(format!(
+                "Lambda is taking the new code of function {name}"
+            )));
+        }
+        let same_configuration = latest.memory_size() == Some(memory)
+            && latest.timeout() == Some(timeout)
+            && latest.role() == Some(role_arn.as_str())
+            && latest.environment().and_then(|e| e.variables()) == Some(&env);
+        if !same_configuration {
+            lambda
+                .update_function_configuration()
+                .function_name(&name)
+                .role(&role_arn)
+                .memory_size(memory)
+                .timeout(timeout)
+                .environment(environment)
+                .send()
+                .await
+                .map_err(|error| busy(&error, format!("configuring function {name}")))?;
+            return Err(Error::not_ready(format!(
+                "Lambda is taking the new configuration of function {name}"
+            )));
+        }
 
+        // Callers reach the new code and configuration together.
+        let released = release::release(&lambda, &name, &latest, &code_sha256).await?;
+        let url = sync_url(&lambda, &name, props.url).await?;
+        let versions = release::versions(&lambda, &name).await?;
+        let kept = release::kept(&released, &versions);
+        if policy_document(&widened.statements) != policy_document(&statements) {
+            // Invocations that reached an older version before the alias
+            // moved run until that version's timeout at most. Handlers
+            // that run on this machine have no such invocations.
+            if !self.local {
+                let draining = versions
+                    .iter()
+                    .filter(|v| v.version().is_some_and(|v| v != released.version))
+                    .filter(|v| kept.iter().any(|k| Some(k.as_str()) == v.version()))
+                    .filter_map(|v| v.timeout())
+                    .max()
+                    .unwrap_or(0);
+                tokio::time::sleep(std::time::Duration::from_secs(draining as u64)).await;
+            }
+            sync_policy(&iam, &name, &statements, &widened).await?;
+        }
+        release::prune(&lambda, &name, &versions, &kept).await?;
+
+        let arn = format!(
+            "{}:{ALIAS}",
+            latest.function_arn().ok_or_else(|| Error::msg(format!(
+                "Lambda did not return the ARN of function {name}"
+            )))?
+        );
         Ok(FunctionAttrs {
             arn,
             role_name: name.clone(),
@@ -786,7 +995,8 @@ where
 
         let parts = Components::read(self, request.identity).await?;
         if parts.function.is_some() {
-            remove_url(&lambda, name).await?;
+            remove_url(&lambda, name, Some(ALIAS)).await?;
+            remove_url(&lambda, name, None).await?;
             match lambda.delete_function().function_name(name).send().await {
                 Ok(_) => {}
                 Err(error) if is_missing(&error) => {}
@@ -803,7 +1013,11 @@ where
         }
 
         // A role can only be deleted once nothing is attached to it.
-        match sync_policy(&iam, role, &[]).await {
+        let everything = Granted {
+            statements: Vec::new(),
+            foreign: true,
+        };
+        match sync_policy(&iam, role, &[], &everything).await {
             Ok(()) => {}
             Err(error) if error.kind() == spelter::ErrorKind::NotFound => {}
             Err(error) => return Err(error),

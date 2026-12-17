@@ -134,6 +134,17 @@ def resolved : Policy :=
     ⟨app, [get], [], []⟩, ⟨bucket, [], [], []⟩,
     ⟨{bucket with id := "Other", target := some "other"}, [], [], []⟩], [], []⟩
 
+-- Callers invoke a function through its alias; the grant is on the function.
+def invoker : Policy :=
+  let target := {lambda with id := "Target", target := some "demo-target"}
+  let caller := {lambda with target := some "demo-app"}
+  let invoke : Binding := ⟨"target", r#"[{"actions":["lambda:InvokeFunction"],"effect":"Allow","resources":["arn:aws:lambda:west:123:function:demo-target:live"]}]"#⟩
+  ⟨"spelter.permissions.v1", "test", "dev", true, [⟨caller, [invoke], [], []⟩, ⟨target, [], [], []⟩], [], []⟩
+
+#guard (invoker.interpret decode).mayDo "App" .invokeFunction (.resource "Target")
+#guard !((invoker.interpret decode).mayDo "App" .invokeFunction (.resource "App"))
+#guard !((invoker.interpret decode).mayDo "App" .deleteObject (.objects "Anything"))
+
 #guard permits ⟨resolved, resolved⟩
 #guard (resolved.interpret decode).mayDo "App" .getObject (.objects "Data")
 #guard !((resolved.interpret decode).mayDo "App" .getObject (.resource "Data"))

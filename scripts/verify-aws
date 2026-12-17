@@ -71,9 +71,22 @@ def verify_package(function):
         require(
             archive.read(entry).startswith(b"\x7fELF"), "Lambda bootstrap is not a Linux binary"
         )
-    remote = aws("lambda", "get-function-configuration", "--function-name", function["name"])
+    # Callers reach the version behind the function's alias, never $LATEST.
+    require(function["arn"].endswith(":live"), "Callers must use the function's alias")
+    alias = aws("lambda", "get-alias", "--function-name", function["name"], "--name", "live")
+    require(alias["AliasArn"] == function["arn"], "The recorded ARN is not the alias")
+    remote = aws("lambda", "get-function-configuration", "--function-name", function["arn"])
+    require(remote["Version"] == alias["FunctionVersion"], "The alias resolved to another version")
     require(
         base64.b64decode(remote["CodeSha256"]).hex() == digest, "Lambda uploaded different code"
+    )
+    versions = aws("lambda", "list-versions-by-function", "--function-name", function["name"])
+    published = [v for v in versions["Versions"] if v["Version"] != "$LATEST"]
+    require(1 <= len(published) <= 3, f"Unexpected versions of {function['name']}")
+    require(
+        aws("lambda", "get-function-url-config", "--function-name", function["name"],
+            missing="ResourceNotFoundException") is None,
+        "$LATEST must not have a URL",
     )
 
 
@@ -142,6 +155,10 @@ def check_notes(resources, live, cli):
             ("ssm:GetParameter", parameter),
         },
     )
+    on_alias = aws(
+        "lambda", "get-function-url-config", "--function-name", api["name"], "--qualifier", "live"
+    )
+    require(on_alias["FunctionUrl"] == api["url"], "The Notes URL is not the alias's")
     original = os.environ["NOTES_WRITE_TOKEN"]
     if live:
         url = urlsplit(api["url"])
@@ -193,7 +210,7 @@ def submit(function, job):
             "lambda",
             "invoke",
             "--function-name",
-            function["name"],
+            function["arn"],
             "--payload",
             base64.b64encode(json.dumps(event).encode()).decode(),
             "--cli-binary-format",

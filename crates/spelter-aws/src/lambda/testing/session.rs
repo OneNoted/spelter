@@ -110,9 +110,10 @@ impl FunctionProcess {
         endpoint: &str,
         stage: &str,
     ) -> Result<Child, Error> {
+        // What callers reach: the version behind the function's alias.
         let config = client
             .get_function_configuration()
-            .function_name(&self.attrs.name)
+            .function_name(&self.attrs.arn)
             .send()
             .await?;
         let vars = config
@@ -129,6 +130,10 @@ impl FunctionProcess {
             }))
             .envs(self.runtime.env(&self.id, stage))
             .env("AWS_LAMBDA_FUNCTION_NAME", &self.attrs.name)
+            .env(
+                "AWS_LAMBDA_FUNCTION_VERSION",
+                config.version().unwrap_or("$LATEST"),
+            )
             .env(
                 "AWS_LAMBDA_FUNCTION_MEMORY_SIZE",
                 self.attrs.memory.to_string(),

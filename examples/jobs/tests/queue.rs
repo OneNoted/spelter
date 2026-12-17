@@ -168,16 +168,59 @@ async fn queue_lifecycle() {
         edit().timeout(17),
         edit().environment(environment),
     ];
+    let alias = deployment.resources["Consume"]["arn"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     for change in independent_changes {
+        // Callers reach the function's alias, so an edit reaches them
+        // when it is published and the alias moved, as the console's
+        // deploy does.
         change.send().await.unwrap();
+        let version = publish(&lambda, &name).await;
+        lambda
+            .update_alias()
+            .function_name(&name)
+            .name("live")
+            .function_version(version)
+            .send()
+            .await
+            .unwrap();
         let drift = app.drift(&options).await.unwrap();
         assert_eq!(drift.resources["Consume"], spelter::Drift::Changed);
         app.repair(&options).await.unwrap();
         assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
     }
+    // Pointing the alias back at an older version is drift too.
+    let versions = lambda
+        .list_versions_by_function()
+        .function_name(&name)
+        .send()
+        .await
+        .unwrap();
+    let older = versions
+        .versions()
+        .iter()
+        .filter_map(|v| v.version()?.parse::<u32>().ok())
+        .min()
+        .unwrap();
+    lambda
+        .update_alias()
+        .function_name(&name)
+        .name("live")
+        .function_version(older.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        app.drift(&options).await.unwrap().resources["Consume"],
+        spelter::Drift::Changed
+    );
+    app.repair(&options).await.unwrap();
+    assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
     let live = lambda
         .get_function_configuration()
-        .function_name(&name)
+        .function_name(&alias)
         .send()
         .await
         .unwrap();
@@ -465,6 +508,23 @@ async fn upgrade() {
         .unwrap();
     assert_eq!(mappings.event_source_mappings().len(), 1);
     after.destroy(&options).await.unwrap();
+}
+
+/// Publish `$LATEST` once Lambda has taken the last change to it.
+async fn publish(lambda: &aws_sdk_lambda::Client, name: &str) -> String {
+    loop {
+        match lambda.publish_version().function_name(name).send().await {
+            Ok(published) => return published.version().unwrap().to_owned(),
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(|e| e.is_resource_conflict_exception()) =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
 }
 
 /// Turn a mapping's polling on or off, as `dev` does for its own stage,

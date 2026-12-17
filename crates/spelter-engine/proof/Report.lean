@@ -77,6 +77,9 @@ private def literal (arn : String) : Read Target := do
       else pure ("AWS.S3.Bucket", path, false)
     | ["arn", _, "sqs", _, _, name] => pure ("AWS.SQS.Queue", name, false)
     | ["arn", _, "lambda", _, _, "function", name] => pure ("AWS.Lambda.Function", name, false)
+    -- A version or an alias, such as the `live` alias callers use, is part
+    -- of the function: dropping the qualifier can only add matches.
+    | ["arn", _, "lambda", _, _, "function", name, _] => pure ("AWS.Lambda.Function", name, false)
     | _ => throw invalid
   requireShape (!name.isEmpty && name.toList.all fun c => c.isAlphanum || ['-', '_', '.'].contains c) invalid
   return .physical kind name objects

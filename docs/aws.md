@@ -226,6 +226,36 @@ parameter does not silently rewire an older function. Keep the version
 available until the old deployment has drained. This pins what the SDK
 loads. The execution role still has read access to that parameter.
 
+## How a deploy reaches callers
+
+Callers never reach a function's `$LATEST`. Its `arn` is the ARN of its
+`live` [alias](https://docs.aws.amazon.com/lambda/latest/dg/configuration-aliases.html),
+and everything that starts it uses that: the function URL and its two
+permissions, a queue's event source mapping, and `lambda::Invoke`, whose
+grant names the alias and nothing else. A deploy updates the code and then
+the configuration of `$LATEST`, publishes it as a version, and moves the
+alias. New invocations then run the new code with the new bindings;
+invocations already running finish on the old version. A deploy that
+stops part way leaves callers on the old version, and the next deploy
+finishes the work. The [provider](../crates/spelter-aws/src/lambda/deploy/release.rs)
+lists each call, what a caller sees after it, and what a crash there
+leaves.
+
+While the alias moves, the role allows what both versions need. When the
+new version needs less, the role shrinks to exactly what it needs after
+the old version's timeout, so an invocation still running on it keeps its
+permissions. A deploy keeps at most three published versions: the current
+one, the one before it, and the one callers reached when it started. A
+rollback is an ordinary deploy of the earlier program; it publishes that
+code and configuration again as a new version.
+
+**Upgrading.** The first deploy after upgrading moves an existing function
+behind its alias. A function URL belongs to a qualifier, so the URL moves
+to the alias and changes: the plan shows it as known after deploy, and the
+old URL stops working. A queue's mapping is replaced by one on the alias.
+During that one deploy, callers that still use the old URL or the old
+mapping reach `$LATEST` while it changes, as before.
+
 ## Lambda logs
 
 Run `cargo spelter logs --stage NAME -r Api --since 15m --limit 50` in

@@ -32,6 +32,7 @@ aws-config = "1.14.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22.1"
 memchr = "2.8"
+percent-encoding = "2.3.2"
 tempfile = "3.27.0"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 aws-sdk-iam = "1.144.0"

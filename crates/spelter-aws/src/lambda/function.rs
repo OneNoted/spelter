@@ -36,13 +36,15 @@ pub enum Architecture {
 pub struct FunctionAttrs {
     /// The function's name.
     pub name: String,
-    /// The function's ARN.
+    /// The ARN callers use: the function's `live` alias, which points at
+    /// the version the last deploy published. Granting or invoking it
+    /// reaches that version and nothing else.
     pub arn: String,
     /// The name of the role the function runs as.
     pub role_name: String,
     /// The ARN of that role.
     pub role_arn: String,
-    /// The function's public URL, if it has one.
+    /// The function's public URL, if it has one. It is the alias's.
     pub url: Option<String>,
     /// The SHA-256 of the deployed code, in hex.
     pub code_sha256: String,
@@ -86,23 +88,26 @@ impl Env {
 }
 
 /// What the deploy wired for the running function, by field: the plain
-/// part from its environment, the secret part from its parameter. The
-/// function's secrets are fetched together, once per cold start.
-async fn wiring(config: &SdkConfig) -> Result<BTreeMap<String, Data>> {
-    let variable = std::env::var(WIRING_ENV).map_err(|_| {
+/// part from its environment, which `variable` reads, the secret part from
+/// its parameter. The function's secrets are fetched together, once per
+/// cold start.
+pub(crate) async fn wiring(
+    config: &SdkConfig,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Result<BTreeMap<String, Data>> {
+    let wired = variable(WIRING_ENV).ok_or_else(|| {
         Error::msg(format!(
             "the environment variable {WIRING_ENV} is not set; was this function deployed by the program that is running?"
         ))
     })?;
     let plain: BTreeMap<String, serde_json::Value> =
-        serde_json::from_str(&variable).with_context(|| format!("reading {WIRING_ENV}"))?;
+        serde_json::from_str(&wired).with_context(|| format!("reading {WIRING_ENV}"))?;
     let mut wiring: BTreeMap<String, Data> = plain
         .into_iter()
         .map(|(field, value)| (field, Data::from(value)))
         .collect();
-    if let Ok(parameter) = std::env::var(SECRETS_ENV) {
-        let version = std::env::var(SECRETS_VERSION_ENV)
-            .ok()
+    if let Some(parameter) = variable(SECRETS_ENV) {
+        let version = variable(SECRETS_VERSION_ENV)
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|v| *v > 0)
             .ok_or_else(|| {
@@ -475,7 +480,8 @@ where
         Some(Box::new(move || {
             Box::pin(async move {
                 let env = Env::new(aws_config::load_defaults(BehaviorVersion::latest()).await);
-                let wiring = handler_wiring(wiring(&env.config).await?);
+                let wiring =
+                    handler_wiring(wiring(&env.config, |name| std::env::var(name).ok()).await?);
                 let given: B = spelter::connect::<Function, B>(wiring, &env).await?;
                 serve(given).await
             })
@@ -484,7 +490,7 @@ where
 }
 
 /// What the handler's bindings were wired, without what the trigger was.
-fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<String, Data> {
+pub(crate) fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<String, Data> {
     let event = format!("{EVENT_FIELD}.");
     wiring.retain(|path, _| path != EVENT_FIELD && !path.starts_with(&event));
     if let Some(single) = wiring.remove(HANDLER_FIELD) {
