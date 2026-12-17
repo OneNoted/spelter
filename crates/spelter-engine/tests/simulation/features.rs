@@ -225,27 +225,27 @@ impl Edit {
         (machine, base, saved)
     }
 
-    fn run(&self, m: &Machine, saved: Option<&Value>) -> Result<()> {
+    async fn run(&self, m: &Machine, saved: Option<&Value>) -> Result<()> {
         let mut engine = m.engine();
         match self.op {
             Operation::Saved => {
                 let plan = SavedPlan::read(saved.unwrap().clone())?;
-                let (_, receipt) = block_on(engine.apply_saved(&plan, plan.digest(), false))?;
+                let (_, receipt) = engine.apply_saved(&plan, plan.digest(), false).await?;
                 plan.verify_receipt(&receipt)?;
             }
             Operation::Repair => {
-                block_on(engine.repair("sim", "sim"))?;
+                engine.repair("sim", "sim").await?;
             }
             Operation::Destroy => {
-                block_on(engine.destroy("sim", "sim", &ApproveAll))?;
+                engine.destroy("sim", "sim", &ApproveAll).await?;
             }
             Operation::Select => {
                 let mut doc = self.after.clone();
                 engine.options.selection = Selection::project(&mut doc, &["Client".into()], &[])?;
-                block_on(engine.deploy(&doc, &ApproveAll))?;
+                engine.deploy(&doc, &ApproveAll).await?;
             }
             _ => {
-                block_on(engine.deploy(&self.after, &ApproveAll))?;
+                engine.deploy(&self.after, &ApproveAll).await?;
             }
         }
         Ok(())
@@ -329,7 +329,13 @@ impl Edit {
             }
         }
         if self.op == Operation::Retain {
-            if state.cloud != base.cloud {
+            let kept: BTreeMap<_, _> = state
+                .cloud
+                .iter()
+                .filter(|(name, _)| !names.contains(name.as_str()))
+                .map(|(name, object)| (name.clone(), object.clone()))
+                .collect();
+            if kept != base.cloud {
                 return Err(Error::msg("retained object changed"));
             }
         } else if names.len() != state.cloud.len() {
@@ -345,7 +351,7 @@ impl Edit {
             &self.after
         };
         match self.op {
-            Operation::Saved => self.run(m, saved)?,
+            Operation::Saved => block_on(self.run(m, saved))?,
             Operation::Repair => {
                 // A death before the first checkpoint needs another refresh.
                 // A pending row, on the other hand, needs the program.
@@ -354,7 +360,7 @@ impl Edit {
                 block_on(engine.deploy(doc, &ApproveAll))?;
             }
             Operation::Select => {
-                self.run(m, saved)?;
+                block_on(self.run(m, saved))?;
                 self.check_selection(m, base)?;
                 block_on(m.engine().deploy(doc, &ApproveAll))?;
             }
@@ -378,6 +384,76 @@ impl Edit {
         Ok(())
     }
 
+    async fn takeover(
+        &self,
+        m: &Machine,
+        saved: Option<&Value>,
+        point: usize,
+    ) -> Result<(Durable, Document)> {
+        use futures::FutureExt;
+        let (resume, wait) = futures::channel::oneshot::channel();
+        {
+            let mut world = m.sim.world();
+            world.lose_at = Some(point);
+            world.resume = Some(wait.shared());
+        }
+        let mut stale = std::pin::pin!(self.run(m, saved));
+        if let std::task::Poll::Ready(result) = futures::poll!(stale.as_mut()) {
+            return Err(Error::msg(format!("deployer did not pause: {result:?}")));
+        }
+        let checkpoint = {
+            let world = m.sim.world();
+            let taken = world
+                .takeover
+                .as_ref()
+                .ok_or_else(|| Error::msg("missed takeover"))?;
+            if world.owner.is_some()
+                || world.durable.rows != taken.rows
+                || world.durable.outputs != taken.outputs
+            {
+                return Err(Error::msg("stale writer changed the takeover checkpoint"));
+            }
+            world.durable.clone()
+        };
+
+        // B acquires the same stage, writes a distinct object and outputs,
+        // and completes before A is allowed to try its waiting write.
+        let mut next = self.after.clone();
+        next.resources
+            .extend(app(json!([thing("Successor", 7, 42)])).resources);
+        next.outputs.insert("owner".into(), Tree::from("successor"));
+        let mut engine = m.engine();
+        engine.options.force = self.op == Operation::Repair;
+        engine.deploy(&next, &ApproveAll).await?;
+        let completed = m.snapshot();
+        if !completed.rows.contains_key("Successor")
+            || completed
+                .outputs
+                .as_ref()
+                .and_then(|o| o.get("owner"))
+                .and_then(Tree::as_str)
+                != Some("successor")
+        {
+            return Err(Error::msg("successor did not commit its edit"));
+        }
+        // Keep the stage occupied to detect a stale drop freeing it.
+        let _held = m.sim.lock("sim", "sim").await?;
+        let owner = m.sim.world().owner.clone();
+        resume
+            .send(())
+            .map_err(|_| Error::msg("stale deployer disappeared"))?;
+        let result = stale.await;
+        let world = m.sim.world();
+        if !result.is_err_and(|e| e.kind() == spelter_core::ErrorKind::Conflict)
+            || !world.refused
+            || world.owner != owner
+            || world.durable != completed
+        {
+            return Err(Error::msg("stale writer escaped fence"));
+        }
+        Ok((checkpoint, next))
+    }
+
     fn interrupt(
         &self,
         m: &Machine,
@@ -387,30 +463,21 @@ impl Edit {
         lost: bool,
     ) -> Result<()> {
         m.restore(base, (!lost).then_some(point));
-        if lost {
-            m.sim.world().lose_at = Some(point);
-        }
-        let outcome = self.run(m, saved);
-        {
-            let world = m.sim.world();
-            if outcome.is_ok() {
-                return Err(Error::msg("interruption did not stop deploy"));
-            }
-            if lost {
-                let Some(taken) = &world.takeover else {
-                    return Err(Error::msg("missed takeover"));
-                };
-                if outcome.unwrap_err().kind() != spelter_core::ErrorKind::Conflict
-                    || !world.refused
-                    || world.owner.as_deref() != Some("successor")
-                    || world.durable.rows != taken.rows
-                    || world.durable.outputs != taken.outputs
-                {
-                    return Err(Error::msg("stale writer escaped fence"));
-                }
-            } else if !world.dead {
+        let successor = if lost {
+            let (checkpoint, next) = block_on(self.takeover(m, saved, point))?;
+            self.check(m, base, &next)?;
+            // Independently keep the original recovery and rollback checks.
+            let completed = m.snapshot();
+            m.restore(&checkpoint, None);
+            Some(completed)
+        } else {
+            if block_on(self.run(m, saved)).is_ok() || !m.sim.world().dead {
                 return Err(Error::msg("missed crash"));
             }
+            None
+        };
+        {
+            let world = m.sim.world();
             check_public(&world.durable)?;
             if self.op == Operation::Repair
                 && let Some(row) = world.durable.rows.get("Client")
@@ -427,7 +494,11 @@ impl Edit {
         {
             return Err(Error::msg("protection was lost"));
         }
-        self.recover(m, base, saved)
+        self.recover(m, base, saved)?;
+        if let Some(completed) = successor {
+            m.restore(&completed, None);
+        }
+        Ok(())
     }
 }
 
@@ -445,8 +516,7 @@ fn feature_crashes_and_takeovers() {
     for edit in cases() {
         let (m, base, saved) = edit.prepare();
         m.restore(&base, None);
-        edit.run(&m, saved.as_ref())
-            .unwrap_or_else(|e| panic!("{}: {e}", edit.name));
+        block_on(edit.run(&m, saved.as_ref())).unwrap_or_else(|e| panic!("{}: {e}", edit.name));
         let trace = m.sim.world().trace.clone();
         let writes = trace.iter().filter(|&&kind| kind == "write").count();
         assert!(writes > 0);

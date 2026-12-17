@@ -96,7 +96,7 @@ struct Object {
 
 /// Everything durable: the cloud and the state store, plus the switch that
 /// kills the process.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Durable {
     cloud: BTreeMap<String, Object>,
     rows: BTreeMap<String, Row>,
@@ -113,6 +113,7 @@ struct World {
     owner: Option<String>,
     lose_at: Option<usize>,
     takeover: Option<Durable>,
+    resume: Option<futures::future::Shared<futures::channel::oneshot::Receiver<()>>>,
     refused: bool,
     trace: Vec<&'static str>,
     durable: Durable,
@@ -127,7 +128,6 @@ struct World {
 
 impl World {
     fn write(&mut self, token: &str) -> Result<()> {
-        self.effect("write")?;
         if self.owner.as_deref() != Some(token) {
             self.refused = true;
             return Err(Error::conflict("lost stage lock"));
@@ -152,7 +152,7 @@ impl World {
         if self.lose_at == Some(self.effects) {
             // B takes the stage. A can finish an in-flight cloud call, but
             // cannot change the checkpoint B started from, even on drop.
-            self.owner = Some("successor".into());
+            self.owner = None;
             self.takeover = Some(self.durable.clone());
         }
         self.trace.push(kind);
@@ -476,6 +476,30 @@ struct StageLock {
     stage: String,
 }
 
+impl StageLock {
+    async fn write(&self) -> Result<std::sync::MutexGuard<'_, World>> {
+        let resume = {
+            let mut world = self.sim.world();
+            world.effect("write")?;
+            // Let any in-flight call finish, then suspend the stale writer
+            // immediately before its next atomic ownership check.
+            if world.owner.is_none() {
+                world.resume.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(resume) = resume {
+            resume
+                .await
+                .map_err(|_| Error::msg("successor cancelled"))?;
+        }
+        let mut world = self.sim.world();
+        world.write(&self.token)?;
+        Ok(world)
+    }
+}
+
 impl Drop for StageLock {
     fn drop(&mut self) {
         let mut world = self.sim.world();
@@ -536,8 +560,7 @@ impl StateStore for Sim {
 impl spelter_core::StateWriter for StageLock {
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
-            let mut world = self.sim.world();
-            world.write(&self.token)?;
+            let mut world = self.write().await?;
             world.durable.rows.clear();
             world.durable.outputs = None;
             Ok(())
@@ -546,8 +569,7 @@ impl spelter_core::StateWriter for StageLock {
 
     fn restore<'a>(&'a self, archive: &'a spelter_core::StateArchive) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut world = self.sim.world();
-            world.write(&self.token)?;
+            let mut world = self.write().await?;
             archive.check(&self.stack, &self.stage)?;
             if !world.durable.rows.is_empty() || world.durable.outputs.is_some() {
                 return Err(Error::conflict("the destination stage already has state"));
@@ -560,8 +582,7 @@ impl spelter_core::StateWriter for StageLock {
 
     fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut world = self.sim.world();
-            world.write(&self.token)?;
+            let mut world = self.write().await?;
             spelter_core::StateArchive::check_rows(rows)?;
             world.durable.rows.clone_from(rows);
             Ok(())
@@ -570,8 +591,7 @@ impl spelter_core::StateWriter for StageLock {
 
     fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut world = self.sim.world();
-            world.write(&self.token)?;
+            let mut world = self.write().await?;
             world.durable.rows.insert(row.id().to_owned(), row.clone());
             Ok(())
         })
@@ -579,8 +599,7 @@ impl spelter_core::StateWriter for StageLock {
 
     fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut world = self.sim.world();
-            world.write(&self.token)?;
+            let mut world = self.write().await?;
             world.durable.rows.remove(id);
             Ok(())
         })
@@ -588,8 +607,7 @@ impl spelter_core::StateWriter for StageLock {
 
     fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut world = self.sim.world();
-            world.write(&self.token)?;
+            let mut world = self.write().await?;
             world.durable.outputs = outputs.cloned();
             Ok(())
         })
@@ -872,6 +890,7 @@ impl Machine {
         world.lose_at = None;
         world.owner = None;
         world.takeover = None;
+        world.resume = None;
         world.refused = false;
         world.trace.clear();
         world.effects = 0;
