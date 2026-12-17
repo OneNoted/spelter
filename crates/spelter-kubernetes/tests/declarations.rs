@@ -1,18 +1,32 @@
 //! Offline contracts. These must work with neither a kubeconfig nor state.
 
 use serde_json::{Value, json};
-use spelter::{Bindings, Options, Result, Stack};
+use spelter::{Bindings, Connected, Options, Result, Stack};
 use spelter_kubernetes::{
-    Bundle, Deployment, Kubernetes, Manifest, Namespace, config_key, secret_key, service,
+    Bundle, CronJob, Deployment, Job, Kubernetes, Manifest, Namespace, RustImage, Service,
+    config_key, secret_key, service,
 };
 
 service!(Store, "store", 5432);
 secret_key!(Writer, "database", "writer");
 config_key!(Greeting, "settings", "message");
 
+/// A handler for workloads whose code never runs in these tests.
+async fn idle<B>(_: B) -> Result<()> {
+    Ok(())
+}
+
+const STORE: &str =
+    "example/store@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+spelter::declare! {
+    StoreServer: Deployment = Deployment::new("store").image(STORE).port(5432);
+    ApiServer: Deployment<Connected<Api>> = Deployment::new("api").run(answer).port(8080);
+}
+
 #[derive(Bindings)]
 struct Api {
-    store: Store,
+    store: Service<StoreServer>,
     password: Writer,
     message: Greeting,
 }
@@ -35,6 +49,12 @@ impl spelter::Connector for Api {
     }
 }
 
+/// What the pod does with its client: say what it was given.
+async fn answer(api: Connected<Api>) -> Result<()> {
+    println!("answered {}", api.as_str());
+    Ok(())
+}
+
 fn app(message: &'static str) -> spelter::App {
     Stack::new("blog")
         .provide_as("west", Kubernetes::context("never-connect"))
@@ -42,13 +62,8 @@ fn app(message: &'static str) -> spelter::App {
             let ns = Namespace::stage(&cx.with_provider::<Kubernetes>("west"))?;
             ns.random_secret("database", &["reader", "writer"])?;
             ns.config_map("settings", [("message", message)])?;
-            ns.deploy(Deployment::service::<Store>("postgres:18"))?;
-            let reference = format!("example/api@sha256:{}", "0123456789abcdef".repeat(4));
-            ns.deploy(
-                Deployment::new("api", reference)
-                    .bindings::<spelter::Connected<Api>>()
-                    .port(8080),
-            )?;
+            ns.add(StoreServer)?;
+            ns.add(ApiServer)?;
             Ok(())
         })
 }
@@ -58,7 +73,7 @@ async fn typed_bindings_preserve_origins_and_require_only_named_keys() -> Result
     let opts = Options::stage("preview_42");
     let app = app("hi");
     let graph = app.graph(&opts).await?;
-    let explain = graph.explain("api/Workload", &[])?;
+    let explain = graph.explain("api", &[])?;
     let fields = |id: &str| {
         explain
             .dependencies
@@ -71,8 +86,8 @@ async fn typed_bindings_preserve_origins_and_require_only_named_keys() -> Result
     assert_eq!(fields("store/Service"), ["store"]);
     assert_eq!(fields("database"), ["password"]);
     let dot = graph.dot();
-    assert!(dot.contains(r#""api/Workload" -> "database" [label="password""#));
-    assert!(dot.contains(r#""api/Workload" -> "store/Service" [label="store""#));
+    assert!(dot.contains(r#""api" -> "database" [label="password""#));
+    assert!(dot.contains(r#""api" -> "store/Service" [label="store""#));
     assert_eq!(fields("settings"), ["message"]);
     assert!(
         graph
@@ -80,7 +95,7 @@ async fn typed_bindings_preserve_origins_and_require_only_named_keys() -> Result
             .values()
             .all(|n| n.provider.name.as_deref() == Some("west"))
     );
-    let node = &graph.nodes["api/Workload"];
+    let node = &graph.nodes["api"];
     assert!(
         node.sources
             .first()
@@ -110,15 +125,13 @@ async fn typed_bindings_preserve_origins_and_require_only_named_keys() -> Result
     assert_eq!(additional["automountServiceAccountToken"], false);
     assert_eq!(additional["securityContext"]["runAsNonRoot"], true);
     assert!(!additional.to_string().contains("reader"));
-    assert!(node.unpinned.is_empty());
-    assert_eq!(node.artifacts.len(), 1);
-    assert_eq!(
-        graph.nodes["store/Workload"].unpinned,
-        ["containers[0].image"]
-    );
+    // The handler's image is this program, built when the stack is planned.
+    assert_eq!(node.unpinned, ["containers[0].image"]);
+    let store = &graph.nodes["store"];
+    assert!(store.unpinned.is_empty());
+    assert_eq!(store.artifacts.len(), 1);
     assert!(!graph.nodes.contains_key("api/Role"));
     let doc = app.document(&opts).await?;
-    doc.check_closed()?;
     assert!(!doc.write().to_string().contains("stringData"));
     assert!(doc.check_isolated().is_err());
     Ok(())
@@ -127,7 +140,7 @@ async fn typed_bindings_preserve_origins_and_require_only_named_keys() -> Result
 #[tokio::test]
 async fn deployments_wait_a_full_probe_period_even_with_whole_second_timestamps() -> Result<()> {
     let doc = app("hi").document(&Options::stage("preview")).await?;
-    let props = doc.resource("api/Workload").unwrap().inputs.props.write();
+    let props = doc.resource("api").unwrap().inputs.props.write();
     let spec = &props["manifest"]["spec"];
     let interval = spec["template"]["spec"]["containers"][0]["readinessProbe"]["periodSeconds"]
         .as_u64()
@@ -143,7 +156,7 @@ async fn injected_config_updates_the_template_and_ambiguous_stage_slugs_do_not_a
 {
     async fn template(stage: &str, message: &'static str) -> Result<Value> {
         let doc = app(message).document(&Options::stage(stage)).await?;
-        Ok(doc.resource("api/Workload").unwrap().inputs.props.write()["manifest"].clone())
+        Ok(doc.resource("api").unwrap().inputs.props.write()["manifest"].clone())
     }
     let before = template("pr_test", "hello").await?;
     let after = template("pr_test", "hello again").await?;
@@ -154,6 +167,16 @@ async fn injected_config_updates_the_template_and_ambiguous_stage_slugs_do_not_a
         different["metadata"]["namespace"]
     );
     Ok(())
+}
+
+/// What a client of a Service that another owner manages is given. Only
+/// declared: its code never runs here.
+#[allow(dead_code)]
+#[derive(Bindings)]
+struct Client {
+    store: Store,
+    password: Writer,
+    message: Greeting,
 }
 
 #[tokio::test]
@@ -179,11 +202,11 @@ async fn configuration_errors_are_local_and_explain_the_missing_key_or_port() {
                 "database",
                 &[if case == "secret" { "reader" } else { "writer" }],
             )?;
-            let mut pod = Deployment::new("api", "api").bindings::<Api>();
+            let mut pod = Deployment::new("api").run(idle::<Client>);
             if case == "variable" {
                 pod = pod.env("SPELTER_KEY_WRITER", "bad");
             }
-            ns.deploy(pod)?;
+            ns.add(pod)?;
             Ok(())
         });
         let err = stack.document(&Options::stage("dev")).await.unwrap_err();
@@ -250,47 +273,22 @@ async fn unknown_custom_permissions_are_explicit_and_cluster_objects_are_opt_in(
 }
 
 /// The pod's half of one program: started with what the deployer put in
-/// the pod spec, the program runs, finds the process by its ID and runs it
-/// with its fields connected.
+/// the pod spec, the program runs, finds the workload by its ID and runs
+/// its handler with its fields connected, without cluster credentials.
 #[tokio::test]
-async fn a_pod_runs_the_process_its_program_declares_under_its_id() -> Result<()> {
-    use spelter_kubernetes::{Image, Process};
-    const TEST: &str = "a_pod_runs_the_process_its_program_declares_under_its_id";
-
-    #[derive(Bindings)]
-    struct Greeter {
-        message: Greeting,
-    }
-
-    impl Process for Greeter {
-        const NAME: &'static str = "greeter";
-
-        async fn run(self) -> Result<()> {
-            println!("greeted with {}", self.message.value());
-            Ok(())
-        }
-    }
-
-    let app = Stack::new("web").program(|cx| async move {
-        let ns = Namespace::stage(&cx)?;
-        ns.deploy(Image::from("example/app:1").job::<Greeter>())?;
-        ns.config_map("settings", [("message", "good morning")])?;
-        Ok(())
-    });
+async fn the_same_fields_connect_in_the_pod_without_cluster_credentials() -> Result<()> {
+    const TEST: &str = "the_same_fields_connect_in_the_pod_without_cluster_credentials";
     if std::env::var_os("SPELTER_TEST_POD").is_some() {
         // What App::main does when the provider has named the workload.
         let function = std::env::var(spelter::FUNCTION_ENV).unwrap();
-        return app.serve(&function).await;
+        return app("good morning").serve(&function).await;
     }
 
-    let doc = app.document(&Options::stage("dev")).await?;
-    let manifest = doc
-        .resource("greeter/Workload")
-        .unwrap()
-        .inputs
-        .props
-        .write();
-    let template = &manifest["manifest"]["spec"]["template"]["spec"];
+    let doc = app("good morning").document(&Options::stage("dev")).await?;
+    let manifest = doc.resource("api").unwrap().inputs.props.write();
+    let env = manifest["manifest"]["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_array()
+        .unwrap();
     let mut child = std::process::Command::new(std::env::current_exe()?);
     child
         .args(["--exact", TEST, "--nocapture"])
@@ -298,43 +296,6 @@ async fn a_pod_runs_the_process_its_program_declares_under_its_id() -> Result<()
         .env_remove("KUBECONFIG")
         .env_remove("SPELTER_KUBE_CONTEXT")
         .env_remove("SPELTER_STAGE");
-    for var in template["containers"][0]["env"].as_array().unwrap() {
-        let value = match var["valueFrom"]["configMapKeyRef"]["key"].as_str() {
-            Some("message") => "good morning",
-            _ => var["value"].as_str().unwrap(),
-        };
-        child.env(var["name"].as_str().unwrap(), value);
-    }
-    let output = child.output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("greeted with good morning"),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_same_fields_connect_in_the_pod_without_cluster_credentials() -> Result<()> {
-    const TEST: &str = "the_same_fields_connect_in_the_pod_without_cluster_credentials";
-    if std::env::var_os("SPELTER_TEST_POD").is_some() {
-        let client = spelter_kubernetes::connect::<spelter::Connected<Api>>().await?;
-        assert_eq!(client.as_str(), "good morning at store:5432");
-        return Ok(());
-    }
-
-    let doc = app("good morning").document(&Options::stage("dev")).await?;
-    let manifest = doc.resource("api/Workload").unwrap().inputs.props.write();
-    let env = manifest["manifest"]["spec"]["template"]["spec"]["containers"][0]["env"]
-        .as_array()
-        .unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe()?);
-    child
-        .args(["--exact", TEST])
-        .env("SPELTER_TEST_POD", "1")
-        .env_remove("KUBECONFIG")
-        .env_remove("SPELTER_KUBE_CONTEXT");
     for var in env {
         let value = if var["valueFrom"]["secretKeyRef"]["key"] == "writer" {
             "test-only"
@@ -346,25 +307,36 @@ async fn the_same_fields_connect_in_the_pod_without_cluster_credentials() -> Res
         child.env(var["name"].as_str().unwrap(), value);
     }
     let output = child.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        output.status.success() && stdout.contains("answered good morning at store:5432"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
 }
 
 #[tokio::test]
 async fn inspecting_a_rust_application_never_invokes_the_image_build() -> Result<()> {
-    use spelter_kubernetes::{CronJob, Job, RustImage};
     // This binary intentionally does not exist. Discovery and graph inspection
     // must succeed before the Rust application can even compile for Linux.
     let app = Stack::new("offline").program(|cx| async move {
-        let image = RustImage::new("unbuilt").build(&cx)?;
+        let image = || RustImage::new().binary("unbuilt");
         let protected = cx.with_removal_policy(spelter::RemovalPolicy::Protect);
-        RustImage::new("guarded").build(&protected)?;
+        RustImage::new().binary("guarded").deliver(&protected)?;
         let ns = Namespace::stage(&cx)?;
-        ns.deploy(Deployment::new("api", &image).port(8080))?;
-        ns.deploy(Job::new("migration", &image))?;
-        ns.deploy(CronJob::new("cleanup", &image, "0 * * * *"))?;
+        ns.add(
+            Deployment::new("api")
+                .run(idle::<()>)
+                .port(8080)
+                .build(image()),
+        )?;
+        ns.add(Job::new("migration").run(idle::<()>).build(image()))?;
+        ns.add(
+            CronJob::new("cleanup", "0 * * * *")
+                .run(idle::<()>)
+                .build(image()),
+        )?;
         Ok(())
     });
     let opts = Options::stage("preview");
@@ -374,7 +346,7 @@ async fn inspecting_a_rust_application_never_invokes_the_image_build() -> Result
     assert!(!graph.nodes["unbuilt-image"].protect);
     assert!(graph.nodes["guarded-image"].protect);
     assert!(!graph.nodes["guarded-image"].retain);
-    for id in ["api/Workload", "migration/Workload", "cleanup/Workload"] {
+    for id in ["api", "migration", "cleanup"] {
         let node = &graph.nodes[id];
         assert_eq!(node.unpinned, ["containers[0].image"]);
         let access = node.access.additional.as_ref().unwrap();
@@ -393,10 +365,12 @@ async fn inspecting_a_rust_application_never_invokes_the_image_build() -> Result
 
 #[tokio::test]
 async fn one_image_id_cannot_request_two_different_rust_builds() {
-    use spelter_kubernetes::RustImage;
     let app = Stack::new("offline").program(|cx| async move {
-        RustImage::new("unbuilt").build(&cx)?;
-        RustImage::new("unbuilt").feature("extended").build(&cx)?;
+        RustImage::new().binary("unbuilt").deliver(&cx)?;
+        RustImage::new()
+            .binary("unbuilt")
+            .feature("extended")
+            .deliver(&cx)?;
         Ok(())
     });
     let err = app.document(&Options::stage("preview")).await.unwrap_err();
@@ -421,15 +395,20 @@ async fn credentials_follow_consumers_and_shared_generated_keys_have_one_owner()
     let build = |collision| {
         Stack::new("blog").program(move |cx| async move {
             let ns = Namespace::existing(&cx, "shared");
-            ns.deploy(
-                Deployment::new("db", "postgres")
+            ns.add(
+                Deployment::new("db")
+                    .image("postgres")
                     .secret::<NotNeeded>("POSTGRES_PASSWORD")
                     .secret::<Password>("POSTGRES_PASSWORD"),
             )?;
-            ns.deploy(Deployment::new("api", "server").bindings::<Credentials>())?;
-            ns.deploy(Deployment::new("worker", "worker").bindings::<Credentials>())?;
+            ns.add(Deployment::new("api").run(idle::<Credentials>))?;
+            ns.add(Deployment::new("worker").run(idle::<Credentials>))?;
             if collision {
-                ns.deploy(Deployment::new("bad", "bad").secret::<Collision>("WRONG"))?;
+                ns.add(
+                    Deployment::new("bad")
+                        .image("bad")
+                        .secret::<Collision>("WRONG"),
+                )?;
             }
             Ok(())
         })
@@ -453,12 +432,9 @@ async fn credentials_follow_consumers_and_shared_generated_keys_have_one_owner()
         .map(|e| e.from.as_str())
         .collect::<Vec<_>>();
     consumers.sort_unstable();
+    assert_eq!(consumers, ["api", "db", "worker"]);
     assert_eq!(
-        consumers,
-        ["api/Workload", "db/Workload", "worker/Workload"]
-    );
-    assert_eq!(
-        graph.nodes["api/Workload"].access.bindings["password"][0]["generated"],
+        graph.nodes["api"].access.bindings["password"][0]["generated"],
         true
     );
     let error = build(true).document(&opts).await.unwrap_err();
@@ -483,42 +459,38 @@ async fn the_separator_between_stack_and_stage_does_not_alias() -> Result<()> {
     Ok(())
 }
 
+#[derive(Bindings)]
+struct Account {
+    password: Writer,
+}
+
+async fn account(account: Account) -> Result<axum::Router> {
+    let _key = account.password;
+    panic!("must never run while declaring");
+}
+
+spelter::declare! {
+    AccountService: Deployment<Account> =
+        Deployment::new("account").serve(account).port(8081).readiness("/health");
+}
+
+#[derive(Bindings)]
+struct Proxy {
+    account: Service<AccountService>,
+}
+
 #[tokio::test]
 async fn calling_a_rust_service_passes_its_address_only() -> Result<()> {
-    use spelter_kubernetes::{Image, Server, Service};
-
-    #[derive(Bindings)]
-    struct Account {
-        password: Writer,
-    }
-
-    impl Server for Account {
-        const SERVICE: &'static str = "account";
-        const PORT: u16 = 8081;
-        const READINESS: Option<&'static str> = Some("/health");
-
-        async fn serve(self) -> Result<()> {
-            let _key = self.password;
-            panic!("must never run while declaring");
-        }
-    }
-
-    #[derive(Bindings)]
-    struct Proxy {
-        account: Service<Account>,
-    }
-
     let app = Stack::new("web").program(|cx| async move {
         let ns = Namespace::stage(&cx)?;
-        let image = Image::from("example/app:1");
         ns.random_secret("database", &["writer"])?;
-        ns.deploy(image.deployment::<Account>().args(["--serve"]))?;
-        ns.deploy(Deployment::new("proxy", &image).bindings::<Proxy>())?;
+        ns.add(AccountService)?;
+        ns.add(Deployment::new("proxy").run(idle::<Proxy>))?;
         Ok(())
     });
     let options = Options::stage("test");
     let graph = app.graph(&options).await?;
-    let proxy = graph.explain("proxy/Workload", &[])?;
+    let proxy = graph.explain("proxy", &[])?;
     assert!(
         proxy
             .dependencies
@@ -530,60 +502,38 @@ async fn calling_a_rust_service_passes_its_address_only() -> Result<()> {
     let resources = doc["resources"].as_array().unwrap();
     let find = |name| resources.iter().find(|r| r["id"] == name).unwrap();
     let container =
-        &find("account/Workload")["props"]["manifest"]["spec"]["template"]["spec"]["containers"][0];
-    // The pod runs this program, which finds the process by its ID.
-    assert_eq!(container["args"], json!(["--serve"]));
+        &find("account")["props"]["manifest"]["spec"]["template"]["spec"]["containers"][0];
+    // The pod runs this program, which finds the handler by its ID.
+    assert!(container["args"].is_null() && container["command"].is_null());
     let env = container["env"].as_array().unwrap();
-    for (name, value) in [
-        ("SPELTER_FUNCTION", "account/Workload"),
-        ("SPELTER_STAGE", "test"),
-    ] {
+    for (name, value) in [("SPELTER_FUNCTION", "account"), ("SPELTER_STAGE", "test")] {
         assert!(
             env.iter()
                 .any(|var| var["name"] == name && var["value"] == value),
             "{env:?}"
         );
     }
+    // The name and port are stated once, in the declaration, and the
+    // caller's wiring reads them from there.
     assert_eq!(container["ports"][0]["containerPort"], 8081);
     assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/health");
     assert!(container.to_string().contains("secretKeyRef"));
-    let caller = find("proxy/Workload");
+    let service = &find("account/Service")["props"]["manifest"];
+    assert_eq!(service["spec"]["ports"][0]["port"], 8081);
+    let caller = find("proxy");
     assert!(!caller.to_string().contains("secretKeyRef"));
     assert_eq!(caller["given"]["account"]["wiring"], "account:8081");
-
-    // The Rust process owns the command, port and binding type. Replacing
-    // any one of them would disconnect the contract from the running pod.
-    for mode in ["command", "port", "bindings"] {
-        let invalid = Stack::new("web").program(move |cx| async move {
-            let ns = Namespace::stage(&cx)?;
-            ns.random_secret("database", &["writer"])?;
-            let app = Image::from("example/app:1").deployment::<Account>();
-            ns.deploy(match mode {
-                "command" => app.command(["other"]),
-                "port" => app.port(1234),
-                "bindings" => app.bindings::<Proxy>(),
-                _ => unreachable!(),
-            })?;
-            Ok(())
-        });
-        let error = invalid.document(&options).await.err().unwrap();
-        assert!(error.to_string().contains("account"), "{mode}: {error}");
-    }
 
     let proxy = Proxy {
         account: Service::connect("account:8081".into(), &()).await?,
     };
-    assert_eq!(proxy.account.clone().address(), "account:8081");
-    assert!(
-        Service::<Account>::connect("elsewhere:8081".into(), &())
-            .await
-            .is_err()
-    );
-    assert!(
-        Service::<Account>::connect("account:8082".into(), &())
-            .await
-            .is_err()
-    );
+    let account = proxy.account.clone();
+    assert_eq!(account.address(), "account:8081");
+    assert_eq!((account.host(), account.port()), ("account", 8081));
+    for wired in ["account", ":8081", "account:port"] {
+        let connected = Service::<AccountService>::connect(wired.into(), &()).await;
+        assert!(connected.is_err(), "{wired}");
+    }
     Ok(())
 }
 
@@ -617,13 +567,13 @@ async fn key_rules_apply_to_raw_manifests_and_borrowed_sources() {
             let app = Stack::new("web").program(move |cx| {
                 let key = key.clone();
                 async move {
-                    let pod = Deployment::new("api", "api");
+                    let pod = Deployment::new("api").image("api");
                     let pod = if secret {
                         pod.secret_key("TOKEN", "shared", &key)
                     } else {
                         pod.config_key("PORT", "shared", &key)
                     };
-                    Namespace::existing(&cx, "demo").deploy(pod)?;
+                    Namespace::existing(&cx, "demo").add(pod)?;
                     Ok(())
                 }
             });
@@ -651,16 +601,17 @@ async fn key_rules_apply_to_raw_manifests_and_borrowed_sources() {
 async fn only_an_explicit_replica_count_is_declared() -> Result<()> {
     async fn replicas(configure: fn(Deployment) -> Deployment) -> Result<Value> {
         let app = Stack::new("web").program(move |cx| async move {
-            Namespace::existing(&cx, "demo").deploy(configure(Deployment::new("api", "api")))?;
+            let api = configure(Deployment::new("api").image("api"));
+            Namespace::existing(&cx, "demo").add(api)?;
             Ok(())
         });
         let doc = app.document(&Options::stage("dev")).await?;
-        let props = doc.resource("api/Workload").unwrap().inputs.props.write();
+        let props = doc.resource("api").unwrap().inputs.props.write();
         Ok(props["manifest"]["spec"]["replicas"].clone())
     }
     assert_eq!(replicas(|d| d).await?, Value::Null);
     assert_eq!(replicas(|d| d.replicas(3)).await?, 3);
-    // A default from Process::configure gives way to a stage's choice.
+    // A count in the declaration gives way to a stage's choice.
     assert_eq!(replicas(|d| d.replicas(3).autoscaled()).await?, Value::Null);
     let error = replicas(|d| d.autoscaled().replicas(3)).await.unwrap_err();
     assert!(error.to_string().contains("autoscaled"), "{error}");
@@ -672,20 +623,14 @@ async fn declaration_order_does_not_change_the_document() -> Result<()> {
     fn app(consumers_first: bool) -> spelter::App {
         Stack::new("blog").program(move |cx| async move {
             let ns = Namespace::stage(&cx)?;
-            let reference = format!("example/api@sha256:{}", "0123456789abcdef".repeat(4));
-            let consumer = || {
-                Deployment::new("api", reference.clone())
-                    .bindings::<spelter::Connected<Api>>()
-                    .port(8080)
-            };
             if consumers_first {
-                ns.deploy(consumer())?;
+                ns.add(ApiServer)?;
             }
             ns.random_secret("database", &["reader", "writer"])?;
             ns.config_map("settings", [("message", "hi")])?;
-            ns.deploy(Deployment::service::<Store>("postgres:18"))?;
+            ns.add(StoreServer)?;
             if !consumers_first {
-                ns.deploy(consumer())?;
+                ns.add(ApiServer)?;
             }
             Ok(())
         })
@@ -706,13 +651,13 @@ async fn declaration_order_does_not_change_the_document() -> Result<()> {
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["id"] == "api/Workload")
+        .find(|r| r["id"] == "api")
         .unwrap();
     assert!(api["props"]["manifest"]["spec"]["template"]["metadata"]["annotations"]
         ["spelter.run/config"]
         .is_string());
     let graph = app(true).graph(&Options::stage("dev")).await?;
-    let explain = graph.explain("api/Workload", &[])?;
+    let explain = graph.explain("api", &[])?;
     for (id, field) in [
         ("settings", "message"),
         ("database", "password"),
@@ -734,8 +679,9 @@ async fn a_namespace_kept_past_the_program_still_completes_its_workloads() -> Re
     let app = Stack::new("blog").program(|cx| async move {
         let ns = Namespace::stage(&cx)?;
         ns.config_map("settings", [("message", "hi")])?;
-        ns.deploy(
-            Deployment::new("api", "api")
+        ns.add(
+            Deployment::new("api")
+                .image("api")
                 .config_key("MESSAGE", "settings", "message")
                 .port(8080),
         )?;
@@ -749,7 +695,7 @@ async fn a_namespace_kept_past_the_program_still_completes_its_workloads() -> Re
         Ok(())
     });
     let doc = app.document(&Options::stage("dev")).await?;
-    assert!(doc.resource("api/Workload").is_some());
+    assert!(doc.resource("api").is_some());
     Ok(())
 }
 
@@ -757,7 +703,11 @@ async fn a_namespace_kept_past_the_program_still_completes_its_workloads() -> Re
 async fn work_left_for_the_end_of_the_program_reports_its_own_error() {
     let app = Stack::new("blog").program(|cx| async move {
         let ns = Namespace::stage(&cx)?;
-        ns.deploy(Deployment::new("api", "api").config_key("MESSAGE", "setings", "message"))?;
+        ns.add(
+            Deployment::new("api")
+                .image("api")
+                .config_key("MESSAGE", "setings", "message"),
+        )?;
         ns.config_map("settings", [("message", "hi")])?;
         ns.rotate_secret("session", 1)?;
         Ok(())
@@ -784,7 +734,7 @@ async fn an_undeclared_config_map_must_be_declared_or_borrowed_explicitly() -> R
     async fn error<B: Bindings<spelter_kubernetes::Pod> + 'static>(borrow: bool) -> Option<String> {
         let app = Stack::new("blog").program(move |cx| async move {
             let ns = Namespace::stage(&cx)?;
-            ns.deploy(Deployment::new("api", "api").bindings::<B>())?;
+            ns.add(Deployment::new("api").run(idle::<B>))?;
             ns.config_map("settings", [("message", "hi")])?;
             if borrow {
                 ns.existing_config_map("shared-settings")?;
@@ -808,4 +758,84 @@ async fn an_undeclared_config_map_must_be_declared_or_borrowed_explicitly() -> R
     );
     assert_eq!(error::<Shared>(true).await, None);
     Ok(())
+}
+
+#[tokio::test]
+async fn an_http_handler_is_served_on_8080_and_asked_at_ready() -> Result<()> {
+    async fn routes(_: ()) -> Result<axum::Router> {
+        Ok(axum::Router::new())
+    }
+    let app = Stack::new("web").program(|cx| async move {
+        let web = Namespace::stage(&cx)?.add(Deployment::new("web").serve(routes))?;
+        Ok(spelter::outputs! { service: web.name(), port: web.port() })
+    });
+    let doc = app.document(&Options::stage("dev")).await?.write();
+    assert_eq!(doc["outputs"], json!({"service":"web","port":8080}));
+    let resources = doc["resources"].as_array().unwrap();
+    let find = |name| resources.iter().find(|r| r["id"] == name).unwrap();
+    let container = &find("web")["props"]["manifest"]["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["ports"][0]["containerPort"], 8080);
+    assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/ready");
+    let service = &find("web/Service")["props"]["manifest"];
+    assert_eq!(service["spec"]["ports"][0]["port"], 8080);
+    assert!(resources.iter().any(|r| r["id"] == "web/Account"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_programs_workloads_wait_for_a_job_that_runs_first() -> Result<()> {
+    let app = Stack::new("web").program(|cx| async move {
+        let ns = Namespace::stage(&cx)?;
+        ns.add(Deployment::new("web").run(idle::<()>))?;
+        ns.add(CronJob::new("nightly", "0 3 * * *").run(idle::<()>))?;
+        ns.add(Job::new("report").run(idle::<()>))?;
+        // Added after what waits for it: the order does not matter.
+        ns.add(Job::new("migrate").run(idle::<()>).runs_first())?;
+        ns.add(StoreServer)?;
+        Ok(())
+    });
+    let graph = app.graph(&Options::stage("dev")).await?;
+    let waits = |id: &str| {
+        graph
+            .edges
+            .iter()
+            .any(|e| e.from == id && e.to == "migrate")
+    };
+    assert!(waits("web") && waits("nightly") && waits("report"));
+    // A database from an image is what the migration needs, not a waiter.
+    assert!(!waits("store") && !waits("migrate"));
+    Ok(())
+}
+
+spelter::declare! {
+    Worker: Deployment = Deployment::new("worker").image("worker");
+}
+
+#[allow(dead_code)]
+#[derive(Bindings)]
+struct Caller {
+    worker: Service<Worker>,
+}
+
+#[tokio::test]
+async fn a_workload_is_added_to_a_namespace_and_a_caller_needs_its_port() {
+    async fn report(app: spelter::App) -> String {
+        let result = app.document(&Options::stage("dev")).await;
+        result.unwrap_err().to_string()
+    }
+    let alone = Stack::new("web").program(|cx| async move {
+        cx.add(Deployment::new("web").image("web"));
+        Ok(())
+    });
+    let error = report(alone).await;
+    assert!(error.contains("ns.add"), "{error}");
+
+    let caller = Stack::new("web").program(|cx| async move {
+        let ns = Namespace::stage(&cx)?;
+        ns.add(Worker)?;
+        ns.add(Deployment::new("caller").run(idle::<Caller>))?;
+        Ok(())
+    });
+    let error = report(caller).await;
+    assert!(error.contains("worker has no Service"), "{error}");
 }

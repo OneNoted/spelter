@@ -5,10 +5,13 @@
 //! disposable kind cluster. The starter keeps the handler, dependencies
 //! and deployment in one Rust file.
 //!
-//! - Implement [`Server`] on an HTTP service or [`Process`] on a worker.
-//! - Derive `spelter::Bindings` to wire each workload. Bind [`Service`]
-//!   for another server's address, [`config_key!`] for a ConfigMap field
-//!   or [`secret_key!`] for an existing Secret key.
+//! - A workload is a [`Deployment`], [`Job`] or [`CronJob`] built from a
+//!   handler, a plain `async fn` of what it is given, or from an image.
+//!   Add it to a [`Namespace`] with `ns.add(...)`.
+//! - Derive `spelter::Bindings` on what a handler is given. Bind
+//!   [`Service<T>`](Service) for a declared Deployment's address,
+//!   [`config_key!`] for a ConfigMap field or [`secret_key!`] for an
+//!   existing Secret key.
 //! - Choose a context with `Kubernetes::context` or `SPELTER_KUBE_CONTEXT`.
 //!   The built-in declarations support offline graph inspection.
 //!
@@ -22,9 +25,11 @@
 #![cfg_attr(spelter_function, allow(dead_code))]
 
 mod bindings;
-pub use bindings::{Access, Endpoint, Pod, SecretKey, Service, connect};
-mod process;
-pub use process::{Process, Server, shutdown};
+#[doc(hidden)]
+pub use bindings::service_grant;
+pub use bindings::{Access, Endpoint, Pod, SecretKey, Serves, Service, connect};
+mod runtime;
+pub use runtime::shutdown;
 
 mod cluster;
 pub use cluster::Kubernetes;
@@ -33,7 +38,7 @@ pub use manifest::{Manifest, Object, ObjectAttrs, ObjectProps};
 mod namespace;
 pub use namespace::Namespace;
 mod workload;
-pub use workload::{CronJob, Deployed, Deployment, Image, Job, Workload};
+pub use workload::{CronJob, Deployed, Deployment, Image, Job, NoHandler, Workload};
 mod bundle;
 pub use bundle::{Bundle, Chart};
 mod image;

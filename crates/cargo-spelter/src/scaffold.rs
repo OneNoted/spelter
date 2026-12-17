@@ -226,7 +226,6 @@ debug = 0
 axum = "0.8"
 spelter = {{ path = {dependency} }}
 spelter-kubernetes = {{ path = {kube} }}
-tokio = {{ version = "1", features = ["net"] }}
 "#
     );
     fs::write(out.join("Cargo.toml"), manifest)?;

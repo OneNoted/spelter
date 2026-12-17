@@ -206,8 +206,10 @@ pub struct ObjectAttrs {
 }
 
 /// A resource that is one Kubernetes object, with the provider of
-/// [`Object`]: an object, and a workload once it has its manifest.
-pub(crate) trait ObjectKind:
+/// [`Object`]: an object, and a workload once it has its manifest. Not
+/// nameable outside this crate, so only its own types have it.
+#[doc(hidden)]
+pub trait ObjectKind:
     Resource<Props = ObjectProps, Attrs = ObjectAttrs, Provider = Kubernetes>
 {
 }

@@ -17,10 +17,11 @@ async fn publish_an_immutable_manifest_and_confirm_the_digest() -> Result<()> {
         .program(move |cx| {
             let repo = repo.clone();
             async move {
-                RustImage::new("links")
+                RustImage::new()
+                    .binary("links")
                     .package("links")
                     .repository(repo)
-                    .build(&cx)?;
+                    .deliver(&cx)?;
                 Ok(())
             }
         });

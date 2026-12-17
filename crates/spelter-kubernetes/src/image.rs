@@ -13,16 +13,16 @@ use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 #[cfg(not(spelter_function))]
 use spelter::{
-    Apply, Delete, Forecast, Found, Identity, Observe, Output, Phase, Planning, Provider,
-    RemovalPolicy, ResourceExt, ResultExt,
+    Apply, Delete, Forecast, Found, Identity, Observe, Phase, Planning, Provider, RemovalPolicy,
+    ResourceExt, ResultExt,
 };
-use spelter::{Artifact, Error, Result, Scope, bail};
+use spelter::{Artifact, Error, Handle, Output, Result, Scope, bail};
 #[cfg(not(spelter_function))]
 use tokio::process::Command;
 
+use crate::Kubernetes;
 #[cfg(not(spelter_function))]
 use crate::sha;
-use crate::{Image, Kubernetes};
 
 #[cfg(not(spelter_function))]
 fn entry<W: Write>(
@@ -206,11 +206,14 @@ fn pack(
     })
 }
 
-/// A Rust executable in the application package. Compiles for Linux musl,
-/// packages only the executable, and delivers through kind or an OCI registry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How this program is built into the image its workloads run in. Compiles
+/// for Linux musl, packages only the executable, and delivers it through
+/// kind or an OCI registry. Every handler runs in one by default; give a
+/// workload another with `.build(...)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RustImage {
-    binary: String,
+    /// None is the binary that is running: this program.
+    binary: Option<String>,
     package: Option<String>,
     repository: Option<String>,
     release: bool,
@@ -296,6 +299,70 @@ fn choose_architecture(
     }
 }
 
+/// The image a workload's pod runs: a reference, and for this program's
+/// build, the build and its delivery, which the workload waits for.
+#[derive(Clone)]
+pub(crate) struct Container {
+    reference: String,
+    // The local build result is public data. A separate delivery dependency
+    // orders the workload after publication without a callback on a resource.
+    build: Option<(Output<Built>, Output<String>)>,
+}
+
+impl From<String> for Container {
+    fn from(reference: String) -> Self {
+        Container {
+            reference,
+            build: None,
+        }
+    }
+}
+
+impl Container {
+    /// The reference written into the pod template until the build pins it.
+    pub(crate) fn reference(&self) -> &str {
+        &self.reference
+    }
+
+    /// What the workload waits for before it starts: the image's delivery.
+    pub(crate) fn delivered(&self) -> Option<Output<String>> {
+        self.build.as_ref().map(|(_, delivered)| delivered.clone())
+    }
+
+    /// Pin the build's digest in the manifest. A Job's name changes with
+    /// its template, and so with the digest.
+    pub(crate) fn pin(
+        self,
+        name: String,
+        manifest: crate::Manifest,
+    ) -> Result<spelter::Input<crate::Manifest>> {
+        use serde_json::json;
+        let Some((built, _)) = self.build else {
+            return Ok(manifest.into());
+        };
+        let built = built.map(|built| built.reference);
+        let cron = manifest.kind() == "CronJob";
+        let job = (manifest.kind() == "Job").then(|| {
+            let template = manifest.as_json()["spec"]["template"].clone();
+            built.try_map(move |reference| {
+                let mut template = template.clone();
+                template["spec"]["containers"][0]["image"] = json!(reference);
+                crate::workload::job_name(&name, &template)
+            })
+        });
+        let mut path = vec!["spec"];
+        if cron {
+            path.extend(["jobTemplate", "spec"]);
+        }
+        path.extend(["template", "spec", "containers", "0", "image"]);
+        let input = spelter::Input::from(manifest).with_output(&path, &built)?;
+        match job {
+            Some(job) => input.with_output(&["metadata", "name"], &job),
+            None => Ok(input),
+        }
+    }
+}
+
 /// What a build of this program produced, as planning records it.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Built {
@@ -304,6 +371,10 @@ pub(crate) struct Built {
     architecture: String,
     certificates: Option<String>,
 }
+
+/// What a build without the runtime flags looks like, and why it happens.
+#[cfg(not(spelter_function))]
+const UNFLAGGED: &str = "If the program has no C dependencies of its own, `--cfg spelter_function` may not reach the compiler, and then the image would carry the deployer, which does. cargo takes compiler flags from one place only: if you set `target.<triple>.rustflags` for the image's target, add the flag there";
 
 /// Read the ELF header of the built executable, without running it: the
 /// image has no C library, so it must be static and for the nodes' CPU.
@@ -341,28 +412,22 @@ fn inspect_binary(bytes: &[u8], architecture: &str) -> Result<()> {
     // The build sets the runtime flags. If they did not reach the compiler,
     // the pod would carry the deployer, its client and its credentials code.
     if memchr::memmem::find(bytes, spelter::DEPLOYER.as_bytes()).is_some() {
-        bail!(
-            "the Rust executable was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only: if you set `target.<triple>.rustflags` for the image's target, add the flag there",
-            spelter::RUNTIME_FLAGS.join(" ")
-        );
+        bail!("the Rust executable was built with the deployer inside it. {UNFLAGGED}");
     }
     Ok(())
 }
 
 impl RustImage {
-    pub fn new(binary: impl Into<String>) -> Self {
-        Self {
-            binary: binary.into(),
-            package: None,
-            repository: None,
-            release: false,
-            architecture: None,
-            features: vec![],
-            defaults: true,
-            linker: None,
-            c_compiler: None,
-            ca_certificates: None,
-        }
+    /// This program: the running binary, in the package that has it.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Another binary of this workspace. Its `main` must declare the same
+    /// workloads, under the same IDs, as the program that deploys them.
+    pub fn binary(mut self, name: impl Into<String>) -> Self {
+        self.binary = Some(name.into());
+        self
     }
 
     pub fn package(mut self, name: impl Into<String>) -> Self {
@@ -385,8 +450,10 @@ impl RustImage {
         self.architecture = Some(arch.into());
         self
     }
-    /// Select a linker for the Linux target. For pure Rust musl
-    /// binaries, `"rust-lld"` uses the linker bundled with Rust.
+    /// Select a linker for the Linux target. By default the build uses
+    /// `rust-lld`, the linker bundled with Rust, which links a pure Rust
+    /// program for musl without a C toolchain, unless
+    /// `CARGO_TARGET_<TRIPLE>_LINKER` chooses one.
     pub fn linker(mut self, linker: impl Into<String>) -> Self {
         self.linker = Some(linker.into());
         self
@@ -412,42 +479,68 @@ impl RustImage {
         self
     }
 
-    /// Declare one shared image build. Graph inspection is toolchain-free.
-    /// Planning compiles the executable and pins the resulting OCI digest.
-    /// A development session always selects local delivery. Inside a pod
-    /// the program is that build, and this declares nothing.
+    /// Declare only this image's build and delivery, for a registry that
+    /// workloads elsewhere pull from. A workload declares its own.
+    #[track_caller]
+    pub fn deliver(self, cx: &Scope) -> Result<Handle<Delivery>> {
+        let id = self.id()?;
+        self.declare(cx)?;
+        Ok(cx.reference::<Delivery>(&id))
+    }
+
+    /// The binary, named.
+    fn named(mut self) -> Result<Self> {
+        if self.binary.is_none() {
+            let running = std::env::current_exe().ok();
+            let stem = running.as_ref().and_then(|path| path.file_stem());
+            let stem = stem.map(|stem| stem.to_string_lossy().into_owned());
+            self.binary =
+                Some(stem.ok_or_else(|| {
+                    Error::msg("could not determine the name of the running binary")
+                })?);
+        }
+        Ok(self)
+    }
+
+    fn id(&self) -> Result<String> {
+        let image = self.clone().named()?;
+        Ok(format!("{}-image", image.binary.unwrap_or_default()))
+    }
+
+    /// A pod's program builds nothing: it is that build.
     #[cfg(spelter_function)]
-    pub fn build(self, cx: &Scope) -> Result<Image> {
+    pub(crate) fn declare(self, cx: &Scope) -> Result<Container> {
         let _ = cx;
-        Ok(Image::from(self.binary))
+        Ok(Container::from(String::new()))
     }
 
     /// Declare one shared image build. Graph inspection is toolchain-free.
     /// Planning compiles the executable and pins the resulting OCI digest.
-    /// A development session always selects local delivery. Inside a pod
-    /// the program is that build, and this declares nothing.
+    /// A development session always selects local delivery.
     #[cfg(not(spelter_function))]
     #[track_caller]
-    pub fn build(self, cx: &Scope) -> Result<Image> {
-        if let Some(requested) = &self.architecture {
+    pub(crate) fn declare(self, cx: &Scope) -> Result<Container> {
+        let this = self.named()?;
+        let binary = this.binary.clone().unwrap_or_default();
+        if let Some(requested) = &this.architecture {
             choose_architecture(Some(requested), &[], std::env::consts::ARCH)?;
         }
-        let chosen = self.architecture.is_some();
-        let extra = self.ca_certificates.is_some();
+        let chosen = this.architecture.is_some();
+        let extra = this.ca_certificates.is_some();
         let registry = if matches!(cx.phase(), Phase::Dev) {
             None
         } else {
-            self.repository
+            this.repository
                 .clone()
                 .or_else(|| std::env::var("SPELTER_KUBE_REPOSITORY").ok())
         };
         let local = registry.is_none();
         let repo = registry
-            .unwrap_or_else(|| format!("localhost/spelter/{}", self.binary.to_ascii_lowercase()));
+            .unwrap_or_else(|| format!("localhost/spelter/{}", binary.to_ascii_lowercase()));
         validate_repo(&repo)?;
-        let id = format!("{}-image", self.binary);
+        let id = format!("{binary}-image");
         let built = Output::shared(ImageBuild {
-            image: self,
+            image: this,
             repository: repo.clone(),
             local,
         });
@@ -473,7 +566,7 @@ impl RustImage {
                 .retain()
                 .protect_if(cx.removal_policy() == RemovalPolicy::Protect),
         );
-        Ok(Image {
+        Ok(Container {
             reference: repo,
             build: Some((built, delivered.reference.clone())),
         })
@@ -497,7 +590,7 @@ impl RustImage {
                 "--quiet",
                 "--locked",
                 "--bin",
-                &self.binary,
+                self.binary.as_deref().unwrap_or_default(),
                 "--target",
                 target,
                 "--message-format=json-render-diagnostics",
@@ -513,7 +606,7 @@ impl RustImage {
         }
         let package = match &self.package {
             Some(name) => name.clone(),
-            None => workspace.package_for_binary(&self.binary)?,
+            None => workspace.package_for_binary(self.binary.as_deref().unwrap_or_default())?,
         };
         cargo.args(["--package", &package]);
         if self.release {
@@ -529,9 +622,15 @@ impl RustImage {
         for feature in &self.features {
             cargo.args(["--features", feature]);
         }
-        if let Some(linker) = &self.linker {
-            let key = target.to_ascii_uppercase().replace('-', "_");
-            cargo.env(format!("CARGO_TARGET_{key}_LINKER"), linker);
+        let variable = format!(
+            "CARGO_TARGET_{}_LINKER",
+            target.to_ascii_uppercase().replace('-', "_")
+        );
+        if let Some(linker) = linker(
+            self.linker.as_deref(),
+            std::env::var_os(&variable).is_some(),
+        ) {
+            cargo.env(variable, linker);
         }
         if let Some(compiler) = &self.c_compiler {
             cargo.env(format!("CC_{}", target.replace('-', "_")), compiler);
@@ -545,18 +644,22 @@ impl RustImage {
         if !output.status.success() {
             if let Some(missing) = missing? {
                 bail!(
-                    "building {} for {target} needs a C toolchain for that target, and {missing}. Install one, such as a musl cross gcc, and select it with RustImage::c_compiler and RustImage::linker. A program without C dependencies can use .linker(\"rust-lld\")",
-                    self.binary
+                    "building {} for {target} needs a C toolchain for that target, and {missing}. Install one, such as a musl cross gcc, and select it with RustImage::c_compiler and RustImage::linker. {UNFLAGGED}",
+                    self.binary.as_deref().unwrap_or_default()
                 );
             }
-            bail!("building {} for {target} failed", self.binary);
+            bail!(
+                "building {} for {target} failed",
+                self.binary.as_deref().unwrap_or_default()
+            );
         }
         let path = output
             .stdout
             .split(|byte| *byte == b'\n')
             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
             .filter(|message| {
-                message["reason"] == "compiler-artifact" && message["target"]["name"] == self.binary
+                message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == self.binary.as_deref().unwrap_or_default()
             })
             .find_map(|message| message["executable"].as_str().map(PathBuf::from))
             .ok_or_else(|| Error::invalid("cargo did not report a Rust executable"))?;
@@ -599,9 +702,20 @@ impl RustImage {
     }
 }
 
+/// The linker to give cargo for the musl target: the chosen one, otherwise
+/// the one bundled with Rust, unless the environment already chose one.
 #[cfg(not(spelter_function))]
+fn linker(chosen: Option<&str>, in_environment: bool) -> Option<&str> {
+    match chosen {
+        Some(linker) => Some(linker),
+        None if in_environment => None,
+        None => Some("rust-lld"),
+    }
+}
+
 /// Copy the build's output to this process's stderr and return the first
 /// sign of a missing C compiler or linker for the target.
+#[cfg(not(spelter_function))]
 async fn relay(stderr: tokio::process::ChildStderr) -> Result<Option<String>> {
     use tokio::io::AsyncBufReadExt;
     let mut lines = tokio::io::BufReader::new(stderr).lines();
@@ -1009,6 +1123,49 @@ mod tests {
         assert_ne!(trusted.digest, plain.digest);
         let bundle = String::from_utf8(find(&layer(&trusted), CA_BUNDLE).2).unwrap();
         assert!(bundle.ends_with(private));
+    }
+
+    /// A static x86-64 executable with one loadable segment, and `extra`.
+    fn executable(extra: &[u8]) -> Vec<u8> {
+        let mut elf = vec![0; 64 + 56];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[16] = 2; // an executable
+        elf[18] = 62; // x86-64
+        elf[24] = 0x40; // its entry point
+        elf[32] = 64; // program headers right after this header
+        elf[54] = 56;
+        elf[56] = 1;
+        elf[64] = 1; // a loadable segment
+        elf.extend_from_slice(extra);
+        elf
+    }
+
+    #[test]
+    fn a_pod_binary_must_be_static_for_the_nodes_and_carry_no_deployer() {
+        inspect_binary(&executable(b"handlers"), "amd64").unwrap();
+        let error = inspect_binary(&executable(b"handlers"), "arm64").unwrap_err();
+        assert!(error.to_string().contains("does not target"), "{error}");
+        let mut dynamic = executable(b"");
+        dynamic[64] = 3; // an interpreter
+        let error = inspect_binary(&dynamic, "amd64").unwrap_err();
+        assert!(error.to_string().contains("statically linked"), "{error}");
+        let deployer = executable(spelter::DEPLOYER.as_bytes());
+        let error = inspect_binary(&deployer, "amd64").unwrap_err().to_string();
+        assert!(
+            error.contains("deployer inside it") && error.contains("spelter_function"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_bundled_linker_is_the_default_unless_one_was_chosen() {
+        assert_eq!(linker(None, false), Some("rust-lld"));
+        assert_eq!(linker(None, true), None);
+        assert_eq!(linker(Some("cc"), true), Some("cc"));
+        assert_eq!(
+            linker(Some("x86_64-linux-musl-gcc"), false),
+            Some("x86_64-linux-musl-gcc")
+        );
     }
 
     #[test]

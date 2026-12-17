@@ -1,16 +1,61 @@
 use redis::{IntoConnectionInfo, RedisConnectionInfo, aio::MultiplexedConnection};
 use spelter::{Bindings, Connected, Connector, Result};
-use spelter_kubernetes::{Endpoint, SecretKey, generated_key, service};
+use spelter_kubernetes::{Deployment, Endpoint, SecretKey, Service, generated_key};
 
-service!(pub CacheService, "cache", 6379);
-service!(pub EventService, "events", 6379);
 generated_key!(pub CacheUser, "cache-auth", "cache");
 generated_key!(pub Publisher, "events-publisher", "publish");
 generated_key!(pub Consumer, "events-consumer", "consume");
 
-pub type Cache = Connected<Redis<CacheService, CacheUser>>;
-pub type ClickSender = Connected<Redis<EventService, Publisher>>;
-pub type ClickConsumer = Connected<Redis<EventService, Consumer>>;
+const IMAGE: &str = "docker.io/library/redis:7@sha256:b6b6e3dc0c0952737748e55d5d885272840c7e42ba41ab1d5489f693419882f5";
+
+/// Redis in pod storage. It reads its configuration from stdin, so secret
+/// values never occur in the declaration or process arguments, and each
+/// client authenticates as its key.
+fn redis(id: &str) -> Deployment {
+    Deployment::new(id)
+        .image(IMAGE)
+        .port(6379)
+        .recreate()
+        .run_as(999)
+        .writable_root()
+}
+
+spelter::declare! {
+    /// Short links the redirect service has looked up.
+    pub CacheServer: Deployment = redis("cache")
+        .secret::<CacheUser>("CACHE_PASSWORD")
+        .command([
+            "sh",
+            "-eu",
+            "-c",
+            r#"exec redis-server - <<EOF
+dir /tmp
+save ""
+user default off
+user cache on >$CACHE_PASSWORD ~link:* +get +setex
+EOF"#,
+        ]);
+    /// The stream of clicks, from the redirect service to analytics.
+    pub EventStream: Deployment = redis("events")
+        .secret::<Publisher>("PUBLISH_PASSWORD")
+        .secret::<Consumer>("CONSUME_PASSWORD")
+        .command([
+            "sh",
+            "-eu",
+            "-c",
+            r#"exec redis-server - <<EOF
+dir /tmp
+save ""
+user default off
+user publish on >$PUBLISH_PASSWORD ~clicks +xadd
+user consume on >$CONSUME_PASSWORD ~clicks +xgroup|create +xreadgroup +xack +xdel +multi +exec
+EOF"#,
+        ]);
+}
+
+pub type Cache = Connected<Redis<Service<CacheServer>, CacheUser>>;
+pub type ClickSender = Connected<Redis<Service<EventStream>, Publisher>>;
+pub type ClickConsumer = Connected<Redis<Service<EventStream>, Consumer>>;
 
 #[derive(Bindings)]
 pub struct Redis<S, K> {
@@ -35,53 +80,4 @@ impl<S: Endpoint, K: SecretKey> Connector for Redis<S, K> {
             .get_multiplexed_async_connection()
             .await?)
     }
-}
-
-pub fn deploy(ns: &spelter_kubernetes::Namespace) -> Result<()> {
-    use spelter_kubernetes::Deployment;
-
-    const IMAGE: &str = "docker.io/library/redis:7@sha256:b6b6e3dc0c0952737748e55d5d885272840c7e42ba41ab1d5489f693419882f5";
-
-    fn server<S: Endpoint>() -> Deployment {
-        Deployment::service::<S>(IMAGE)
-            .recreate()
-            .run_as(999)
-            .writable_root()
-    }
-
-    // Redis reads config from stdin. Secret values never occur in the
-    // declaration or process arguments. Each client authenticates as its key.
-    ns.deploy(
-        server::<CacheService>()
-            .secret::<CacheUser>("CACHE_PASSWORD")
-            .command([
-                "sh",
-                "-eu",
-                "-c",
-                r#"exec redis-server - <<EOF
-dir /tmp
-save ""
-user default off
-user cache on >$CACHE_PASSWORD ~link:* +get +setex
-EOF"#,
-            ]),
-    )?;
-    ns.deploy(
-        server::<EventService>()
-            .secret::<Publisher>("PUBLISH_PASSWORD")
-            .secret::<Consumer>("CONSUME_PASSWORD")
-            .command([
-                "sh",
-                "-eu",
-                "-c",
-                r#"exec redis-server - <<EOF
-dir /tmp
-save ""
-user default off
-user publish on >$PUBLISH_PASSWORD ~clicks +xadd
-user consume on >$CONSUME_PASSWORD ~clicks +xgroup|create +xreadgroup +xack +xdel +multi +exec
-EOF"#,
-            ]),
-    )?;
-    Ok(())
 }

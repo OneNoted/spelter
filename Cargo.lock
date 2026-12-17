@@ -3954,6 +3954,7 @@ dependencies = [
 name = "spelter-kubernetes"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "flate2",
  "getrandom 0.4.4",
  "k8s-openapi",
@@ -3968,6 +3969,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tower",
  "webpki-root-certs",
  "wiremock",
 ]

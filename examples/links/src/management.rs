@@ -10,15 +10,20 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{Bindings, Result};
-use spelter_kubernetes::{Server, generated_key};
+use spelter_kubernetes::{Deployment, generated_key};
 use subtle::ConstantTimeEq;
 
 use crate::{
     database::{Database, Writer},
-    listen, unavailable,
+    unavailable,
 };
 
 generated_key!(EditorToken, "editor", "token");
+
+spelter::declare! {
+    /// Creates links and reports their clicks, for whoever holds the token.
+    pub ManagementService: Deployment<Management> = Deployment::new("management").serve(serve);
+}
 
 #[derive(Bindings)]
 pub struct Management {
@@ -26,27 +31,19 @@ pub struct Management {
     token: EditorToken,
 }
 
-impl Server for Management {
-    const SERVICE: &'static str = "management";
-    const PORT: u16 = 8080;
-    const READINESS: Option<&'static str> = Some(crate::READY);
+async fn serve(management: Management) -> Result<Router> {
+    Ok(Router::new()
+        .route("/ready", get(ready))
+        .route("/links", post(create))
+        .route("/links/{slug}", get(lookup))
+        .with_state(Arc::new(management)))
+}
 
-    async fn serve(self) -> Result<()> {
-        let router = Router::new()
-            .route(
-                crate::READY,
-                get(|State(state): State<Arc<Management>>| async move {
-                    if state.database.is_closed() {
-                        StatusCode::SERVICE_UNAVAILABLE
-                    } else {
-                        StatusCode::OK
-                    }
-                }),
-            )
-            .route("/links", post(create))
-            .route("/links/{slug}", get(lookup))
-            .with_state(Arc::new(self));
-        listen(Self::PORT, router).await
+async fn ready(State(management): State<Arc<Management>>) -> StatusCode {
+    if management.database.is_closed() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
     }
 }
 

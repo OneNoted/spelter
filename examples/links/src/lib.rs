@@ -1,13 +1,20 @@
-//! The dependency list on each application type is used twice. Spelter
-//! supplies its Kubernetes wiring, and the same type connects at startup.
-use axum::{Router, http::StatusCode};
-use spelter::Result;
+//! Links, a URL shortener on Kubernetes. A gateway routes to two HTTP
+//! services. Each click goes through a Redis stream to an analytics worker,
+//! and a nightly job expires old clicks.
+//!
+//! Each workload is declared beside its handler, and what a handler is
+//! given is a struct of bindings: Spelter grants each field when it
+//! deploys and connects it in the pod.
+use axum::http::StatusCode;
+use spelter::{Outputs, Result, Scope, outputs};
+use spelter_kubernetes::Namespace;
 
-pub use analytics::Analytics;
-pub use database::{Cleanup, Migration};
-pub use gateway::Gateway;
-pub use management::Management;
-pub use redirect::Redirect;
+pub use analytics::AnalyticsWorker;
+pub use database::{Cleanup, Migrate, Postgres};
+pub use gateway::GatewayService;
+pub use management::ManagementService;
+pub use redirect::RedirectService;
+pub use storage::{CacheServer, EventStream};
 
 mod analytics;
 mod database;
@@ -16,33 +23,21 @@ mod management;
 mod redirect;
 mod storage;
 
-const READY: &str = "/ready";
-
-/// The database and caches use disposable pod storage. For durable stages
-/// supply managed services and existing Secret keys.
-pub async fn stack(cx: spelter::Scope) -> Result<spelter::Outputs> {
-    use spelter_kubernetes::{Namespace, RustImage};
-
-    let image = RustImage::new("links").linker("rust-lld").build(&cx)?;
+/// A namespace per stage and everything that runs in it. The database and
+/// caches use disposable pod storage. For durable stages supply managed
+/// services and existing Secret keys.
+pub async fn stack(cx: Scope) -> Result<Outputs> {
     let ns = Namespace::stage(&cx)?;
-    database::deploy(&ns)?;
-    storage::deploy(&ns)?;
-
-    let migration = ns.deploy(image.job::<Migration>())?;
-    ns.deploy(image.deployment::<Management>().after(&migration))?;
-    ns.deploy(image.deployment::<Redirect>().after(&migration))?;
-    ns.deploy(image.deployment::<Analytics>().after(&migration))?;
-    ns.deploy(image.cron_job::<Cleanup>("0 3 * * *").after(&migration))?;
-    let gateway = ns.deploy(image.deployment::<Gateway>())?;
-    Ok(spelter::outputs! { namespace: ns.name(), service: gateway.name(), port: gateway.port() })
-}
-
-async fn listen(port: u16, routes: Router) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-    axum::serve(listener, routes)
-        .with_graceful_shutdown(spelter_kubernetes::shutdown())
-        .await?;
-    Ok(())
+    ns.add(Postgres)?;
+    ns.add(CacheServer)?;
+    ns.add(EventStream)?;
+    ns.add(Migrate)?;
+    ns.add(RedirectService)?;
+    ns.add(ManagementService)?;
+    ns.add(AnalyticsWorker)?;
+    ns.add(Cleanup)?;
+    let gateway = ns.add(GatewayService)?;
+    Ok(outputs! { namespace: ns.name(), service: gateway.name(), port: gateway.port() })
 }
 
 fn unavailable<E>(_: E) -> StatusCode {

@@ -11,6 +11,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Object names and configuration digests are the same in the running pod.
 sha2 = "0.11"
+# A pod serves an HTTP handler's routes, drains on SIGTERM and answers its
+# readiness probe.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["net"] }
 
 # What only a deploy needs. The image build sets `--cfg spelter_function`,
 # and then the pod's binary has no Kubernetes client, no image packing and
@@ -31,6 +35,7 @@ webpki-root-certs = "1"
 
 [dev-dependencies]
 kubernetes-fixture = { path = "fixture" }
+tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"
 
 [lints.rust]

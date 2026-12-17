@@ -269,10 +269,10 @@ def links(env, root, binary):
     assert not any(n["unpinned"] for n in graph["nodes"].values())
     assert all(n["sources"] for n in graph["nodes"].values())
     explained = read("explain", "management/Service", "--field", "name", "--plan", plan)
-    assert "gateway/Workload" in explained["affected"]
+    assert "gateway" in explained["affected"]
     grants = read("permissions", plan)
     def mounted(workload):
-        access = grants["resources"][workload + "/Workload"]["access"]["additional"]
+        access = grants["resources"][workload]["access"]["additional"]
         return {var["valueFrom"]["secretKeyRef"]["name"] for var in access["containers"][0].get("env", [])
                 if "secretKeyRef" in var["valueFrom"]}
 
@@ -284,17 +284,17 @@ def links(env, root, binary):
     check = ["--expect", digest, "--policy", policy, "--proof"]
     verified = read("verify", plan, *check)
     assert verified["proof"] and verified["policy_verdict"]["authorized"]
-    del grants["resources"]["management/Workload"]["access"]["bindings"]["token"]
-    del grants["resources"]["analytics/Workload"]["access"]["additional"]["containers"]
+    del grants["resources"]["management"]["access"]["bindings"]["token"]
+    del grants["resources"]["analytics"]["access"]["additional"]["containers"]
     denied = root / "deny.json"
     denied.write_text(json.dumps(grants))
     refused = subprocess.run([*args, "apply", plan, "--expect", digest, "--policy", denied, "--json"],
                              check=False, cwd=APP, env=env, text=True, capture_output=True)
-    assert refused.returncode and "management/Workload" in refused.stderr
+    assert refused.returncode and "management" in refused.stderr
     verdict = json.loads(refused.stdout)["policy_verdict"]
     assert not verdict["authorized"] and verdict["resources"] == {
-        "management/Workload": [{"reason": "binding", "field": "token"}],
-        "analytics/Workload": [{"reason": "provider_access"}],
+        "management": [{"reason": "binding", "field": "token"}],
+        "analytics": [{"reason": "provider_access"}],
     }
     assert not output(env, "kubectl", "get", "namespace", NAMESPACE, "--ignore-not-found", "-o", "name")
 
@@ -341,17 +341,17 @@ def links(env, root, binary):
         run(dict(env, SPELTER_URL=url, SPELTER_KUBE_NAMESPACE=NAMESPACE, SPELTER_TEST_RECOVERY="1"),
             sys.executable, ROOT / "scripts/test_links.py")
 
-    logs = read("logs", "--resource", "management/Workload,redirect/Workload",
-                "--resource", "migrate/Workload", "--since", "1h")
-    assert {line["id"] for line in logs} == {"management/Workload", "redirect/Workload", "migrate/Workload"}
+    logs = read("logs", "--resource", "management,redirect",
+                "--resource", "migrate", "--since", "1h")
+    assert {line["id"] for line in logs} == {"management", "redirect", "migrate"}
     assert all("/" in line["source"] for line in logs)
     assert any(line["message"] == "link created" for line in logs)
     assert any(line["message"] == "migration committed" for line in logs)
-    latest = read("logs", "-r", "redirect/Workload", "--limit", "1")
-    assert len(latest) == 1 and latest[0]["id"] == "redirect/Workload"
-    followed = run(env, *args, "logs", "--tail", "-r", "analytics/Workload", "--since", "1h",
+    latest = read("logs", "-r", "redirect", "--limit", "1")
+    assert len(latest) == 1 and latest[0]["id"] == "redirect"
+    followed = run(env, *args, "logs", "--tail", "-r", "analytics", "--since", "1h",
                    "--limit", "1", "--json", cwd=APP, timeout=30, stdout=subprocess.PIPE)
-    assert json.loads(followed.stdout)["id"] == "analytics/Workload"
+    assert json.loads(followed.stdout)["id"] == "analytics"
     print("Verified log selection, controller ownership, history and bounded tail on Links.", flush=True)
 
     # Check evidence against the actual test keys without printing their contents.
@@ -396,9 +396,9 @@ def starter(env, root):
         return json.loads(output(env, "cargo", "spelter", "--stage", STAGE, *command, "--json", cwd=app))
 
     graph = read("graph")
-    assert set(graph["nodes"]) == {"Namespace", "hello-web-image", "page", "web/Account",
-                                   "web/Workload", "web/Service"}
-    assert "web/Workload" in read("explain", "page")["affected"]
+    assert set(graph["nodes"]) == {"Namespace", "hello-web-image", "page", "web",
+                                   "web/Account", "web/Service"}
+    assert "web" in read("explain", "page")["affected"]
     entry = root / "start.plan"
     planned = read("plan", "--out", entry)
     namespace = next(c["target"].split("/")[-1] for c in planned["changes"] if c["id"] == "Namespace")
@@ -412,8 +412,9 @@ def starter(env, root):
     check("Hello from hello-web!")
     original = source.read_text()
     source.write_text(original.replace("Hello from hello-web!", "Updated greeting"))
+    # The program is in the image too, so the edit also rebuilds it.
     changes = {c["id"] for c in read("plan")["changes"] if c["action"] != "noop"}
-    assert changes == {"web/Workload", "page"}, changes
+    assert changes == {"web", "page", "hello-web-image"}, changes
 
     # First change only the ConfigMap. The running process reads the greeting
     # once at startup, so the endpoint should keep serving the old value.
@@ -449,7 +450,8 @@ def starter(env, root):
     assert output(env, "kubectl", "-n", namespace, "get", "configmap", "page",
                   "-o", "jsonpath={.data.greeting}") == "Updated greeting"
     check("Hello from hello-web!")
-    assert {c["id"] for c in read("plan")["changes"] if c["action"] != "noop"} == {"web/Workload"}
+    remaining = {c["id"] for c in read("plan")["changes"] if c["action"] != "noop"}
+    assert remaining == {"web", "hello-web-image"}, remaining
     print("A partial approval updated the selected ConfigMap and left the running service alone.", flush=True)
 
     run(env, "cargo", "spelter", "deploy", "--stage", STAGE, "--yes", cwd=app)

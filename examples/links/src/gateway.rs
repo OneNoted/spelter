@@ -10,14 +10,19 @@ use axum::{
 };
 use reqwest::Client;
 use spelter::{Bindings, Result};
-use spelter_kubernetes::{Server, Service};
+use spelter_kubernetes::{Deployment, Service};
 
-use crate::{listen, management::Management, redirect::Redirect, unavailable};
+use crate::{management::ManagementService, redirect::RedirectService, unavailable};
+
+spelter::declare! {
+    /// The one route in: it forwards to the services behind it.
+    pub GatewayService: Deployment<Gateway> = Deployment::new("gateway").serve(serve);
+}
 
 #[derive(Bindings)]
 pub struct Gateway {
-    redirects: Service<Redirect>,
-    management: Service<Management>,
+    redirects: Service<RedirectService>,
+    management: Service<ManagementService>,
 }
 
 struct Routes {
@@ -25,36 +30,29 @@ struct Routes {
     services: Gateway,
 }
 
-impl Server for Gateway {
-    const SERVICE: &'static str = "gateway";
-    const PORT: u16 = 8080;
-    const READINESS: Option<&'static str> = Some(crate::READY);
-
-    async fn serve(self) -> Result<()> {
-        let routes = Routes {
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(5))
-                .no_proxy()
-                .build()?,
-            services: self,
-        };
-        let router = Router::new()
-            .route(crate::READY, get(ready))
-            .route("/links", post(forward))
-            .route("/links/{slug}", get(forward))
-            .route("/{slug}", get(forward))
-            .layer(DefaultBodyLimit::max(8192))
-            .with_state(Arc::new(routes));
-        listen(Self::PORT, router).await
-    }
+async fn serve(services: Gateway) -> Result<Router> {
+    let routes = Routes {
+        client: Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()?,
+        services,
+    };
+    Ok(Router::new()
+        .route("/ready", get(ready))
+        .route("/links", post(forward))
+        .route("/links/{slug}", get(forward))
+        .route("/{slug}", get(forward))
+        .layer(DefaultBodyLimit::max(8192))
+        .with_state(Arc::new(routes)))
 }
 
 async fn ready(State(routes): State<Arc<Routes>>) -> StatusCode {
     let check = |address: &str| {
         routes
             .client
-            .get(format!("http://{address}{}", crate::READY))
+            .get(format!("http://{address}/ready"))
             .timeout(Duration::from_millis(800))
             .send()
     };

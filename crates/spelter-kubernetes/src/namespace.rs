@@ -5,7 +5,7 @@ use std::{
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use spelter::{Given, Handle, Input, Output, Resource, ResourceExt, Result, Scope, bail};
+use spelter::{Handle, Output, Resource, ResourceExt, Result, Scope, bail};
 
 use crate::{Manifest, Object, RandomSecret};
 
@@ -20,6 +20,8 @@ pub(crate) struct Catalog {
     pub borrowed_configs: BTreeSet<String>,
     /// The requested rotation of generated Secrets, by name.
     pub rotations: BTreeMap<String, u32>,
+    /// Jobs that the program's other workloads wait for.
+    pub first: Vec<Handle<Object>>,
 }
 
 impl Catalog {
@@ -157,7 +159,7 @@ impl Namespace {
     /// Use Object::new directly for cluster-wide resources.
     #[track_caller]
     pub fn apply(&self, id: &str, object: impl Serialize) -> Result<Handle<Object>> {
-        self.add(&self.cx, id, serde_json::to_value(object)?, vec![])
+        self.object(&self.cx, id, serde_json::to_value(object)?, vec![])
     }
 
     #[track_caller]
@@ -194,16 +196,20 @@ impl Namespace {
         Ok(handle)
     }
 
+    /// Declare an object in this namespace, on `cx`.
     #[track_caller]
-    pub(crate) fn add(
+    pub(crate) fn object(
         &self,
         cx: &Scope,
         id: &str,
         object: Value,
-        deps: Vec<Output<String>>,
+        mut deps: Vec<Output<String>>,
     ) -> Result<Handle<Object>> {
         let manifest = self.manifest(id, object)?;
-        self.bound(cx, id, manifest.into(), deps, Given::default())
+        if let Some(parent) = &self.parent {
+            deps.push(parent.name.clone());
+        }
+        Ok(cx.add(Object::new(id, manifest).after(deps)))
     }
 
     pub(crate) fn manifest(&self, id: &str, mut object: Value) -> Result<Manifest> {
@@ -219,23 +225,6 @@ impl Namespace {
         }
         object["metadata"]["namespace"] = json!(self.name);
         Manifest::new(object)
-    }
-
-    #[track_caller]
-    pub(crate) fn bound(
-        &self,
-        cx: &Scope,
-        id: &str,
-        manifest: Input<Manifest>,
-        mut deps: Vec<Output<String>>,
-        bindings: Given,
-    ) -> Result<Handle<Object>> {
-        if let Some(parent) = &self.parent {
-            deps.push(parent.name.clone());
-        }
-        let mut declaration = Object::new(id, manifest).after(deps);
-        declaration.declaration_mut().bind(bindings);
-        Ok(cx.add(declaration))
     }
 }
 

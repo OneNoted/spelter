@@ -156,9 +156,10 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
                     let namespace = Namespace::dedicated(&cx, name)?;
                     let settings = namespace.config_map("settings", [("revision", rev)])?;
                     let migration =
-                        namespace.deploy(Job::new("migrate", ALPINE).command(["echo", rev]))?;
-                    let web = namespace.deploy(
-                        Deployment::new("web", ALPINE)
+                        namespace.add(Job::new("migrate").image(ALPINE).command(["echo", rev]))?;
+                    let web = namespace.add(
+                        Deployment::new("web")
+                            .image(ALPINE)
                             .after(&migration)
                             .port(8080)
                             .replicas(2)
@@ -168,8 +169,9 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
                             .command(["sh", "-c", "while :; do nc -l -p 8080 </dev/null; done"]),
                     )?;
                     namespace.ingress("public", "test", "web.example.org", &web)?;
-                    namespace.deploy(
-                        CronJob::new("housekeeping", ALPINE, "0 1 * * *")
+                    namespace.add(
+                        CronJob::new("housekeeping", "0 1 * * *")
+                            .image(ALPINE)
                             .read_config_map("settings")
                             .after(&settings)
                             .command(["echo", "done"]),
@@ -219,10 +221,7 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
     );
     let next = app("two");
     let plan = next.plan(&options).await?;
-    assert_eq!(
-        plan.change("migrate/Workload").unwrap().action,
-        Action::Replace
-    );
+    assert_eq!(plan.change("migrate").unwrap().action, Action::Replace);
     next.deploy(&options).await?;
     assert_eq!(
         kubectl(&["-n", &ns, "get", "jobs", "-o", "name"])
@@ -348,9 +347,8 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
         .program(move |cx| {
             let name = name.clone();
             async move {
-                let image = fixture(&cx)?;
                 let namespace = Namespace::dedicated(&cx, name)?;
-                namespace.deploy(image.job::<kubernetes_fixture::Hello>())?;
+                namespace.add(kubernetes_fixture::Hello)?;
                 Ok(())
             }
         });
@@ -536,8 +534,9 @@ async fn a_failed_rollout_can_be_corrected_in_place() -> Result<()> {
                     } else {
                         "trap 'exit 0' TERM; while :; do sleep 0.1; done"
                     };
-                    ns.deploy(
-                        spelter_kubernetes::Deployment::new("api", "docker.io/library/alpine:3.23")
+                    ns.add(
+                        spelter_kubernetes::Deployment::new("api")
+                            .image("docker.io/library/alpine:3.23")
                             .progress_deadline_seconds(8)
                             .command(["sh", "-c", command]),
                     )?;
@@ -596,7 +595,7 @@ async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -
             async move {
                 let namespace = Namespace::dedicated(&cx, name)?;
                 let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
-                namespace.deploy(Deployment::new("web", image).replicas(0))?;
+                namespace.add(Deployment::new("web").image(image).replicas(0))?;
                 Ok(())
             }
         });
@@ -659,8 +658,9 @@ async fn access_added_by_other_managers_is_visible_even_outside_declared_fields(
                 let namespace = Namespace::dedicated(&cx, name)?;
                 namespace.config_map("theme", [("color", "blue")])?;
                 let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
-                namespace.deploy(
-                    Deployment::new("web", image)
+                namespace.add(
+                    Deployment::new("web")
+                        .image(image)
                         .read_config_map("theme")
                         .port(8080)
                         .replicas(0),
@@ -715,12 +715,7 @@ async fn access_added_by_other_managers_is_visible_even_outside_declared_fields(
     let next = app.plan(&options).await;
     let stale = app.apply_saved(&review, review.digest(), false).await;
     app.destroy(&options).await?;
-    for id in [
-        "web/RoleBinding",
-        "web/Account",
-        "web/Workload",
-        "web/Service",
-    ] {
+    for id in ["web/RoleBinding", "web/Account", "web", "web/Service"] {
         assert_eq!(
             drift.resources.get(id),
             Some(&Drift::Changed),
@@ -761,7 +756,8 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
                 let name = name.clone();
                 async move {
                     let ns = Namespace::dedicated(&cx, name)?;
-                    let mut api = Deployment::new("api", ALPINE)
+                    let mut api = Deployment::new("api")
+                        .image(ALPINE)
                         .cpu_millis(10)
                         .command(["sh", "-c", IDLE]);
                     if autoscaled {
@@ -770,7 +766,7 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
                     if let Some(count) = replicas {
                         api = api.replicas(count);
                     }
-                    ns.deploy(api)?;
+                    ns.add(api)?;
                     Ok(())
                 }
             })
@@ -848,10 +844,6 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
     Ok(())
 }
 
-fn fixture(cx: &spelter::Scope) -> Result<spelter_kubernetes::Image> {
-    kubernetes_fixture::image().build(cx)
-}
-
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_typed_worker_is_ready_only_once_its_bindings_connect() -> Result<()> {
@@ -867,13 +859,12 @@ async fn a_typed_worker_is_ready_only_once_its_bindings_connect() -> Result<()> 
             .program(move |cx| {
                 let name = name.clone();
                 async move {
-                    let image = fixture(&cx)?;
                     let ns = Namespace::dedicated(&cx, name)?;
                     if broken {
                         ns.existing_service("queue", 6379)?;
-                        ns.deploy(image.deployment::<Consumer>())?;
+                        ns.add(Consumer)?;
                     } else {
-                        ns.deploy(image.deployment::<Idle>())?;
+                        ns.add(Idle)?;
                     }
                     Ok(())
                 }
@@ -925,8 +916,9 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
             let name = name.clone();
             async move {
                 let ns = Namespace::dedicated(&cx, name)?;
-                ns.deploy(
-                    Deployment::new("worker", ALPINE)
+                ns.add(
+                    Deployment::new("worker")
+                        .image(ALPINE)
                         .progress_deadline_seconds(30)
                         .command([
                             "sh",
@@ -1223,8 +1215,9 @@ async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes()
                 let name = name.clone();
                 async move {
                     let ns = Namespace::dedicated(&cx, name)?;
-                    ns.deploy(
-                        Deployment::new("web", ALPINE)
+                    ns.add(
+                        Deployment::new("web")
+                            .image(ALPINE)
                             .config_key("GREETING", "page", "greeting")
                             .command(["sh", "-c", IDLE]),
                     )?;
@@ -1255,7 +1248,7 @@ async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes()
     let plan = next.plan(&options).await?;
     assert_eq!(plan.change("page").unwrap().action, Action::Update);
     assert_eq!(
-        plan.change("web/Workload").unwrap().action,
+        plan.change("web").unwrap().action,
         Action::Update,
         "{}",
         plan.render(false)
@@ -1300,8 +1293,9 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
                 let name = name.clone();
                 async move {
                     let ns = Namespace::existing(&cx, name);
-                    ns.deploy(
-                        Deployment::new("web", ALPINE)
+                    ns.add(
+                        Deployment::new("web")
+                            .image(ALPINE)
                             .secret_key("TOKEN", "api-token", "token")
                             .secret::<Session>("SESSION")
                             .command(["sh", "-c", IDLE]),
@@ -1356,7 +1350,7 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
     assert_eq!(first.drift(&options).await?.exit_code(), 2);
     let plan = first.plan(&options).await?;
     assert_eq!(
-        plan.change("web/Workload").unwrap().action,
+        plan.change("web").unwrap().action,
         Action::Update,
         "{}",
         plan.render(false)
@@ -1371,7 +1365,7 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
     let rotated = app(Some(1));
     let plan = rotated.plan(&options).await?;
     assert_eq!(plan.change("session").unwrap().action, Action::Replace);
-    assert_eq!(plan.change("web/Workload").unwrap().action, Action::Update);
+    assert_eq!(plan.change("web").unwrap().action, Action::Update);
     rotated.deploy(&options).await?;
     settle();
     assert_ne!(env("SESSION"), session);
@@ -1386,7 +1380,7 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
 const SERVE: &str =
     "trap 'exit 0' TERM; while :; do nc -l -p 8080 </dev/null >/dev/null & wait $!; done";
 
-/// The web workload as deploy() declared it before Spelter labelled its
+/// The web workload as a namespace declared it before Spelter labelled its
 /// pods, under the same IDs: two rolling pods and a Service that selects
 /// them by name alone.
 fn unlabelled_web(ns: &str, state: &MemoryState) -> spelter::App {
@@ -1397,11 +1391,11 @@ fn unlabelled_web(ns: &str, state: &MemoryState) -> spelter::App {
         .program(move |cx| {
             let name = name.clone();
             async move {
-                let web = Namespace::existing(&cx.scope("web"), name);
+                let below = Namespace::existing(&cx.scope("web"), name.clone());
                 let labels = json!({"app.kubernetes.io/name":"web"});
-                web.apply("Account", json!({"apiVersion":"v1","kind":"ServiceAccount",
+                below.apply("Account", json!({"apiVersion":"v1","kind":"ServiceAccount",
                     "metadata":{"name":"web"},"automountServiceAccountToken":false}))?;
-                let workload = web.apply("Workload", json!({
+                let workload = Namespace::existing(&cx, name).apply("web", json!({
                     "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},
                     "spec":{"replicas":2,"strategy":{"type":"RollingUpdate"},"minReadySeconds":3,
                         "progressDeadlineSeconds":120,"selector":{"matchLabels":labels},
@@ -1414,7 +1408,7 @@ fn unlabelled_web(ns: &str, state: &MemoryState) -> spelter::App {
                 }))?;
                 let mut service = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"web"},
                     "spec":{"selector":labels,"ports":[{"name":"app","port":8080,"targetPort":"app"}]}});
-                service["metadata"]["namespace"] = json!(web.name());
+                service["metadata"]["namespace"] = json!(below.name());
                 cx.scope("web").add(
                     spelter_kubernetes::Object::new("Service", spelter_kubernetes::Manifest::new(service)?)
                         .after([workload.name.clone()]),
@@ -1424,7 +1418,7 @@ fn unlabelled_web(ns: &str, state: &MemoryState) -> spelter::App {
         })
 }
 
-/// The same workload as deploy() declares it now, adjusted by `change`.
+/// The same workload as a namespace adds it now, adjusted by `change`.
 fn labelled_web(
     ns: &str,
     state: &MemoryState,
@@ -1437,11 +1431,12 @@ fn labelled_web(
         .program(move |cx| {
             let name = name.clone();
             async move {
-                let web = spelter_kubernetes::Deployment::new("web", ALPINE)
+                let web = spelter_kubernetes::Deployment::new("web")
+                    .image(ALPINE)
                     .port(8080)
                     .writable_root()
                     .command(["sh", "-c", SERVE]);
-                Namespace::existing(&cx, name).deploy(change(web))?;
+                Namespace::existing(&cx, name).add(change(web))?;
                 Ok(())
             }
         })
@@ -1555,7 +1550,7 @@ async fn spelter_labels_keep_foreign_pods_out_and_upgrade_without_downtime() -> 
     let new = labelled_web(&ns, &state, |web| web.replicas(2));
     let plan = new.plan(&options).await?;
     assert_eq!(
-        plan.change("web/Workload").unwrap().action,
+        plan.change("web").unwrap().action,
         Action::Replace,
         "{}",
         plan.render(false)
@@ -1700,9 +1695,9 @@ fn web_behind_its_service(ns: &str, state: &MemoryState, workload: bool) -> spel
                                     "readinessProbe":{"tcpSocket":{"port":"app"},"periodSeconds":2}}]}}}
                     });
                     deployment["metadata"]["namespace"] = json!(web.name());
-                    cx.scope("web").add(
+                    cx.add(
                         spelter_kubernetes::Object::new(
-                            "Workload",
+                            "web",
                             spelter_kubernetes::Manifest::new(deployment)?,
                         )
                         .after([service.name.clone()]),
@@ -1891,11 +1886,15 @@ async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
         .program(move |cx| {
             let (name, roots) = (name.clone(), roots.clone());
             async move {
-                let image = kubernetes_fixture::image()
-                    .ca_certificates(roots)
-                    .build(&cx)?;
                 let ns = Namespace::dedicated(&cx, name)?;
-                ns.deploy(image.job::<kubernetes_fixture::Probe>())?;
+                // The fixture's own program declares this job without the
+                // extra root, which the pod does not need to find it.
+                let image = kubernetes_fixture::image().ca_certificates(roots);
+                ns.add(
+                    spelter_kubernetes::Job::new("probe")
+                        .run(kubernetes_fixture::probe)
+                        .build(image),
+                )?;
                 Ok(())
             }
         });
@@ -2128,7 +2127,7 @@ async fn admission_substitution(
                 let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
                 let namespace = Namespace::existing(&cx, name);
                 namespace.config_map("page", [("title", "expected")])?;
-                namespace.deploy(Deployment::new("web", image).replicas(0))?;
+                namespace.add(Deployment::new("web").image(image).replicas(0))?;
                 Ok(())
             }
         });

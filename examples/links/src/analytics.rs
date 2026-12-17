@@ -2,12 +2,18 @@ use std::time::Duration;
 
 use redis::streams::StreamReadReply;
 use spelter::{Bindings, Result, bail};
-use spelter_kubernetes::Process;
+use spelter_kubernetes::Deployment;
 
 use crate::{
     database::{Counter, Database},
     storage::ClickConsumer,
 };
+
+spelter::declare! {
+    /// Counts clicks into the database, as one consumer of the stream.
+    pub AnalyticsWorker: Deployment<Analytics> =
+        Deployment::new("analytics").run(count).recreate();
+}
 
 #[derive(Bindings)]
 pub struct Analytics {
@@ -15,15 +21,10 @@ pub struct Analytics {
     events: ClickConsumer,
 }
 
-impl Process for Analytics {
-    const NAME: &'static str = "analytics";
-
-    fn configure(deployment: spelter_kubernetes::Deployment) -> spelter_kubernetes::Deployment {
-        deployment.recreate()
-    }
-
-    async fn run(self) -> Result<()> {
-        tokio::select! { result = self.consume() => result, () = spelter_kubernetes::shutdown() => Ok(()) }
+async fn count(analytics: Analytics) -> Result<()> {
+    tokio::select! {
+        result = analytics.consume() => result,
+        () = spelter_kubernetes::shutdown() => Ok(()),
     }
 }
 

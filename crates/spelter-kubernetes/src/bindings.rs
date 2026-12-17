@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use spelter::{Bindings, Data, Error, Host, Result};
+use spelter::{Bindings, Data, Declare, Error, Host, Result};
 
 /// The Kubernetes binding host. Application crates can implement
 /// `Bindings<Pod>` for their own typed clients.
@@ -53,49 +53,51 @@ pub async fn connect<B: Bindings<Pod>>() -> Result<B> {
     spelter::connect::<Pod, B>(wired, &()).await
 }
 
-/// Coordinates of a typed Service. Reuse these when declaring the workload.
+/// A client's address of a Service: a Deployment this stack declares, or
+/// one another owner manages, declared with [`service!`](crate::service).
 pub trait Endpoint: Bindings<Pod> {
-    const NAME: &'static str;
-    const PORT: u16;
+    /// `host:port` within the workload's namespace.
     fn address(&self) -> &str;
-
-    #[doc(hidden)]
-    fn grant_service() -> spelter::Grant<Pod, String> {
-        let address = format!("{}:{}", Self::NAME, Self::PORT);
-        spelter::Grant::new("Kubernetes.Service", address).allow(Access::Service {
-            name: Self::NAME.into(),
-            port: Self::PORT,
-        })
-    }
-
-    #[doc(hidden)]
-    fn check_address(address: &str) -> Result<()> {
-        if address != format!("{}:{}", Self::NAME, Self::PORT) {
-            spelter::bail!("unexpected service address for {}", Self::NAME);
-        }
-        Ok(())
-    }
 }
 
-/// A typed client address for a Rust [Server](crate::Server). Binding it
-/// creates a dependency on the Service, without granting the caller access
-/// to the server's own bindings.
+#[doc(hidden)]
+pub fn service_grant(name: &str, port: u16) -> spelter::Grant<Pod, String> {
+    spelter::Grant::new("Kubernetes.Service", format!("{name}:{port}")).allow(Access::Service {
+        name: name.into(),
+        port,
+    })
+}
+
+/// Something that has a Kubernetes Service: a [`Deployment`](crate::Deployment).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no Kubernetes Service",
+    label = "only a Deployment serves",
+    note = "a caller binds `Service<T>` where `T` declares a `Deployment` with a port; `service!` names one that another owner manages"
+)]
+pub trait Serves: crate::workload::Kind {}
+
+/// The address of a Deployment that `S` declares: its name and port, as
+/// the declaration states them. Binding it orders the caller after the
+/// Service and gives the caller none of the server's own bindings.
 ///
 /// ```compile_fail
-/// use spelter_kubernetes::Service;
+/// use spelter_kubernetes::{Job, Service};
 ///
-/// // A background job has no server endpoint.
-/// struct Cleanup;
+/// spelter::declare! {
+///     pub Cleanup: Job<()> = Job::new("cleanup").run(|_: ()| async { Ok(()) });
+/// }
+///
+/// // A Job has no Service.
 /// fn call(_target: Service<Cleanup>) {}
 /// ```
-pub struct Service<S: crate::Server> {
+pub struct Service<S: Declare<Resource: Serves>> {
     address: String,
     marker: std::marker::PhantomData<fn() -> S>,
 }
 
 // The server itself can own non-cloneable clients. Its address can still
 // be shared by independent callers.
-impl<S: crate::Server> Clone for Service<S> {
+impl<S: Declare<Resource: Serves>> Clone for Service<S> {
     fn clone(&self) -> Self {
         Self {
             address: self.address.clone(),
@@ -104,51 +106,54 @@ impl<S: crate::Server> Clone for Service<S> {
     }
 }
 
-impl<S: crate::Server> std::fmt::Debug for Service<S> {
+impl<S: Declare<Resource: Serves>> std::fmt::Debug for Service<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Service").field(&self.address).finish()
     }
 }
 
-impl<S: crate::Server> Service<S> {
-    pub fn host(&self) -> &'static str {
-        S::SERVICE
-    }
-
+impl<S: Declare<Resource: Serves>> Service<S> {
+    /// `host:port` within the caller's namespace.
     pub fn address(&self) -> &str {
         &self.address
     }
+
+    /// The Service's DNS name within the caller's namespace.
+    pub fn host(&self) -> &str {
+        self.address.rsplit_once(':').map_or("", |(host, _)| host)
+    }
+
+    /// The Service's port.
+    pub fn port(&self) -> u16 {
+        let port = self.address.rsplit_once(':').map(|(_, port)| port);
+        port.and_then(|port| port.parse().ok()).unwrap_or_default()
+    }
 }
 
-impl<S: crate::Server> Endpoint for Service<S> {
-    const NAME: &'static str = S::SERVICE;
-    const PORT: u16 = S::PORT;
+impl<S: Declare<Resource: Serves> + Default + 'static> Endpoint for Service<S> {
     fn address(&self) -> &str {
         &self.address
     }
 }
 
-impl<S: crate::Server> Bindings<Pod> for Service<S> {
-    const CONTRACT: spelter::BindingContract = {
-        use spelter::BindingContract::*;
-        Group(&[
-            Label("Kubernetes.Service"),
-            Label(S::SERVICE),
-            Number(S::PORT as u64),
-        ])
-    };
+impl<S: Declare<Resource: Serves> + Default + 'static> Bindings<Pod> for Service<S> {
     type Wiring = String;
 
-    fn grant(_: &spelter::Scope) -> Result<spelter::Grant<Pod, String>> {
-        Ok(Self::grant_service())
+    fn grant(cx: &spelter::Scope) -> Result<spelter::Grant<Pod, String>> {
+        let server = S::default().declare(cx.info());
+        let (name, port) = crate::workload::Kind::endpoint(&server)?;
+        Ok(service_grant(&name, port))
     }
 
     async fn connect(address: String, _: &()) -> Result<Self> {
-        Self::check_address(&address)?;
-        Ok(Self {
+        let service = Self {
             address,
             marker: std::marker::PhantomData,
-        })
+        };
+        if service.host().is_empty() || service.port() == 0 {
+            spelter::bail!("invalid service address {:?}", service.address);
+        }
+        Ok(service)
     }
 }
 
@@ -161,8 +166,9 @@ pub trait SecretKey: Bindings<Pod> {
     fn expose(&self) -> &str;
 }
 
-/// Define a dependency on a named Service in the workload's namespace.
-/// The generated type also supplies the name and port to the deployment.
+/// Define a dependency on a Service that another owner manages in the
+/// workload's namespace. Borrow it with `Namespace::existing_service`. A
+/// Deployment this stack declares is bound as [`Service<T>`](Service).
 #[macro_export]
 macro_rules! service {
     ($vis:vis $name:ident, $service:literal, $port:literal $(,)?) => {
@@ -172,14 +178,12 @@ macro_rules! service {
         impl $name {
             pub const NAME: &'static str = $service;
             pub const PORT: u16 = $port;
-            /// DNS name within this namespace, validated at connection time.
+            /// DNS name within this namespace.
             pub fn host(&self) -> &'static str { Self::NAME }
             pub fn address(&self) -> &str { &self.0 }
         }
 
         impl $crate::Endpoint for $name {
-            const NAME: &'static str = $service;
-            const PORT: u16 = $port;
             fn address(&self) -> &str { self.address() }
         }
 
@@ -190,10 +194,9 @@ macro_rules! service {
             };
             type Wiring = String;
             fn grant(_: &::spelter::Scope) -> ::spelter::Result<::spelter::Grant<$crate::Pod, String>> {
-                Ok(<Self as $crate::Endpoint>::grant_service())
+                Ok($crate::service_grant(Self::NAME, Self::PORT))
             }
             async fn connect(address: String, _: &()) -> ::spelter::Result<Self> {
-                <Self as $crate::Endpoint>::check_address(&address)?;
                 Ok(Self(address))
             }
         }

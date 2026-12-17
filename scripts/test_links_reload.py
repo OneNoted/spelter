@@ -54,11 +54,13 @@ def contracts(root, env):
             check=False, cwd=root, env=offline, text=True, capture_output=True, timeout=900,
         )
         assert result.returncode and not result.stdout, result.stderr[-2000:]
-        assert "built with the deployer inside it" in result.stderr, result.stderr[-2000:]
+        # Links' deployer compiles C, so that is where such a build stops.
+        # Either way the refusal names the flag and where cargo reads it.
+        assert "`--cfg spelter_function` may not reach the compiler" in result.stderr, result.stderr[-2000:]
     finally:
         shutil.rmtree(config.parent)
     assert not (root / "unused").exists()
-    print("Planning refused a pod binary that still carried the deployer.", flush=True)
+    print("Planning refused an image built without the runtime flag, and said why.", flush=True)
 
 
 def exercise(root):
@@ -99,9 +101,9 @@ def exercise(root):
             wait(lambda: "Keeping the last successful deployment" in log.read_text())
             assert "broken-edit" in log.read_text(), "lost the compiler's diagnostic"
             assert get("/ready") == b""
-            edited = original.replace('.route(crate::READY, get(ready))',
-                                      '.route(crate::READY, get(ready)).route("/revision", get(async || "two"))')
-            edited = edited.replace("let router = Router::new()", 'println!("gateway revision two"); let router = Router::new()')
+            edited = original.replace('.route("/ready", get(ready))',
+                                      '.route("/ready", get(ready)).route("/revision", get(async || "two"))')
+            edited = edited.replace("    Ok(Router::new()", '    println!("gateway revision two");\n    Ok(Router::new()')
             assert edited != original
             handler.write_text(edited)
             wait(lambda: get("/revision") == b"two")

@@ -1,39 +1,33 @@
 use axum::{Router, routing::get};
-use spelter::{Bindings, Result};
-use spelter_kubernetes::{Server, config_key};
+use spelter::prelude::*;
+use spelter_kubernetes::{Deployment, Namespace, config_key};
 
 config_key!(Greeting, "page", "greeting");
 
+/// What the web server is given: one key of a ConfigMap.
 #[derive(Bindings)]
 struct Web {
     greeting: Greeting,
 }
 
-impl Server for Web {
-    const SERVICE: &'static str = "web";
-    const PORT: u16 = 8080;
-
-    async fn serve(self) -> Result<()> {
-        let message = self.greeting.value().to_owned();
-        let routes = Router::new().route("/", get(async move || message));
-        let listener = tokio::net::TcpListener::bind(("0.0.0.0", Self::PORT)).await?;
-        axum::serve(listener, routes)
-            .with_graceful_shutdown(spelter_kubernetes::shutdown())
-            .await?;
-        Ok(())
-    }
+/// The routes. Spelter listens on port 8080, answers the readiness probe
+/// and drains requests when the pod stops.
+async fn serve(web: Web) -> Result<Router> {
+    let greeting = web.greeting.value().to_owned();
+    Ok(Router::new().route("/", get(async move || greeting)))
 }
 
-fn main() -> spelter::App {
-    use spelter_kubernetes::{Namespace, RustImage};
+declare! {
+    Site: Deployment<Web> = Deployment::new("web").serve(serve);
+}
 
-    const APP: &str = env!("CARGO_PKG_NAME");
-    spelter::Stack::new(APP).program(|cx| async move {
+/// The stack, and inside each pod, the code of the workload it is.
+fn main() -> App {
+    Stack::new(env!("CARGO_PKG_NAME")).program(|cx| async move {
         let ns = Namespace::stage(&cx)?;
-        let image = RustImage::new(APP).linker("rust-lld").build(&cx)?;
         let greeting = "Hello from __APP__!";
         ns.config_map("page", [("greeting", greeting)])?;
-        ns.deploy(image.deployment::<Web>())?;
+        ns.add(Site)?;
         Ok(())
     })
 }

@@ -9,14 +9,18 @@ use axum::{
 };
 use redis::AsyncCommands;
 use spelter::{Bindings, Result};
-use spelter_kubernetes::Server;
+use spelter_kubernetes::Deployment;
 
 use crate::{
     database::{Database, Reader},
-    listen,
     storage::{Cache, ClickSender},
     unavailable,
 };
+
+spelter::declare! {
+    /// Follows a short link and queues the click.
+    pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").serve(serve);
+}
 
 #[derive(Bindings)]
 pub struct Redirect {
@@ -25,23 +29,11 @@ pub struct Redirect {
     events: ClickSender,
 }
 
-impl Server for Redirect {
-    const SERVICE: &'static str = "redirect";
-    const PORT: u16 = 8080;
-    const READINESS: Option<&'static str> = Some(crate::READY);
-
-    async fn serve(self) -> Result<()> {
-        listen(Self::PORT, self.router()).await
-    }
-}
-
-impl Redirect {
-    fn router(self) -> Router {
-        Router::new()
-            .route(crate::READY, get(ready))
-            .route("/{slug}", get(redirect))
-            .with_state(Arc::new(self))
-    }
+async fn serve(redirect: Redirect) -> Result<Router> {
+    Ok(Router::new()
+        .route("/ready", get(ready))
+        .route("/{slug}", get(follow))
+        .with_state(Arc::new(redirect)))
 }
 
 async fn ready(State(state): State<Arc<Redirect>>) -> StatusCode {
@@ -52,7 +44,7 @@ async fn ready(State(state): State<Arc<Redirect>>) -> StatusCode {
     }
 }
 
-async fn redirect(
+async fn follow(
     State(directory): State<Arc<Redirect>>,
     Path(slug): Path<String>,
 ) -> Result<Location, StatusCode> {
