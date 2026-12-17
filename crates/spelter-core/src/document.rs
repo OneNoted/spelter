@@ -466,6 +466,7 @@ impl Document {
             ));
         }
         let mut ids = BTreeSet::new();
+        let mut spellings = BTreeMap::new();
         for resource in &self.resources {
             if let Some(reason) = invalid_id(&resource.id) {
                 problems.push(format!("{} {:?}: {reason}", resource.kind, resource.id));
@@ -524,6 +525,16 @@ impl Document {
             }
             if !ids.insert(resource.id.as_str()) {
                 problems.push(format!("{:?} is declared twice", resource.id));
+            } else {
+                let first = spellings
+                    .entry(resource.id.to_ascii_lowercase())
+                    .or_insert(&resource.id);
+                if *first != &resource.id {
+                    problems.push(format!(
+                        "{first:?} and {:?} differ only in case",
+                        resource.id
+                    ));
+                }
             }
         }
         for resource in &self.resources {
@@ -821,6 +832,14 @@ mod tests {
         let mut json = notes();
         edit(&mut json);
         Document::read(&json).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn case_collisions_and_missing_references_are_reported_together() {
+        assert_eq!(
+            refused(|json| json["resources"][0]["id"] = json!("api")),
+            "\"api\" and \"Api\" differ only in case\nApi depends on Notes, which is not declared in this stack"
+        );
     }
 
     #[test]
