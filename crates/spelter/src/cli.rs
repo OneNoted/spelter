@@ -328,6 +328,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 | Command::Graph { .. }
                 | Command::Explain { .. }
                 | Command::Permissions { .. }
+                | Command::Prove { .. }
                 | Command::Verify { file: Some(_), .. }
                 | Command::State {
                     command: StateCommand::Backends
@@ -688,9 +689,30 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             selection,
             file,
             json,
+            lean,
         } => {
             select(&mut options, selection);
-            inspect::permissions(&inspect::load(app, &options, file.as_deref()).await?, json)?
+            let graph = inspect::load(app, &options, file.as_deref()).await?;
+            if lean {
+                let module = graph.permissions().lean_module()?;
+                write_report(|out| out.write_all(module.as_bytes()))?;
+            } else {
+                inspect::permissions(&graph, json)?;
+            }
+        }
+        Command::Prove { file } => {
+            let permissions = app.graph(&options).await?.permissions();
+            let report = permissions.check_theorems(&file)?;
+            write_report(|out| {
+                write!(out, "{report}")?;
+                writeln!(
+                    out,
+                    "Checked {} for {}/{}",
+                    file.display(),
+                    permissions.stack,
+                    permissions.stage
+                )
+            })?;
         }
         Command::Document { closed, out } => {
             let document = if closed {

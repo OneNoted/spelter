@@ -53,6 +53,8 @@ fn main() -> io::Result<()> {
     files.push(proof.join("lean-toolchain"));
     let common = root.join("crates/spelter-engine/proof");
     files.push(common.join("Approval.lean"));
+    files.push(common.join("Grants.lean"));
+    files.push(common.join("Report.lean"));
     files.push(common.join("lean-toolchain"));
     files.sort();
     let mut list = String::from("&[\n");

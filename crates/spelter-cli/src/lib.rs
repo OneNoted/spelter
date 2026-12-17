@@ -249,6 +249,14 @@ pub enum Command {
         file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Emit a Lean module defining the full permission report and grants.
+        #[arg(long, conflicts_with = "json")]
+        lean: bool,
+    },
+    /// Check a trusted Lean policy against the current declaration without deploying.
+    Prove {
+        #[arg(default_value = "spelter.lean")]
+        file: PathBuf,
     },
     /// Print the stack document: what this program declares, as data.
     Document {

@@ -1,4 +1,6 @@
 //! Project public approval records into the shared Lean checker.
+use std::{path::Path, process::Command};
+
 use serde_json::Value;
 use spelter_core::{Error, Result};
 
@@ -35,32 +37,36 @@ pub(super) fn prove(
     }))
 }
 
-/// Run the pinned checker with data only. Never load a proof or import path
-/// supplied in the saved plan, project directory or caller's Lean environment.
-fn run_checker(payload: Value) -> Result<()> {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
-    const CHECKER: &str = include_str!("../../../proof/Approval.lean");
-    const TOOLCHAIN: &str = include_str!("../../../proof/lean-toolchain");
-    let home = tempfile::tempdir()?;
-    std::fs::write(home.path().join("Approval.lean"), CHECKER)?;
+mod policy;
+
+const CHECKER: &str = include_str!("../../../proof/Approval.lean");
+const TOOLCHAIN: &str = include_str!("../../../proof/lean-toolchain");
+
+fn lean(home: &Path) -> Command {
     let mut lean = Command::new("lean");
-    lean.current_dir(home.path()).env_clear();
+    lean.current_dir(home).env_clear();
     for key in ["PATH", "HOME", "ELAN_HOME", "SYSTEMROOT"] {
         if let Some(value) = std::env::var_os(key) {
             lean.env(key, value);
         }
     }
+    lean.env("ELAN_TOOLCHAIN", TOOLCHAIN.trim());
+    lean
+}
+
+/// Run the pinned checker with data only. Never load a proof or import path
+/// supplied in the saved plan, project directory or caller's Lean environment.
+fn run_checker(payload: Value) -> Result<()> {
+    use std::{io::Write, process::Stdio};
+    let home = tempfile::tempdir()?;
+    std::fs::write(home.path().join("Approval.lean"), CHECKER)?;
     let unavailable = || {
         Error::invalid(format!(
             "cannot run the approval checker. Install {} and put lean on PATH",
             TOOLCHAIN.trim()
         ))
     };
-    let mut child = lean
-        .env("ELAN_TOOLCHAIN", TOOLCHAIN.trim())
+    let mut child = lean(home.path())
         .args(["--run", "Approval.lean"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
