@@ -181,7 +181,10 @@ an explicit route through an existing ingress controller.
   immutable Secret when first used. The stack never gets the value.
   Multiple consumers can share one generated key. Use separate names for
   independent credentials. On loss, restore the original or rotate to a
-  new name explicitly. A borrowed key has no Spelter lifecycle.
+  new name explicitly. A borrowed key has no Spelter lifecycle. A write to
+  a Secret that a long-running workload reads rolls the workload on the
+  next deploy. Kubernetes keeps no version of a Secret's data alone, so a
+  write that changes only its labels or annotations rolls it too.
 - Derive `Bindings` on the workload. To turn several fields into one
   ready client, implement `Connector` and use `Connected<T>`. See the
   [database roles](../examples/links/src/database.rs) and
@@ -306,6 +309,20 @@ writes and deletion even if the ownership annotation was copied.
 On a deletion conflict, Spelter checks the UID, owner, and object again.
 It retries only if the change is limited to status and revision metadata.
 
+Kubernetes sets some fields only at creation. Spelter plans a replacement
+for a change to one only where recreating loses nothing: a ClusterIP
+Service's cluster IP, a Deployment's selector, a finished Job's template,
+an immutable ConfigMap's contents and a binding's `roleRef`. Any other such
+change fails the plan with the fields and what to do, and so does every
+change of this kind to a PersistentVolumeClaim, PersistentVolume,
+StatefulSet, Namespace, CRD or custom resource. A rolling Deployment whose
+selector changes keeps serving from its old pods until the new ones are
+ready. Under `recreate()` the old pods stop first.
+
+Errors name the object, field and kind of problem. They never repeat the
+API server's or an admission webhook's message, which can contain the
+submitted values.
+
 Typed Deployments use `minReadySeconds: 3`. Kubernetes records readiness
 with whole-second timestamps. The extra second leaves room for a full
 two-second probe interval.
@@ -314,6 +331,18 @@ Failure to make progress for 120 seconds fails the rollout by default.
 `Kubernetes::timeout` bounds the provider wait, three minutes by default.
 After an error, inspect the pod events and logs, correct the declaration
 and deploy again. Confirmed work remains recorded.
+A deploy returns once the new pods have stayed ready for `minReadySeconds`,
+so a worker that connects and exits 30 seconds later still passes.
+
+### Provider permissions
+
+Besides the objects a stack declares, the provider reads the cluster's
+nodes (`list nodes`, cluster-wide) to build Rust images for their
+architecture, and the metadata of each Secret a long-running workload
+reads (`get secrets`) to roll it when the Secret changes. For Deployments
+it lists ReplicaSets and pods and reads `pods/log` to report a container
+that cannot start, and deletes ReplicaSets and patches `deployments/scale`
+to hand over a Deployment whose selector changes.
 
 ### Workload logs
 
