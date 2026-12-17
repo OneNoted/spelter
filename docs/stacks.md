@@ -244,6 +244,9 @@ small program under `tests/ui` with the error the compiler must give.
 | Printing a secret | `` `spelter::Secret` doesn't implement `std::fmt::Display` `` |
 | Writing a secret out as JSON | ``the trait bound `spelter::Secret: serde::Serialize` is not satisfied`` |
 | Passing a secret to a prop that holds an ordinary value | ``the trait bound `Input<String>: From<Secret>` is not satisfied`` |
+| [Building text from a secret](../crates/spelter/tests/ui/secret_interpolated_into_a_plain_prop.rs) and passing it there | ``the trait bound `Input<String>: From<Output<Secret>>` is not satisfied`` |
+| [Building a Lambda environment variable from a secret](../crates/spelter-aws/tests/ui/secret_in_an_environment_variable.rs) | `` `Output<Secret>` cannot be an environment variable ``, with the note to use `lambda::SecretValue` |
+| [Pointing an S3 capability's request at another bucket](../crates/spelter-aws/tests/ui/capability_addresses_another_bucket.rs) | ``no method named `bucket` found for struct `Get<'a>` `` |
 | A provider reading a secret while it plans or deletes | ``no field `token` on type `&WidgetProps` `` |
 | A forecast reading a generated password | ``no field `password` on type `&PublicIssued` `` |
 | A resource type its provider does not list | `` `Pencil` is not in the list of resource types its provider manages `` |

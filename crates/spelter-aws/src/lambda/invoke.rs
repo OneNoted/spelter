@@ -90,20 +90,51 @@ where
             .map_err(|error| crate::aws::describe(&error))?;
         let body = response.payload().map(Blob::as_ref).unwrap_or_default();
         if let Some(kind) = response.function_error() {
-            let failure = serde_json::from_slice::<Failure>(body).ok();
-            let (error_type, message) = failure
-                .map(|f| (f.error_type, f.error_message))
-                .unwrap_or_default();
-            return Err(Error::msg(format!(
-                "{} failed ({kind}{}): {}",
-                self.arn,
-                error_type.map(|t| format!(", {t}")).unwrap_or_default(),
-                message.as_deref().unwrap_or("Lambda gave no message"),
-            )));
+            return Err(failed(&self.arn, kind, body));
         }
         if response.payload().is_none() {
             return Err(Error::msg("Lambda omitted the invocation response"));
         }
         serde_json::from_slice(body).context("reading the Lambda response")
+    }
+}
+
+/// What a caller is told when the function failed: Lambda's kind of
+/// failure, and the error type and message the function gave.
+fn failed(function: &str, kind: &str, body: &[u8]) -> Error {
+    let Failure {
+        error_type,
+        error_message,
+    } = serde_json::from_slice(body).unwrap_or(Failure {
+        error_type: None,
+        error_message: None,
+    });
+    Error::msg(format!(
+        "{function} failed ({kind}{}): {}",
+        error_type.map(|t| format!(", {t}")).unwrap_or_default(),
+        error_message.as_deref().unwrap_or("Lambda gave no message"),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failed;
+
+    #[test]
+    fn a_function_error_keeps_the_message_the_function_gave() {
+        let body = br#"{"errorType":"&alloc::string::String","errorMessage":"the queue is full"}"#;
+        assert_eq!(
+            failed(
+                "arn:aws:lambda:eu-north-1:1:function:publish",
+                "Unhandled",
+                body
+            )
+            .to_string(),
+            "arn:aws:lambda:eu-north-1:1:function:publish failed (Unhandled, &alloc::string::String): the queue is full"
+        );
+        assert_eq!(
+            failed("publish", "Unhandled", b"not json").to_string(),
+            "publish failed (Unhandled): Lambda gave no message"
+        );
     }
 }

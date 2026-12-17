@@ -94,6 +94,18 @@ pub(crate) enum Later {
 /// A value as a program builds it: JSON with places filled in later.
 pub(crate) type Pending = Tree<Later>;
 
+/// True if a secret, or anything made from one, is somewhere in the value.
+pub(crate) fn holds_secret(pending: &Pending) -> bool {
+    match pending {
+        Tree::Map(map) => map.values().any(holds_secret),
+        Tree::List(values) => values.iter().any(holds_secret),
+        Tree::Leaf(Later::Named(_) | Later::Held(_)) => true,
+        Tree::Leaf(Later::Concat(parts)) => parts.iter().any(holds_secret),
+        Tree::Leaf(Later::Call(_, arguments)) => arguments.iter().any(holds_secret),
+        _ => false,
+    }
+}
+
 fn plain<T: Serialize + ?Sized>(value: &T) -> Pending {
     match serde_json::to_value(value) {
         Ok(json) => Tree::from(json),
@@ -280,16 +292,6 @@ impl<T> Output<T> {
             Tree::Leaf(Later::Ref(reference)) => Some(&reference.path),
             _ => None,
         }
-    }
-}
-
-impl Output<String> {
-    /// Join parts into one string. See [`interpolate!`](crate::interpolate).
-    #[doc(hidden)]
-    pub fn concat(parts: Vec<Input<String>>) -> Output<String> {
-        Output::from_pending(Arc::new(Tree::Leaf(Later::Concat(
-            parts.into_iter().map(|part| part.pending).collect(),
-        ))))
     }
 }
 
@@ -544,29 +546,71 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Secret<T> {
 /// Something [`outputs!`](crate::outputs) and [`interpolate!`](crate::interpolate)
 /// accept: a plain value, an output, a resource handle or a secret.
 pub trait Value {
+    /// What text built from this value is: `String`, or `Secret<String>`
+    /// for a secret. What is made from a secret is a secret.
+    #[doc(hidden)]
+    type Text: Text;
+
     #[doc(hidden)]
     fn to_input(&self) -> Input<Json>;
 }
 
+/// The two kinds of text [`interpolate!`](crate::interpolate) builds.
+#[doc(hidden)]
+pub trait Text {
+    /// Text built from this and something of kind `Other`.
+    type And<Other: Text>: Text;
+}
+
+impl Text for String {
+    type And<Other: Text> = Other;
+}
+
+impl Text for Secret<String> {
+    type And<Other: Text> = Secret<String>;
+}
+
+/// Whether a value of this type is a secret, as [`Value::Text`] says.
+#[doc(hidden)]
+pub trait Kind {
+    type Text: Text;
+}
+
+impl<T: Serialize + ?Sized> Kind for T {
+    type Text = String;
+}
+
+impl<T> Kind for Secret<T> {
+    type Text = Secret<String>;
+}
+
 impl<T: Serialize + ?Sized> Value for T {
+    type Text = String;
+
     fn to_input(&self) -> Input<Json> {
         Input::from_pending(plain(self))
     }
 }
 
-impl<T> Value for Output<T> {
+impl<T: Kind> Value for Output<T> {
+    type Text = T::Text;
+
     fn to_input(&self) -> Input<Json> {
         Input::from_pending((*self.pending).clone())
     }
 }
 
-impl<T> Value for Input<T> {
+impl<T: Kind> Value for Input<T> {
+    type Text = T::Text;
+
     fn to_input(&self) -> Input<Json> {
         Input::from_pending(self.pending.clone())
     }
 }
 
 impl<T: Serialize + Clone> Value for Secret<T> {
+    type Text = Secret<String>;
+
     fn to_input(&self) -> Input<Json> {
         Input::<Secret<T>>::from(self.clone()).erase()
     }
@@ -574,6 +618,10 @@ impl<T: Serialize + Clone> Value for Secret<T> {
 
 /// Build an `Output<String>` from a template and values, where each `{}` is
 /// replaced by the next argument. Arguments may be outputs or plain values.
+///
+/// Text built from a secret is a secret: with a secret among the
+/// arguments, the result is an `Output<Secret<String>>`, which only a
+/// prop or binding that holds a secret accepts.
 ///
 /// ```
 /// use spelter::{interpolate, Output};
@@ -585,36 +633,65 @@ impl<T: Serialize + Clone> Value for Secret<T> {
 #[macro_export]
 macro_rules! interpolate {
     ($template:literal $(, $argument:expr)* $(,)?) => {
-        $crate::__interpolate(
-            $template,
-            ::std::vec![$($crate::Value::to_input(&$argument)),*],
-        )
+        $crate::__Interpolate::new($template)
+            $(.arg(&$argument))*
+            .finish()
     };
 }
 
+/// What [`interpolate!`](crate::interpolate) builds, argument by argument.
+/// `T` is the kind of text so far.
 #[doc(hidden)]
-pub fn __interpolate(template: &str, arguments: Vec<Input<Json>>) -> Output<String> {
-    let pieces: Vec<&str> = template.split("{}").collect();
-    let expected = pieces.len() - 1;
-    let found = arguments.len();
-    if expected != found {
-        return Output::from_pending(Arc::new(Tree::Leaf(Later::Failed(format!(
-            "interpolate!({template:?}) has {expected} placeholder(s) but {found} argument(s)"
-        )))));
-    }
-    let mut parts: Vec<Input<String>> = Vec::with_capacity(pieces.len() + found);
-    let mut arguments = arguments.into_iter();
-    for (index, piece) in pieces.iter().enumerate() {
-        if !piece.is_empty() {
-            parts.push(Input::from(*piece));
-        }
-        if index < expected
-            && let Some(argument) = arguments.next()
-        {
-            parts.push(Input::from_pending(argument.pending));
+pub struct __Interpolate<T> {
+    template: &'static str,
+    arguments: Vec<Input<Json>>,
+    text: PhantomData<fn() -> T>,
+}
+
+impl __Interpolate<String> {
+    pub fn new(template: &'static str) -> Self {
+        __Interpolate {
+            template,
+            arguments: Vec::new(),
+            text: PhantomData,
         }
     }
-    Output::concat(parts)
+}
+
+impl<T: Text> __Interpolate<T> {
+    pub fn arg<V: Value + ?Sized>(mut self, argument: &V) -> __Interpolate<T::And<V::Text>> {
+        self.arguments.push(argument.to_input());
+        __Interpolate {
+            template: self.template,
+            arguments: self.arguments,
+            text: PhantomData,
+        }
+    }
+
+    pub fn finish(self) -> Output<T> {
+        let template = self.template;
+        let pieces: Vec<&str> = template.split("{}").collect();
+        let expected = pieces.len() - 1;
+        let found = self.arguments.len();
+        if expected != found {
+            return Output::from_pending(Arc::new(Tree::Leaf(Later::Failed(format!(
+                "interpolate!({template:?}) has {expected} placeholder(s) but {found} argument(s)"
+            )))));
+        }
+        let mut parts: Vec<Pending> = Vec::with_capacity(pieces.len() + found);
+        let mut arguments = self.arguments.into_iter();
+        for (index, piece) in pieces.iter().enumerate() {
+            if !piece.is_empty() {
+                parts.push(Tree::from(*piece));
+            }
+            if index < expected
+                && let Some(argument) = arguments.next()
+            {
+                parts.push(argument.pending);
+            }
+        }
+        Output::from_pending(Arc::new(Tree::Leaf(Later::Concat(parts))))
+    }
 }
 
 /// The named values a stack program returns, printed after a deploy.

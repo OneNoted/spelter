@@ -163,8 +163,12 @@ on objects and `s3:ListBucket` on the bucket. The latter lets `get` return
 **Upgrading a versioned reader.** Earlier versions granted
 `s3:GetObjectVersion` to every `GetObject` binding. If a handler used
 `read.request(key).version_id(id)`, give it an explicit history field.
-Use `history.get(key, id).await?` for bytes or `history.request(key, id)`
-for the SDK request builder.
+Use `history.get(key, id).await?` for bytes, or `history.request(key, id)`
+to add a range or a condition before `send()`.
+
+A capability's `request` builds a read or a write for its own bucket only.
+It is not the SDK's builder, so it cannot be pointed at another bucket;
+IAM would refuse that, but the code does not compile either.
 
 ```rust
 use spelter::Bindings;

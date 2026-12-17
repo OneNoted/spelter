@@ -177,13 +177,7 @@ bucket_capability! {
 impl<B> GetObject<B> {
     /// The object's bytes, or `None` if there is no such key.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        match self.request(key).send().await {
-            Ok(object) => collect(object.body, &self.bucket, key).await.map(Some),
-            Err(error) if is_missing(&error) => Ok(None),
-            Err(error) => {
-                Err(describe(&error).context(format!("getting s3://{}/{key}", self.bucket)))
-            }
-        }
+        self.request(key).send().await
     }
 
     /// The object as UTF-8 text, or `None` if there is no such key.
@@ -196,11 +190,55 @@ impl<B> GetObject<B> {
         }
     }
 
-    /// A `GetObject` request for `key` with the bucket filled in, for the
-    /// options `get` does not cover (ranges, conditions). Setting a
-    /// version ID here requires a separate [`GetObjectVersion`] grant.
-    pub fn request(&self, key: &str) -> GetObjectFluentBuilder {
-        self.client.get_object().bucket(&self.bucket).key(key)
+    /// A read of `key` with the options `get` does not cover: a range or
+    /// a condition. It reads from this capability's bucket and no other.
+    /// Reading a version needs [`GetObjectVersion`].
+    pub fn request(&self, key: &str) -> Get<'_> {
+        Get {
+            request: self.client.get_object().bucket(&self.bucket).key(key),
+            bucket: &self.bucket,
+            key: key.to_owned(),
+        }
+    }
+}
+
+/// A read of one object, from the bucket of the capability that made it.
+/// Unlike the SDK's request, it cannot be pointed at another bucket.
+#[must_use = "a read does nothing until it is sent"]
+pub struct Get<'a> {
+    request: GetObjectFluentBuilder,
+    bucket: &'a str,
+    key: String,
+}
+
+impl Get<'_> {
+    /// Read only these bytes, as an HTTP range such as `bytes=0-99`.
+    pub fn range(mut self, range: impl Into<String>) -> Self {
+        self.request = self.request.range(range);
+        self
+    }
+
+    /// Read only if the object's ETag is this one. Otherwise the read fails.
+    pub fn if_match(mut self, etag: impl Into<String>) -> Self {
+        self.request = self.request.if_match(etag);
+        self
+    }
+
+    /// Read only if the object's ETag is not this one. Otherwise the read
+    /// fails with S3's "not modified".
+    pub fn if_none_match(mut self, etag: impl Into<String>) -> Self {
+        self.request = self.request.if_none_match(etag);
+        self
+    }
+
+    /// The bytes, or `None` if there is no such key.
+    pub async fn send(self) -> Result<Option<Vec<u8>>> {
+        let (bucket, key) = (self.bucket, self.key.as_str());
+        match self.request.send().await {
+            Ok(object) => collect(object.body, bucket, key).await.map(Some),
+            Err(error) if is_missing(&error) => Ok(None),
+            Err(error) => Err(describe(&error).context(format!("getting s3://{bucket}/{key}"))),
+        }
     }
 }
 
@@ -214,19 +252,27 @@ bucket_capability! {
 impl<B> GetObjectVersion<B> {
     /// Read the requested version. A missing version is an error.
     pub async fn get(&self, key: &str, version: &str) -> Result<Vec<u8>> {
-        let object = self.request(key, version).send().await.map_err(|error| {
-            describe(&error).context(format!("getting a version of s3://{}/{key}", self.bucket))
-        })?;
-        collect(object.body, &self.bucket, key).await
+        self.request(key, version).send().await?.ok_or_else(|| {
+            Error::msg(format!(
+                "s3://{}/{key} has no version {version}",
+                self.bucket
+            ))
+        })
     }
 
-    /// A versioned request with the bucket, key and version ID filled in.
-    pub fn request(&self, key: &str, version: &str) -> GetObjectFluentBuilder {
-        self.client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .version_id(version)
+    /// A read of one version of `key`, with the options `get` does not
+    /// cover. It reads from this capability's bucket and no other.
+    pub fn request(&self, key: &str, version: &str) -> Get<'_> {
+        Get {
+            request: self
+                .client
+                .get_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .version_id(version),
+            bucket: &self.bucket,
+            key: key.to_owned(),
+        }
     }
 }
 
@@ -247,20 +293,62 @@ bucket_capability! {
 impl<B> PutObject<B> {
     /// Store `body` under `key`, replacing any object already there.
     pub async fn put(&self, key: &str, body: impl Into<Vec<u8>>) -> Result<()> {
-        self.request(key)
-            .body(ByteStream::from(body.into()))
-            .send()
-            .await
-            .map_err(|error| {
-                describe(&error).context(format!("putting s3://{}/{key}", self.bucket))
-            })?;
-        Ok(())
+        self.request(key, body).send().await
     }
 
-    /// A `PutObject` request for `key` with the bucket filled in, for the
-    /// options `put` does not cover (content type, metadata, storage class).
-    pub fn request(&self, key: &str) -> PutObjectFluentBuilder {
-        self.client.put_object().bucket(&self.bucket).key(key)
+    /// A write of `body` under `key` with the options `put` does not
+    /// cover: content type, caching, metadata. It writes to this
+    /// capability's bucket and no other.
+    pub fn request(&self, key: &str, body: impl Into<Vec<u8>>) -> Put<'_> {
+        Put {
+            request: self
+                .client
+                .put_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .body(ByteStream::from(body.into())),
+            bucket: &self.bucket,
+            key: key.to_owned(),
+        }
+    }
+}
+
+/// A write of one object, to the bucket of the capability that made it.
+/// Unlike the SDK's request, it cannot be pointed at another bucket.
+#[must_use = "a write does nothing until it is sent"]
+pub struct Put<'a> {
+    request: PutObjectFluentBuilder,
+    bucket: &'a str,
+    key: String,
+}
+
+impl Put<'_> {
+    /// The object's `Content-Type`, such as `text/plain; charset=utf-8`.
+    pub fn content_type(mut self, value: impl Into<String>) -> Self {
+        self.request = self.request.content_type(value);
+        self
+    }
+
+    /// The object's `Cache-Control`.
+    pub fn cache_control(mut self, value: impl Into<String>) -> Self {
+        self.request = self.request.cache_control(value);
+        self
+    }
+
+    /// One piece of user metadata, stored as `x-amz-meta-{name}`.
+    pub fn metadata(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.request = self.request.metadata(name, value);
+        self
+    }
+
+    /// Store the object, replacing any object already there.
+    pub async fn send(self) -> Result<()> {
+        let (bucket, key) = (self.bucket, self.key);
+        self.request
+            .send()
+            .await
+            .map_err(|error| describe(&error).context(format!("putting s3://{bucket}/{key}")))?;
+        Ok(())
     }
 }
 

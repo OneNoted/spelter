@@ -97,7 +97,7 @@ pub use scope::{Phase, Scope};
 pub use secret::{SecretSource, lookup as lookup_secret};
 pub use spelter_core::{cargo_environment, cargo_output_directory, tool_environment};
 pub use stack::{App, FUNCTION_ENV, Options, STAGE_ENV, Stack};
-pub use value::{__interpolate, Computation, Input, Output, Outputs, Secret, Value};
+pub use value::{__Interpolate, Computation, Input, Output, Outputs, Secret, Value};
 
 pub use spelter_core::{
     Data, Description, Document, Error, ErrorKind, External, Hidden, Identity, Inspection,

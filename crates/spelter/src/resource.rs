@@ -424,6 +424,8 @@ impl<R: Resource> fmt::Debug for Handle<R> {
 }
 
 impl<R: Resource> Value for Handle<R> {
+    type Text = String;
+
     fn to_input(&self) -> Input<Json> {
         self.attrs.to_input()
     }

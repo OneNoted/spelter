@@ -429,3 +429,24 @@ fn generated_attributes_never_surface_private_serialization_diagnostics() {
     assert_eq!(error.to_string(), "a secret could not be serialized");
     assert!(!format!("{error:?}").contains(VALUE));
 }
+
+/// Types keep a secret out of a plain prop. A secret exposed by hand, here
+/// inside `map`, is refused when the stack is declared, by name, with what
+/// to do instead.
+#[tokio::test]
+async fn a_secret_exposed_into_a_plain_prop_is_refused_by_name() {
+    let app = Stack::new("test")
+        .provide(Cloud::default())
+        .program(|cx| async move {
+            let header = interpolate!("Bearer {}", Secret::new("hunter2".to_string()));
+            let exposed = header.map(|header: Secret<String>| header.into_exposed());
+            cx.add(Widget::new("Main").label(exposed));
+            Ok(())
+        });
+    let error = app.plan(&options()).await.unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "Test.Widget \"Main\": the prop `label` is built from a secret, and it holds plain text that plans show and state keeps. Give the secret to the code through a binding, such as `lambda::SecretValue`, or to a prop the resource declares as a secret"
+    );
+    assert!(!error.contains("hunter2"));
+}

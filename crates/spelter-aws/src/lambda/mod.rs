@@ -67,7 +67,7 @@ mod trigger;
 pub use build::{Build, CodeArtifact, Tool};
 pub use function::{
     Architecture, Env, Function, FunctionAttrs, FunctionAttrsOutputs, FunctionProps, Handler,
-    NoHandler, NoReply, SecretValue,
+    NoHandler, NoReply, SecretValue, Variable,
 };
 pub use lambda_http::{self, Body, Request, RequestExt, Response};
 pub use lambda_runtime::{self, Context};

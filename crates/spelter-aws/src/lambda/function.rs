@@ -359,12 +359,18 @@ impl<B, E, R> Function<B, E, R> {
     /// Set environment variables. Use a binding for anything a resource
     /// provides, and a [`SecretValue`] for anything sensitive: a secret
     /// cannot be an environment variable.
-    pub fn env<K: Into<String>, V: Into<Input<String>>>(
+    pub fn env<K: Into<String>, V: Variable>(
         mut self,
         variables: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        self.declaration
-            .set("env", Input::<BTreeMap<String, String>>::map(variables));
+        self.declaration.set(
+            "env",
+            Input::<BTreeMap<String, String>>::map(
+                variables
+                    .into_iter()
+                    .map(|(name, value)| (name, value.into_input())),
+            ),
+        );
         self
     }
 
@@ -374,6 +380,38 @@ impl<B, E, R> Function<B, E, R> {
         self.with_code()
     }
 }
+
+/// What an environment variable can hold: text, or an output that is not
+/// a secret.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be an environment variable",
+    label = "not text that an environment variable can hold",
+    note = "anyone who can read the function's configuration can read its environment, so a secret, or text built from one, cannot be in it",
+    note = "give a secret to the code with a `lambda::SecretValue<S>` field in its bindings"
+)]
+pub trait Variable {
+    #[doc(hidden)]
+    fn into_input(self) -> Input<String>;
+}
+
+macro_rules! variables {
+    ($($text:ty),*) => {$(
+        impl Variable for $text {
+            fn into_input(self) -> Input<String> {
+                self.into()
+            }
+        }
+    )*};
+}
+
+variables!(
+    &str,
+    String,
+    &String,
+    Output<String>,
+    &Output<String>,
+    Input<String>
+);
 
 impl<B> Function<B, Request> {
     /// Give the function a public HTTPS URL that anyone can call. Only a

@@ -433,6 +433,12 @@ impl Scope {
                 .push(format!("{kind} {id:?}: {problem}"));
             return;
         }
+        if let Some(prop) = plain_prop_with_secret(resource) {
+            locked(&self.shared.declared).errors.push(format!(
+                "{kind} {id:?}: the prop `{prop}` is built from a secret, and it holds plain text that plans show and state keeps. Give the secret to the code through a binding, such as `lambda::SecretValue`, or to a prop the resource declares as a secret"
+            ));
+            return;
+        }
         // Asked before anything is locked: what a resource's code is given
         // may declare other resources. Those remember where it was declared.
         let caller = self.origin.unwrap_or(std::panic::Location::caller());
@@ -570,4 +576,32 @@ impl Scope {
     pub(crate) fn take_run(&self) -> Option<Run> {
         locked(&self.shared.run).take()
     }
+}
+
+/// The first prop built from a secret that the resource reads as plain
+/// data. Types keep most of these out; this catches a secret exposed by
+/// hand, for example inside `Output::map`.
+#[cfg(not(spelter_function))]
+fn plain_prop_with_secret<R: Resource>(resource: &R) -> Option<&str> {
+    use spelter_core::{Data, Hidden, Marked, Tree};
+    resource
+        .declaration()
+        .props
+        .iter()
+        .filter(|(_, value)| crate::value::holds_secret(value))
+        .map(|(name, _)| name.as_str())
+        .find(|name| {
+            // Hand the props one secret and see whether they refuse it.
+            let probe: Data = Tree::Map(
+                [(
+                    name.to_string(),
+                    Tree::Leaf(Hidden::new(serde_json::Value::Null)),
+                )]
+                .into_iter()
+                .collect(),
+            );
+            probe
+                .into_typed::<R::Props>()
+                .is_err_and(|error| error.to_string().contains(<Hidden as Marked>::MISPLACED))
+        })
 }
