@@ -217,7 +217,7 @@ def check_jobs(resources, live):
             for action in ("ReceiveMessage", "DeleteMessage", "GetQueueAttributes")
         },
     )
-    mapping = aws("lambda", "get-event-source-mapping", "--uuid", resources["Delivery"]["uuid"])
+    mapping = aws("lambda", "get-event-source-mapping", "--uuid", resources["ConsumeSubscription"]["uuid"])
     require(
         mapping["EventSourceArn"] == queue["arn"]
         and mapping["FunctionArn"] == resources["Consume"]["arn"]
@@ -279,8 +279,8 @@ def verify_absent(resources):
                     "Parameter.Name",
                     missing="ParameterNotFound",
                 )
-    if "Delivery" in resources:
-        gone("lambda", "get-event-source-mapping", "--uuid", resources["Delivery"]["uuid"])
+    if "ConsumeSubscription" in resources:
+        gone("lambda", "get-event-source-mapping", "--uuid", resources["ConsumeSubscription"]["uuid"])
     if "Jobs" in resources:
         gone(
             "sqs",

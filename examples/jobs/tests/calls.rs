@@ -42,7 +42,7 @@ async fn the_same_handler_can_send_directly_with_only_the_queue_grant() {
     }
 
     let app = Stack::new("direct").program(|cx| async move {
-        cx.add(lambda::Function::new("Submit").handler(submit).url(true));
+        cx.add(lambda::Function::new("Submit").handler(submit));
         Ok(spelter::outputs! {})
     });
     let doc = app.document(&Options::stage("test")).await.unwrap();

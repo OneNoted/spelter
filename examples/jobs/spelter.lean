@@ -8,7 +8,7 @@ theorem only_the_consumer_receives_jobs :
     stack.holders .receiveMessage (.resource "Jobs") = ["Consume"] := by decide
 
 theorem delivery_connects_jobs_to_the_consumer :
-    stack.holders .deliver (.delivery "Jobs" "Consume") = ["Delivery"] := by decide
+    stack.holders .deliver (.delivery "Jobs" "Consume") = ["ConsumeSubscription"] := by decide
 
 theorem only_the_consumer_deletes_jobs :
     stack.principals.filter (stack.mayDelete · "Jobs") = ["Consume"] := by decide

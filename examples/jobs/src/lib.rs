@@ -91,7 +91,7 @@ async fn consume(deps: &Worker, batch: sqs::Batch<Jobs>) -> sqs::BatchResponse {
 pub async fn stack(cx: Scope) -> Result<spelter::Outputs> {
     let queue = cx.add(Jobs);
     let publisher = cx.add(Publish);
-    cx.add(lambda::Function::new("Submit").handler(submit).url(true));
+    cx.add(lambda::Function::new("Submit").handler(submit));
     let consumer = cx.add(Consume);
 
     Ok(outputs! {
