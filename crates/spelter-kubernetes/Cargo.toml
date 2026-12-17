@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [features]
 default = ["deploy"]
-deploy = ["dep:serde_yaml_ng", "dep:kube", "dep:k8s-openapi", "dep:tokio", "dep:tempfile", "dep:tar", "dep:flate2", "dep:getrandom", "dep:object"]
+deploy = ["dep:serde_yaml_ng", "dep:kube", "dep:k8s-openapi", "dep:tokio", "dep:tempfile", "dep:tar", "dep:flate2", "dep:getrandom", "dep:object", "dep:webpki-root-certs"]
 
 [dependencies]
 spelter.workspace = true
@@ -23,6 +23,8 @@ tempfile = { optional = true, version = "3" }
 tar = { optional = true, version = "0.4", default-features = false }
 flate2 = { optional = true, version = "1" }
 getrandom = { optional = true, version = "0.4" }
+# Mozilla's root certificates for images, pinned by Cargo.lock.
+webpki-root-certs = { optional = true, version = "1" }
 
 [dev-dependencies]
 kubernetes-fixture = { path = "fixture" }

@@ -660,10 +660,31 @@ fn runtime_readiness(template: &mut Value) {
         "exec":{"command":[crate::image::EXECUTABLE, crate::process::READY_PROBE]},
         "periodSeconds":PROBE_SECONDS,"timeoutSeconds":1
     });
-    container["volumeMounts"] = json!([{"name":RUNTIME_VOLUME,"mountPath":RUNTIME_DIRECTORY}]);
-    template["spec"]["volumes"] = json!([{
-        "name":RUNTIME_VOLUME,"emptyDir":{"medium":"Memory","sizeLimit":"1Ki"}
-    }]);
+    mount(
+        template,
+        RUNTIME_VOLUME,
+        RUNTIME_DIRECTORY,
+        json!({"medium":"Memory","sizeLimit":"1Ki"}),
+    );
+}
+
+fn mount(template: &mut Value, volume: &str, path: &str, empty_dir: Value) {
+    let mounts = &mut template["spec"]["containers"][0]["volumeMounts"];
+    if !mounts.is_array() {
+        *mounts = json!([]);
+    }
+    mounts
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":volume,"mountPath":path}));
+    let volumes = &mut template["spec"]["volumes"];
+    if !volumes.is_array() {
+        *volumes = json!([]);
+    }
+    volumes
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":volume,"emptyDir":empty_dir}));
 }
 
 /// Pod labels and selectors. The common name label alone is shared with
@@ -879,6 +900,9 @@ impl Assembly<'_> {
         if let Some(digest) = config_digest {
             template["metadata"]["annotations"]["spelter.run/config"] = json!(digest);
         }
+        // Programs and libraries write temporary files. The root stays
+        // read-only, and the scratch space goes with the pod.
+        mount(&mut template, "tmp", "/tmp", json!({}));
         if self.runtime_ready {
             runtime_readiness(&mut template);
         }

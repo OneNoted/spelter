@@ -2333,9 +2333,12 @@ dependencies = [
 name = "kubernetes-fixture"
 version = "0.1.0"
 dependencies = [
+ "rustls",
+ "rustls-native-certs",
  "spelter",
  "spelter-kubernetes",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -3845,6 +3848,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "webpki-root-certs",
  "wiremock",
 ]
 

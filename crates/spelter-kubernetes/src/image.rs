@@ -35,17 +35,89 @@ fn blob(archive: &mut tar::Builder<Vec<u8>>, media: &str, data: &[u8]) -> Result
 /// The executable's path in every image that Spelter builds.
 pub(crate) const EXECUTABLE: &str = "/app";
 
+/// Where OpenSSL, Go and rustls-native-certs look for system roots.
+const CA_BUNDLE: &str = "etc/ssl/certs/ca-certificates.crt";
+
+// Names for the image's users, for libraries that look them up. The
+// non-root user's home is the writable /tmp volume.
+const PASSWD: &str = "root:x:0:0:root:/root:/sbin/nologin\n\
+nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n\
+nonroot:x:65532:65532:nonroot:/tmp:/sbin/nologin\n";
+const GROUP: &str = "root:x:0:\nnobody:x:65534:\nnonroot:x:65532:\n";
+
+fn directory<W: Write>(archive: &mut tar::Builder<W>, name: &str, mode: u32) -> Result<()> {
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_mode(mode);
+    header.set_size(0);
+    header.set_cksum();
+    archive.append_data(&mut header, name, std::io::empty())?;
+    Ok(())
+}
+
+/// Mozilla's roots as Cargo.lock pins them, then the caller's own, in PEM.
+fn ca_bundle(extra: Option<&str>) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut pem = String::new();
+    for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        let mut encoded = Vec::new();
+        for chunk in certificate.as_ref().chunks(3) {
+            let bits = chunk.iter().enumerate().fold(0u32, |bits, (i, byte)| {
+                bits | u32::from(*byte) << (16 - 8 * i)
+            });
+            for i in 0..4 {
+                encoded.push(if i <= chunk.len() {
+                    ALPHABET[(bits >> (18 - 6 * i) & 63) as usize]
+                } else {
+                    b'='
+                });
+            }
+        }
+        pem.push_str("-----BEGIN CERTIFICATE-----\n");
+        for line in encoded.chunks(64) {
+            pem.push_str(std::str::from_utf8(line).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+    }
+    if let Some(extra) = extra {
+        pem.push_str(extra.trim_end());
+        pem.push('\n');
+    }
+    pem
+}
+
 struct Archive {
     bytes: Vec<u8>,
     digest: String,
 }
 
-fn pack(binary: &[u8], repository: &str, architecture: &str, kind: bool) -> Result<Archive> {
+/// The executable, system roots, user names and an empty /tmp, in one
+/// layer whose bytes depend only on the inputs.
+fn pack(
+    binary: &[u8],
+    certificates: Option<&str>,
+    repository: &str,
+    architecture: &str,
+    kind: bool,
+) -> Result<Archive> {
     if !matches!(architecture, "amd64" | "arm64") {
         bail!("unsupported OCI architecture {architecture}");
     }
     let mut layer = tar::Builder::new(Vec::new());
     entry(&mut layer, &EXECUTABLE[1..], binary, 0o555)?;
+    for path in ["etc/", "etc/ssl/", "etc/ssl/certs/"] {
+        directory(&mut layer, path, 0o755)?;
+    }
+    entry(&mut layer, "etc/passwd", PASSWD.as_bytes(), 0o444)?;
+    entry(&mut layer, "etc/group", GROUP.as_bytes(), 0o444)?;
+    entry(
+        &mut layer,
+        CA_BUNDLE,
+        ca_bundle(certificates).as_bytes(),
+        0o444,
+    )?;
+    directory(&mut layer, "tmp/", 0o1777)?;
     let layer = layer.into_inner()?;
     let mut archive = tar::Builder::new(Vec::new());
     let config = json!({
@@ -126,6 +198,8 @@ pub struct RustImage {
     features: Vec<String>,
     defaults: bool,
     linker: Option<String>,
+    c_compiler: Option<String>,
+    ca_certificates: Option<PathBuf>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -198,6 +272,7 @@ pub(crate) struct Built {
     pub reference: String,
     executable: Artifact,
     architecture: String,
+    certificates: Option<String>,
     processes: Vec<Descriptor>,
 }
 
@@ -270,6 +345,8 @@ impl RustImage {
             features: vec![],
             defaults: true,
             linker: None,
+            c_compiler: None,
+            ca_certificates: None,
         }
     }
 
@@ -297,6 +374,18 @@ impl RustImage {
         self.linker = Some(linker.into());
         self
     }
+    /// Trust the PEM certificates in this file as system roots, in addition
+    /// to Mozilla's, for example a private CA inside the cluster.
+    pub fn ca_certificates(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_certificates = Some(path.into());
+        self
+    }
+    /// Select a C compiler for the Linux target, for dependencies that
+    /// compile C code, such as ring. For example `"x86_64-linux-musl-gcc"`.
+    pub fn c_compiler(mut self, compiler: impl Into<String>) -> Self {
+        self.c_compiler = Some(compiler.into());
+        self
+    }
     pub fn no_default_features(mut self) -> Self {
         self.defaults = false;
         self
@@ -315,6 +404,7 @@ impl RustImage {
             choose_architecture(Some(requested), &[], std::env::consts::ARCH)?;
         }
         let dev = matches!(cx.phase(), Phase::Dev);
+        let extra = self.ca_certificates.is_some();
         let registry = if matches!(cx.phase(), Phase::Dev) {
             None
         } else {
@@ -334,18 +424,23 @@ impl RustImage {
             dev,
         });
         let digest = built.map(|image| image.reference);
+        let mut delivery = Delivery::new(
+            id,
+            &digest,
+            built.map(|image| image.executable),
+            built.map(|image| image.architecture),
+        );
+        if extra {
+            delivery =
+                delivery.certificates(built.map(|image| image.certificates.unwrap_or_default()));
+        }
         let delivered = cx.add(
-            Delivery::new(
-                id,
-                &digest,
-                built.map(|image| image.executable),
-                built.map(|image| image.architecture),
-            )
-            .kind(local)
-            // Content-addressed layers are shared by stacks. Record retention
-            // in the plan while respecting inherited replacement protection.
-            .retain()
-            .protect_if(cx.removal_policy() == RemovalPolicy::Protect),
+            delivery
+                .kind(local)
+                // Content-addressed layers are shared by stacks. Record retention
+                // in the plan while respecting inherited replacement protection.
+                .retain()
+                .protect_if(cx.removal_policy() == RemovalPolicy::Protect),
         );
         Ok(Image {
             reference: repo,
@@ -376,8 +471,11 @@ impl RustImage {
                 "--message-format=json-render-diagnostics",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            cargo.arg("--color=always");
+        }
         if !self.defaults {
             cargo.arg("--no-default-features");
         }
@@ -403,10 +501,22 @@ impl RustImage {
             let key = target.to_ascii_uppercase().replace('-', "_");
             cargo.env(format!("CARGO_TARGET_{key}_LINKER"), linker);
         }
-        // Command::output pipes stderr even if it was explicitly inherited.
-        // Leave the actual compiler diagnostics visible to the developer.
-        let output = cargo.spawn()?.wait_with_output().await?;
+        if let Some(compiler) = &self.c_compiler {
+            cargo.env(format!("CC_{}", target.replace('-', "_")), compiler);
+        }
+        // Pass the compiler's diagnostics through as they arrive, and keep
+        // what is needed to explain a missing C toolchain afterwards.
+        let mut child = cargo.spawn()?;
+        let stderr = child.stderr.take().unwrap();
+        let (output, missing) = tokio::join!(child.wait_with_output(), relay(stderr));
+        let output = output?;
         if !output.status.success() {
+            if let Some(missing) = missing? {
+                bail!(
+                    "building {} for {target} needs a C toolchain for that target, and {missing}. Install one, such as a musl cross gcc, and select it with RustImage::c_compiler and RustImage::linker. A program without C dependencies can use .linker(\"rust-lld\")",
+                    self.binary
+                );
+            }
             bail!("building {} for {target} failed", self.binary);
         }
         let path = output
@@ -426,7 +536,18 @@ impl RustImage {
             .unwrap_or_else(|| PathBuf::from(".spelter"))
             .join("images");
         std::fs::create_dir_all(&location)?;
-        let archive = pack(&bytes, repo, architecture, local)?;
+        let certificates = match &self.ca_certificates {
+            Some(path) => {
+                let pem = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading CA certificates from {}", path.display()))?;
+                if !pem.contains("-----BEGIN CERTIFICATE-----") {
+                    bail!("{} contains no PEM certificate", path.display());
+                }
+                Some(pem)
+            }
+            None => None,
+        };
+        let archive = pack(&bytes, certificates.as_deref(), repo, architecture, local)?;
         // A saved plan pins an executable. A trusted packer always constructs
         // the archive, including all references, from those exact bytes.
         let path = location.join(&content);
@@ -441,9 +562,41 @@ impl RustImage {
             reference,
             executable: artifact,
             architecture: architecture.to_owned(),
+            certificates,
             processes,
         })
     }
+}
+
+/// Copy the build's output to this process's stderr and return the first
+/// sign of a missing C compiler or linker for the target.
+async fn relay(stderr: tokio::process::ChildStderr) -> Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    let mut missing = None;
+    while let Some(line) = lines.next_line().await? {
+        eprintln!("{line}");
+        if missing.is_none() {
+            missing = missing_toolchain(&line);
+        }
+    }
+    Ok(missing)
+}
+
+fn missing_toolchain(line: &str) -> Option<String> {
+    // cc-rs, for a dependency that compiles C: failed to find tool "x86_64-linux-musl-gcc"
+    if let Some(rest) = line.split("failed to find tool \"").nth(1) {
+        let tool = rest.split('"').next().unwrap_or_default();
+        return Some(format!("the C compiler {tool} is not installed"));
+    }
+    // rustc, when the configured linker does not exist: linker `cc` not found
+    if let Some(rest) = line.split("linker `").nth(1)
+        && let Some((linker, tail)) = rest.split_once('`')
+        && tail.trim_start().starts_with("not found")
+    {
+        return Some(format!("the linker {linker} is not installed"));
+    }
+    None
 }
 
 fn validate_repo(repo: &str) -> Result<()> {
@@ -470,6 +623,8 @@ pub struct Delivery {
     #[prop(required)]
     pub architecture: String,
     pub kind: bool,
+    /// PEM roots added to the image's system roots.
+    pub certificates: Option<String>,
 }
 
 #[spelter::attrs]
@@ -493,7 +648,13 @@ impl DeliveryProps {
         let (repo, digest) = coordinates(&self.reference)?;
         let bytes = self.executable.read_file()?;
         inspect_binary(&bytes, &self.architecture)?;
-        let archive = pack(&bytes, repo, &self.architecture, self.kind)?;
+        let archive = pack(
+            &bytes,
+            self.certificates.as_deref(),
+            repo,
+            &self.architecture,
+            self.kind,
+        )?;
         if archive.digest != digest {
             return Err(Error::conflict(
                 "the OCI digest does not match the reviewed Rust executable and platform",
@@ -714,18 +875,124 @@ mod tests {
         assert!(error.to_string().contains("s390x"), "{error}");
         assert!(choose_architecture(Some("riscv64"), &[], "x86_64").is_err());
     }
+    /// Path, mode and contents of each entry in the image's one layer.
+    fn layer(archive: &Archive) -> Vec<(String, u32, Vec<u8>)> {
+        use std::io::Read;
+        let mut outer = tar::Archive::new(archive.bytes.as_slice());
+        for blob in outer.entries().unwrap() {
+            let mut data = Vec::new();
+            blob.unwrap().read_to_end(&mut data).unwrap();
+            let mut inner = tar::Archive::new(data.as_slice());
+            let Ok(entries) = inner.entries() else {
+                continue;
+            };
+            let entries = entries
+                .map(|e| {
+                    let mut e = e.ok()?;
+                    let mut contents = Vec::new();
+                    e.read_to_end(&mut contents).ok()?;
+                    let path = e.path().ok()?.to_string_lossy().into_owned();
+                    Some((path, e.header().mode().ok()?, contents))
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(entries) = entries.filter(|e| e.first().is_some_and(|f| f.0 == "app")) {
+                return entries;
+            }
+        }
+        panic!("no image layer")
+    }
+
+    #[test]
+    fn the_image_has_system_roots_users_and_a_tmp_directory() {
+        let plain = pack(b"binary", None, "test/a", "amd64", true).unwrap();
+        let entries = layer(&plain);
+        let find = |entries: &[(String, u32, Vec<u8>)], path: &str| {
+            entries
+                .iter()
+                .find(|e| e.0.trim_end_matches('/') == path)
+                .cloned()
+                .unwrap()
+        };
+        let bundle = String::from_utf8(find(&entries, CA_BUNDLE).2).unwrap();
+        assert_eq!(
+            bundle.matches("-----BEGIN CERTIFICATE-----").count(),
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS.len()
+        );
+        // The PEM text decodes back to the pinned certificates.
+        let first = bundle
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with("-----"));
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let sextets = first
+            .flat_map(str::bytes)
+            .filter(|c| *c != b'=')
+            .map(|c| alphabet.iter().position(|a| *a == c).unwrap() as u32)
+            .collect::<Vec<_>>();
+        let decoded = sextets
+            .chunks(4)
+            .flat_map(|chunk| {
+                let bits = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0, |b, (i, s)| b | s << (18 - 6 * i));
+                (0..chunk.len() - 1).map(move |i| (bits >> (16 - 8 * i)) as u8)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decoded,
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref()
+        );
+        assert!(
+            String::from_utf8(find(&entries, "etc/passwd").2)
+                .unwrap()
+                .contains(":65532:65532:")
+        );
+        assert_eq!(find(&entries, "tmp").1, 0o1777);
+
+        let private = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let trusted = pack(b"binary", Some(private), "test/a", "amd64", true).unwrap();
+        let again = pack(b"binary", Some(private), "test/a", "amd64", true).unwrap();
+        assert_eq!(trusted.bytes, again.bytes);
+        assert_ne!(trusted.digest, plain.digest);
+        let bundle = String::from_utf8(find(&layer(&trusted), CA_BUNDLE).2).unwrap();
+        assert!(bundle.ends_with(private));
+    }
+
+    #[test]
+    fn a_missing_musl_toolchain_is_named() {
+        let cc = r#"  error occurred in cc-rs: failed to find tool "x86_64-linux-musl-gcc": No such file or directory (os error 2)"#;
+        assert_eq!(
+            missing_toolchain(cc).unwrap(),
+            "the C compiler x86_64-linux-musl-gcc is not installed"
+        );
+        let linker = "error: linker `aarch64-linux-musl-gcc` not found";
+        assert_eq!(
+            missing_toolchain(linker).unwrap(),
+            "the linker aarch64-linux-musl-gcc is not installed"
+        );
+        assert_eq!(
+            missing_toolchain("error[E0425]: cannot find value `x`"),
+            None
+        );
+    }
+
     #[test]
     fn deterministic_and_bound_to_binary_and_platform() {
-        let a = pack(b"binary", "test/a", "amd64", true).unwrap();
-        let same = pack(b"binary", "test/a", "amd64", true).unwrap();
+        let a = pack(b"binary", None, "test/a", "amd64", true).unwrap();
+        let same = pack(b"binary", None, "test/a", "amd64", true).unwrap();
         assert_eq!(a.bytes, same.bytes);
         assert_ne!(
             a.digest,
-            pack(b"change", "test/a", "amd64", true).unwrap().digest
+            pack(b"change", None, "test/a", "amd64", true)
+                .unwrap()
+                .digest
         );
         assert_ne!(
             a.digest,
-            pack(b"binary", "test/a", "arm64", true).unwrap().digest
+            pack(b"binary", None, "test/a", "arm64", true)
+                .unwrap()
+                .digest
         );
     }
 }

@@ -843,11 +843,17 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
     Ok(())
 }
 
-fn fixture(cx: &spelter::Scope) -> Result<spelter_kubernetes::Image> {
+// The probe uses ring, which compiles C. On x86-64 Linux the host gcc can
+// build its freestanding C for musl.
+fn fixture_image() -> spelter_kubernetes::RustImage {
     spelter_kubernetes::RustImage::new("kubernetes-fixture")
         .package("kubernetes-fixture")
         .linker("rust-lld")
-        .build(cx)
+        .c_compiler("gcc")
+}
+
+fn fixture(cx: &spelter::Scope) -> Result<spelter_kubernetes::Image> {
+    fixture_image().build(cx)
 }
 
 #[tokio::test]
@@ -877,7 +883,7 @@ async fn a_typed_worker_is_ready_only_once_its_bindings_connect() -> Result<()> 
                 }
             })
     };
-    // The client gives up after eight seconds and the process exits. An
+    // The client gives up within sixteen seconds and the process exits. An
     // unready worker never counts as available, so the deploy cannot pass.
     let broken = app(true);
     let Err(error) = broken.deploy(&options).await else {
@@ -1466,6 +1472,66 @@ async fn spelter_labels_keep_foreign_pods_out_and_upgrade_without_downtime() -> 
         "destroy left a ReplicaSet"
     );
     kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
+    let ns = format!("image-{}", std::process::id());
+    // Supply the cluster's CA as an extra system root. The API server's
+    // certificate is not signed by a public authority.
+    let authority = kubectl(&[
+        "-n",
+        "default",
+        "get",
+        "configmap",
+        "kube-root-ca.crt",
+        "-o",
+        r"jsonpath={.data.ca\.crt}",
+    ]);
+    let roots = tempfile::NamedTempFile::new()?;
+    std::fs::write(roots.path(), authority)?;
+    let roots = roots.path().to_owned();
+    let name = ns.clone();
+    let options = Options::stage("test");
+    let app = Stack::new("image")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let (name, roots) = (name.clone(), roots.clone());
+            async move {
+                let image = fixture_image().ca_certificates(roots).build(&cx)?;
+                let ns = Namespace::dedicated(&cx, name)?;
+                ns.deploy(image.job::<kubernetes_fixture::Probe>())?;
+                Ok(())
+            }
+        });
+    let deployed = app.deploy(&options).await;
+    let logs = kubectl(&[
+        "-n",
+        &ns,
+        "logs",
+        "-l",
+        "app.kubernetes.io/name=probe",
+        "--tail=20",
+    ]);
+    let root = kubectl(&[
+        "-n",
+        &ns,
+        "get",
+        "jobs",
+        "-o",
+        "jsonpath={.items[0].spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem}",
+    ]);
+    app.destroy(&options).await?;
+    deployed?;
+    assert!(logs.contains("wrote /tmp/spelter-probe"), "{logs}");
+    assert!(
+        logs.contains("verified https://kubernetes.default.svc"),
+        "{logs}"
+    );
+    assert_eq!(root, "true");
     Ok(())
 }
 

@@ -211,8 +211,13 @@ features and `.release()` for an optimized build. Architecture selection
 supports amd64 and arm64 with the corresponding Rust target and linker.
 The automated checks exercise amd64.
 
-The image contains the binary and no OS packages, shell or system CA
-bundle. Include runtime assets and TLS trust roots yourself where needed.
+The image contains the binary, Mozilla's root certificates at
+`/etc/ssl/certs/ca-certificates.crt` as pinned by `Cargo.lock`, an
+`/etc/passwd` for UID 65532 and nothing else: no OS packages or shell.
+Add a private CA with `.ca_certificates("ca.pem")`. Every workload mounts
+an empty `/tmp`, and the root filesystem stays read-only. A dependency
+that compiles C, such as ring, needs a C compiler for the musl target.
+Select one with `.c_compiler(...)`.
 The provider verifies the executable before packing it. Because releases
 and stages can share the same bytes, image deliveries default to retention.
 Replacing an image keeps the old digest. Stage teardown lists the delivery
