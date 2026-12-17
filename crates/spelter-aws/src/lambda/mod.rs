@@ -58,6 +58,7 @@ mod deploy;
 mod function;
 #[cfg(feature = "invoke")]
 mod invoke;
+mod ssm;
 #[cfg(feature = "invoke")]
 pub use invoke::Invoke;
 #[cfg(not(spelter_function))]

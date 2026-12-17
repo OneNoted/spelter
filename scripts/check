@@ -47,7 +47,7 @@ def core():
             cwd=ROOT, env=runtime, text=True,
         )
         crates = {line.split()[0] for line in tree.splitlines() if line}
-        unexpected = crates & {"aws-sdk-cloudwatchlogs", "aws-sdk-iam", "spelter-cli", "spelter-engine", "notify", "kube", "k8s-openapi"}
+        unexpected = crates & {"aws-sdk-cloudwatchlogs", "aws-sdk-iam", "aws-sdk-ssm", "spelter-cli", "spelter-engine", "notify", "kube", "k8s-openapi"}
         if package == "links":
             unexpected |= crates & {"object", "aws-lc-sys"}
         if unexpected:

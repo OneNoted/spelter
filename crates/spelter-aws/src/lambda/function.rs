@@ -16,7 +16,7 @@ use spelter::{Data, Declaration, Error, Given, Grant, Host, Run, SecretSource};
 
 use super::build::{Build, CodeArtifact};
 use super::trigger::{Answer, Respond, Trigger};
-use crate::aws::{Aws, describe};
+use crate::aws::Aws;
 use crate::iam::Statement;
 
 /// The processor architecture a function runs on.
@@ -108,26 +108,9 @@ async fn wiring(config: &SdkConfig) -> Result<BTreeMap<String, Data>> {
             .ok_or_else(|| {
                 Error::invalid("the deployment did not pin the secret parameter version")
             })?;
-        let found = aws_sdk_ssm::Client::new(config)
-            .get_parameter()
-            .name(format!("{parameter}:{version}"))
-            .with_decryption(true)
-            .send()
-            .await
-            .map_err(|error| describe(&error).context("reading the function's secrets"))?;
-        let value = found
-            .parameter()
-            .filter(|p| {
-                p.version() == version
-                    && p.name() == Some(&parameter)
-                    && p.r#type() == Some(&aws_sdk_ssm::types::ParameterType::SecureString)
-            })
-            .and_then(|p| p.value())
-            .ok_or_else(|| {
-                Error::invalid("SSM did not return the deployed SecureString version")
-            })?;
+        let value = super::ssm::get_parameter(config, &parameter, version).await?;
         let secrets: BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(value).map_err(|_| Error::invalid("invalid secret wiring"))?;
+            serde_json::from_str(&value).map_err(|_| Error::invalid("invalid secret wiring"))?;
         for (field, value) in secrets {
             if wiring.contains_key(&field) {
                 return Err(Error::invalid(

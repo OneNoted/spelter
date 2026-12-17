@@ -3730,6 +3730,7 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-cloudwatchlogs",
  "aws-sdk-iam",
  "aws-sdk-lambda",
@@ -3737,6 +3738,10 @@ dependencies = [
  "aws-sdk-sqs",
  "aws-sdk-ssm",
  "aws-sdk-sts",
+ "aws-sigv4",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "axum",
  "base64 0.22.1",
  "lambda_http",
