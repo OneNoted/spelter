@@ -14,8 +14,8 @@ use crate::resolve::{Attrs, agree, secret_key, secrets_of};
 use crate::runtime::Runtime;
 use crate::seal::{Veil, known};
 pub(crate) use claims::Claims;
-use futures::future::{BoxFuture, LocalBoxFuture};
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures_util::future::{BoxFuture, LocalBoxFuture};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use spelter_core::{
     Data, Document, Effect, Error, ErrorKind, Hidden, Identity, Inputs, Observe, Observed, Opaque,

@@ -8,7 +8,7 @@ use crate::graph::{Graph, Reservation, Reservations};
 use crate::plan::{Action, Change, Decided, Diff, Plan, Work, diff};
 use crate::resolve::{Attrs, Resolver};
 use crate::seal::{seal_inputs, settled, settled_inputs};
-use futures::future::LocalBoxFuture;
+use futures_util::future::LocalBoxFuture;
 use spelter_core::{
     Document, Error, Identity, Inputs, Opaque, Resource, Result, ResultExt, Row, Status, Step, Tree,
 };
@@ -133,7 +133,7 @@ impl Engine<'_> {
             // Complete both operations even if one fails. Resolving inputs
             // can own a build subprocess that must not be left running.
             let read = self.current_drift(&document.stack, &document.stage, row);
-            let (inputs, drift) = futures::join!(inputs, read);
+            let (inputs, drift) = futures_util::future::join(inputs, read).await;
             (inputs?, Some(drift?))
         } else {
             (inputs.await?, None)

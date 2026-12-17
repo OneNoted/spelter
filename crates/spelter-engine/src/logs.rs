@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::SystemTime;
 
-use futures::{
+use futures_util::{
     StreamExt, TryStreamExt,
     stream::{self, BoxStream},
 };
@@ -100,7 +100,7 @@ impl Providers {
                     })),
                     Err(error) => Some(Err(error.context(format!("reading logs of {id}")))),
                 };
-                futures::future::ready(entry)
+                futures_util::future::ready(entry)
             }));
         }
         if sources.is_empty() {

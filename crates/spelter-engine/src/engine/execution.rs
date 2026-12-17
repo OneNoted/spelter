@@ -8,7 +8,7 @@ use crate::graph::{Graph, Reservations};
 use crate::plan::{Action, Change, Decided, Plan};
 use crate::resolve::{Attrs, Resolver};
 use crate::seal::{known, seal, settled};
-use futures::future::LocalBoxFuture;
+use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
     Apply, Attempt, Data, Document, Error, Identity, Inputs, Observe, Provider, Resource, Result,

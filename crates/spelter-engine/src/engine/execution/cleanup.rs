@@ -3,7 +3,7 @@
 use super::super::{Engine, Event, approval};
 use super::{Doomed, Rows};
 use crate::plan::Action;
-use futures::future::join_all;
+use futures_util::future::join_all;
 use spelter_core::{Delete, Error, ErrorKind, Identity, Observe, Result, Retired, Row, Transition};
 use std::collections::BTreeSet;
 use std::time::Instant;

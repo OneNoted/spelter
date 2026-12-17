@@ -3706,7 +3706,7 @@ name = "spelter"
 version = "0.1.0"
 dependencies = [
  "clap",
- "futures",
+ "futures-util",
  "getrandom 0.4.4",
  "ignore",
  "inventory",
@@ -3809,6 +3809,7 @@ name = "spelter-engine"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "futures-util",
  "getrandom 0.4.4",
  "globset",
  "ring",

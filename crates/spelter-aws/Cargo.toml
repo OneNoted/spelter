@@ -37,7 +37,7 @@ aws-sdk-iam = "1.144.0"
 aws-sdk-lambda = "1.165.0"
 aws-sdk-sts = "1.133.0"
 sha2 = "0.11.3"
-tokio = { version = "1.54.1", features = ["process", "fs", "time", "macros", "rt-multi-thread", "net", "io-util"] }
+tokio = { version = "1.54.1", features = ["process", "fs", "macros", "rt", "net", "io-util"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(spelter_function)'.dependencies]

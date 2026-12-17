@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use futures::future::LocalBoxFuture;
+use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
     Call, Data, Document, Error, Expr, Given, Hidden, Hole, Inputs, Opaque, Partial, Program, Ref,

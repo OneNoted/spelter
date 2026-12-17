@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Cloud, Widget};
-use spelter::futures::{FutureExt, join};
+use spelter::futures::FutureExt;
 use spelter::{Action, Error, MemoryState, Options, prelude::*};
 use std::panic::AssertUnwindSafe;
 
@@ -41,7 +41,7 @@ async fn shared_and_concurrent_isolated_stages_keep_their_own_resources() {
         tokio::task::yield_now().await;
         deployment.output::<String>("name")
     };
-    let (a, b) = join!(suite.run(check), suite.run(check));
+    let (a, b) = tokio::join!(suite.run(check), suite.run(check));
     assert_ne!(a.unwrap(), b.unwrap());
     assert_eq!(local.names(), [name]);
     assert_eq!(live.names().len(), 1);
