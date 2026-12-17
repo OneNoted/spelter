@@ -1029,6 +1029,14 @@ spec:
                             "immutable":true,"data":{"revision":revision}})],
                     )?)?;
                     ns.chart(Chart::local("migrate", chart).values(json!({"revision":revision})))?;
+                    let role = if second { "edit" } else { "view" };
+                    ns.apply(
+                        "reader",
+                        json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding",
+                            "metadata":{"name":"reader"},
+                            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":role},
+                            "subjects":[{"kind":"ServiceAccount","name":"default"}]}),
+                    )?;
                     Ok(())
                 }
             })
@@ -1050,6 +1058,7 @@ spec:
         ("deployment", "pinned"),
         ("configmap", "frozen"),
         ("job", "migrate"),
+        ("rolebinding", "reader"),
     ];
     app("one").deploy(&options).await?;
     let before = objects.map(|(kind, name)| uid(kind, name));
@@ -1061,7 +1070,7 @@ spec:
         .filter(|c| c.action == Action::Replace)
         .map(|c| c.id.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(replaced.len(), 5, "{}", plan.render(false));
+    assert_eq!(replaced.len(), 6, "{}", plan.render(false));
     let once = plan.change("once").unwrap();
     assert!(
         once.props
@@ -1120,6 +1129,85 @@ spec:
         "{error}"
     );
     next.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn changes_that_would_delete_data_fail_the_plan_and_leave_the_object() -> Result<()> {
+    let ns = format!("keep-{}", std::process::id());
+    let group = format!("{ns}.spelter.test");
+    kubectl(&["create", "namespace", &ns]);
+    // An operator's custom resource that may never change a field.
+    let definition = json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+        "metadata":{"name":format!("frozens.{group}")},
+        "spec":{"group":group,"scope":"Namespaced","names":{"kind":"Frozen","plural":"frozens","singular":"frozen"},
+            "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{
+            "spec":{"type":"object","properties":{"size":{"type":"string","x-kubernetes-validations":[
+                {"rule":"self == oldSelf","message":"field is immutable"}]}}}}}}}]}});
+    let file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(&file, &definition)?;
+    kubectl(&["create", "-f", file.path().to_str().unwrap()]);
+    kubectl(&[
+        "wait",
+        "--for=condition=Established",
+        &format!("crd/frozens.{group}"),
+    ]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |changed: Option<&'static str>| {
+        let (name, group) = (ns.clone(), group.clone());
+        Stack::new("keep")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let (name, group) = (name.clone(), group.clone());
+                async move {
+                    let ns = Namespace::existing(&cx, name);
+                    let class = if changed == Some("data") { "fast" } else { "standard" };
+                    ns.apply("data", json!({"apiVersion":"v1","kind":"PersistentVolumeClaim",
+                        "metadata":{"name":"data"},"spec":{"storageClassName":class,
+                            "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}))?;
+                    let size = if changed == Some("db") { "2Mi" } else { "1Mi" };
+                    let labels = json!({"app":"db"});
+                    ns.apply("db", json!({"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"db"},
+                        "spec":{"replicas":0,"serviceName":"db","selector":{"matchLabels":labels},
+                            "template":{"metadata":{"labels":labels},"spec":{"containers":[{"name":"db","image":ALPINE}]}},
+                            "volumeClaimTemplates":[{"metadata":{"name":"files"},"spec":{
+                                "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":size}}}}]}}))?;
+                    let size = if changed == Some("frozen") { "large" } else { "small" };
+                    ns.apply("frozen", json!({"apiVersion":format!("{group}/v1"),"kind":"Frozen",
+                        "metadata":{"name":"frozen"},"spec":{"size":size}}))?;
+                    Ok(())
+                }
+            })
+    };
+    let uids = || {
+        [
+            "persistentvolumeclaim/data".to_owned(),
+            "statefulset/db".to_owned(),
+            format!("frozens.{group}/frozen"),
+        ]
+        .map(|object| kubectl(&["-n", &ns, "get", &object, "-o", "jsonpath={.metadata.uid}"]))
+    };
+    let original = app(None);
+    original.deploy(&options).await?;
+    let before = uids();
+    for (id, field) in [("data", "spec"), ("db", "spec"), ("frozen", "spec.size")] {
+        let changed = app(Some(id));
+        let error = changed.plan(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("cannot change {field} in place"))
+                && error.contains("delete it yourself"),
+            "{error}"
+        );
+        assert!(changed.deploy(&options).await.is_err());
+        assert_eq!(uids(), before, "{id} was touched");
+    }
+    assert!(original.plan(&options).await?.is_noop());
+    original.destroy(&options).await?;
+    kubectl(&["delete", "crd", &format!("frozens.{group}")]);
     kubectl(&["delete", "namespace", &ns, "--wait=false"]);
     Ok(())
 }

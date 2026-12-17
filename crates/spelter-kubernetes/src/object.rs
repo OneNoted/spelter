@@ -6,6 +6,7 @@ use std::{
 use kube::{
     Api, ResourceExt,
     api::{DeleteParams, DynamicObject, Patch, PatchParams, PostParams, Preconditions},
+    core::{Status, response::StatusCause},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -335,32 +336,96 @@ fn manager_conflict(manifest: &Manifest, status: &kube::core::Status) -> Option<
     )))
 }
 
-// Phrases the API server uses when an update would change a field that
-// can only be set at creation, the most specific first.
-const IMMUTABLE: [&str; 6] = [
-    "field is immutable",
-    "may not change once set",
-    "cannot change roleRef",
-    "may not change fields other than",
-    "for fields other than",
-    "immutable",
-];
-
 fn first_line(message: &str) -> &str {
     message.lines().next().unwrap_or_default()
 }
 
-/// The fields of a refused update that can only be set at creation, when
-/// those are the only problems. Such a change needs a new object.
-fn immutable_fields(status: &kube::core::Status) -> Option<Vec<String>> {
-    let causes = &status.details.as_ref()?.causes;
-    let immutable = |cause: &kube::core::response::StatusCause| {
-        IMMUTABLE
-            .iter()
-            .any(|phrase| first_line(&cause.message).contains(phrase))
+/// The first condition of this type and status.
+fn condition<'a>(status: &'a Value, kind: &str, truth: &str) -> Option<&'a Value> {
+    status["conditions"]
+        .as_array()?
+        .iter()
+        .find(|c| c["type"] == kind && c["status"] == truth)
+}
+
+/// Kubernetes sets some fields only at creation. Spelter recreates an object
+/// to change one only where that is what a person would do and recreating
+/// loses nothing. Each entry is the cause a Kubernetes 1.36 API server reports
+/// for the refused update. Every other refused change is an error, in
+/// particular on a PersistentVolumeClaim, PersistentVolume, StatefulSet,
+/// Namespace, CustomResourceDefinition or custom resource, which can hold
+/// data. Secret bodies never pass through Object (see Manifest), and a
+/// generated key replaces itself.
+fn recreatable(manifest: &Manifest, live: &Value, cause: &StatusCause) -> bool {
+    let field = cause.field.as_str();
+    match (
+        manifest.group_version().0,
+        manifest.kind(),
+        cause.reason.as_str(),
+    ) {
+        // "spec.clusterIPs[0]: may not change once set". Clients find the
+        // Service by its DNS name, which stays. Only for type ClusterIP: a
+        // node port or a load balancer's address would be lost with it.
+        ("", "Service", "FieldValueInvalid") => {
+            live["spec"]["type"] == "ClusterIP"
+                && (field == "spec.clusterIP" || field.starts_with("spec.clusterIPs["))
+        }
+        // "spec.selector: field is immutable". Its pods keep no state, and a
+        // rolling Deployment's old pods serve until the new ones are ready.
+        ("apps", "Deployment", "FieldValueInvalid") => field == "spec.selector",
+        // "spec.template", or "spec.template.spec" while suspended. A changed
+        // Job is a new run. Only once it has finished, never cutting one short.
+        ("batch", "Job", "FieldValueInvalid") => {
+            (field == "spec.template" || field.starts_with("spec.template."))
+                && ["Complete", "Failed"]
+                    .iter()
+                    .any(|kind| condition(&live["status"], kind, "True").is_some())
+        }
+        // "data: field is immutable when `immutable` is set". The stack
+        // declares every key, and nobody can have added one since.
+        ("", "ConfigMap", "FieldValueForbidden") => {
+            matches!(field, "data" | "binaryData" | "immutable")
+        }
+        // "roleRef: cannot change roleRef". A binding holds nothing, and
+        // `kubectl auth reconcile` recreates one the same way.
+        (
+            "rbac.authorization.k8s.io",
+            "RoleBinding" | "ClusterRoleBinding",
+            "FieldValueInvalid",
+        ) => field == "roleRef",
+        _ => false,
+    }
+}
+
+/// An update that Kubernetes refuses. If it would accept the same object
+/// new, the refusal is about changing it in place.
+async fn refused(
+    api: &Api<DynamicObject>,
+    manifest: &Manifest,
+    owner: &str,
+    status: &Status,
+) -> Error {
+    let params = PostParams {
+        dry_run: true,
+        field_manager: Some(format!("spelter-{owner}")),
     };
-    (status.code == 422 && !causes.is_empty() && causes.iter().all(immutable))
-        .then(|| causes.iter().map(|cause| cause.field.clone()).collect())
+    let created = match serde_json::from_value(manifest.desired(owner)) {
+        Ok(object) => api.create(&params, &object).await,
+        Err(error) => return error.into(),
+    };
+    match created {
+        // Validation and admission run before the name is checked.
+        Err(kube::Error::Api(new)) if new.code == 409 => {}
+        Err(error) => return classify(error),
+        Ok(_) => {}
+    }
+    in_place(
+        manifest,
+        status,
+        "Kubernetes takes that only in a new object, and Spelter recreates one only where \
+         nothing it holds is lost. Declare a new object beside it, or delete it yourself if \
+         what it holds can go, and deploy again",
+    )
 }
 
 // Describe a rejected object by field and kind of problem only. The API
@@ -392,18 +457,15 @@ fn invalid(status: &kube::core::Status) -> String {
             let problem = if rule {
                 line.to_owned()
             } else {
-                let kind = match cause.reason.as_str() {
+                match cause.reason.as_str() {
                     "FieldValueInvalid" => "invalid value",
                     "FieldValueNotSupported" => "unsupported value",
                     "FieldValueDuplicate" => "duplicate value",
                     "FieldValueNotFound" => "not found",
                     "FieldValueTypeInvalid" => "invalid type",
                     _ => "rejected",
-                };
-                match IMMUTABLE.iter().find(|phrase| line.ends_with(*phrase)) {
-                    Some(phrase) => format!("{kind}, {phrase}"),
-                    None => kind.to_owned(),
                 }
+                .to_owned()
             };
             format!("{}: {problem}", cause.field)
         })
@@ -442,9 +504,15 @@ fn classify(error: kube::Error) -> Error {
     }
 }
 
-fn in_place(manifest: &Manifest, fields: &[String]) -> Error {
+fn in_place(manifest: &Manifest, status: &Status, advice: &str) -> Error {
+    let fields = status
+        .details
+        .iter()
+        .flat_map(|details| &details.causes)
+        .map(|cause| cause.field.as_str())
+        .collect::<Vec<_>>();
     Error::conflict(format!(
-        "{} cannot change {} in place. Plan again to replace it",
+        "{} cannot change {} in place. {advice}",
         manifest.key(),
         fields.join(", ")
     ))
@@ -452,13 +520,7 @@ fn in_place(manifest: &Manifest, fields: &[String]) -> Error {
 
 fn readiness(manifest: &Manifest, object: &DynamicObject) -> Result<bool> {
     let status = &object.data["status"];
-    let condition = |kind: &str, truth: &str| {
-        status["conditions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|c| c["type"] == kind && c["status"] == truth)
-    };
+    let condition = |kind: &str, truth: &str| condition(status, kind, truth);
     let observed = || {
         status["observedGeneration"].as_i64().unwrap_or_default()
             >= object.metadata.generation.unwrap_or_default()
@@ -594,8 +656,8 @@ fn attributes(
     })
 }
 
-/// Create or update the object. An update that only changes fields fixed
-/// at creation returns those fields instead, so planning can replace it.
+/// Create or update the object. An update that Kubernetes refuses as
+/// invalid returns the refusal, so planning can decide what to do.
 async fn submit(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -603,7 +665,7 @@ async fn submit(
     current: Option<&DynamicObject>,
     dry_run: bool,
     secrets: Option<&str>,
-) -> Result<std::result::Result<DynamicObject, Vec<String>>> {
+) -> Result<std::result::Result<DynamicObject, Box<Status>>> {
     let manager = format!("spelter-{owner}");
     let mut desired = manifest.desired(owner);
     if let Some(secrets) = secrets {
@@ -642,8 +704,8 @@ async fn submit(
                 if let Some(conflict) = manager_conflict(manifest, &status) {
                     return Err(conflict);
                 }
-                if let Some(fields) = immutable_fields(&status) {
-                    return Ok(Err(fields));
+                if status.code == 422 {
+                    return Ok(Err(status));
                 }
                 Err(classify(kube::Error::Api(status)))
             }
@@ -1307,16 +1369,22 @@ impl Provider<Object> for Kubernetes {
                 secrets.as_deref(),
             )
             .await?;
-            match submitted {
-                // The plan's changed props name the fields. The same name
-                // cannot exist twice, so the old object goes first.
-                Err(_) if req.prior.is_some() => {
+            if let Err(status) = submitted {
+                let live = serde_json::to_value(&current)?;
+                let causes = status.details.iter().flat_map(|d| &d.causes);
+                if req.prior.is_some()
+                    && causes.clone().next().is_some()
+                    && causes
+                        .into_iter()
+                        .all(|cause| recreatable(manifest, &live, cause))
+                {
+                    // The plan's changed props name the fields. The same name
+                    // cannot exist twice, so the old object goes first.
                     return Ok(
                         Forecast::<Object>::replace_delete_first().know(|out| &out.name, &name)
                     );
                 }
-                Err(fields) => return Err(in_place(manifest, &fields)),
-                Ok(_) => {}
+                return Err(refused(&api, manifest, req.identity.instance, &status).await);
             }
         }
         Ok(req.forecast().know(|out| &out.name, &name))
@@ -1364,7 +1432,7 @@ impl Provider<Object> for Kubernetes {
             secrets,
         )
         .await?
-        .map_err(|fields| in_place(manifest, &fields))?;
+        .map_err(|status| in_place(manifest, &status, "Plan again"))?;
         let object = submit(
             &api,
             manifest,
@@ -1374,7 +1442,7 @@ impl Provider<Object> for Kubernetes {
             secrets,
         )
         .await?
-        .map_err(|fields| in_place(manifest, &fields))?;
+        .map_err(|status| in_place(manifest, &status, "Plan again"))?;
         let object = finish_create(&api, manifest, req.identity.instance, object).await?;
         let attrs = self
             .wait_ready(
@@ -1530,14 +1598,8 @@ mod admission {
             "spec.template.spec.containers[0].ports[0].containerPort",
             "Invalid value: 70000: must be between 1 and 65535, inclusive",
         )?;
-        assert_eq!(
-            immutable_fields(&template),
-            Some(vec!["spec.template".into()])
-        );
-        assert_eq!(immutable_fields(&pod), Some(vec!["spec".into()]));
-        assert_eq!(immutable_fields(&port), None);
         for (status, expected) in [
-            (template, "spec.template: invalid value, field is immutable"),
+            (template, "spec.template: invalid value"),
             (
                 pod,
                 "spec: Forbidden: pod updates may not change fields other than",
@@ -1552,6 +1614,53 @@ mod admission {
             assert!(
                 !text.contains("plain-env") && !text.contains("70000"),
                 "{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_listed_kinds_and_fields_are_recreated() -> Result<()> {
+        // apiVersion, kind, Service type or Job condition, cause, recreated
+        let cases = "
+            v1 Service ClusterIP FieldValueInvalid spec.clusterIPs[0] yes
+            v1 Service NodePort FieldValueInvalid spec.clusterIPs[0] no
+            v1 Service ClusterIP FieldValueInvalid spec.ports[0].port no
+            apps/v1 Deployment - FieldValueInvalid spec.selector yes
+            apps/v1 Deployment - FieldValueRequired spec.selector no
+            apps/v1 DaemonSet - FieldValueInvalid spec.selector no
+            apps/v1 StatefulSet - FieldValueForbidden spec no
+            batch/v1 Job Complete FieldValueInvalid spec.template yes
+            batch/v1 Job Failed FieldValueInvalid spec.template.spec yes
+            batch/v1 Job - FieldValueInvalid spec.template no
+            batch/v1 Job Complete FieldValueInvalid spec.completions no
+            v1 ConfigMap - FieldValueForbidden data yes
+            rbac.authorization.k8s.io/v1 RoleBinding - FieldValueInvalid roleRef yes
+            rbac.authorization.k8s.io/v1 ClusterRoleBinding - FieldValueInvalid roleRef yes
+            v1 PersistentVolumeClaim - FieldValueForbidden spec no
+            v1 PersistentVolume - FieldValueForbidden spec.persistentvolumesource no
+            v1 Namespace - FieldValueInvalid metadata.name no
+            v1 Pod - FieldValueForbidden spec no
+            example.org/v1 Database - FieldValueInvalid spec.size no
+            apiextensions.k8s.io/v1 CustomResourceDefinition - FieldValueInvalid spec.scope no";
+        for case in cases.trim().lines() {
+            let [version, kind, state, reason, field, expected] =
+                case.split_whitespace().collect::<Vec<_>>()[..]
+            else {
+                panic!("{case}");
+            };
+            let manifest =
+                Manifest::new(json!({"apiVersion":version,"kind":kind,"metadata":{"name":"x"}}))?;
+            let live = json!({"spec":{"type":state},"status":{"conditions":[{"type":state,"status":"True"}]}});
+            let cause = StatusCause {
+                reason: reason.into(),
+                field: field.into(),
+                message: String::new(),
+            };
+            assert_eq!(
+                recreatable(&manifest, &live, &cause),
+                expected == "yes",
+                "{case}"
             );
         }
         Ok(())
