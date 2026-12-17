@@ -163,22 +163,27 @@ fn cargo_features(
 
 impl Project<'_> {
     fn host(&self, operation: &str) -> io::Result<Command> {
-        let manifest = match self.entry {
-            Entry::Standalone if self.features.is_none() => sdk::prepare(self.dir)?,
-            _ => self.dir.join("Cargo.toml"),
+        let standalone = matches!(self.entry, Entry::Standalone if self.features.is_none());
+        let manifest = if standalone {
+            sdk::prepare(self.dir)?
+        } else {
+            self.dir.join("Cargo.toml")
         };
-        let mut cargo = sdk::cargo(self.dir);
+        let target_dir = if standalone {
+            sdk::standalone_target(self.dir)
+        } else {
+            sdk::workspace_target(self.dir)
+        };
+        let mut cargo = sdk::cargo_in(self.dir, &target_dir);
+        cargo.args([operation, "--quiet"]);
+        if standalone || sdk::is_ci() {
+            cargo.arg("--locked");
+        }
+        if sdk::needs_host_target_flag(self.dir) {
+            cargo.args(["--target", "host-tuple"]);
+        }
         cargo
-            .args([
-                operation,
-                "--quiet",
-                "--locked",
-                "--target",
-                "host-tuple",
-                "--bin",
-                self.entry.binary(),
-                "--manifest-path",
-            ])
+            .args(["--bin", self.entry.binary(), "--manifest-path"])
             .arg(manifest);
         for feature in self.features.iter().flatten() {
             cargo.arg("--features").arg(feature);
@@ -257,6 +262,10 @@ fn start_worker(
         Err(_) => std::thread::available_parallelism().map_or(1, usize::from),
     };
     if jobs < 2 || spelter_worker::build::bindgen_version(dir).is_none() {
+        return Ok(None);
+    }
+    // Avoid racing two Cargo processes creating Cargo.lock on a brand-new project.
+    if !sdk::is_ci() && !dir.join("Cargo.lock").is_file() {
         return Ok(None);
     }
     let mut wasm = spelter_worker::build::dev_compile(dir)
@@ -384,7 +393,7 @@ fn run() -> io::Result<ExitCode> {
     let compile_worker = project.worker
         && args.first().is_some_and(|arg| arg == "dev")
         && !flags.clone().any(|arg| arg == "-h" || arg == "--help")
-        && (!sdk::host_target(project.dir).exists() || flags.any(|arg| arg == "--prepare"));
+        && (!sdk::worker_warm(project.dir) || flags.any(|arg| arg == "--prepare"));
     let mut stack = Command::new(build(&project, compile_worker)?);
     stack
         .current_dir(project.dir)

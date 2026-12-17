@@ -7,18 +7,91 @@ const SOURCES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/sdk.rs"));
 const WORKSPACE: &str = include_str!("../../../Cargo.toml");
 const LOCK: &[u8] = include_bytes!("../../../Cargo.lock");
 
-pub fn host_target(dir: &Path) -> PathBuf {
+pub fn workspace_target(dir: &Path) -> PathBuf {
+    let has_workspace = |manifest: &Path| {
+        fs::read_to_string(manifest)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .is_some_and(|table| table.contains_key("workspace"))
+    };
+    if has_workspace(&dir.join("Cargo.toml")) {
+        return dir.join("target");
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        let manifest = ancestor.join("Cargo.toml");
+        if manifest.is_file() && has_workspace(&manifest) {
+            return ancestor.join("target");
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    dir.join("target")
+}
+
+pub fn standalone_target(dir: &Path) -> PathBuf {
     dir.join("target/spelter/host")
 }
 
+pub fn worker_warm(dir: &Path) -> bool {
+    workspace_target(dir).join("spelter/wasm").exists()
+}
+
+pub fn is_ci() -> bool {
+    std::env::var_os("CI").is_some_and(|value| {
+        !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+    })
+}
+
+/// True when Cargo's environment or config selects an explicit default build
+/// target (such as `wasm32-unknown-unknown`), so host commands must override it
+/// with `--target host-tuple`. When unset, omitting `--target` lets the
+/// launcher share `target/debug` with the user's `cargo build` and `cargo test`.
+pub fn needs_host_target_flag(dir: &Path) -> bool {
+    if std::env::var_os("CARGO_BUILD_TARGET").is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    let sets_target = |path: &Path| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|table| table.get("build")?.get("target").cloned())
+            .is_some()
+    };
+    for ancestor in dir.ancestors() {
+        for name in [".cargo/config.toml", ".cargo/config"] {
+            if sets_target(&ancestor.join(name)) {
+                return true;
+            }
+        }
+    }
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+    {
+        for name in ["config.toml", "config"] {
+            if sets_target(&cargo_home.join(name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The host and conformance suite both run code from the current project.
-/// A shared target directory must never select another project's executable.
-pub fn cargo(dir: &Path) -> Command {
+/// Pinning the project's workspace target directory overrides any shared
+/// `CARGO_TARGET_DIR` / `CARGO_BUILD_BUILD_DIR` while still sharing build
+/// artifacts with the user's own `cargo build` and `cargo test`.
+pub fn cargo_in(dir: &Path, target_dir: &Path) -> Command {
     let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     spelter_core::cargo_environment(&mut cargo);
-    spelter_core::cargo_output_directory(&mut cargo, &host_target(dir));
+    spelter_core::cargo_output_directory(&mut cargo, target_dir);
     cargo.current_dir(dir);
     cargo
+}
+
+pub fn cargo(dir: &Path) -> Command {
+    cargo_in(dir, &workspace_target(dir))
 }
 
 // Keep file mtimes stable so Cargo can reuse the previous compilation.
@@ -101,7 +174,7 @@ pub fn prepare(root: &Path) -> io::Result<PathBuf> {
 /// unlinked crates. All subsequent launcher builds run with --locked.
 pub fn prepare_lock(dir: &Path) -> io::Result<()> {
     install(&dir.join("Cargo.lock"), LOCK)?;
-    let status = cargo(dir)
+    let status = cargo_in(dir, &standalone_target(dir))
         .args(["tree", "--target", "host-tuple", "--depth", "0", "--quiet"])
         .stdout(Stdio::null())
         .status()?;

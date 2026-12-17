@@ -41,6 +41,7 @@ fn worker_dev_shares_jobs_on_first_use_and_rebuilds() {
         "[package.metadata.spelter]\nbin = 'web'\nworker = true\n",
     )
     .unwrap();
+    fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
     for (name, script) in [
         ("wasm-bindgen", "echo 'wasm-bindgen 0.2.130'"),
         ("web", "echo started"),
@@ -111,7 +112,7 @@ esac"#,
     fs::write(root.join("invalid"), "").unwrap();
     launch(&["dev"], "5", false, &["native 3", "wasm 2"]);
     fs::remove_file(root.join("invalid")).unwrap();
-    fs::create_dir_all(root.join("target/spelter/host")).unwrap();
+    fs::create_dir_all(root.join("target/spelter/wasm")).unwrap();
     launch(&["dev"], "5", true, &["native 5"]);
     launch(
         &["dev", "--", "test", "--prepare"],
@@ -120,6 +121,90 @@ esac"#,
         &["native 5"],
     );
     launch(&["dev", "--prepare"], "5", false, &["native 3", "wasm 2"]);
+}
+
+#[test]
+fn fresh_project_plans_without_a_lockfile_and_shares_target_with_cargo_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+[package]
+name = "fresh"
+version = "0.1.0"
+edition = "2024"
+[package.metadata.spelter]
+bin = "fresh"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { println!("planned {}", std::env::args().nth(1).unwrap_or_default()); }"#,
+    )
+    .unwrap();
+    assert!(!root.join("Cargo.lock").exists());
+
+    // Locally, without CI set and without CARGO_BUILD_TARGET, cargo spelter
+    // creates Cargo.lock and compiles into target/debug alongside cargo build.
+    let local = cli(root)
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CI")
+        .args(["plan"])
+        .output()
+        .unwrap();
+    assert!(
+        local.status.success(),
+        "{}",
+        String::from_utf8_lossy(&local.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&local.stdout).trim(),
+        "planned plan"
+    );
+    assert!(root.join("Cargo.lock").is_file());
+    assert!(
+        root.join("target/debug/fresh").is_file() || root.join("target/debug/fresh.exe").is_file()
+    );
+    assert!(!root.join("target/spelter/host").exists());
+
+    // In CI, a missing lockfile still fails because --locked is enforced.
+    fs::remove_file(root.join("Cargo.lock")).unwrap();
+    let ci = cli(root)
+        .env_remove("CARGO_BUILD_TARGET")
+        .env("CI", "true")
+        .args(["plan"])
+        .output()
+        .unwrap();
+    assert!(!ci.status.success());
+    let stderr = String::from_utf8_lossy(&ci.stderr);
+    assert!(stderr.contains("--locked"), "{stderr}");
+
+    // A project whose .cargo/config.toml sets a cross default target still builds
+    // and runs its native host stack binary.
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\ntarget = \"wasm32-unknown-unknown\"\n",
+    )
+    .unwrap();
+    let cross = cli(root)
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CI")
+        .args(["plan"])
+        .output()
+        .unwrap();
+    assert!(
+        cross.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cross.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cross.stdout).trim(),
+        "planned plan"
+    );
 }
 
 #[test]

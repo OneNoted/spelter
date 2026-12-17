@@ -309,17 +309,13 @@ pub struct TestProvider {
 }
 
 pub fn test(test: TestProvider) -> io::Result<ExitCode> {
-    let mut cargo = super::sdk::cargo(&std::env::current_dir()?);
-    cargo.args([
-        "test",
-        "--no-run",
-        "--color",
-        "never",
-        "--target",
-        "host-tuple",
-        "--test",
-        "conformance",
-    ]);
+    let dir = std::env::current_dir()?;
+    let mut cargo = super::sdk::cargo(&dir);
+    cargo.args(["test", "--no-run", "--color", "never"]);
+    if super::sdk::needs_host_target_flag(&dir) {
+        cargo.args(["--target", "host-tuple"]);
+    }
+    cargo.args(["--test", "conformance"]);
     for (enabled, flag) in [
         (test.release, "--release"),
         (test.locked, "--locked"),

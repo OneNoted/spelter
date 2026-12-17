@@ -50,7 +50,7 @@ pub fn configure(command: &mut Command, dir: &Path, target: Target) -> Result<()
         .canonicalize()?;
     let output = match target {
         Target::Browser => dir.canonicalize()?.join("target"),
-        Target::Worker => root.join("target"),
+        Target::Worker => root.join("target/spelter/wasm"),
     };
     cargo_output_directory(command, &output);
     let mut flags = vec![format!("--remap-path-prefix={}=/app", root.display())];
@@ -86,12 +86,12 @@ fn dev(dir: &Path, operation: &str) -> Result<Command> {
     command
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("WASM_BINDGEN_USE_JS_SYS", "1")
-        .args([
-            operation,
-            "--locked",
-            "--lib",
-            "--target",
-            "wasm32-unknown-unknown",
-        ]);
+        .arg(operation);
+    if std::env::var_os("CI").is_some_and(|value| {
+        !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+    }) {
+        command.arg("--locked");
+    }
+    command.args(["--lib", "--target", "wasm32-unknown-unknown"]);
     Ok(command)
 }
