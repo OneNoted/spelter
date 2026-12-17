@@ -1,4 +1,4 @@
-import Approval
+import Report
 
 open Spelter
 set_option warningAsError true
@@ -14,6 +14,9 @@ set_option warningAsError true
 #print axioms exactPolicy
 #print axioms authorizedSecret
 #print axioms authorizedBinding
+#print axioms addingGrant
+#print axioms unknownAllows
+#print axioms permitsMayDo
 
 namespace Tests
 
@@ -61,3 +64,78 @@ def compare (a : Access) : Comparison := ⟨allow access, allow a⟩
 #guard !(permits (compare {access with subject := {subject with additional := none}}))
 
 end Tests
+
+namespace Statements
+
+open Lean (Json)
+
+def lambda : Subject :=
+  ⟨"App", "AWS.Lambda.Function", false, false, none, some 1, none, none, some "{}"⟩
+
+def stackFor (s : Subject) (bindings : List Binding := []) : Stack :=
+  let p : Policy := ⟨"spelter.permissions.v1", "test", "dev", false, [⟨s, bindings, [], []⟩], [], []⟩
+  p.interpret decode
+
+def provider (kind text : String) : Stack :=
+  stackFor {lambda with kind, additional := some text}
+
+def iam (text : String) : Stack :=
+  stackFor lambda [⟨"test", text⟩]
+
+def wildcard := iam r#"[{"actions":["S3:g*T*eCt*","s3:List*"],"effect":"Allow","resources":[{"$ref":["Data","arn"]}]}]"#
+#guard wildcard.mayDo "App" .getObject (.resource "Data")
+#guard wildcard.mayDo "App" .getObjectVersion (.resource "Data")
+#guard wildcard.mayDo "App" .listBucket (.resource "Data")
+#guard !(wildcard.mayDo "App" .getObject (.objects "Data"))
+#guard !(wildcard.mayDo "App" .listBucket (.resource "Other"))
+#guard !(wildcard.mayDo "App" .putObject (.resource "Data"))
+#guard !(wildcard.mayDo "Other" .listBucket (.resource "Data"))
+
+def objects := iam r#"[{"actions":["*"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Data","arn"]},"/archive/","*"]}]}]"#
+#guard objects.mayDo "App" .putObject (.objects "Data")
+#guard !(objects.mayDo "App" .putObject (.objects "Other"))
+#guard !(objects.mayDo "App" .listBucket (.resource "Data"))
+
+def global := iam r#"[{"actions":["sqs:*Message"],"effect":"Allow","resources":["*"]}]"#
+#guard global.mayDo "App" .deleteMessage (.resource "Any")
+#guard !(global.mayDo "App" .getQueueAttributes (.resource "Any"))
+
+def basic := provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole","publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#
+#guard basic.mayDo "App" .putLogEvents (.logGroup "unrelated")
+#guard !(basic.mayDo "App" .deleteMessage (.resource "Queue"))
+#guard basic.mayDo "stranger" .invokeFunctionUrl (.resource "App")
+#guard basic.mayDo "stranger" .invokeFunction (.resource "App")
+#guard !(basic.mayDo "stranger" .invokeFunction (.resource "Other"))
+
+-- A single unsupported element poisons the entire request, including in
+-- apparently irrelevant grants, on both symbolic and literal targets.
+#guard [
+  iam r#"[{"actions":["s3:GetObject","s3:Unknown"],"effect":"Allow","resources":["*"]}]"#,
+  iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$ref":["Data","name"]}]}]"#,
+  iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Data","arn"]},{"$secret":"key"}]}]}]"#,
+  iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":["arn:aws:s3:::data/*"]}]"#,
+  iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":["*"],"condition":{}}]"#,
+  iam r#"[{"actions":["s3:GetObject"],"effect":"Deny","resources":["*"]}]"#,
+  provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/Other"}"#,
+  provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole","extra":{}}"#,
+  stackFor {lambda with additional := none}
+].all fun s => s.mayDo "App" .deleteMessage (.resource "Queue") &&
+               s.mayDo "App" .deleteObject (.objects "Elsewhere")
+
+def role := provider "Kubernetes.Object" r#"{"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["secrets"],"resourceNames":["db"]}]}"#
+#guard role.mayDo "App" (.verb "get") (.api "" "secrets" "db")
+#guard !(role.mayDo "App" (.verb "list") (.api "" "secrets" "db"))
+#guard !(role.mayDo "App" (.verb "get") (.api "" "secrets" "other"))
+
+def mounts := provider "Kubernetes.Object" r#"{"containers":[{"env":[{"valueFrom":{"secretKeyRef":{"name":"db","key":"pw"}}}]}],"volumes":[{"name":"data","configMap":{"name":"config"}}]}"#
+#guard mounts.mayDo "App" .mountSecret (.key "db" "pw")
+#guard !(mounts.mayDo "App" .mountSecret (.key "db" "root"))
+#guard mounts.mayDo "App" .mountConfig (.key "config" "anything")
+
+def worker := provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"d1","id":"abc"},"AI":{"type":"ai"}}}"#
+#guard worker.mayDo "App" .bind (.worker "DB" "d1" ["abc"])
+#guard worker.mayDo "App" .bind (.worker "AI" "ai" [])
+#guard !(worker.mayDo "App" .bind (.worker "DB" "d1" ["def"]))
+#guard !(worker.mayDo "App" .bind (.worker "DB" "service" ["abc"]))
+
+end Statements

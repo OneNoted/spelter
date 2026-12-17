@@ -1,0 +1,134 @@
+"""Run real stack policies and make four independent edits to a copy of Notes."""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+NOTES = ROOT / "examples/notes"
+
+
+def cli(project, *args, failure=False):
+    result = subprocess.run(
+        ["cargo", "run", "--quiet", "--locked", "--", *args, "--stage", "demo"],
+        cwd=project, text=True, capture_output=True,
+    )
+    if bool(result.returncode) != failure:
+        raise AssertionError(f"{project} {args}\n{result.stdout}{result.stderr}")
+    if failure:
+        return result.stdout + result.stderr
+    return result.stdout
+
+
+def restore(policy):
+    """Invert the approval projection after Lean has elaborated the exported term."""
+    def imports(routes):
+        return [{"reference": json.loads(r["name"]), "pointer": r["pointer"]} for r in routes]
+
+    report = {key: policy[key] for key in ("format", "stack", "stage", "resolved")}
+    if policy["secretOutputs"]:
+        report["secret_outputs"] = policy["secretOutputs"]
+    if policy["importedOutputs"]:
+        report["imported_outputs"] = imports(policy["importedOutputs"])
+    report["resources"] = {}
+    for entry in policy["resources"]:
+        subject = entry["subject"]
+        resource = {key: subject[key] for key in ("kind", "lookup", "version", "destination", "target")}
+        if subject["localProvider"]:
+            resource["local"] = True
+        if subject["configuration"] is not None:
+            resource["provider"] = subject["configuration"]
+        if entry["imports"]:
+            resource["imports"] = imports(entry["imports"])
+        access = {"bindings": {b["field"]: json.loads(b["statement"]) for b in entry["bindings"]},
+                  "additional": json.loads(subject["additional"] or "null")}
+        if entry["secrets"]:
+            access["secrets"] = entry["secrets"]
+        resource["access"] = access
+        report["resources"][subject["id"]] = resource
+    return report
+
+
+def round_trip(project):
+    raw = cli(project, "permissions", "--lean")
+    # Use the modules just built and axiom-checked by scripts/check.
+    read = raw + """
+open Spelter
+deriving instance Lean.ToJson for Route
+deriving instance Lean.ToJson for Binding
+deriving instance Lean.ToJson for Subject
+deriving instance Lean.ToJson for Access
+deriving instance Lean.ToJson for Policy
+#eval IO.println (Lean.toJson stack.report).compress
+"""
+    result = subprocess.run(["lean", "--stdin"], input=read, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert restore(json.loads(result.stdout)) == json.loads(cli(project, "permissions", "--json"))
+
+
+UNKNOWN = """
+struct Unknown;
+impl Bindings<lambda::Function> for Unknown {
+    type Wiring = String;
+    fn grant(_: &Scope) -> Result<spelter::Grant<lambda::Function, String>> {
+        Ok(spelter::Grant::new("Custom", "unused")
+            .allow(spelter_aws::iam::Statement::allow(["s3:RestoreObject"], ["*"])))
+    }
+    async fn connect(_: String, _: &lambda::Env) -> Result<Self> { Ok(Self) }
+}
+"""
+
+
+def mutations(root):
+    shutil.copytree(NOTES / "src", root / "src")
+    shutil.copyfile(NOTES / "spelter.lean", root / "spelter.lean")
+    shutil.copyfile(ROOT / "Cargo.lock", root / "Cargo.lock")
+    dependencies = "\n".join(f"{name} = {{ path = {json.dumps(str(ROOT / 'crates' / name))} }}"
+                             for name in ("spelter", "spelter-aws"))
+    (root / "Cargo.toml").write_text(f"""
+[workspace]
+[package]
+name = "notes-policy"
+version = "0.1.0"
+edition = "2024"
+[lib]
+name = "notes"
+[dependencies]
+{dependencies}
+[profile.dev.package."*"]
+debug = 0
+""")
+    subprocess.run(["cargo", "tree", "--offline", "--depth", "0"], cwd=root, check=True)
+    source = root / "src/lib.rs"
+    original = source.read_text()
+    for client, url, expected in [
+        ("s3::DeleteObject<Notes>", "", ["nobody_deletes_notes"]),
+        ("()", ".url(true)", ["only_the_api_is_public"]),
+        ("lambda::SecretValue<WriteToken>", "", ["the_write_token_reaches_only_the_api"]),
+        ("Unknown", "", ["nobody_deletes_notes", "nobody_reads_old_versions",
+                         "may do anything", "s3:RestoreObject"]),
+    ]:
+        other = f'cx.add(lambda::Function::new("Other"){url}.http(other));'
+        handler = f"""
+async fn other(_: &{client}, _: Request) -> Result<Response<Body>, lambda::Error> {{
+    respond(200, "ok")
+}}
+"""
+        source.write_text(original.replace("let api = cx.add(api());", other + "\n    let api = cx.add(api());")
+                          + handler + (UNKNOWN if client == "Unknown" else ""))
+        output = cli(root, "prove", failure=True)
+        print(output, end="")
+        for message in expected:
+            assert message in output, output
+
+
+if __name__ == "__main__":
+    for app in [NOTES, ROOT / "examples/jobs"]:
+        print(cli(app, "prove"), end="")
+        round_trip(app)
+    # Share compiled dependencies with the examples. The copy has a distinct package name.
+    os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
+        mutations(Path(directory))

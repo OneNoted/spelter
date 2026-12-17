@@ -44,7 +44,7 @@ inductive Statement where
   | publicUrl
   | rule (verbs groups resources names : List String)
   | mount (action : Action) (source : String) (key : Option String)
-  | unknown (field reason : String)
+  | unknown (field : Option String) (reason : String)
   deriving Lean.ToExpr
 
 structure Grant where
@@ -60,28 +60,34 @@ structure Stack where
 private def selects (choices : List String) (value : String) : Bool :=
   choices.contains "*" || choices.contains value
 
+private def Statement.exposes : Statement → Bool
+  | .publicUrl | .unknown none _ => true
+  | _ => false
+
+def Statement.allows (st : Statement) (a : Action) (t : Target) : Bool :=
+  match st with
+  | .unknown .. => true
+  | .allow actions resources => actions.contains a && resources.any fun
+    | .any => true
+    | .exact target => target == t
+  -- AWSLambdaBasicExecutionRole v1, Resource "*". The report supplies only its name.
+  -- https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AWSLambdaBasicExecutionRole.html
+  | .basicExecutionRole => [.createLogGroup, .createLogStream, Action.putLogEvents].contains a
+  | .rule verbs groups resources names => match a, t with
+    | .verb v, .api group resource name =>
+      selects verbs v && selects groups group && selects resources resource &&
+        (names.isEmpty || names.contains name)
+    | _, _ => false
+  | .mount action source key => match t with
+    | .key name k => action == a && source == name && (key.isNone || key == some k)
+    | _ => false
+  | .publicUrl => false -- caller access is checked separately
+
 /-- A public URL lets even a caller outside the stack invoke the function via
-    the URL. Other statements are grants to the declaring principal alone. -/
+    the URL. An unknown addition could contain a public URL as well. -/
 def Grant.allows (g : Grant) (who : String) (a : Action) (t : Target) : Bool :=
-  match g.statement with
-  | .publicUrl => t == .resource g.id && (a == .invokeFunctionUrl || a == .invokeFunction)
-  | st => decide (g.id = who) && match st with
-    | .unknown .. => true
-    | .allow actions resources => actions.contains a && resources.any fun
-      | .any => true
-      | .exact target => target == t
-    -- AWSLambdaBasicExecutionRole v1, Resource "*". The report supplies only its name.
-    -- https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AWSLambdaBasicExecutionRole.html
-    | .basicExecutionRole => [.createLogGroup, .createLogStream, Action.putLogEvents].contains a
-    | .rule verbs groups resources names => match a, t with
-      | .verb v, .api group resource name =>
-        selects verbs v && selects groups group && selects resources resource &&
-          (names.isEmpty || names.contains name)
-      | _, _ => false
-    | .mount action source key => match t with
-      | .key name k => action == a && source == name && (key.isNone || key == some k)
-      | _ => false
-    | .publicUrl => false
+  (decide (g.id = who) && g.statement.allows a t) ||
+  (g.statement.exposes && t == .resource g.id && (a == .invokeFunctionUrl || a == .invokeFunction))
 
 def Stack.mayDo (s : Stack) (who : String) (a : Action) (t : Target) : Bool :=
   s.grants.any (·.allows who a t)
@@ -95,9 +101,7 @@ def Stack.readersOfSecret (s : Stack) (name : String) : List String :=
 
 /-- Lambda function URLs. An unknown provider addition could also expose its owner. -/
 def Stack.public (s : Stack) : List String :=
-  s.grants.filterMap fun g => match g.statement with
-    | .publicUrl | .unknown "additional" _ => some g.id
-    | _ => none
+  s.grants.filterMap fun g => if g.statement.exposes then some g.id else none
 
 def Stack.holders (s : Stack) (a : Action) (t : Target) : List String :=
   s.principals.filter fun p => s.mayDo p a t
@@ -136,11 +140,13 @@ abbrev Decoder := Subject → Option Binding → Except String (List Statement)
 def decodeGrants (decode : Decoder) (s : Subject) (b : Option Binding) : List Grant :=
   match decode s b with
   | .ok statements => statements.map (⟨s.id, ·⟩)
-  | .error why => [⟨s.id, .unknown (b.map (·.field) |>.getD "additional") why⟩]
+  | .error why => [⟨s.id, .unknown (b.map (·.field)) why⟩]
+
+def Access.requests (r : Access) : List (Option Binding) :=
+  none :: r.bindings.map some
 
 def Access.grants (r : Access) (decode : Decoder) : List Grant :=
-  decodeGrants decode r.subject none ++
-    r.bindings.flatMap fun b => decodeGrants decode r.subject (some b)
+  r.requests.flatMap (decodeGrants decode r.subject)
 
 def Policy.interpret (p : Policy) (decode : Decoder) : Stack :=
   ⟨p, p.resources.flatMap (·.grants decode)⟩
@@ -150,12 +156,16 @@ theorem addingGrant (s : Stack) (g : Grant) {p a t} (h : s.mayDo p a t) :
   simp [Stack.mayDo] at h ⊢
   exact Or.inr h
 
-theorem unknownAllows {d : Decoder} {s : Subject} {b : Option Binding} {why : String}
-    (failure : d s b = .error why) (a : Action) (t : Target) :
-    (decodeGrants d s b).any (·.allows s.id a t) := by
-  simp only [decodeGrants, failure, List.any_cons, List.any_nil, Bool.or_false]
-  change (decide (s.id = s.id) && true) = true
-  rw [decide_eq_true rfl]
+theorem unknownAllows {d : Decoder} {p : Policy} {r : Access} {b : Option Binding} {why : String}
+    (member : r ∈ p.resources) (asked : b ∈ r.requests) (failure : d r.subject b = .error why)
+    (a : Action) (t : Target) : (p.interpret d).mayDo r.subject.id a t := by
+  let g : Grant := ⟨r.subject.id, .unknown (b.map (·.field)) why⟩
+  have hg : g ∈ decodeGrants d r.subject b := by
+    rw [decodeGrants, failure]
+    exact List.mem_cons_self
+  refine List.any_eq_true.mpr ⟨g, List.mem_flatMap.mpr ⟨r, member,
+    List.mem_flatMap.mpr ⟨b, asked, hg⟩⟩, ?_⟩
+  simp only [g, Grant.allows, Statement.allows, Bool.and_true]
   rfl
 
 theorem permitsMayDo {c : Comparison} (ok : permits c) (d : Decoder) {p a t}
@@ -166,7 +176,10 @@ theorem permitsMayDo {c : Comparison} (ok : permits c) (d : Decoder) {p a t}
   obtain ⟨q, hq, cover⟩ := ((exactPolicy c).mp ok).2 r hr
   have ⟨⟨⟨⟨_, same⟩, bindings⟩, _⟩, _⟩ := (exactCoverage q r).mp cover
   refine List.any_eq_true.mpr ⟨g, List.mem_flatMap.mpr ⟨q, hq, ?_⟩, yes⟩
-  simp only [Access.grants, same, List.mem_append, List.mem_flatMap] at used ⊢
-  exact used.imp_right fun ⟨b, hb, granted⟩ => ⟨b, bindings b hb, granted⟩
+  obtain ⟨b, asked, grant⟩ := List.mem_flatMap.mp used
+  rw [Access.grants, same]
+  refine List.mem_flatMap.mpr ⟨b, ?_, grant⟩
+  simp only [Access.requests, List.mem_cons, List.mem_map] at asked ⊢
+  exact asked.imp_right fun ⟨field, hf, e⟩ => ⟨field, bindings field hf, e⟩
 
 end Spelter

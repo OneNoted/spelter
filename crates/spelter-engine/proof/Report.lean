@@ -269,7 +269,8 @@ elab "permissions% " input:str : term => do
   let stack := policy.interpret decode
   for g in stack.grants do
     if let .unknown field why := g.statement then
-      Lean.logInfo m!"{repr g.id} {repr field} may do anything ({why})"
+      let source := field.map (fun f => s!"binding {repr f}") |>.getD "additional"
+      Lean.logInfo m!"{repr g.id} {source} may do anything ({why})"
   return Lean.toExpr stack
 
 end Spelter
