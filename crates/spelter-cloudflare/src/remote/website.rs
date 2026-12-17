@@ -554,6 +554,58 @@ mod tests {
         assert!(renamed.invalid.unwrap().contains("ID Site"));
     }
 
+    /// A site deployed before Workers were declared in a stack keeps its
+    /// resources: the same IDs, kinds, physical names and props, so with
+    /// the same build its plan is empty. The props below are what that
+    /// version recorded for `Website::new("demo", HOST, App { flag: false })`
+    /// with `#[derive(Worker)] struct App { flag: bool }`.
+    #[tokio::test]
+    async fn a_site_deployed_before_plans_as_unchanged() {
+        let (server, live) = mock_cloud().await;
+        live.lock().unwrap().expected_bindings = Some(serde_json::json!([
+            {"name":"FLAG","type":"plain_text","text":"false"}
+        ]));
+        let modules = built();
+        let package = Package {
+            modules: Artifact::from_path(modules.path()).unwrap(),
+            assets: None,
+        };
+        let state = MemoryState::new();
+        let app = || {
+            demo().site.app(
+                Cloudflare::mock(server.uri()),
+                Some(state.clone()),
+                Source::Pinned(package.clone()),
+            )
+        };
+        let opts = Options::stage("prod");
+        let document = app().document(&opts).await.unwrap().write();
+        let resources = document["resources"].as_array().unwrap();
+        assert_eq!(
+            resources
+                .iter()
+                .map(|r| (r["id"].as_str().unwrap(), r["type"].as_str().unwrap()))
+                .collect::<Vec<_>>(),
+            [
+                ("Site", "Cloudflare.WorkerScript"),
+                ("Apex", "Cloudflare.CustomDomain")
+            ]
+        );
+        let props = &resources[0]["props"];
+        assert_eq!(props["name"], "demo");
+        assert_eq!(props["vars"], serde_json::json!({"FLAG": "false"}));
+        assert_eq!(props["compatibility_date"], "2026-10-01");
+        assert!(props.get("resources").is_none());
+        assert_eq!(resources[1]["props"]["hostname"], HOST);
+        // The domain's first reply is lost, as in the release test.
+        assert!(app().deploy(&opts).await.is_err());
+        app().deploy(&opts).await.unwrap();
+        live.lock().unwrap().writes.clear();
+        assert!(app().plan(&opts).await.unwrap().is_noop());
+        app().deploy(&opts).await.unwrap();
+        assert!(live.lock().unwrap().writes.is_empty());
+    }
+
     #[test]
     fn names_for_distinct_previews_do_not_collide_after_normalization() {
         let site = demo().site;
