@@ -1,9 +1,9 @@
 //! Resolve all rename claims against the saved rows before any provider
 //! plans. The same projection is committed under the stage lock at apply.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use spelter_core::{Document, Error, Result, Row, Status, Step};
+use spelter_core::{Document, Error, Result, Row, Transition, step};
 
 pub(crate) type Rows = BTreeMap<String, Row>;
 
@@ -46,23 +46,31 @@ pub(crate) fn resolve(
                     row.id, row.current.version
                 )));
             }
-            if version > row.current.version {
-                provider.upgrade(spelter_core::Upgrade {
-                    from: row.current.version,
-                    props: &mut row.current.inputs.props,
-                    links: &mut row.links,
-                })?;
-            }
             if kind != row.kind || version != row.current.version {
-                upgraded = true;
-                row.kind = kind.into();
-                row.current.version = version;
-                if row.status == Status::Live {
-                    row.status = Status::Pending(Step::Update);
+                let mut props = row.current.inputs.props.clone();
+                let mut links = row.links.clone();
+                if version > row.current.version {
+                    provider.upgrade(spelter_core::Upgrade {
+                        from: row.current.version,
+                        props: &mut props,
+                        links: &mut links,
+                    })?;
                 }
+                *row = step(
+                    Some(row),
+                    Transition::Upgrade {
+                        kind: kind.into(),
+                        version,
+                        props,
+                        links,
+                    },
+                )?
+                .unwrap();
+                upgraded = true;
             }
         }
-        for old in &mut row.retired {
+        for index in 0..row.retired.len() {
+            let old = &row.retired[index];
             if let Some(provider) = providers.select(&row.kind, &old.provider) {
                 let version = provider.version();
                 if version < old.version {
@@ -72,12 +80,21 @@ pub(crate) fn resolve(
                     )));
                 }
                 if version > old.version {
+                    let mut props = old.props.clone();
                     provider.upgrade(spelter_core::Upgrade {
                         from: old.version,
-                        props: &mut old.props,
+                        props: &mut props,
                         links: &mut [],
                     })?;
-                    old.version = version;
+                    *row = step(
+                        Some(row),
+                        Transition::UpgradeRetired {
+                            instance: old.instance.clone(),
+                            version,
+                            props,
+                        },
+                    )?
+                    .unwrap();
                     upgraded = true;
                 }
             }
@@ -108,17 +125,8 @@ pub(crate) fn resolve(
                 .iter()
                 .find(|old| rows.get(*old).is_some_and(|row| row.kind == resource.kind))
         {
-            let mut row = rows.remove(old).unwrap();
-            row.id = next.clone();
-            row.current.naming_id.get_or_insert_with(|| old.clone());
-            for retired in &mut row.retired {
-                retired.naming_id.get_or_insert_with(|| old.clone());
-            }
-            // Reconcile exactly once under the new logical ID, including
-            // providers whose only change is the ownership tag.
-            if row.status == Status::Live {
-                row.status = Status::Pending(Step::Update);
-            }
+            let prior = rows.remove(old).unwrap();
+            let row = step(Some(&prior), Transition::Rename { id: next.clone() })?.unwrap();
             rows.insert(next.clone(), row);
             sources.insert(next.clone(), old.clone());
             redirects.insert(old.clone(), next.clone());
@@ -144,21 +152,10 @@ pub(crate) fn resolve(
     }
     // Substitute edges simultaneously. Chasing A -> B -> C here would
     // attach A's dependents to the wrong generation.
-    for row in rows.values_mut() {
-        for link in &mut row.links {
-            if let Some(id) = redirects.get(&link.source.resource) {
-                link.source.resource = id.clone();
-            }
-        }
-        let edges = std::iter::once(&mut row.current.upstream)
-            .chain(row.retired.iter_mut().map(|old| &mut old.upstream));
-        for upstream in edges {
-            *upstream = upstream
-                .iter()
-                .map(|id| redirects.get(id).unwrap_or(id).clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+    if !redirects.is_empty() {
+        let ids = std::sync::Arc::new(redirects);
+        for row in rows.values_mut() {
+            *row = step(Some(row), Transition::Redirect { ids: ids.clone() })?.unwrap();
         }
     }
     Ok(Some(Migration { rows, sources }))

@@ -219,12 +219,41 @@ impl Row {
     }
 }
 
+/// Provenance recorded together with a confirmed set of inputs.
+#[derive(Clone, Debug, Default)]
+pub struct Recorded {
+    pub links: Vec<InputLink>,
+    pub secret_inputs: BTreeSet<crate::SecretUse>,
+    pub destination: Option<String>,
+    pub default_provider: bool,
+}
+
 /// A change to a row. The engine saves the result before it does what the
 /// change stands for.
 #[derive(Clone, Debug)]
 pub enum Transition {
+    /// Move the logical address while preserving physical identities.
+    Rename { id: String },
+    /// Migrate the current provider schema and reconcile the upgraded object.
+    Upgrade {
+        kind: String,
+        version: u32,
+        props: Sealed,
+        links: Vec<InputLink>,
+    },
+    /// Migrate only the properties needed to clean up an old generation.
+    UpgradeRetired {
+        instance: String,
+        version: u32,
+        props: Sealed,
+    },
+    /// Rewrite dependency edges simultaneously after a set of renames.
+    Redirect { ids: Arc<BTreeMap<String, String>> },
+    /// Bind an approval to an exact checkpoint, or strip it for hashing.
+    Checkpoint { approval: Option<String> },
     /// Start creating a resource that has no row.
     Create {
+        default_provider: bool,
         /// Its ID.
         id: String,
         /// Its type.
@@ -275,6 +304,8 @@ pub enum Transition {
     },
     /// The step in progress finished.
     Confirm {
+        recorded: Recorded,
+        access: Option<Value>,
         /// The inputs that were applied.
         inputs: Inputs<Seal>,
         /// Authenticated private attributes, if present.
@@ -290,6 +321,7 @@ pub enum Transition {
     },
     /// Nothing in the cloud changes; record what the program now says.
     Record {
+        recorded: Recorded,
         /// The inputs, equal to the recorded ones.
         inputs: Inputs<Seal>,
         /// What they depend on.
@@ -312,6 +344,11 @@ pub enum Transition {
 
 fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
     let name = match transition {
+        Transition::Rename { .. } => "rename",
+        Transition::Upgrade { .. } => "upgrade",
+        Transition::UpgradeRetired { .. } => "upgrade retired",
+        Transition::Redirect { .. } => "redirect",
+        Transition::Checkpoint { .. } => "checkpoint",
         Transition::Create { .. } => "create",
         Transition::Resume { .. } => "resume",
         Transition::Recreate { .. } => "recreate",
@@ -339,9 +376,92 @@ fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
 pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
     use Status::{Live, Pending};
     let row = match (row, transition) {
+        (Some(row), Transition::Checkpoint { approval }) => {
+            return Ok(Some(Row {
+                approval,
+                ..row.clone()
+            }));
+        }
+        (Some(row), Transition::Rename { id })
+            if id != row.id && crate::invalid_id(&id).is_none() =>
+        {
+            let mut next = row.clone();
+            next.id = id;
+            next.current.naming_id.get_or_insert_with(|| row.id.clone());
+            for old in &mut next.retired {
+                old.naming_id.get_or_insert_with(|| row.id.clone());
+            }
+            if row.status == Live {
+                next.status = Pending(Step::Update);
+            }
+            next
+        }
+        (
+            Some(row),
+            Transition::Upgrade {
+                kind,
+                version,
+                props,
+                links,
+            },
+        ) if !kind.is_empty()
+            && version >= row.current.version
+            && (kind != row.kind || version > row.current.version) =>
+        {
+            let mut next = row.clone();
+            next.kind = kind;
+            next.current.version = version;
+            next.current.inputs.props = props;
+            next.links = links;
+            if row.status == Live {
+                next.status = Pending(Step::Update);
+            }
+            next
+        }
+        (
+            Some(row),
+            Transition::UpgradeRetired {
+                instance,
+                version,
+                props,
+            },
+        ) => {
+            let mut next = row.clone();
+            let old = next
+                .retired
+                .iter_mut()
+                .find(|old| old.instance == instance && old.version < version)
+                .ok_or_else(|| Error::invalid("invalid retired generation upgrade"))?;
+            old.props = props;
+            old.version = version;
+            next
+        }
+        (Some(row), Transition::Redirect { ids }) => {
+            let mut next = row.clone();
+            for link in &mut next.links {
+                if let Some(id) = ids.get(&link.source.resource) {
+                    link.source.resource.clone_from(id);
+                }
+            }
+            let edges = std::iter::once(&mut next.current.upstream)
+                .chain(next.retired.iter_mut().map(|old| &mut old.upstream));
+            for upstream in edges {
+                *upstream = upstream
+                    .iter()
+                    .map(|id| ids.get(id).unwrap_or(id).clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+            }
+            if &next == row {
+                return Ok(Some(next));
+            }
+            next
+        }
         (
             None,
             Transition::Create {
+                default_provider,
                 id,
                 kind,
                 origin,
@@ -358,7 +478,7 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
             protect,
             current: generation,
             links: Vec::new(),
-            default_provider: false,
+            default_provider,
             approval: None,
             retired: Vec::new(),
         },
@@ -429,6 +549,8 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
         (
             Some(row),
             Transition::Confirm {
+                recorded,
+                access,
                 inputs,
                 encrypted_attrs,
                 attrs,
@@ -443,16 +565,18 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
         {
             Row {
                 status: Live,
+                links: recorded.links,
+                default_provider: recorded.default_provider,
                 retain,
                 protect,
                 current: Generation {
                     instance: row.current.instance.clone(),
                     naming_id: row.current.naming_id.clone(),
                     provider: row.current.provider.clone(),
-                    destination: row.current.destination.clone(),
+                    destination: recorded.destination,
                     version: row.current.version,
-                    access: row.current.access.clone(),
-                    secret_inputs: row.current.secret_inputs.clone(),
+                    access,
+                    secret_inputs: recorded.secret_inputs,
                     inputs,
                     attrs: Some(attrs),
                     encrypted_attrs,
@@ -464,15 +588,20 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
         (
             Some(row),
             Transition::Record {
+                recorded,
                 inputs,
                 upstream,
                 retain,
                 protect,
             },
         ) if row.status == Live => Row {
+            links: recorded.links,
+            default_provider: recorded.default_provider,
             retain,
             protect,
             current: Generation {
+                destination: recorded.destination,
+                secret_inputs: recorded.secret_inputs,
                 inputs,
                 upstream,
                 ..row.current.clone()
@@ -1589,6 +1718,7 @@ mod tests {
         step(
             None,
             Transition::Create {
+                default_provider: false,
                 id: "Main".to_string(),
                 kind: "Test.Thing".to_string(),
                 origin: None,
@@ -1603,6 +1733,8 @@ mod tests {
 
     fn confirm() -> Transition {
         Transition::Confirm {
+            recorded: Recorded::default(),
+            access: None,
             encrypted_attrs: None,
             inputs: Inputs::default(),
             attrs: json!({ "name": "main" }),
@@ -1696,6 +1828,7 @@ mod tests {
         assert!(step(Some(&pending), replace).is_err());
         // A row cannot be created twice, and a missing row cannot move.
         let create = Transition::Create {
+            default_provider: false,
             id: "Main".to_string(),
             kind: "Test.Thing".to_string(),
             origin: None,

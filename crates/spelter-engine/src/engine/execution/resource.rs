@@ -1,8 +1,8 @@
 //! Resolve late inputs and reconcile one declared resource.
 
 use super::super::{
-    Amendment, Approver, Engine, Event, action_result, can_settle, interrupted, naming_id,
-    plain_attrs, protected, wording,
+    Amendment, Approver, Engine, Event, action_result, can_settle, naming_id, plain_attrs,
+    protected, wording,
 };
 use super::Rows;
 use crate::graph::Reservation;
@@ -98,6 +98,7 @@ impl Engine<'_> {
                     rows.record(
                         &resource.id,
                         Transition::Record {
+                            recorded: rows.recorded(resource),
                             inputs: sealed,
                             upstream,
                             retain: true,
@@ -136,25 +137,7 @@ impl Engine<'_> {
                 attrs: None,
                 upstream: upstream.clone(),
             };
-            let intent = match row {
-                None => Transition::Create {
-                    id: resource.id.clone(),
-                    kind: resource.kind.clone(),
-                    origin: None,
-                    retain: true,
-                    protect: false,
-                    generation,
-                },
-                Some(ref old) if interrupted(old) => Transition::Resume {
-                    generation,
-                    retain: true,
-                    protect: false,
-                },
-                Some(_) => Transition::Update {
-                    upstream: upstream.clone(),
-                    protect: false,
-                },
-            };
+            let intent = self.intent(Action::Run, resource, row.as_ref(), generation, false);
             rows.record(&resource.id, intent).await?;
             let input = inputs
                 .props
@@ -168,6 +151,8 @@ impl Engine<'_> {
             rows.record(
                 &resource.id,
                 Transition::Confirm {
+                    recorded: rows.recorded(resource),
+                    access: None,
                     inputs: sealed,
                     encrypted_attrs: None,
                     attrs: serde_json::json!({"result":result}),
@@ -195,13 +180,26 @@ impl Engine<'_> {
                 .await?;
             return Ok((Action::Read, Data::from(attrs)));
         }
-        let confirm = |attrs: &Data, encrypted_attrs| Transition::Confirm {
-            encrypted_attrs,
-            inputs: sealed.clone(),
-            attrs: attrs.redacted(),
-            upstream: upstream.clone(),
-            retain: resource.retain,
-            protect: resource.protect,
+        let confirm = |attrs: &Data, encrypted_attrs, instance| -> Result<Transition> {
+            let recorded = rows.recorded(resource);
+            let target = provider.physical_key(identity(instance), &sealed.props)?;
+            let access = crate::inspection::inspect(
+                provider,
+                &sealed,
+                &target,
+                recorded.destination.as_deref(),
+            )
+            .access;
+            Ok(Transition::Confirm {
+                recorded,
+                access,
+                encrypted_attrs,
+                inputs: sealed.clone(),
+                attrs: attrs.redacted(),
+                upstream: upstream.clone(),
+                retain: resource.retain,
+                protect: resource.protect,
+            })
         };
 
         // An unknown input can resolve to a replacement. Decide that before
@@ -358,7 +356,7 @@ impl Engine<'_> {
                     .map(|found| found.attrs.clone()),
                 upstream: upstream.clone(),
             };
-            let transition = self.creation(resource, row.as_ref(), generation, delete_first);
+            let transition = self.intent(action, resource, row.as_ref(), generation, delete_first);
             rows.record(&resource.id, transition).await?;
             self.delete_first(rows, &resource.id).await?;
             let reported = self
@@ -389,8 +387,11 @@ impl Engine<'_> {
                 &reported,
                 provider.generates_secrets(),
             )?;
-            rows.record(&resource.id, confirm(&reported, encrypted))
-                .await?;
+            rows.record(
+                &resource.id,
+                confirm(&reported, encrypted, &target.instance)?,
+            )
+            .await?;
             self.finished(resource, action, since);
             return Ok((action, reported));
         }
@@ -453,8 +454,11 @@ impl Engine<'_> {
                     &reported,
                     provider.generates_secrets(),
                 )?;
-                rows.record(&resource.id, confirm(&reported, encrypted))
-                    .await?;
+                rows.record(
+                    &resource.id,
+                    confirm(&reported, encrypted, &row.current.instance)?,
+                )
+                .await?;
                 self.finished(resource, Action::Update, since);
                 Ok((Action::Update, reported))
             }
@@ -472,6 +476,7 @@ impl Engine<'_> {
                     rows.record(
                         &resource.id,
                         Transition::Record {
+                            recorded: rows.recorded(resource),
                             inputs: sealed,
                             upstream,
                             retain: resource.retain,

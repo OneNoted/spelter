@@ -1481,3 +1481,30 @@ fn a_late_decision_cannot_silently_move_deletion_ahead_of_replacement() {
     assert_eq!(world.row("User").unwrap(), before);
     assert!(!world.cloud.log().iter().any(|entry| entry == "delete User"));
 }
+
+#[test]
+fn only_the_state_machine_assigns_lifecycle_status() {
+    fn check(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                check(&path);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && !path.ends_with("spelter-core/src/state.rs")
+            {
+                let source = std::fs::read_to_string(&path).unwrap();
+                for tail in source.split(".status").skip(1) {
+                    let rest = tail.trim_start();
+                    assert!(
+                        !rest.starts_with('=') || rest.starts_with("=="),
+                        "status assignment in {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    check(&root.join("src"));
+    check(&root.join("../spelter-core/src"));
+}

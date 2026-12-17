@@ -436,9 +436,24 @@ impl Engine<'_> {
             if let Some(slot) = reserved.get(&id) {
                 slot.check(&id, &attrs)?;
             }
-            let mut live = step(
+            let target = provider.physical_key(identity, &sealed.props)?;
+            let access = crate::inspection::inspect(
+                provider,
+                &sealed,
+                &target,
+                row.current.destination.as_deref(),
+            )
+            .access;
+            let live = step(
                 Some(&pending),
                 Transition::Confirm {
+                    access,
+                    recorded: spelter_core::Recorded {
+                        links: row.links.clone(),
+                        secret_inputs: row.current.secret_inputs.clone(),
+                        destination: row.current.destination.clone(),
+                        default_provider: row.default_provider,
+                    },
                     encrypted_attrs: None,
                     inputs: sealed,
                     attrs: attrs.clone(),
@@ -448,7 +463,6 @@ impl Engine<'_> {
                 },
             )?
             .unwrap();
-            live.current.access = crate::inspection::confirmed(provider, identity, &live.current)?;
             // Mark affected consumers before confirming the new address.
             // A crash or an unevaluable closure must never leave the old
             // input looking safe to replay on a later repair.

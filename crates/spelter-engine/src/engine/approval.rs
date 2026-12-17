@@ -216,8 +216,11 @@ impl Review {
 }
 
 fn stamp(approval: &str, row: &Row, confirmed: bool) -> Result<String> {
-    let mut row = row.clone();
-    row.approval = None;
+    let row = spelter_core::step(
+        Some(row),
+        spelter_core::Transition::Checkpoint { approval: None },
+    )?
+    .unwrap();
     fingerprint(&(approval, row, confirmed))
 }
 
@@ -684,7 +687,9 @@ impl Guard<'_> {
             .any(|e| {
                 e.id == row.id && e.instance == row.current.instance && e.action != Action::Delete
             });
-        row.approval = Some(stamp(self.saved.digest(), row, confirmed)?);
+        let approval = Some(stamp(self.saved.digest(), row, confirmed)?);
+        *row = spelter_core::step(Some(row), spelter_core::Transition::Checkpoint { approval })?
+            .unwrap();
         Ok(())
     }
 

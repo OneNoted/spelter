@@ -95,36 +95,22 @@ impl Rows<'_> {
         self.rows.borrow().get(id).cloned()
     }
 
+    fn recorded(&self, resource: &Resource) -> spelter_core::Recorded {
+        spelter_core::Recorded {
+            links: self.links[&resource.id].clone(),
+            secret_inputs: self.secret_inputs[&resource.id].clone(),
+            destination: self
+                .claims
+                .borrow()
+                .destination(&resource.kind, &resource.provider),
+            default_provider: self.engine.default_provider(resource),
+        }
+    }
+
     /// Take one step in a resource's lifecycle and save the result. The
     /// caller does what the step stands for only after this returns.
     async fn record(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
-        let applied = matches!(transition, Transition::Confirm { .. });
-        let confirmed = matches!(
-            transition,
-            Transition::Record { .. } | Transition::Confirm { .. }
-        );
         let mut next = step(self.rows.borrow().get(id), transition)?;
-        if confirmed && let Some(row) = &mut next {
-            row.links = self.links[id].clone();
-            row.current.secret_inputs = self.secret_inputs[id].clone();
-            row.current.destination = self
-                .claims
-                .borrow()
-                .destination(&row.kind, &row.current.provider);
-            if applied && row.kind != spelter_core::ACTION {
-                let provider = self.engine.provider_of(row, &row.current.provider)?;
-                let identity = crate::drift::identity(self.stack, self.stage, row);
-                row.current.access =
-                    crate::inspection::confirmed(provider, identity, &row.current)?;
-            }
-        }
-        if let Some(row) = &mut next
-            && !row.current.provider.local
-            && row.current.provider.name.is_none()
-            && self.engine.providers.contains(&row.kind)
-        {
-            row.default_provider = self.engine.providers.is_default(&row.kind);
-        }
         if let (Some(guard), Some(row)) = (self.guard, &mut next) {
             guard.checkpoint(row)?;
         }
@@ -165,11 +151,16 @@ struct Doomed {
 }
 
 impl Engine<'_> {
+    fn default_provider(&self, resource: &Resource) -> bool {
+        resource.provider == Default::default() && self.providers.is_default(&resource.kind)
+    }
+
     /// Reservations and ordinary execution must persist the same intent.
     /// In particular, recreating a missing object keeps its name and drops
     /// its stale identity attributes before the service can return a new UID.
-    fn creation(
+    fn intent(
         &self,
+        action: Action,
         resource: &Resource,
         previous: Option<&Row>,
         generation: Generation,
@@ -179,6 +170,7 @@ impl Engine<'_> {
         let protect = resource.protect;
         match previous {
             None => Transition::Create {
+                default_provider: self.default_provider(resource),
                 id: resource.id.clone(),
                 kind: resource.kind.clone(),
                 origin: self
@@ -192,6 +184,10 @@ impl Engine<'_> {
             Some(row) if interrupted(row) => Transition::Resume {
                 generation,
                 retain,
+                protect,
+            },
+            Some(_) if action == Action::Run => Transition::Update {
+                upstream: generation.upstream,
                 protect,
             },
             Some(row) if row.current.instance == generation.instance => Transition::Recreate {
@@ -265,12 +261,8 @@ impl Engine<'_> {
             attrs: None,
             upstream: resource.upstream().into_iter().collect(),
         };
-        let intent = self.creation(resource, prior, generation, decision.delete_first);
-        let mut row = step(prior, intent)?.unwrap();
-        if resource.provider == Default::default() {
-            row.default_provider = self.providers.is_default(&resource.kind);
-        }
-        Ok(Some(row))
+        let intent = self.intent(action, resource, prior, generation, decision.delete_first);
+        step(prior, intent)
     }
 
     /// Re-evaluate only decisions that depended on late outputs. A change of
