@@ -19,6 +19,11 @@ spelter-cloudflare = { path = "crates/spelter-cloudflare", version = "0.1.0" }
 spelter-kubernetes = { path = "crates/spelter-kubernetes", version = "0.1.0" }
 spelter-worker = { path = "crates/spelter-worker", version = "0.1.0" }
 
+# Omit debug symbols for external dependencies in dev builds while keeping
+# full symbols for workspace crates and examples.
+[profile.dev.package."*"]
+debug = 0
+
 # Debug hosts compress release binaries on every plan. Optimize just the
 # compressor so application code still builds with the normal dev profile.
 [profile.dev.package.zlib-rs]

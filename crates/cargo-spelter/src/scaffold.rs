@@ -221,6 +221,9 @@ bin = "{package}"
 [workspace]
 exclude = ["vendor"]
 
+[profile.dev.package."*"]
+debug = 0
+
 [features]
 default = ["deploy"]
 deploy = ["spelter-kubernetes/deploy"]
@@ -253,6 +256,9 @@ edition = "2024"
 
 [workspace]
 exclude = ["vendor"]
+
+[profile.dev.package."*"]
+debug = 0
 
 [dependencies]
 spelter = {{ path = {dependency} }}

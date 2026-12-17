@@ -78,6 +78,15 @@ fn new_projects_are_formatted_and_locked_after_name_substitution() {
             String::from_utf8_lossy(&output.stderr)
         );
         let path = dir.path().join(package);
+        let manifest = std::fs::read_to_string(path.join("Cargo.toml")).unwrap();
+        assert!(
+            manifest.contains("[profile.dev.package.\"*\"]\ndebug = 0"),
+            "{kind} {name} missing dependency debug profile:\n{manifest}"
+        );
+        assert!(
+            !manifest.contains("[profile.dev]\n"),
+            "{kind} {name} should keep debug info for the project crate:\n{manifest}"
+        );
         for args in [
             &["fmt", "--all", "--", "--check"][..],
             &["tree", "--locked", "--offline", "--depth", "0", "--quiet"],

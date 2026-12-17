@@ -13,6 +13,3 @@ path = "../../spelter.rs"
 spelter.workspace = true
 spelter-cloudflare.workspace = true
 spelter-worker.workspace = true
-
-[profile.dev]
-debug = 0

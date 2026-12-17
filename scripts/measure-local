@@ -60,6 +60,8 @@ version = "0.0.0"
 edition = "2024"
 [package.metadata.spelter]
 bin = "files"
+[profile.dev.package."*"]
+debug = 0
 [dependencies]
 spelter = {{ path = {path} }}
 tempfile = "3"
