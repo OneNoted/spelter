@@ -251,12 +251,12 @@ impl<S> Search<S> {
     }
 
     /// Stream the raw server-sent events.
-    pub async fn stream(&self, messages: &[Message<'_>]) -> worker::Result<::worker::ByteStream> {
+    pub async fn stream(&self, messages: &[Message<'_>]) -> worker::Result<worker::Body> {
         let stream = self
             .completion(messages, true)
             .await?
             .dyn_into::<::worker::web_sys::ReadableStream>()
             .map_err(|_| "expected a stream from AI Search")?;
-        Ok(stream.into())
+        Ok(worker::Body::stream(::worker::Body::new(stream)))
     }
 }

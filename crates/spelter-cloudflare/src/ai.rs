@@ -27,6 +27,7 @@
 //! models answer from recorded calls: no account, no charge.
 
 use std::collections::BTreeMap;
+#[cfg(not(spelter_function))]
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
@@ -37,9 +38,13 @@ use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use crate::binding::Allow;
 use crate::worker::{self, Env, Worker};
 
+// Recorded calls answer in local development and in native tests. The
+// Worker module never carries them, nor the code that reads them.
+#[cfg(not(spelter_function))]
 mod fixtures;
 mod search;
 
+#[cfg(not(spelter_function))]
 pub use fixtures::Fixtures;
 pub use search::{
     Search, SearchAnswer, SearchChunk, SearchInfo, SearchInstance, SearchInstanceAttrs, SearchItem,
@@ -58,6 +63,7 @@ pub struct Run(Backend);
 
 enum Backend {
     Cloudflare(::worker::Ai),
+    #[cfg(not(spelter_function))]
     Fixtures(Arc<Fixtures>),
 }
 
@@ -85,6 +91,7 @@ impl Run {
     /// Answer from recorded calls instead of Workers AI, in the format of
     /// `ai.fixtures.json`: for a handler's unit test. A call that is not
     /// recorded fails.
+    #[cfg(not(spelter_function))]
     pub fn fixtures(json: &str) -> spelter::Result<Self> {
         Ok(Run(Backend::Fixtures(Arc::new(Fixtures::parse(
             json.as_bytes(),
@@ -101,6 +108,7 @@ impl Run {
                 let result = crate::js(::worker::js_sys::futures::JsFuture::from(promise).await)?;
                 Ok(serde_wasm_bindgen::from_value(result)?)
             }
+            #[cfg(not(spelter_function))]
             Backend::Fixtures(fixtures) => Ok(serde_json::from_value(
                 fixtures.models(&serde_json::to_value(filter)?)?,
             )?),
@@ -200,6 +208,7 @@ impl<'a> Model<'a> {
         struct Options<'a> {
             gateway: Gateway<'a>,
         }
+        #[cfg_attr(spelter_function, allow(irrefutable_let_patterns))]
         let Backend::Cloudflare(ai) = &self.client.0 else {
             return Err("a stream is not available from recorded calls".into());
         };
@@ -220,6 +229,7 @@ impl<'a> Model<'a> {
             Backend::Cloudflare(_) => {
                 Ok(serde_wasm_bindgen::from_value(self.invoke(input).await?)?)
             }
+            #[cfg(not(spelter_function))]
             Backend::Fixtures(fixtures) => {
                 let reply =
                     fixtures.call(self.name, self.gateway, &serde_json::to_value(input)?)?;
@@ -229,13 +239,15 @@ impl<'a> Model<'a> {
     }
 
     /// Read binary output or a streaming response without buffering it.
-    pub async fn run_bytes(&self, input: impl Serialize) -> worker::Result<::worker::ByteStream> {
+    /// Return it as the body of a response, or read it with
+    /// [`Body::bytes`](crate::worker::Body::bytes).
+    pub async fn run_bytes(&self, input: impl Serialize) -> worker::Result<worker::Body> {
         let stream = self
             .invoke(input)
             .await?
             .dyn_into::<::worker::web_sys::ReadableStream>()
             .map_err(|_| "expected a stream from Workers AI")?;
-        Ok(stream.into())
+        Ok(worker::Body::stream(::worker::Body::new(stream)))
     }
 
     /// For instruction models that accept a prompt and return a response.
@@ -260,7 +272,7 @@ impl<'a> Model<'a> {
 
     /// Stream the model's raw server-sent events. Forward them as the body
     /// of a response with Content-Type `text/event-stream`.
-    pub async fn stream(&self, messages: &[Message<'_>]) -> worker::Result<::worker::ByteStream> {
+    pub async fn stream(&self, messages: &[Message<'_>]) -> worker::Result<worker::Body> {
         self.run_bytes(Chat {
             messages,
             stream: true,

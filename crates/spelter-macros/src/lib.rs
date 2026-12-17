@@ -662,19 +662,31 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
     // A WebAssembly build records the fields it was compiled with, in the
     // same spelling as `CONTRACT`. A host compares them with what the
     // deployer declared, so a field that only one target has is caught
-    // before the module is uploaded. The text names no values.
+    // before the module is uploaded. The text names no values. `connect`
+    // refers to the record, so the linker keeps it wherever the struct is
+    // used, in a library as in the binary.
+    let record = quote::format_ident!("__SPELTER_BINDINGS_{}", name);
     let evidence = quote! {
         #[cfg(target_arch = "wasm32")]
-        const _: () = {
-            const TEXT: &str = ::core::concat!(
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        #[used]
+        #[unsafe(link_section = "spelter.bindings.v1")]
+        static #record: [u8; {
+            ::core::concat!(
                 ::core::module_path!(), "::", ::core::stringify!(#name), "\n",
                 #(#names, "=", ::core::stringify!(#types), "\n",)*
                 "\0"
-            );
-            #[used]
-            #[unsafe(link_section = "spelter.bindings.v1")]
-            static FIELDS: [u8; TEXT.len()] = ::spelter::__contract_bytes::<{ TEXT.len() }>(TEXT);
-        };
+            ).len()
+        }] = ::spelter::__contract_bytes(::core::concat!(
+            ::core::module_path!(), "::", ::core::stringify!(#name), "\n",
+            #(#names, "=", ::core::stringify!(#types), "\n",)*
+            "\0"
+        ));
+    };
+    let keep = quote! {
+        #[cfg(target_arch = "wasm32")]
+        ::core::hint::black_box(&#record);
     };
 
     Ok(quote! {
@@ -699,6 +711,7 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
                 mut wiring: ::spelter::Group,
                 env: &<__Host as ::spelter::Host>::Env,
             ) -> ::spelter::Result<Self> {
+                #keep
                 ::core::result::Result::Ok(Self {
                     #(#idents: <#types as ::spelter::Bindings<__Host>>::connect(wiring.take(#names)?, env).await?,)*
                 })

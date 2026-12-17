@@ -388,7 +388,7 @@ impl App {
     /// In a WebAssembly module built to run as a function, such as a
     /// Worker, there is no process to serve from: the host calls the
     /// module for each event. `main` then keeps the program for
-    /// [`App::installed`] and returns.
+    /// `App::installed` and returns.
     pub fn main(self) -> ExitCode {
         #[cfg(all(target_family = "wasm", spelter_function))]
         {

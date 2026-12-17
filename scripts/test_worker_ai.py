@@ -12,7 +12,7 @@ import urllib.request
 from local_services import handle_cancellation
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = ROOT / "crates/spelter-worker/tests/fixtures"
+FIXTURES = ROOT / "crates/spelter-cloudflare/tests/fixtures"
 
 
 def workerd_binding(name, binding):
@@ -30,32 +30,53 @@ def workerd_binding(name, binding):
             f'innerBindings = [{", ".join(inner)}]))')
 
 
-def verify_release(app, env, folder, harness):
-    # Load both modules directly from the release. Keep the harness separate
-    # so the deployable directory stays byte-for-byte identical.
-    release = app / folder
-    site = json.loads((release / "release.json").read_text())["site"]
-    assert {p.name for p in (release / "modules").iterdir()} == {"index.js", "index_bg.wasm"}
-    bindings = [workerd_binding(name, binding) for name, binding in site["bindings"].items()]
+def deployable_module(app, run):
+    """Build the module a deploy would upload, without credentials or a plan:
+    the closed document materializes it. Returns the Worker and the module."""
+    document = json.loads(run("document", "--closed", "--stage", "prod"))
+    worker, = [r for r in document["resources"] if r["type"] == "Cloudflare.Worker"]
+    # A binding names a declared resource by reference. Here the names are
+    # the declared ones.
+    declared = {r["id"]: r["props"] for r in document["resources"]}
+    for grant in worker["given"].values():
+        for allow in grant["allow"]:
+            for key, value in allow.items():
+                if isinstance(value, dict) and "$ref" in value:
+                    source, field = value["$ref"]
+                    allow[key] = declared[source][field]
+    return worker, Path(worker["props"]["module"]["path"])
+
+
+def verify_module(app, env, worker, module, harness):
+    # Load the deployable module itself in workerd, with the clients a
+    # deployed Worker gets. Only the services behind them are replaced.
+    bindings = [f'(name = "SPELTER_FUNCTION", text = {json.dumps(worker["id"])})',
+                '(name = "SPELTER_STAGE", text = "prod")']
+    for grant in worker["given"].values():
+        for allow in grant["allow"]:
+            bindings.append(workerd_binding(allow["name"], allow))
+    modules = [f'(name = "check.mjs", esModule = embed "check.mjs")']
+    for path in sorted(module.rglob("*")):
+        if not path.is_file():
+            continue
+        name = path.relative_to(module).as_posix()
+        kind = "wasm" if name.endswith(".wasm") else "esModule"
+        embedded = os.path.relpath(path, app)
+        modules.append(f'(name = {json.dumps(name)}, {kind} = embed {json.dumps(embedded)})')
     shutil.copyfile(FIXTURES / harness, app / "check.mjs")
     (app / "config.capnp").write_text(f"""
 using Workerd = import "/workerd/workerd.capnp";
 const backend :Workerd.ServiceDesignator = (name = "roundtrip", entrypoint = "Backend");
 const config :Workerd.Config = (
   services = [(name = "roundtrip", worker = (
-    compatibilityDate = {json.dumps(site["compatibility_date"])},
+    compatibilityDate = {json.dumps(worker["props"]["compatibility_date"])},
     globalOutbound = "closed",
     bindings = [{", ".join(bindings)}],
-    modules = [
-      (name = "check.mjs", esModule = embed "check.mjs"),
-      (name = "index.js", esModule = embed "{folder}/modules/index.js"),
-      (name = "index_bg.wasm", wasm = embed "{folder}/modules/index_bg.wasm"),
-    ],
+    modules = [{", ".join(modules)}],
   )), (name = "closed", network = (allow = []))],
 );
 """)
     subprocess.run(["workerd", "test", "config.capnp"], cwd=app, env=env, check=True, timeout=30)
-    return site
 
 
 def probe(phase):
@@ -92,10 +113,14 @@ def check(base):
     app = base / "support-desk"
     subprocess.run([cli, "new", "worker", app.name, "--ai", "--sdk", "bundled"],
                    cwd=base, env=env, check=True)
+    manifest = (app / "Cargo.toml").read_text()
+    for ceremony in ("[package.metadata", "crate-type", "target.'cfg", "worker ="):
+        assert ceremony not in manifest, ceremony
+    assert "cfg(" not in (app / "src/lib.rs").read_text() + (app / "src/main.rs").read_text()
 
     def run(*args, expect_success=True):
         result = subprocess.run([cli, *args], env=env, cwd=app,
-                                capture_output=True, timeout=360)
+                                capture_output=True, timeout=600)
         if (result.returncode == 0) != expect_success:
             raise SystemExit(f"{args} returned {result.returncode} (expected success={expect_success})\n"
                              + result.stderr.decode(errors="replace")[-3500:])
@@ -107,9 +132,11 @@ def check(base):
         run("dev", "--", sys.executable, Path(__file__).resolve(), phase)
 
     subprocess.run(["cargo", "fmt", "--all", "--", "--check"], cwd=app, env=env, check=True)
-    # Start with dev so both the native and Wasm targets are cold.
+    # Start with dev so both the native and Wasm builds are cold.
     serve("sample")
-    # A host-only cargo check skips handler bodies guarded by target_arch.
+    # The handler's own test runs natively, against the same fixtures.
+    subprocess.run(["cargo", "test", "--quiet"], cwd=app, env=env, check=True, timeout=600)
+    # A host-only cargo check skips code that only the Worker build compiles.
     handler = app / "src/lib.rs"
     original = handler.read_text()
     handler.write_text(original + '\n#[cfg(target_arch="wasm32")] fn bad() -> u32 { "source-marker" }\n')
@@ -121,12 +148,12 @@ def check(base):
     handler.write_text(original)
     assert json.loads(run("check", "--json"))["checked"] == ["host", "wasm32-unknown-unknown"]
     graph = json.loads(run("permissions", "--stage", "prod", "--json"))
-    assert list(graph["resources"]) == ["Site"]
-    assert graph["resources"]["Site"]["access"]["additional"] == {"resources": {"AI": {"type": "ai"}}}
+    assert list(graph["resources"]) == ["Inbox"]
+    assert graph["resources"]["Inbox"]["access"]["bindings"] == {"ai": [{"name": "AI", "type": "ai"}]}
     assert graph["stack"] == app.name
-    config, = json.loads(run("dev", "--prepare"))
-    assert not list(Path(config).parent.rglob("cf.json")), "Wrangler fetched Request.cf"
-    generated = json.loads(Path(config).read_text())
+    config = Path(json.loads(run("dev", "--prepare"))[0])
+    assert not list(config.parent.rglob("cf.json")), "Wrangler fetched Request.cf"
+    generated = json.loads(config.read_text())
     assert "ai" not in generated and "AI" not in generated["vars"]
     fixture = app / "ai.fixtures.json"
     wrong = json.loads(fixture.read_text())
@@ -137,17 +164,14 @@ def check(base):
     serve("empty")
     fixture.write_text("SPELTER_INVALID_LOCAL_FIXTURE_SENTINEL")
     run("dev", "--prepare", expect_success=False)
-    # The release build must ignore even a malformed local fixture.
-    run("build", "--stage", "prod", "--out", "release")
-    release = app / "release"
-    site = verify_release(app, env, "release", "release.mjs")
-    assert site["bindings"] == {"AI": {"type": "ai"}}
-    assert site["domain"] is None
-    for path in release.rglob("*"):
+    # Building what a deploy uploads must ignore even a malformed local fixture.
+    worker, module = deployable_module(app, run)
+    verify_module(app, env, worker, module, "release.mjs")
+    for path in module.rglob("*"):
         if path.is_file():
             contents = path.read_bytes()
             for marker in (b"ai.fixtures.json", b"The app crashed", b"SPELTER_AI_FIXTURES",
-                           b"SPELTER_INVALID_LOCAL_FIXTURE_SENTINEL"):
+                           b"SPELTER_INVALID_LOCAL_FIXTURE_SENTINEL", str(app).encode()):
                 assert marker not in contents, (marker, path)
     messages = [{"role": "system", "content": "Answer briefly."},
                 {"role": "user", "content": "Hi"}]
@@ -188,42 +212,24 @@ def check(base):
             {"id": "billing", "values": [1.0, 0.1], "metadata": {"slug": "receipt"}},
         ]}},
     }))
-    public = app / "public"
-    public.mkdir()
-    (public / "page.html").write_text("hello")
+    (app / "tests/route.rs").unlink()
     shutil.copyfile(FIXTURES / "inference.rs", app / "src/lib.rs")
-    shutil.copyfile(FIXTURES / "entry.rs", app / "src/main.rs")
     graph = json.loads(run("permissions", "--json"))
-    bindings = {
-        "HELP": {"type": "ai_search", "instance_name": "help-center"},
-        "INFERENCE": {"type": "ai"}, "DOCS": {"type": "vectorize", "index_name": "support"}}
-    assert graph["resources"]["Site"]["access"]["additional"] == {"resources": bindings}
+    bindings = graph["resources"]["Inbox"]["access"]["bindings"]
+    # Each binding names the declared resource it reaches; the review
+    # resolves the names.
+    assert bindings == {
+        "ai": [{"name": "AI", "type": "ai"}],
+        "docs": [{"name": "DOCS", "type": "vectorize", "index_name": {"$ref": ["Docs", "name"]}}],
+        "help": [{"name": "HELP", "type": "ai_search", "instance_name": {"$ref": ["Help", "name"]}}],
+    }, bindings
+    assert graph["resources"]["Help"]["lookup"] is True
     serve("models")
-    run("build", "--stage", "prod", "--out", "models-release")
-    site = verify_release(app, env, "models-release", "models.mjs")
-    assert site["bindings"] == bindings and site["domain"] is None
-    # An explicit fixture in the public directory must not become an asset,
-    # even with a custom name. The provider should reject the entire build.
-    exposed = public / "sample.json"
-    fixture.rename(exposed)
-    env["SPELTER_AI_FIXTURES"] = str(exposed)
-    assert b"AI fixtures outside public assets" in run(
-        "build", "--stage", "prod", "--out", "unsafe", expect_success=False)
-    assert not (app / "unsafe").exists()
-    assert b"AI fixtures outside public assets" in run("dev", "--prepare", expect_success=False)
-    del env["SPELTER_AI_FIXTURES"]
-    exposed.rename(fixture)
-    # A missing or mismatched bindgen must preserve the same behavior on
-    # worker-build's dev path, including bindings and the local fixture layer.
-    if os.name == "posix":
-        bindgen = base / "wasm-bindgen"
-        bindgen.write_text("#!/bin/sh\necho wasm-bindgen 0.0.0\n")
-        bindgen.chmod(0o755)
-        env["PATH"] = str(base) + os.pathsep + env["PATH"]
-        serve("models")
-        assert (app / "target/spelter/dev-build/index_bg.wasm").is_file()
-    print("Verified private AI permissions, local matching, missing fixtures, decisions, chat, streaming, gateway, catalog, search status, "
-          "embeddings, AI Search, Vectorize search and mutations, binary replies and isolation of production modules.")
+    worker, module = deployable_module(app, run)
+    verify_module(app, env, worker, module, "models.mjs")
+    print("Verified a scaffold without ceremony, a native handler test, private AI permissions, local matching, "
+          "missing fixtures, decisions, chat, streaming, gateway, catalog, search status, embeddings, "
+          "AI Search, Vectorize search and mutations, binary replies, and modules free of fixtures.")
 
 
 if __name__ == "__main__":
@@ -231,5 +237,8 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         probe(sys.argv[1])
     else:
-        with tempfile.TemporaryDirectory(prefix="spelter-ai-") as directory:
+        # A whole project builds here: keep it on disk, beside the other builds.
+        scratch = ROOT / "target" / "spelter-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="spelter-ai-", dir=scratch) as directory:
             check(Path(directory))

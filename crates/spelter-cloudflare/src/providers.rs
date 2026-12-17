@@ -243,7 +243,8 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             .know(|w| &w.account_id, &None)
             .know(|w| &w.config, &Some(config.to_string_lossy().into_owned()))
             .know(|w| &w.consumes, &Vec::new())
-            .unknown(|w| &w.digest);
+            .unknown(|w| &w.digest)
+            .unknown(|w| &w.fixtures);
         if let Some(props) = request.props {
             forecast = forecast.know(|w| &w.public, &props.public);
         }
@@ -260,6 +261,11 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         };
         let config = local::worker_config(&std::path::absolute(local::root())?, &name);
         let ours = LocalWorker::name_on_disk(&name)?.as_deref() == Some(name.as_str());
+        let fixtures = if LocalWorker::uses_fixtures(&name)? {
+            local::fixtures_digest()?
+        } else {
+            None
+        };
         let attrs = WorkerAttrs {
             name,
             url: None,
@@ -269,6 +275,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             config: Some(config.to_string_lossy().into_owned()),
             consumes: Vec::new(),
             public: request.props.public,
+            fixtures,
         };
         Ok(Some(if ours {
             Found::Owned(attrs)
@@ -285,6 +292,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         let worker = LocalWorker::new(request.identity, request.props, allow)?;
         worker.write()?;
         Ok(WorkerAttrs {
+            fixtures: worker.fixtures()?,
             digest: worker.digest(),
             config: Some(worker.config.to_string_lossy().into_owned()),
             name: worker.name,

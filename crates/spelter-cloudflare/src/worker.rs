@@ -494,6 +494,10 @@ pub struct WorkerAttrs {
     /// Served on the internet at its `workers.dev` address.
     #[serde(default)]
     pub public: bool,
+    /// In local development, the digest of the recorded AI calls the
+    /// Worker answers from, so that editing them reloads it.
+    #[serde(default)]
+    pub fixtures: Option<String>,
 }
 
 /// The props of a [`Worker`] as its provider reads them.

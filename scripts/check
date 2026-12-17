@@ -24,7 +24,7 @@ def core():
     run("cargo", "fmt", "--all", "--", "--check")
     run("rustfmt", "--edition", "2024", "--check",
         *sorted((ROOT / "crates/cargo-spelter/templates").glob("*.rs")),
-        *sorted((ROOT / "crates/spelter-worker/tests/fixtures").glob("*.rs")))
+        *sorted((ROOT / "crates/spelter-cloudflare/tests/fixtures").glob("*.rs")))
     run("cargo", "clippy", "--locked", "--workspace", "--all-features", "--all-targets", "--", "-D", "warnings")
     run("cargo", "doc", "--locked", "--no-deps", "--workspace", "--all-features",
         env=dict(os.environ, RUSTDOCFLAGS="-Dwarnings"))
@@ -167,8 +167,12 @@ def edge():
     run("python3", "scripts/test_verify_worker.py")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
         "remote::tests::ai_upload_matches_wrangler_dry_run", "--", "--ignored", "--exact")
-    run("cargo", "clippy", "--locked", "-p", "spelter-worker", "--target", "wasm32-unknown-unknown",
-        "--tests", "--", "-D", "warnings")
+    # The Worker build: the SDK and both examples as Cloudflare runs them.
+    run("cargo", "clippy", "--locked", "-p", "spelter-cloudflare", "--lib",
+        "-p", "edge-notes", "--bin", "edge-notes", "-p", "triage", "--bin", "triage",
+        "--target", "wasm32-unknown-unknown", "--", "-D", "warnings",
+        env=dict(os.environ, RUSTFLAGS="--cfg spelter_function",
+                 CARGO_TARGET_DIR=str(ROOT / "target/spelter/worker-lint")))
     run("npm", "--prefix", "state-worker", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
     run("npm", "--prefix", "state-worker", "test")
     run("scripts/edge-local", "--test")

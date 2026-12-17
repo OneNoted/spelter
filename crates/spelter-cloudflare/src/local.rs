@@ -296,6 +296,15 @@ impl LocalWorker {
 
     /// The digest of what Wrangler reads: the configuration and, when
     /// there is one, the local entry with its fixtures.
+    /// The digest of the fixtures this Worker answers from, if it answers
+    /// from any.
+    pub(crate) fn fixtures(&self) -> Result<Option<String>> {
+        if self.entry.is_none() {
+            return Ok(None);
+        }
+        fixtures_digest()
+    }
+
     pub(crate) fn digest(&self) -> String {
         digest(
             &self.bytes,
@@ -338,6 +347,20 @@ impl LocalWorker {
         )))
     }
 
+    /// Whether the configuration on disk answers from local fixtures.
+    pub(crate) fn uses_fixtures(name: &str) -> Result<bool> {
+        let config = worker_config(&std::path::absolute(root())?, name);
+        Ok(fs::read(&config)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|config| {
+                config["main"]
+                    .as_str()
+                    .map(|main| main.ends_with("/entry.js"))
+            })
+            .unwrap_or(false))
+    }
+
     /// The name recorded in a configuration on disk, if one is there.
     pub(crate) fn name_on_disk(name: &str) -> Result<Option<String>> {
         let config = worker_config(&std::path::absolute(root())?, name);
@@ -354,6 +377,21 @@ impl LocalWorker {
         let config = worker_config(&std::path::absolute(root())?, name);
         remove(&config.with_file_name("entry.js"))?;
         remove(&config)
+    }
+}
+
+/// The digest of the fixture file as it is now: its bytes, valid or not,
+/// or nothing when there is none.
+pub(crate) fn fixtures_digest() -> Result<Option<String>> {
+    let Some(path) = fixtures_path()? else {
+        return Ok(Some(Artifact::content_digest("")));
+    };
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(Artifact::content_digest(bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Some(Artifact::content_digest("")))
+        }
+        Err(e) => Err(e.into()),
     }
 }
 

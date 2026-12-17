@@ -14,34 +14,47 @@ from pathlib import Path
 from local_services import handle_cancellation
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = """#[derive(spelter_worker::Worker)]
-pub struct Site {
-    pub enabled: bool,
-    pub pages: spelter_worker::Kv,
-    pub ai: spelter_worker::Ai,
+APP = """use spelter::prelude::*;
+use spelter_cloudflare::{ai, kv, vars, worker::{self, Request, Response, Worker}};
+
+vars! {
+    pub Enabled: bool = false;
 }
 
-#[cfg(target_arch = "wasm32")]
-impl spelter_worker::Fetch for Site {
-    async fn fetch(&self, request: worker::Request, _: worker::Context) -> worker::Result<worker::Response> {
-        if request.path() == "/infer" {
-            return worker::Response::ok(self.ai.model("fixture").prompt("test").await?);
-        }
-        if request.path() == "/store" {
-            self.pages.put("page", "local page")?.execute().await?;
-            return worker::Response::ok("stored");
-        }
-        if request.path() == "/read" {
-            return worker::Response::ok(self.pages.get("page").text().await?.unwrap_or_default());
-        }
-        worker::Response::ok(self.enabled.to_string())
+spelter::declare! {
+    pub Pages: kv::Namespace = kv::Namespace::new("Pages");
+}
+
+#[derive(Bindings)]
+pub struct Site {
+    pub enabled: vars::Var<Enabled>,
+    pub pages: kv::Store<Pages>,
+    pub ai: ai::Run,
+}
+
+async fn fetch(site: &Site, request: Request) -> worker::Result<Response> {
+    if request.path() == "/infer" {
+        return Ok(Response::ok(site.ai.model("fixture").prompt("test").await?));
     }
+    if request.path() == "/store" {
+        site.pages.put("page", "local page")?.execute().await?;
+        return Ok(Response::ok("stored"));
+    }
+    if request.path() == "/read" {
+        return Ok(Response::ok(site.pages.get("page").text().await?.unwrap_or_default()));
+    }
+    Ok(Response::ok(site.enabled.to_string()))
+}
+
+pub async fn stack(cx: Scope) -> Result<Outputs> {
+    let site = cx.add(Worker::new("Site").handler(fetch).public());
+    Ok(outputs! { worker: site.name })
 }
 """
-ENTRY = """use spelter_cloudflare::Website;
+ENTRY = """use spelter::{App, Stack};
 
-fn main() -> Website {
-    Website::new("reload", "example.org", reload::Site { enabled: false, pages: spelter_worker::Kv::new("remote-pages-must-never-be-used"), ai: spelter_worker::Ai })
+fn main() -> App {
+    Stack::new("reload").program(reload::stack)
 }
 """
 
@@ -49,26 +62,19 @@ fn main() -> Website {
 def exercise(root):
     (root / "src").mkdir()
     handler = root / "src/lib.rs"
-    stack = root / "spelter.rs"
+    stack = root / "src/main.rs"
     handler.write_text(APP)
     stack.write_text(ENTRY)
     (root / ".dev.vars").write_text("ENABLED=true\n")
+    # One crate, one main: no library type, no target tables, no worker.
     (root / "Cargo.toml").write_text(f"""
 [workspace]
 [package]
 name = "reload"
 version = "0.0.0"
 edition = "2024"
-[lib]
-crate-type = ["cdylib", "rlib"]
-[[bin]]
-name = "spelter"
-path = "spelter.rs"
 [dependencies]
-spelter-worker = {{path = {json.dumps(str(ROOT / "crates/spelter-worker"))}}}
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-worker = "0.9"
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+spelter = {{path = {json.dumps(str(ROOT / "crates/spelter"))}}}
 spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"))}}}
 """)
     # Use the same already-fetched dependency versions as Edge Notes.
@@ -88,12 +94,13 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
     reply("original")
     for key in ["SPELTER_CARGO_LAUNCHER", "SPELTER_FUNCTION", "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"]:
         env.pop(key, None)
-    subprocess.run(["cargo", "build", "--quiet", "--offline", "--bin", "spelter"],
+    subprocess.run(["cargo", "build", "--quiet", "--offline", "--bin", "reload"],
                    env=env, cwd=root, check=True)
+    binary = root / "target/debug/reload"
 
     def prepare():
         config, = json.loads(subprocess.check_output(
-            [root / "target/debug/spelter", "dev", "--prepare"], cwd=root, env=env))
+            [binary, "dev", "--prepare"], cwd=root, env=env))
         return Path(config)
 
     prepared = prepare()
@@ -103,7 +110,7 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with log.open("w") as stream:
         server = subprocess.Popen(
-            [root / "target/debug/spelter", "dev", "--port", "0"],
+            [binary, "dev", "--port", "0"],
             env=env, cwd=root, start_new_session=True, stdout=stream, stderr=stream,
         )
         try:
@@ -113,7 +120,7 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                     if value := check():
                         return value
                     time.sleep(0.2)
-                raise SystemExit(f"Worker did not reload.\n{log.read_text()[-2000:]}")
+                raise SystemExit(f"Worker did not reload.\n{log.read_text()[-6000:]}")
 
             ready = r"Ready on (http://127\.0\.0\.1:[0-9]+)"
             url = wait(lambda: re.search(ready, log.read_text()), 300).group(1)
@@ -154,26 +161,26 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             transition(b"changed", b"original", "/infer")
             assert get("/read") == b"" and get("/store") == b"stored"
             wait(lambda: get("/read") == b"local page")
-            stack.write_text(ENTRY.replace("enabled: false", "enabled: true"))
+            handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true"))
             transition(b"false", b"true")
-            # This compiles on each target, but they describe different bindings.
-            handler.write_text(APP.replace("    pub enabled:", """
-    #[cfg_attr(target_arch = "wasm32", binding(name = "OTHER"))]
-    pub enabled:"""))
+            # This compiles on each target, but the two builds declare
+            # different bindings. The module is refused before Wrangler sees it.
+            handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true").replace(
+                "    pub ai: ai::Run,\n", "    pub ai: ai::Run,\n    #[cfg(target_arch = \"wasm32\")]\n    pub other: vars::Var<Enabled>,\n"))
             wait(lambda: "Worker bindings differ" in log.read_text())
             if get() != b"true":
                 raise SystemExit("A rejected edit disturbed the previous handler.")
-            handler.write_text(APP.replace("    pub enabled:", """
-    #[binding(name = "CHANGED")]
-    pub enabled:""").replace("self.enabled.to_string()", 'format!("edited {}", self.enabled)'))
+            handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true")
+                               .replace("Ok(Response::ok(site.enabled.to_string()))",
+                                        'Ok(Response::ok(format!("edited {}", *site.enabled)))'))
             transition(b"true", b"edited true")
             # Switch only the handler, then return to a previously served digest.
-            handler.write_text(APP)
+            handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true"))
             transition(b"edited true", b"true")
-            handler.write_text(APP.replace("self.enabled.to_string()", '"body".to_owned()'))
+            handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true")
+                               .replace("Ok(Response::ok(site.enabled.to_string()))", 'Ok(Response::ok("body"))'))
             transition(b"true", b"body")
             handler.write_text(APP)
-            stack.write_text(ENTRY)
             transition(b"body", b"false")
             assert get("/read") == b"local page", "the local KV namespace changed on reload"
             server.terminate()
@@ -197,5 +204,8 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
 
 if __name__ == "__main__":
     handle_cancellation()
-    with tempfile.TemporaryDirectory(prefix="spelter-reload-") as directory:
+    # A whole project builds here: keep it on disk, beside the other builds.
+    scratch = ROOT / "target" / "spelter-tests"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="spelter-reload-", dir=scratch) as directory:
         exercise(Path(directory))
