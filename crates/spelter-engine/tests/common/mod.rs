@@ -47,6 +47,7 @@ pub struct CloudState {
     pub not_ready: HashMap<String, u32>,
     /// Say nothing about what the attributes will be.
     pub foresees_nothing: bool,
+    pub forecasts_secret: bool,
     pub delete_first: bool,
     pub applied_with_attrs: Vec<String>,
     pub updates_with_prior: Vec<String>,
@@ -165,6 +166,17 @@ impl Provider for Cloud {
             } else {
                 Effect::Update
             };
+            if self.state().forecasts_secret {
+                return Ok(Planned {
+                    effect,
+                    attrs: Tree::Map(BTreeMap::from([(
+                        "nested".into(),
+                        Tree::List(vec![Tree::Leaf(Opaque::Secret(spelter_core::Hidden::new(
+                            json!("generated-value"),
+                        )))]),
+                    )])),
+                });
+            }
             if self.state().foresees_nothing {
                 return Ok(Planned {
                     effect,

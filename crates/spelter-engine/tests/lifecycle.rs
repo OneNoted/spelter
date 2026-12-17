@@ -1531,3 +1531,40 @@ fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
     world.deploy(&app).unwrap();
     assert!(world.plan(&app).unwrap().is_noop());
 }
+
+#[test]
+fn an_undeclared_private_forecast_requires_a_key_before_create_or_update() {
+    for existing in [false, true] {
+        let world = World::new();
+        if existing {
+            world
+                .deploy(&document(json!([widget("Main", json!({"size":1}))])))
+                .unwrap();
+        }
+        let rows = world.rows("unit");
+        world.cloud.clear_log();
+        world.cloud.state().forecasts_secret = true;
+        let app = document(json!([widget("Main", json!({"size":2}))]));
+        let error = world.plan(&app).unwrap_err().to_string();
+        assert!(error.contains("Stack::state_key"), "{error}");
+        assert!(!error.contains("generated-value"));
+        assert!(world.deploy(&app).is_err());
+        assert_eq!(world.rows("unit"), rows);
+        assert!(world.cloud.log().is_empty());
+    }
+}
+
+#[test]
+fn repair_checks_private_forecasts_before_writing_intent() {
+    let world = World::new();
+    let app = document(json!([widget("Main", json!({"name":"main","size":3}))]));
+    world.deploy(&app).unwrap();
+    let rows = world.rows("unit");
+    world.cloud.clear_log();
+    world.cloud.state().widgets.get_mut("main").unwrap().size = 8;
+    world.cloud.state().forecasts_secret = true;
+    let err = block_on(world.engine().repair("test", "unit")).unwrap_err();
+    assert!(err.to_string().contains("Stack::state_key"));
+    assert_eq!(world.rows("unit"), rows);
+    assert_eq!(world.cloud.get("main").unwrap().size, 8);
+}

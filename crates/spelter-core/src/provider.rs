@@ -333,6 +333,8 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// Whether this type returns private attributes requiring encrypted state.
+    /// Must be true even for optional secrets and those first known at apply.
+    /// The engine cannot infer private data from an unknown forecast.
     fn generates_secrets(&self) -> bool {
         false
     }

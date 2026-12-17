@@ -725,6 +725,7 @@ impl<'e> Engine<'e> {
                 })
             })
             .await?;
+        self.check_forecast(&planned.attrs)?;
         // A missing object requires create authority. Its former attributes
         // (UID, URL, etc.) cannot be used to forecast this attempt. Still let
         // the provider request a replacement for a change of identity.
@@ -793,6 +794,17 @@ impl<'e> Engine<'e> {
         })
     }
 
+    // A provider can return a private value even if it omitted the capability
+    // declaration. Inspect the forecast before it can be merged with unknowns.
+    fn check_forecast(&self, attrs: &Partial) -> Result<()> {
+        let mut private = false;
+        attrs.leaves(&mut |leaf| private |= matches!(leaf, Opaque::Secret(_)));
+        if private {
+            self.runtime.require_key()?;
+        }
+        Ok(())
+    }
+
     /// What a provider foresees for an instance that does not exist yet.
     async fn foresee(
         &self,
@@ -811,6 +823,7 @@ impl<'e> Engine<'e> {
                 })
             })
             .await?;
+        self.check_forecast(&planned.attrs)?;
         Ok(planned.attrs)
     }
 
