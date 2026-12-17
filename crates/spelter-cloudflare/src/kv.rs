@@ -15,19 +15,18 @@
 //! }
 //!
 //! async fn read(deps: &Deps, request: Request) -> worker::Result<Response> {
-//!     let note = deps.notes.get(request.path()).text().await?;
+//!     let note = deps.notes.get(request.path()).await?;
 //!     Ok(Response::ok(note.unwrap_or_default()))
 //! }
 //! ```
 
 use std::marker::PhantomData;
-use std::ops::Deref;
 
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
 use crate::binding::{Allow, binding_name_of};
-use crate::worker::{Env, Worker};
+use crate::worker::{self, Env, Worker};
 
 /// What a deployed namespace reports.
 #[spelter::attrs]
@@ -69,10 +68,18 @@ pub struct Namespace {
 ///
 /// A KV binding gives the Worker the whole namespace; Cloudflare has no
 /// read-only binding. The plan says the Worker may read and write `N`.
-/// It dereferences to workers-rs's [`KvStore`](::worker::kv::KvStore).
+///
+/// With the `testing` feature, [`Store::memory`] gives one that keeps its
+/// keys in memory, so a handler can be called in a native test.
 pub struct Store<N> {
-    store: ::worker::kv::KvStore,
+    backend: Backend,
     namespace: PhantomData<fn() -> N>,
+}
+
+enum Backend {
+    Live(::worker::kv::KvStore),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Memory(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>),
 }
 
 impl<N> Bindings<Worker> for Store<N>
@@ -95,18 +102,104 @@ where
 
     async fn connect(name: String, env: &Env) -> spelter::Result<Self> {
         Ok(Store {
-            store: env.kv(&name).map_err(|error| {
+            backend: Backend::Live(env.kv(&name).map_err(|error| {
                 spelter::Error::invalid(format!("the binding {name} is missing: {error}"))
-            })?,
+            })?),
             namespace: PhantomData,
         })
     }
 }
 
-impl<N> Deref for Store<N> {
-    type Target = ::worker::kv::KvStore;
+impl<N> Store<N> {
+    /// A store that keeps its keys in memory, empty, for a native test.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn memory() -> Self {
+        Store {
+            backend: Backend::Memory(Default::default()),
+            namespace: PhantomData,
+        }
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.store
+    /// The value of `key` as text, or `None` if there is none.
+    pub async fn get(&self, key: &str) -> worker::Result<Option<String>> {
+        match self.get_bytes(key).await? {
+            Some(bytes) => Ok(Some(String::from_utf8(bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The value of `key` as bytes, or `None` if there is none.
+    pub async fn get_bytes(&self, key: &str) -> worker::Result<Option<Vec<u8>>> {
+        match &self.backend {
+            Backend::Live(store) => Ok(store.get(key).bytes().await?),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(keys) => Ok(keys.lock().unwrap().get(key).cloned()),
+        }
+    }
+
+    /// Set `key` to `value`.
+    pub async fn put(&self, key: &str, value: impl AsRef<[u8]>) -> worker::Result<()> {
+        match &self.backend {
+            Backend::Live(store) => Ok(store.put_bytes(key, value.as_ref())?.execute().await?),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(keys) => {
+                keys.lock()
+                    .unwrap()
+                    .insert(key.to_owned(), value.as_ref().to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove `key`. Removing a key that is not there is not an error.
+    pub async fn delete(&self, key: &str) -> worker::Result<()> {
+        match &self.backend {
+            Backend::Live(store) => Ok(store.delete(key).await?),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(keys) => {
+                keys.lock().unwrap().remove(key);
+                Ok(())
+            }
+        }
+    }
+
+    /// Every key that starts with `prefix`, in order.
+    pub async fn list(&self, prefix: &str) -> worker::Result<Vec<String>> {
+        match &self.backend {
+            Backend::Live(store) => {
+                let mut keys = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let mut list = store.list().prefix(prefix.to_owned());
+                    if let Some(cursor) = cursor.take() {
+                        list = list.cursor(cursor);
+                    }
+                    let page = list.execute().await?;
+                    keys.extend(page.keys.into_iter().map(|key| key.name));
+                    match page.cursor {
+                        Some(next) if !page.list_complete => cursor = Some(next),
+                        _ => return Ok(keys),
+                    }
+                }
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(keys) => Ok(keys
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .cloned()
+                .collect()),
+        }
+    }
+
+    /// workers-rs's binding, for what these methods leave out, such as
+    /// expiry and metadata. `None` for a store in memory.
+    pub fn binding(&self) -> Option<&::worker::kv::KvStore> {
+        match &self.backend {
+            Backend::Live(store) => Some(store),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(_) => None,
+        }
     }
 }

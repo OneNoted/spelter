@@ -174,13 +174,45 @@ async fn queue(
     ready.queue(&key, batch).await.map_err(failed)
 }
 
-#[::worker::event(scheduled)]
-async fn scheduled(event: ::worker::ScheduledEvent, env: Env, _: ::worker::ScheduleContext) {
-    let result = async {
-        let ready = ready(&env).await?;
-        ready.scheduled(Tick::from(event)).await
-    };
-    if let Err(error) = result.await {
-        ::worker::console_error!("the scheduled handler failed: {error}");
+/// Cloudflare records a scheduled run as failed when the first promise
+/// handed to `waitUntil` rejects, and as a success otherwise. workers-rs's
+/// own scheduled entry cannot fail, so this one hands the run to
+/// `waitUntil` and rejects with the handler's error.
+mod scheduled_export {
+    use ::worker::js_sys::{Error as JsError, Promise};
+    use ::worker::wasm_bindgen::JsValue;
+    use ::worker::wasm_bindgen::prelude::wasm_bindgen;
+    use ::worker::wasm_bindgen_futures::{JsFuture, future_to_promise};
+    use ::worker::worker_sys::{ScheduleContext, ScheduledEvent};
+
+    use super::{Env, Tick, ready};
+
+    #[wasm_bindgen(
+        wasm_bindgen = ::worker::wasm_bindgen,
+        wasm_bindgen_futures = ::worker::wasm_bindgen_futures,
+        js_sys = ::worker::js_sys
+    )]
+    pub async fn scheduled(
+        event: ScheduledEvent,
+        env: Env,
+        ctx: ScheduleContext,
+    ) -> Result<JsValue, JsValue> {
+        let event = ::worker::ScheduledEvent::from(event);
+        let run: Promise = future_to_promise(std::panic::AssertUnwindSafe(async move {
+            let result = async {
+                let ready = ready(&env).await?;
+                ready.scheduled(Tick::from(event)).await
+            };
+            match result.await {
+                Ok(()) => Ok(JsValue::UNDEFINED),
+                Err(error) => {
+                    let message = format!("the scheduled handler failed: {error}");
+                    ::worker::console_error!("{message}");
+                    Err(JsError::new(&message).into())
+                }
+            }
+        }));
+        ctx.wait_until(run.clone())?;
+        JsFuture::from(run).await
     }
 }

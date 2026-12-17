@@ -28,7 +28,7 @@
 //! async fn consume(_: &Producer, batch: queues::Batch<Changes>) -> worker::Result<()> {
 //!     for message in batch.messages() {
 //!         let message = message?;
-//!         println!("{} changed", message.body.key);
+//!         spelter_cloudflare::log!("{} changed", message.body.key);
 //!         message.ack();
 //!     }
 //!     Ok(())
@@ -190,9 +190,18 @@ spelter::__listed!(Queue<()>);
 ///
 /// A Cloudflare producer binding can only send; it cannot read or delete
 /// messages. The binding is named after `Q`.
+///
+/// With the `testing` feature, [`Send::memory`] gives one that keeps what
+/// is sent, for a native test to read back with [`Send::sent`].
 pub struct Send<Q> {
-    queue: ::worker::Queue,
+    sink: Sink,
     target: PhantomData<fn() -> Q>,
+}
+
+enum Sink {
+    Live(::worker::Queue),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Memory(std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>),
 }
 
 impl<Q, T> Bindings<Worker> for Send<Q>
@@ -216,9 +225,9 @@ where
 
     async fn connect(name: String, env: &Env) -> spelter::Result<Self> {
         Ok(Send {
-            queue: env.queue(&name).map_err(|error| {
+            sink: Sink::Live(env.queue(&name).map_err(|error| {
                 spelter::Error::invalid(format!("the binding {name} is missing: {error}"))
-            })?,
+            })?),
             target: PhantomData,
         })
     }
@@ -229,17 +238,62 @@ where
     Q: Declare<Resource = Queue<T>>,
     T: Serialize,
 {
+    /// A queue that keeps what is sent to it in memory, for a native test.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn memory() -> Self {
+        Send {
+            sink: Sink::Memory(Default::default()),
+            target: PhantomData,
+        }
+    }
+
     /// Send one message.
     pub async fn send(&self, message: &T) -> worker::Result<()> {
-        Ok(self.queue.send(message).await?)
+        match &self.sink {
+            Sink::Live(queue) => Ok(queue.send(message).await?),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Sink::Memory(sent) => {
+                sent.lock().unwrap().push(serde_json::to_value(message)?);
+                Ok(())
+            }
+        }
     }
 
     /// Send several messages in one call.
     pub async fn send_batch(&self, messages: impl IntoIterator<Item = T>) -> worker::Result<()> {
-        let batch = ::worker::BatchMessageBuilder::new()
-            .messages(messages)
-            .build();
-        Ok(self.queue.send_batch(batch).await?)
+        match &self.sink {
+            Sink::Live(queue) => {
+                let batch = ::worker::BatchMessageBuilder::new()
+                    .messages(messages)
+                    .build();
+                Ok(queue.send_batch(batch).await?)
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Sink::Memory(sent) => {
+                for message in messages {
+                    sent.lock().unwrap().push(serde_json::to_value(&message)?);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// What was sent to a queue in memory, in order. Always empty for a
+    /// real queue.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn sent(&self) -> Vec<T>
+    where
+        T: DeserializeOwned,
+    {
+        match &self.sink {
+            Sink::Live(_) => Vec::new(),
+            Sink::Memory(sent) => sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|message| serde_json::from_value(message.clone()).ok())
+                .collect(),
+        }
     }
 }
 

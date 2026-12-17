@@ -27,14 +27,14 @@
 //!
 //! async fn fetch(deps: &ApiDeps, request: Request) -> worker::Result<Response> {
 //!     let key = request.path().trim_start_matches('/').to_owned();
-//!     deps.notes.put(&key, request.text().await?)?.execute().await?;
+//!     deps.notes.put(&key, request.text().await?).await?;
 //!     deps.changes.send(&Change { key }).await?;
 //!     Ok(Response::ok("saved"))
 //! }
 //!
 //! async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> worker::Result<()> {
 //!     for message in batch.messages() {
-//!         println!("{} changed", message?.body.key);
+//!         spelter_cloudflare::log!("{} changed", message?.body.key);
 //!     }
 //!     Ok(())
 //! }
@@ -97,6 +97,31 @@ pub struct Cloudflare;
 mod website;
 #[cfg(spelter_function)]
 pub use website::{BrowserWasm, Website, WorkerBuild};
+
+/// Write a line to the Worker's log, formatted like `format!`.
+///
+/// On Cloudflare the line is a `console.log` entry in the Worker's logs,
+/// in local Wrangler it is printed in the terminal, and in a native test
+/// it goes to standard error. `println!` does none of these in a Worker:
+/// WebAssembly has no standard output there.
+///
+/// ```
+/// spelter_cloudflare::log!("{} changed", "shopping");
+/// ```
+#[macro_export]
+macro_rules! log {
+    ($($arg:tt)*) => {
+        $crate::__log(&::std::format!($($arg)*))
+    };
+}
+
+#[doc(hidden)]
+pub fn __log(line: &str) {
+    #[cfg(target_arch = "wasm32")]
+    ::worker::console_log!("{line}");
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{line}");
+}
 
 /// A result from a JavaScript call, as a handler's result.
 pub(crate) fn js<T>(result: Result<T, wasm_bindgen::JsValue>) -> worker::Result<T> {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the edge example's two Workers locally, or run a KV, service binding and queue smoke test."""
+"""Run the edge example's two Workers locally, or run a smoke test of its service binding, KV, queue, R2, D1 and schedule."""
 import argparse
 import json
 import os
@@ -16,7 +16,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def smoke():
+def smoke(api):
     url = os.environ["SPELTER_URL"]
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -25,19 +25,37 @@ def smoke():
         with http.open(req, timeout=5) as response:
             return response.read()
 
+    # The gateway reaches the API, which the stack never adds: the gateway
+    # names it, and the Worker finds its handlers by the same rule.
     if request("/shopping", b"milk") != b"saved" or request("/shopping") != b"milk":
         raise SystemExit("The service binding or the KV round trip failed.")
     deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
+    while True:
         try:
             if request("/processed/shopping") == b"yes":
-                print(json.dumps(urllib.parse.urlparse(url).port))
-                return
+                break
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 raise
+        if time.monotonic() > deadline:
+            raise SystemExit("The queue consumer did not write the receipt.")
         time.sleep(0.25)
-    raise SystemExit("The queue consumer did not write the receipt.")
+    if request("/archive/shopping") != b"milk":
+        raise SystemExit("The consumer did not archive the note in R2.")
+    if request("/history") != b"1 changes, 0 nightly runs":
+        raise SystemExit("The consumer did not record the change in D1.")
+    # Run the API's schedule the way `dev` says to.
+    trigger = urllib.request.Request(
+        f"{url}/cdn-cgi/local/explorer/api/local/scheduled?worker={api}",
+        data=json.dumps({"cron": "0 3 * * *"}).encode(),
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    with http.open(trigger, timeout=10) as response:
+        response.read()
+    if request("/history") != b"1 changes, 1 nightly runs":
+        raise SystemExit("The scheduled handler did not run.")
+    print(json.dumps(urllib.parse.urlparse(url).port))
 
 
 def check_bindings(gateway, api):
@@ -52,10 +70,16 @@ def check_bindings(gateway, api):
         raise SystemExit("The gateway should only have the API service binding.")
     if backend["services"] or sorted(kv["binding"] for kv in backend["kv_namespaces"]) != ["NOTES", "RECEIPTS"]:
         raise SystemExit("The private API should own both KV stores.")
+    if [b["binding"] for b in backend["r2_buckets"]] != ["ARCHIVE"] or [d["binding"] for d in backend["d1_databases"]] != ["HISTORY"]:
+        raise SystemExit("The private API should own the archive and the history.")
     producer, = backend["queues"]["producers"]
     consumer, = backend["queues"]["consumers"]
-    if producer["binding"] != "CHANGES" or producer["queue"] != consumer["queue"]:
-        raise SystemExit("The API should receive its own change messages.")
+    if producer["binding"] != "CHANGES" or producer["queue"] != consumer["queue"] or consumer.get("max_retries") != 5:
+        raise SystemExit("The API should receive its own change messages, retried five times.")
+    if json.loads(backend["vars"]["SPELTER_QUEUES"]) != {consumer["queue"]: "CHANGES"}:
+        raise SystemExit("The API should know which handler its queue's batches go to.")
+    if backend.get("triggers") != {"crons": ["0 3 * * *"]} or "triggers" in public:
+        raise SystemExit("Only the API runs on a schedule.")
     print("Verified the exact binding set for each Worker.")
 
 
@@ -81,12 +105,12 @@ def run(args, temp):
     original = gateway.read_bytes()
     if list(map(Path, cli("dev", "--prepare", capture=True))) != [gateway, api] or gateway.read_bytes() != original:
         raise SystemExit("Preparing an unchanged stack again should change nothing.")
-    port = cli("dev", "--", sys.executable, __file__, "--probe", capture=True)
+    port = cli("dev", "--", sys.executable, __file__, "--probe", api.parent.name, capture=True)
     with socket.socket() as sock:
         sock.settimeout(1)
         if sock.connect_ex(("127.0.0.1", port)) == 0:
             raise SystemExit("Wrangler is still listening after the test command exited.")
-    print("Verified the gateway, service binding, KV write, queue receipt and listener cleanup.")
+    print("Verified the gateway, service binding, KV, queue receipt, R2 archive, D1 history, schedule and listener cleanup.")
     gateway.write_bytes(original + b"\n")
     cli("dev", "--prepare", capture=True)
     if gateway.read_bytes() != original:
@@ -101,10 +125,10 @@ def run(args, temp):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", action="store_true", help="use temporary state and stop after verification")
-    parser.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--probe", metavar="API", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.probe:
-        smoke()
+        smoke(args.probe)
     elif args.test:
         scratch = ROOT / "target" / "spelter-tests"
         scratch.mkdir(parents=True, exist_ok=True)

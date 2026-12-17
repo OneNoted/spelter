@@ -7,13 +7,13 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use spelter::{App, Dev, DevTarget, Error, LocalState, Result};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::Cloudflare;
 use crate::local::root as local_dir;
 use crate::worker::Worker;
 
+mod relay;
 mod watch;
 
 /// Where a development session keeps the modules its reloads build, so
@@ -78,10 +78,10 @@ async fn serve(app: &App, dev: Dev) -> Result<()> {
         DevTarget::Command { program, args } => (program, args),
     };
     let home = tempfile::tempdir()?;
-    let mut wrangler = local_server(&configs, 0, home.path());
-    let mut server = wrangler.stdout(Stdio::piped()).spawn()?;
+    let mut server = local_server(&configs, 0, home.path()).spawn()?;
+    let ready = relay::relay(&mut server, relay::schedules(&configs));
     let result = tokio::select! {
-        result = run_command(&mut server, dev.stage, program, args) => result,
+        result = run_command(&mut server, ready, dev.stage, program, args) => result,
         signal = spelter::shutdown_signal() => signal,
     };
     stop(&mut server).await?;
@@ -90,30 +90,15 @@ async fn serve(app: &App, dev: Dev) -> Result<()> {
 
 async fn run_command(
     server: &mut Child,
+    ready: tokio::sync::oneshot::Receiver<u16>,
     stage: String,
     program: std::ffi::OsString,
     args: Vec<std::ffi::OsString>,
 ) -> Result<()> {
-    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
-    let ready = async {
-        while let Some(line) = lines.next_line().await? {
-            eprintln!("{line}");
-            if let Some((_, address)) = line.split_once("Ready on http://127.0.0.1:")
-                && let Ok(port) = address.trim().parse::<u16>()
-            {
-                return Ok(port);
-            }
-        }
-        Err(Error::msg("Wrangler stopped before it was ready"))
-    };
     let port = tokio::time::timeout(Duration::from_secs(60), ready)
         .await
-        .map_err(|_| Error::msg("timed out waiting for Wrangler"))??;
-    let logs = tokio::spawn(async move {
-        while let Ok(Some(line)) = lines.next_line().await {
-            eprintln!("{line}");
-        }
-    });
+        .map_err(|_| Error::msg("timed out waiting for Wrangler"))?
+        .map_err(|_| Error::msg("Wrangler stopped before it was ready"))?;
     let mut command = Command::new(program);
     command
         .args(args)
@@ -121,12 +106,10 @@ async fn run_command(
         .env("SPELTER_STAGE", stage)
         .env("SPELTER_URL", format!("http://127.0.0.1:{port}"))
         .kill_on_drop(true);
-    let result = tokio::select! {
+    tokio::select! {
         result = command.status() => result.map_err(Error::from).and_then(status),
         _ = server.wait() => Err(Error::msg("Wrangler stopped during the dev command")),
-    };
-    logs.abort();
-    result
+    }
 }
 
 fn status(result: std::process::ExitStatus) -> Result<()> {
@@ -140,7 +123,10 @@ fn local_server(configs: &[String], port: u16, home: &Path) -> Command {
     let mut wrangler = Command::new("wrangler");
     #[cfg(unix)]
     wrangler.process_group(0);
-    wrangler.stdin(Stdio::null());
+    wrangler
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     wrangler.args([
         "dev",
         "--local",

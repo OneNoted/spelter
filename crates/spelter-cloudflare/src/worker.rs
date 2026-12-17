@@ -28,7 +28,7 @@
 //! }
 //!
 //! async fn fetch(deps: &Deps, request: Request) -> worker::Result<Response> {
-//!     let note = deps.notes.get(request.path()).text().await?;
+//!     let note = deps.notes.get(request.path()).await?;
 //!     Ok(Response::ok(note.unwrap_or_default()))
 //! }
 //! ```

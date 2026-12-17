@@ -2,6 +2,8 @@
 
 use std::marker::PhantomData;
 
+#[cfg(all(feature = "testing", not(spelter_function)))]
+use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
@@ -36,9 +38,19 @@ use crate::binding::{Allow, binding_name_of};
 ///     deps.api.fetch(request).await
 /// }
 /// ```
+///
+/// With the `testing` feature, [`Service::answering`] gives one that hands
+/// each request to a function, such as the target's own handler with what
+/// it is given, so a handler can be called in a native test.
 pub struct Service<W> {
-    fetcher: ::worker::Fetcher,
-    target: PhantomData<fn() -> W>,
+    target: Target,
+    worker: PhantomData<fn() -> W>,
+}
+
+enum Target {
+    Live(::worker::Fetcher),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Answering(std::sync::Arc<dyn Fn(Request) -> LocalBoxFuture<'static, Result<Response>>>),
 }
 
 impl<W, B> Bindings<Worker> for Service<W>
@@ -74,18 +86,41 @@ where
 
     async fn connect(name: String, env: &Env) -> spelter::Result<Self> {
         Ok(Service {
-            fetcher: env.service(&name).map_err(|error| {
+            target: Target::Live(env.service(&name).map_err(|error| {
                 spelter::Error::invalid(format!("the binding {name} is missing: {error}"))
-            })?,
-            target: PhantomData,
+            })?),
+            worker: PhantomData,
         })
     }
 }
 
 impl<W> Service<W> {
+    /// A service that answers each request with `answer`, for a native
+    /// test: `Service::answering(move |request| api(&deps, request))`
+    /// calls the target Worker's own handler.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn answering<F, Fut>(answer: F) -> Self
+    where
+        F: Fn(Request) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<Response>> + 'static,
+    {
+        Service {
+            target: Target::Answering(std::sync::Arc::new(move |request| {
+                Box::pin(answer(request))
+            })),
+            worker: PhantomData,
+        }
+    }
+
     /// Send a request to the Worker and return its response.
     pub async fn fetch(&self, request: Request) -> Result<Response> {
-        let response = self.fetcher.fetch_request(request.into_inner()).await?;
-        Ok(Response::from(response.map(Body::stream)))
+        match &self.target {
+            Target::Live(fetcher) => {
+                let response = fetcher.fetch_request(request.into_inner()).await?;
+                Ok(Response::from(response.map(Body::stream)))
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Target::Answering(answer) => answer(request).await,
+        }
     }
 }

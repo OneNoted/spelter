@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [features]
 # A simulated account, for tests that deploy a stack without Cloudflare.
-testing = ["dep:wiremock"]
+testing = ["dep:wiremock", "dep:rusqlite"]
 
 [dependencies]
 bytes = "1"
@@ -38,6 +38,8 @@ tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util
 wasm-bindgen-cli-support = "=0.2.130"
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
 wiremock = { version = "0.6", optional = true }
+# D1 in memory for native tests: SQLite, the engine D1 runs.
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 
 [target.'cfg(all(unix, not(spelter_function)))'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }

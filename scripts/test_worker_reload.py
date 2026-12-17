@@ -15,7 +15,7 @@ from local_services import handle_cancellation
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = """use spelter::prelude::*;
-use spelter_cloudflare::{ai, kv, vars, worker::{self, Request, Response, Worker}};
+use spelter_cloudflare::{ai, cron, kv, vars, worker::{self, Request, Response, Worker}};
 
 vars! {
     pub Enabled: bool = false;
@@ -37,17 +37,21 @@ async fn fetch(site: &Site, request: Request) -> worker::Result<Response> {
         return Ok(Response::ok(site.ai.model("fixture").prompt("test").await?));
     }
     if request.path() == "/store" {
-        site.pages.put("page", "local page")?.execute().await?;
+        site.pages.put("page", "local page").await?;
         return Ok(Response::ok("stored"));
     }
     if request.path() == "/read" {
-        return Ok(Response::ok(site.pages.get("page").text().await?.unwrap_or_default()));
+        return Ok(Response::ok(site.pages.get("page").await?.unwrap_or_default()));
     }
     Ok(Response::ok(site.enabled.to_string()))
 }
 
+async fn tick(_: &Site, tick: cron::Tick) -> worker::Result<()> {
+    Err(format!("the {} tick failed", tick.cron).into())
+}
+
 pub async fn stack(cx: Scope) -> Result<Outputs> {
-    let site = cx.add(Worker::new("Site").handler(fetch).public());
+    let site = cx.add(Worker::new("Site").handler(fetch).public().handler(tick).cron("0 5 * * *"));
     Ok(outputs! { worker: site.name })
 }
 """
@@ -147,6 +151,16 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                 raise SystemExit(f"Worker did not switch to {new!r}.\n{log.read_text()[-1500:]}")
 
             wait(lambda: get() == b"false")
+            # A failing schedule fails: `dev` says how to run it, and the
+            # run reports the handler's error rather than a success.
+            advice = wait(lambda: re.search(r"curl -X POST '([^']+)'.*-d '([^']+)'", log.read_text()))
+            run = urllib.request.Request(advice.group(1), data=advice.group(2).encode(),
+                                         headers={"content-type": "application/json"}, method="POST")
+            with http.open(run, timeout=10) as response:
+                outcome = json.load(response)["result"]["outcome"]
+            if outcome == "ok":
+                raise SystemExit("A failed scheduled handler was reported as a success.")
+            wait(lambda: "the scheduled handler failed: the 0 5 * * * tick failed" in log.read_text())
             builds = root / "target/spelter/workers"
             initial = set(builds.rglob("index_bg.wasm"))
             assert len(initial) == 1

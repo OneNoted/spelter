@@ -22,7 +22,17 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
     };
     let options = Options::stage("prod");
     let plan = app().plan(&options).await.unwrap();
-    for id in ["Notes", "Receipts", "Changes", "Api", "Gateway"] {
+    // The stack adds only the gateway: the rest comes with what it names.
+    for id in [
+        "Notes",
+        "Receipts",
+        "Changes",
+        "Archive",
+        "History",
+        "Api",
+        "ApiChangesConsumer",
+        "Gateway",
+    ] {
         assert_eq!(plan.change(id).unwrap().action, Action::Create, "{id}");
     }
     assert!(account.lock().unwrap().writes.is_empty(), "planning wrote");
@@ -34,6 +44,8 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
         let account = account.lock().unwrap();
         assert_eq!(account.kv.len(), 2);
         assert_eq!(account.queues.len(), 1);
+        assert_eq!(account.buckets.len(), 1);
+        assert_eq!(account.databases.len(), 1);
         assert_eq!(account.scripts.len(), 2);
         let (queue, _) = account.queues.iter().next().unwrap();
         let (api, script) = account
@@ -53,7 +65,9 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
         assert_eq!(
             names,
             [
+                ("ARCHIVE", "r2_bucket"),
                 ("CHANGES", "queue"),
+                ("HISTORY", "d1"),
                 ("NOTES", "kv_namespace"),
                 ("RECEIPTS", "kv_namespace"),
                 ("SPELTER_FUNCTION", "plain_text"),
@@ -62,6 +76,8 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
             ]
         );
         assert_eq!(&account.consumers[queue].script, api);
+        assert_eq!(account.consumers[queue].settings, json!({"max_retries": 5}));
+        assert_eq!(script.schedules, ["0 3 * * *"]);
         let (_, gateway) = account
             .scripts
             .iter()
@@ -89,7 +105,7 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
     app().destroy(&options).await.unwrap();
     let account = account.lock().unwrap();
     assert!(account.scripts.is_empty() && account.kv.is_empty() && account.queues.is_empty());
-    assert!(account.consumers.is_empty());
-    // Nothing the program did not declare was made in the account.
+    assert!(account.consumers.is_empty() && account.buckets.is_empty());
+    // Nothing is left, and nothing the program did not declare was made.
     assert!(account.databases.is_empty());
 }

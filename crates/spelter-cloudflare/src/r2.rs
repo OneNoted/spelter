@@ -16,19 +16,18 @@
 //! async fn store(deps: &Deps, request: Request) -> worker::Result<Response> {
 //!     let key = request.path().trim_start_matches('/').to_owned();
 //!     let body = request.bytes().await?;
-//!     deps.uploads.put(&key, body.to_vec()).execute().await?;
+//!     deps.uploads.put(&key, body.to_vec()).await?;
 //!     Ok(Response::ok("stored"))
 //! }
 //! ```
 
 use std::marker::PhantomData;
-use std::ops::Deref;
 
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
 use crate::binding::{Allow, binding_name_of};
-use crate::worker::{Env, Worker};
+use crate::worker::{self, Env, Worker};
 
 /// What a deployed bucket reports.
 #[spelter::attrs]
@@ -71,11 +70,19 @@ pub struct Bucket {
 /// bucket `B`.
 ///
 /// An R2 binding gives the Worker the whole bucket; Cloudflare has no
-/// narrower binding. It dereferences to workers-rs's
-/// [`Bucket`](::worker::Bucket).
+/// narrower binding.
+///
+/// With the `testing` feature, [`Objects::memory`] gives a bucket in
+/// memory, so a handler can be called in a native test.
 pub struct Objects<B> {
-    bucket: ::worker::Bucket,
+    backend: Backend,
     declared: PhantomData<fn() -> B>,
+}
+
+enum Backend {
+    Live(::worker::Bucket),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Memory(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>),
 }
 
 impl<B> Bindings<Worker> for Objects<B>
@@ -98,18 +105,113 @@ where
 
     async fn connect(name: String, env: &Env) -> spelter::Result<Self> {
         Ok(Objects {
-            bucket: env.bucket(&name).map_err(|error| {
+            backend: Backend::Live(env.bucket(&name).map_err(|error| {
                 spelter::Error::invalid(format!("the binding {name} is missing: {error}"))
-            })?,
+            })?),
             declared: PhantomData,
         })
     }
 }
 
-impl<B> Deref for Objects<B> {
-    type Target = ::worker::Bucket;
+impl<B> Objects<B> {
+    /// A bucket in memory, empty, for a native test.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn memory() -> Self {
+        Objects {
+            backend: Backend::Memory(Default::default()),
+            declared: PhantomData,
+        }
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.bucket
+    /// The object `key`, or `None` if there is none.
+    pub async fn get(&self, key: &str) -> worker::Result<Option<Vec<u8>>> {
+        match &self.backend {
+            Backend::Live(bucket) => match bucket.get(key).execute().await? {
+                Some(object) => match object.body() {
+                    Some(body) => Ok(Some(body.bytes().await?)),
+                    None => Ok(Some(Vec::new())),
+                },
+                None => Ok(None),
+            },
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(objects) => Ok(objects.lock().unwrap().get(key).cloned()),
+        }
+    }
+
+    /// The object `key` as text, or `None` if there is none.
+    pub async fn get_text(&self, key: &str) -> worker::Result<Option<String>> {
+        match self.get(key).await? {
+            Some(bytes) => Ok(Some(String::from_utf8(bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Write the object `key`.
+    pub async fn put(&self, key: &str, body: impl Into<Vec<u8>>) -> worker::Result<()> {
+        match &self.backend {
+            Backend::Live(bucket) => {
+                bucket.put(key, body.into()).execute().await?;
+                Ok(())
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(objects) => {
+                objects.lock().unwrap().insert(key.to_owned(), body.into());
+                Ok(())
+            }
+        }
+    }
+
+    /// Delete the object `key`. Deleting one that is not there is not an
+    /// error.
+    pub async fn delete(&self, key: &str) -> worker::Result<()> {
+        match &self.backend {
+            Backend::Live(bucket) => Ok(bucket.delete(key).await?),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(objects) => {
+                objects.lock().unwrap().remove(key);
+                Ok(())
+            }
+        }
+    }
+
+    /// The key of every object that starts with `prefix`, in order.
+    pub async fn list(&self, prefix: &str) -> worker::Result<Vec<String>> {
+        match &self.backend {
+            Backend::Live(bucket) => {
+                let mut keys = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let mut list = bucket.list().prefix(prefix);
+                    if let Some(cursor) = cursor.take() {
+                        list = list.cursor(cursor);
+                    }
+                    let page = list.execute().await?;
+                    keys.extend(page.objects().iter().map(|object| object.key()));
+                    match page.cursor() {
+                        Some(next) if page.truncated() => cursor = Some(next),
+                        _ => return Ok(keys),
+                    }
+                }
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(objects) => Ok(objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| key.starts_with(prefix))
+                .cloned()
+                .collect()),
+        }
+    }
+
+    /// workers-rs's binding, for what these methods leave out, such as
+    /// ranges, conditions and multipart uploads. `None` for a bucket in
+    /// memory.
+    pub fn binding(&self) -> Option<&::worker::Bucket> {
+        match &self.backend {
+            Backend::Live(bucket) => Some(bucket),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(_) => None,
+        }
     }
 }

@@ -93,9 +93,63 @@ pub struct Index {
 ///
 /// A Vectorize binding gives the Worker the whole index, writes included,
 /// even when the handler only queries it.
+///
+/// With the `testing` feature, [`Vectors::memory`] gives an index in
+/// memory that ranks by the metric it is given, so a handler can be
+/// called in a native test.
 pub struct Vectors<I> {
-    index: NativeIndex,
+    backend: Backend,
     declared: PhantomData<fn() -> I>,
+}
+
+enum Backend {
+    Live(NativeIndex),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Memory(std::sync::Arc<std::sync::Mutex<memory::Index>>),
+}
+
+/// An index in memory: every vector, compared with each query.
+#[cfg(all(feature = "testing", not(spelter_function)))]
+mod memory {
+    use std::collections::BTreeMap;
+
+    use super::Metric;
+
+    pub(super) struct Index {
+        pub(super) metric: Metric,
+        pub(super) vectors: BTreeMap<String, (Vec<f32>, Option<serde_json::Value>)>,
+    }
+
+    impl Index {
+        /// How alike two vectors are, higher first, as the metric scores
+        /// them: the cosine and the dot product grow with likeness, a
+        /// Euclidean distance shrinks, so it ranks by its negation.
+        pub(super) fn score(&self, a: &[f32], b: &[f32]) -> f64 {
+            let dot: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                .sum();
+            let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            match self.metric {
+                Metric::Cosine => dot / (norm(a) * norm(b)).max(f64::MIN_POSITIVE),
+                Metric::DotProduct => dot,
+                Metric::Euclidean => a
+                    .iter()
+                    .zip(b)
+                    .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+                    .sum::<f64>()
+                    .sqrt(),
+            }
+        }
+
+        pub(super) fn ranks_higher(&self, a: f64, b: f64) -> std::cmp::Ordering {
+            match self.metric {
+                Metric::Euclidean => a.total_cmp(&b),
+                _ => b.total_cmp(&a),
+            }
+        }
+    }
 }
 
 impl<I> Bindings<Worker> for Vectors<I>
@@ -128,7 +182,7 @@ where
             return Err(missing());
         }
         Ok(Vectors {
-            index: binding.unchecked_into(),
+            backend: Backend::Live(binding.unchecked_into()),
             declared: PhantomData,
         })
     }
@@ -234,7 +288,7 @@ fn validate_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> worker::Result<()
     Ok(())
 }
 
-fn batch(vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<JsValue> {
+fn check_batch(vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<()> {
     validate_ids(vectors.iter().map(|v| v.id))?;
     if vectors.len() > 1000 {
         return Err("send at most 1000 vectors at once".into());
@@ -242,7 +296,7 @@ fn batch(vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<JsValue> {
     for vector in vectors {
         validate(vector.values)?;
     }
-    encode(vectors)
+    Ok(())
 }
 
 async fn decode<T: DeserializeOwned>(promise: Promise) -> worker::Result<T> {
@@ -262,9 +316,44 @@ async fn mutation(promise: Promise) -> worker::Result<String> {
 }
 
 impl<I> Vectors<I> {
+    /// An index in memory, empty, that ranks by `metric`, for a native
+    /// test.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn memory(metric: Metric) -> Self {
+        Vectors {
+            backend: Backend::Memory(std::sync::Arc::new(std::sync::Mutex::new(memory::Index {
+                metric,
+                vectors: BTreeMap::new(),
+            }))),
+            declared: PhantomData,
+        }
+    }
+
+    fn live(&self) -> Option<&NativeIndex> {
+        match &self.backend {
+            Backend::Live(index) => Some(index),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(_) => None,
+        }
+    }
+
     /// Read the dimensions and record count reported by the index.
     pub async fn describe(&self) -> worker::Result<IndexInfo> {
-        decode(crate::js(self.index.describe())?).await
+        match &self.backend {
+            Backend::Live(index) => decode(crate::js(index.describe())?).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(index) => {
+                let index = index.lock().unwrap();
+                Ok(IndexInfo {
+                    dimensions: index
+                        .vectors
+                        .values()
+                        .next()
+                        .map_or(0, |(values, _)| values.len() as u32),
+                    vector_count: index.vectors.len() as u64,
+                })
+            }
+        }
     }
 
     /// Retrieve stored vectors by ID, decoding metadata as `T`.
@@ -273,7 +362,24 @@ impl<I> Vectors<I> {
         ids: &[&str],
     ) -> worker::Result<Vec<StoredVector<T>>> {
         validate_ids(ids.iter().copied())?;
-        decode(crate::js(self.index.get(encode(ids)?))?).await
+        match &self.backend {
+            Backend::Live(index) => decode(crate::js(index.get(encode(ids)?))?).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(index) => {
+                let index = index.lock().unwrap();
+                ids.iter()
+                    .filter_map(|id| index.vectors.get(*id).map(|found| (id, found)))
+                    .map(|(id, (values, metadata))| {
+                        Ok(StoredVector {
+                            id: (*id).to_owned(),
+                            values: values.clone(),
+                            metadata: metadata.clone().map(serde_json::from_value).transpose()?,
+                            namespace: None,
+                        })
+                    })
+                    .collect()
+            }
+        }
     }
 
     /// Use the stored vector as the query without fetching its values.
@@ -315,39 +421,133 @@ impl<I> Vectors<I> {
         if !(1..=maximum).contains(&top_k) {
             return Err(format!("expected top_k between 1 and {maximum}").into());
         }
+        match needle {
+            Query::Values(values) => validate(values)?,
+            Query::Id(id) => validate_ids([id])?,
+        }
+        let Some(index) = self.live() else {
+            return self.nearest_in_memory(needle, top_k, metadata);
+        };
         let options = Options {
             top_k,
             return_metadata: if metadata { "all" } else { "none" },
         };
         let options = encode(options)?;
         let promise = match needle {
-            Query::Values(values) => {
-                validate(values)?;
-                crate::js(self.index.query(encode(values)?, options))?
-            }
-            Query::Id(id) => {
-                validate_ids([id])?;
-                crate::js(self.index.query_by_id(id, options))?
-            }
+            Query::Values(values) => crate::js(index.query(encode(values)?, options))?,
+            Query::Id(id) => crate::js(index.query_by_id(id, options))?,
         };
         let result: Matches<T> = decode(promise).await?;
         Ok(result.matches)
     }
 
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    fn nearest_in_memory<T: DeserializeOwned>(
+        &self,
+        needle: Query<'_>,
+        top_k: u32,
+        metadata: bool,
+    ) -> worker::Result<Vec<VectorMatch<T>>> {
+        let Backend::Memory(index) = &self.backend else {
+            unreachable!("only an index in memory is searched here");
+        };
+        let index = index.lock().unwrap();
+        let query = match needle {
+            Query::Values(values) => values.to_vec(),
+            Query::Id(id) => match index.vectors.get(id) {
+                Some((values, _)) => values.clone(),
+                None => return Ok(Vec::new()),
+            },
+        };
+        let mut scored: Vec<(f64, &String, &Option<serde_json::Value>)> = index
+            .vectors
+            .iter()
+            .map(|(id, (values, data))| (index.score(&query, values), id, data))
+            .collect();
+        scored.sort_by(|a, b| index.ranks_higher(a.0, b.0));
+        scored
+            .into_iter()
+            .take(top_k as usize)
+            .map(|(score, id, data)| {
+                Ok(VectorMatch {
+                    id: id.clone(),
+                    score,
+                    metadata: match data {
+                        Some(data) if metadata => Some(serde_json::from_value(data.clone())?),
+                        _ => None,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(not(all(feature = "testing", not(spelter_function))))]
+    fn nearest_in_memory<T>(&self, _: Query<'_>, _: u32, _: bool) -> worker::Result<Vec<T>> {
+        unreachable!("an index is in memory only in a test")
+    }
+
     /// Insert new records without replacing existing IDs.
     pub async fn insert(&self, vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<String> {
-        mutation(crate::js(self.index.insert(batch(vectors)?))?).await
+        check_batch(vectors)?;
+        match &self.backend {
+            Backend::Live(index) => mutation(crate::js(index.insert(encode(vectors)?))?).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(index) => {
+                let mut index = index.lock().unwrap();
+                for vector in vectors {
+                    if !index.vectors.contains_key(vector.id) {
+                        let metadata = vector
+                            .metadata
+                            .as_ref()
+                            .map(serde_json::to_value)
+                            .transpose()?;
+                        index
+                            .vectors
+                            .insert(vector.id.to_owned(), (vector.values.to_vec(), metadata));
+                    }
+                }
+                Ok("memory".to_owned())
+            }
+        }
     }
 
     /// Replace entire vectors, including their metadata. Returns the accepted
     /// mutation ID. Remote indexing finishes asynchronously.
     pub async fn upsert(&self, vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<String> {
-        mutation(crate::js(self.index.upsert(batch(vectors)?))?).await
+        check_batch(vectors)?;
+        match &self.backend {
+            Backend::Live(index) => mutation(crate::js(index.upsert(encode(vectors)?))?).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(index) => {
+                let mut index = index.lock().unwrap();
+                for vector in vectors {
+                    let metadata = vector
+                        .metadata
+                        .as_ref()
+                        .map(serde_json::to_value)
+                        .transpose()?;
+                    index
+                        .vectors
+                        .insert(vector.id.to_owned(), (vector.values.to_vec(), metadata));
+                }
+                Ok("memory".to_owned())
+            }
+        }
     }
 
     /// Queue deletion by vector ID. Returns the accepted mutation ID.
     pub async fn delete(&self, ids: &[&str]) -> worker::Result<String> {
         validate_ids(ids.iter().copied())?;
-        mutation(crate::js(self.index.delete(encode(ids)?))?).await
+        match &self.backend {
+            Backend::Live(index) => mutation(crate::js(index.delete(encode(ids)?))?).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(index) => {
+                let mut index = index.lock().unwrap();
+                for id in ids {
+                    index.vectors.remove(*id);
+                }
+                Ok("memory".to_owned())
+            }
+        }
     }
 }
