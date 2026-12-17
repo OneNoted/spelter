@@ -1,6 +1,6 @@
 //! Pin the two upload modules of a `Website`: the program's Worker module
-//! as one JavaScript file and its WebAssembly, with the binding contract
-//! the publisher checks written into the WebAssembly.
+//! as one JavaScript file and its WebAssembly, which keeps the record of
+//! its bindings that the publisher checks.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -203,7 +203,7 @@ pub struct WorkerBuild {
     command: Option<(String, Vec<String>)>,
     assets: Option<PathBuf>,
     browser: Vec<BrowserWasm>,
-    pub(super) contract: Option<(BindingContract, String)>,
+    pub(super) contract: Option<BindingContract>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -226,10 +226,9 @@ impl WorkerBuild {
         }
     }
 
-    /// Check the module against the bindings the program declares, and
-    /// write the contract the publisher reads into it.
-    pub(super) fn contract(mut self, declared: BindingContract, text: String) -> Self {
-        self.contract = Some((declared, text));
+    /// Check the module against the bindings the program declares.
+    pub(super) fn contract(mut self, declared: BindingContract) -> Self {
+        self.contract = Some(declared);
         self
     }
 
@@ -336,11 +335,11 @@ impl WorkerBuild {
             }
             None => {
                 let module = crate::build::build_program(false)?;
-                let (declared, text) = self.contract.as_ref().ok_or_else(|| {
+                let declared = self.contract.as_ref().ok_or_else(|| {
                     Error::invalid("a Website's Worker build needs its binding contract")
                 })?;
                 crate::build::check(&module, declared)?;
-                crate::build::single_file(&module, staging.path(), text)?;
+                crate::build::single_file(&module, staging.path())?;
             }
         }
         let pins = &cache;

@@ -298,9 +298,9 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
 }
 
 /// The module as one JavaScript file and the WebAssembly, the two files
-/// a `Website` release holds, with the binding contract its publisher
-/// checks written into the WebAssembly.
-pub(crate) fn single_file(module: &Artifact, into: &Path, contract: &str) -> Result<()> {
+/// a `Website` release holds. The WebAssembly keeps the record of its
+/// bindings that the derive wrote, which the publisher checks.
+pub(crate) fn single_file(module: &Artifact, into: &Path) -> Result<()> {
     let files = module.read_dir()?;
     let glue = std::str::from_utf8(
         files
@@ -326,9 +326,10 @@ pub(crate) fn single_file(module: &Artifact, into: &Path, contract: &str) -> Res
             include_str!("build/single.mjs")
         ),
     )?;
-    let mut wasm = fs::read(module.path.join("index_bg.wasm"))?;
-    custom_section(&mut wasm, crate::contract::SECTION, contract.as_bytes());
-    fs::write(into.join("index_bg.wasm"), wasm)?;
+    fs::copy(
+        module.path.join("index_bg.wasm"),
+        into.join("index_bg.wasm"),
+    )?;
     Ok(())
 }
 
@@ -432,6 +433,7 @@ fn inline_snippets(glue: &str, snippets: &BTreeMap<String, String>) -> Result<St
 }
 
 /// Append a custom section to a WebAssembly module.
+#[cfg(test)]
 fn custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
     fn leb(mut n: usize, out: &mut Vec<u8>) {
         loop {
@@ -564,6 +566,15 @@ pub(crate) fn compare(
         compare(compiled, child)?;
     }
     Ok(())
+}
+
+/// A module whose only content is this record of bindings, as
+/// `#[derive(Bindings)]` writes it, for tests.
+#[cfg(test)]
+pub(crate) fn record_module(text: &str) -> Vec<u8> {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    custom_section(&mut wasm, SECTION, text.as_bytes());
+    wasm
 }
 
 /// A module carrying the record `#[derive(Bindings)]` would write for

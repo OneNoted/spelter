@@ -64,7 +64,7 @@ impl Release {
             site.preview_stages = None;
         }
         let manifest = Manifest {
-            format: 2,
+            format: 3,
             stage: stage.to_owned(),
             site,
             modules: package.modules.digest.clone(),
@@ -88,7 +88,7 @@ impl Release {
         let manifest: Manifest = serde_json::from_slice(&fs::read(path)?)
             .map_err(|_| Error::invalid("invalid Worker release manifest"))?;
         let site = manifest.site;
-        if manifest.format != 2
+        if manifest.format != 3
             || manifest.stage != "prod"
             || site.stack != stack
             || site.domain.as_deref() != Some(domain)
@@ -134,8 +134,9 @@ impl Release {
         if let Some(assets) = &assets {
             super::super::assets::Assets::read(assets)?;
         }
-        let required = crate::contract::Contract::from_wasm(&files[Path::new("index_bg.wasm")])?;
-        let evidence = Evidence::new(&site, site.check_contract(required)?);
+        // What the module about to be released wants, from its own record.
+        let checked = site.check_contract(&files[Path::new("index_bg.wasm")])?;
+        let evidence = Evidence::new(&site, checked);
         Ok(Self {
             evidence,
             site,

@@ -1,13 +1,41 @@
-//! A descriptor is emitted by the same derive that decodes the environment.
-//! Read it from the pinned upload, never from a second build or a sidecar.
-use std::{collections::BTreeMap, path::Path};
+//! What a production Worker is given, as its code records it and as the
+//! plan reviewed it.
+//!
+//! The code's own record is the section `spelter.bindings.v1`, which
+//! `#[derive(Bindings)]` writes into the WebAssembly the module was
+//! compiled to: for each struct of bindings, its fields and their types.
+//! The publisher reads it from the module it is about to release and
+//! compares it with the record the reviewed release holds, struct by
+//! struct, before it names the bindings the module wants. A module that
+//! wants a binding the review lacks is refused there.
+use std::collections::BTreeMap;
 
 use crate::Binding;
-use serde::Serialize;
-use spelter::{Artifact, Error, Result};
-use wasmparser::{Parser, Payload, Validator};
+use serde::{Deserialize, Serialize};
+use spelter::{Error, Result};
+use wasmparser::Validator;
 
-pub(crate) const SECTION: &str = "spelter.worker.v1";
+/// The structs of bindings a reviewed Worker's handler is given, from its
+/// own down to every struct inside it: for each, its fields as the derive
+/// records them, and what each field is.
+pub(crate) type Record = BTreeMap<String, Vec<RecordField>>;
+
+/// One field of a struct of bindings: its name and type as the derive
+/// records them, and either the struct it holds or the binding it is
+/// given and that binding's kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordField {
+    pub field: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Field {
@@ -58,34 +86,35 @@ impl Contract {
         })
     }
 
-    pub fn read(modules: &Artifact) -> Result<Self> {
-        let files = modules.read_dir()?;
-        let wasm = files
-            .get(Path::new("index_bg.wasm"))
-            .ok_or_else(|| Error::invalid("missing index_bg.wasm"))?;
-        Self::from_wasm(wasm)
-    }
-
-    pub(crate) fn from_wasm(wasm: &[u8]) -> Result<Self> {
+    /// What the module wants: the binding of every field the module's own
+    /// record lists for the reviewed handler, all the way down, named and
+    /// of the kind the reviewed record gives it. The caller checks that
+    /// against the reviewed contract, `declared`.
+    ///
+    /// Every struct the review describes must be in the module with
+    /// exactly the reviewed fields and types. A field the module has and
+    /// the review lacks is a binding the plan did not grant.
+    pub(crate) fn required(wasm: &[u8], declared: &Self, reviewed: &Record) -> Result<Self> {
         Validator::new()
             .validate_all(wasm)
             .map_err(|_| Error::invalid("malformed Worker module"))?;
-        let mut contract = None;
-        for payload in Parser::new(0).parse_all(wasm) {
-            if let Payload::CustomSection(section) =
-                payload.map_err(|_| Error::invalid("malformed Worker module"))?
-                && section.name() == SECTION
-            {
-                if contract.is_some() {
-                    return Err(Error::invalid("multiple Worker binding contracts"));
-                }
-                let text = std::str::from_utf8(section.data())
-                    .map_err(|_| Error::invalid("invalid Worker contract encoding"))?;
-                contract = Some(Self::parse(text)?);
-            }
+        let compiled = crate::build::compiled_fields(wasm)?;
+        let mut fields = Vec::new();
+        wanted(&compiled, reviewed, &declared.handler, &mut fields)?;
+        fields.sort_by(|a: &Field, b| a.name.cmp(&b.name));
+        fields.dedup();
+        if let Some(unlisted) = fields
+            .iter()
+            .find(|field| !declared.fields.iter().any(|d| d.name == field.name))
+        {
+            return Err(Error::invalid(format!(
+                "the module wants the binding {}, which the reviewed plan does not grant",
+                unlisted.name
+            )));
         }
-        contract.ok_or_else(|| {
-            Error::invalid("missing Worker binding contract. Build the Website with its own build")
+        Ok(Self {
+            handler: declared.handler.clone(),
+            fields,
         })
     }
 
@@ -137,6 +166,60 @@ impl Contract {
     }
 }
 
+/// The bindings of the struct `name` and every struct inside it, as the
+/// module's record `compiled` has them, once each struct matches the
+/// reviewed record.
+fn wanted(
+    compiled: &BTreeMap<String, Vec<(String, String)>>,
+    reviewed: &Record,
+    name: &str,
+    into: &mut Vec<Field>,
+) -> Result<()> {
+    let review = reviewed.get(name).ok_or_else(|| {
+        Error::invalid(format!(
+            "the reviewed release does not describe the struct of bindings {name}"
+        ))
+    })?;
+    let built = compiled.get(name).ok_or_else(|| {
+        Error::invalid(format!(
+            "the module was not compiled with {name}, the struct of bindings the plan reviewed"
+        ))
+    })?;
+    let expected: Vec<(String, String)> = review
+        .iter()
+        .map(|field| (field.field.clone(), field.ty.clone()))
+        .collect();
+    if built != &expected {
+        let describe = |fields: &mut dyn Iterator<Item = &(String, String)>| {
+            fields
+                .map(|(field, ty)| format!("{field}: {ty}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let extra = describe(&mut built.iter().filter(|field| !expected.contains(field)));
+        let missing = describe(&mut expected.iter().filter(|field| !built.contains(field)));
+        return Err(Error::invalid(format!(
+            "the module's {name} differs from the reviewed one: it wants [{extra}], which the reviewed plan does not grant, and lacks [{missing}]"
+        )));
+    }
+    for field in review {
+        match (&field.nested, &field.binding, &field.kind) {
+            (Some(nested), None, None) => wanted(compiled, reviewed, nested, into)?,
+            (None, Some(binding), Some(kind)) => into.push(Field {
+                name: binding.clone(),
+                kind: kind.clone(),
+            }),
+            _ => {
+                return Err(Error::invalid(format!(
+                    "the reviewed field {name}.{} is neither a struct nor a binding",
+                    field.field
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn matches_kind(value: &Binding, kind: &str) -> bool {
     match value {
         Binding::Ai {} => kind == "Ai",
@@ -165,48 +248,83 @@ fn matches_kind(value: &Binding, kind: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn module(contracts: &[&str]) -> Vec<u8> {
-    let mut module = wasm_encoder::Module::new();
-    for contract in contracts {
-        module.section(&wasm_encoder::CustomSection {
-            name: SECTION.into(),
-            data: contract.as_bytes().into(),
-        });
-    }
-    module.finish()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn record(fields: &[(&str, &str, &str)]) -> Record {
+        Record::from([(
+            "test::App".to_owned(),
+            fields
+                .iter()
+                .map(|(field, ty, binding)| RecordField {
+                    field: (*field).into(),
+                    ty: (*ty).into(),
+                    nested: None,
+                    binding: Some((*binding).into()),
+                    kind: Some(if *binding == "N" { "u8" } else { "bool" }.into()),
+                })
+                .collect(),
+        )])
+    }
+
     #[test]
-    fn reads_one_unambiguous_section_in_any_field_order() {
-        let native = Contract::parse("test::App\nN=u8\nT=bool\n").unwrap();
-        let wasm = Contract::from_wasm(&module(&["test::App\nT=bool\nN=u8\n"])).unwrap();
-        wasm.check(&native).unwrap();
-        for missing in [
-            module(&[]),
-            module(&["test::App\n", "test::App\n"]),
-            module(&["test::App\nN=u8\nN=bool\n"]),
-            module(&["test::App\nN=u8"]),
-            module(&["test::App\nother::App\n"]),
-            b"test::App\nN=u8\nT=bool\n".to_vec(),
+    fn the_module_s_own_record_names_what_it_wants() {
+        let declared = Contract::parse("test::App\nN=u8\nT=bool\n").unwrap();
+        let reviewed = record(&[("n", "Var < N >", "N"), ("t", "Var < T >", "T")]);
+        let module = crate::build::record_module("test::App\nn=Var < N >\nt=Var < T >\n\0");
+        let required = Contract::required(&module, &declared, &reviewed).unwrap();
+        required.check(&declared).unwrap();
+        for wrong in [
+            // A field the review lacks: a binding the plan did not grant.
+            "test::App\nn=Var < N >\nt=Var < T >\nextra=Var < Extra >\n\0",
+            // A field whose type changed, and so its binding.
+            "test::App\nn=Var < N >\nt=Var < Other >\n\0",
+            // A field the module no longer has.
+            "test::App\nn=Var < N >\n\0",
+            // Another handler.
+            "test::Other\nn=Var < N >\nt=Var < T >\n\0",
         ] {
-            assert!(Contract::from_wasm(&missing).is_err());
-        }
-        for mismatch in [
-            "test::Other\nN=u8\nT=bool\n",
-            "test::App\nN=i8\nT=bool\n",
-            "test::App\nN=u8\n",
-        ] {
+            let module = crate::build::record_module(wrong);
             assert!(
-                Contract::from_wasm(&module(&[mismatch]))
-                    .unwrap()
-                    .check(&native)
-                    .is_err()
+                Contract::required(&module, &declared, &reviewed).is_err(),
+                "{wrong:?}"
             );
         }
+        let error = Contract::required(
+            &crate::build::record_module(
+                "test::App\nn=Var < N >\nt=Var < T >\nextra=Var < Extra >\n\0",
+            ),
+            &declared,
+            &reviewed,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("extra: Var < Extra >"),
+            "{error}"
+        );
+        // A kind the reviewed contract does not give the binding.
+        let mut retyped = reviewed.clone();
+        retyped.get_mut("test::App").unwrap()[0].kind = Some("String".into());
+        let module = crate::build::record_module("test::App\nn=Var < N >\nt=Var < T >\n\0");
+        let required = Contract::required(&module, &declared, &retyped).unwrap();
+        assert!(required.check(&declared).is_err());
+        // A binding the reviewed contract does not list is refused too.
+        let unlisted = record(&[("n", "Var < N >", "N"), ("t", "Var < T >", "EXTRA")]);
+        assert!(Contract::required(&module_of(&unlisted), &declared, &unlisted).is_err());
+        assert!(Contract::required(b"test::App\nN=u8\n", &declared, &reviewed).is_err());
+    }
+
+    fn module_of(record: &Record) -> Vec<u8> {
+        let mut text = String::new();
+        for (name, fields) in record {
+            text.push_str(name);
+            text.push('\n');
+            for field in fields {
+                text.push_str(&format!("{}={}\n", field.field, field.ty));
+            }
+            text.push('\0');
+        }
+        crate::build::record_module(&text)
     }
 
     #[test]

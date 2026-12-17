@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::process::{ExitCode, Termination};
 use std::sync::Arc;
 
-use crate::contract::Contract;
+use crate::contract::{Contract, Record, RecordField};
 use crate::worker::Worker;
 use crate::{Allow, Allowed, Binding};
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,10 @@ struct Site {
     domain: Option<String>,
     compatibility_date: String,
     contract: String,
+    /// The structs of bindings the handler is given, as the derive records
+    /// them in the module. The publisher compares the module's own record
+    /// with this one.
+    record: Record,
     #[serde(deserialize_with = "unique_bindings")]
     bindings: BTreeMap<String, Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,11 +153,55 @@ fn label(contract: &BindingContract, path: &str) -> String {
     }
 }
 
-/// What the Worker given `B` is bound to, and the contract the publisher
-/// checks, worked out from the declarations alone.
+/// The record of the structs of bindings under `contract`: each struct's
+/// fields as the derive records them, and for each field the struct it
+/// holds or the binding and kind `binding` gives its path.
+fn record(
+    contract: &BindingContract,
+    path: &str,
+    binding: &BTreeMap<String, (String, String)>,
+    into: &mut Record,
+) -> spelter::Result<()> {
+    let BindingContract::Fields(name, fields) = contract else {
+        return Ok(());
+    };
+    let mut entries = Vec::new();
+    for (field, ty, child) in *fields {
+        let at = if path.is_empty() {
+            (*field).to_owned()
+        } else {
+            format!("{path}.{field}")
+        };
+        let (nested, given) = match child {
+            BindingContract::Fields(nested, _) => {
+                record(child, &at, binding, into)?;
+                (Some((*nested).to_owned()), None)
+            }
+            _ => {
+                let given = binding
+                    .get(&at)
+                    .ok_or_else(|| Error::invalid(format!("the field {at} is given no binding")))?;
+                (None, Some(given.clone()))
+            }
+        };
+        entries.push(RecordField {
+            field: (*field).to_owned(),
+            ty: (*ty).to_owned(),
+            nested,
+            binding: given.as_ref().map(|(name, _)| name.clone()),
+            kind: given.map(|(_, kind)| kind),
+        });
+    }
+    into.insert((*name).to_owned(), entries);
+    Ok(())
+}
+
+/// What the Worker given `B` is bound to, the contract the publisher
+/// checks, and the record the module must match, worked out from the
+/// declarations alone.
 fn describe<B: Bindings<Worker>>(
     stack: &str,
-) -> spelter::Result<(String, BTreeMap<String, Binding>)> {
+) -> spelter::Result<(String, BTreeMap<String, Binding>, Record)> {
     let BindingContract::Fields(handler, _) = B::CONTRACT else {
         return Err(Error::invalid(
             "a Website's Worker is given a struct of bindings",
@@ -168,6 +216,7 @@ fn describe<B: Bindings<Worker>>(
             )
         })?;
     let mut bindings = BTreeMap::new();
+    let mut by_path = BTreeMap::new();
     let mut contract = format!("{handler}\n");
     for (path, grant) in grants {
         for allow in grant.allow {
@@ -176,16 +225,17 @@ fn describe<B: Bindings<Worker>>(
                     "a Website has no queue consumer; declare a Worker in a stack",
                 ));
             };
-            contract.push_str(&format!(
-                "{name}={}\n",
-                kind(&binding, &label(&B::CONTRACT, &path))
-            ));
+            let kind = kind(&binding, &label(&B::CONTRACT, &path));
+            contract.push_str(&format!("{name}={kind}\n"));
+            by_path.insert(path.clone(), (name.clone(), kind));
             if bindings.insert(name.clone(), binding).is_some() {
                 return Err(Error::invalid(format!("the binding {name} appears twice")));
             }
         }
     }
-    Ok((contract, bindings))
+    let mut reviewed = Record::new();
+    record(&B::CONTRACT, "", &by_path, &mut reviewed)?;
+    Ok((contract, bindings, reviewed))
 }
 
 impl Website {
@@ -208,9 +258,14 @@ impl Website {
         D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,
         B: Bindings<Worker>,
     {
-        let (contract, bindings, invalid) = match describe::<B>(stack) {
-            Ok((contract, bindings)) => (contract, bindings, None),
-            Err(error) => (String::new(), BTreeMap::new(), Some(error.to_string())),
+        let (contract, bindings, record, invalid) = match describe::<B>(stack) {
+            Ok((contract, bindings, record)) => (contract, bindings, record, None),
+            Err(error) => (
+                String::new(),
+                BTreeMap::new(),
+                Record::new(),
+                Some(error.to_string()),
+            ),
         };
         let id = worker.clone().declare(&spelter::StackInfo {
             name: stack.into(),
@@ -223,12 +278,13 @@ impl Website {
             cx.add(worker.clone());
         });
         Self {
-            build: WorkerBuild::rust().contract(B::CONTRACT, contract.clone()),
+            build: WorkerBuild::rust().contract(B::CONTRACT),
             site: Site {
                 stack: stack.into(),
                 domain: None,
                 compatibility_date: "2026-10-01".into(),
                 contract,
+                record,
                 bindings,
                 logs: None,
                 preview_stages: None,
@@ -366,12 +422,19 @@ impl Source {
 }
 
 impl Site {
+    /// Check the module's own record of its bindings against the reviewed
+    /// one, and what it wants against the reviewed contract.
     fn check(&self, modules: &spelter::Artifact) -> spelter::Result<(Contract, Contract)> {
-        self.check_contract(Contract::read(modules)?)
+        let files = modules.read_dir()?;
+        let wasm = files
+            .get(std::path::Path::new("index_bg.wasm"))
+            .ok_or_else(|| Error::invalid("missing index_bg.wasm"))?;
+        self.check_contract(wasm)
     }
 
-    fn check_contract(&self, required: Contract) -> spelter::Result<(Contract, Contract)> {
+    fn check_contract(&self, wasm: &[u8]) -> spelter::Result<(Contract, Contract)> {
         let declared = Contract::parse(&self.contract)?;
+        let required = Contract::required(wasm, &declared, &self.record)?;
         required.check(&declared)?;
         declared.validate(&self.bindings)?;
         super::validate_bindings(&self.bindings, &self.compatibility_date)?;
@@ -526,7 +589,7 @@ mod tests {
         let modules = bundle();
         fs::write(
             modules.path().join("index_bg.wasm"),
-            crate::contract::module(&[&contract()]),
+            crate::build::evidence(&<App as spelter::Bindings<Worker>>::CONTRACT),
         )
         .unwrap();
         modules
@@ -796,6 +859,31 @@ mod tests {
         // instance describes itself: three bindings, one contract.
         let mut site = demo().preview_stages("team").logs(true).site;
         site.contract = "contract::Search\nAI=Ai\nDOCS=Vectorize\nHELP=AiSearch\n".into();
+        let fields = [
+            ("ai", "ai :: Run", "AI"),
+            ("docs", "vectorize :: Vectors < Docs >", "DOCS"),
+            ("help", "ai :: Search < Help >", "HELP"),
+        ];
+        site.record = Record::from([(
+            "contract::Search".to_owned(),
+            fields
+                .iter()
+                .map(|(field, ty, binding)| RecordField {
+                    field: (*field).into(),
+                    ty: (*ty).into(),
+                    nested: None,
+                    binding: Some((*binding).into()),
+                    kind: Some(
+                        match *binding {
+                            "AI" => "Ai",
+                            "DOCS" => "Vectorize",
+                            _ => "AiSearch",
+                        }
+                        .into(),
+                    ),
+                })
+                .collect(),
+        )]);
         site.bindings = BTreeMap::from([
             ("AI".to_owned(), Binding::Ai {}),
             (
@@ -814,7 +902,9 @@ mod tests {
         let modules = bundle();
         fs::write(
             modules.path().join("index_bg.wasm"),
-            crate::contract::module(&[&site.contract]),
+            crate::build::record_module(
+                "contract::Search\nai=ai :: Run\ndocs=vectorize :: Vectors < Docs >\nhelp=ai :: Search < Help >\n\0",
+            ),
         )
         .unwrap();
         let modules = Artifact::from_path(modules.path()).unwrap();
@@ -900,6 +990,53 @@ mod tests {
         manifest["site"]["contract"] = contract().replace("FLAG=bool\n", "").into();
         fs::write(&path, manifest.to_string()).unwrap();
         assert!(Release::load(&release, "demo", HOST).is_err());
+    }
+
+    /// The publisher reads what the module wants from the module's own
+    /// record, not from what its build wrote beside it: a module that
+    /// wants a binding the reviewed plan lacks is refused.
+    #[test]
+    fn a_release_whose_module_wants_an_unreviewed_binding_is_refused() {
+        let modules = bundle();
+        let own = String::from_utf8_lossy(&crate::build::evidence(
+            &<App as spelter::Bindings<Worker>>::CONTRACT,
+        ))
+        .into_owned();
+        let handler = demo().site.record.keys().next().unwrap().clone();
+        // The record the derive writes for App, with one field more.
+        let wants_more = format!(
+            "{handler}\nflag=crate :: vars :: Var < Flag >\nsecret=crate :: vars :: Var < Flag >\n\0"
+        );
+        assert!(own.contains(&format!("{handler}\n")), "{own:?}");
+        fs::write(
+            modules.path().join("index_bg.wasm"),
+            crate::build::record_module(&wants_more),
+        )
+        .unwrap();
+        let package = Package {
+            modules: Artifact::from_path(modules.path()).unwrap(),
+            assets: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        Release::save(&release, "prod", &demo().site, &package).unwrap();
+        let error = Release::load(&release, "demo", HOST).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("secret: crate :: vars :: Var < Flag >"),
+            "{error}"
+        );
+
+        // The module the reviewed plan describes is accepted.
+        let modules = built();
+        let package = Package {
+            modules: Artifact::from_path(modules.path()).unwrap(),
+            assets: None,
+        };
+        let accepted = dir.path().join("accepted");
+        Release::save(&accepted, "prod", &demo().site, &package).unwrap();
+        Release::load(&accepted, "demo", HOST).unwrap();
     }
 
     #[test]
