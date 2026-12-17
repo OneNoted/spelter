@@ -949,6 +949,174 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn immutable_changes_plan_a_replacement_and_errors_never_echo_values() -> Result<()> {
+    use spelter_kubernetes::{Bundle, Chart};
+    use std::fs;
+    let ns = format!("immutable-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let chart = tempfile::tempdir()?;
+    fs::create_dir(chart.path().join("templates"))?;
+    fs::write(
+        chart.path().join("Chart.yaml"),
+        "apiVersion: v2\nname: migrate\nversion: 0.1.0\n",
+    )?;
+    fs::write(
+        chart.path().join("templates/job.yaml"),
+        r#"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: run
+        image: docker.io/library/alpine:3.23
+        command: ["echo", "{{ .Values.revision }}"]
+"#,
+    )?;
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |revision: &'static str| {
+        let name = ns.clone();
+        let chart = chart.path().to_owned();
+        Stack::new("immutable")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                let chart = chart.clone();
+                async move {
+                    let ns = Namespace::existing(&cx, name);
+                    let second = revision == "two";
+                    ns.apply(
+                        "once",
+                        json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"once"},
+                            "spec":{"template":{"spec":{"restartPolicy":"Never","containers":[{
+                                "name":"run","image":ALPINE,"command":["echo",revision],
+                                "env":[{"name":"TOKEN","value":format!("plain-env-{revision}")}]
+                            }]}}}}),
+                    )?;
+                    let mut service = json!({"apiVersion":"v1","kind":"Service",
+                        "metadata":{"name":"lookup"},
+                        "spec":{"selector":{"app":"lookup"},"ports":[{"port":80}]}});
+                    if second {
+                        service["spec"]["clusterIP"] = json!("None");
+                    }
+                    ns.apply("lookup", service)?;
+                    let labels = json!({"app":"pinned","revision":revision});
+                    ns.apply(
+                        "pinned",
+                        json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"pinned"},
+                            "spec":{"replicas":0,"selector":{"matchLabels":labels},
+                                "template":{"metadata":{"labels":labels},"spec":{"containers":[
+                                    {"name":"run","image":ALPINE}]}}}}),
+                    )?;
+                    ns.install(Bundle::new(
+                        "frozen",
+                        [json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"frozen"},
+                            "immutable":true,"data":{"revision":revision}})],
+                    )?)?;
+                    ns.chart(Chart::local("migrate", chart).values(json!({"revision":revision})))?;
+                    Ok(())
+                }
+            })
+    };
+    let uid = |kind: &str, name: &str| {
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            kind,
+            name,
+            "-o",
+            "jsonpath={.metadata.uid}",
+        ])
+    };
+    let objects = [
+        ("job", "once"),
+        ("service", "lookup"),
+        ("deployment", "pinned"),
+        ("configmap", "frozen"),
+        ("job", "migrate"),
+    ];
+    app("one").deploy(&options).await?;
+    let before = objects.map(|(kind, name)| uid(kind, name));
+    let next = app("two");
+    let plan = next.plan(&options).await?;
+    let replaced = plan
+        .changes
+        .iter()
+        .filter(|c| c.action == Action::Replace)
+        .map(|c| c.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(replaced.len(), 5, "{}", plan.render(false));
+    let once = plan.change("once").unwrap();
+    assert!(
+        once.props
+            .iter()
+            .any(|p| p.path == "manifest.spec.template.spec.containers[0].command[1]"),
+        "{}",
+        plan.render(false)
+    );
+    next.deploy(&options).await?;
+    let after = objects.map(|(kind, name)| uid(kind, name));
+    for (i, (kind, name)) in objects.iter().enumerate() {
+        assert_ne!(before[i], after[i], "{kind} {name} was not replaced");
+    }
+    assert_eq!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "service",
+            "lookup",
+            "-o",
+            "jsonpath={.spec.clusterIP}"
+        ]),
+        "None"
+    );
+    assert_eq!(next.drift(&options).await?.exit_code(), 0);
+    assert!(next.plan(&options).await?.is_noop());
+
+    // An invalid template is reported by field. The API server's message
+    // repeats the submitted value, which must not reach the user.
+    let invalid = {
+        let name = ns.clone();
+        Stack::new("invalid")
+            .provide(Kubernetes::context(context()))
+            .state(MemoryState::new())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    Namespace::existing(&cx, name).apply(
+                        "bad",
+                        json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"bad"},
+                            "spec":{"selector":{"matchLabels":{"app":"bad"}},
+                                "template":{"metadata":{"labels":{"app":"bad"}},"spec":{"containers":[{
+                                    "name":"run","image":ALPINE,
+                                    "env":[{"name":"TOKEN","value":"plain-env-marker"}],
+                                    "ports":[{"containerPort":70000}]}]}}}}),
+                    )?;
+                    Ok(())
+                }
+            })
+    };
+    let error = invalid.plan(&options).await.unwrap_err().to_string();
+    assert!(error.contains("containerPort"), "{error}");
+    assert!(
+        !error.contains("plain-env-marker") && !error.contains("70000"),
+        "{error}"
+    );
+    next.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
 // Use the same public fixture as an external provider. Inspect the live
 // objects independently through kubectl, including the superseded name.
 mod conformance {

@@ -282,20 +282,119 @@ fn manager_conflict(manifest: &Manifest, status: &kube::core::Status) -> Option<
     )))
 }
 
-fn classify(error: kube::Error) -> Error {
-    if let kube::Error::Api(status) = &error {
-        match status.code {
-            409 => {
-                return Error::conflict(format!(
-                    "Kubernetes conflict (no force) — {}",
-                    status.message
-                ));
-            }
-            429 | 503 => return Error::not_ready(format!("Kubernetes is busy ({})", status.code)),
-            _ => {}
-        }
+// Phrases the API server uses when an update would change a field that
+// can only be set at creation, the most specific first.
+const IMMUTABLE: [&str; 6] = [
+    "field is immutable",
+    "may not change once set",
+    "cannot change roleRef",
+    "may not change fields other than",
+    "for fields other than",
+    "immutable",
+];
+
+fn first_line(message: &str) -> &str {
+    message.lines().next().unwrap_or_default()
+}
+
+/// The fields of a refused update that can only be set at creation, when
+/// those are the only problems. Such a change needs a new object.
+fn immutable_fields(status: &kube::core::Status) -> Option<Vec<String>> {
+    let causes = &status.details.as_ref()?.causes;
+    let immutable = |cause: &kube::core::response::StatusCause| {
+        IMMUTABLE
+            .iter()
+            .any(|phrase| first_line(&cause.message).contains(phrase))
+    };
+    (status.code == 422 && !causes.is_empty() && causes.iter().all(immutable))
+        .then(|| causes.iter().map(|cause| cause.field.clone()).collect())
+}
+
+// Describe a rejected object by field and kind of problem only. The API
+// server's own message repeats the submitted value, which for a Job or Pod
+// is the whole template with commands, arguments and plain environment
+// values. Name the path the way differing_field does, never the value.
+fn invalid(status: &kube::core::Status) -> String {
+    let Some(details) = &status.details else {
+        return format!("Kubernetes rejected the object ({})", status.reason);
+    };
+    let subject = [details.kind.as_str(), details.name.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let problems = details
+        .causes
+        .iter()
+        .map(|cause| {
+            let line = first_line(&cause.message);
+            // These kinds of message state a rule, not the submitted value.
+            let rule = matches!(
+                cause.reason.as_str(),
+                "FieldValueRequired"
+                    | "FieldValueForbidden"
+                    | "FieldValueTooLong"
+                    | "FieldValueTooMany"
+            );
+            let problem = if rule {
+                line.to_owned()
+            } else {
+                let kind = match cause.reason.as_str() {
+                    "FieldValueInvalid" => "invalid value",
+                    "FieldValueNotSupported" => "unsupported value",
+                    "FieldValueDuplicate" => "duplicate value",
+                    "FieldValueNotFound" => "not found",
+                    "FieldValueTypeInvalid" => "invalid type",
+                    _ => "rejected",
+                };
+                match IMMUTABLE.iter().find(|phrase| line.ends_with(*phrase)) {
+                    Some(phrase) => format!("{kind}, {phrase}"),
+                    None => kind.to_owned(),
+                }
+            };
+            format!("{}: {problem}", cause.field)
+        })
+        .collect::<Vec<_>>();
+    let subject = if subject.is_empty() {
+        "the object".into()
+    } else {
+        subject
+    };
+    if problems.is_empty() {
+        format!("Kubernetes rejected {subject} as invalid")
+    } else {
+        format!(
+            "Kubernetes rejected {subject} as invalid: {}",
+            problems.join("; ")
+        )
     }
-    error.into()
+}
+
+fn classify(error: kube::Error) -> Error {
+    let kube::Error::Api(status) = &error else {
+        return error.into();
+    };
+    match status.code {
+        409 => Error::conflict(format!(
+            "Kubernetes conflict (no force) — {}",
+            first_line(&status.message)
+        )),
+        429 | 503 => Error::not_ready(format!("Kubernetes is busy ({})", status.code)),
+        422 => Error::invalid(invalid(status)),
+        code => Error::msg(format!(
+            "Kubernetes API error {code} ({}): {}",
+            status.reason,
+            first_line(&status.message)
+        )),
+    }
+}
+
+fn in_place(manifest: &Manifest, fields: &[String]) -> Error {
+    Error::conflict(format!(
+        "{} cannot change {} in place. Plan again to replace it",
+        manifest.key(),
+        fields.join(", ")
+    ))
 }
 
 fn readiness(manifest: &Manifest, object: &DynamicObject) -> Result<bool> {
@@ -434,13 +533,15 @@ fn attributes(manifest: &Manifest, object: &DynamicObject) -> Result<ObjectAttrs
     })
 }
 
+/// Create or update the object. An update that only changes fields fixed
+/// at creation returns those fields instead, so planning can replace it.
 async fn submit(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
     owner: &str,
     current: Option<&DynamicObject>,
     dry_run: bool,
-) -> Result<DynamicObject> {
+) -> Result<std::result::Result<DynamicObject, Vec<String>>> {
     let manager = format!("spelter-{owner}");
     let mut desired = manifest.desired(owner);
     let object = if let Some(current) = current {
@@ -468,14 +569,21 @@ async fn submit(
         );
         let mut params = PatchParams::apply(&manager).validation_strict();
         params.dry_run = dry_run;
-        api.patch(manifest.name(), &params, &Patch::Apply(desired))
+        match api
+            .patch(manifest.name(), &params, &Patch::Apply(desired))
             .await
-            .map_err(|error| match &error {
-                kube::Error::Api(status) => {
-                    manager_conflict(manifest, status).unwrap_or_else(|| classify(error))
+        {
+            Err(kube::Error::Api(status)) => {
+                if let Some(conflict) = manager_conflict(manifest, &status) {
+                    return Err(conflict);
                 }
-                _ => classify(error),
-            })
+                if let Some(fields) = immutable_fields(&status) {
+                    return Ok(Err(fields));
+                }
+                Err(classify(kube::Error::Api(status)))
+            }
+            result => result.map_err(classify),
+        }
     } else {
         // POST rather than an upsert. If someone occupied the target after
         // GET, creation must fail without modifying their object.
@@ -487,7 +595,29 @@ async fn submit(
         api.create(&params, &resource).await.map_err(classify)
     }?;
     check_admission(manifest, &serde_json::to_value(&object)?)?;
-    Ok(object)
+    Ok(Ok(object))
+}
+
+/// Validate a replacement while an earlier generation still holds the name.
+/// A server-generated name lets the API server and admission check the whole
+/// object as a create. Nothing is stored.
+async fn validate_fresh(api: &Api<DynamicObject>, manifest: &Manifest, owner: &str) -> Result<()> {
+    let mut desired = manifest.desired(owner);
+    let metadata = desired["metadata"].as_object_mut().unwrap();
+    metadata.remove("name");
+    metadata.insert(
+        "generateName".into(),
+        json!(format!("{}-", manifest.name())),
+    );
+    let params = PostParams {
+        dry_run: true,
+        field_manager: Some(format!("spelter-{owner}")),
+    };
+    let object = api
+        .create(&params, &serde_json::from_value(desired)?)
+        .await
+        .map_err(classify)?;
+    check_admission(manifest, &serde_json::to_value(&object)?)
 }
 
 // Kubernetes considers POST (Update) and SSA (Apply) separate managers,
@@ -855,8 +985,19 @@ impl Provider<Object> for Kubernetes {
             && manifest
                 .namespace()
                 .is_some_and(|ns| props.after.iter().any(|dep| dep == ns));
-        if !waiting_for_ns || self.namespace_exists(manifest.namespace().unwrap()).await? {
-            submit(
+        // The generation being replaced keeps the name until it is deleted
+        // first. Any other owner was refused by the engine or by apply.
+        let replacing = req.prior.is_none()
+            && current.as_ref().is_some_and(|object| {
+                object
+                    .annotations()
+                    .get(OWNER)
+                    .is_some_and(|owner| owner != req.identity.instance)
+            });
+        if replacing {
+            validate_fresh(&api, manifest, req.identity.instance).await?;
+        } else if !waiting_for_ns || self.namespace_exists(manifest.namespace().unwrap()).await? {
+            let submitted = submit(
                 &api,
                 manifest,
                 req.identity.instance,
@@ -864,6 +1005,17 @@ impl Provider<Object> for Kubernetes {
                 true,
             )
             .await?;
+            match submitted {
+                // The plan's changed props name the fields. The same name
+                // cannot exist twice, so the old object goes first.
+                Err(_) if req.prior.is_some() => {
+                    return Ok(
+                        Forecast::<Object>::replace_delete_first().know(|out| &out.name, &name)
+                    );
+                }
+                Err(fields) => return Err(in_place(manifest, &fields)),
+                Ok(_) => {}
+            }
         }
         Ok(req.forecast().know(|out| &out.name, &name))
     }
@@ -901,7 +1053,8 @@ impl Provider<Object> for Kubernetes {
             current.as_ref(),
             true,
         )
-        .await?;
+        .await?
+        .map_err(|fields| in_place(manifest, &fields))?;
         let object = submit(
             &api,
             manifest,
@@ -909,7 +1062,8 @@ impl Provider<Object> for Kubernetes {
             current.as_ref(),
             false,
         )
-        .await?;
+        .await?
+        .map_err(|fields| in_place(manifest, &fields))?;
         let object = finish_create(&api, manifest, req.identity.instance, object).await?;
         self.wait_ready(&api, manifest, object, req.identity.instance)
             .await
@@ -1014,6 +1168,60 @@ mod admission {
             let result = delete_revision(&api, &serde_json::from_value(current.clone())?).await;
             assert_eq!(result.is_ok(), change == "status", "{change} {result:?}");
             server.verify().await;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_objects_are_described_by_field_without_values() -> Result<()> {
+        let status = |code: u16, reason: &str, field: &str, message: &str| {
+            serde_json::from_value::<kube::core::Status>(json!({
+                "code":code,"reason":"Invalid","message":format!("Job.batch \"once\" is invalid: {message}"),
+                "details":{"name":"once","group":"batch","kind":"Job",
+                    "causes":[{"reason":reason,"field":field,"message":message}]}
+            }))
+        };
+        let template = status(
+            422,
+            "FieldValueInvalid",
+            "spec.template",
+            r#"Invalid value: {"Env":[{"Name":"TOKEN","Value":"plain-env-value"}]}: field is immutable"#,
+        )?;
+        let pod = status(
+            422,
+            "FieldValueForbidden",
+            "spec",
+            "Forbidden: pod updates may not change fields other than `spec.containers[*].image`\n-  \"plain-env-value\"",
+        )?;
+        let port = status(
+            422,
+            "FieldValueInvalid",
+            "spec.template.spec.containers[0].ports[0].containerPort",
+            "Invalid value: 70000: must be between 1 and 65535, inclusive",
+        )?;
+        assert_eq!(
+            immutable_fields(&template),
+            Some(vec!["spec.template".into()])
+        );
+        assert_eq!(immutable_fields(&pod), Some(vec!["spec".into()]));
+        assert_eq!(immutable_fields(&port), None);
+        for (status, expected) in [
+            (template, "spec.template: invalid value, field is immutable"),
+            (
+                pod,
+                "spec: Forbidden: pod updates may not change fields other than",
+            ),
+            (port, "containerPort: invalid value"),
+        ] {
+            let text = classify(kube::Error::Api(Box::new(status))).to_string();
+            assert!(
+                text.contains("Job once") && text.contains(expected),
+                "{text}"
+            );
+            assert!(
+                !text.contains("plain-env") && !text.contains("70000"),
+                "{text}"
+            );
         }
         Ok(())
     }
