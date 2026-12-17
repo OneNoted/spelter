@@ -241,3 +241,43 @@ fn random_edits_combine_lifecycle_changes_cycles_selection_and_saved_plans() {
     }
     println!("Mixed {coverage:?}");
 }
+
+fn data(region: u64) -> Spec {
+    vec![ThingSpec {
+        id: "Data".into(),
+        region,
+        size: 1,
+        uses: Uses::Nothing,
+        lifecycle: Lifecycle::default(),
+    }]
+}
+
+#[test]
+#[ignore = "engine bug: a retry can silently reclaim a released physical address"]
+fn returning_to_a_released_address_should_require_adoption() {
+    let machine = Machine::new(
+        72,
+        Shape {
+            naming: Naming::Region,
+            forecast: Forecast::Exact,
+            faults: false,
+            delete_first: true,
+        },
+    );
+    let original = data(1);
+    machine.deploy(&original, &ApproveAll).unwrap();
+    let mut next = data(2);
+    next[0].lifecycle.retain = true;
+    // Save intent, drop the retained row, crash before applying the successor.
+    let base = machine.snapshot();
+    machine.restore(&base, Some(2));
+    assert!(machine.deploy(&next, &ApproveAll).is_err());
+    let crash = machine.snapshot();
+    assert!(machine.sim.world().dead);
+    assert!(crash.rows["Data"].retired().is_empty());
+    assert_eq!(crash.cloud, base.cloud);
+    machine.revive();
+    let retry = machine.deploy(&original, &ApproveAll);
+    assert_eq!(machine.snapshot().cloud, base.cloud);
+    assert!(retry.is_err());
+}
