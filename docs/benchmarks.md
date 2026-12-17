@@ -72,6 +72,72 @@ used dev builds. The [Alchemy packages](../scripts/comparison/package.json)
 were version 2.0.0-beta.88. The tools were Rust 1.96.1, Wrangler 4.156.0,
 worker-build 0.9.0, wasm-bindgen 0.2.130, Bun 1.4.5 and Node.js 24.22.3.
 
+## Fresh-build reductions on 17 December 2026
+
+After omitting dependency debug info in dev profiles, moving `spelter-macros`
+to `syn` 3 without `full`, narrowing `futures` to `futures-util` in `spelter`
+and `spelter-engine`, replacing `aws-sdk-ssm` in Lambda functions with
+`aws-sigv4` and `aws-smithy-http-client`, gating `aws-sdk-sqs` behind the
+optional `sqs` feature, and sharing the workspace `target` directory for host
+builds in `cargo-spelter`, Files, Worker, and Notes were re-measured with
+`CARGO_BUILD_JOBS=8` and `CARGO_NET_OFFLINE=true` in fresh memory-backed
+temporary directories using the release launcher.
+
+Each "After" entry is the median and range across 3 runs. One-minute host load
+ranged from 7.70 to 19.61 on this 32-thread host during the runs (15.6–19.6
+during Files, 13.0–14.7 during Worker `dev`, 7.7–17.0 during Worker and Notes
+`graph`, versus 1.86–6.50 in the 16 December baseline) because other builds
+were running concurrently.
+
+| Scenario | Before (median) | After (median) | After range (3 runs) | CPU seconds (before -> after) |
+| --- | ---: | ---: | ---: | ---: |
+| Files fresh first plan | 11.059 s | 8.177 s | 8.040–8.319 s | 54.74 -> 36.61 s |
+| Files edit-then-plan | 0.364 s | 0.313 s | 0.284–0.365 s | 0.99 -> 0.57 s |
+| Worker fresh host (`graph`) | 12.9 s | 13.763 s | 11.223–16.737 s | — -> 65.29 s |
+| Worker edit-then-plan host (`graph`) | — | 0.424 s | 0.405–0.914 s | — -> 0.74 s |
+| Worker fresh first HTTP (`dev`) | 18.173 s | 18.715 s | 18.274–19.115 s | — |
+| Notes (AWS) fresh host (`graph`) | 50.6 s | 46.285 s | 45.869–54.444 s | 321 -> 250.32 s |
+| Notes (AWS) edit-then-plan (`graph`) | — | 1.536 s | 1.477–1.636 s | — -> 2.71 s |
+
+For Notes, the release Lambda function binary
+(`RUSTFLAGS="--cfg spelter_function" cargo build --locked --release -p notes --bin notes`)
+shrank from 26,618,808 bytes (25.39 MiB) to 21,385,136 bytes (20.39 MiB), a
+5.23 MB (-19.7%) reduction.
+
+Where the gains came from:
+
+- **Dependency debug info (`debug = 0` for `[profile.dev.package."*"]`)**
+  drove most of the CPU and wall-time reduction on Files fresh builds (54.74 ->
+  36.61 CPU s) and edit-then-plan link time (0.99 -> 0.57 CPU s), and reduced
+  codegen/link work across Worker and Notes.
+- **`syn` 3 without `full` in `spelter-macros`** removed `syn` 2 from Files
+  and trimmed proc-macro compile work everywhere.
+- **Narrowing `futures` to `futures-util` in `spelter` and `spelter-engine`**
+  dropped `futures`, `futures-macro`, `futures-executor`, `futures-channel`,
+  `futures-io`, and `futures-sink` from non-test builds.
+- **Gating `aws-sdk-sqs` behind the `sqs` feature** removed `aws-sdk-sqs` from
+  both host and function builds of stacks without queues (driving the 321 ->
+  250.32 CPU s drop on Notes host builds and part of the Lambda binary drop).
+- **Signing Lambda Parameter Store reads with `aws-sigv4` and
+  `aws-smithy-http-client`** removed `aws-sdk-ssm` from function builds
+  (accounting for the bulk of the -19.7% Notes Lambda binary reduction); host
+  builds of Notes still compile `aws-sdk-ssm` for deployment.
+- **Sharing the workspace `target` directory and omitting `--target host-tuple`
+  when no default cross target is set** eliminates duplicate host dependency
+  builds next to `cargo build` and `cargo test`, and moves Worker Wasm dev
+  builds to `target/spelter/wasm` so parallel host and Wasm builds do not
+  contend on the Cargo lock. Keeping `jiff` and `async-stream` and running
+  under heavier concurrent host load (7.7–19.6 vs 1.9–6.5) kept Worker fresh
+  wall time close to baseline.
+
+Method: standalone projects in `/tmp` pointing at this checkout with
+`[profile.dev.package."*"] debug = 0`, `CARGO_BUILD_JOBS=8`,
+`CARGO_NET_OFFLINE=true`, no inherited `CARGO_PROFILE_DEV_DEBUG` /
+`CARGO_INCREMENTAL` overrides, and no cloud credentials. Files and Worker
+`dev` used `scripts/measure-local files --fresh --samples 3`,
+`scripts/measure-local files --samples 3`, and
+`scripts/measure-local worker --fresh --samples 3`.
+
 ## Run it
 
 Use Linux, Python 3, Rust and the [Worker tools](cloudflare.md#local-services).
@@ -115,11 +181,12 @@ include command startup and the wait for results. They exclude package
 installation, toolchain setup and generating the projects.
 
 The script clears inherited `CARGO_PROFILE_DEV_DEBUG` and `CARGO_INCREMENTAL`
-overrides. The generated Worker keeps debug information for the application
-and omits it for dependencies. The [Worker builder](../crates/spelter-worker/src/build.rs)
-disables debug information for Wasm in development. Files uses the default
-Cargo dev profile. For comparisons with earlier runs, `--no-debug` disables
-dev debug information for the whole application and enables incremental builds.
+overrides. Generated projects keep debug information for the application crate
+and omit it for dependencies (`[profile.dev.package."*"] debug = 0`). The
+[Worker builder](../crates/spelter-worker/src/build.rs) disables debug
+information for Wasm in development. For comparisons with earlier runs,
+`--no-debug` disables dev debug information for the whole application and
+enables incremental builds.
 
 ### Worker
 
