@@ -823,9 +823,10 @@ async fn delete_revision(
     )))
 }
 
-/// Restart counts of the current revision's containers, by pod UID and
-/// container name, when the wait started. Only later restarts count.
-type Restarts = Option<BTreeMap<(String, String), i32>>;
+/// Restart counts of a Deployment's current containers, by pod UID and
+/// container name, taken before a write. Only later restarts count, and
+/// a new revision's pods start from zero.
+type Restarts = BTreeMap<(String, String), i32>;
 
 impl Kubernetes {
     /// Whether the workload's own Service still routes to these pods. On
@@ -1003,26 +1004,29 @@ impl Kubernetes {
         Ok(Some(crate::sha(&serde_json::to_vec(&versions)?)))
     }
 
-    /// A container that exits during a rollout does not become healthy by
-    /// waiting for the progress deadline. Report its exit and last output.
-    async fn check_containers(
+    /// The pods of a Deployment's current revision that are not being removed.
+    async fn revision_pods(
         &self,
         manifest: &Manifest,
         deployment: &DynamicObject,
-        baseline: &mut Restarts,
-    ) -> Result<()> {
+    ) -> Result<
+        Option<(
+            Api<k8s_openapi::api::core::v1::Pod>,
+            Vec<k8s_openapi::api::core::v1::Pod>,
+        )>,
+    > {
         use k8s_openapi::api::{apps::v1::ReplicaSet, core::v1::Pod};
-        use kube::api::{ListParams, LogParams};
+        use kube::api::ListParams;
         const REVISION: &str = "deployment.kubernetes.io/revision";
         let (Some(namespace), Some(revision), Some(uid)) = (
             manifest.namespace(),
             deployment.annotations().get(REVISION),
             &deployment.metadata.uid,
         ) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(labels) = deployment.data["spec"]["selector"]["matchLabels"].as_object() else {
-            return Ok(());
+            return Ok(None);
         };
         let selector = labels
             .iter()
@@ -1055,26 +1059,72 @@ impl Kubernetes {
             })
             .and_then(|set| set.metadata.uid.clone())
         else {
+            return Ok(None);
+        };
+        let api = Api::<Pod>::namespaced(client, namespace);
+        let pods = api
+            .list(&list)
+            .await
+            .map_err(classify)?
+            .items
+            .into_iter()
+            // A pod being removed, for example by a scale-down, stops on purpose.
+            .filter(|pod| {
+                controlled(&pod.metadata, &current) && pod.metadata.deletion_timestamp.is_none()
+            })
+            .collect();
+        Ok(Some((api, pods)))
+    }
+
+    /// Restart counts before a write to this Deployment.
+    async fn restarts(
+        &self,
+        manifest: &Manifest,
+        current: Option<&DynamicObject>,
+    ) -> Result<Restarts> {
+        let mut counts = Restarts::new();
+        let Some(current) = current else {
+            return Ok(counts);
+        };
+        for pod in self
+            .revision_pods(manifest, current)
+            .await?
+            .map(|(_, pods)| pods)
+            .unwrap_or_default()
+        {
+            let uid = pod.metadata.uid.unwrap_or_default();
+            for status in pod
+                .status
+                .and_then(|s| s.container_statuses)
+                .into_iter()
+                .flatten()
+            {
+                counts.insert((uid.clone(), status.name), status.restart_count);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// A container that exits during a rollout does not become healthy by
+    /// waiting for the progress deadline. Report its exit and last output.
+    async fn check_containers(
+        &self,
+        manifest: &Manifest,
+        deployment: &DynamicObject,
+        baseline: &Restarts,
+    ) -> Result<()> {
+        use kube::api::LogParams;
+        let Some((pods, current)) = self.revision_pods(manifest, deployment).await? else {
             return Ok(());
         };
-        let pods = Api::<Pod>::namespaced(client, namespace);
-        let first = baseline.is_none();
-        let seen = baseline.get_or_insert_default();
-        for pod in pods.list(&list).await.map_err(classify)?.items {
-            // A pod being removed, for example by a scale-down, stops on purpose.
-            if !controlled(&pod.metadata, &current) || pod.metadata.deletion_timestamp.is_some() {
-                continue;
-            }
+        for pod in current {
             let (Some(name), Some(pod_uid)) = (&pod.metadata.name, &pod.metadata.uid) else {
                 continue;
             };
             let statuses = pod.status.and_then(|s| s.container_statuses);
             for status in statuses.into_iter().flatten() {
                 let key = (pod_uid.clone(), status.name.clone());
-                if first {
-                    seen.insert(key.clone(), status.restart_count);
-                }
-                let before = seen.get(&key).copied().unwrap_or(0);
+                let before = baseline.get(&key).copied().unwrap_or(0);
                 let now = status.state.as_ref().and_then(|s| s.terminated.as_ref());
                 let last = status
                     .last_state
@@ -1126,11 +1176,10 @@ impl Kubernetes {
         mut object: DynamicObject,
         owner: &str,
         secrets: Option<&str>,
+        restarts: Option<&Restarts>,
     ) -> Result<ObjectAttrs> {
         let start = Instant::now();
         let uid = object.metadata.uid.clone();
-        let deployment = manifest.group_version().0 == "apps" && manifest.kind() == "Deployment";
-        let mut restarts = None;
         loop {
             if object.metadata.uid != uid
                 || !owned(&object, owner, None)
@@ -1142,9 +1191,8 @@ impl Kubernetes {
                 )));
             }
             let ready = readiness(manifest, &object);
-            if deployment {
-                self.check_containers(manifest, &object, &mut restarts)
-                    .await?;
+            if let Some(restarts) = restarts {
+                self.check_containers(manifest, &object, restarts).await?;
             }
             if ready? {
                 check_admission(manifest, &serde_json::to_value(&object)?)?;
@@ -1298,6 +1346,11 @@ impl Provider<Object> for Kubernetes {
                 )));
             }
         }
+        let restarts = if manifest.group_version().0 == "apps" && manifest.kind() == "Deployment" {
+            Some(self.restarts(manifest, current.as_ref()).await?)
+        } else {
+            None
+        };
         // A planned namespace or CRD may not have existed during review.
         // Re-run admission against the exact object version about to change.
         let secrets = self.secret_versions(manifest).await?;
@@ -1324,7 +1377,14 @@ impl Provider<Object> for Kubernetes {
         .map_err(|fields| in_place(manifest, &fields))?;
         let object = finish_create(&api, manifest, req.identity.instance, object).await?;
         let attrs = self
-            .wait_ready(&api, manifest, object, req.identity.instance, secrets)
+            .wait_ready(
+                &api,
+                manifest,
+                object,
+                req.identity.instance,
+                secrets,
+                restarts.as_ref(),
+            )
             .await?;
         if rolling_deployment(manifest) {
             self.release_retired(manifest).await?;
