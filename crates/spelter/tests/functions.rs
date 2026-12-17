@@ -1109,6 +1109,33 @@ async fn malformed_grant_groups_cannot_drop_or_shadow_a_binding() {
     let err = app.document(&options()).await.unwrap_err();
     assert!(err.to_string().contains("client"), "{err}");
 
+    // A field named like what a host adds beside the bindings would be
+    // dropped at run time with it, so it is refused.
+    struct Reserved;
+    impl Bindings<Func> for Reserved {
+        type Wiring = spelter::Group;
+        fn grant(cx: &Scope) -> Result<Grant<Func, Self::Wiring>> {
+            Ok(Grant::group().field("@event", Greeting::grant(cx)?))
+        }
+        async fn connect(_: Self::Wiring, _: &PlatformEnv) -> Result<Self> {
+            unreachable!()
+        }
+    }
+    let app = Stack::new("claims").program(|cx| async move {
+        Given::of::<Func, Reserved>(&cx)?;
+        Ok(())
+    });
+    assert_eq!(
+        app.document(&options()).await.unwrap_err().to_string(),
+        "binding field \"@event\" starts with \"@\", which is kept for what a host gives its code beside the handler's bindings, such as the grant of the event that starts it. Name the field without it"
+    );
+    // A host places its own grant there.
+    let app = Stack::new("claims").program(|cx| async move {
+        Given::of::<Func, Greeting>(&cx)?.nest("@event")?;
+        Ok(())
+    });
+    app.document(&options()).await.unwrap();
+
     for fields in [vec!["", "client"], vec!["a", "a.b"], vec!["a..b"]] {
         let map = fields
             .iter()

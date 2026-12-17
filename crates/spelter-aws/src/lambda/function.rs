@@ -177,8 +177,10 @@ pub struct NoHandler(());
 /// a URL or by a queue.
 pub struct NoReply(());
 
-/// Where a trigger's own grant goes beside the handler's bindings. Neither
-/// can be the name of a Rust field.
+/// Where a trigger's own grant goes beside the handler's bindings. A
+/// binding field cannot start with `@` (`Grant::field` refuses it), so
+/// neither can collide with one, and dropping them at run time drops
+/// nothing of the handler's.
 const EVENT_FIELD: &str = "@event";
 const HANDLER_FIELD: &str = "@handler";
 

@@ -122,6 +122,10 @@ impl<H: Host> Grant<H, Group> {
     }
 
     /// Add the grant of one field.
+    ///
+    /// A name that starts with `@` is refused: those are kept for what a
+    /// host gives its code beside the handler's bindings, such as the grant
+    /// of what starts it, which the host places with [`Given::nest`].
     #[track_caller]
     pub fn field<W>(self, name: &str, grant: Grant<H, W>) -> Self {
         self.field_at(name, grant, std::panic::Location::caller())
@@ -140,6 +144,10 @@ impl<H: Host> Grant<H, Group> {
                 self.node = Node::Invalid(format!(
                     "invalid binding field {name:?}. Use a group for nested fields"
                 ));
+            } else if name.starts_with(RESERVED) {
+                self.node = Node::Invalid(format!(
+                    "binding field {name:?} starts with {RESERVED:?}, which is kept for what a host gives its code beside the handler's bindings, such as the grant of the event that starts it. Name the field without it"
+                ));
             } else if fields
                 .insert(name.to_string(), (grant.node, caller))
                 .is_some()
@@ -150,6 +158,11 @@ impl<H: Host> Grant<H, Group> {
         self
     }
 }
+
+/// Field names that start with this are a host's: a handler's bindings
+/// cannot use them, and a host puts what it adds beside them under one,
+/// with [`Given::nest`].
+const RESERVED: &str = "@";
 
 /// What a resource's code is given: every capability, by the path of the
 /// field that holds it.
@@ -216,6 +229,11 @@ impl Given {
     }
 
     /// Everything given, moved under the field `name`.
+    ///
+    /// A host uses this to place what it adds beside a handler's bindings
+    /// under a name that starts with `@`, such as `@event` for the grant of
+    /// what starts its code. [`Grant::field`] refuses such names, so no
+    /// binding can take the place or be dropped with it at run time.
     pub fn nest(self, name: &str) -> Result<Given> {
         if name.is_empty() || name.contains('.') {
             return Err(Error::invalid(format!("invalid binding field {name:?}")));
