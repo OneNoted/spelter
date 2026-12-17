@@ -1409,6 +1409,46 @@ fn stalls_and_lost_answers_do_not_stop_a_deploy_from_converging() {
     }
 }
 
+#[test]
+fn retry_cannot_overwrite_a_retained_object_at_the_same_address() {
+    use spelter_engine::ApproveAll;
+    let machine = Machine::new(
+        72,
+        Shape {
+            naming: Naming::Fixed,
+            forecast: Forecast::Exact,
+            faults: false,
+            delete_first: true,
+        },
+    );
+    let mut spec = vec![ThingSpec {
+        id: "Data".into(),
+        region: 1,
+        size: 1,
+        uses: Uses::Nothing,
+        lifecycle: Lifecycle::default(),
+    }];
+    machine.deploy(&spec, &ApproveAll).unwrap();
+    let base = machine.snapshot();
+
+    // Save the replacement intent and crash before deleting the original.
+    spec[0].region = 2;
+    machine.restore(&base, Some(1));
+    assert!(machine.deploy(&spec, &ApproveAll).is_err());
+    assert!(machine.sim.world().dead);
+    let pending = machine.snapshot();
+    assert_eq!(pending.cloud, base.cloud);
+    assert!(pending.rows["Data"].retired()[0].delete_first());
+
+    // Retaining the old object now conflicts with reusing its address.
+    machine.revive();
+    spec[0].lifecycle.retain = true;
+    let retry = machine.deploy(&spec, &ApproveAll);
+    assert_eq!(machine.snapshot().cloud, base.cloud);
+    assert!(retry.is_err());
+    assert_eq!(machine.snapshot().rows, pending.rows);
+}
+
 /// Stop at every state or cloud write and then load the original bytes into
 /// a fresh engine. No reapproval or replacement program is available.
 #[test]
