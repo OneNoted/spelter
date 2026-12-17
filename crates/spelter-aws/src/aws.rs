@@ -308,6 +308,27 @@ fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
     }
 }
 
+/// True if Lambda refused a call only because an IAM change it depends on
+/// has not reached it yet: a role created moments ago that it cannot
+/// assume, or a policy written moments ago that it cannot see.
+///
+/// This is the one place the provider reads an error's message. Lambda
+/// reports both with `InvalidParameterValueException`, the code it uses for
+/// every invalid parameter, and IAM has no call that says a change has
+/// propagated, so the wording is all AWS leaves. The engine retries, with
+/// backoff and for a bounded time, so a role that really is wrong is still
+/// reported, with Lambda's message, once that time is up.
+fn waits_for_iam(code: Option<&str>, message: Option<&str>) -> bool {
+    code == Some("InvalidParameterValueException")
+        && message.is_some_and(|message| {
+            // CreateFunction and UpdateFunctionConfiguration with a new role.
+            message.contains("cannot be assumed by Lambda")
+                // CreateEventSourceMapping before the role's new policy
+                // reached Lambda.
+                || message.contains("execution role does not have permissions")
+        })
+}
+
 /// An AWS SDK error as a spelter error: the service's code and message
 /// rather than the SDK's generic "service error", and the kind of failure
 /// it is.
@@ -321,7 +342,11 @@ where
     match error {
         SdkError::ServiceError(service) => {
             let service = service.err();
-            let kind = kind_of(service.code(), status);
+            let kind = if waits_for_iam(service.code(), service.message()) {
+                ErrorKind::NotReady
+            } else {
+                kind_of(service.code(), status)
+            };
             match (service.code(), service.message()) {
                 (Some(code), Some(message)) => Error::new(kind, format!("{code}: {message}")),
                 (Some(code), None) => Error::new(kind, code.to_string()),
@@ -343,6 +368,33 @@ where
             };
             Error::new(kind, message)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorKind, kind_of, waits_for_iam};
+
+    #[test]
+    fn only_lambda_waiting_for_iam_is_told_from_an_invalid_parameter() {
+        let invalid = Some("InvalidParameterValueException");
+        for message in [
+            "The role defined for the function cannot be assumed by Lambda.",
+            "The function execution role does not have permissions to call ReceiveMessage on SQS",
+            "The provided execution role does not have permissions to call ReceiveMessage on SQS",
+        ] {
+            assert!(waits_for_iam(invalid, Some(message)), "{message}");
+        }
+        assert!(!waits_for_iam(
+            invalid,
+            Some("Memory size must be at least 128")
+        ));
+        assert!(!waits_for_iam(invalid, None));
+        assert!(!waits_for_iam(
+            Some("AccessDeniedException"),
+            Some("cannot be assumed by Lambda")
+        ));
+        assert_eq!(kind_of(invalid, Some(400)), ErrorKind::Invalid);
     }
 }
 

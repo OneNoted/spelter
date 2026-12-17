@@ -9,12 +9,11 @@ mod logs;
 use crate::ownership::INSTANCE;
 use components::Components;
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
 
 use aws_sdk_lambda::primitives::Blob;
 use aws_sdk_lambda::types::{
-    Architecture as SdkArchitecture, Environment, FunctionCode, FunctionUrlAuthType,
-    LastUpdateStatus, Runtime, State,
+    Architecture as SdkArchitecture, Environment, FunctionCode, FunctionConfiguration,
+    FunctionUrlAuthType, LastUpdateStatus, Runtime, State,
 };
 use aws_sdk_ssm::types::ParameterType;
 use spelter::prelude::*;
@@ -227,39 +226,49 @@ async fn delete_secrets(ssm: &aws_sdk_ssm::Client, function: &str) -> Result<()>
     }
 }
 
-/// Wait until Lambda has finished creating or updating the function.
-async fn settled(lambda: &aws_sdk_lambda::Client, name: &str) -> Result<()> {
-    for _ in 0..240 {
-        let configuration = lambda
-            .get_function_configuration()
-            .function_name(name)
-            .send()
-            .await
-            .map_err(|error| describe(&error).context(format!("checking function {name}")))?;
-        if configuration.state() == Some(&State::Failed) {
-            return Err(Error::msg(format!(
-                "Lambda could not start function {name}: {}",
-                configuration.state_reason().unwrap_or("no reason given")
-            )));
-        }
-        if configuration.last_update_status() == Some(&LastUpdateStatus::Failed) {
-            return Err(Error::msg(format!(
-                "Lambda could not update function {name}: {}",
-                configuration
-                    .last_update_status_reason()
-                    .unwrap_or("no reason given")
-            )));
-        }
-        let pending = configuration.state() == Some(&State::Pending)
-            || configuration.last_update_status() == Some(&LastUpdateStatus::InProgress);
-        if !pending {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+/// Whether Lambda has finished creating or updating the function. One
+/// still busy is not ready: the engine calls `apply` again, with backoff
+/// and for a bounded time, and the next call starts from what is live.
+fn ready(configuration: &FunctionConfiguration) -> Result<()> {
+    let name = configuration.function_name().unwrap_or("the function");
+    if configuration.state() == Some(&State::Failed) {
+        return Err(Error::msg(format!(
+            "Lambda could not start function {name}: {}",
+            configuration.state_reason().unwrap_or("no reason given")
+        )));
     }
-    Err(Error::msg(format!(
-        "function {name} was still being updated after two minutes"
-    )))
+    if configuration.last_update_status() == Some(&LastUpdateStatus::Failed) {
+        return Err(Error::msg(format!(
+            "Lambda could not update function {name}: {}",
+            configuration
+                .last_update_status_reason()
+                .unwrap_or("no reason given")
+        )));
+    }
+    if configuration.state() == Some(&State::Pending)
+        || configuration.last_update_status() == Some(&LastUpdateStatus::InProgress)
+    {
+        return Err(Error::not_ready(format!(
+            "Lambda is still creating or updating function {name}"
+        )));
+    }
+    Ok(())
+}
+
+/// A change Lambda refused because another is still in progress is not
+/// ready; anything else is as `describe` says.
+fn busy<E>(
+    error: &aws_sdk_lambda::error::SdkError<E, aws_sdk_lambda::config::http::HttpResponse>,
+    doing: String,
+) -> Error
+where
+    E: aws_sdk_lambda::error::ProvideErrorMetadata + std::error::Error + 'static,
+{
+    if code(error) == Some("ResourceConflictException") {
+        Error::not_ready(format!("{doing}: another change is still in progress"))
+    } else {
+        describe(error).context(doing)
+    }
 }
 
 async fn remove_url(lambda: &aws_sdk_lambda::Client, name: &str) -> Result<()> {
@@ -676,7 +685,7 @@ where
         let live = parts.function;
         let arn = match live {
             None => {
-                let created = lambda
+                lambda
                     .create_function()
                     .function_name(&name)
                     .tags(INSTANCE, request.identity.instance)
@@ -690,29 +699,18 @@ where
                     .code(FunctionCode::builder().zip_file(Blob::new(zip)).build())
                     .send()
                     .await
+                    // A role created moments ago is not usable yet; see
+                    // `waits_for_iam`.
                     .map_err(|error| {
-                        let described =
-                            describe(&error).context(format!("creating function {name}"));
-                        // A new role takes a few seconds to become usable
-                        // by Lambda. AWS reports that with the code it uses
-                        // for every invalid parameter, so the wording is
-                        // the only way to tell. The engine tries again.
-                        if code(&error) == Some("InvalidParameterValueException")
-                            && described.message().contains("cannot be assumed")
-                        {
-                            described.with_kind(spelter::ErrorKind::NotReady)
-                        } else {
-                            described
-                        }
+                        describe(&error).context(format!("creating function {name}"))
                     })?;
-                created.function_arn().map(str::to_string).ok_or_else(|| {
-                    Error::msg(format!(
-                        "Lambda created function {name} but did not return its ARN"
-                    ))
-                })?
+                // The next call finds the function and goes on from there.
+                return Err(Error::not_ready(format!(
+                    "Lambda is creating function {name}"
+                )));
             }
             Some(live) => {
-                settled(&lambda, &name).await?;
+                ready(&live)?;
                 let same_code = live.code_sha256() == Some(artifact.sha256_base64().as_str())
                     && live.architectures() == [architecture.clone()];
                 if !same_code {
@@ -724,10 +722,12 @@ where
                         .send()
                         .await
                         .map_err(|error| {
-                            describe(&error)
-                                .context(format!("uploading the code of function {name}"))
+                            busy(&error, format!("uploading the code of function {name}"))
                         })?;
-                    settled(&lambda, &name).await?;
+                    // Configure it once Lambda has taken the code.
+                    return Err(Error::not_ready(format!(
+                        "Lambda is taking the new code of function {name}"
+                    )));
                 }
                 let live_env = live
                     .environment()
@@ -746,16 +746,16 @@ where
                         .environment(environment)
                         .send()
                         .await
-                        .map_err(|error| {
-                            describe(&error).context(format!("configuring function {name}"))
-                        })?;
+                        .map_err(|error| busy(&error, format!("configuring function {name}")))?;
+                    return Err(Error::not_ready(format!(
+                        "Lambda is taking the new configuration of function {name}"
+                    )));
                 }
                 live.function_arn().map(str::to_string).ok_or_else(|| {
                     Error::msg(format!("Lambda did not return the ARN of function {name}"))
                 })?
             }
         };
-        settled(&lambda, &name).await?;
         let url = sync_url(&lambda, &name, props.url).await?;
 
         Ok(FunctionAttrs {
@@ -827,5 +827,39 @@ where
             Err(error) if is_missing(&error) => Ok(()),
             Err(error) => Err(describe(&error).context(format!("deleting role {role}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FunctionConfiguration, LastUpdateStatus, State, ready};
+    use spelter::ErrorKind;
+
+    fn function(state: State, update: LastUpdateStatus) -> FunctionConfiguration {
+        FunctionConfiguration::builder()
+            .function_name("api")
+            .state(state)
+            .last_update_status(update)
+            .state_reason("the role is gone")
+            .last_update_status_reason("the zip is broken")
+            .build()
+    }
+
+    #[test]
+    fn a_function_lambda_is_still_changing_is_not_ready_and_a_failed_one_is_an_error() {
+        use LastUpdateStatus::{Failed as UpdateFailed, InProgress, Successful};
+        assert!(ready(&function(State::Active, Successful)).is_ok());
+        for busy in [
+            function(State::Pending, Successful),
+            function(State::Active, InProgress),
+        ] {
+            assert_eq!(ready(&busy).unwrap_err().kind(), ErrorKind::NotReady);
+        }
+        let failed = ready(&function(State::Failed, Successful)).unwrap_err();
+        assert_ne!(failed.kind(), ErrorKind::NotReady);
+        assert!(failed.to_string().contains("the role is gone"), "{failed}");
+        let failed = ready(&function(State::Active, UpdateFailed)).unwrap_err();
+        assert_ne!(failed.kind(), ErrorKind::NotReady);
+        assert!(failed.to_string().contains("the zip is broken"), "{failed}");
     }
 }
