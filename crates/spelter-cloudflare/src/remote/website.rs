@@ -827,12 +827,10 @@ mod tests {
             .unwrap()
             .unwrap();
             state
-                .put(
-                    state.lock("demo", "prod").await.unwrap().token(),
-                    "demo",
-                    "prod",
-                    &changed,
-                )
+                .lock("demo", "prod")
+                .await
+                .unwrap()
+                .put(&changed)
                 .await
                 .unwrap();
             let refusal = publish(ACCOUNT)
@@ -850,12 +848,10 @@ mod tests {
                 "changed the preexisting lifecycle policy"
             );
             state
-                .put(
-                    state.lock("demo", "prod").await.unwrap().token(),
-                    "demo",
-                    "prod",
-                    &row,
-                )
+                .lock("demo", "prod")
+                .await
+                .unwrap()
+                .put(&row)
                 .await
                 .unwrap();
         }

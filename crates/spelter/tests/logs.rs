@@ -129,22 +129,18 @@ async fn rejected_log_requests_open_no_streams_or_run_the_declaration() {
     .unwrap()
     .unwrap();
     state
-        .put(
-            state.lock("test", "unit").await.unwrap().token(),
-            "test",
-            "unit",
-            &pending,
-        )
+        .lock("test", "unit")
+        .await
+        .unwrap()
+        .put(&pending)
         .await
         .unwrap();
     assert!(host.logs(&options(), LogQuery::default()).await.is_err());
     state
-        .put(
-            state.lock("test", "unit").await.unwrap().token(),
-            "test",
-            "unit",
-            &row,
-        )
+        .lock("test", "unit")
+        .await
+        .unwrap()
+        .put(&row)
         .await
         .unwrap();
     cloud.0.lock().unwrap().destination = Some("different".into());

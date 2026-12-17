@@ -103,7 +103,7 @@ pub use spelter_core::{
     Data, Description, Document, Error, ErrorKind, External, Hidden, Identity, Inspection,
     LocalState, LogLine, LogQuery, LogStream, MemoryState, NameOptions, Observation,
     ProviderConfig, Result, ResultExt, Row, SecretUse, Source as ImportSource, StateArchive,
-    StateStore, Status, Step, Upgrade, bail, physical_name,
+    StateStore, StateWriter, Status, Step, Upgrade, bail, physical_name,
 };
 
 // What only a deploy needs. A program built to run as a function is

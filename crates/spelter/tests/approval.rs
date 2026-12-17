@@ -223,12 +223,10 @@ async fn stale_targets_backends_state_and_late_conflicts_stop_before_writes() {
     .unwrap()
     .unwrap();
     state
-        .put(
-            state.lock("test", "unit").await.unwrap().token(),
-            "test",
-            "unit",
-            &row,
-        )
+        .lock("test", "unit")
+        .await
+        .unwrap()
+        .put(&row)
         .await
         .unwrap();
     assert!(app.apply_saved(&saved, digest, false).await.is_err());

@@ -359,37 +359,19 @@ impl StateStore for Interrupt {
     }
 
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
-        self.inner.lock(stack, stage)
+        Box::pin(async move {
+            let inner = self.inner.lock(stack, stage).await?;
+            Ok(Box::new(InterruptWriter {
+                inner,
+                store: self.clone(),
+            }) as Lock)
+        })
     }
+
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
         self.inner.list(stack, stage)
     }
-    fn put<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        row: &'a Row,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            if row.status() == Status::Live {
-                self.interrupt()?;
-            }
-            self.inner.put(token, stack, stage, row).await
-        })
-    }
-    fn remove<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.interrupt()?;
-            self.inner.remove(token, stack, stage, id).await
-        })
-    }
+
     fn outputs<'a>(
         &'a self,
         stack: &'a str,
@@ -397,16 +379,34 @@ impl StateStore for Interrupt {
     ) -> BoxFuture<'a, Result<Option<Sealed>>> {
         self.inner.outputs(stack, stage)
     }
-    fn put_outputs<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        outputs: Option<&'a Sealed>,
-    ) -> BoxFuture<'a, Result<()>> {
-        self.inner.put_outputs(token, stack, stage, outputs)
-    }
+
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
         self.inner.stages(stack)
+    }
+}
+
+struct InterruptWriter {
+    inner: Lock,
+    store: Interrupt,
+}
+impl spelter_core::StateWriter for InterruptWriter {
+    fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if row.status() == Status::Live {
+                self.store.interrupt()?;
+            }
+            self.inner.put(row).await
+        })
+    }
+
+    fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.store.interrupt()?;
+            self.inner.remove(id).await
+        })
+    }
+
+    fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
+        self.inner.put_outputs(outputs)
     }
 }

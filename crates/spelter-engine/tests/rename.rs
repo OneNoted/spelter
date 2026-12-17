@@ -95,12 +95,11 @@ fn histories_drain_stale_copies_without_deleting_the_object() {
     world
         .deploy(&document(json!([moved("B", &["A"])])))
         .unwrap();
-    block_on(world.state.put(
-        block_on(world.state.lock("test", "unit")).unwrap().token(),
-        "test",
-        "unit",
-        &was,
-    ))
+    block_on(
+        block_on(world.state.lock("test", "unit"))
+            .unwrap()
+            .put(&was),
+    )
     .unwrap();
     let last = document(json!([moved("C", &["B", "A"])]));
     world.cloud.clear_log();
@@ -146,13 +145,7 @@ fn a_crash_midway_through_installing_a_local_snapshot_is_replayed_under_lock() {
     let new = moved("B", &["A"]);
     deploy(new.clone());
     let current = block_on(store.list("test", "unit")).unwrap().pop().unwrap();
-    block_on(store.put(
-        block_on(store.lock("test", "unit")).unwrap().token(),
-        "test",
-        "unit",
-        &old,
-    ))
-    .unwrap();
+    block_on(block_on(store.lock("test", "unit")).unwrap().put(&old)).unwrap();
     let journal = root.join("test/unit/migration.json");
     std::fs::write(&journal, serde_json::to_vec(&json!({"B":current})).unwrap()).unwrap();
     world.cloud.clear_log();

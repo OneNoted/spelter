@@ -8,6 +8,7 @@ async fn separate_sessions_exclude_other_writers_and_restore_the_same_deployment
         .expect("scripts/check postgres supplies a private socket");
     let mut config = Config::new();
     config.host_path(socket).dbname("postgres");
+    let control = config.clone();
     let (a, b) = tokio::try_join!(
         PostgresState::connect(config.clone(), NoTls),
         PostgresState::connect(config, NoTls)
@@ -17,14 +18,16 @@ async fn separate_sessions_exclude_other_writers_and_restore_the_same_deployment
     let lock = a.lock(&stack, "test").await.unwrap();
     assert!(b.lock(&stack, "test").await.is_err());
     let other = b.lock(&stack, "other").await.unwrap();
+    // A writer cannot address another stage, even through an archive.
     assert!(
-        b.remove(other.token(), &stack, "test", "Action")
+        other
+            .restore(&spelter::StateArchive::empty(&stack, "test"))
             .await
             .is_err()
     );
     drop(other);
-    let stale = lock.token().to_owned();
-    drop(lock);
+    let stale = lock;
+    disconnect(&control, &stack, "test").await;
     let options = Options::stage("test");
     let program = |cx: spelter::Scope| async move {
         let result = cx.action("Once", 42u32, |value: u32| async move { Ok(value + 1) });
@@ -43,21 +46,30 @@ async fn separate_sessions_exclude_other_writers_and_restore_the_same_deployment
     assert_eq!(second.stages().await.unwrap(), ["test"]);
     let lock = a.lock(&stack, "test").await.unwrap();
     assert_eq!(
-        a.remove(&stale, &stack, "test", "Once")
-            .await
-            .unwrap_err()
-            .kind(),
+        stale.remove("Once").await.unwrap_err().kind(),
         spelter_core::ErrorKind::Conflict
     );
     let mut bad = archive.rows.clone();
     bad.insert("invalid".into(), bad["Once"].clone());
-    assert!(
-        a.replace_rows(lock.token(), &stack, "test", &bad)
-            .await
-            .is_err()
-    );
+    assert!(lock.replace_rows(&bad).await.is_err());
     assert_eq!(b.list(&stack, "test").await.unwrap().len(), 1);
     drop(lock);
     second.destroy(&options).await.unwrap();
     assert!(first.stages().await.unwrap().is_empty());
+}
+
+// End only the session holding this test's advisory lock on the private server.
+async fn disconnect(config: &Config, stack: &str, stage: &str) {
+    let (control, connection) = config.connect(NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let result = control
+        .query_one(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks
+         WHERE locktype='advisory' AND granted AND objsubid=1
+           AND (classid::bigint << 32 | objid::bigint) = hashtextextended($1, 0)",
+            &[&format!("spelter/{stack}/{stage}")],
+        )
+        .await
+        .unwrap();
+    assert!(result.get::<_, bool>(0));
 }

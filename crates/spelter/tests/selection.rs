@@ -324,12 +324,10 @@ async fn a_new_or_a_legacy_dependency_blocks_a_selected_replacement() {
     .unwrap()
     .unwrap();
     state
-        .put(
-            state.lock("test", "unit").await.unwrap().token(),
-            "test",
-            "unit",
-            &row,
-        )
+        .lock("test", "unit")
+        .await
+        .unwrap()
+        .put(&row)
         .await
         .unwrap();
     cloud.clear_log();

@@ -45,12 +45,10 @@ async fn state_moves_between_stores_with_outputs_and_no_provider_writes() {
     assert!(app.import_state(&opts, &invalid).await.is_err());
     // Simulate process death after the journal is published, before outputs install.
     store
-        .put_outputs(
-            store.lock("archive", "unit").await.unwrap().token(),
-            "archive",
-            "unit",
-            None,
-        )
+        .lock("archive", "unit")
+        .await
+        .unwrap()
+        .put_outputs(None)
         .await
         .unwrap();
     fs::write(
@@ -99,25 +97,21 @@ async fn migration_checks_both_locks_and_recovers_an_interrupted_transfer() {
     }
     assert!(other.stages().await.unwrap().is_empty());
     target
-        .put_outputs(
-            target.lock("move", "unit").await.unwrap().token(),
-            "move",
-            "unit",
-            Some(&spelter_core::Tree::from(
-                spelter::serde_json::json!({"different":true}),
-            )),
-        )
+        .lock("move", "unit")
+        .await
+        .unwrap()
+        .put_outputs(Some(&spelter_core::Tree::from(
+            spelter::serde_json::json!({"different":true}),
+        )))
         .await
         .unwrap();
     assert!(app.migrate_state(&opts, &target).await.is_err());
     assert_eq!(app.export_state(&opts).await.unwrap(), saved);
     target
-        .put_outputs(
-            target.lock("move", "unit").await.unwrap().token(),
-            "move",
-            "unit",
-            None,
-        )
+        .lock("move", "unit")
+        .await
+        .unwrap()
+        .put_outputs(None)
         .await
         .unwrap();
     // Simulate process death after verification and before clearing the source.
@@ -284,15 +278,10 @@ async fn rejected_replacements_leave_the_original_stage_readable_and_lockable() 
     let mut snapshot = app.export_state(&opts).await.unwrap();
     for store in stores {
         let lock = store.lock("source", "unit").await.unwrap();
-        store.restore(lock.token(), &snapshot).await.unwrap();
+        lock.restore(&snapshot).await.unwrap();
         let mut bad = snapshot.rows.clone();
         bad.insert("invalid".into(), bad["seed"].clone());
-        assert!(
-            store
-                .replace_rows(lock.token(), "source", "unit", &bad)
-                .await
-                .is_err()
-        );
+        assert!(lock.replace_rows(&bad).await.is_err());
         drop(lock);
         let _lock = store.lock("source", "unit").await.unwrap();
         assert_eq!(
@@ -300,7 +289,7 @@ async fn rejected_replacements_leave_the_original_stage_readable_and_lockable() 
             vec![snapshot.rows["seed"].clone()]
         );
         let original = snapshot.outputs.take();
-        assert!(store.restore(_lock.token(), &snapshot).await.is_err());
+        assert!(_lock.restore(&snapshot).await.is_err());
         assert_eq!(store.outputs("source", "unit").await.unwrap(), original);
         snapshot.outputs = original;
     }
@@ -337,7 +326,9 @@ async fn a_store_without_migration_support_never_copies_state() {
     struct ExportOnly(MemoryState);
     impl StateStore for ExportOnly {
         fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
-            self.0.lock(stack, stage)
+            Box::pin(
+                async move { Ok(Box::new(ExportWriter(self.0.lock(stack, stage).await?)) as Lock) },
+            )
         }
         fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
             self.0.list(stack, stage)
@@ -352,32 +343,17 @@ async fn a_store_without_migration_support_never_copies_state() {
         ) -> BoxFuture<'a, Result<Option<Sealed>>> {
             self.0.outputs(stack, stage)
         }
-        fn put_outputs<'a>(
-            &'a self,
-            token: &'a str,
-            stack: &'a str,
-            stage: &'a str,
-            outputs: Option<&'a Sealed>,
-        ) -> BoxFuture<'a, Result<()>> {
-            self.0.put_outputs(token, stack, stage, outputs)
+    }
+    struct ExportWriter(Lock);
+    impl spelter_core::StateWriter for ExportWriter {
+        fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
+            self.0.put_outputs(outputs)
         }
-        fn put<'a>(
-            &'a self,
-            token: &'a str,
-            stack: &'a str,
-            stage: &'a str,
-            row: &'a Row,
-        ) -> BoxFuture<'a, Result<()>> {
-            self.0.put(token, stack, stage, row)
+        fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
+            self.0.put(row)
         }
-        fn remove<'a>(
-            &'a self,
-            token: &'a str,
-            stack: &'a str,
-            stage: &'a str,
-            id: &'a str,
-        ) -> BoxFuture<'a, Result<()>> {
-            self.0.remove(token, stack, stage, id)
+        fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.0.remove(id)
         }
     }
 

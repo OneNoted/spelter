@@ -42,6 +42,6 @@ pub use provider::{
 pub use seal::{Opaque, Partial, Seal, Sealed, Veil};
 pub use state::{
     Attempt, Generation, InputLink, LocalState, Lock, MemoryState, Recorded, Retired, Row,
-    StateArchive, StateStore, Status, Step, Transition, step,
+    StateArchive, StateStore, StateWriter, Status, Step, Transition, step,
 };
 pub use tree::{Marked, Tree, Written, from_tree};

@@ -219,17 +219,15 @@ impl D1State {
             _ => Err(Error::invalid("D1 returned a malformed state record")),
         }
     }
+}
 
-    async fn edit(
-        &self,
-        stack: &str,
-        stage: &str,
-        owner: &str,
-        change: impl FnOnce(&mut StateArchive) -> Result<()>,
-    ) -> Result<()> {
+impl Guard {
+    async fn edit(&self, change: impl FnOnce(&mut StateArchive) -> Result<()>) -> Result<()> {
         // A stage can apply several independent resources concurrently.
-        let _writing = self.write.lock().await;
-        let mut archive = self.snapshot(stack, stage, Some(owner)).await?;
+        let (stack, stage) = &self.key;
+        let owner = &self.owner;
+        let _writing = self.store.write.lock().await;
+        let mut archive = self.store.snapshot(stack, stage, Some(owner)).await?;
         change(&mut archive)?;
         archive.check(stack, stage)?;
         let data = if archive.is_empty() {
@@ -238,6 +236,7 @@ impl D1State {
             serde_json::to_string(&archive)?
         };
         if self
+            .store
             .access
             .query("write", &[stack, stage, owner, &data])
             .await?
@@ -327,7 +326,7 @@ impl StateStore for D1State {
                     "another deploy holds {stack}/{stage} (lock {id}). Only after confirming it stopped, run state unlock {id} --stage {stage}"
                 )));
             }
-            Ok(Lock::remote(owner, guard.finish()))
+            Ok(Box::new(guard) as Lock)
         })
     }
 
@@ -360,6 +359,7 @@ impl StateStore for D1State {
                 .collect())
         })
     }
+
     fn outputs<'a>(
         &'a self,
         stack: &'a str,
@@ -367,6 +367,7 @@ impl StateStore for D1State {
     ) -> BoxFuture<'a, Result<Option<Sealed>>> {
         Box::pin(async move { Ok(self.snapshot(stack, stage, None).await?.outputs) })
     }
+
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
             if !self.has_table().await? {
@@ -385,25 +386,23 @@ impl StateStore for D1State {
                 .collect()
         })
     }
+}
 
-    fn prepare_clear<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-    ) -> Result<BoxFuture<'a, Result<()>>> {
-        Ok(Box::pin(self.edit(stack, stage, token, |archive| {
-            *archive = StateArchive::empty(stack, stage);
+impl spelter_core::StateWriter for Guard {
+    fn release(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(self.finish())
+    }
+
+    fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
+        Ok(Box::pin(self.edit(|archive| {
+            *archive = StateArchive::empty(&self.key.0, &self.key.1);
             Ok(())
         })))
     }
-    fn restore<'a>(
-        &'a self,
-        token: &'a str,
-        archive: &'a StateArchive,
-    ) -> BoxFuture<'a, Result<()>> {
+
+    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(&archive.stack, &archive.stage, token, |dest| {
+            self.edit(|dest| {
                 if !dest.is_empty() {
                     return Err(Error::conflict("the destination stage already has state"));
                 }
@@ -413,60 +412,40 @@ impl StateStore for D1State {
             .await
         })
     }
-    fn replace_rows<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        rows: &'a BTreeMap<String, Row>,
-    ) -> BoxFuture<'a, Result<()>> {
+
+    fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(stack, stage, token, |dest| {
+            self.edit(|dest| {
                 dest.rows.clone_from(rows);
                 Ok(())
             })
             .await
         })
     }
-    fn put<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        row: &'a Row,
-    ) -> BoxFuture<'a, Result<()>> {
+
+    fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(stack, stage, token, |dest| {
+            self.edit(|dest| {
                 dest.rows.insert(row.id().to_owned(), row.clone());
                 Ok(())
             })
             .await
         })
     }
-    fn remove<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
+
+    fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(stack, stage, token, |dest| {
+            self.edit(|dest| {
                 dest.rows.remove(id);
                 Ok(())
             })
             .await
         })
     }
-    fn put_outputs<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        outputs: Option<&'a Sealed>,
-    ) -> BoxFuture<'a, Result<()>> {
+
+    fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(stack, stage, token, |dest| {
+            self.edit(|dest| {
                 dest.outputs = outputs.cloned();
                 Ok(())
             })
@@ -478,6 +457,7 @@ impl StateStore for D1State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spelter_core::StateWriter;
 
     #[test]
     fn credentials_only_go_to_a_state_worker_origin() {
@@ -504,41 +484,46 @@ mod tests {
         let stage = &format!("probe-{:016x}", getrandom::u64().unwrap());
         let value: Sealed = serde_json::from_value(json!({"result":"hello"}))?;
         assert!(
-            first
-                .put_outputs(&"0".repeat(32), stack, stage, Some(&value))
-                .await
-                .is_err()
+            Guard {
+                store: first.clone(),
+                key: (stack.into(), stage.clone()),
+                owner: "0".repeat(32),
+                finished: true
+            }
+            .put_outputs(Some(&value))
+            .await
+            .is_err()
         );
         let old = first.lock(stack, stage).await?;
-        let owner = old.token();
+        let locked = first.access.query("read", &[stack, stage]).await?;
+        let owner = locked[0]["owner"].as_str().unwrap();
         assert!(other.lock(stack, stage).await.is_err());
         assert!(other.unlock(stack, stage, &"a".repeat(32)).await.is_err());
-        first.put_outputs(owner, stack, stage, Some(&value)).await?;
+        old.put_outputs(Some(&value)).await?;
         assert_eq!(other.outputs(stack, stage).await?, Some(value.clone()));
         assert!(other.stages(stack).await?.contains(stage));
         other.unlock(stack, stage, owner).await?;
         let new = other.lock(stack, stage).await?;
-        assert!(first.put_outputs(owner, stack, stage, None).await.is_err());
-        assert!(old.run(async { Ok(()) }).await.is_err());
+        assert!(old.put_outputs(None).await.is_err());
+        assert!(old.run(async |_| { Ok(()) }).await.is_err());
         assert!(first.lock(stack, stage).await.is_err());
-        let token = new.token().to_owned();
-        new.run(async {
+        new.run(async |writer| {
             let mut archive = StateArchive::empty(stack, stage);
             archive.outputs = Some(value.clone());
-            assert!(other.restore(&token, &archive).await.is_err());
-            other.prepare_clear(&token, stack, stage)?.await?;
-            other.restore(&token, &archive).await?;
+            assert!(writer.restore(&archive).await.is_err());
+            writer.prepare_clear()?.await?;
+            writer.restore(&archive).await?;
             assert_eq!(other.outputs(stack, stage).await?, Some(value));
-            other.prepare_clear(&token, stack, stage)?.await
+            writer.prepare_clear()?.await
         })
         .await?;
         assert!(!first.stages(stack).await?.contains(stage));
         let lock = first.lock(stack, stage).await?;
         assert!(
-            lock.run(async { Err::<(), _>(Error::msg("test error")) })
+            lock.run(async |_| { Err::<(), _>(Error::msg("test error")) })
                 .await
                 .is_err()
         );
-        other.lock(stack, stage).await?.run(async { Ok(()) }).await
+        other.lock(stack, stage).await?.run(async |_| Ok(())).await
     }
 }

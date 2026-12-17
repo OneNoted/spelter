@@ -5,16 +5,13 @@
 //! Use a database with direct connections or session pooling. Transaction
 //! pooling cannot keep a session lock across provider calls.
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use spelter_core::{BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::{Client, Socket, tls::MakeTlsConnect, types::Json};
 pub use tokio_postgres::{Config, NoTls};
 
-type Key = (String, String);
-type Session = Arc<AsyncMutex<Client>>;
-type Sessions = Arc<Mutex<BTreeMap<Key, (String, Session)>>>;
 type Connect = dyn Fn() -> BoxFuture<'static, Result<Client>> + Send + Sync;
 
 #[derive(Clone)]
@@ -22,22 +19,19 @@ pub struct PostgresState {
     address: String,
     connect: Arc<Connect>,
     reader: Arc<Client>,
-    writers: Sessions,
 }
 
+// Only this client holds the advisory lock. Never reconnect a writer.
 struct Guard {
-    key: Key,
-    sessions: Sessions,
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        // Closing the dedicated session releases only this stage's lock.
-        self.sessions.lock().unwrap().remove(&self.key);
-    }
+    stack: String,
+    stage: String,
+    session: AsyncMutex<Client>,
 }
 
 fn db(error: tokio_postgres::Error) -> Error {
+    if error.is_closed() {
+        return Error::conflict("lost PostgreSQL state connection");
+    }
     let detail = error
         .as_db_error()
         .map(|e| e.message().to_owned())
@@ -102,40 +96,28 @@ impl PostgresState {
             address,
             connect,
             reader: Arc::new(reader),
-            writers: Sessions::default(),
         })
     }
+}
 
-    fn session(&self, token: &str, stack: &str, stage: &str) -> Result<Session> {
-        self.writers
-            .lock()
-            .unwrap()
-            .get(&(stack.into(), stage.into()))
-            .filter(|(owner, _)| owner == token)
-            .map(|(_, client)| client.clone())
-            .ok_or_else(|| Error::conflict("a PostgreSQL write requires the stage lock"))
-    }
-
+impl Guard {
     async fn install(
         &self,
-        token: &str,
-        stack: &str,
-        stage: &str,
         rows: &BTreeMap<String, Row>,
         restore: Option<&StateArchive>,
     ) -> Result<()> {
-        let client = self.session(token, stack, stage)?;
+        let (stack, stage) = (&self.stack, &self.stage);
         match restore {
             Some(archive) => archive.check(stack, stage)?,
             None => StateArchive::check_rows(rows)?,
         }
-        let mut client = client.lock().await;
+        let mut client = self.session.lock().await;
         let tx = client.transaction().await.map_err(db)?;
         if let Some(archive) = restore {
             if tx
                 .query_opt(
                     "SELECT 1 FROM spelter_state WHERE stack=$1 AND stage=$2 LIMIT 1",
-                    &[&stack, &stage],
+                    &[stack, stage],
                 )
                 .await
                 .map_err(db)?
@@ -144,21 +126,21 @@ impl PostgresState {
                 return Err(Error::conflict("the destination stage already has state"));
             }
             if let Some(outputs) = &archive.outputs {
-                tx.execute(WRITE, &[&stack, &stage, &"", &Json(outputs)])
+                tx.execute(WRITE, &[stack, stage, &"", &Json(outputs)])
                     .await
                     .map_err(db)?;
             }
         } else {
             tx.execute(
                 "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id<>''",
-                &[&stack, &stage],
+                &[stack, stage],
             )
             .await
             .map_err(db)?;
         }
         let write = tx.prepare(WRITE).await.map_err(db)?;
         for (id, row) in rows {
-            tx.execute(&write, &[&stack, &stage, &id, &Json(row)])
+            tx.execute(&write, &[stack, stage, &id, &Json(row)])
                 .await
                 .map_err(db)?;
         }
@@ -169,26 +151,6 @@ impl PostgresState {
 impl StateStore for PostgresState {
     fn address(&self) -> Result<String> {
         Ok(self.address.clone())
-    }
-
-    fn prepare_clear<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-    ) -> Result<BoxFuture<'a, Result<()>>> {
-        Ok(Box::pin(async move {
-            self.session(token, stack, stage)?
-                .lock()
-                .await
-                .execute(
-                    "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2",
-                    &[&stack, &stage],
-                )
-                .await
-                .map_err(db)?;
-            Ok(())
-        }))
     }
 
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
@@ -202,25 +164,16 @@ impl StateStore for PostgresState {
                 .await
                 .map_err(db)?
                 .get(0);
-            let key = (stack.to_owned(), stage.to_owned());
-            let mut sessions = self.writers.lock().unwrap();
-            if !locked || sessions.contains_key(&key) {
+            if !locked {
                 return Err(Error::conflict(format!(
                     "another deploy holds {stack}/{stage}"
                 )));
             }
-            let token = Lock::local_token();
-            sessions.insert(
-                key.clone(),
-                (token.clone(), Arc::new(AsyncMutex::new(client))),
-            );
-            Ok(Lock::new(
-                token,
-                Guard {
-                    key,
-                    sessions: self.writers.clone(),
-                },
-            ))
+            Ok(Box::new(Guard {
+                stack: stack.into(),
+                stage: stage.into(),
+                session: AsyncMutex::new(client),
+            }) as Lock)
         })
     }
 
@@ -229,77 +182,6 @@ impl StateStore for PostgresState {
             self.reader.query("SELECT payload FROM spelter_state WHERE stack=$1 AND stage=$2 AND id<>'' ORDER BY id",&[&stack,&stage])
                 .await.map_err(db)?.into_iter().map(|r|r.try_get::<_,Json<Row>>(0).map(|j|j.0).map_err(db)).collect()
         })
-    }
-
-    fn put<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        row: &'a Row,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let session = self.session(token, stack, stage)?;
-            if let Some(reason) = spelter_core::invalid_id(row.id()) {
-                return Err(Error::invalid(reason));
-            }
-            session
-                .lock()
-                .await
-                .execute(WRITE, &[&stack, &stage, &row.id(), &Json(row)])
-                .await
-                .map_err(db)?;
-            Ok(())
-        })
-    }
-
-    fn remove<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let session = self.session(token, stack, stage)?;
-            if id.is_empty() {
-                return Err(Error::invalid("empty resource ID"));
-            }
-            session
-                .lock()
-                .await
-                .execute(
-                    "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id=$3",
-                    &[&stack, &stage, &id],
-                )
-                .await
-                .map_err(db)?;
-            Ok(())
-        })
-    }
-
-    fn replace_rows<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        rows: &'a BTreeMap<String, Row>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.install(token, stack, stage, rows, None))
-    }
-
-    fn restore<'a>(
-        &'a self,
-        token: &'a str,
-        archive: &'a StateArchive,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.install(
-            token,
-            &archive.stack,
-            &archive.stage,
-            &archive.rows,
-            Some(archive),
-        ))
     }
 
     fn outputs<'a>(
@@ -320,34 +202,6 @@ impl StateStore for PostgresState {
         })
     }
 
-    fn put_outputs<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        outputs: Option<&'a Sealed>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let session = self.session(token, stack, stage)?;
-            let client = session.lock().await;
-            if let Some(outputs) = outputs {
-                client
-                    .execute(WRITE, &[&stack, &stage, &"", &Json(outputs)])
-                    .await
-                    .map_err(db)?;
-            } else {
-                client
-                    .execute(
-                        "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id=''",
-                        &[&stack, &stage],
-                    )
-                    .await
-                    .map_err(db)?;
-            }
-            Ok(())
-        })
-    }
-
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
             Ok(self
@@ -361,6 +215,89 @@ impl StateStore for PostgresState {
                 .into_iter()
                 .map(|r| r.get(0))
                 .collect())
+        })
+    }
+}
+
+impl spelter_core::StateWriter for Guard {
+    fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
+        Ok(Box::pin(async move {
+            let (stack, stage) = (&self.stack, &self.stage);
+            self.session
+                .lock()
+                .await
+                .execute(
+                    "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2",
+                    &[stack, stage],
+                )
+                .await
+                .map_err(db)?;
+            Ok(())
+        }))
+    }
+
+    fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let (stack, stage) = (&self.stack, &self.stage);
+            if let Some(reason) = spelter_core::invalid_id(row.id()) {
+                return Err(Error::invalid(reason));
+            }
+            self.session
+                .lock()
+                .await
+                .execute(WRITE, &[stack, stage, &row.id(), &Json(row)])
+                .await
+                .map_err(db)?;
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let (stack, stage) = (&self.stack, &self.stage);
+            if id.is_empty() {
+                return Err(Error::invalid("empty resource ID"));
+            }
+            self.session
+                .lock()
+                .await
+                .execute(
+                    "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id=$3",
+                    &[stack, stage, &id],
+                )
+                .await
+                .map_err(db)?;
+            Ok(())
+        })
+    }
+
+    fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.install(rows, None))
+    }
+
+    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.install(&archive.rows, Some(archive)))
+    }
+
+    fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let (stack, stage) = (&self.stack, &self.stage);
+            let client = self.session.lock().await;
+            if let Some(outputs) = outputs {
+                client
+                    .execute(WRITE, &[stack, stage, &"", &Json(outputs)])
+                    .await
+                    .map_err(db)?;
+            } else {
+                client
+                    .execute(
+                        "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id=''",
+                        &[stack, stage],
+                    )
+                    .await
+                    .map_err(db)?;
+            }
+            Ok(())
         })
     }
 }

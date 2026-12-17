@@ -60,6 +60,6 @@ pub use selection::Selection;
 pub use spelter_core::{
     Apply, Delete, Difference, Effect, Generation, Identity, LocalState, Lock, MemoryState,
     NameOptions, Observe, Observed, Opaque, Partial, PlanRequest, Planned, Prior, Program,
-    Provider, Retired, Row, Seal, Sealed, StateStore, Status, Step, Transition, Veil,
+    Provider, Retired, Row, Seal, Sealed, StateStore, StateWriter, Status, Step, Transition, Veil,
     physical_name, step,
 };

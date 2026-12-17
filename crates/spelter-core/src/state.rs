@@ -775,55 +775,16 @@ pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
     Ok(Some(row))
 }
 
-/// Held while a deploy runs. Dropping it lets the next one start.
-pub struct Lock {
-    token: String,
-    _held: Box<dyn Send>,
-    release: Option<BoxFuture<'static, Result<()>>>,
-}
+/// One acquisition. Its store-specific guard owns the stage and fence,
+/// and dropping it releases ownership.
+pub type Lock = Box<dyn StateWriter>;
 
-impl Lock {
-    /// Unique within the process for stores whose locks cannot outlive it.
-    pub fn local_token() -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        NEXT.fetch_add(1, Ordering::Relaxed).to_string()
-    }
-
-    /// Pass this acquisition's token to every write, including deferred ones.
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-
-    /// A lock that is released when `held` is dropped.
-    pub fn new(token: String, held: impl Send + 'static) -> Self {
-        Lock {
-            token,
-            _held: Box::new(held),
-            release: None,
-        }
-    }
-
-    /// Remote guards can require a network round trip to release ownership.
-    /// Keep a drop guard in the future as a fallback on cancellation.
-    pub fn remote(
-        token: String,
-        release: impl Future<Output = Result<()>> + Send + 'static,
-    ) -> Self {
-        Lock {
-            token,
-            _held: Box::new(()),
-            release: Some(Box::pin(release)),
-        }
-    }
-
-    /// Finish releasing the stage on both success and failure, while the
-    /// command still has a running executor to drive the remote request.
-    pub async fn run<T>(mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        let result = work.await;
-        if let Some(release) = self.release.take()
-            && let Err(error) = release.await
-        {
+impl dyn StateWriter {
+    /// Finish releasing the stage on success or failure, while the command
+    /// still has a running executor to drive any remote request.
+    pub async fn run<T>(self: Box<Self>, work: impl AsyncFnOnce(&Self) -> Result<T>) -> Result<T> {
+        let result = work(&*self).await;
+        if let Err(error) = self.release().await {
             return Err(match result {
                 Ok(_) => error.context("operation completed but unlocking the stage failed"),
                 Err(original) => original.context(format!("stage unlock also failed: {error}")),
@@ -831,6 +792,12 @@ impl Lock {
         }
         result
     }
+}
+
+fn local_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
 /// A portable copy of a single stage. Only restore trusted snapshots, as
@@ -889,8 +856,15 @@ impl StateArchive {
 
 /// A place to keep state. Implement it to store state somewhere shared, so
 /// a team and its CI deploy from the same record.
-/// A write must verify the caller's lock token atomically with the mutation.
-/// A superseded writer gets a conflict even when the new holder uses this store.
+///
+/// Return a private [`StateWriter`] from [`lock`](Self::lock). Bind it to this
+/// store, stack and stage for its entire life. A remote lock request sends
+/// the stack and stage and receives an opaque fence. Each write sends those
+/// three values, the operation and its payload (row, ID, outputs, row map,
+/// archive or nothing for clear). Release sends the same three values.
+/// The server must check ownership atomically with each mutation, including
+/// release, and reject superseded writers even after another acquisition.
+/// A dedicated locked database session can itself serve as the fence.
 pub trait StateStore: Send + Sync + 'static {
     /// Public address of the exact state store for a saved deployment.
     /// Never include credentials. Ordinary in-process deployments need no address.
@@ -898,31 +872,6 @@ pub trait StateStore: Send + Sync + 'static {
         Err(Error::invalid(
             "this state store does not support saved plans",
         ))
-    }
-
-    /// Prepare a stage removal under the source lock. Reject unsupported
-    /// transfers now. Only remove the rows and outputs when the caller
-    /// awaits the future after verifying the destination.
-    fn prepare_clear<'a>(
-        &'a self,
-        _token: &'a str,
-        _stack: &'a str,
-        _stage: &'a str,
-    ) -> Result<BoxFuture<'a, Result<()>>> {
-        Err(Error::invalid("this store cannot clear a migrated stage"))
-    }
-
-    /// Atomically install an archive in an empty stage under its lock.
-    fn restore<'a>(
-        &'a self,
-        _token: &'a str,
-        _archive: &'a StateArchive,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async {
-            Err(Error::invalid(
-                "this state store does not support importing an archive",
-            ))
-        })
     }
 
     /// Take the stage for one deploy. Fails at once if another deploy holds
@@ -947,40 +896,6 @@ pub trait StateStore: Send + Sync + 'static {
     /// Every row of a stage.
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>>;
 
-    /// Atomically replace a stage's rows under its lock. Renames can move
-    /// several identities and their dependencies in one operation.
-    fn replace_rows<'a>(
-        &'a self,
-        _token: &'a str,
-        _stack: &'a str,
-        _stage: &'a str,
-        _rows: &'a BTreeMap<String, Row>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async {
-            Err(Error::invalid(
-                "this state store does not support atomic resource renames",
-            ))
-        })
-    }
-
-    /// Write one row, replacing any earlier one.
-    fn put<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        row: &'a Row,
-    ) -> BoxFuture<'a, Result<()>>;
-
-    /// Remove one row. Removing a missing row succeeds.
-    fn remove<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<()>>;
-
     /// The outputs the program reported on the last deploy. Secrets are
     /// fingerprints.
     fn outputs<'a>(
@@ -989,17 +904,53 @@ pub trait StateStore: Send + Sync + 'static {
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<Sealed>>>;
 
-    /// Record the outputs, or clear them with `None`.
-    fn put_outputs<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        outputs: Option<&'a Sealed>,
-    ) -> BoxFuture<'a, Result<()>>;
-
     /// The stages of a stack that have state.
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>>;
+}
+
+/// Exclusive access to the stage acquired by [`StateStore::lock`].
+/// Never take a destination or fence from the caller. In particular,
+/// validate an archive against the held stage before installing it.
+pub trait StateWriter: Send + Sync + 'static {
+    /// Remote guards can await release. Keep a drop fallback for cancellation.
+    fn release(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Prepare a stage removal under the source lock. Reject unsupported
+    /// transfers now. Only remove the rows and outputs when the caller
+    /// awaits the future after verifying the destination.
+    fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
+        Err(Error::invalid("this store cannot clear a migrated stage"))
+    }
+
+    /// Atomically install an archive in an empty stage under its lock.
+    fn restore<'a>(&'a self, _archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this state store does not support importing an archive",
+            ))
+        })
+    }
+
+    /// Atomically replace a stage's rows under its lock. Renames can move
+    /// several identities and their dependencies in one operation.
+    fn replace_rows<'a>(&'a self, _rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this state store does not support atomic resource renames",
+            ))
+        })
+    }
+
+    /// Write one row, replacing any earlier one.
+    fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>>;
+
+    /// Remove one row. Removing a missing row succeeds.
+    fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>>;
+
+    /// Record the outputs, or clear them with `None`.
+    fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>>;
 }
 
 fn busy(stack: &str, stage: &str) -> Error {
@@ -1033,20 +984,41 @@ fn lock_file(file: std::fs::File, stack: &str, stage: &str) -> Result<StageFileL
 /// `.spelter/state/{stack}/{stage}/resources/{id}.json`.
 ///
 /// This is the default. It suits one person; a team needs a shared store.
+#[derive(Clone)]
 pub struct LocalState {
     root: PathBuf,
-    writers: Arc<Mutex<BTreeMap<StageKey, String>>>,
+    writers: Arc<Mutex<LocalOwners>>,
 }
 
+type LocalOwners = BTreeMap<StageKey, (String, StageFileLock)>;
+
 struct LocalGuard {
-    writers: Arc<Mutex<BTreeMap<StageKey, String>>>,
+    store: LocalState,
     key: StageKey,
-    _file: StageFileLock,
+    token: String,
+}
+
+impl LocalGuard {
+    fn check(&self) -> Result<std::sync::MutexGuard<'_, LocalOwners>> {
+        let owners = self.store.writers.lock().unwrap();
+        if owners
+            .get(&self.key)
+            .is_none_or(|(owner, _)| owner != &self.token)
+        {
+            return Err(Error::conflict(format!(
+                "lost lock for {}/{}",
+                self.key.0, self.key.1
+            )));
+        }
+        Ok(owners)
+    }
 }
 
 impl Drop for LocalGuard {
     fn drop(&mut self) {
-        self.writers.lock().unwrap().remove(&self.key);
+        if let Ok(mut owners) = self.check() {
+            owners.remove(&self.key);
+        }
     }
 }
 
@@ -1099,17 +1071,6 @@ impl LocalState {
         Ok(read_directory(&directory.join("resources"))?
             .iter()
             .any(|path| path.extension().is_some_and(|ext| ext == "json")))
-    }
-
-    fn writer(
-        &self,
-        token: &str,
-        stack: &str,
-        stage: &str,
-    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<StageKey, String>>> {
-        let writers = self.writers.lock().unwrap();
-        check_owner(&writers, token, stack, stage)?;
-        Ok(writers)
     }
 
     fn write_outputs(&self, stack: &str, stage: &str, outputs: Option<&Sealed>) -> Result<()> {
@@ -1294,50 +1255,6 @@ impl StateStore for LocalState {
         ))
     }
 
-    fn prepare_clear<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-    ) -> Result<BoxFuture<'a, Result<()>>> {
-        Ok(Box::pin(async move {
-            let _writer = self.writer(token, stack, stage)?;
-            self.write_archive(&StateArchive::empty(stack, stage))
-        }))
-    }
-
-    fn restore<'a>(
-        &'a self,
-        token: &'a str,
-        archive: &'a StateArchive,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let (stack, stage) = (&archive.stack, &archive.stage);
-            let _writer = self.writer(token, stack, stage)?;
-            archive.check(stack, stage)?;
-            if self.has_state(stack, stage)? {
-                return Err(Error::conflict("the destination stage already has state"));
-            }
-            self.write_archive(archive)
-        })
-    }
-
-    fn replace_rows<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        rows: &'a BTreeMap<String, Row>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let _writer = self.writer(token, stack, stage)?;
-            StateArchive::check_rows(rows)?;
-            let path = self.stage_directory(stack, stage).join("migration.json");
-            write_atomically(&path, &serde_json::to_vec(rows)?)?;
-            self.install(stack, stage, rows)
-        })
-    }
-
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
             let directory = self.stage_directory(stack, stage);
@@ -1360,20 +1277,17 @@ impl StateStore for LocalState {
                 self.install(stack, stage, &rows)?;
             }
             self.migrate_filenames(stack, stage)?;
-            let token = Lock::local_token();
+            let token = local_token();
             let key = key(stack, stage);
             self.writers
                 .lock()
                 .unwrap()
-                .insert(key.clone(), token.clone());
-            Ok(Lock::new(
+                .insert(key.clone(), (token.clone(), held));
+            Ok(Box::new(LocalGuard {
+                store: self.clone(),
+                key,
                 token,
-                LocalGuard {
-                    writers: self.writers.clone(),
-                    key,
-                    _file: held,
-                },
-            ))
+            }) as Lock)
         })
     }
 
@@ -1400,35 +1314,6 @@ impl StateStore for LocalState {
         })
     }
 
-    fn put<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        row: &'a Row,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let _writer = self.writer(token, stack, stage)?;
-            let path = self.row_path(stack, stage, &row.id);
-            let contents = serde_json::to_vec_pretty(row)?;
-            write_atomically(&path, &contents)
-                .with_context(|| format!("writing state file {}", path.display()))
-        })
-    }
-
-    fn remove<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let _writer = self.writer(token, stack, stage)?;
-            remove_if_present(&self.row_path(stack, stage, id))
-        })
-    }
-
     fn outputs<'a>(
         &'a self,
         stack: &'a str,
@@ -1447,19 +1332,6 @@ impl StateStore for LocalState {
         })
     }
 
-    fn put_outputs<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        outputs: Option<&'a Sealed>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let _writer = self.writer(token, stack, stage)?;
-            self.write_outputs(stack, stage, outputs)
-        })
-    }
-
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
             let mut stages = Vec::new();
@@ -1472,6 +1344,69 @@ impl StateStore for LocalState {
                 }
             }
             Ok(stages)
+        })
+    }
+}
+
+impl StateWriter for LocalGuard {
+    fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
+        Ok(Box::pin(async move {
+            let _writer = self.check()?;
+            let (stack, stage) = &self.key;
+            self.store.write_archive(&StateArchive::empty(stack, stage))
+        }))
+    }
+
+    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.check()?;
+            let (stack, stage) = &self.key;
+            archive.check(stack, stage)?;
+            if self.store.has_state(stack, stage)? {
+                return Err(Error::conflict("the destination stage already has state"));
+            }
+            self.store.write_archive(archive)
+        })
+    }
+
+    fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.check()?;
+            let (stack, stage) = &self.key;
+            StateArchive::check_rows(rows)?;
+            let path = self
+                .store
+                .stage_directory(stack, stage)
+                .join("migration.json");
+            write_atomically(&path, &serde_json::to_vec(rows)?)?;
+            self.store.install(stack, stage, rows)
+        })
+    }
+
+    fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.check()?;
+            let (stack, stage) = &self.key;
+            let path = self.store.row_path(stack, stage, &row.id);
+            let contents = serde_json::to_vec_pretty(row)?;
+            write_atomically(&path, &contents)
+                .with_context(|| format!("writing state file {}", path.display()))
+        })
+    }
+
+    fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.check()?;
+            let (stack, stage) = &self.key;
+            remove_if_present(&self.store.row_path(stack, stage, id))
+        })
+    }
+
+    fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.check()?;
+            let (stack, stage) = &self.key;
+            self.store.write_outputs(stack, stage, outputs)
         })
     }
 }
@@ -1518,16 +1453,13 @@ impl MemoryState {
 
 struct MemoryLock {
     token: String,
-    memory: Arc<Mutex<Memory>>,
+    store: MemoryState,
     key: StageKey,
 }
 
 impl Drop for MemoryLock {
     fn drop(&mut self) {
-        let mut memory = self
-            .memory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut memory = self.store.memory();
         if memory.locked.get(&self.key) == Some(&self.token) {
             memory.locked.remove(&self.key);
         }
@@ -1585,58 +1517,6 @@ impl StateStore for MemoryState {
             .clone())
     }
 
-    fn prepare_clear<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-    ) -> Result<BoxFuture<'a, Result<()>>> {
-        Ok(Box::pin(async move {
-            let mut store = self.writer(token, stack, stage)?;
-            let key = key(stack, stage);
-            store.rows.remove(&key);
-            store.outputs.remove(&key);
-            Ok(())
-        }))
-    }
-
-    fn restore<'a>(
-        &'a self,
-        token: &'a str,
-        archive: &'a StateArchive,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut store = self.writer(token, &archive.stack, &archive.stage)?;
-            archive.check(&archive.stack, &archive.stage)?;
-            let key = key(&archive.stack, &archive.stage);
-            if store.outputs.contains_key(&key)
-                || store.rows.get(&key).is_some_and(|rows| !rows.is_empty())
-            {
-                return Err(Error::conflict("the destination stage already has state"));
-            }
-            store.rows.insert(key.clone(), archive.rows.clone());
-            if let Some(outputs) = &archive.outputs {
-                store.outputs.insert(key, outputs.clone());
-            }
-            Ok(())
-        })
-    }
-
-    fn replace_rows<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        rows: &'a BTreeMap<String, Row>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut store = self.writer(token, stack, stage)?;
-            StateArchive::check_rows(rows)?;
-            store.rows.insert(key(stack, stage), rows.clone());
-            Ok(())
-        })
-    }
-
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
             let key = key(stack, stage);
@@ -1644,16 +1524,13 @@ impl StateStore for MemoryState {
             if memory.locked.contains_key(&key) {
                 return Err(busy(stack, stage));
             }
-            let token = Lock::local_token();
+            let token = local_token();
             memory.locked.insert(key.clone(), token.clone());
-            Ok(Lock::new(
-                token.clone(),
-                MemoryLock {
-                    token,
-                    memory: self.memory.clone(),
-                    key,
-                },
-            ))
+            Ok(Box::new(MemoryLock {
+                token,
+                store: self.clone(),
+                key,
+            }) as Lock)
         })
     }
 
@@ -1668,69 +1545,12 @@ impl StateStore for MemoryState {
         })
     }
 
-    fn put<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        row: &'a Row,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.writer(token, stack, stage)?
-                .rows
-                .entry(key(stack, stage))
-                .or_default()
-                .insert(row.id.clone(), row.clone());
-            Ok(())
-        })
-    }
-
-    fn remove<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            if let Some(rows) = self
-                .writer(token, stack, stage)?
-                .rows
-                .get_mut(&key(stack, stage))
-            {
-                rows.remove(id);
-            }
-            Ok(())
-        })
-    }
-
     fn outputs<'a>(
         &'a self,
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<Sealed>>> {
         Box::pin(async move { Ok(self.memory().outputs.get(&key(stack, stage)).cloned()) })
-    }
-
-    fn put_outputs<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        outputs: Option<&'a Sealed>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut memory = self.writer(token, stack, stage)?;
-            match outputs {
-                Some(outputs) => {
-                    memory.outputs.insert(key(stack, stage), outputs.clone());
-                }
-                None => {
-                    memory.outputs.remove(&key(stack, stage));
-                }
-            }
-            Ok(())
-        })
     }
 
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
@@ -1750,34 +1570,87 @@ impl StateStore for MemoryState {
     }
 }
 
+impl MemoryLock {
+    fn check(&self) -> Result<std::sync::MutexGuard<'_, Memory>> {
+        self.store.writer(&self.token, &self.key.0, &self.key.1)
+    }
+}
+
+impl StateWriter for MemoryLock {
+    fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
+        Ok(Box::pin(async move {
+            let mut store = self.check()?;
+            let key = self.key.clone();
+            store.rows.remove(&key);
+            store.outputs.remove(&key);
+            Ok(())
+        }))
+    }
+
+    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut store = self.check()?;
+            archive.check(&self.key.0, &self.key.1)?;
+            let key = self.key.clone();
+            if store.outputs.contains_key(&key)
+                || store.rows.get(&key).is_some_and(|rows| !rows.is_empty())
+            {
+                return Err(Error::conflict("the destination stage already has state"));
+            }
+            store.rows.insert(key.clone(), archive.rows.clone());
+            if let Some(outputs) = &archive.outputs {
+                store.outputs.insert(key, outputs.clone());
+            }
+            Ok(())
+        })
+    }
+
+    fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut store = self.check()?;
+            StateArchive::check_rows(rows)?;
+            store.rows.insert(self.key.clone(), rows.clone());
+            Ok(())
+        })
+    }
+
+    fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.check()?
+                .rows
+                .entry(self.key.clone())
+                .or_default()
+                .insert(row.id.clone(), row.clone());
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if let Some(rows) = self.check()?.rows.get_mut(&self.key) {
+                rows.remove(id);
+            }
+            Ok(())
+        })
+    }
+
+    fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut memory = self.check()?;
+            match outputs {
+                Some(outputs) => {
+                    memory.outputs.insert(self.key.clone(), outputs.clone());
+                }
+                None => {
+                    memory.outputs.remove(&self.key);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 impl<S: StateStore + ?Sized> StateStore for Arc<S> {
-    fn prepare_clear<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-    ) -> Result<BoxFuture<'a, Result<()>>> {
-        (**self).prepare_clear(token, stack, stage)
-    }
-
-    fn restore<'a>(
-        &'a self,
-        token: &'a str,
-        archive: &'a StateArchive,
-    ) -> BoxFuture<'a, Result<()>> {
-        (**self).restore(token, archive)
-    }
-
-    fn replace_rows<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        rows: &'a BTreeMap<String, Row>,
-    ) -> BoxFuture<'a, Result<()>> {
-        (**self).replace_rows(token, stack, stage, rows)
-    }
-
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         (**self).lock(stack, stage)
     }
@@ -1795,42 +1668,12 @@ impl<S: StateStore + ?Sized> StateStore for Arc<S> {
         (**self).list(stack, stage)
     }
 
-    fn put<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        row: &'a Row,
-    ) -> BoxFuture<'a, Result<()>> {
-        (**self).put(token, stack, stage, row)
-    }
-
-    fn remove<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
-        (**self).remove(token, stack, stage, id)
-    }
-
     fn outputs<'a>(
         &'a self,
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<Sealed>>> {
         (**self).outputs(stack, stage)
-    }
-
-    fn put_outputs<'a>(
-        &'a self,
-        token: &'a str,
-        stack: &'a str,
-        stage: &'a str,
-        outputs: Option<&'a Sealed>,
-    ) -> BoxFuture<'a, Result<()>> {
-        (**self).put_outputs(token, stack, stage, outputs)
     }
 
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
@@ -2054,26 +1897,20 @@ mod tests {
         block_on(async {
             let store = MemoryState::new();
             let a = store.lock("app", "prod").await.unwrap();
-            let clear = store.prepare_clear(a.token(), "app", "prod").unwrap();
-            store.unlock("app", "prod", a.token()).await.unwrap();
+            let owner = store.memory().locked[&key("app", "prod")].clone();
+            let clear = a.prepare_clear().unwrap();
+            store.unlock("app", "prod", &owner).await.unwrap();
             let b = store.lock("app", "prod").await.unwrap();
             let live = step(Some(&created()), confirm()).unwrap().unwrap();
-            store.put(b.token(), "app", "prod", &live).await.unwrap();
+            b.put(&live).await.unwrap();
             let output = Tree::from(json!(42));
-            store
-                .put_outputs(b.token(), "app", "prod", Some(&output))
-                .await
-                .unwrap();
+            b.put_outputs(Some(&output)).await.unwrap();
             for result in [
-                store.put(a.token(), "app", "prod", &created()).await,
-                store.remove(a.token(), "app", "prod", "Main").await,
-                store
-                    .replace_rows(a.token(), "app", "prod", &BTreeMap::new())
-                    .await,
-                store.put_outputs(a.token(), "app", "prod", None).await,
-                store
-                    .restore(a.token(), &StateArchive::empty("app", "prod"))
-                    .await,
+                a.put(&created()).await,
+                a.remove("Main").await,
+                a.replace_rows(&BTreeMap::new()).await,
+                a.put_outputs(None).await,
+                a.restore(&StateArchive::empty("app", "prod")).await,
                 clear.await,
             ] {
                 assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Conflict);
@@ -2090,10 +1927,9 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("spelter-lock-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
-        let stores: [Box<dyn StateStore>; 2] = [
-            Box::new(MemoryState::new()),
-            Box::new(LocalState::new(&directory)),
-        ];
+        let local = LocalState::new(&directory);
+        let memory = MemoryState::new();
+        let stores: [&dyn StateStore; 2] = [&memory, &local];
         for store in stores {
             block_on(async {
                 let held = store.lock("app", "prod").await.unwrap();
@@ -2105,15 +1941,12 @@ mod tests {
                 assert_eq!(error.kind(), crate::ErrorKind::Conflict);
                 // Another stage is free.
                 store.lock("app", "dev").await.unwrap();
-                let stale = held.token().to_owned();
-                drop(held);
+                // Simulate losing the underlying lock with the writer still alive.
+                memory.memory().locked.remove(&key("app", "prod"));
+                local.writers.lock().unwrap().remove(&key("app", "prod"));
                 let _next = store.lock("app", "prod").await.unwrap();
                 assert_eq!(
-                    store
-                        .put(&stale, "app", "prod", &created())
-                        .await
-                        .unwrap_err()
-                        .kind(),
+                    held.put(&created()).await.unwrap_err().kind(),
                     crate::ErrorKind::Conflict
                 );
                 assert!(store.list("app", "prod").await.unwrap().is_empty());

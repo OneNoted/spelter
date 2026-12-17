@@ -469,12 +469,17 @@ impl Provider for Sim {
     }
 }
 
-struct StageLock(Sim, String);
+struct StageLock {
+    sim: Sim,
+    token: String,
+    stack: String,
+    stage: String,
+}
 
 impl Drop for StageLock {
     fn drop(&mut self) {
-        let mut world = self.0.world();
-        if world.owner.as_ref() == Some(&self.1) {
+        let mut world = self.sim.world();
+        if world.owner.as_ref() == Some(&self.token) {
             world.owner = None;
         }
     }
@@ -485,16 +490,25 @@ impl StateStore for Sim {
         Ok("simulation".into())
     }
 
-    fn lock<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Lock>> {
+    fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
             let mut world = self.world();
             world.alive()?;
             if world.owner.is_some() {
                 return Err(Error::conflict("stage busy"));
             }
-            let token = Lock::local_token();
+            if (stack, stage) != ("sim", "sim") {
+                return Err(Error::invalid("unknown simulation stage"));
+            }
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let token = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
             world.owner = Some(token.clone());
-            Ok(Lock::new(token.clone(), StageLock(self.clone(), token)))
+            Ok(Box::new(StageLock {
+                sim: self.clone(),
+                token,
+                stack: stack.into(),
+                stage: stage.into(),
+            }) as Lock)
         })
     }
 
@@ -506,52 +520,6 @@ impl StateStore for Sim {
         })
     }
 
-    fn replace_rows<'a>(
-        &'a self,
-        token: &'a str,
-        _: &'a str,
-        _: &'a str,
-        rows: &'a BTreeMap<String, Row>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut world = self.world();
-            world.write(token)?;
-            spelter_core::StateArchive::check_rows(rows)?;
-            world.durable.rows.clone_from(rows);
-            Ok(())
-        })
-    }
-
-    fn put<'a>(
-        &'a self,
-        token: &'a str,
-        _: &'a str,
-        _: &'a str,
-        row: &'a Row,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut world = self.world();
-            world.write(token)?;
-            world.durable.rows.insert(row.id().to_owned(), row.clone());
-            Ok(())
-        })
-    }
-
-    fn remove<'a>(
-        &'a self,
-        token: &'a str,
-        _: &'a str,
-        _: &'a str,
-        id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let mut world = self.world();
-            world.write(token)?;
-            world.durable.rows.remove(id);
-            Ok(())
-        })
-    }
-
     fn outputs<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Option<Sealed>>> {
         Box::pin(async move {
             let world = self.world();
@@ -560,23 +528,71 @@ impl StateStore for Sim {
         })
     }
 
-    fn put_outputs<'a>(
-        &'a self,
-        token: &'a str,
-        _: &'a str,
-        _: &'a str,
-        outputs: Option<&'a Sealed>,
-    ) -> BoxFuture<'a, Result<()>> {
+    fn stages<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
+        Box::pin(async move { Ok(vec!["sim".to_string()]) })
+    }
+}
+
+impl spelter_core::StateWriter for StageLock {
+    fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
+        Ok(Box::pin(async move {
+            let mut world = self.sim.world();
+            world.write(&self.token)?;
+            world.durable.rows.clear();
+            world.durable.outputs = None;
+            Ok(())
+        }))
+    }
+
+    fn restore<'a>(&'a self, archive: &'a spelter_core::StateArchive) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut world = self.world();
-            world.write(token)?;
-            world.durable.outputs = outputs.cloned();
+            let mut world = self.sim.world();
+            world.write(&self.token)?;
+            archive.check(&self.stack, &self.stage)?;
+            if !world.durable.rows.is_empty() || world.durable.outputs.is_some() {
+                return Err(Error::conflict("the destination stage already has state"));
+            }
+            world.durable.rows.clone_from(&archive.rows);
+            world.durable.outputs.clone_from(&archive.outputs);
             Ok(())
         })
     }
 
-    fn stages<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
-        Box::pin(async move { Ok(vec!["sim".to_string()]) })
+    fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut world = self.sim.world();
+            world.write(&self.token)?;
+            spelter_core::StateArchive::check_rows(rows)?;
+            world.durable.rows.clone_from(rows);
+            Ok(())
+        })
+    }
+
+    fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut world = self.sim.world();
+            world.write(&self.token)?;
+            world.durable.rows.insert(row.id().to_owned(), row.clone());
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut world = self.sim.world();
+            world.write(&self.token)?;
+            world.durable.rows.remove(id);
+            Ok(())
+        })
+    }
+
+    fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut world = self.sim.world();
+            world.write(&self.token)?;
+            world.durable.outputs = outputs.cloned();
+            Ok(())
+        })
     }
 }
 

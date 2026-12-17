@@ -204,11 +204,16 @@ impl Engine<'_> {
     /// stack outputs. Interrupted rows must be recovered by a deploy.
     pub async fn repair(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let lock = self.state.lock(stack, stage).await?;
-        let token = lock.token().to_owned();
-        lock.run(self.repair_locked(&token, stack, stage)).await
+        lock.run(async |writer| self.repair_locked(writer, stack, stage).await)
+            .await
     }
 
-    async fn repair_locked(&self, token: &str, stack: &str, stage: &str) -> Result<DriftReport> {
+    async fn repair_locked(
+        &self,
+        writer: &dyn spelter_core::StateWriter,
+        stack: &str,
+        stage: &str,
+    ) -> Result<DriftReport> {
         let rows = self.rows(stack, stage).await?;
         let mut report = self.inspect_rows(stack, stage, &rows).await?;
         // An interrupted repair may have changed a dependency without
@@ -371,7 +376,7 @@ impl Engine<'_> {
             },
         };
         let deployment = self
-            .execute(token, plan, &crate::ApprovePlanned, None)
+            .execute(writer, plan, &crate::ApprovePlanned, None)
             .await?;
         for (id, action) in deployment.changes {
             if action != Action::Noop {

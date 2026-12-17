@@ -175,12 +175,10 @@ async fn a_copied_state_restores_generated_secrets_and_authenticates_the_record(
     let row = confirm(Some(encrypted));
     let state = LocalState::new(&copy);
     state
-        .put(
-            state.lock("vault", "unit").await.unwrap().token(),
-            "vault",
-            "unit",
-            &row,
-        )
+        .lock("vault", "unit")
+        .await
+        .unwrap()
+        .put(&row)
         .await
         .unwrap();
     assert!(
@@ -194,12 +192,10 @@ async fn a_copied_state_restores_generated_secrets_and_authenticates_the_record(
     let row = confirm(None);
     let state = LocalState::new(&copy);
     state
-        .put(
-            state.lock("vault", "unit").await.unwrap().token(),
-            "vault",
-            "unit",
-            &row,
-        )
+        .lock("vault", "unit")
+        .await
+        .unwrap()
+        .put(&row)
         .await
         .unwrap();
     assert!(

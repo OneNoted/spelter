@@ -492,12 +492,13 @@ impl App {
         let stage = self.stage(options)?;
         let state = &self.deploy.state;
         let lock = state.lock(&self.name, &stage).await?;
-        lock.run(self.snapshot(state.as_ref(), &stage)).await
+        lock.run(async |_| self.snapshot(state.as_ref(), &stage).await)
+            .await
     }
 
     async fn install(
         &self,
-        token: &str,
+        writer: &dyn spelter_core::StateWriter,
         store: &dyn StateStore,
         archive: &crate::StateArchive,
     ) -> Result<()> {
@@ -509,7 +510,7 @@ impl App {
         if !current.is_empty() {
             return Err(Error::conflict("the destination stage already has state"));
         }
-        store.restore(token, archive).await?;
+        writer.restore(archive).await?;
         if &self.snapshot(store, &archive.stage).await? != archive {
             return Err(Error::conflict(
                 "the restored stage does not match the source",
@@ -528,8 +529,7 @@ impl App {
         archive.check(&self.name, &stage)?;
         let state = &self.deploy.state;
         let lock = state.lock(&self.name, &stage).await?;
-        let token = lock.token().to_owned();
-        lock.run(self.install(&token, state.as_ref(), archive))
+        lock.run(async |writer| self.install(writer, state.as_ref(), archive).await)
             .await
     }
 
@@ -544,34 +544,19 @@ impl App {
         let stage = self.stage(options)?;
         let source = self.deploy.state.as_ref();
         let held = source.lock(&self.name, &stage).await?;
-        let token = held.token().to_owned();
-        held.run(async {
+        held.run(async |source_writer| {
             let target = destination.lock(&self.name, &stage).await?;
-            let dest_token = target.token().to_owned();
-            target
-                .run(self.transfer_locked(&stage, source, destination, &token, &dest_token))
-                .await
-        })
-        .await
-    }
-
-    async fn transfer_locked(
-        &self,
-        stage: &str,
-        source: &dyn StateStore,
-        destination: &dyn StateStore,
-        token: &str,
-        dest_token: &str,
-    ) -> Result<()> {
-        let archive = self.snapshot(source, stage).await?;
-        if archive.is_empty() {
-            return Ok(());
-        }
-        archive.check(&self.name, stage)?;
-        let clear = source.prepare_clear(token, &self.name, stage)?;
-        self.install(dest_token, destination, &archive).await?;
-        clear.await
-            .context("the destination was verified but the source could not be cleared. Retry the migration before deploying")
+            target.run(async |destination_writer| {
+                let archive = self.snapshot(source, &stage).await?;
+                if archive.is_empty() {
+                    return Ok(());
+                }
+                archive.check(&self.name, &stage)?;
+                let clear = source_writer.prepare_clear()?;
+                self.install(destination_writer, destination, &archive).await?;
+                clear.await.context("the destination was verified but the source could not be cleared. Retry the migration before deploying")
+            }).await
+        }).await
     }
 
     /// Forget a resource without touching its cloud object or stack outputs.
@@ -583,11 +568,16 @@ impl App {
         let stage = self.stage(options)?;
         let state = &self.deploy.state;
         let lock = state.lock(&self.name, &stage).await?;
-        let token = lock.token().to_owned();
-        lock.run(self.forget_locked(&token, &stage, id)).await
+        lock.run(async |writer| self.forget_locked(writer, &stage, id).await)
+            .await
     }
 
-    async fn forget_locked(&self, token: &str, stage: &str, id: &str) -> Result<()> {
+    async fn forget_locked(
+        &self,
+        writer: &dyn spelter_core::StateWriter,
+        stage: &str,
+        id: &str,
+    ) -> Result<()> {
         let state = &self.deploy.state;
         let rows = state.list(&self.name, stage).await?;
         let Some(row) = rows.iter().find(|row| row.id() == id) else {
@@ -611,7 +601,7 @@ impl App {
                 )));
             }
         }
-        state.remove(token, &self.name, stage, id).await
+        writer.remove(id).await
     }
 
     /// The state rows of a stage. Filters match recorded IDs directly,

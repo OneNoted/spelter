@@ -32,7 +32,7 @@ struct CyclePlan<'a> {
 /// The rows of a stage while a deploy works on them.
 struct Rows<'a> {
     repair: Option<&'a BTreeMap<String, Row>>,
-    token: &'a str,
+    writer: &'a dyn spelter_core::StateWriter,
     guard: Option<&'a approval::Guard<'a>>,
     engine: &'a Engine<'a>,
     stack: &'a str,
@@ -144,15 +144,13 @@ impl Rows<'_> {
         }
         match &next {
             Some(row) => self
-                .engine
-                .state
-                .put(self.token, self.stack, self.stage, row)
+                .writer
+                .put(row)
                 .await
                 .with_context(|| format!("saving the state of {id}"))?,
             None => self
-                .engine
-                .state
-                .remove(self.token, self.stack, self.stage, id)
+                .writer
+                .remove(id)
                 .await
                 .with_context(|| format!("removing {id} from state"))?,
         }
@@ -349,9 +347,7 @@ impl Engine<'_> {
             }
         }
         if changed {
-            self.state
-                .replace_rows(rows.token, rows.stack, rows.stage, &snapshot)
-                .await?;
+            rows.writer.replace_rows(&snapshot).await?;
             rows.rows.replace(snapshot);
         }
         Ok(resolved)
@@ -359,7 +355,7 @@ impl Engine<'_> {
 
     pub(crate) async fn execute(
         &self,
-        token: &str,
+        writer: &dyn spelter_core::StateWriter,
         plan: Plan,
         approver: &dyn Approver,
         guard: Option<&approval::Guard<'_>>,
@@ -441,13 +437,11 @@ impl Engine<'_> {
                     guard.checkpoint(row)?;
                 }
             }
-            self.state
-                .replace_rows(token, &stack, &stage, &initial)
-                .await?;
+            writer.replace_rows(&initial).await?;
         }
         let rows = Rows {
             repair: repair.as_ref(),
-            token,
+            writer,
             guard,
             engine: self,
             stack: &stack,
@@ -668,11 +662,8 @@ impl Engine<'_> {
         // everything else in state; the caller still gets the value.
         if selection.is_none() && !work.repair {
             let recorded: Option<Sealed> = settled(&seal(&known(&outputs), None, self.runtime)?);
-            self.state
+            writer
                 .put_outputs(
-                    token,
-                    &stack,
-                    &stage,
                     recorded
                         .as_ref()
                         .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty()),
