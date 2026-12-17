@@ -850,7 +850,8 @@ impl LocalState {
                     row.id
                 )));
             }
-            std::fs::rename(path, next)?;
+            std::fs::rename(path, &next)?;
+            sync_parent(&next)?;
         }
         Ok(())
     }
@@ -869,19 +870,50 @@ fn row_filename(id: &str) -> String {
     format!("~{digest}.json")
 }
 
-fn write_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+// A synced file is insufficient if a crash can still lose its directory
+// entry. Rust exposes directory fsync on Unix.
+fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        let directory = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(directory)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn ensure_directory(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() || path.try_exists()? {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        ensure_directory(parent)?;
+    }
+    std::fs::create_dir_all(path)?;
+    sync_parent(path)
+}
+
+fn write_atomically(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        ensure_directory(parent)?;
     }
     let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, contents)?;
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
     std::fs::rename(&temporary, path)?;
-    Ok(())
+    sync_parent(path)
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => sync_parent(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
@@ -958,7 +990,7 @@ impl StateStore for LocalState {
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
             let directory = self.stage_directory(stack, stage);
-            std::fs::create_dir_all(&directory)?;
+            ensure_directory(&directory)?;
             let path = directory.join("lock");
             let file = std::fs::OpenOptions::new()
                 .create(true)
@@ -966,6 +998,9 @@ impl StateStore for LocalState {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("opening the lock file {}", path.display()))?;
+            // Never rename a lock file: the OS lock belongs to the open inode.
+            file.sync_all()?;
+            sync_parent(&path)?;
             let held = lock_file(file, stack, stage)?;
             if let Some(archive) = self.restoring(stack, stage)? {
                 self.finish_restore(&archive).await?;
