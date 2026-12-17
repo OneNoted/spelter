@@ -16,18 +16,17 @@ use spelter::{
 use tokio::time::{Instant, sleep};
 
 use crate::Kubernetes;
+use k8s_openapi::api::apps::v1::ReplicaSet;
 
 pub(crate) const OWNER: &str = "spelter.run/owner";
 /// The versions of the Secrets that a long-running pod template reads.
 pub(crate) const SECRETS: &str = "spelter.run/secrets";
-/// Marks the ReplicaSets of a replaced Deployment, by Deployment name,
-/// that keep serving until the replacement is available.
-const RETIRED: &str = "spelter.run/retired";
+fn deployment(manifest: &Manifest) -> bool {
+    manifest.group_version().0 == "apps" && manifest.kind() == "Deployment"
+}
 
 fn rolling_deployment(manifest: &Manifest) -> bool {
-    manifest.group_version().0 == "apps"
-        && manifest.kind() == "Deployment"
-        && manifest.as_json()["spec"]["strategy"]["type"] != "Recreate"
+    deployment(manifest) && manifest.as_json()["spec"]["strategy"]["type"] != "Recreate"
 }
 
 /// Secrets read by a pod template whose containers keep running. Kubelet
@@ -771,20 +770,22 @@ async fn finish_create(
             .managed_fields
             .as_deref()
             .unwrap_or_default();
-        let ours = |entry: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry| {
+        let ours = |entry: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry,
+                    operation: &str| {
             entry.manager.as_ref() == Some(&manager)
-                && entry.subresource.as_deref().unwrap_or_default().is_empty()
+                && entry.operation.as_deref() == Some(operation)
         };
-        let Some(index) = fields
-            .iter()
-            .position(|f| ours(f) && f.operation.as_deref() == Some("Update"))
-        else {
+        let Some(index) = fields.iter().position(|f| ours(f, "Update")) else {
             return Ok(object);
         };
         let path = format!("/metadata/managedFields/{index}");
-        let change = if fields
-            .iter()
-            .any(|f| ours(f) && f.operation.as_deref() == Some("Apply"))
+        // A scale entry only records the pod count a replacement kept from
+        // its predecessor, which the stack must not own.
+        let change = if fields[index]
+            .subresource
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || fields.iter().any(|f| ours(f, "Apply"))
         {
             json!({"op":"remove","path":path})
         } else {
@@ -805,7 +806,7 @@ async fn finish_create(
             )
             .await
         {
-            Ok(updated) => return Ok(updated),
+            Ok(updated) => object = updated,
             // Controllers can write status immediately, particularly on CRDs.
             // Retry only when a read confirms the revision really did advance.
             Err(kube::Error::Api(status)) if matches!(status.code, 409 | 422) => {
@@ -913,128 +914,100 @@ impl Kubernetes {
         Ok(!selector.is_empty() && selector.iter().all(|(key, value)| labels[key] == **value))
     }
 
-    /// Settle the ReplicaSets that a deleted Deployment left behind. While a
-    /// replacement rolls out they keep serving under the retired mark.
-    /// Otherwise they go now, with their pods. The owner annotation, which
-    /// the Deployment controller copies, identifies them after a crash.
-    async fn retire_replicas(&self, manifest: &Manifest, owner: &str, keep: bool) -> Result<()> {
-        use k8s_openapi::api::apps::v1::ReplicaSet;
-        let Some(namespace) = manifest.namespace() else {
-            return Ok(());
-        };
+    // A Deployment's selector is fixed, so changing it replaces the
+    // Deployment, deleting the old one first. The old pods then:
+    //
+    //   old        new        new ready            new never ready
+    //   rolling*   rolling    serve until then     keep serving, deploy fails
+    //   rolling*   recreate   stop before it starts; nothing serves if it fails
+    //   rolling    any        stop with the old Deployment, before the new starts
+    //   recreate   any        stop with the old Deployment, before the new starts
+    //
+    // * while the old Deployment's own Service still selects its pods. It is
+    // then deleted without its ReplicaSets, which keep running without a
+    // controller (`left_behind`). Every apply of a Deployment of that name
+    // releases them, whatever its strategy, so a deploy stopped at any point
+    // converges on the next. Deleting it, for example on removal after its
+    // Service has gone, releases them too. A new Deployment that leaves its
+    // count to kubectl or an autoscaler starts with as many pods as they ran.
+
+    /// The ReplicaSets that a deleted Deployment of this name left running:
+    /// no controller, the owner annotation that the Deployment controller
+    /// copied from Spelter's Deployment, and the name it gives them.
+    async fn left_behind(&self, manifest: &Manifest) -> Result<(Api<ReplicaSet>, Vec<ReplicaSet>)> {
+        let namespace = manifest.namespace().unwrap_or("default");
         let api = Api::<ReplicaSet>::namespaced(self.session().await?.client.clone(), namespace);
-        let mut deleted = Vec::new();
-        for set in api
-            .list_metadata(&Default::default())
-            .await
-            .map_err(classify)?
-        {
-            let annotations = set.metadata.annotations.clone().unwrap_or_default();
-            let retired = annotations.get(RETIRED).map(String::as_str) == Some(manifest.name());
-            let orphaned = annotations.get(OWNER).map(String::as_str) == Some(owner);
-            let controlled = set
-                .metadata
-                .owner_references
-                .iter()
-                .flatten()
-                .any(|r| r.controller == Some(true));
-            let (Some(name), Some(uid)) = (&set.metadata.name, &set.metadata.uid) else {
-                continue;
+        let name = manifest.name();
+        let sets = api.list(&Default::default()).await.map_err(classify)?;
+        let sets = sets
+            .items
+            .into_iter()
+            .filter(|set| {
+                let meta = &set.metadata;
+                let hash = meta
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("pod-template-hash"));
+                crate::logs::controller(meta).is_none()
+                    && meta
+                        .annotations
+                        .as_ref()
+                        .is_some_and(|a| a.contains_key(OWNER))
+                    && hash.is_some_and(|hash| {
+                        let kept = name.len().min(252 - hash.len());
+                        meta.name.as_deref() == Some(&format!("{}-{hash}", &name[..kept]))
+                    })
+            })
+            .collect();
+        Ok((api, sets))
+    }
+
+    /// Delete these ReplicaSets and their pods, and with `wait`, wait until
+    /// the pods have stopped.
+    async fn release(
+        &self,
+        manifest: &Manifest,
+        (api, sets): &(Api<ReplicaSet>, Vec<ReplicaSet>),
+        wait: bool,
+    ) -> Result<()> {
+        let uids = sets
+            .iter()
+            .filter_map(|set| set.metadata.uid.clone())
+            .collect::<Vec<_>>();
+        for (set, uid) in sets.iter().zip(&uids) {
+            let params = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: Some(uid.clone()),
+                    resource_version: None,
+                }),
+                ..DeleteParams::foreground()
             };
-            if controlled || !(retired || orphaned) {
-                continue;
-            }
-            if keep {
-                if !retired {
-                    let mark = json!({"metadata":{"annotations":{RETIRED:manifest.name()}}});
-                    api.patch_metadata(name, &PatchParams::default(), &Patch::Merge(mark))
-                        .await
-                        .map_err(classify)?;
+            match api.delete(&set.name_any(), &params).await {
+                Err(kube::Error::Api(status)) if status.code == 404 => {}
+                result => {
+                    result.map_err(classify)?;
                 }
-            } else {
-                let params = DeleteParams {
-                    preconditions: Some(Preconditions {
-                        uid: Some(uid.clone()),
-                        resource_version: None,
-                    }),
-                    ..DeleteParams::foreground()
-                };
-                match api.delete(name, &params).await {
-                    Err(kube::Error::Api(status)) if status.code == 404 => {}
-                    result => {
-                        result.map_err(classify)?;
-                    }
-                }
-                deleted.push(uid.clone());
             }
         }
         let start = Instant::now();
-        while api
-            .list_metadata(&Default::default())
-            .await
-            .map_err(classify)?
-            .items
-            .iter()
-            .any(|set| {
-                set.metadata
-                    .uid
-                    .as_ref()
-                    .is_some_and(|uid| deleted.contains(uid))
-            })
+        while wait
+            && api
+                .list_metadata(&Default::default())
+                .await
+                .map_err(classify)?
+                .items
+                .iter()
+                .any(|set| {
+                    set.metadata
+                        .uid
+                        .as_ref()
+                        .is_some_and(|uid| uids.contains(uid))
+                })
         {
             if start.elapsed() >= self.timeout {
-                bail!(
-                    "the old ReplicaSets of {} are still terminating",
-                    manifest.key()
-                );
+                bail!("the old pods of {} are still stopping", manifest.key());
             }
             sleep(Duration::from_millis(300)).await;
-        }
-        Ok(())
-    }
-
-    /// Remove what a replaced Deployment left serving, now that its
-    /// replacement is available.
-    async fn release_retired(&self, manifest: &Manifest) -> Result<()> {
-        use k8s_openapi::api::apps::v1::ReplicaSet;
-        let Some(namespace) = manifest.namespace() else {
-            return Ok(());
-        };
-        let api = Api::<ReplicaSet>::namespaced(self.session().await?.client.clone(), namespace);
-        for set in api
-            .list_metadata(&Default::default())
-            .await
-            .map_err(classify)?
-        {
-            let retired = set
-                .metadata
-                .annotations
-                .as_ref()
-                .and_then(|a| a.get(RETIRED))
-                .is_some_and(|name| name == manifest.name());
-            let controlled = set
-                .metadata
-                .owner_references
-                .iter()
-                .flatten()
-                .any(|r| r.controller == Some(true));
-            if let (true, false, Some(name), Some(uid)) =
-                (retired, controlled, &set.metadata.name, &set.metadata.uid)
-            {
-                let params = DeleteParams {
-                    preconditions: Some(Preconditions {
-                        uid: Some(uid.clone()),
-                        resource_version: None,
-                    }),
-                    ..DeleteParams::background()
-                };
-                match api.delete(name, &params).await {
-                    Err(kube::Error::Api(status)) if status.code == 404 => {}
-                    result => {
-                        result.map_err(classify)?;
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -1414,11 +1387,15 @@ impl Provider<Object> for Kubernetes {
                 )));
             }
         }
-        let restarts = if manifest.group_version().0 == "apps" && manifest.kind() == "Deployment" {
-            Some(self.restarts(manifest, current.as_ref()).await?)
+        let (restarts, left) = if deployment(manifest) {
+            (
+                Some(self.restarts(manifest, current.as_ref()).await?),
+                Some(self.left_behind(manifest).await?),
+            )
         } else {
-            None
+            (None, None)
         };
+        let rolling = rolling_deployment(manifest);
         // A planned namespace or CRD may not have existed during review.
         // Re-run admission against the exact object version about to change.
         let secrets = self.secret_versions(manifest).await?;
@@ -1433,7 +1410,13 @@ impl Provider<Object> for Kubernetes {
         )
         .await?
         .map_err(|status| in_place(manifest, &status, "Plan again"))?;
-        let object = submit(
+        if let Some(left) = &left
+            && !rolling
+        {
+            // recreate(): the old pods stop before the new ones start.
+            self.release(manifest, left, true).await?;
+        }
+        let mut object = submit(
             &api,
             manifest,
             req.identity.instance,
@@ -1443,6 +1426,21 @@ impl Provider<Object> for Kubernetes {
         )
         .await?
         .map_err(|status| in_place(manifest, &status, "Plan again"))?;
+        let count = left.iter().flat_map(|(_, sets)| sets);
+        let count: i32 = count.filter_map(|set| set.spec.as_ref()?.replicas).sum();
+        if current.is_none() && count > 1 && manifest.as_json()["spec"]["replicas"].is_null() {
+            // Through the scale subresource, so that the stack does not own
+            // the count. finish_create removes the entry this writes.
+            let params = PatchParams {
+                field_manager: Some(format!("spelter-{}", req.identity.instance)),
+                ..Default::default()
+            };
+            let scale = Patch::Merge(json!({"spec":{"replicas":count}}));
+            api.patch_scale(manifest.name(), &params, &scale)
+                .await
+                .map_err(classify)?;
+            object = api.get(manifest.name()).await.map_err(classify)?;
+        }
         let object = finish_create(&api, manifest, req.identity.instance, object).await?;
         let attrs = self
             .wait_ready(
@@ -1454,8 +1452,10 @@ impl Provider<Object> for Kubernetes {
                 restarts.as_ref(),
             )
             .await?;
-        if rolling_deployment(manifest) {
-            self.release_retired(manifest).await?;
+        if rolling && left.is_some() {
+            // Listed again: the new Deployment may have adopted some.
+            self.release(manifest, &self.left_behind(manifest).await?, false)
+                .await?;
         }
         Ok(attrs)
     }
@@ -1491,8 +1491,9 @@ impl Provider<Object> for Kubernetes {
                 sleep(Duration::from_millis(300)).await;
             }
         }
-        if manifest.group_version().0 == "apps" && manifest.kind() == "Deployment" {
-            self.retire_replicas(manifest, req.identity.instance, handover)
+        if deployment(manifest) && !handover {
+            // Including what an earlier, failed replacement left serving.
+            self.release(manifest, &self.left_behind(manifest).await?, true)
                 .await?;
         }
         Ok(())

@@ -84,11 +84,17 @@ pub(crate) fn source(
     ))
 }
 
-fn controlled(meta: &ObjectMeta, owners: &BTreeSet<String>) -> bool {
+/// The UID of the object's controller, if it has one.
+pub(crate) fn controller(meta: &ObjectMeta) -> Option<&str> {
     meta.owner_references
         .iter()
         .flatten()
-        .any(|owner| owner.controller == Some(true) && owners.contains(&owner.uid))
+        .find(|owner| owner.controller == Some(true))
+        .map(|owner| owner.uid.as_str())
+}
+
+fn controlled(meta: &ObjectMeta, owners: &BTreeSet<String>) -> bool {
+    controller(meta).is_some_and(|uid| owners.contains(uid))
 }
 
 async fn owners(
