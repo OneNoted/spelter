@@ -427,79 +427,71 @@ async fn refused(
     )
 }
 
-// Describe a rejected object by field and kind of problem only. The API
-// server's own message repeats the submitted value, which for a Job or Pod
-// is the whole template with commands, arguments and plain environment
-// values. Name the path the way differing_field does, never the value.
-fn invalid(status: &kube::core::Status) -> String {
-    let Some(details) = &status.details else {
-        return format!("Kubernetes rejected the object ({})", status.reason);
-    };
-    let subject = [details.kind.as_str(), details.name.as_str()]
+// Describe a refusal by object, field and kind of problem only. The API
+// server's message, and an admission webhook's, can repeat the submitted
+// value, which for a Job or Pod is the whole template with commands,
+// arguments and plain environment values. Name the path the way
+// differing_field does, never the value. Only the API server's own
+// validation (422) states rules worth quoting.
+fn describe(status: &Status) -> String {
+    let details = status.details.as_ref();
+    let subject = details
+        .map(|d| [d.kind.as_str(), d.name.as_str()])
         .into_iter()
+        .flatten()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let problems = details
-        .causes
-        .iter()
-        .map(|cause| {
-            let line = first_line(&cause.message);
-            // These kinds of message state a rule, not the submitted value.
-            let rule = matches!(
-                cause.reason.as_str(),
-                "FieldValueRequired"
-                    | "FieldValueForbidden"
-                    | "FieldValueTooLong"
-                    | "FieldValueTooMany"
-            );
-            let problem = if rule {
-                line.to_owned()
-            } else {
-                match cause.reason.as_str() {
-                    "FieldValueInvalid" => "invalid value",
-                    "FieldValueNotSupported" => "unsupported value",
-                    "FieldValueDuplicate" => "duplicate value",
-                    "FieldValueNotFound" => "not found",
-                    "FieldValueTypeInvalid" => "invalid type",
-                    _ => "rejected",
-                }
-                .to_owned()
-            };
-            format!("{}: {problem}", cause.field)
-        })
-        .collect::<Vec<_>>();
-    let subject = if subject.is_empty() {
-        "the object".into()
-    } else {
-        subject
-    };
-    if problems.is_empty() {
-        format!("Kubernetes rejected {subject} as invalid")
-    } else {
-        format!(
-            "Kubernetes rejected {subject} as invalid: {}",
-            problems.join("; ")
-        )
+    let mut text = format!(
+        "Kubernetes refused {} ({} {})",
+        if subject.is_empty() {
+            "the request"
+        } else {
+            &subject
+        },
+        status.code,
+        status.reason
+    );
+    for (i, cause) in details.iter().flat_map(|d| &d.causes).enumerate() {
+        let problem = match cause.reason.as_str() {
+            "FieldValueRequired"
+            | "FieldValueForbidden"
+            | "FieldValueTooLong"
+            | "FieldValueTooMany"
+                if status.code == 422 =>
+            {
+                first_line(&cause.message)
+            }
+            "FieldValueRequired" => "required",
+            "FieldValueForbidden" => "forbidden",
+            "FieldValueTooLong" => "too long",
+            "FieldValueTooMany" => "too many",
+            "FieldValueInvalid" => "invalid value",
+            "FieldValueNotSupported" => "unsupported value",
+            "FieldValueDuplicate" => "duplicate value",
+            "FieldValueNotFound" => "not found",
+            "FieldValueTypeInvalid" => "invalid type",
+            _ => "rejected",
+        };
+        text.push_str(if i == 0 { ": " } else { "; " });
+        text.push_str(&format!("{}: {problem}", cause.field));
     }
+    text
 }
 
 fn classify(error: kube::Error) -> Error {
     let kube::Error::Api(status) = &error else {
         return error.into();
     };
+    let refused = describe(status);
     match status.code {
-        409 => Error::conflict(format!(
-            "Kubernetes conflict (no force) — {}",
-            first_line(&status.message)
-        )),
+        409 => Error::conflict(format!("{refused}. Spelter does not force a write")),
         429 | 503 => Error::not_ready(format!("Kubernetes is busy ({})", status.code)),
-        422 => Error::invalid(invalid(status)),
-        code => Error::msg(format!(
-            "Kubernetes API error {code} ({}): {}",
-            status.reason,
-            first_line(&status.message)
+        422 => Error::invalid(refused),
+        403 => Error::msg(format!(
+            "{refused}. Check what this identity may do and the cluster's admission webhooks"
         )),
+        _ => Error::msg(refused),
     }
 }
 
@@ -1609,13 +1601,67 @@ mod admission {
         ] {
             let text = classify(kube::Error::Api(Box::new(status))).to_string();
             assert!(
-                text.contains("Job once") && text.contains(expected),
+                text.contains("Job once (422 Invalid)") && text.contains(expected),
                 "{text}"
             );
             assert!(
                 !text.contains("plain-env") && !text.contains("70000"),
                 "{text}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_refusals_never_echo_the_api_message() -> Result<()> {
+        let refusal = |code: u16, reason: &str, message: &str, details: Value| {
+            serde_json::from_value::<Status>(json!({
+                "code":code,"reason":reason,"message":message,"details":details
+            }))
+        };
+        let job = json!({"name":"once","group":"batch","kind":"jobs"});
+        for (status, expected) in [
+            (
+                refusal(
+                    400,
+                    "BadRequest",
+                    "admission webhook \"policy.example\" denied the request: TOKEN=plain-env-value is not allowed",
+                    json!(null),
+                )?,
+                "Kubernetes refused the request (400 BadRequest)",
+            ),
+            (
+                refusal(
+                    403,
+                    "Forbidden",
+                    "admission webhook \"policy.example\" denied the request: image plain-env-value",
+                    job.clone(),
+                )?,
+                "Kubernetes refused jobs once (403 Forbidden)",
+            ),
+            (
+                refusal(
+                    409,
+                    "AlreadyExists",
+                    "jobs.batch \"once\" plain-env-value",
+                    job.clone(),
+                )?,
+                "Kubernetes refused jobs once (409 AlreadyExists)",
+            ),
+            (
+                refusal(
+                    400,
+                    "BadRequest",
+                    "plain-env-value",
+                    json!({"name":"once","kind":"jobs",
+                    "causes":[{"reason":"FieldValueInvalid","field":"spec.template","message":"plain-env-value"}]}),
+                )?,
+                "spec.template: invalid value",
+            ),
+        ] {
+            let text = classify(kube::Error::Api(Box::new(status))).to_string();
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("plain-env-value"), "{text}");
         }
         Ok(())
     }
