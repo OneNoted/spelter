@@ -296,7 +296,10 @@ Two consequences follow, and both are deliberate.
 - **A declared type lives where it is added.** If a scope adds it, that
   scope and everything under it use that one. If nothing adds it, it lives
   at the root of the stack. Moving a function into a scope never gives it a
-  new, empty bucket. The deployer and the running artifact apply this rule
+  new, empty bucket. A type falls to the root only from a scope with no
+  settings of its own, and only when no resource of its kind and name was
+  added where that scope cannot see; otherwise the program is refused
+  before any plan. The deployer and the running artifact apply this rule
   in the same place, `Scope::settle`, so a function that the program only
   names, through `lambda::Invoke<F>` for example, is deployed and finds its
   handler when it starts.

@@ -351,8 +351,31 @@ impl Scope {
         let origin = self.origin;
         #[cfg(spelter_function)]
         let origin = None;
-        let placeholder = locked(&self.shared.targets).want::<D>(&self.path, origin);
+        let settings = self.settings::<D::Resource>();
+        let placeholder = locked(&self.shared.targets).want::<D>(&self.path, settings, origin);
         Handle::new(&placeholder, &self.shared.owner)
+    }
+
+    /// What this scope gives a resource of type `R` that it adds, and the
+    /// root of the stack does not.
+    fn settings<R: Resource>(&self) -> Vec<String> {
+        let mut settings = Vec::new();
+        if let Some(policy) = self.removal.filter(|p| *p != RemovalPolicy::Destroy) {
+            settings.push(format!("the removal policy {policy:?}"));
+        }
+        match self.adopt {
+            Some(true) => settings.push("adoption".to_string()),
+            Some(false) => settings.push("adoption turned off".to_string()),
+            None => (),
+        }
+        if self.local != self.shared.default_local {
+            settings.push("local mode".to_string());
+        }
+        #[cfg(not(spelter_function))]
+        if let Some(name) = self.providers.get(&TypeId::of::<R::Provider>()) {
+            settings.push(format!("the provider configuration {name:?}"));
+        }
+        settings
     }
 
     /// Refer to a resource declared elsewhere in this scope, even when
@@ -508,7 +531,7 @@ impl Scope {
             parent: Some(Arc::new(Parent::of::<R>(&id, resource.declaration()))),
             ..at.clone()
         };
-        locked(&self.shared.targets).added(declared_as, &self.path, &id);
+        locked(&self.shared.targets).added(declared_as, R::TYPE, &self.path, &id);
         match &self.shared.phase {
             Phase::Runtime { function } => {
                 if !lookup {
@@ -668,13 +691,22 @@ impl Scope {
         let mut next = 0;
         loop {
             // Never hold the lock while declaring: that asks for more.
-            let Some(step) = locked(&self.shared.targets).settle(next) else {
+            let Some(step) = locked(&self.shared.targets).settle(next, self.info()) else {
                 break;
             };
             next += 1;
             let id = match step {
                 Ok(Settled::Added(id)) => id,
-                Ok(Settled::Declare { declare, origins }) => {
+                Ok(Settled::Declare {
+                    declare,
+                    origins,
+                    problems,
+                }) => {
+                    // The root gets the type whatever is wrong, as it does
+                    // inside a function, and the deployer says what is.
+                    for problem in problems {
+                        self.refuse(problem);
+                    }
                     let mut origins = origins.into_iter();
                     #[cfg(not(spelter_function))]
                     let root = Scope {

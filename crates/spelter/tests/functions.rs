@@ -771,10 +771,7 @@ async fn scoped_policies_cover_what_the_scope_adds_and_allow_explicit_overrides(
 #[tokio::test]
 async fn a_type_no_scope_adds_lives_at_the_root_with_the_roots_policies() {
     let app = Stack::new("test").program(|cx| async move {
-        let local = cx
-            .with_removal_policy(RemovalPolicy::Protect)
-            .scope("local");
-        local.add(api());
+        cx.scope("local").add(api());
         Ok(())
     });
     let doc = app.document(&options()).await.unwrap();
@@ -786,6 +783,138 @@ async fn a_type_no_scope_adds_lives_at_the_root_with_the_roots_policies() {
         doc.resource("local/Api").unwrap().inputs.given["inventory"].on,
         ["Inventory"]
     );
+}
+
+/// A scope whose settings the root does not have cannot let a type it
+/// names fall to the root: the resource would silently go without them.
+#[tokio::test]
+async fn a_type_cannot_fall_to_the_root_from_a_scope_with_settings_of_its_own() {
+    type Settle = fn(&Scope) -> Scope;
+    let cases: [(Settle, &str); 5] = [
+        (
+            |cx| cx.with_removal_policy(RemovalPolicy::Protect),
+            "the removal policy Protect",
+        ),
+        (
+            |cx| cx.with_removal_policy(RemovalPolicy::Retain),
+            "the removal policy Retain",
+        ),
+        (|cx| cx.with_adoption(true), "adoption"),
+        (
+            |cx| cx.with_provider::<common::Cloud>("west"),
+            "the provider configuration \"west\"",
+        ),
+        (|cx| cx.local(), "local mode"),
+    ];
+    for (settle, setting) in cases {
+        let app = Stack::new("test").program(move |cx| async move {
+            settle(&cx).scope("team").add(api());
+            Ok(())
+        });
+        let error = app.document(&options()).await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "functions::Inventory is named in scope \"team\", which has {setting}, but no scope on the way to the root adds it, so it would be declared at the root of the stack without it. Add the type in the scope that should own it, as in `.add(Inventory)`"
+            )
+        );
+
+        // Adding it where it belongs gives it the settings.
+        let app = Stack::new("test").program(move |cx| async move {
+            let team = settle(&cx).scope("team");
+            team.add(Inventory);
+            team.add(api());
+            Ok(())
+        });
+        app.document(&options()).await.unwrap();
+    }
+
+    // The same holds for a scope at the root of the stack.
+    let app = Stack::new("test").program(|cx| async move {
+        cx.with_removal_policy(RemovalPolicy::Retain).add(api());
+        Ok(())
+    });
+    let error = app.document(&options()).await.unwrap_err().to_string();
+    assert!(
+        error.starts_with("functions::Inventory is named in a scope at the root of the stack, which has the removal policy Retain"),
+        "{error}"
+    );
+}
+
+/// A type that falls to the root while a resource of its kind and name was
+/// added where the scope that names it cannot see is refused too: the
+/// program meant that resource.
+#[tokio::test]
+async fn a_type_cannot_fall_to_the_root_beside_a_same_named_resource_elsewhere() {
+    let refused = |program: fn(Scope)| async move {
+        Stack::new("test")
+            .program(move |cx| async move {
+                program(cx);
+                Ok(())
+            })
+            .document(&options())
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+
+    // A child adds the type and its parent uses it.
+    let error = refused(|cx| {
+        let team = cx.scope("team");
+        team.scope("api").add(Inventory);
+        team.add(api());
+    })
+    .await;
+    assert_eq!(
+        error,
+        "functions::Inventory is named in scope \"team\", but no scope on the way to the root adds it, so it would be declared at the root of the stack as \"Inventory\", apart from the Test.Widget \"team/api/Inventory\" added in another scope. Add the type in the scope that should own it, as in `.add(Inventory)`, at or above scope \"team\", rather than a resource of the same name"
+    );
+
+    // The scope adds a widget of the same name by value, not by type.
+    let error = refused(|cx| {
+        let team = cx.scope("team");
+        team.add(Widget::new("Inventory").size(2u32));
+        team.add(api());
+    })
+    .await;
+    assert!(
+        error.contains("apart from the Test.Widget \"team/Inventory\""),
+        "{error}"
+    );
+
+    // A sibling has one of its own.
+    let error = refused(|cx| {
+        cx.scope("left").add(Inventory);
+        cx.scope("right").add(api());
+    })
+    .await;
+    assert!(
+        error.contains("apart from the Test.Widget \"left/Inventory\""),
+        "{error}"
+    );
+
+    // Another kind of resource with the same name is not the same thing,
+    // and a widget of that name added by value at the root is the one the
+    // root would declare.
+    for program in [
+        (|cx: Scope| {
+            cx.scope("team").add(Func::new("Inventory").handler(echo));
+            cx.scope("team").add(api());
+        }) as fn(Scope),
+        |cx| {
+            cx.add(Widget::new("Inventory").size(2u32));
+            cx.scope("team").add(api());
+        },
+    ] {
+        Stack::new("test")
+            .program(move |cx| async move {
+                program(cx);
+                Ok(())
+            })
+            .document(&options())
+            .await
+            .unwrap();
+    }
 }
 
 /// Functions in two scopes name the same declared type, and the root adds

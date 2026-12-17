@@ -146,6 +146,16 @@ empty bucket. The answer is settled when the program has finished, so the
 order of the calls does not matter. Each tenant below adds its own bucket,
 `Alice/Notes` and `Bob/Notes`.
 
+Falling to the root is refused, before any plan, when it would lose what
+the program meant. A scope with a removal policy, adoption, a provider
+configuration or local mode of its own must add the types its functions
+name: a bucket declared at the root would have none of those settings, and
+could be built by another provider than the function's. The same holds
+when a bucket of that name was added somewhere the scope cannot see, in a
+child or a sibling scope, or by value instead of by type. The error names
+the type, the scope and what was lost, and says to add the type in the
+scope that should own it.
+
 ```rust
 for tenant in ["Alice", "Bob"] {
     let tenant = cx.scope(tenant);
