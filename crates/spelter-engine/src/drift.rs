@@ -288,10 +288,11 @@ impl Engine<'_> {
     /// stack outputs. Interrupted rows must be recovered by a deploy.
     pub async fn repair(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let lock = self.state.lock(stack, stage).await?;
-        lock.run(self.repair_locked(stack, stage)).await
+        let token = lock.token().to_owned();
+        lock.run(self.repair_locked(&token, stack, stage)).await
     }
 
-    async fn repair_locked(&self, stack: &str, stage: &str) -> Result<DriftReport> {
+    async fn repair_locked(&self, token: &str, stack: &str, stage: &str) -> Result<DriftReport> {
         let rows = self.rows(stack, stage).await?;
         let mut report = self.inspect_rows(stack, stage, &rows).await?;
         // An interrupted repair may have changed a dependency without
@@ -415,7 +416,7 @@ impl Engine<'_> {
             }
             let pending = start_update(row)?;
             if !invalidated.contains(&id) {
-                self.state.put(stack, stage, &pending).await?;
+                self.state.put(token, stack, stage, &pending).await?;
             }
             let result = self
                 .patiently(&id, || {
@@ -457,10 +458,12 @@ impl Engine<'_> {
                     link.source.resource == id && changed_value(link, row, &attrs).is_some()
                 }) && invalidated.insert(consumer.clone())
                 {
-                    self.state.put(stack, stage, &start_update(target)?).await?;
+                    self.state
+                        .put(token, stack, stage, &start_update(target)?)
+                        .await?;
                 }
             }
-            self.state.put(stack, stage, &live).await?;
+            self.state.put(token, stack, stage, &live).await?;
             repaired.insert(id.clone(), attrs);
             report.resources.insert(id, Drift::Repaired);
         }

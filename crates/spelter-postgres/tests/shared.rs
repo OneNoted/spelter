@@ -17,8 +17,13 @@ async fn separate_sessions_exclude_other_writers_and_restore_the_same_deployment
     let lock = a.lock(&stack, "test").await.unwrap();
     assert!(b.lock(&stack, "test").await.is_err());
     let other = b.lock(&stack, "other").await.unwrap();
-    assert!(b.remove(&stack, "test", "Action").await.is_err());
+    assert!(
+        b.remove(other.token(), &stack, "test", "Action")
+            .await
+            .is_err()
+    );
     drop(other);
+    let stale = lock.token().to_owned();
     drop(lock);
     let options = Options::stage("test");
     let program = |cx: spelter::Scope| async move {
@@ -37,9 +42,20 @@ async fn separate_sessions_exclude_other_writers_and_restore_the_same_deployment
     assert!(second.plan(&options).await.unwrap().is_noop());
     assert_eq!(second.stages().await.unwrap(), ["test"]);
     let lock = a.lock(&stack, "test").await.unwrap();
+    assert_eq!(
+        a.remove(&stale, &stack, "test", "Once")
+            .await
+            .unwrap_err()
+            .kind(),
+        spelter_core::ErrorKind::Conflict
+    );
     let mut bad = archive.rows.clone();
     bad.insert("invalid".into(), bad["Once"].clone());
-    assert!(a.replace_rows(&stack, "test", &bad).await.is_err());
+    assert!(
+        a.replace_rows(lock.token(), &stack, "test", &bad)
+            .await
+            .is_err()
+    );
     assert_eq!(b.list(&stack, "test").await.unwrap().len(), 1);
     drop(lock);
     second.destroy(&options).await.unwrap();

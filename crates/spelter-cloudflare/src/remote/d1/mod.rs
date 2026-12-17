@@ -4,7 +4,7 @@
 //! that the old deployer stopped writing to cloud providers.
 use std::{
     collections::BTreeMap,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock},
 };
 
 use reqwest::Method;
@@ -117,14 +117,13 @@ impl Access {
 }
 
 type Key = (String, String);
-type Sessions = Arc<Mutex<BTreeMap<Key, String>>>;
 
 /// A database selected by name in a Cloudflare zone's account. It is
 /// independent of the application Worker and never bound to that Worker.
 #[derive(Clone)]
 pub struct D1State {
     access: Arc<Access>,
-    sessions: Sessions,
+
     write: Arc<AsyncMutex<()>>,
     initialized: Arc<OnceCell<()>>,
 }
@@ -163,7 +162,7 @@ impl D1State {
     fn connect(access: Access) -> Self {
         Self {
             access: Arc::new(access),
-            sessions: Arc::default(),
+
             write: Arc::default(),
             initialized: Arc::default(),
         }
@@ -221,25 +220,16 @@ impl D1State {
         }
     }
 
-    fn owner(&self, stack: &str, stage: &str) -> Result<String> {
-        self.sessions
-            .lock()
-            .unwrap()
-            .get(&(stack.into(), stage.into()))
-            .cloned()
-            .ok_or_else(|| Error::conflict(format!("a D1 write requires the {stack}/{stage} lock")))
-    }
-
     async fn edit(
         &self,
         stack: &str,
         stage: &str,
-        owner: String,
+        owner: &str,
         change: impl FnOnce(&mut StateArchive) -> Result<()>,
     ) -> Result<()> {
         // A stage can apply several independent resources concurrently.
         let _writing = self.write.lock().await;
-        let mut archive = self.snapshot(stack, stage, Some(&owner)).await?;
+        let mut archive = self.snapshot(stack, stage, Some(owner)).await?;
         change(&mut archive)?;
         archive.check(stack, stage)?;
         let data = if archive.is_empty() {
@@ -249,7 +239,7 @@ impl D1State {
         };
         if self
             .access
-            .query("write", &[stack, stage, &owner, &data])
+            .query("write", &[stack, stage, owner, &data])
             .await?
             .len()
             != 1
@@ -279,10 +269,6 @@ impl Guard {
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        let mut active = self.store.sessions.lock().unwrap();
-        if active.get(&self.key) == Some(&self.owner) {
-            active.remove(&self.key);
-        }
         if !self.finished
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
@@ -318,14 +304,9 @@ impl StateStore for D1State {
             getrandom::fill(&mut nonce).map_err(|_| Error::msg("cannot generate a lock ID"))?;
             let owner = format!("{:032x}", u128::from_be_bytes(nonce));
             let key = (stack.to_owned(), stage.to_owned());
-            if self.sessions.lock().unwrap().contains_key(&key) {
-                return Err(Error::conflict(format!(
-                    "another deploy holds {stack}/{stage}"
-                )));
-            }
             let mut guard = Guard {
                 store: self.clone(),
-                key: key.clone(),
+                key,
                 owner: owner.clone(),
                 finished: false,
             };
@@ -346,8 +327,7 @@ impl StateStore for D1State {
                     "another deploy holds {stack}/{stage} (lock {id}). Only after confirming it stopped, run state unlock {id} --stage {stage}"
                 )));
             }
-            self.sessions.lock().unwrap().insert(key, owner);
-            Ok(Lock::remote(guard.finish()))
+            Ok(Lock::remote(owner, guard.finish()))
         })
     }
 
@@ -408,40 +388,40 @@ impl StateStore for D1State {
 
     fn prepare_clear<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
     ) -> Result<BoxFuture<'a, Result<()>>> {
-        let owner = self.owner(stack, stage)?;
-        Ok(Box::pin(self.edit(stack, stage, owner, |archive| {
+        Ok(Box::pin(self.edit(stack, stage, token, |archive| {
             *archive = StateArchive::empty(stack, stage);
             Ok(())
         })))
     }
-    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+    fn restore<'a>(
+        &'a self,
+        token: &'a str,
+        archive: &'a StateArchive,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(
-                &archive.stack,
-                &archive.stage,
-                self.owner(&archive.stack, &archive.stage)?,
-                |dest| {
-                    if !dest.is_empty() {
-                        return Err(Error::conflict("the destination stage already has state"));
-                    }
-                    dest.clone_from(archive);
-                    Ok(())
-                },
-            )
+            self.edit(&archive.stack, &archive.stage, token, |dest| {
+                if !dest.is_empty() {
+                    return Err(Error::conflict("the destination stage already has state"));
+                }
+                dest.clone_from(archive);
+                Ok(())
+            })
             .await
         })
     }
     fn replace_rows<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         rows: &'a BTreeMap<String, Row>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(stack, stage, self.owner(stack, stage)?, |dest| {
+            self.edit(stack, stage, token, |dest| {
                 dest.rows.clone_from(rows);
                 Ok(())
             })
@@ -450,12 +430,13 @@ impl StateStore for D1State {
     }
     fn put<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         row: &'a Row,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(stack, stage, self.owner(stack, stage)?, |dest| {
+            self.edit(stack, stage, token, |dest| {
                 dest.rows.insert(row.id.clone(), row.clone());
                 Ok(())
             })
@@ -464,12 +445,13 @@ impl StateStore for D1State {
     }
     fn remove<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         id: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(stack, stage, self.owner(stack, stage)?, |dest| {
+            self.edit(stack, stage, token, |dest| {
                 dest.rows.remove(id);
                 Ok(())
             })
@@ -478,12 +460,13 @@ impl StateStore for D1State {
     }
     fn put_outputs<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         outputs: Option<&'a Sealed>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.edit(stack, stage, self.owner(stack, stage)?, |dest| {
+            self.edit(stack, stage, token, |dest| {
                 dest.outputs = outputs.cloned();
                 Ok(())
             })
@@ -520,27 +503,33 @@ mod tests {
         let stack = "spelter-state-test";
         let stage = &format!("probe-{:016x}", getrandom::u64().unwrap());
         let value: Sealed = serde_json::from_value(json!({"result":"hello"}))?;
-        assert!(first.put_outputs(stack, stage, Some(&value)).await.is_err());
+        assert!(
+            first
+                .put_outputs(&"0".repeat(32), stack, stage, Some(&value))
+                .await
+                .is_err()
+        );
         let old = first.lock(stack, stage).await?;
-        let owner = first.owner(stack, stage)?;
+        let owner = old.token();
         assert!(other.lock(stack, stage).await.is_err());
         assert!(other.unlock(stack, stage, &"a".repeat(32)).await.is_err());
-        first.put_outputs(stack, stage, Some(&value)).await?;
+        first.put_outputs(owner, stack, stage, Some(&value)).await?;
         assert_eq!(other.outputs(stack, stage).await?, Some(value.clone()));
         assert!(other.stages(stack).await?.contains(stage));
-        other.unlock(stack, stage, &owner).await?;
+        other.unlock(stack, stage, owner).await?;
         let new = other.lock(stack, stage).await?;
-        assert!(first.put_outputs(stack, stage, None).await.is_err());
+        assert!(first.put_outputs(owner, stack, stage, None).await.is_err());
         assert!(old.run(async { Ok(()) }).await.is_err());
         assert!(first.lock(stack, stage).await.is_err());
+        let token = new.token().to_owned();
         new.run(async {
             let mut archive = StateArchive::empty(stack, stage);
             archive.outputs = Some(value.clone());
-            assert!(other.restore(&archive).await.is_err());
-            other.prepare_clear(stack, stage)?.await?;
-            other.restore(&archive).await?;
+            assert!(other.restore(&token, &archive).await.is_err());
+            other.prepare_clear(&token, stack, stage)?.await?;
+            other.restore(&token, &archive).await?;
             assert_eq!(other.outputs(stack, stage).await?, Some(value));
-            other.prepare_clear(stack, stage)?.await
+            other.prepare_clear(&token, stack, stage)?.await
         })
         .await?;
         assert!(!first.stages(stack).await?.contains(stage));

@@ -14,7 +14,7 @@ pub use tokio_postgres::{Config, NoTls};
 
 type Key = (String, String);
 type Session = Arc<AsyncMutex<Client>>;
-type Sessions = Arc<Mutex<BTreeMap<Key, Session>>>;
+type Sessions = Arc<Mutex<BTreeMap<Key, (String, Session)>>>;
 type Connect = dyn Fn() -> BoxFuture<'static, Result<Client>> + Send + Sync;
 
 #[derive(Clone)]
@@ -106,27 +106,29 @@ impl PostgresState {
         })
     }
 
-    fn session(&self, stack: &str, stage: &str) -> Result<Session> {
+    fn session(&self, token: &str, stack: &str, stage: &str) -> Result<Session> {
         self.writers
             .lock()
             .unwrap()
             .get(&(stack.into(), stage.into()))
-            .cloned()
+            .filter(|(owner, _)| owner == token)
+            .map(|(_, client)| client.clone())
             .ok_or_else(|| Error::conflict("a PostgreSQL write requires the stage lock"))
     }
 
     async fn install(
         &self,
+        token: &str,
         stack: &str,
         stage: &str,
         rows: &BTreeMap<String, Row>,
         restore: Option<&StateArchive>,
     ) -> Result<()> {
+        let client = self.session(token, stack, stage)?;
         match restore {
             Some(archive) => archive.check(stack, stage)?,
             None => StateArchive::check_rows(rows)?,
         }
-        let client = self.session(stack, stage)?;
         let mut client = client.lock().await;
         let tx = client.transaction().await.map_err(db)?;
         if let Some(archive) = restore {
@@ -171,12 +173,12 @@ impl StateStore for PostgresState {
 
     fn prepare_clear<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
     ) -> Result<BoxFuture<'a, Result<()>>> {
-        let client = self.session(stack, stage)?;
         Ok(Box::pin(async move {
-            client
+            self.session(token, stack, stage)?
                 .lock()
                 .await
                 .execute(
@@ -207,11 +209,18 @@ impl StateStore for PostgresState {
                     "another deploy holds {stack}/{stage}"
                 )));
             }
-            sessions.insert(key.clone(), Arc::new(AsyncMutex::new(client)));
-            Ok(Lock::new(Guard {
-                key,
-                sessions: self.writers.clone(),
-            }))
+            let token = Lock::local_token();
+            sessions.insert(
+                key.clone(),
+                (token.clone(), Arc::new(AsyncMutex::new(client))),
+            );
+            Ok(Lock::new(
+                token,
+                Guard {
+                    key,
+                    sessions: self.writers.clone(),
+                },
+            ))
         })
     }
 
@@ -224,15 +233,17 @@ impl StateStore for PostgresState {
 
     fn put<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         row: &'a Row,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let session = self.session(token, stack, stage)?;
             if let Some(reason) = spelter_core::invalid_id(&row.id) {
                 return Err(Error::invalid(reason));
             }
-            self.session(stack, stage)?
+            session
                 .lock()
                 .await
                 .execute(WRITE, &[&stack, &stage, &row.id, &Json(row)])
@@ -244,15 +255,17 @@ impl StateStore for PostgresState {
 
     fn remove<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         id: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let session = self.session(token, stack, stage)?;
             if id.is_empty() {
                 return Err(Error::invalid("empty resource ID"));
             }
-            self.session(stack, stage)?
+            session
                 .lock()
                 .await
                 .execute(
@@ -267,15 +280,26 @@ impl StateStore for PostgresState {
 
     fn replace_rows<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         rows: &'a BTreeMap<String, Row>,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.install(stack, stage, rows, None))
+        Box::pin(self.install(token, stack, stage, rows, None))
     }
 
-    fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.install(&archive.stack, &archive.stage, &archive.rows, Some(archive)))
+    fn restore<'a>(
+        &'a self,
+        token: &'a str,
+        archive: &'a StateArchive,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.install(
+            token,
+            &archive.stack,
+            &archive.stage,
+            &archive.rows,
+            Some(archive),
+        ))
     }
 
     fn outputs<'a>(
@@ -298,12 +322,13 @@ impl StateStore for PostgresState {
 
     fn put_outputs<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         outputs: Option<&'a Sealed>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let session = self.session(stack, stage)?;
+            let session = self.session(token, stack, stage)?;
             let client = session.lock().await;
             if let Some(outputs) = outputs {
                 client

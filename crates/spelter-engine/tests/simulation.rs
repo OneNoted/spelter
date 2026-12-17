@@ -103,6 +103,7 @@ struct Durable {
 
 #[derive(Default)]
 struct World {
+    owner: Option<String>,
     durable: Durable,
     /// Durable effects performed so far in this run.
     effects: usize,
@@ -114,6 +115,14 @@ struct World {
 }
 
 impl World {
+    fn write(&mut self, token: &str) -> Result<()> {
+        self.effect()?;
+        if self.owner.as_deref() != Some(token) {
+            return Err(Error::conflict("lost stage lock"));
+        }
+        Ok(())
+    }
+
     fn alive(&self) -> Result<()> {
         if self.dead {
             return Err(Error::msg("the process is dead"));
@@ -371,6 +380,17 @@ impl Provider for Sim {
     }
 }
 
+struct StageLock(Sim, String);
+
+impl Drop for StageLock {
+    fn drop(&mut self) {
+        let mut world = self.0.world();
+        if world.owner.as_ref() == Some(&self.1) {
+            world.owner = None;
+        }
+    }
+}
+
 impl StateStore for Sim {
     fn address(&self) -> Result<String> {
         Ok("simulation".into())
@@ -378,8 +398,14 @@ impl StateStore for Sim {
 
     fn lock<'a>(&'a self, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
-            self.world().alive()?;
-            Ok(Lock::new(()))
+            let mut world = self.world();
+            world.alive()?;
+            if world.owner.is_some() {
+                return Err(Error::conflict("stage busy"));
+            }
+            let token = Lock::local_token();
+            world.owner = Some(token.clone());
+            Ok(Lock::new(token.clone(), StageLock(self.clone(), token)))
         })
     }
 
@@ -391,19 +417,31 @@ impl StateStore for Sim {
         })
     }
 
-    fn put<'a>(&'a self, _: &'a str, _: &'a str, row: &'a Row) -> BoxFuture<'a, Result<()>> {
+    fn put<'a>(
+        &'a self,
+        token: &'a str,
+        _: &'a str,
+        _: &'a str,
+        row: &'a Row,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut world = self.world();
-            world.effect()?;
+            world.write(token)?;
             world.durable.rows.insert(row.id.clone(), row.clone());
             Ok(())
         })
     }
 
-    fn remove<'a>(&'a self, _: &'a str, _: &'a str, id: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn remove<'a>(
+        &'a self,
+        token: &'a str,
+        _: &'a str,
+        _: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut world = self.world();
-            world.effect()?;
+            world.write(token)?;
             world.durable.rows.remove(id);
             Ok(())
         })
@@ -419,13 +457,14 @@ impl StateStore for Sim {
 
     fn put_outputs<'a>(
         &'a self,
+        token: &'a str,
         _: &'a str,
         _: &'a str,
         outputs: Option<&'a Sealed>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut world = self.world();
-            world.effect()?;
+            world.write(token)?;
             world.durable.outputs = outputs.cloned();
             Ok(())
         })

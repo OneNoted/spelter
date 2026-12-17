@@ -31,6 +31,7 @@ struct CyclePlan<'a> {
 
 /// The rows of a stage while a deploy works on them.
 struct Rows<'a> {
+    token: &'a str,
     guard: Option<&'a approval::Guard<'a>>,
     engine: &'a Engine<'a>,
     stack: &'a str,
@@ -131,13 +132,13 @@ impl Rows<'_> {
             Some(row) => self
                 .engine
                 .state
-                .put(self.stack, self.stage, row)
+                .put(self.token, self.stack, self.stage, row)
                 .await
                 .with_context(|| format!("saving the state of {id}"))?,
             None => self
                 .engine
                 .state
-                .remove(self.stack, self.stage, id)
+                .remove(self.token, self.stack, self.stage, id)
                 .await
                 .with_context(|| format!("removing {id} from state"))?,
         }
@@ -329,7 +330,7 @@ impl Engine<'_> {
         }
         if changed {
             self.state
-                .replace_rows(rows.stack, rows.stage, &snapshot)
+                .replace_rows(rows.token, rows.stack, rows.stage, &snapshot)
                 .await?;
             rows.rows.replace(snapshot);
         }
@@ -338,6 +339,7 @@ impl Engine<'_> {
 
     pub(super) async fn execute(
         &self,
+        token: &str,
         plan: Plan,
         approver: &dyn Approver,
         guard: Option<&approval::Guard<'_>>,
@@ -414,9 +416,12 @@ impl Engine<'_> {
                     guard.checkpoint(row)?;
                 }
             }
-            self.state.replace_rows(&stack, &stage, &initial).await?;
+            self.state
+                .replace_rows(token, &stack, &stage, &initial)
+                .await?;
         }
         let rows = Rows {
+            token,
             guard,
             engine: self,
             stack: &stack,
@@ -437,7 +442,7 @@ impl Engine<'_> {
         let attrs: RefCell<Attrs> = RefCell::new(Attrs::new());
         let reported: RefCell<BTreeMap<String, Value>> = RefCell::new(BTreeMap::new());
         let done: RefCell<Vec<(String, Action)>> = RefCell::new(Vec::new());
-        let failures: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let failures: RefCell<Vec<Error>> = RefCell::new(Vec::new());
 
         let cycles = CyclePlan {
             document,
@@ -457,7 +462,7 @@ impl Engine<'_> {
                             true
                         }
                         Err(error) => {
-                            failures.borrow_mut().push(error.to_string());
+                            failures.borrow_mut().push(error);
                             false
                         }
                     }
@@ -513,9 +518,7 @@ impl Engine<'_> {
                             kind: &resource.kind,
                             error: &message,
                         });
-                        failures
-                            .borrow_mut()
-                            .push(format!("{}: {message}", resource.id));
+                        failures.borrow_mut().push(error.context(&resource.id));
                         false
                     }
                 }
@@ -582,13 +585,26 @@ impl Engine<'_> {
                 .filter(|id| !declared.contains(id.as_str()))
                 .count();
             if pending > 0 {
-                failures.push(format!(
+                failures.push(Error::msg(format!(
                     "{pending} resource(s) that are no longer declared were left in place because the deploy did not finish"
-                ));
+                )));
             }
         }
         if !failures.is_empty() {
-            return Err(Error::msg(failures.join("\n")));
+            // Preserve a lost lock through concurrent resource diagnostics.
+            let conflict = failures
+                .iter()
+                .any(|e| e.kind() == spelter_core::ErrorKind::Conflict);
+            let message = failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(if conflict {
+                Error::conflict(message)
+            } else {
+                Error::msg(message)
+            });
         }
 
         let attrs = attrs.into_inner();
@@ -612,6 +628,7 @@ impl Engine<'_> {
             let recorded: Option<Sealed> = settled(&seal(&known(&outputs), None, self.runtime)?);
             self.state
                 .put_outputs(
+                    token,
                     &stack,
                     &stage,
                     recorded

@@ -109,7 +109,7 @@ impl Engine<'_> {
         rows: &Rows<'_>,
         mut doomed: Vec<Doomed>,
         done: &mut Vec<(String, Action)>,
-        failures: &mut Vec<String>,
+        failures: &mut Vec<Error>,
     ) {
         while !doomed.is_empty() {
             let names: BTreeSet<String> = doomed.iter().map(|item| item.row.id.clone()).collect();
@@ -141,7 +141,7 @@ impl Engine<'_> {
                                 kind: &item.row.kind,
                                 error: &message,
                             });
-                            failures.push(format!("{}: {message}", item.row.id));
+                            failures.push(error.context(&item.row.id));
                             failed = true;
                         }
                     }
@@ -149,10 +149,10 @@ impl Engine<'_> {
             }
             if failed {
                 if !doomed.is_empty() {
-                    failures.push(format!(
+                    failures.push(Error::msg(format!(
                         "{} more resource(s) were not deleted because a delete failed",
                         doomed.len()
-                    ));
+                    )));
                 }
                 return;
             }

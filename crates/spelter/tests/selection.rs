@@ -312,7 +312,15 @@ async fn a_new_or_a_legacy_dependency_blocks_a_selected_replacement() {
         .find(|r| r.id == "Api")
         .unwrap();
     row.current.upstream.clear();
-    state.put("test", "unit", &row).await.unwrap();
+    state
+        .put(
+            state.lock("test", "unit").await.unwrap().token(),
+            "test",
+            "unit",
+            &row,
+        )
+        .await
+        .unwrap();
     cloud.clear_log();
     let err = stack("us", false).deploy(&scope).await.unwrap_err();
     assert!(err.to_string().contains("Api"), "{err}");

@@ -495,7 +495,12 @@ impl App {
         lock.run(self.snapshot(state.as_ref(), &stage)).await
     }
 
-    async fn install(&self, store: &dyn StateStore, archive: &crate::StateArchive) -> Result<()> {
+    async fn install(
+        &self,
+        token: &str,
+        store: &dyn StateStore,
+        archive: &crate::StateArchive,
+    ) -> Result<()> {
         self.deploy.runtime.verify_archive(archive)?;
         let current = self.snapshot(store, &archive.stage).await?;
         if &current == archive {
@@ -504,7 +509,7 @@ impl App {
         if !current.is_empty() {
             return Err(Error::conflict("the destination stage already has state"));
         }
-        store.restore(archive).await?;
+        store.restore(token, archive).await?;
         if &self.snapshot(store, &archive.stage).await? != archive {
             return Err(Error::conflict(
                 "the restored stage does not match the source",
@@ -523,7 +528,9 @@ impl App {
         archive.check(&self.name, &stage)?;
         let state = &self.deploy.state;
         let lock = state.lock(&self.name, &stage).await?;
-        lock.run(self.install(state.as_ref(), archive)).await
+        let token = lock.token().to_owned();
+        lock.run(self.install(&token, state.as_ref(), archive))
+            .await
     }
 
     /// Transfer the selected stage to another store without running any providers.
@@ -537,10 +544,12 @@ impl App {
         let stage = self.stage(options)?;
         let source = self.deploy.state.as_ref();
         let held = source.lock(&self.name, &stage).await?;
+        let token = held.token().to_owned();
         held.run(async {
             let target = destination.lock(&self.name, &stage).await?;
+            let dest_token = target.token().to_owned();
             target
-                .run(self.transfer_locked(&stage, source, destination))
+                .run(self.transfer_locked(&stage, source, destination, &token, &dest_token))
                 .await
         })
         .await
@@ -551,14 +560,16 @@ impl App {
         stage: &str,
         source: &dyn StateStore,
         destination: &dyn StateStore,
+        token: &str,
+        dest_token: &str,
     ) -> Result<()> {
         let archive = self.snapshot(source, stage).await?;
         if archive.is_empty() {
             return Ok(());
         }
         archive.check(&self.name, stage)?;
-        let clear = source.prepare_clear(&self.name, stage)?;
-        self.install(destination, &archive).await?;
+        let clear = source.prepare_clear(token, &self.name, stage)?;
+        self.install(dest_token, destination, &archive).await?;
         clear.await
             .context("the destination was verified but the source could not be cleared. Retry the migration before deploying")
     }
@@ -572,10 +583,11 @@ impl App {
         let stage = self.stage(options)?;
         let state = &self.deploy.state;
         let lock = state.lock(&self.name, &stage).await?;
-        lock.run(self.forget_locked(&stage, id)).await
+        let token = lock.token().to_owned();
+        lock.run(self.forget_locked(&token, &stage, id)).await
     }
 
-    async fn forget_locked(&self, stage: &str, id: &str) -> Result<()> {
+    async fn forget_locked(&self, token: &str, stage: &str, id: &str) -> Result<()> {
         let state = &self.deploy.state;
         let rows = state.list(&self.name, stage).await?;
         let Some(row) = rows.iter().find(|row| row.id == id) else {
@@ -598,7 +610,7 @@ impl App {
                 )));
             }
         }
-        state.remove(&self.name, stage, id).await
+        state.remove(token, &self.name, stage, id).await
     }
 
     /// The state rows of a stage. Filters match recorded IDs directly,

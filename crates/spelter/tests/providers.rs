@@ -78,7 +78,15 @@ async fn a_type_alias_and_new_provider_version_reconcile_once_and_keep_the_same_
     let mut row = app.resources(&options()).await.unwrap().pop().unwrap();
     row.kind = "Legacy.Widget".into();
     row.current.version = 0;
-    state.put("demo", "unit", &row).await.unwrap();
+    state
+        .put(
+            state.lock("demo", "unit").await.unwrap().token(),
+            "demo",
+            "unit",
+            &row,
+        )
+        .await
+        .unwrap();
     cloud.clear_log();
     assert_eq!(
         app.deploy(&options()).await.unwrap().action("Data"),
@@ -91,7 +99,15 @@ async fn a_type_alias_and_new_provider_version_reconcile_once_and_keep_the_same_
     assert_eq!(cloud.log(), ["observe Data"]);
     assert!(app.plan(&options()).await.unwrap().is_noop());
     row.current.version = 2;
-    state.put("demo", "unit", &row).await.unwrap();
+    state
+        .put(
+            state.lock("demo", "unit").await.unwrap().token(),
+            "demo",
+            "unit",
+            &row,
+        )
+        .await
+        .unwrap();
     assert!(
         app.plan(&options())
             .await
@@ -393,7 +409,15 @@ async fn upgrades_preserve_references_and_only_commit_after_approval() {
     .rename("name", "legacy_name")
     .unwrap();
     assert_eq!(row.links[0].pointer, "/props/legacy_name");
-    state.put("demo", "unit", &row).await.unwrap();
+    state
+        .put(
+            state.lock("demo", "unit").await.unwrap().token(),
+            "demo",
+            "unit",
+            &row,
+        )
+        .await
+        .unwrap();
     let plan = app.plan(&opts).await.unwrap();
     assert_eq!(plan.change("B").unwrap().action, Action::Update);
     assert!(app.resources(&opts).await.unwrap().contains(&row));

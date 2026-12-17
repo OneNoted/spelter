@@ -363,6 +363,7 @@ impl StateStore for Interrupt {
     }
     fn put<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         row: &'a Row,
@@ -371,18 +372,19 @@ impl StateStore for Interrupt {
             if row.status == Status::Live {
                 self.interrupt()?;
             }
-            self.inner.put(stack, stage, row).await
+            self.inner.put(token, stack, stage, row).await
         })
     }
     fn remove<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         id: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.interrupt()?;
-            self.inner.remove(stack, stage, id).await
+            self.inner.remove(token, stack, stage, id).await
         })
     }
     fn outputs<'a>(
@@ -394,11 +396,12 @@ impl StateStore for Interrupt {
     }
     fn put_outputs<'a>(
         &'a self,
+        token: &'a str,
         stack: &'a str,
         stage: &'a str,
         outputs: Option<&'a Sealed>,
     ) -> BoxFuture<'a, Result<()>> {
-        self.inner.put_outputs(stack, stage, outputs)
+        self.inner.put_outputs(token, stack, stage, outputs)
     }
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
         self.inner.stages(stack)

@@ -61,7 +61,8 @@ async fn fork_stage(stack: &str, stage: &str, configs: &[String], root: &Path) -
             std::fs::copy(config, config_at(root, config)?)?;
         }
         let lock = destination.lock(stack, stage).await?;
-        lock.run(destination.restore(&archive)).await
+        let token = lock.token().to_owned();
+        lock.run(destination.restore(&token, &archive)).await
     })
     .await
 }

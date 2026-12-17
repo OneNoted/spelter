@@ -946,6 +946,7 @@ impl<'e> Engine<'e> {
     /// between.
     pub async fn deploy(&self, document: &Document, approver: &dyn Approver) -> Result<Deployment> {
         let lock = self.state.lock(&document.stack, &document.stage).await?;
+        let token = lock.token().to_owned();
         lock.run(async {
             let plan = self.plan(document).await?;
             if !approver.plan(&plan).await {
@@ -953,7 +954,7 @@ impl<'e> Engine<'e> {
                     "the plan was not approved; nothing was changed",
                 ));
             }
-            self.execute(plan, approver, None).await
+            self.execute(&token, plan, approver, None).await
         })
         .await
     }
@@ -962,6 +963,7 @@ impl<'e> Engine<'e> {
     /// known physical target has changed since the plan was made.
     pub async fn apply(&self, plan: Plan, approver: &dyn Approver) -> Result<Deployment> {
         let lock = self.state.lock(&plan.stack, &plan.stage).await?;
+        let token = lock.token().to_owned();
         lock.run(async {
             self.check_targets(&plan.work.document)?;
             if self.rows(&plan.stack, &plan.stage).await? != plan.work.rows
@@ -971,7 +973,7 @@ impl<'e> Engine<'e> {
                     "state has changed since this plan was made; plan again",
                 ));
             }
-            self.execute(plan, approver, None).await
+            self.execute(&token, plan, approver, None).await
         })
         .await
     }

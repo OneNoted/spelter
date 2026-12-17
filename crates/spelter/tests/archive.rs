@@ -44,7 +44,15 @@ async fn state_moves_between_stores_with_outputs_and_no_provider_writes() {
     invalid.outputs = None;
     assert!(app.import_state(&opts, &invalid).await.is_err());
     // Simulate process death after the journal is published, before outputs install.
-    store.put_outputs("archive", "unit", None).await.unwrap();
+    store
+        .put_outputs(
+            store.lock("archive", "unit").await.unwrap().token(),
+            "archive",
+            "unit",
+            None,
+        )
+        .await
+        .unwrap();
     fs::write(
         path.join("archive/unit/restore.json"),
         spelter::serde_json::to_vec(&archive).unwrap(),
@@ -92,6 +100,7 @@ async fn migration_checks_both_locks_and_recovers_an_interrupted_transfer() {
     assert!(other.stages().await.unwrap().is_empty());
     target
         .put_outputs(
+            target.lock("move", "unit").await.unwrap().token(),
             "move",
             "unit",
             Some(&spelter_core::Tree::from(
@@ -102,7 +111,15 @@ async fn migration_checks_both_locks_and_recovers_an_interrupted_transfer() {
         .unwrap();
     assert!(app.migrate_state(&opts, &target).await.is_err());
     assert_eq!(app.export_state(&opts).await.unwrap(), saved);
-    target.put_outputs("move", "unit", None).await.unwrap();
+    target
+        .put_outputs(
+            target.lock("move", "unit").await.unwrap().token(),
+            "move",
+            "unit",
+            None,
+        )
+        .await
+        .unwrap();
     // Simulate process death after verification and before clearing the source.
     other.import_state(&opts, &saved).await.unwrap();
     app.migrate_state(&opts, &target).await.unwrap();
@@ -267,10 +284,15 @@ async fn rejected_replacements_leave_the_original_stage_readable_and_lockable() 
     let mut snapshot = app.export_state(&opts).await.unwrap();
     for store in stores {
         let lock = store.lock("source", "unit").await.unwrap();
-        store.restore(&snapshot).await.unwrap();
+        store.restore(lock.token(), &snapshot).await.unwrap();
         let mut bad = snapshot.rows.clone();
         bad.insert("invalid".into(), bad["seed"].clone());
-        assert!(store.replace_rows("source", "unit", &bad).await.is_err());
+        assert!(
+            store
+                .replace_rows(lock.token(), "source", "unit", &bad)
+                .await
+                .is_err()
+        );
         drop(lock);
         let _lock = store.lock("source", "unit").await.unwrap();
         assert_eq!(
@@ -278,7 +300,7 @@ async fn rejected_replacements_leave_the_original_stage_readable_and_lockable() 
             vec![snapshot.rows["seed"].clone()]
         );
         let original = snapshot.outputs.take();
-        assert!(store.restore(&snapshot).await.is_err());
+        assert!(store.restore(_lock.token(), &snapshot).await.is_err());
         assert_eq!(store.outputs("source", "unit").await.unwrap(), original);
         snapshot.outputs = original;
     }
@@ -332,27 +354,30 @@ async fn a_store_without_migration_support_never_copies_state() {
         }
         fn put_outputs<'a>(
             &'a self,
+            token: &'a str,
             stack: &'a str,
             stage: &'a str,
             outputs: Option<&'a Sealed>,
         ) -> BoxFuture<'a, Result<()>> {
-            self.0.put_outputs(stack, stage, outputs)
+            self.0.put_outputs(token, stack, stage, outputs)
         }
         fn put<'a>(
             &'a self,
+            token: &'a str,
             stack: &'a str,
             stage: &'a str,
             row: &'a Row,
         ) -> BoxFuture<'a, Result<()>> {
-            self.0.put(stack, stage, row)
+            self.0.put(token, stack, stage, row)
         }
         fn remove<'a>(
             &'a self,
+            token: &'a str,
             stack: &'a str,
             stage: &'a str,
             id: &'a str,
         ) -> BoxFuture<'a, Result<()>> {
-            self.0.remove(stack, stage, id)
+            self.0.remove(token, stack, stage, id)
         }
     }
 

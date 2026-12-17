@@ -120,10 +120,26 @@ async fn rejected_log_requests_open_no_streams_or_run_the_declaration() {
         .pop()
         .unwrap();
     row.status = Status::Pending(Step::Update);
-    state.put("test", "unit", &row).await.unwrap();
+    state
+        .put(
+            state.lock("test", "unit").await.unwrap().token(),
+            "test",
+            "unit",
+            &row,
+        )
+        .await
+        .unwrap();
     assert!(host.logs(&options(), LogQuery::default()).await.is_err());
     row.status = Status::Live;
-    state.put("test", "unit", &row).await.unwrap();
+    state
+        .put(
+            state.lock("test", "unit").await.unwrap().token(),
+            "test",
+            "unit",
+            &row,
+        )
+        .await
+        .unwrap();
     cloud.0.lock().unwrap().destination = Some("different".into());
     assert!(host.logs(&options(), LogQuery::default()).await.is_err());
     cloud.0.lock().unwrap().destination = None;

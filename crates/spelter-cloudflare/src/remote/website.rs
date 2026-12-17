@@ -816,7 +816,15 @@ mod tests {
         for row in &mut rows {
             row.protect = row.id == "Apex";
             row.retain = row.id == "Site";
-            state.put("demo", "prod", row).await.unwrap();
+            state
+                .put(
+                    state.lock("demo", "prod").await.unwrap().token(),
+                    "demo",
+                    "prod",
+                    row,
+                )
+                .await
+                .unwrap();
             let refusal = publish(ACCOUNT)
                 .await
                 .expect_err("changed lifecycle policy");
@@ -833,7 +841,15 @@ mod tests {
             );
             row.protect = false;
             row.retain = false;
-            state.put("demo", "prod", row).await.unwrap();
+            state
+                .put(
+                    state.lock("demo", "prod").await.unwrap().token(),
+                    "demo",
+                    "prod",
+                    row,
+                )
+                .await
+                .unwrap();
         }
         assert!(live.lock().unwrap().writes.is_empty());
     }

@@ -202,7 +202,15 @@ async fn stale_targets_backends_state_and_late_conflicts_stop_before_writes() {
     cloud.clear_log();
     let mut row = app.resources(&options()).await.unwrap().remove(0);
     row.protect = true;
-    state.put("test", "unit", &row).await.unwrap();
+    state
+        .put(
+            state.lock("test", "unit").await.unwrap().token(),
+            "test",
+            "unit",
+            &row,
+        )
+        .await
+        .unwrap();
     assert!(app.apply_saved(&saved, digest, false).await.is_err());
     assert!(cloud.log().is_empty());
 }

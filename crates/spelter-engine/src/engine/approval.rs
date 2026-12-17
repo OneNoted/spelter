@@ -562,6 +562,7 @@ impl Engine<'_> {
             ));
         }
         let lock = self.state.lock(&document.stack, &document.stage).await?;
+        let token = lock.token().to_owned();
         lock.run(async {
             let mut engine = self.reviewing();
             engine.options.selection = saved.review.selection.clone();
@@ -569,7 +570,9 @@ impl Engine<'_> {
             let previous = saved.check_base(&plan.work.rows)?;
             let candidate = engine.review(&plan).await?;
             let guard = saved.authorize(&candidate, previous, proof)?;
-            let deployed = engine.execute(plan, &ApprovePlanned, Some(&guard)).await?;
+            let deployed = engine
+                .execute(&token, plan, &ApprovePlanned, Some(&guard))
+                .await?;
             let receipt = Receipt {
                 approval: saved.sha256.clone(),
                 previous: guard.previous,
