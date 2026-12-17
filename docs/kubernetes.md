@@ -20,8 +20,8 @@ cargo spelter dev --port 0
 Open the printed loopback address. Edit the greeting in `src/main.rs` and
 save. Spelter rebuilds the service and rolls out the ConfigMap change. Stop
 with Ctrl-C. The [starter](../crates/cargo-spelter/templates/kubernetes.rs)
-is one ordinary Rust binary. The default `deploy` feature selects the stack
-entry point. The image build turns it off and uses the runtime dispatcher.
+is one ordinary Rust binary. The same `main` deploys the stack and, built
+for the image, runs in the pod.
 
 To check the whole build without a cluster, run
 `cargo spelter document --closed --stage preview` in the new project.
@@ -120,11 +120,11 @@ its trust settings. A kubeconfig context name alone cannot authorize a move.
 
 ## Declare a workload
 
-The [Links manifest](../examples/links/Cargo.toml) keeps the deployment
-feature out of the application image. The binary named `spelter` imports
-the application's stack. `cargo spelter` enables the binary's
-`required-features = ["deploy"]`. The workload binary only needs the binding
-and runtime parts of `spelter-kubernetes`, enabled by default in Links.
+One `main` deploys the stack and runs in every pod. The image build sets
+`--cfg spelter_function`, which leaves the Kubernetes client, image tools
+and cluster credentials out of the pod's binary. The provider tells each
+pod which workload it is through `SPELTER_FUNCTION`, and the program finds
+that workload's code the way it declared it.
 
 ```rust
 use spelter::{Outputs, Result, Scope, outputs};
@@ -232,8 +232,8 @@ A `Server` is also a [`Process`](../crates/spelter-kubernetes/src/process.rs).
 Implement `Process` directly for jobs and background workers. Use
 `Process::configure` for defaults such as a single-writer rollout.
 `image.deployment::<Api>()`, `image.job::<Migration>()` and
-`image.cron_job::<Cleanup>("0 3 * * *")` select the same typed entry points
-as the runtime dispatcher. Use `.after(&migration)` when startup must wait
+`image.cron_job::<Cleanup>("0 3 * * *")` run that type's code in the pod.
+Use `.after(&migration)` when startup must wait
 for a Job to complete. A changed Job template gets a new physical name.
 Write migrations so retries are safe.
 
@@ -249,31 +249,11 @@ drain requests on SIGTERM during rollout or deletion. The
 [starter](../crates/cargo-spelter/templates/kubernetes.rs) shows the whole
 service in one file.
 
-Register each entry once in the [workload binary](../examples/links/src/main.rs).
-
-```rust
-use links::{Analytics, Cleanup, Gateway, Management, Migration, Redirect};
-
-#[tokio::main]
-async fn main() -> spelter::Result<()> {
-    spelter_kubernetes::dispatch!(Gateway, Management, Redirect, Analytics, Migration, Cleanup)
-        .await
-}
-```
-
-The dispatcher puts its table in the ELF executable. The planner checks
-the actual compiled image without running application code. A missing
-process, a duplicate, a different port or a binding mismatch stops the
-plan. `.args(...)` appends arguments after the process
-name. A typed process supplies its own command and bindings.
-
-The table covers derived fields, tuples, nested clients and the service
-names, ports and key references of built-in Kubernetes bindings. Changing
-a type alias from the Redis publisher to the consumer changes the
-contract even though the field's spelling stays the same. Custom clients
-can supply `Bindings::CONTRACT` for settings that affect their wiring.
-The table cannot establish the behaviour of application code. Raw
-commands and third-party images do not have this check.
+The program that declares a workload is the program its pod runs, so the
+pod's code and its declaration cannot disagree. Planning checks that the
+built executable is static, targets the nodes and carries no deployer: a
+project whose cargo config keeps the runtime flag from the compiler is
+refused with the reason. `.args(...)` passes arguments to the container.
 
 ## Objects, custom resources and charts
 

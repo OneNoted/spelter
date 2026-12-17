@@ -1,5 +1,4 @@
 //! Run only on a fresh cluster created by scripts/check kubernetes.
-#![cfg(feature = "deploy")]
 
 use std::process::Command;
 
@@ -340,7 +339,6 @@ data:
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn rust_binary_delivered_by_digest() -> Result<()> {
-    use spelter_kubernetes::{Job, RustImage};
     let opts = Options::stage("test");
     let ns = format!("rust-{}", std::process::id());
     let name = ns.clone();
@@ -350,17 +348,14 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
         .program(move |cx| {
             let name = name.clone();
             async move {
-                let image = RustImage::new("links")
-                    .package("links")
-                    .no_default_features()
-                    .build(&cx)?;
+                let image = fixture(&cx)?;
                 let namespace = Namespace::dedicated(&cx, name)?;
-                namespace.deploy(Job::new("probe", image).args(["--help"]))?;
+                namespace.deploy(image.job::<kubernetes_fixture::Hello>())?;
                 Ok(())
             }
         });
     let plan = app.plan(&opts).await?;
-    let delivery = plan.change("links-image").unwrap();
+    let delivery = plan.change("kubernetes-fixture-image").unwrap();
     assert_eq!(delivery.action, Action::Create);
     assert_eq!(delivery.retain, Some(true));
     app.deploy(&opts).await?;
@@ -375,6 +370,9 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
         ])
         .contains("@sha256:")
     );
+    // The image is this package's program, which found the job by its ID.
+    let logs = kubectl(&["-n", &ns, "logs", "-l", "app.kubernetes.io/name=hello"]);
+    assert!(logs.contains("hello from the image"), "{logs}");
     assert_eq!(app.drift(&opts).await?.exit_code(), 0);
     assert!(app.plan(&opts).await?.is_noop());
     app.destroy(&opts).await?;
@@ -850,17 +848,8 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
     Ok(())
 }
 
-// The probe uses ring, which compiles C. On x86-64 Linux the host gcc can
-// build its freestanding C for musl.
-fn fixture_image() -> spelter_kubernetes::RustImage {
-    spelter_kubernetes::RustImage::new("kubernetes-fixture")
-        .package("kubernetes-fixture")
-        .linker("rust-lld")
-        .c_compiler("gcc")
-}
-
 fn fixture(cx: &spelter::Scope) -> Result<spelter_kubernetes::Image> {
-    fixture_image().build(cx)
+    kubernetes_fixture::image().build(cx)
 }
 
 #[tokio::test]
@@ -1902,7 +1891,9 @@ async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
         .program(move |cx| {
             let (name, roots) = (name.clone(), roots.clone());
             async move {
-                let image = fixture_image().ca_certificates(roots).build(&cx)?;
+                let image = kubernetes_fixture::image()
+                    .ca_certificates(roots)
+                    .build(&cx)?;
                 let ns = Namespace::dedicated(&cx, name)?;
                 ns.deploy(image.job::<kubernetes_fixture::Probe>())?;
                 Ok(())

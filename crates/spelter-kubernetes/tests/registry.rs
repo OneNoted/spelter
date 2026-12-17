@@ -1,5 +1,4 @@
 //! Delivery to a private, disposable TLS registry (see scripts/check kubernetes).
-#![cfg(feature = "deploy")]
 
 use spelter::{MemoryState, Options, Result, Stack};
 use spelter_kubernetes::{Kubernetes, RustImage};
@@ -20,7 +19,6 @@ async fn publish_an_immutable_manifest_and_confirm_the_digest() -> Result<()> {
             async move {
                 RustImage::new("links")
                     .package("links")
-                    .no_default_features()
                     .repository(repo)
                     .build(&cx)?;
                 Ok(())

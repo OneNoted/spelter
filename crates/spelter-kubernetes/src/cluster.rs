@@ -1,5 +1,8 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+#[cfg(not(spelter_function))]
+use std::{collections::BTreeMap, sync::Arc};
+use std::{path::PathBuf, time::Duration};
 
+#[cfg(not(spelter_function))]
 use kube::{
     Api, Client, Config,
     api::{ApiResource, DynamicObject},
@@ -7,11 +10,15 @@ use kube::{
     core::GroupVersionKind,
     discovery::{Scope, pinned_kind},
 };
+#[cfg(not(spelter_function))]
 use spelter::{Error, Result, ResultExt, bail};
+#[cfg(not(spelter_function))]
 use tokio::sync::{OnceCell, RwLock};
 
-use crate::{kind::Kind, object::Manifest};
+#[cfg(not(spelter_function))]
+use crate::{kind::Kind, manifest::Manifest};
 
+#[cfg(not(spelter_function))]
 spelter::contribute!(spelter::AuthProvider {
     name: "kubernetes",
     environment: &["KUBECONFIG", "SPELTER_KUBE_CONTEXT", "SPELTER_PROFILE"],
@@ -28,8 +35,10 @@ spelter::contribute!(spelter::AuthProvider {
     login: None,
 });
 
+#[cfg(not(spelter_function))]
 type Discovery = BTreeMap<(String, String), (ApiResource, bool)>;
 
+#[cfg(not(spelter_function))]
 pub(crate) struct Session {
     pub destination: String,
     pub(crate) client: Client,
@@ -38,12 +47,16 @@ pub(crate) struct Session {
 
 /// A lazy client. Anonymous selections of the current context are intentionally
 /// unsupported. A context name is a selector, not the identity of the cluster.
+///
+/// A program built to run in a pod names this type and never connects.
 #[derive(Clone)]
 pub struct Kubernetes {
     context: Option<String>,
     path: Option<PathBuf>,
+    #[cfg(not(spelter_function))]
     session: Arc<OnceCell<Session>>,
     pub(crate) timeout: Duration,
+    #[cfg(not(spelter_function))]
     pub(crate) dev_kind: Option<Kind>,
 }
 
@@ -52,8 +65,10 @@ impl Default for Kubernetes {
         Self {
             context: None,
             path: None,
+            #[cfg(not(spelter_function))]
             session: Arc::default(),
             timeout: Duration::from_secs(180),
+            #[cfg(not(spelter_function))]
             dev_kind: None,
         }
     }
@@ -81,7 +96,10 @@ impl Kubernetes {
         self.timeout = timeout;
         self
     }
+}
 
+#[cfg(not(spelter_function))]
+impl Kubernetes {
     pub(crate) fn selected(&self) -> Result<String> {
         self.context.clone()
             .or_else(|| spelter::profile_for("SPELTER_KUBE_CONTEXT"))
@@ -214,6 +232,7 @@ impl Kubernetes {
     }
 }
 
+#[cfg(not(spelter_function))]
 impl Kubernetes {
     pub(crate) async fn definition_present(&self, props: &crate::ObjectProps) -> Result<bool> {
         use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;

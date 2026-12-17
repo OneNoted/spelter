@@ -20,7 +20,6 @@ const READY: &str = "/ready";
 
 /// The database and caches use disposable pod storage. For durable stages
 /// supply managed services and existing Secret keys.
-#[cfg(feature = "deploy")]
 pub async fn stack(cx: spelter::Scope) -> Result<spelter::Outputs> {
     use spelter_kubernetes::{Namespace, RustImage};
 

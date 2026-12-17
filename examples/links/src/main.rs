@@ -1,7 +1,10 @@
-use links::{Analytics, Cleanup, Gateway, Management, Migration, Redirect};
+//! The stack. Deploy it with `cargo spelter deploy`.
+//!
+//! This same binary is what every pod runs: deploying builds it for Linux
+//! into an image, and inside a pod it runs the workload that the pod is.
 
-#[tokio::main]
-async fn main() -> spelter::Result<()> {
-    spelter_kubernetes::dispatch!(Gateway, Management, Redirect, Analytics, Migration, Cleanup)
-        .await
+use spelter::{App, Stack};
+
+fn main() -> App {
+    Stack::new("links").program(links::stack)
 }

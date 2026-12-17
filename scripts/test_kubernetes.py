@@ -478,8 +478,7 @@ def check(root):
             raise SystemExit(f"scripts/check kubernetes needs {tool} on PATH")
     target = Path(json.loads(output(env, "cargo", "metadata", "--locked", "--format-version=1",
                                     "--no-deps"))["target_directory"])
-    run(env, "cargo", "build", "--locked", "-p", "links", "-p", "cargo-spelter",
-        "--features", "links/deploy", "--bins")
+    run(env, "cargo", "build", "--locked", "-p", "links", "-p", "cargo-spelter", "--bins")
     env["PATH"] = str(target / "debug") + os.pathsep + env["PATH"]
     # Another dependency can enable ring in the same process as AWS-LC.
     # This combination used to panic while opening the Kubernetes client.
@@ -494,7 +493,7 @@ def check(root):
             run(publishing, *test, "registry", "--", "--ignored")
         with tempfile.TemporaryDirectory(prefix="starter-", dir=root) as work:
             starter(env, Path(work))
-        links(env, root, target / "debug/spelter")
+        links(env, root, target / "debug/links")
     run_suite([sys.executable, ROOT / "scripts/test_links_reload.py"], cwd=ROOT, env=env)
 
 

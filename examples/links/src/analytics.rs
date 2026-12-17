@@ -18,7 +18,6 @@ pub struct Analytics {
 impl Process for Analytics {
     const NAME: &'static str = "analytics";
 
-    #[cfg(feature = "deploy")]
     fn configure(deployment: spelter_kubernetes::Deployment) -> spelter_kubernetes::Deployment {
         deployment.recreate()
     }

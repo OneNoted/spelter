@@ -1,18 +1,23 @@
 //! Optional generation for disposable installs. The general workload API
 //! needs only Secret references. No provider path reads a Secret body.
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(spelter_function))]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
+#[cfg(not(spelter_function))]
 use k8s_openapi::api::core::v1::Secret;
+#[cfg(not(spelter_function))]
 use kube::{
     Api, ResourceExt as _,
     api::{DeleteParams, ObjectMeta, PostParams, Preconditions},
 };
-use spelter::{
-    Apply, Delete, Error, Forecast, Found, Handle, Identity, Observe, Planning, Provider,
-    ResourceExt, Result, bail,
-};
+#[cfg(not(spelter_function))]
+use spelter::{Apply, Delete, Forecast, Found, Identity, Observe, Planning, Provider};
+use spelter::{Error, Handle, ResourceExt, Result, bail};
 
-use crate::{Kubernetes, Namespace, object::OWNER};
+#[cfg(not(spelter_function))]
+use crate::manifest::OWNER;
+use crate::{Kubernetes, Namespace};
 
 #[spelter::resource("Kubernetes.RandomSecret", attrs = RandomSecretAttrs, provider = Kubernetes)]
 pub struct RandomSecret {
@@ -31,15 +36,15 @@ pub struct RandomSecretAttrs {
 }
 
 fn validate<'a>(ns: &str, name: &str, keys: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    if !crate::object::dns_label(ns)
+    if !crate::manifest::dns_label(ns)
         || name.len() > 253
-        || !name.split('.').all(crate::object::dns_label)
+        || !name.split('.').all(crate::manifest::dns_label)
     {
         bail!("invalid namespace or Secret name");
     }
     let mut seen = BTreeSet::new();
     for key in keys {
-        if !crate::object::valid_data_key(key) || !seen.insert(key) {
+        if !crate::manifest::valid_data_key(key) || !seen.insert(key) {
             bail!("invalid or duplicate Kubernetes Secret key name");
         }
     }
@@ -110,7 +115,7 @@ impl Namespace {
                 digest: None,
             },
         );
-        let (cx, ns) = (self.cx.at_caller(), self.clone());
+        let (cx, ns) = (crate::namespace::at_caller(&self.cx), self.clone());
         let name = name.to_owned();
         self.cx.on_settle(move || {
             let physical = ns.catalog.lock().unwrap().secret_name(&name);
@@ -125,6 +130,7 @@ impl Namespace {
     }
 }
 
+#[cfg(not(spelter_function))]
 impl Kubernetes {
     async fn secret_api(&self, props: &RandomSecretProps) -> Result<Api<Secret>> {
         validate(
@@ -139,6 +145,7 @@ impl Kubernetes {
     }
 }
 
+#[cfg(not(spelter_function))]
 impl Provider<RandomSecret> for Kubernetes {
     fn describe(&self, request: &spelter::Inspection<'_>) -> spelter::Description {
         spelter::Description {

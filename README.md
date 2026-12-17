@@ -48,7 +48,8 @@ pub struct Gateway {
 You can trace each dependency to its Rust field before starting a cluster.
 
 [The application](examples/links/src/lib.rs) chooses which services to run
-and how to order migrations. Its entire [stack entry point](examples/links/spelter.rs) is
+and how to order migrations. Its entire [`main`](examples/links/src/main.rs), which
+deploys the stack and runs in every pod, is
 
 ```rust
 use spelter::{App, Stack};

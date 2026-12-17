@@ -28,13 +28,10 @@ def core():
     run("cargo", "clippy", "--locked", "--workspace", "--all-features", "--all-targets", "--", "-D", "warnings")
     run("cargo", "doc", "--locked", "--no-deps", "--workspace", "--all-features",
         env=dict(os.environ, RUSTDOCFLAGS="-Dwarnings"))
-    run("cargo", "doc", "--locked", "--no-deps", "-p", "spelter-kubernetes", "--no-default-features",
-        env=dict(os.environ, RUSTDOCFLAGS="-Dwarnings"))
-    run("cargo", "test", "--locked", "-p", "spelter-kubernetes", "--no-default-features")
     run("cargo", "test", "--locked", "--workspace", "--all-features")
     if os.name == "posix":
         run("cargo", "build", "--locked", "--all-features", "-p", "notes", "-p", "triage",
-            "-p", "links", "--bin", "notes", "--bin", "triage", "--bin", "spelter")
+            "-p", "links", "--bin", "notes", "--bin", "triage", "--bin", "links")
         run("python3", "scripts/test_auth.py")
     runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function")
     # The run-time half of the SDK, as a Worker would build it.
@@ -49,7 +46,10 @@ def core():
         crates = {line.split()[0] for line in tree.splitlines() if line}
         unexpected = crates & {"aws-sdk-cloudwatchlogs", "aws-sdk-iam", "aws-sdk-ssm", "spelter-cli", "spelter-engine", "notify", "kube", "k8s-openapi"}
         if package == "links":
-            unexpected |= crates & {"object", "aws-lc-sys"}
+            # A pod's binary has no Kubernetes client, image tools or TLS
+            # stack of the deployer's.
+            unexpected |= crates & {"kube-client", "kube-core", "object", "aws-lc-sys", "rustls",
+                                    "tar", "flate2", "serde_yaml_ng", "tempfile", "webpki-root-certs"}
         if unexpected:
             raise SystemExit(f"{package} includes deploy dependencies {sorted(unexpected)}")
         if ("aws-sdk-lambda" in crates) != (package == "jobs"):

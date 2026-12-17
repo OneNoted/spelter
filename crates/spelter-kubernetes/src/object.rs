@@ -8,7 +8,6 @@ use kube::{
     api::{DeleteParams, DynamicObject, Patch, PatchParams, PostParams, Preconditions},
     core::{Status, response::StatusCause},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spelter::{
     Apply, Delete, Error, Forecast, Found, Identity, Observe, Planning, Provider, Result, bail,
@@ -16,14 +15,22 @@ use spelter::{
 use tokio::time::{Instant, sleep};
 
 use crate::{
-    Kubernetes,
+    Kubernetes, Manifest, ObjectAttrs,
+    manifest::{OWNER, ObjectKind},
     rollout::{Restarts, deployment, rolling_deployment},
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
 
-pub(crate) const OWNER: &str = "spelter.run/owner";
 /// The versions of the Secrets that a long-running pod template reads.
 pub(crate) const SECRETS: &str = "spelter.run/secrets";
+
+impl Manifest {
+    fn desired(&self, owner: &str) -> Value {
+        let mut desired = self.0.clone();
+        desired["metadata"]["annotations"][OWNER] = json!(owner);
+        desired
+    }
+}
 
 /// Secrets read by a pod template whose containers keep running. Kubelet
 /// resolves a Secret only when a container starts. A Job's new pods
@@ -62,210 +69,6 @@ fn secret_names(manifest: &Manifest) -> BTreeSet<String> {
         }
     }
     names
-}
-
-/// A single, public object with a stable name. There is deliberately no
-/// constructor for Secret bodies. Use a secretKeyRef or a mounted volume.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(try_from = "Value")]
-pub struct Manifest(Value);
-
-pub(crate) fn dns_label(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 63
-        && !s.starts_with('-')
-        && !s.ends_with('-')
-        && s.bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-}
-
-/// Kubernetes applies the same syntax to Secret and ConfigMap keys.
-pub(crate) fn valid_data_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 253
-        && key != "."
-        && !key.starts_with("..")
-        && key
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-}
-
-impl TryFrom<Value> for Manifest {
-    type Error = Error;
-
-    fn try_from(value: Value) -> Result<Self> {
-        for pointer in ["/apiVersion", "/kind", "/metadata/name"] {
-            if value
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-            {
-                bail!("Kubernetes object needs {pointer}");
-            }
-        }
-        let manifest = Self(value);
-        let value = &manifest.0;
-        if value["apiVersion"] == "v1" && manifest.kind() == "ConfigMap" {
-            for field in ["data", "binaryData"] {
-                if value[field].is_null() {
-                    continue;
-                }
-                let Some(entries) = value[field].as_object() else {
-                    bail!("ConfigMap {} needs an object at {field}", manifest.name());
-                };
-                for key in entries.keys() {
-                    if !valid_data_key(key) {
-                        bail!("ConfigMap {} has an invalid key {key:?}", manifest.name());
-                    }
-                    if field == "binaryData" && value["data"].get(key).is_some() {
-                        bail!(
-                            "ConfigMap {} repeats key {key:?} in data and binaryData",
-                            manifest.name()
-                        );
-                    }
-                }
-            }
-        }
-        if manifest.kind().eq_ignore_ascii_case("Secret") || manifest.kind().ends_with("List") {
-            bail!("declare individual public objects and refer to existing Secrets by name");
-        }
-        if manifest.kind().eq_ignore_ascii_case("Namespace")
-            && matches!(
-                manifest.name(),
-                "default" | "kube-public" | "kube-system" | "kube-node-lease"
-            )
-        {
-            bail!("use an existing namespace for reserved Kubernetes namespaces");
-        }
-        let metadata = &value["metadata"];
-        for field in ["annotations", "labels"] {
-            if let Some(map) = metadata.get(field).filter(|v| !v.is_null())
-                && !map
-                    .as_object()
-                    .is_some_and(|values| values.values().all(Value::is_string))
-            {
-                bail!("metadata.{field} must be a map of string values");
-            }
-        }
-        if manifest.version().starts_with('/') || manifest.version().matches('/').count() > 1 {
-            bail!("invalid Kubernetes apiVersion");
-        }
-        for field in [
-            "generateName",
-            "uid",
-            "resourceVersion",
-            "managedFields",
-            "deletionTimestamp",
-            "generation",
-        ] {
-            if metadata.get(field).is_some_and(|field| !field.is_null()) {
-                bail!("remove server metadata.{field} before declaring a Kubernetes object");
-            }
-        }
-        if metadata["annotations"].get(OWNER).is_some()
-            || metadata["annotations"]
-                .get("kubectl.kubernetes.io/last-applied-configuration")
-                .is_some()
-        {
-            bail!("remove ownership and last-applied annotations");
-        }
-        if metadata
-            .get("namespace")
-            .is_some_and(|ns| !ns.as_str().is_some_and(dns_label))
-        {
-            bail!("Kubernetes namespace must be a DNS label of 1–63 characters");
-        }
-        if !value["status"].is_null() {
-            bail!("Kubernetes status is managed by the controller");
-        }
-        for part in [
-            manifest.name(),
-            manifest.namespace().unwrap_or("-"),
-            manifest.kind(),
-            manifest.group_version().1,
-        ] {
-            if !part
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
-                || matches!(part, "" | "." | "..")
-            {
-                bail!("invalid Kubernetes name, version or kind");
-            }
-        }
-        let group = manifest.group_version().0;
-        if !group
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
-            || matches!(group, "." | "..")
-        {
-            bail!("invalid Kubernetes API group");
-        }
-        Ok(manifest)
-    }
-}
-
-impl Manifest {
-    /// Accept a native k8s-openapi type or the equivalent JSON value.
-    pub fn new(object: impl Serialize) -> Result<Self> {
-        serde_json::to_value(object)?.try_into()
-    }
-
-    pub fn as_json(&self) -> &Value {
-        &self.0
-    }
-    pub fn name(&self) -> &str {
-        self.0["metadata"]["name"].as_str().unwrap()
-    }
-    pub fn namespace(&self) -> Option<&str> {
-        self.0["metadata"]["namespace"].as_str()
-    }
-    pub fn kind(&self) -> &str {
-        self.0["kind"].as_str().unwrap()
-    }
-    pub fn version(&self) -> &str {
-        self.0["apiVersion"].as_str().unwrap()
-    }
-    pub(crate) fn group_version(&self) -> (&str, &str) {
-        self.version()
-            .split_once('/')
-            .unwrap_or(("", self.version()))
-    }
-    // Changing the API version of an object does not allocate another object.
-    pub(crate) fn key(&self) -> String {
-        let group = self.group_version().0;
-        format!(
-            "{}/{}/{}/{}",
-            if group.is_empty() { "core" } else { group },
-            self.kind(),
-            self.namespace().unwrap_or("-"),
-            self.name()
-        )
-    }
-
-    fn desired(&self, owner: &str) -> Value {
-        let mut desired = self.0.clone();
-        desired["metadata"]["annotations"][OWNER] = json!(owner);
-        desired
-    }
-}
-
-/// One graph node for each object, including objects expanded from charts.
-/// Dependencies are ordinary references and are never sent to the API.
-#[spelter::resource("Kubernetes.Object", attrs = ObjectAttrs, provider = Kubernetes)]
-pub struct Object {
-    #[prop(required)]
-    pub manifest: Manifest,
-    pub after: Vec<String>,
-    /// The CRD that this object depends on, when installed in one graph.
-    pub definition: Option<String>,
-}
-
-#[spelter::attrs]
-pub struct ObjectAttrs {
-    pub name: String,
-    pub uid: String,
-    pub digest: String,
-    pub ready: bool,
 }
 
 // Compare only the fields declared by this stack. Kubernetes defaults fields
@@ -973,10 +776,10 @@ impl Kubernetes {
     }
 }
 
-impl Provider<Object> for Kubernetes {
+impl<R: ObjectKind> Provider<R> for Kubernetes {
     fn logs(
         &self,
-        target: Observe<'_, Object>,
+        target: Observe<'_, R>,
         query: spelter::LogQuery,
     ) -> Result<Option<spelter::LogStream>> {
         crate::logs::source(self, target, query)
@@ -994,11 +797,11 @@ impl Provider<Object> for Kubernetes {
         Ok(Some(self.session().await?.destination.clone()))
     }
 
-    fn physical_key(&self, _: Identity<'_>, props: &ObjectProps) -> Result<String> {
+    fn physical_key(&self, _: Identity<'_>, props: &crate::ObjectProps) -> Result<String> {
         Ok(props.manifest.key())
     }
 
-    async fn observe(&self, req: Observe<'_, Object>) -> Result<Option<Found<ObjectAttrs>>> {
+    async fn observe(&self, req: Observe<'_, R>) -> Result<Option<Found<ObjectAttrs>>> {
         let manifest = &req.props.manifest;
         if !self.definition_present(req.props).await? {
             return Ok(None);
@@ -1016,7 +819,7 @@ impl Provider<Object> for Kubernetes {
         }))
     }
 
-    async fn plan(&self, req: Planning<'_, Object>) -> Result<Forecast<Object>> {
+    async fn plan(&self, req: Planning<'_, R>) -> Result<Forecast<R>> {
         let Some(props) = req.props else {
             return Ok(req.forecast());
         };
@@ -1026,7 +829,7 @@ impl Provider<Object> for Kubernetes {
             .prior
             .is_some_and(|prior| prior.props.manifest.key() != manifest.key())
         {
-            return Ok(Forecast::<Object>::replace().know(|out| &out.name, &name));
+            return Ok(Forecast::<R>::replace().know(|out| &out.name, &name));
         }
         if !self.definition_present(props).await? {
             return Ok(req.forecast().know(|out| &out.name, &name));
@@ -1080,9 +883,7 @@ impl Provider<Object> for Kubernetes {
                 {
                     // The plan's changed props name the fields. The same name
                     // cannot exist twice, so the old object goes first.
-                    return Ok(
-                        Forecast::<Object>::replace_delete_first().know(|out| &out.name, &name)
-                    );
+                    return Ok(Forecast::<R>::replace_delete_first().know(|out| &out.name, &name));
                 }
                 return Err(refused(&api, manifest, req.identity.instance, &status).await?);
             }
@@ -1090,7 +891,7 @@ impl Provider<Object> for Kubernetes {
         Ok(req.forecast().know(|out| &out.name, &name))
     }
 
-    async fn apply(&self, req: Apply<'_, Object>) -> Result<ObjectAttrs> {
+    async fn apply(&self, req: Apply<'_, R>) -> Result<ObjectAttrs> {
         let manifest = &req.props.manifest;
         let api = self.api(manifest).await?;
         let current = api.get_opt(manifest.name()).await.map_err(classify)?;
@@ -1175,7 +976,7 @@ impl Provider<Object> for Kubernetes {
         Ok(attrs)
     }
 
-    async fn delete(&self, req: Delete<'_, Object>) -> Result<()> {
+    async fn delete(&self, req: Delete<'_, R>) -> Result<()> {
         if !self.definition_present(req.props).await? {
             return Ok(());
         }

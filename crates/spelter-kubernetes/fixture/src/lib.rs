@@ -1,9 +1,11 @@
 //! Typed processes for the cluster tests in `spelter-kubernetes`. The tests
-//! declare these types and build this package's binary into the image.
+//! declare these types and build this package's binary into the image. A
+//! pod runs this package's own program, which declares the same workloads
+//! under the same IDs, to find its process.
 use std::time::Duration;
 
-use spelter::{Bindings, Connected, Connector, Result, bail};
-use spelter_kubernetes::{Process, service};
+use spelter::{Bindings, Connected, Connector, Result, Scope, bail};
+use spelter_kubernetes::{Image, Namespace, Process, RustImage, service};
 
 service!(pub Queue, "queue", 6379);
 
@@ -60,6 +62,19 @@ impl Process for Idle {
     }
 }
 
+/// A job with no bindings that says hello and finishes.
+#[derive(Bindings)]
+pub struct Hello {}
+
+impl Process for Hello {
+    const NAME: &'static str = "hello";
+
+    async fn run(self) -> Result<()> {
+        println!("hello from the image");
+        Ok(())
+    }
+}
+
 /// Write a temporary file, then make an HTTPS request to the API server
 /// that trusts only the image's system roots. The pod has no API token or
 /// mounted cluster CA.
@@ -109,4 +124,26 @@ impl Process for Probe {
         println!("verified https://{host} with {added} system roots");
         Ok(())
     }
+}
+
+/// The image the tests build from this package. The probe uses ring, which
+/// compiles C. On x86-64 Linux the host gcc can build its freestanding C
+/// for musl.
+pub fn image() -> RustImage {
+    RustImage::new("kubernetes-fixture")
+        .package("kubernetes-fixture")
+        .linker("rust-lld")
+        .c_compiler("gcc")
+}
+
+/// Every workload the tests deploy from this image, as they declare it.
+pub async fn stack(cx: Scope) -> Result<()> {
+    let image: Image = image().build(&cx)?;
+    let ns = Namespace::existing(&cx, "fixture");
+    ns.existing_service("queue", 6379)?;
+    ns.deploy(image.deployment::<Consumer>())?;
+    ns.deploy(image.deployment::<Idle>())?;
+    ns.deploy(image.job::<Probe>())?;
+    ns.deploy(image.job::<Hello>())?;
+    Ok(())
 }

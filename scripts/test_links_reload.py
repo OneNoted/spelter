@@ -18,7 +18,6 @@ APP = ROOT / "examples/links"
 
 def fixture(root):
     shutil.copytree(APP / "src", root / "src")
-    shutil.copyfile(APP / "spelter.rs", root / "spelter.rs")
     shutil.copyfile(ROOT / "Cargo.lock", root / "Cargo.lock")
     manifest = (APP / "Cargo.toml").read_text()
     for key, value in (("edition", "2024"), ("rust-version", "1.94.1"), ("version", "0.1.0")):
@@ -40,47 +39,26 @@ def fixture(root):
 
 
 def contracts(root, env):
-    """Build contract mismatches without a Kubernetes client or a registry."""
+    """The pod's binary is this program without the deployer. A project whose
+    cargo config keeps the runtime flag from the compiler is refused while
+    planning, before anything is deployed, and without a Kubernetes client."""
     offline = dict(env)
     offline.pop("SPELTER_KUBE_REPOSITORY", None)
-
-    def rejected(source, old, new, diagnostic):
-        path = root / "src" / source
-        original = path.read_text()
-        assert original.count(old) == 1
-        path.write_text(original.replace(old, new))
-        try:
-            result = subprocess.run(
-                ["cargo-spelter", "document", "--closed", "--stage", "review"],
-                check=False, cwd=root, env=offline, text=True, capture_output=True, timeout=600,
-            )
-            assert result.returncode and not result.stdout and diagnostic in result.stderr, result.stderr[-2000:]
-        finally:
-            path.write_text(original)
-
-    rejected("main.rs", "Migration, Cleanup)", "Migration)",
-             "process cleanup is missing from the built binary")
-    rejected("main.rs", "Migration, Cleanup)", "Migration, Cleanup, Gateway)",
-             'duplicate Kubernetes process name "gateway"')
-    rejected("gateway.rs", "const PORT: u16 = 8080;",
-             'const PORT: u16 = if cfg!(feature = "deploy") { 8080 } else { 8090 };',
-             "process gateway declares port 8080 but the binary uses 8090")
-    rejected("gateway.rs", "pub struct Gateway {",
-             'pub struct Gateway { #[cfg(not(feature = "deploy"))] unexpected: Service<Redirect>,',
-             "process gateway has a different binding declaration")
-    # The field is spelled ClickSender in both builds. A direct field
-    # inventory cannot see which Redis client it aliases in the runtime.
-    rejected("storage.rs", "pub type ClickSender = Connected<Redis<EventService, Publisher>>;",
-             '#[cfg(feature = "deploy")] pub type ClickSender = Connected<Redis<EventService, Publisher>>;\n'
-             '#[cfg(not(feature = "deploy"))] pub type ClickSender = Connected<Redis<EventService, Consumer>>;',
-             "different binding declaration in the binary at redirect.events.password")
-    # Keep even the leaf type unchanged and alter only its requested key.
-    rejected("storage.rs", 'generated_key!(pub Publisher, "events-publisher", "publish");',
-             '#[cfg(feature = "deploy")] generated_key!(pub Publisher, "events-publisher", "publish");\n'
-             '#[cfg(not(feature = "deploy"))] generated_key!(pub Publisher, "events-publisher", "other");',
-             "different binding declaration in the binary at redirect.events.password")
+    config = root / ".cargo/config.toml"
+    config.parent.mkdir()
+    # cargo takes target flags instead of the build flags Spelter adds to.
+    config.write_text("[target.'cfg(target_env = \"musl\")']\nrustflags = [\"-Cdebuginfo=0\"]\n")
+    try:
+        result = subprocess.run(
+            ["cargo-spelter", "document", "--closed", "--stage", "review"],
+            check=False, cwd=root, env=offline, text=True, capture_output=True, timeout=900,
+        )
+        assert result.returncode and not result.stdout, result.stderr[-2000:]
+        assert "built with the deployer inside it" in result.stderr, result.stderr[-2000:]
+    finally:
+        shutil.rmtree(config.parent)
     assert not (root / "unused").exists()
-    print("Planning rejected missing and duplicate processes, changed ports, fields, aliases and keys.", flush=True)
+    print("Planning refused a pod binary that still carried the deployer.", flush=True)
 
 
 def exercise(root):

@@ -142,7 +142,7 @@ impl Namespace {
     /// refer to it by name. No operations are performed on it, and its
     /// changes do not roll the workloads that read it.
     pub fn existing_config_map(&self, name: &str) -> Result<()> {
-        if name.len() > 253 || !name.split('.').all(crate::object::dns_label) {
+        if name.len() > 253 || !name.split('.').all(crate::manifest::dns_label) {
             bail!("invalid ConfigMap name {name:?}");
         }
         let mut catalog = self.catalog.lock().unwrap();
@@ -237,6 +237,17 @@ impl Namespace {
         declaration.declaration_mut().bind(bindings);
         Ok(cx.add(declaration))
     }
+}
+
+/// The scope, remembering the caller's source location for what is
+/// declared on it later, at the settle step. A deploy reports the location
+/// beside each resource. A pod's program reports nothing.
+#[track_caller]
+pub(crate) fn at_caller(cx: &Scope) -> Scope {
+    #[cfg(not(spelter_function))]
+    return cx.at_caller();
+    #[cfg(spelter_function)]
+    cx.clone()
 }
 
 pub(crate) fn dns(id: &str) -> String {

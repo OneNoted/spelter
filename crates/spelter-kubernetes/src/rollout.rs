@@ -9,10 +9,7 @@ use kube::{
 };
 use spelter::{Result, bail};
 
-use crate::{
-    Kubernetes,
-    object::{Manifest, OWNER, classify},
-};
+use crate::{Kubernetes, Manifest, manifest::OWNER, object::classify};
 
 pub(crate) fn deployment(manifest: &Manifest) -> bool {
     manifest.group_version().0 == "apps" && manifest.kind() == "Deployment"

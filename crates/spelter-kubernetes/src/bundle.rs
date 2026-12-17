@@ -1,13 +1,17 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
     path::PathBuf,
-    process::Command,
 };
+#[cfg(not(spelter_function))]
+use std::{io::Write, process::Command};
 
-use serde::{Deserialize, Serialize};
+#[cfg(not(spelter_function))]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
-use spelter::{Error, Handle, Output, ResourceExt, Result, ResultExt, bail};
+#[cfg(not(spelter_function))]
+use spelter::{Error, ResultExt};
+use spelter::{Handle, Output, ResourceExt, Result, bail};
 
 use crate::{Manifest, Namespace, Object};
 
@@ -20,6 +24,20 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// The objects in one or more YAML documents. A pod's binary reads no
+    /// YAML: the program only declares what the deployer installs.
+    #[cfg(spelter_function)]
+    pub fn yaml(id: impl Into<String>, yaml: &str) -> Result<Self> {
+        let _ = yaml;
+        Ok(Self {
+            id: id.into(),
+            objects: Vec::new(),
+            cluster: false,
+        })
+    }
+
+    /// The objects in one or more YAML documents.
+    #[cfg(not(spelter_function))]
     pub fn yaml(id: impl Into<String>, yaml: &str) -> Result<Self> {
         let mut objects = vec![];
         for document in serde_yaml_ng::Deserializer::from_str(yaml) {
@@ -117,6 +135,16 @@ impl Chart {
         self
     }
 
+    /// The chart's objects. A pod's binary runs no Helm: the program only
+    /// declares what the deployer installs.
+    #[cfg(spelter_function)]
+    pub fn render(self, namespace: &str) -> Result<Bundle> {
+        let _ = namespace;
+        Bundle::yaml(self.release, "")
+    }
+
+    /// The chart's objects, from `helm template`.
+    #[cfg(not(spelter_function))]
     pub fn render(self, namespace: &str) -> Result<Bundle> {
         if self.release.is_empty()
             || self.release.starts_with('-')

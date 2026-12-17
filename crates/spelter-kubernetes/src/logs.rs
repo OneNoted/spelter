@@ -12,11 +12,11 @@ use spelter::{
     futures::{AsyncBufReadExt, StreamExt, TryStreamExt, stream},
 };
 
-use crate::{Kubernetes, Object};
+use crate::{Kubernetes, manifest::ObjectKind};
 
-pub(crate) fn source(
+pub(crate) fn source<R: ObjectKind>(
     kube: &Kubernetes,
-    target: Observe<'_, Object>,
+    target: Observe<'_, R>,
     query: LogQuery,
 ) -> Result<Option<LogStream>> {
     let manifest = &target.props.manifest;

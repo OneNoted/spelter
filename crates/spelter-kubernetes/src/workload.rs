@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use spelter::{Bindings, Given, Handle, Input, Output, Result, Scope, bail};
+use spelter::{
+    Bindings, Data, Declaration, Given, Handle, Input, Output, Resource, Result, Run, Scope, bail,
+};
 
 use crate::{
-    Access, Namespace, Object, Pod,
+    Access, Kubernetes, Manifest, Namespace, Object, ObjectAttrs, ObjectProps, Pod,
+    manifest::ObjectKind,
     namespace::{Catalog, dns},
 };
 
@@ -26,16 +29,11 @@ impl Image {
         }
     }
 
-    fn pin(
-        self,
-        name: String,
-        manifest: crate::Manifest,
-        process: Option<crate::process::Descriptor>,
-    ) -> Result<Input<crate::Manifest>> {
+    fn pin(self, name: String, manifest: Manifest) -> Result<Input<Manifest>> {
         let Some((built, _)) = self.build else {
             return Ok(manifest.into());
         };
-        let built = built.try_map(move |built| built.checked_reference(process.as_ref()));
+        let built = built.map(|built| built.reference);
         let cron = manifest.kind() == "CronJob";
         let job = (manifest.kind() == "Job").then(|| {
             let template = manifest.as_json()["spec"]["template"].clone();
@@ -100,6 +98,14 @@ pub type CronJob = Workload<Schedule>;
 
 type Grants = fn(&Scope) -> Result<Given>;
 
+/// A typed Rust process: what its pod connects and runs.
+struct Typed {
+    name: &'static str,
+    port: u16,
+    grants: Grants,
+    run: fn() -> Run,
+}
+
 #[must_use = "pass the workload to namespace.deploy()"]
 pub struct Workload<K> {
     id: String,
@@ -112,7 +118,7 @@ pub struct Workload<K> {
     memory: Option<u32>,
     dependencies: Vec<Output<String>>,
     grants: Option<Grants>,
-    process: Option<(crate::process::Descriptor, Grants)>,
+    process: Option<Typed>,
     read_maps: BTreeSet<String>,
     user: Option<i64>,
     writable: bool,
@@ -214,7 +220,12 @@ impl<K> Workload<K> {
     }
 
     pub(crate) fn process<P: crate::Process>(mut self) -> Self {
-        self.process = Some((crate::process::Descriptor::of::<P>(), Given::of::<Pod, P>));
+        self.process = Some(Typed {
+            name: P::NAME,
+            port: P::SERVICE_PORT,
+            grants: Given::of::<Pod, P>,
+            run: crate::process::run::<P>,
+        });
         self
     }
 
@@ -226,7 +237,7 @@ impl<K> Workload<K> {
         self.command = cmd.into_iter().map(Into::into).collect();
         self
     }
-    /// Arguments after the process name for a typed Rust workload.
+    /// Arguments for the container's command.
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.args = args.into_iter().map(Into::into).collect();
         self
@@ -388,7 +399,7 @@ impl<K> Workload<K> {
         }
         for item in self.env.values() {
             if let Variable::Secret { name, key, .. } | Variable::Config { name, key } = item
-                && !crate::object::valid_data_key(key)
+                && !crate::manifest::valid_data_key(key)
             {
                 let kind = if matches!(item, Variable::Secret { .. }) {
                     "Secret"
@@ -835,7 +846,6 @@ struct Assembly<'a> {
     namespace: &'a Namespace,
     scope: &'a Scope,
     name: &'a str,
-    process: Option<crate::process::Descriptor>,
     runtime_ready: bool,
 }
 
@@ -908,9 +918,18 @@ impl Assembly<'_> {
         }
         let (manifest, _) = app.kind.render(name, template)?;
         let manifest = self.namespace.manifest("Workload", manifest)?;
-        let manifest = app.image.pin(name.to_owned(), manifest, self.process)?;
-        self.namespace
-            .bound(self.scope, "Workload", manifest, app.dependencies, bindings)?;
+        let manifest = app.image.pin(name.to_owned(), manifest)?;
+        let mut dependencies = app.dependencies;
+        if let Some(parent) = &self.namespace.parent {
+            dependencies.push(parent.name.clone());
+        }
+        let mut running = Running::new(app.process.map(|process| process.run));
+        running.declaration.set("manifest", manifest);
+        running
+            .declaration
+            .set("after", Input::<Vec<String>>::list(dependencies));
+        running.declaration.bind(bindings);
+        self.scope.add(running);
         Ok(())
     }
 }
@@ -928,7 +947,7 @@ impl Namespace {
     ) -> Result<Deployed> {
         let name = dns(&app.id);
         // A workload completed at the settle step keeps the caller's source location.
-        let scope = self.cx.scope(&app.id).at_caller();
+        let scope = crate::namespace::at_caller(&self.cx.scope(&app.id));
         if app.user.is_none_or(|uid| uid <= 0) {
             bail!("workloads must use a non-root UID");
         }
@@ -939,39 +958,37 @@ impl Namespace {
             app.dependencies.push(delivered.clone());
         }
 
-        let (process, bindings) = match app.process.take() {
-            Some((descriptor, grants)) => {
+        let bindings = match &app.process {
+            Some(process) => {
                 if app.grants.is_some() || !app.command.is_empty() {
                     bail!("typed process {name} supplies its own command and bindings");
                 }
-                app.args.insert(0, descriptor.name.clone());
-                (Some(descriptor), grants(&self.cx)?)
+                (process.grants)(&self.cx)?
             }
-            None => (
-                None,
-                app.grants
-                    .map(|grant| grant(&self.cx))
-                    .transpose()?
-                    .unwrap_or_default(),
-            ),
+            None => app
+                .grants
+                .map(|grant| grant(&self.cx))
+                .transpose()?
+                .unwrap_or_default(),
         };
         let accesses = app.request(&bindings, self)?;
         let port = app.kind.port();
         if port == Some(0) {
             bail!("service port must not be zero");
         }
-        if let Some(server) = &process
+        if let Some(server) = &app.process
             && server.port != 0
             && port != Some(server.port)
         {
             bail!(
-                "Server {name} requires a Deployment on port {}",
+                "Server {} requires a Deployment on port {}",
+                server.name,
                 server.port
             );
         }
-        // Only an image built here is known to have the dispatcher at /app.
+        // Only an image built here is known to be this program, at /app.
         let runtime_ready =
-            process.is_some() && app.image.build.is_some() && app.kind.reports_ready();
+            app.process.is_some() && app.image.build.is_some() && app.kind.reports_ready();
         if runtime_ready {
             app.env.insert(
                 crate::process::READY_FILE.into(),
@@ -1003,6 +1020,16 @@ impl Namespace {
         // Declared once the namespace is complete. The stack checks that
         // a declaration with this ID exists when it collects the program.
         let workload = scope.reference::<Object>("Workload");
+        if app.process.is_some() {
+            // The pod runs this program, which finds its code by this ID.
+            for (variable, value) in [
+                (spelter::FUNCTION_ENV, workload.id()),
+                (spelter::STAGE_ENV, self.cx.stage()),
+            ] {
+                app.env
+                    .insert(variable.into(), Variable::Plain(value.to_owned()));
+            }
+        }
         let service = if let Some(port) = port {
             let service = self.add(&scope, "Service", json!({
                 "apiVersion":"v1","kind":"Service","metadata":{"name":name},
@@ -1029,11 +1056,15 @@ impl Namespace {
         };
         let (ns, id) = (self.clone(), name.clone());
         self.cx.on_settle(move || {
+            if scope.is_runtime() {
+                // The pod needs only the code. Its object is the deployer's.
+                scope.add(Running::new(app.process.map(|process| process.run)));
+                return Ok(());
+            }
             let assembled = Assembly {
                 namespace: &ns,
                 scope: &scope,
                 name: &id,
-                process,
                 runtime_ready,
             };
             let catalog = ns.catalog.lock().unwrap();
@@ -1077,3 +1108,46 @@ impl Namespace {
         )
     }
 }
+
+/// A workload's object, and when it is a typed process, the code its pod
+/// runs. Its ID is the one the provider gives the pod in `SPELTER_FUNCTION`.
+struct Running {
+    declaration: Declaration,
+    run: Option<fn() -> Run>,
+}
+
+impl Running {
+    fn new(run: Option<fn() -> Run>) -> Self {
+        Running {
+            declaration: Declaration::new("Workload"),
+            run,
+        }
+    }
+}
+
+impl Resource for Running {
+    const TYPE: &'static str = Object::TYPE;
+    const ORIGIN: &'static str = Object::ORIGIN;
+    type Props = ObjectProps;
+    type Secrets = ();
+    type Attrs = ObjectAttrs;
+    type Provider = Kubernetes;
+
+    fn declaration(&self) -> &Declaration {
+        &self.declaration
+    }
+
+    fn declaration_mut(&mut self) -> &mut Declaration {
+        &mut self.declaration
+    }
+
+    fn secrets(_: Data) -> Result<()> {
+        Ok(())
+    }
+
+    fn run(self) -> Option<Run> {
+        self.run.map(|run| run())
+    }
+}
+
+impl ObjectKind for Running {}

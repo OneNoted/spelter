@@ -37,7 +37,6 @@ impl<S: Endpoint, K: SecretKey> Connector for Redis<S, K> {
     }
 }
 
-#[cfg(feature = "deploy")]
 pub fn deploy(ns: &spelter_kubernetes::Namespace) -> Result<()> {
     use spelter_kubernetes::Deployment;
 

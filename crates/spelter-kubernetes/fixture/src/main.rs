@@ -1,6 +1,5 @@
-use kubernetes_fixture::{Consumer, Idle, Probe};
+use spelter::{App, Stack};
 
-#[tokio::main]
-async fn main() -> spelter::Result<()> {
-    spelter_kubernetes::dispatch!(Consumer, Idle, Probe).await
+fn main() -> App {
+    Stack::new("fixture").program(kubernetes_fixture::stack)
 }

@@ -1,5 +1,4 @@
 //! The same application targets two disposable kind clusters at once.
-#![cfg(feature = "deploy")]
 
 use std::process::Command;
 

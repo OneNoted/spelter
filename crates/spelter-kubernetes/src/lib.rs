@@ -6,75 +6,72 @@
 //! and deployment in one Rust file.
 //!
 //! - Implement [`Server`] on an HTTP service or [`Process`] on a worker.
-//!   The runtime [`dispatch!`] table is checked against the deployment.
 //! - Derive `spelter::Bindings` to wire each workload. Bind [`Service`]
 //!   for another server's address, [`config_key!`] for a ConfigMap field
 //!   or [`secret_key!`] for an existing Secret key.
-//! - Enable the default `deploy` feature for the stack. Choose a context
-//!   with `Kubernetes::context` or `SPELTER_KUBE_CONTEXT`. The built-in
-//!   declarations support offline graph inspection.
-//! - Disable default features for the pod runtime to leave the Kubernetes
-//!   client, image tools and cluster credentials out of the application.
+//! - Choose a context with `Kubernetes::context` or `SPELTER_KUBE_CONTEXT`.
+//!   The built-in declarations support offline graph inspection.
+//!
+//! The same `main` deploys the stack and runs in every pod. The image
+//! build sets `--cfg spelter_function`, which leaves the Kubernetes client,
+//! image tools and cluster credentials out of the pod's binary, and the
+//! provider tells each pod which workload it is through `SPELTER_FUNCTION`.
+
+// A pod's program builds its declarations and never reads them: it only
+// looks for the workload it is.
+#![cfg_attr(spelter_function, allow(dead_code))]
 
 mod bindings;
 pub use bindings::{Access, Endpoint, Pod, SecretKey, Service, connect};
 mod process;
 pub use process::{Process, Server, shutdown};
 
-#[doc(hidden)]
-pub mod __private {
-    pub use crate::process::table::{bytes, length};
-    pub use crate::process::{Entry, dispatch_table};
-    pub use spelter::{BindingContract, Bindings};
-}
-
-#[cfg(feature = "deploy")]
 mod cluster;
-#[cfg(feature = "deploy")]
+pub use cluster::Kubernetes;
+mod manifest;
+pub use manifest::{Manifest, Object, ObjectAttrs, ObjectProps};
+mod namespace;
+pub use namespace::Namespace;
+mod workload;
+pub use workload::{CronJob, Deployed, Deployment, Image, Job, Workload};
+mod bundle;
+pub use bundle::{Bundle, Chart};
+mod image;
+pub use image::{Delivery, DeliveryAttrs, DeliveryProps, RustImage};
+mod credential;
+pub use credential::{RandomSecret, RandomSecretAttrs, RandomSecretProps};
+
+#[cfg(not(spelter_function))]
+mod dev;
+#[cfg(not(spelter_function))]
 mod inspect;
-#[cfg(feature = "deploy")]
+#[cfg(not(spelter_function))]
 mod kind;
-#[cfg(feature = "deploy")]
+#[cfg(not(spelter_function))]
 mod logs;
-#[cfg(feature = "deploy")]
+#[cfg(not(spelter_function))]
 mod object;
-#[cfg(feature = "deploy")]
+#[cfg(not(spelter_function))]
 mod rollout;
 
-#[cfg(feature = "deploy")]
-pub use cluster::Kubernetes;
-#[cfg(feature = "deploy")]
-pub use object::{Manifest, Object, ObjectAttrs, ObjectProps};
-
-#[cfg(feature = "deploy")]
 spelter::manages!(Kubernetes: Object, Delivery, RandomSecret);
 
-#[cfg(feature = "deploy")]
+/// The SHA-256 of `bytes`, in hex: the same digest a deploy records for an
+/// artifact.
 fn sha(bytes: &[u8]) -> String {
-    spelter::Artifact::content_digest(bytes)
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
-#[cfg(feature = "deploy")]
-mod namespace;
-#[cfg(feature = "deploy")]
-pub use namespace::Namespace;
-#[cfg(feature = "deploy")]
-mod workload;
-#[cfg(feature = "deploy")]
-pub use workload::{CronJob, Deployed, Deployment, Image, Job, Workload};
-#[cfg(feature = "deploy")]
-mod bundle;
-#[cfg(feature = "deploy")]
-pub use bundle::{Bundle, Chart};
-
-#[cfg(feature = "deploy")]
-mod image;
-#[cfg(feature = "deploy")]
-pub use image::{Delivery, DeliveryAttrs, DeliveryProps, RustImage};
-
-#[cfg(feature = "deploy")]
-mod credential;
-#[cfg(feature = "deploy")]
-pub use credential::{RandomSecret, RandomSecretAttrs, RandomSecretProps};
-#[cfg(feature = "deploy")]
-mod dev;
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_digest_is_the_one_a_deploy_records() {
+        for bytes in [&b""[..], b"links", &[0; 1000]] {
+            assert_eq!(super::sha(bytes), spelter::Artifact::content_digest(bytes));
+        }
+    }
+}

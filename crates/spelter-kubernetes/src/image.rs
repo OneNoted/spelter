@@ -1,17 +1,30 @@
 //! Build a deterministic single-layer OCI archive. No daemon is involved
 //! until delivery. Both the executable and the image are content addressed.
-use std::{io::Write, path::PathBuf, process::Stdio};
+//!
+//! The executable is this program, built with `--cfg spelter_function`.
+//! A pod's binary builds nothing, so all of that is left out of it.
+use std::path::PathBuf;
+#[cfg(not(spelter_function))]
+use std::{io::Write, process::Stdio};
 
+#[cfg(not(spelter_function))]
 use flate2::{Compression, write::GzEncoder};
+#[cfg(not(spelter_function))]
 use serde_json::{Value, json};
+#[cfg(not(spelter_function))]
 use spelter::{
-    Apply, Artifact, Delete, Error, Forecast, Found, Identity, Observe, Output, Phase, Planning,
-    Provider, RemovalPolicy, ResourceExt, Result, ResultExt, Scope, bail,
+    Apply, Delete, Forecast, Found, Identity, Observe, Output, Phase, Planning, Provider,
+    RemovalPolicy, ResourceExt, ResultExt,
 };
+use spelter::{Artifact, Error, Result, Scope, bail};
+#[cfg(not(spelter_function))]
 use tokio::process::Command;
 
-use crate::{Image, Kubernetes, process::Descriptor, sha};
+#[cfg(not(spelter_function))]
+use crate::sha;
+use crate::{Image, Kubernetes};
 
+#[cfg(not(spelter_function))]
 fn entry<W: Write>(
     archive: &mut tar::Builder<W>,
     name: &str,
@@ -26,6 +39,7 @@ fn entry<W: Write>(
     Ok(())
 }
 
+#[cfg(not(spelter_function))]
 fn blob(archive: &mut tar::Builder<Vec<u8>>, media: &str, data: &[u8]) -> Result<Value> {
     let digest = sha(data);
     entry(archive, &format!("blobs/sha256/{digest}"), data, 0o644)?;
@@ -35,16 +49,20 @@ fn blob(archive: &mut tar::Builder<Vec<u8>>, media: &str, data: &[u8]) -> Result
 /// The executable's path in every image that Spelter builds.
 pub(crate) const EXECUTABLE: &str = "/app";
 
+#[cfg(not(spelter_function))]
 /// Where OpenSSL, Go and rustls-native-certs look for system roots.
 const CA_BUNDLE: &str = "etc/ssl/certs/ca-certificates.crt";
 
+#[cfg(not(spelter_function))]
 // Names for the image's users, for libraries that look them up. The
 // non-root user's home is the writable /tmp volume.
 const PASSWD: &str = "root:x:0:0:root:/root:/sbin/nologin\n\
 nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n\
 nonroot:x:65532:65532:nonroot:/tmp:/sbin/nologin\n";
+#[cfg(not(spelter_function))]
 const GROUP: &str = "root:x:0:\nnobody:x:65534:\nnonroot:x:65532:\n";
 
+#[cfg(not(spelter_function))]
 fn directory<W: Write>(archive: &mut tar::Builder<W>, name: &str, mode: u32) -> Result<()> {
     let mut header = tar::Header::new_ustar();
     header.set_entry_type(tar::EntryType::Directory);
@@ -55,6 +73,7 @@ fn directory<W: Write>(archive: &mut tar::Builder<W>, name: &str, mode: u32) -> 
     Ok(())
 }
 
+#[cfg(not(spelter_function))]
 /// Mozilla's roots as Cargo.lock pins them, then the caller's own, in PEM.
 fn ca_bundle(extra: Option<&str>) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -87,11 +106,13 @@ fn ca_bundle(extra: Option<&str>) -> String {
     pem
 }
 
+#[cfg(not(spelter_function))]
 struct Archive {
     bytes: Vec<u8>,
     digest: String,
 }
 
+#[cfg(not(spelter_function))]
 /// The executable, system roots, user names and an empty /tmp, in one
 /// layer whose bytes depend only on the inputs.
 fn pack(
@@ -202,6 +223,7 @@ pub struct RustImage {
     ca_certificates: Option<PathBuf>,
 }
 
+#[cfg(not(spelter_function))]
 #[derive(PartialEq, Eq)]
 struct ImageBuild {
     image: RustImage,
@@ -209,6 +231,7 @@ struct ImageBuild {
     local: bool,
 }
 
+#[cfg(not(spelter_function))]
 impl spelter::Computation for ImageBuild {
     type Output = Built;
 
@@ -226,6 +249,7 @@ impl spelter::Computation for ImageBuild {
     }
 }
 
+#[cfg(not(spelter_function))]
 /// Apply the decision that the build could not make without a client: the
 /// nodes must run the image, and a cluster whose nodes differ needs a choice.
 fn runs_on(reference: &str, built: &str, chosen: bool, nodes: &[String]) -> Result<()> {
@@ -272,71 +296,57 @@ fn choose_architecture(
     }
 }
 
+/// What a build of this program produced, as planning records it.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Built {
     pub reference: String,
     executable: Artifact,
     architecture: String,
     certificates: Option<String>,
-    processes: Vec<Descriptor>,
 }
 
-impl Built {
-    pub fn checked_reference(self, expected: Option<&Descriptor>) -> Result<String> {
-        if let Some(expected) = expected {
-            let name = &expected.name;
-            let Some(found) = self.processes.iter().find(|p| p.name == *name) else {
-                bail!(
-                    "process {name} is missing from the built binary. Register it with spelter_kubernetes::dispatch!"
-                );
-            };
-            if found.port != expected.port {
-                bail!(
-                    "process {name} declares port {} but the binary uses {}",
-                    expected.port,
-                    found.port
-                );
-            }
-            if found.bindings != expected.bindings {
-                bail!(
-                    "process {name} has a different binding declaration in the binary at {}. Check the runtime features",
-                    expected.mismatch(found)
-                );
-            }
-        }
-        Ok(self.reference)
-    }
-}
-
-/// Read the actual binary, including on a cross-compiling host. Never run
-/// application code to discover its entry points.
-fn inspect_binary(bytes: &[u8], architecture: &str) -> Result<Vec<Descriptor>> {
-    use object::{
-        Architecture, Object, ObjectKind, ObjectSection,
-        read::elf::{ElfFile64, ProgramHeader},
+/// Read the ELF header of the built executable, without running it: the
+/// image has no C library, so it must be static and for the nodes' CPU.
+#[cfg(not(spelter_function))]
+fn inspect_binary(bytes: &[u8], architecture: &str) -> Result<()> {
+    let field = |at: usize, len: usize| -> Option<u64> {
+        let bytes = bytes.get(at..at.checked_add(len)?)?;
+        Some(bytes.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b)))
     };
-    let file: ElfFile64<'_> = ElfFile64::parse(bytes).context("reading the Linux executable")?;
-    if !file.is_little_endian()
-        || !matches!(
-            (architecture, file.architecture()),
-            ("amd64", Architecture::X86_64) | ("arm64", Architecture::Aarch64)
-        )
-    {
+    let elf64_lsb = bytes.starts_with(b"\x7fELF\x02\x01");
+    let machine = match architecture {
+        "amd64" => 62,
+        "arm64" => 183,
+        _ => bail!("unsupported OCI architecture {architecture}"),
+    };
+    if !elf64_lsb || field(18, 2) != Some(machine) {
         bail!("the Rust executable does not target Linux {architecture}");
     }
-    if !matches!(file.kind(), ObjectKind::Executable | ObjectKind::Dynamic)
-        || file.entry() == 0
-        || file
-            .elf_program_headers()
-            .iter()
-            .any(|segment| segment.p_type(file.endian()) == object::elf::PT_INTERP)
-    {
+    // An executable or a static PIE, with an entry point and no interpreter.
+    const PT_INTERP: u64 = 3;
+    let (phoff, size, count) = (field(32, 8), field(54, 2), field(56, 2));
+    let (Some(phoff), Some(size), Some(count)) = (phoff, size, count) else {
+        bail!("the Rust executable has no program headers");
+    };
+    let interpreted = (0..count).any(|i| {
+        let at = i
+            .checked_mul(size)
+            .and_then(|offset| offset.checked_add(phoff));
+        let at = at.and_then(|at| usize::try_from(at).ok());
+        at.and_then(|at| field(at, 4)) == Some(PT_INTERP)
+    });
+    if !matches!(field(16, 2), Some(2 | 3)) || field(24, 8).is_none_or(|e| e == 0) || interpreted {
         bail!("the image requires a statically linked Linux executable");
     }
-    let Some(table) = file.section_by_name(".spelter.processes.v1") else {
-        return Ok(vec![]); // A plain, single-program image needs no dispatcher.
-    };
-    Descriptor::parse(table.data()?)
+    // The build sets the runtime flags. If they did not reach the compiler,
+    // the pod would carry the deployer, its client and its credentials code.
+    if memchr::memmem::find(bytes, spelter::DEPLOYER.as_bytes()).is_some() {
+        bail!(
+            "the Rust executable was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only: if you set `target.<triple>.rustflags` for the image's target, add the flag there",
+            spelter::RUNTIME_FLAGS.join(" ")
+        );
+    }
+    Ok(())
 }
 
 impl RustImage {
@@ -404,7 +414,19 @@ impl RustImage {
 
     /// Declare one shared image build. Graph inspection is toolchain-free.
     /// Planning compiles the executable and pins the resulting OCI digest.
-    /// A development session always selects local delivery.
+    /// A development session always selects local delivery. Inside a pod
+    /// the program is that build, and this declares nothing.
+    #[cfg(spelter_function)]
+    pub fn build(self, cx: &Scope) -> Result<Image> {
+        let _ = cx;
+        Ok(Image::from(self.binary))
+    }
+
+    /// Declare one shared image build. Graph inspection is toolchain-free.
+    /// Planning compiles the executable and pins the resulting OCI digest.
+    /// A development session always selects local delivery. Inside a pod
+    /// the program is that build, and this declares nothing.
+    #[cfg(not(spelter_function))]
     #[track_caller]
     pub fn build(self, cx: &Scope) -> Result<Image> {
         if let Some(requested) = &self.architecture {
@@ -457,6 +479,7 @@ impl RustImage {
         })
     }
 
+    #[cfg(not(spelter_function))]
     async fn compile(
         &self,
         target: &str,
@@ -538,7 +561,7 @@ impl RustImage {
             .find_map(|message| message["executable"].as_str().map(PathBuf::from))
             .ok_or_else(|| Error::invalid("cargo did not report a Rust executable"))?;
         let bytes = tokio::fs::read(path).await?;
-        let processes = inspect_binary(&bytes, architecture)?;
+        inspect_binary(&bytes, architecture)?;
         let content = sha(&bytes);
         let location = std::env::var_os("SPELTER_DIR")
             .map(PathBuf::from)
@@ -572,11 +595,11 @@ impl RustImage {
             executable: artifact,
             architecture: architecture.to_owned(),
             certificates,
-            processes,
         })
     }
 }
 
+#[cfg(not(spelter_function))]
 /// Copy the build's output to this process's stderr and return the first
 /// sign of a missing C compiler or linker for the target.
 async fn relay(stderr: tokio::process::ChildStderr) -> Result<Option<String>> {
@@ -592,6 +615,7 @@ async fn relay(stderr: tokio::process::ChildStderr) -> Result<Option<String>> {
     Ok(missing)
 }
 
+#[cfg(not(spelter_function))]
 fn missing_toolchain(line: &str) -> Option<String> {
     // cc-rs, for a dependency that compiles C: failed to find tool "x86_64-linux-musl-gcc"
     if let Some(rest) = line.split("failed to find tool \"").nth(1) {
@@ -643,6 +667,7 @@ pub struct DeliveryAttrs {
     pub reference: String,
 }
 
+#[cfg(not(spelter_function))]
 fn coordinates(reference: &str) -> Result<(&str, &str)> {
     let (repo, digest) = reference
         .split_once("@sha256:")
@@ -654,6 +679,7 @@ fn coordinates(reference: &str) -> Result<(&str, &str)> {
     Ok((repo, digest))
 }
 
+#[cfg(not(spelter_function))]
 impl DeliveryProps {
     fn archive(&self) -> Result<Archive> {
         let (repo, digest) = coordinates(&self.reference)?;
@@ -686,6 +712,7 @@ impl DeliveryProps {
     }
 }
 
+#[cfg(not(spelter_function))]
 impl Kubernetes {
     async fn loaded(&self, props: &DeliveryProps) -> Result<bool> {
         let (_, digest) = coordinates(&props.reference)?;
@@ -745,6 +772,7 @@ impl Kubernetes {
     }
 }
 
+#[cfg(not(spelter_function))]
 impl Provider<Delivery> for Kubernetes {
     fn describe(&self, request: &spelter::Inspection<'_>) -> spelter::Description {
         crate::inspect::image(request)

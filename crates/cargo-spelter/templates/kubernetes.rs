@@ -24,26 +24,16 @@ impl Server for Web {
     }
 }
 
-#[cfg(feature = "deploy")]
 fn main() -> spelter::App {
     use spelter_kubernetes::{Namespace, RustImage};
 
     const APP: &str = env!("CARGO_PKG_NAME");
     spelter::Stack::new(APP).program(|cx| async move {
         let ns = Namespace::stage(&cx)?;
-        let image = RustImage::new(APP)
-            .no_default_features()
-            .linker("rust-lld")
-            .build(&cx)?;
+        let image = RustImage::new(APP).linker("rust-lld").build(&cx)?;
         let greeting = "Hello from __APP__!";
         ns.config_map("page", [("greeting", greeting)])?;
         ns.deploy(image.deployment::<Web>())?;
         Ok(())
     })
-}
-
-#[cfg(not(feature = "deploy"))]
-#[tokio::main]
-async fn main() -> Result<()> {
-    spelter_kubernetes::dispatch!(Web).await
 }

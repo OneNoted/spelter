@@ -29,7 +29,6 @@ impl<Role: SecretKey> Connector for Login<Role> {
     }
 }
 
-#[cfg(feature = "deploy")]
 pub fn deploy(ns: &spelter_kubernetes::Namespace) -> Result<()> {
     use spelter_kubernetes::Deployment;
     const POSTGRES: &str = "docker.io/library/postgres:18.3-alpine@sha256:54451ecb8ab38c24c3ec123f2fd501303a3a1856a5c66e98cecf2460d5e1e9d7";

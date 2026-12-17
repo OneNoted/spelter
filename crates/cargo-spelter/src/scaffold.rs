@@ -222,15 +222,11 @@ exclude = ["vendor"]
 [profile.dev.package."*"]
 debug = 0
 
-[features]
-default = ["deploy"]
-deploy = ["spelter-kubernetes/deploy"]
-
 [dependencies]
 axum = "0.8"
 spelter = {{ path = {dependency} }}
-spelter-kubernetes = {{ path = {kube}, default-features = false }}
-tokio = {{ version = "1", features = ["macros", "rt-multi-thread", "net"] }}
+spelter-kubernetes = {{ path = {kube} }}
+tokio = {{ version = "1", features = ["net"] }}
 "#
     );
     fs::write(out.join("Cargo.toml"), manifest)?;

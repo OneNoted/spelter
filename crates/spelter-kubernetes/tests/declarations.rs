@@ -1,5 +1,4 @@
 //! Offline contracts. These must work with neither a kubeconfig nor state.
-#![cfg(feature = "deploy")]
 
 use serde_json::{Value, json};
 use spelter::{Bindings, Options, Result, Stack};
@@ -250,6 +249,72 @@ async fn unknown_custom_permissions_are_explicit_and_cluster_objects_are_opt_in(
     Ok(())
 }
 
+/// The pod's half of one program: started with what the deployer put in
+/// the pod spec, the program runs, finds the process by its ID and runs it
+/// with its fields connected.
+#[tokio::test]
+async fn a_pod_runs_the_process_its_program_declares_under_its_id() -> Result<()> {
+    use spelter_kubernetes::{Image, Process};
+    const TEST: &str = "a_pod_runs_the_process_its_program_declares_under_its_id";
+
+    #[derive(Bindings)]
+    struct Greeter {
+        message: Greeting,
+    }
+
+    impl Process for Greeter {
+        const NAME: &'static str = "greeter";
+
+        async fn run(self) -> Result<()> {
+            println!("greeted with {}", self.message.value());
+            Ok(())
+        }
+    }
+
+    let app = Stack::new("web").program(|cx| async move {
+        let ns = Namespace::stage(&cx)?;
+        ns.deploy(Image::from("example/app:1").job::<Greeter>())?;
+        ns.config_map("settings", [("message", "good morning")])?;
+        Ok(())
+    });
+    if std::env::var_os("SPELTER_TEST_POD").is_some() {
+        // What App::main does when the provider has named the workload.
+        let function = std::env::var(spelter::FUNCTION_ENV).unwrap();
+        return app.serve(&function).await;
+    }
+
+    let doc = app.document(&Options::stage("dev")).await?;
+    let manifest = doc
+        .resource("greeter/Workload")
+        .unwrap()
+        .inputs
+        .props
+        .write();
+    let template = &manifest["manifest"]["spec"]["template"]["spec"];
+    let mut child = std::process::Command::new(std::env::current_exe()?);
+    child
+        .args(["--exact", TEST, "--nocapture"])
+        .env("SPELTER_TEST_POD", "1")
+        .env_remove("KUBECONFIG")
+        .env_remove("SPELTER_KUBE_CONTEXT")
+        .env_remove("SPELTER_STAGE");
+    for var in template["containers"][0]["env"].as_array().unwrap() {
+        let value = match var["valueFrom"]["configMapKeyRef"]["key"].as_str() {
+            Some("message") => "good morning",
+            _ => var["value"].as_str().unwrap(),
+        };
+        child.env(var["name"].as_str().unwrap(), value);
+    }
+    let output = child.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("greeted with good morning"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_same_fields_connect_in_the_pod_without_cluster_credentials() -> Result<()> {
     const TEST: &str = "the_same_fields_connect_in_the_pod_without_cluster_credentials";
@@ -466,7 +531,19 @@ async fn calling_a_rust_service_passes_its_address_only() -> Result<()> {
     let find = |name| resources.iter().find(|r| r["id"] == name).unwrap();
     let container =
         &find("account/Workload")["props"]["manifest"]["spec"]["template"]["spec"]["containers"][0];
-    assert_eq!(container["args"], json!(["account", "--serve"]));
+    // The pod runs this program, which finds the process by its ID.
+    assert_eq!(container["args"], json!(["--serve"]));
+    let env = container["env"].as_array().unwrap();
+    for (name, value) in [
+        ("SPELTER_FUNCTION", "account/Workload"),
+        ("SPELTER_STAGE", "test"),
+    ] {
+        assert!(
+            env.iter()
+                .any(|var| var["name"] == name && var["value"] == value),
+            "{env:?}"
+        );
+    }
     assert_eq!(container["ports"][0]["containerPort"], 8081);
     assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/health");
     assert!(container.to_string().contains("secretKeyRef"));
