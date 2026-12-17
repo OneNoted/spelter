@@ -520,7 +520,24 @@ fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
 
 /// The row after `transition`, or `None` if the transition removes it.
 /// Fails for a transition the lifecycle does not allow.
+#[allow(unexpected_cfgs)]
 pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
+    // Integration tests link a non-test build of this crate. Only the proof
+    // suite opts that build into capture. No hook or env lookup in deploys.
+    #[cfg(spelter_proof)]
+    {
+        mod capture {
+            include!("../proof/capture.rs");
+        }
+        let result = transition_row(row, transition.clone());
+        capture::observe(row, &transition, &result);
+        result
+    }
+    #[cfg(not(spelter_proof))]
+    transition_row(row, transition)
+}
+
+fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
     use Status::{Live, Pending};
     let row = match (row, transition) {
         (Some(row), Transition::Checkpoint { approval }) => {
