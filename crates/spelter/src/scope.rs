@@ -52,9 +52,17 @@ struct Shared {
     /// Resources claimed for one holder alone, checked once they settle.
     #[cfg(not(spelter_function))]
     alone: Mutex<Vec<Alone>>,
+    /// Work left for the settle step, in the order it was asked for.
+    settling: Mutex<Vec<Settling>>,
+    /// The first mistake that work found while running as a function.
+    failed: Mutex<Option<crate::Error>>,
     #[cfg(not(spelter_function))]
     registry: Mutex<Registry>,
 }
+
+/// Work a provider runs once the program has finished. See
+/// [`Scope::on_settle`].
+type Settling = Box<dyn FnOnce() -> crate::Result<()> + Send>;
 
 /// The stack a program is declaring resources on.
 ///
@@ -206,6 +214,8 @@ impl Scope {
                 #[cfg(not(spelter_function))]
                 declared: Mutex::new(Declared::default()),
                 targets: Mutex::new(Targets::default()),
+                settling: Mutex::new(Vec::new()),
+                failed: Mutex::new(None),
                 #[cfg(not(spelter_function))]
                 alone: Mutex::new(Vec::new()),
                 #[cfg(not(spelter_function))]
@@ -715,10 +725,27 @@ impl Scope {
         })
     }
 
+    /// Run `work` once the program has finished, at the step that settles
+    /// what it declared: in the deployer before it writes the document, and
+    /// in the running artifact before it looks for its handler.
+    ///
+    /// This is for a provider whose declarations depend on everything else
+    /// the program declares, in any order, such as a workload that reads a
+    /// configuration declared after it. `work` may declare resources on any
+    /// scope. Work is run in the order it was asked for, and work asked for
+    /// while settling runs too.
+    ///
+    /// An error from `work` is a mistake in the program. The deployer
+    /// reports it with the program's other mistakes, and a running artifact
+    /// stops with it.
+    pub fn on_settle(&self, work: impl FnOnce() -> crate::Result<()> + Send + 'static) {
+        locked(&self.shared.settling).push(Box::new(work));
+    }
+
     /// Decide which resource each capability named by type uses, now that
     /// the program has said everything it adds. A type that no scope on the
     /// way to the root adds is declared at the root, and what that declares
-    /// is settled in turn.
+    /// is settled in turn. Work left with [`Scope::on_settle`] runs first.
     ///
     /// This is the one place the rule is applied. The deployer calls it
     /// before it writes the document, and the running artifact calls it
@@ -729,6 +756,17 @@ impl Scope {
         let mut settled = std::collections::HashMap::new();
         let mut next = 0;
         loop {
+            // What a provider left for this step may add what capabilities
+            // name, so it goes before them. Never hold a lock while it runs.
+            let work = std::mem::take(&mut *locked(&self.shared.settling));
+            if !work.is_empty() {
+                for work in work {
+                    if let Err(error) = work() {
+                        self.fail(error);
+                    }
+                }
+                continue;
+            }
             // Never hold the lock while declaring: that asks for more.
             let Some(step) = locked(&self.shared.targets).settle(next, self.info()) else {
                 break;
@@ -829,8 +867,23 @@ impl Scope {
         let _ = error;
     }
 
-    /// The code of the function this process is, if the program declared it.
+    /// A mistake that work at the settle step found. The deployer reports
+    /// it with the others. A running function stops with it, since what it
+    /// would run is not what was deployed.
+    fn fail(&self, error: crate::Error) {
+        if self.is_runtime() {
+            locked(&self.shared.failed).get_or_insert(error);
+        } else {
+            self.refuse(error.to_string());
+        }
+    }
+
+    /// The code of the function this process is, if the program declared
+    /// it. If settling failed, running it fails with the reason.
     pub(crate) fn take_run(&self) -> Option<Run> {
+        if let Some(error) = locked(&self.shared.failed).take() {
+            return Some(Box::new(move || Box::pin(async move { Err(error) })));
+        }
         locked(&self.shared.run).take()
     }
 }

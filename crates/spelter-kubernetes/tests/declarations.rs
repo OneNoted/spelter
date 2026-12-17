@@ -652,6 +652,53 @@ async fn declaration_order_does_not_change_the_document() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_namespace_kept_past_the_program_still_completes_its_workloads() -> Result<()> {
+    let app = Stack::new("blog").program(|cx| async move {
+        let ns = Namespace::stage(&cx)?;
+        ns.config_map("settings", [("message", "hi")])?;
+        ns.deploy(
+            Deployment::new("api", "api")
+                .config_key("MESSAGE", "settings", "message")
+                .port(8080),
+        )?;
+        // A clone that outlives the program, as a closure that runs at
+        // deploy time keeps it.
+        let kept = ns.clone();
+        cx.action("audit", "v1", move |_: String| {
+            let _ = kept.name();
+            async { Ok(()) }
+        });
+        Ok(())
+    });
+    let doc = app.document(&Options::stage("dev")).await?;
+    assert!(doc.resource("api/Workload").is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_left_for_the_end_of_the_program_reports_its_own_error() {
+    let app = Stack::new("blog").program(|cx| async move {
+        let ns = Namespace::stage(&cx)?;
+        ns.deploy(Deployment::new("api", "api").config_key("MESSAGE", "setings", "message"))?;
+        ns.config_map("settings", [("message", "hi")])?;
+        ns.rotate_secret("session", 1)?;
+        Ok(())
+    });
+    let error = app
+        .document(&Options::stage("dev"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("did you mean ConfigMap settings")
+            && error.contains("rotate_secret names session"),
+        "{error}"
+    );
+    // Nothing else: no second, vaguer error about what it did not declare.
+    assert_eq!(error.lines().count(), 2, "{error}");
+}
+
 config_key!(Misspelled, "setings", "message");
 config_key!(Shared, "shared-settings", "message");
 

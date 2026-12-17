@@ -5,7 +5,7 @@ use spelter::{Bindings, Given, Handle, Input, Output, Result, Scope, bail};
 
 use crate::{
     Access, Namespace, Object, Pod,
-    namespace::{Catalog, Place, dns},
+    namespace::{Catalog, dns},
 };
 
 /// A container reference and, for locally built images, its delivery dependency.
@@ -830,9 +830,9 @@ impl sealed::Spec for Schedule {
     }
 }
 
-/// What a deferred workload declaration needs besides the workload.
+/// What completing a workload needs besides the workload.
 struct Assembly<'a> {
-    place: &'a Place,
+    namespace: &'a Namespace,
     scope: &'a Scope,
     name: &'a str,
     process: Option<crate::process::Descriptor>,
@@ -907,9 +907,9 @@ impl Assembly<'_> {
             runtime_readiness(&mut template);
         }
         let (manifest, _) = app.kind.render(name, template)?;
-        let manifest = self.place.manifest("Workload", manifest)?;
+        let manifest = self.namespace.manifest("Workload", manifest)?;
         let manifest = app.image.pin(name.to_owned(), manifest, self.process)?;
-        self.place
+        self.namespace
             .bound(self.scope, "Workload", manifest, app.dependencies, bindings)?;
         Ok(())
     }
@@ -920,14 +920,14 @@ impl Namespace {
     ///
     /// The ConfigMaps, Secrets and Services that the workload binds may be
     /// declared before or after it. The workload itself is completed once
-    /// the program has returned and the namespace is no longer in use.
+    /// the program has finished ([`Scope::on_settle`]).
     #[track_caller]
     pub fn deploy<K: sealed::Spec + Send + 'static>(
         &self,
         mut app: Workload<K>,
     ) -> Result<Deployed> {
         let name = dns(&app.id);
-        // Deferred declarations keep the caller's source location.
+        // A workload completed at the settle step keeps the caller's source location.
         let scope = self.cx.scope(&app.id).at_caller();
         if app.user.is_none_or(|uid| uid <= 0) {
             bail!("workloads must use a non-root UID");
@@ -1027,20 +1027,18 @@ impl Namespace {
         } else {
             None
         };
-        let place = self.place();
-        let id = name.clone();
-        self.deferred.push(Box::new(move |catalog| {
+        let (ns, id) = (self.clone(), name.clone());
+        self.cx.on_settle(move || {
             let assembled = Assembly {
-                place: &place,
+                namespace: &ns,
                 scope: &scope,
                 name: &id,
                 process,
                 runtime_ready,
             };
-            if let Err(error) = assembled.complete(app, bindings, accesses, catalog) {
-                place.report(&scope, "Workload", &id, error);
-            }
-        }));
+            let catalog = ns.catalog.lock().unwrap();
+            assembled.complete(app, bindings, accesses, &catalog)
+        });
         Ok(Deployed {
             workload,
             service,

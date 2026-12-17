@@ -66,18 +66,17 @@ impl Namespace {
         {
             bail!("Secret {name} has two different rotations");
         }
-        let cx = self.cx.at_caller();
-        let place = self.place();
+        let ns = self.clone();
         let name = name.to_owned();
-        self.deferred.push(Box::new(move |catalog| {
-            if !catalog.secrets.contains_key(&name) {
-                let error = Error::invalid(format!(
+        self.cx.on_settle(move || {
+            if !ns.catalog.lock().unwrap().secrets.contains_key(&name) {
+                return Err(Error::invalid(format!(
                     "rotate_secret names {name}, which no generated key in namespace {} uses",
-                    place.name
-                ));
-                place.fail(&cx, &name, error);
+                    ns.name
+                )));
             }
-        }));
+            Ok(())
+        });
         Ok(())
     }
 
@@ -111,16 +110,17 @@ impl Namespace {
                 digest: None,
             },
         );
-        let cx = self.cx.at_caller();
-        let (namespace, parent) = (self.name.clone(), self.parent.clone());
+        let (cx, ns) = (self.cx.at_caller(), self.clone());
         let name = name.to_owned();
-        self.deferred.push(Box::new(move |catalog| {
-            let resource = RandomSecret::new(&name, namespace, catalog.secret_name(&name))
+        self.cx.on_settle(move || {
+            let physical = ns.catalog.lock().unwrap().secret_name(&name);
+            let resource = RandomSecret::new(&name, ns.name, physical)
                 .keys(keys)
-                .after(parent.iter().map(|p| &p.name))
+                .after(ns.parent.iter().map(|p| &p.name))
                 .adopt_if(false);
             cx.add(resource);
-        }));
+            Ok(())
+        });
         Ok(handle)
     }
 }

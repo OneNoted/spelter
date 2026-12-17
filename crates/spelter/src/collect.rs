@@ -513,7 +513,12 @@ impl Declared {
                 self.resources.insert(user, resource);
             }
         }
-        for (id, kind) in self.references.drain(..) {
+        // A mistake already found can leave a reference without its
+        // resource, as when work at the settle step fails before it declares
+        // what it referred to. Saying so again adds nothing.
+        let references = std::mem::take(&mut self.references);
+        let report = self.errors.is_empty();
+        for (id, kind) in references.into_iter().filter(|_| report) {
             if self
                 .index
                 .get(&id)

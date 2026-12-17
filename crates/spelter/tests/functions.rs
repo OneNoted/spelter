@@ -459,6 +459,39 @@ async fn a_program_that_fails_when_a_function_starts_says_why_it_ran() {
     assert!(error.contains("No such file or directory"), "{error}");
 }
 
+/// Work left for the settle step declares what the program said before
+/// and after it was asked for, the deployer and the function alike, and an
+/// error from it is reported as it was returned.
+#[tokio::test]
+async fn work_at_the_settle_step_declares_after_the_program_and_reports_its_errors() {
+    let program = |broken: bool| {
+        Stack::new("test").program(move |cx| async move {
+            let later = cx.clone();
+            cx.on_settle(move || {
+                if broken {
+                    spelter::bail!("the sign has no label");
+                }
+                later.add(api());
+                Ok(())
+            });
+            cx.add(Widget::new("Sign").label("open"));
+            Ok(())
+        })
+    };
+    let document = program(false).document(&options()).await.unwrap();
+    assert!(document.resource("Api").is_some());
+    assert!(document.resource("Inventory").is_some());
+
+    let error = program(true)
+        .document(&options())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "the sign has no label");
+    let error = program(true).serve("Api").await.unwrap_err().to_string();
+    assert_eq!(error, "the sign has no label");
+}
+
 #[tokio::test]
 async fn serving_a_function_the_program_does_not_declare_is_an_error() {
     let cloud = Cloud::default();
