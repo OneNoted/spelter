@@ -1500,26 +1500,26 @@ fn web_pods(ns: &str) -> Vec<(String, bool, bool)> {
 }
 
 /// Exactly one generation: `count` labelled pods, nothing else running or
-/// stopping, one ReplicaSet, and a stack with nothing left to do.
+/// stopping, no ReplicaSet without its Deployment, and a stack with nothing
+/// left to do.
 async fn one_generation(ns: &str, app: &spelter::App, count: usize) -> Result<()> {
     let options = Options::stage("test");
-    wait_for("only the new pods", || {
+    wait_for("only the new pods and their ReplicaSets", || {
         let pods = web_pods(ns);
+        let sets: serde_json::Value =
+            serde_json::from_str(&kubectl(&["-n", ns, "get", "replicasets", "-o", "json"]))
+                .unwrap();
         pods.len() == count
             && pods
                 .iter()
                 .all(|(_, labelled, stopping)| *labelled && !stopping)
+            && sets["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|set| set["metadata"]["ownerReferences"].is_array())
     });
     assert_eq!(ready_endpoints(ns).len(), count);
-    let sets: serde_json::Value =
-        serde_json::from_str(&kubectl(&["-n", ns, "get", "replicasets", "-o", "json"]))?;
-    for set in sets["items"].as_array().unwrap() {
-        assert!(
-            set["metadata"]["ownerReferences"].is_array(),
-            "a ReplicaSet outlived its Deployment: {}",
-            set["metadata"]["name"]
-        );
-    }
     assert!(app.plan(&options).await?.is_noop());
     assert_eq!(app.drift(&options).await?.exit_code(), 0);
     Ok(())
