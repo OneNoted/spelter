@@ -107,6 +107,10 @@ def Stack.mayDo (s : Stack) (who : String) (a : Action) (t : Target) : Bool :=
 def Stack.principals (s : Stack) : List String :=
   s.report.resources.map (·.subject.id)
 
+def Stack.secretRoutes (s : Stack) : List (String × String × String) :=
+  s.report.resources.flatMap fun r =>
+    r.secrets.map fun secret => (secret.name, r.subject.id, secret.pointer)
+
 def Stack.readersOfSecret (s : Stack) (name : String) : List String :=
   s.report.resources.filterMap fun r =>
     if r.secrets.any (·.name == name) then some r.subject.id else none

@@ -253,6 +253,10 @@ def additional (kind : String) (j : Json) : Read (List Statement) := do
   let mut result := []
   if kind == "Cloudflare.WorkerScript" then
     fields j ["resources", "logs", "workers_dev_subdomain"]
+    if let some value := optional j "logs" then
+      if value != .null then discard value.getBool?
+    if let some value := optional j "workers_dev_subdomain" then
+      if value != .null then discard value.getStr?
     if let some resources := optional j "resources" then
       for (name, value) in (← resources.getObj?).toList do
         result := (← remote name value) :: result

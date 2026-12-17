@@ -79,19 +79,37 @@ fn diagnostic(file: &Path, policy: &str, line: &str) -> String {
     let number = message["pos"]["line"].as_u64().unwrap_or_default() as usize;
     let column = message["pos"]["column"].as_u64().unwrap_or_default();
     let mut name = None;
-    for s in policy.lines().take(number) {
-        let mut words = s.split_whitespace();
-        while let Some(word) = words.next() {
-            match word {
-                "theorem" | "lemma" => {
-                    name = words.next().map(|w| w.trim_end_matches(':'));
-                    break;
-                }
-                "def" | "example" | "end" | "--" => break,
-                _ => {}
-            }
+    let mut tokens = policy.lines().take(number).flat_map(|line| {
+        let code = line.split_once("--").map_or(line, |(code, _)| code);
+        code.split_whitespace()
+    });
+    while let Some(token) = tokens.next() {
+        match token {
+            "theorem" | "lemma" => name = tokens.next().map(|n| n.trim_end_matches(':')),
+            "def" | "example" | "end" | "namespace" | "section" => name = None,
+            _ if token.starts_with('#') => name = None,
+            _ => {}
         }
     }
     let label = name.map(|n| format!("{n}: ")).unwrap_or_default();
     format!("{}:{number}:{column}: {label}{data}", file.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_identify_the_enclosing_theorem_but_not_a_later_command() {
+        let source = "theorem first : True := by decide\nprivate theorem\n  second : False := by\n  decide -- theorem nope\n#eval unknown";
+        let error = |line: usize| {
+            diagnostic(
+                Path::new("review.lean"),
+                source,
+                &serde_json::json!({"pos":{"line":line,"column":2},"data":"failed"}).to_string(),
+            )
+        };
+        assert_eq!(error(4), "review.lean:4:2: second: failed");
+        assert_eq!(error(5), "review.lean:5:2: failed");
+    }
 }

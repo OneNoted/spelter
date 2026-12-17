@@ -11,7 +11,8 @@ theorem nobody_reads_old_versions :
     stack.holders .getObjectVersion (.objects "Notes") = [] := by decide
 
 theorem the_write_token_reaches_only_the_api :
-    stack.readersOfSecret "NOTES_WRITE_TOKEN" = ["Api"] ∧ stack.report.secretOutputs = [] := by decide
+    stack.secretRoutes = [("NOTES_WRITE_TOKEN", "Api", "/given/token/wiring")] ∧
+    stack.report.secretOutputs = [] := by decide
 
 theorem only_the_api_reads_its_parameter :
     stack.holders .getParameter (.parameter "Api") = ["Api"] := by decide

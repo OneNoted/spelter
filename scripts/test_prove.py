@@ -10,10 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 NOTES = ROOT / "examples/notes"
 
 
-def cli(project, *args, failure=False):
+def cli(project, *args, failure=False, env=None):
     result = subprocess.run(
         ["cargo", "run", "--quiet", "--locked", "--", *args, "--stage", "demo"],
-        cwd=project, text=True, capture_output=True,
+        cwd=project, text=True, capture_output=True, env=env,
     )
     if bool(result.returncode) != failure:
         raise AssertionError(f"{project} {args}\n{result.stdout}{result.stderr}")
@@ -74,7 +74,7 @@ impl Bindings<lambda::Function> for Unknown {
     type Wiring = String;
     fn grant(_: &Scope) -> Result<spelter::Grant<lambda::Function, String>> {
         Ok(spelter::Grant::new("Custom", "unused")
-            .allow(spelter_aws::iam::Statement::allow(["s3:RestoreObject"], ["*"])))
+            .allow(spelter_aws::iam::Statement::allow(["s3:RestoreObject"], ["*","\\"\\n#check False\\n--"])))
     }
     async fn connect(_: String, _: &lambda::Env) -> Result<Self> { Ok(Self) }
 }
@@ -101,6 +101,17 @@ name = "notes"
 debug = 0
 """)
     subprocess.run(["cargo", "tree", "--offline", "--depth", "0"], cwd=root, check=True)
+    # Only the selected file should cross into the clean Lean directory.
+    (root / "Spelter.olean").write_bytes(b"invalid")
+    (root / "stage.lean").write_text("""
+import Spelter
+theorem right_stage : stack.report.stage = "demo" := by decide
+#eval show IO Unit from do
+  if (← IO.getEnv "UNRELATED_CREDENTIAL").isSome then
+    throw (IO.userError "inherited a credential")
+""")
+    env = dict(os.environ, LEAN_PATH=str(root), ELAN_TOOLCHAIN="invalid", UNRELATED_CREDENTIAL="test")
+    print(cli(root, "prove", "stage.lean", env=env), end="")
     source = root / "src/lib.rs"
     original = source.read_text()
     for client, url, expected in [
@@ -130,5 +141,6 @@ if __name__ == "__main__":
         round_trip(app)
     # Share compiled dependencies with the examples. The copy has a distinct package name.
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
+    (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
         mutations(Path(directory))
