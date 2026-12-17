@@ -1864,7 +1864,7 @@ mod tests {
     }
 
     /// These stores answer at once, so one poll is enough.
-    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    pub(super) fn block_on<F: std::future::Future>(future: F) -> F::Output {
         let mut future = std::pin::pin!(future);
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         match future.as_mut().poll(&mut context) {
@@ -1953,5 +1953,36 @@ mod tests {
             });
         }
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod fencing {
+    use super::{LocalState, MemoryState, key};
+    use crate as spelter_core;
+    include!("state/fencing.rs");
+
+    #[test]
+    fn local_writes_fail_after_losing_the_file_lock() {
+        let directory = std::env::temp_dir().join(format!("spelter-fence-{}", std::process::id()));
+        let store = LocalState::new(&directory);
+        super::tests::block_on(check(&store, "app", "prod", async {
+            store
+                .writers
+                .lock()
+                .unwrap()
+                .remove(&key("app", "prod"))
+                .unwrap();
+        }));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn memory_writes_fail_after_manual_unlock() {
+        let store = MemoryState::new();
+        super::tests::block_on(check(&store, "app", "prod", async {
+            let owner = store.memory().locked[&key("app", "prod")].clone();
+            store.unlock("app", "prod", &owner).await.unwrap();
+        }));
     }
 }

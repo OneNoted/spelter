@@ -527,3 +527,23 @@ mod tests {
         other.lock(stack, stage).await?.run(async |_| Ok(())).await
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../spelter-core/src/state/fencing.rs"]
+mod fencing;
+
+#[tokio::test]
+#[ignore = "writes a disposable stage in SPELTER_TEST_D1 in the account of SPELTER_TEST_ZONE"]
+async fn writes_fail_after_manual_unlock() {
+    let zone = std::env::var("SPELTER_TEST_ZONE").unwrap();
+    let db = std::env::var("SPELTER_TEST_D1").unwrap();
+    let store = D1State::new(Cloudflare::with_wrangler(), zone, db);
+    let stack = "spelter-state-test";
+    let stage = &format!("probe-{:016x}", getrandom::u64().unwrap());
+    fencing::check(&store, stack, stage, async {
+        let locked = store.access.query("read", &[stack, stage]).await.unwrap();
+        let owner = locked[0]["owner"].as_str().unwrap();
+        store.unlock(stack, stage, owner).await.unwrap();
+    })
+    .await;
+}

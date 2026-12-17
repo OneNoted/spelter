@@ -1542,3 +1542,39 @@ fn repair_checks_private_forecasts_before_writing_intent() {
     assert_eq!(world.rows("unit"), rows);
     assert_eq!(world.cloud.get("main").unwrap().size, 8);
 }
+
+#[test]
+fn rename_preserves_the_physical_name_of_a_replacement_awaiting_cleanup() {
+    let world = World::new();
+    let app = |id: &str, region: &str| {
+        let mut data = widget(id, json!({"region":region}));
+        if id == "New" {
+            data["renamedFrom"] = json!(["Old"]);
+        }
+        document(json!([
+            data,
+            widget("Client", json!({"label":reference(id, "name")}))
+        ]))
+    };
+    world.deploy(&app("Old", "eu")).unwrap();
+    let old = world.row("Old").unwrap();
+    let original = old.current().attrs().unwrap()["name"].as_str().unwrap();
+    // The client still uses the old generation, so cleanup must wait.
+    world.cloud.fail(&["Client"]);
+    assert!(world.deploy(&app("Old", "us")).is_err());
+    let replacing = world.row("Old").unwrap();
+    assert_eq!(replacing.status(), Status::Live);
+    assert_eq!(replacing.retired()[0].instance(), old.current().instance());
+    assert!(world.cloud.get(original).is_some());
+    let current = replacing.current().attrs().unwrap()["name"]
+        .as_str()
+        .unwrap();
+    world.cloud.fail(&[]);
+    let moved = app("New", "us");
+    world.deploy(&moved).unwrap();
+    assert!(world.cloud.get(original).is_none());
+    assert!(world.cloud.get(current).is_some());
+    assert_eq!(world.cloud.names().len(), 2);
+    assert!(world.row("New").unwrap().retired().is_empty());
+    assert!(world.plan(&moved).unwrap().is_noop());
+}

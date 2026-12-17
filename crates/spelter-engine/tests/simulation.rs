@@ -1448,3 +1448,22 @@ fn the_same_saved_plan_recovers_at_every_durable_boundary() {
     eprintln!("Verified {interruptions} interrupted, saved applies");
     assert!(interruptions > 30);
 }
+
+#[path = "../../spelter-core/src/state/fencing.rs"]
+mod fencing;
+
+#[test]
+fn simulated_writes_fail_after_takeover() {
+    let m = Machine::new(
+        1,
+        Shape {
+            naming: Naming::Engine,
+            forecast: Forecast::Exact,
+            faults: false,
+            delete_first: false,
+        },
+    );
+    block_on(fencing::check(&m.sim, "sim", "sim", async {
+        m.sim.world().owner = None;
+    }));
+}

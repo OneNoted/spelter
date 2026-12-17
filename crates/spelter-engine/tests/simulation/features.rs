@@ -31,6 +31,7 @@ fn pair(a: u64, b: u64) -> Document {
 enum Operation {
     Deploy,
     Rollback,
+    RenameRetired,
     Destroy,
     Repair,
     Select,
@@ -67,6 +68,14 @@ fn cases() -> Vec<Edit> {
         app(json!([r, client("New")]))
     };
     add("rename", old(), moved(1), Deploy);
+    let mut renamed = thing("New", 2, 1);
+    renamed["renamedFrom"] = json!(["Old"]);
+    add(
+        "rename-retired",
+        app(json!([thing("Old", 2, 1)])),
+        app(json!([renamed])),
+        RenameRetired,
+    );
     add("rename-update", old(), moved(2), Deploy);
     add("rename-rollback", old(), moved(2), Rollback);
     add("cycle-one", pair(1, 1), pair(2, 1), Deploy);
@@ -153,7 +162,30 @@ impl Edit {
                 ..machine.sim.clone()
             }),
         );
-        block_on(machine.engine().deploy(&self.before, &ApproveAll)).unwrap();
+        if self.op == Operation::RenameRetired {
+            // Stop a real replacement just before it deletes the old object.
+            let initial = app(json!([thing("Old", 1, 1)]));
+            block_on(machine.engine().deploy(&initial, &ApproveAll)).unwrap();
+            let original = machine.snapshot();
+            machine.restore(&original, None);
+            block_on(machine.engine().deploy(&self.before, &ApproveAll)).unwrap();
+            let delete = machine
+                .sim
+                .world()
+                .trace
+                .iter()
+                .position(|&e| e == "delete")
+                .unwrap();
+            machine.restore(&original, Some(delete));
+            assert!(block_on(machine.engine().deploy(&self.before, &ApproveAll)).is_err());
+            let state = machine.snapshot();
+            assert_eq!(state.rows["Old"].status(), Status::Live);
+            assert_eq!(state.rows["Old"].retired().len(), 1);
+            assert_eq!(state.cloud.len(), 2);
+            machine.revive();
+        } else {
+            block_on(machine.engine().deploy(&self.before, &ApproveAll)).unwrap();
+        }
         match self.op {
             Operation::Upgrade => machine.providers.insert(
                 "Sim.Thing",

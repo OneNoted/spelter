@@ -73,3 +73,18 @@ async fn disconnect(config: &Config, stack: &str, stage: &str) {
         .unwrap();
     assert!(result.get::<_, bool>(0));
 }
+
+#[path = "../../spelter-core/src/state/fencing.rs"]
+mod fencing;
+
+#[tokio::test]
+#[ignore = "scripts/check postgres"]
+async fn writes_fail_after_losing_the_advisory_lock() {
+    let mut config = Config::new();
+    config
+        .host_path(std::env::var_os("SPELTER_TEST_PG_SOCKET").unwrap())
+        .dbname("postgres");
+    let store = PostgresState::connect(config.clone(), NoTls).await.unwrap();
+    let stack = format!("fencing-{}", std::process::id());
+    fencing::check(&store, &stack, "test", disconnect(&config, &stack, "test")).await;
+}
