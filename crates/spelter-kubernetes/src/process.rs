@@ -3,7 +3,13 @@
 pub(crate) mod table;
 use crate::{Pod, connect};
 use spelter::{Bindings, Result, bail};
-use std::{future::Future, pin::Pin};
+use std::{future::Future, path::PathBuf, pin::Pin, task::Poll};
+
+/// The provider sets this to a file on a pod volume for workers without a
+/// port. The runtime creates the file once the process is running.
+pub(crate) const READY_FILE: &str = "SPELTER_READY";
+/// The argument of the exec readiness probe that checks the file.
+pub(crate) const READY_PROBE: &str = "--spelter-ready";
 
 /// Use as a graceful shutdown future for HTTP servers and consumers.
 /// On a cluster this receives SIGTERM. A process that cannot listen for
@@ -16,6 +22,9 @@ pub async fn shutdown() {
 
 /// Implement this on the type holding the workload's clients. Use the same
 /// type with `image.deployment::<T>()`, `image.job::<T>()` or `image.cron_job::<T>()`.
+///
+/// Deployed from a `RustImage` build without a port, the
+/// process is ready once its bindings connect and `run` has started.
 pub trait Process: Bindings<Pod> {
     /// The workload name and first argument of the executable.
     const NAME: &'static str;
@@ -125,8 +134,34 @@ pub struct Entry(fn() -> Run);
 
 impl Entry {
     pub fn of<P: Process>() -> Self {
-        Self(|| Box::pin(async { connect::<P>().await?.run().await }))
+        Self(|| Box::pin(start::<P>()))
     }
+}
+
+/// Connect the bindings, then mark the process ready once its own code
+/// is running, that is after the first poll that did not finish it.
+async fn start<P: Process>() -> Result<()> {
+    let mut ready = std::env::var_os(READY_FILE).map(PathBuf::from);
+    // The volume outlives a container restart. Never reuse a stale mark.
+    if let Some(path) = &ready
+        && let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    let process = connect::<P>().await?;
+    let mut run = std::pin::pin!(process.run());
+    std::future::poll_fn(|cx| {
+        let poll = run.as_mut().poll(cx);
+        if poll.is_pending()
+            && let Some(path) = ready.take()
+            && let Err(error) = std::fs::write(path, b"")
+        {
+            return Poll::Ready(Err(error.into()));
+        }
+        poll
+    })
+    .await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -211,6 +246,12 @@ pub async fn dispatch_table(
     table: &'static [u8],
     entries: impl IntoIterator<Item = Entry>,
 ) -> Result<()> {
+    let command = std::env::args().nth(1).unwrap_or_default();
+    if command == READY_PROBE {
+        // Checked by kubelet every probe period. Keep it to one stat call.
+        let ready = std::env::var_os(READY_FILE).is_some_and(|path| PathBuf::from(path).exists());
+        return if ready { Ok(()) } else { bail!("not ready") };
+    }
     let processes = Descriptor::parse(table)?;
     let count = processes.len();
     let commands = processes
@@ -221,7 +262,6 @@ pub async fn dispatch_table(
     if commands.len() != count {
         bail!("incomplete process dispatcher");
     }
-    let command = std::env::args().nth(1).unwrap_or_default();
     if let Some(Entry(start)) = commands.get(&command) {
         eprintln!("Starting {command}");
         return start().await;

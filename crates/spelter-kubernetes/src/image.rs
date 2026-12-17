@@ -32,6 +32,9 @@ fn blob(archive: &mut tar::Builder<Vec<u8>>, media: &str, data: &[u8]) -> Result
     Ok(json!({"mediaType":media,"size":data.len(),"digest":format!("sha256:{digest}")}))
 }
 
+/// The executable's path in every image that Spelter builds.
+pub(crate) const EXECUTABLE: &str = "/app";
+
 struct Archive {
     bytes: Vec<u8>,
     digest: String,
@@ -42,12 +45,12 @@ fn pack(binary: &[u8], repository: &str, architecture: &str, kind: bool) -> Resu
         bail!("unsupported OCI architecture {architecture}");
     }
     let mut layer = tar::Builder::new(Vec::new());
-    entry(&mut layer, "app", binary, 0o555)?;
+    entry(&mut layer, &EXECUTABLE[1..], binary, 0o555)?;
     let layer = layer.into_inner()?;
     let mut archive = tar::Builder::new(Vec::new());
     let config = json!({
         "architecture":architecture, "os":"linux",
-        "config":{"Entrypoint":["/app"],"User":"65532:65532","WorkingDir":"/"},
+        "config":{"Entrypoint":[EXECUTABLE],"User":"65532:65532","WorkingDir":"/"},
         "rootfs":{"type":"layers","diff_ids":[format!("sha256:{}",sha(&layer))]}
     });
     let config = blob(

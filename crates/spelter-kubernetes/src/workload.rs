@@ -536,7 +536,31 @@ mod sealed {
     use spelter::Result;
     pub trait Spec {
         fn render(self, name: &str, template: Value) -> Result<(Value, Option<u16>)>;
+        /// A long-running process with no network check to answer.
+        fn reports_ready(&self) -> bool {
+            false
+        }
     }
+}
+
+/// How often kubelet checks readiness. Deployments wait one more second.
+const PROBE_SECONDS: u32 = 2;
+const RUNTIME_VOLUME: &str = "spelter-runtime";
+const RUNTIME_DIRECTORY: &str = "/run/spelter";
+
+/// A typed worker has no port to probe. Its Spelter runtime creates a file
+/// after the bindings connect and the process has started, and kubelet
+/// checks that file by running the same executable.
+fn runtime_readiness(template: &mut Value) {
+    let container = &mut template["spec"]["containers"][0];
+    container["readinessProbe"] = json!({
+        "exec":{"command":[crate::image::EXECUTABLE, crate::process::READY_PROBE]},
+        "periodSeconds":PROBE_SECONDS,"timeoutSeconds":1
+    });
+    container["volumeMounts"] = json!([{"name":RUNTIME_VOLUME,"mountPath":RUNTIME_DIRECTORY}]);
+    template["spec"]["volumes"] = json!([{
+        "name":RUNTIME_VOLUME,"emptyDir":{"medium":"Memory","sizeLimit":"1Ki"}
+    }]);
 }
 
 fn labels(name: &str) -> Value {
@@ -544,8 +568,11 @@ fn labels(name: &str) -> Value {
 }
 
 impl sealed::Spec for Server {
+    fn reports_ready(&self) -> bool {
+        self.port.is_none()
+    }
+
     fn render(self, name: &str, mut template: Value) -> Result<(Value, Option<u16>)> {
-        const PROBE_SECONDS: u32 = 2;
         if let Some(port) = self.port {
             if port == 0 {
                 bail!("service port must not be zero");
@@ -669,6 +696,15 @@ impl Namespace {
             ),
         };
         let config_digest = app.resolve_bindings(&mut bindings, self)?;
+        // Only an image built here is known to have the dispatcher at /app.
+        let runtime_ready =
+            process.is_some() && app.image.build.is_some() && app.kind.reports_ready();
+        if runtime_ready {
+            app.env.insert(
+                crate::process::READY_FILE.into(),
+                Variable::Plain(format!("{RUNTIME_DIRECTORY}/ready")),
+            );
+        }
         let env = app
             .env
             .into_iter()
@@ -728,6 +764,9 @@ impl Namespace {
         });
         if let Some(digest) = config_digest {
             template["metadata"]["annotations"]["spelter.run/config"] = json!(digest);
+        }
+        if runtime_ready {
+            runtime_readiness(&mut template);
         }
         let (manifest, port) = app.kind.render(&name, template)?;
         if let Some(server) = &process

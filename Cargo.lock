@@ -2330,6 +2330,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubernetes-fixture"
+version = "0.1.0"
+dependencies = [
+ "spelter",
+ "spelter-kubernetes",
+ "tokio",
+]
+
+[[package]]
 name = "lambda_http"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3827,6 +3836,7 @@ dependencies = [
  "getrandom 0.4.4",
  "k8s-openapi",
  "kube",
+ "kubernetes-fixture",
  "object",
  "serde",
  "serde_json",

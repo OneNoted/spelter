@@ -1,0 +1,12 @@
+[package]
+name = "kubernetes-fixture"
+description = "Typed processes that the Kubernetes cluster tests build into an image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+spelter.workspace = true
+spelter-kubernetes = { path = "..", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }

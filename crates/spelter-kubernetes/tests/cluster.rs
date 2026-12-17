@@ -843,6 +843,112 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
     Ok(())
 }
 
+fn fixture(cx: &spelter::Scope) -> Result<spelter_kubernetes::Image> {
+    spelter_kubernetes::RustImage::new("kubernetes-fixture")
+        .package("kubernetes-fixture")
+        .linker("rust-lld")
+        .build(cx)
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_typed_worker_is_ready_only_once_its_bindings_connect() -> Result<()> {
+    use kubernetes_fixture::{Consumer, Idle};
+    use std::time::Duration;
+    let ns = format!("worker-{}", std::process::id());
+    let options = Options::stage("test");
+    let app = |broken: bool| {
+        let name = ns.clone();
+        Stack::new("worker")
+            .provide(Kubernetes::context(context()).timeout(Duration::from_secs(90)))
+            .state(MemoryState::new())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let image = fixture(&cx)?;
+                    let ns = Namespace::dedicated(&cx, name)?;
+                    if broken {
+                        ns.existing_service("queue", 6379)?;
+                        ns.deploy(image.deployment::<Consumer>())?;
+                    } else {
+                        ns.deploy(image.deployment::<Idle>())?;
+                    }
+                    Ok(())
+                }
+            })
+    };
+    // The client gives up after eight seconds and the process exits. An
+    // unready worker never counts as available, so the deploy cannot pass.
+    let broken = app(true);
+    let Err(error) = broken.deploy(&options).await else {
+        panic!("a worker that cannot connect was reported healthy")
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("consumer") && error.contains("queue unreachable"),
+        "{error}"
+    );
+    broken.destroy(&options).await?;
+
+    let steady = app(false);
+    steady.deploy(&options).await?;
+    let probe = kubectl(&[
+        "-n",
+        &ns,
+        "get",
+        "deploy",
+        "idle",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].readinessProbe.exec.command}",
+    ]);
+    assert!(probe.contains("--spelter-ready"), "{probe}");
+    assert!(steady.plan(&options).await?.is_noop());
+    assert_eq!(steady.drift(&options).await?.exit_code(), 0);
+    steady.destroy(&options).await?;
+    assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Result<()> {
+    use spelter_kubernetes::Deployment;
+    let ns = format!("crash-{}", std::process::id());
+    let name = ns.clone();
+    let options = Options::stage("test");
+    let app = Stack::new("crash")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?;
+                ns.deploy(
+                    Deployment::new("worker", ALPINE)
+                        .progress_deadline_seconds(30)
+                        .command([
+                            "sh",
+                            "-c",
+                            "echo booting; echo 'cannot reach the queue' >&2; sleep 1; exit 3",
+                        ]),
+                )?;
+                Ok(())
+            }
+        });
+    let started = std::time::Instant::now();
+    let Err(error) = app.deploy(&options).await else {
+        panic!("a crashing worker was reported healthy")
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("exit code 3") && error.contains("cannot reach the queue"),
+        "{error}"
+    );
+    assert!(started.elapsed().as_secs() < 30, "waited for the deadline");
+    app.destroy(&options).await?;
+    Ok(())
+}
+
 // Use the same public fixture as an external provider. Inspect the live
 // objects independently through kubectl, including the superseded name.
 mod conformance {

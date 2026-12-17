@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*", "examples/edge/api"]
+members = ["crates/*", "crates/spelter-kubernetes/fixture", "examples/*", "examples/edge/api"]
 
 [workspace.package]
 version = "0.1.0"

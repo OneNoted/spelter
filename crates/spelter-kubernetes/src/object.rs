@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use kube::{
     Api, ResourceExt,
@@ -618,7 +618,127 @@ async fn delete_revision(api: &Api<DynamicObject>, object: &DynamicObject) -> Re
     )))
 }
 
+/// Restart counts of the current revision's containers, by pod UID and
+/// container name, when the wait started. Only later restarts count.
+type Restarts = Option<BTreeMap<(String, String), i32>>;
+
 impl Kubernetes {
+    /// A container that exits during a rollout does not become healthy by
+    /// waiting for the progress deadline. Report its exit and last output.
+    async fn check_containers(
+        &self,
+        manifest: &Manifest,
+        deployment: &DynamicObject,
+        baseline: &mut Restarts,
+    ) -> Result<()> {
+        use k8s_openapi::api::{apps::v1::ReplicaSet, core::v1::Pod};
+        use kube::api::{ListParams, LogParams};
+        const REVISION: &str = "deployment.kubernetes.io/revision";
+        let (Some(namespace), Some(revision), Some(uid)) = (
+            manifest.namespace(),
+            deployment.annotations().get(REVISION),
+            &deployment.metadata.uid,
+        ) else {
+            return Ok(());
+        };
+        let Some(labels) = deployment.data["spec"]["selector"]["matchLabels"].as_object() else {
+            return Ok(());
+        };
+        let selector = labels
+            .iter()
+            .filter_map(|(key, value)| Some(format!("{key}={}", value.as_str()?)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let controlled = |meta: &kube::core::ObjectMeta, owner: &str| {
+            meta.owner_references
+                .iter()
+                .flatten()
+                .any(|r| r.controller == Some(true) && r.uid == owner)
+        };
+        let client = self.session().await?.client.clone();
+        let list = ListParams::default().labels(&selector);
+        let sets = Api::<ReplicaSet>::namespaced(client.clone(), namespace)
+            .list_metadata(&list)
+            .await
+            .map_err(classify)?;
+        let Some(current) = sets
+            .items
+            .iter()
+            .find(|set| {
+                controlled(&set.metadata, uid)
+                    && set
+                        .metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(REVISION))
+                        == Some(revision)
+            })
+            .and_then(|set| set.metadata.uid.clone())
+        else {
+            return Ok(());
+        };
+        let pods = Api::<Pod>::namespaced(client, namespace);
+        let first = baseline.is_none();
+        let seen = baseline.get_or_insert_default();
+        for pod in pods.list(&list).await.map_err(classify)?.items {
+            // A pod being removed, for example by a scale-down, stops on purpose.
+            if !controlled(&pod.metadata, &current) || pod.metadata.deletion_timestamp.is_some() {
+                continue;
+            }
+            let (Some(name), Some(pod_uid)) = (&pod.metadata.name, &pod.metadata.uid) else {
+                continue;
+            };
+            let statuses = pod.status.and_then(|s| s.container_statuses);
+            for status in statuses.into_iter().flatten() {
+                let key = (pod_uid.clone(), status.name.clone());
+                if first {
+                    seen.insert(key.clone(), status.restart_count);
+                }
+                let before = seen.get(&key).copied().unwrap_or(0);
+                let now = status.state.as_ref().and_then(|s| s.terminated.as_ref());
+                let last = status
+                    .last_state
+                    .as_ref()
+                    .and_then(|s| s.terminated.as_ref());
+                let exited = match (now, last) {
+                    (Some(now), _) if now.exit_code != 0 => now,
+                    (_, Some(last)) if status.restart_count > before => last,
+                    _ => continue,
+                };
+                // After a restart, the failed run's output is the previous log.
+                let params = LogParams {
+                    container: Some(status.name.clone()),
+                    previous: now.is_none(),
+                    tail_lines: Some(10),
+                    limit_bytes: Some(4096),
+                    ..Default::default()
+                };
+                let output = pods.logs(name, &params).await.unwrap_or_default();
+                let output = output
+                    .lines()
+                    .map(|line| format!("\n  | {line}"))
+                    .collect::<String>();
+                bail!(
+                    "{}: container {} in pod {name} stopped with exit code {}{} during the rollout. Last log lines:{}",
+                    manifest.key(),
+                    status.name,
+                    exited.exit_code,
+                    exited
+                        .reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default(),
+                    if output.is_empty() {
+                        " none".into()
+                    } else {
+                        output
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn wait_ready(
         &self,
         api: &Api<DynamicObject>,
@@ -628,6 +748,8 @@ impl Kubernetes {
     ) -> Result<ObjectAttrs> {
         let start = Instant::now();
         let uid = object.metadata.uid.clone();
+        let deployment = manifest.group_version().0 == "apps" && manifest.kind() == "Deployment";
+        let mut restarts = None;
         loop {
             if object.metadata.uid != uid
                 || !owned(&object, owner, None)
@@ -638,7 +760,12 @@ impl Kubernetes {
                     manifest.key()
                 )));
             }
-            if readiness(manifest, &object)? {
+            let ready = readiness(manifest, &object);
+            if deployment {
+                self.check_containers(manifest, &object, &mut restarts)
+                    .await?;
+            }
+            if ready? {
                 check_admission(manifest, &serde_json::to_value(&object)?)?;
                 return attributes(manifest, &object);
             }

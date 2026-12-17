@@ -25,6 +25,7 @@ flate2 = { optional = true, version = "1" }
 getrandom = { optional = true, version = "0.4" }
 
 [dev-dependencies]
+kubernetes-fixture = { path = "fixture" }
 wiremock = "0.6"
 
 [[example]]
