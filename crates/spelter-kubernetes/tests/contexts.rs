@@ -67,7 +67,7 @@ async fn one_stage_can_reuse_names_but_cannot_retarget_a_review_or_cleanup() -> 
                 async move {
                     for region in ["east", "west"] {
                         let site = cx.scope(region).with_provider::<Kubernetes>(region);
-                        let ns = Namespace::dedicated(&site, &name)?;
+                        let ns = Namespace::dedicated(&site, &name)?.destroy();
                         ns.config_map("settings", [("region", region)])?;
                     }
                     Ok(())

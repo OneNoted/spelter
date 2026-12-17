@@ -2,7 +2,7 @@
 //! these too: the program that declares them runs there to find its code.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spelter::{Error, Resource, Result, bail};
+use spelter::{Data, Declaration, Error, Input, RemovalPolicy, Resource, Result, bail};
 
 use crate::Kubernetes;
 
@@ -191,16 +191,131 @@ impl Manifest {
     }
 }
 
+impl Manifest {
+    /// Whether deleting the object loses what cannot be recreated: a
+    /// claim's or a volume's data, a StatefulSet's claims, every custom
+    /// resource of a definition, or everything in a namespace. An object
+    /// that Helm would keep, marked `helm.sh/resource-policy: keep`, is
+    /// kept too.
+    pub(crate) fn holds_data(&self) -> bool {
+        let keep = self.0["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep";
+        keep || matches!(
+            (self.group_version().0, self.kind()),
+            (
+                "",
+                "PersistentVolumeClaim" | "PersistentVolume" | "Namespace"
+            ) | ("apps", "StatefulSet")
+                | ("apiextensions.k8s.io", "CustomResourceDefinition")
+        )
+    }
+}
+
 /// One graph node for each object, including objects expanded from charts.
 /// Dependencies are ordinary references and are never sent to the API.
-#[spelter::resource("Kubernetes.Object", attrs = ObjectAttrs, provider = Kubernetes)]
+///
+/// An object whose deletion loses what cannot be recreated is retained
+/// when it is removed, replaced or its stage is destroyed, unless the
+/// program says otherwise on it with
+/// [`destroy`](spelter::ResourceExt::destroy): a PersistentVolumeClaim, a
+/// PersistentVolume, a StatefulSet, a CustomResourceDefinition, a
+/// Namespace, and any object that Helm would keep.
+#[derive(Clone, Debug)]
 pub struct Object {
-    #[prop(required)]
+    declaration: Declaration,
+    holds_data: bool,
+}
+
+/// The props of an [`Object`] as its provider reads them.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ObjectProps {
     pub manifest: Manifest,
+    #[serde(default)]
     pub after: Vec<String>,
     /// The CRD that this object depends on, when installed in one graph.
+    #[serde(default)]
     pub definition: Option<String>,
 }
+
+/// What an [`Object`] is declared with: a [`Manifest`], whose kind says
+/// whether the object holds data, or an [`Input`] built from other
+/// resources' outputs, which is taken not to.
+pub trait IntoManifest {
+    #[doc(hidden)]
+    fn into_manifest(self) -> (Input<Manifest>, bool);
+}
+
+impl IntoManifest for Manifest {
+    fn into_manifest(self) -> (Input<Manifest>, bool) {
+        let holds_data = self.holds_data();
+        (self.into(), holds_data)
+    }
+}
+
+impl IntoManifest for Input<Manifest> {
+    fn into_manifest(self) -> (Input<Manifest>, bool) {
+        (self, false)
+    }
+}
+
+impl Object {
+    /// Declare a `Kubernetes.Object` with this ID: its name within the stack.
+    pub fn new(id: impl Into<String>, manifest: impl IntoManifest) -> Self {
+        let (manifest, holds_data) = manifest.into_manifest();
+        let mut declaration = Declaration::new(id);
+        declaration.set::<Manifest>("manifest", manifest);
+        Object {
+            declaration,
+            holds_data,
+        }
+    }
+
+    /// Objects to create first and delete last, by an output of each.
+    pub fn after<Item: Into<Input<String>>>(
+        mut self,
+        values: impl IntoIterator<Item = Item>,
+    ) -> Self {
+        self.declaration
+            .set("after", Input::<Vec<String>>::list(values));
+        self
+    }
+
+    /// The CRD that this object depends on, when installed in one graph.
+    pub fn definition(mut self, value: impl Into<Input<String>>) -> Self {
+        self.declaration.set::<String>("definition", value);
+        self
+    }
+}
+
+impl Resource for Object {
+    const TYPE: &'static str = "Kubernetes.Object";
+    const ORIGIN: &'static str = env!("CARGO_PKG_NAME");
+    type Props = ObjectProps;
+    type Secrets = ();
+    type Attrs = ObjectAttrs;
+    type Provider = Kubernetes;
+
+    fn declaration(&self) -> &Declaration {
+        &self.declaration
+    }
+
+    fn declaration_mut(&mut self) -> &mut Declaration {
+        &mut self.declaration
+    }
+
+    fn secrets(_: Data) -> Result<()> {
+        Ok(())
+    }
+
+    fn default_removal(&self) -> RemovalPolicy {
+        if self.holds_data {
+            RemovalPolicy::Retain
+        } else {
+            RemovalPolicy::Destroy
+        }
+    }
+}
+
+spelter::__listed!(Object);
 
 #[spelter::attrs]
 pub struct ObjectAttrs {

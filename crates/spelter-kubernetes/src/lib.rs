@@ -34,7 +34,7 @@ pub use runtime::shutdown;
 mod cluster;
 pub use cluster::Kubernetes;
 mod manifest;
-pub use manifest::{Manifest, Object, ObjectAttrs, ObjectProps};
+pub use manifest::{IntoManifest, Manifest, Object, ObjectAttrs, ObjectProps};
 mod namespace;
 pub use namespace::Namespace;
 mod workload;

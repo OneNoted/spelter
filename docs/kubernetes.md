@@ -205,7 +205,11 @@ an actual `repository@sha256:…` digest for a [saved approval](approvals.md).
 `Namespace::existing` borrows an existing namespace. `Namespace::stage`
 derives a dedicated name from the stack and stage. `Namespace::dedicated`
 takes a name directly. **Deleting a dedicated namespace also deletes
-objects added by others.** Never use it for a shared namespace.
+objects added by others, and every claim's data in it.** Never use it for
+a shared namespace. A dedicated namespace is therefore
+[retained](#what-holds-data) when its stage is destroyed. Say
+`Namespace::stage(&cx)?.destroy()` for a stage whose data may go with it,
+such as a demo.
 
 Every workload gets its own ServiceAccount. The pod runs as non-root with
 a read-only root filesystem, a default seccomp profile, no added
@@ -301,11 +305,31 @@ public. An explicit version can still be republished. Review the rendered
 document and image digests.
 
 Declare namespaces separately. Cluster-scoped objects in bundles require
-`allow_cluster_objects()`. **Removing a CRD can delete every instance in
-every namespace.** Use this only when the stack owns that entire lifecycle.
-The [cluster tests](../crates/spelter-kubernetes/tests/cluster.rs) install
-a CRD and an instance in one pass. Arbitrary custom resources do not
-automatically have a readiness or permissions model.
+`allow_cluster_objects()`. **Removing a CRD deletes every instance in
+every namespace**, so a CRD is [retained](#what-holds-data) unless the
+program says otherwise. The [cluster tests](../crates/spelter-kubernetes/tests/cluster.rs)
+install a CRD and an instance in one pass. Arbitrary custom resources do
+not automatically have a readiness or permissions model.
+
+### What holds data
+
+Deleting some objects loses what cannot be recreated: a
+PersistentVolumeClaim's or PersistentVolume's data, a StatefulSet's claims,
+every custom resource of a CustomResourceDefinition, and everything in a
+dedicated namespace. These are retained when they are removed from the
+program, replaced, for example by a rename that changes their name, or
+when their stage is destroyed: Spelter forgets them and leaves them in the
+cluster. So is any object a chart marks `helm.sh/resource-policy: keep`, as
+Helm does. A plan shows `retain on removal` when such an object is first
+declared, and `forget … retained` or `retain "…"` where it would otherwise
+have deleted it.
+
+A scope's policy only makes this stronger: a protecting scope protects
+them, and a destroying scope does not destroy them. To let one go, say so
+on it: `ns.apply_with("cache", claim, RemovalPolicy::Destroy)`,
+`Object::new(...).destroy()`, or `.destroy()` on a dedicated namespace. A
+chart's objects take Helm's policy. Delete a retained object yourself
+once its data may go.
 
 ## Reconciliation
 

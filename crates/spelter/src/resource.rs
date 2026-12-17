@@ -138,6 +138,19 @@ pub trait Resource: Sized + 'static {
         &[]
     }
 
+    /// The removal policy this resource has when the program chooses none
+    /// for it. A resource whose contents cannot be recreated, such as a
+    /// volume, answers [`Retain`](RemovalPolicy::Retain), and is then kept
+    /// when it is removed, replaced or its stage is destroyed.
+    ///
+    /// A scope's policy only makes it stronger: a scope that protects
+    /// protects it, and a scope that destroys does not destroy it. To
+    /// delete such a resource, say so on the resource itself, with
+    /// [`ResourceExt::destroy`].
+    fn default_removal(&self) -> RemovalPolicy {
+        RemovalPolicy::Destroy
+    }
+
     /// What the resource's code is given. Only resources that run code
     /// have anything to say; they answer with [`Given::of`].
     fn given(&self, cx: &Scope) -> Result<Given> {

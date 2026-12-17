@@ -24,7 +24,9 @@ declare! {
 /// The stack, and inside each pod, the code of the workload it is.
 fn main() -> App {
     Stack::new(env!("CARGO_PKG_NAME")).program(|cx| async move {
-        let ns = Namespace::stage(&cx)?;
+        // Nothing here holds data, so the stage's namespace goes with the
+        // stage. Without this it is retained, as claims and volumes are.
+        let ns = Namespace::stage(&cx)?.destroy();
         let greeting = "Hello from __APP__!";
         ns.config_map("page", [("greeting", greeting)])?;
         ns.add(Site)?;

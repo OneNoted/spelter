@@ -5,7 +5,7 @@ use std::{
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use spelter::{Handle, Output, Resource, ResourceExt, Result, Scope, bail};
+use spelter::{Handle, Output, RemovalPolicy, Resource, ResourceExt, Result, Scope, bail};
 
 use crate::{Manifest, Object, RandomSecret};
 
@@ -52,8 +52,10 @@ pub(crate) struct Keys<R: Resource> {
 /// The scope and dependencies of workloads in one Kubernetes namespace.
 ///
 /// [`Namespace::stage`] creates a dedicated namespace. Deleting it also
-/// deletes objects added outside this stack. Use [`Namespace::existing`]
-/// when another team or stack owns the namespace.
+/// deletes objects added outside this stack, and every claim's data in it,
+/// so it is retained when its stage is destroyed unless the program says
+/// otherwise with [`destroy`](Namespace::destroy). Use
+/// [`Namespace::existing`] when another team or stack owns the namespace.
 ///
 /// Workloads may bind ConfigMaps, Secrets and Services declared later in
 /// the program. Spelter completes them once the program has finished, at
@@ -77,6 +79,9 @@ pub struct Namespace {
     pub(crate) name: String,
     pub(crate) catalog: Arc<Mutex<Catalog>>,
     pub(crate) parent: Option<Handle<Object>>,
+    /// What the program chose for a dedicated namespace's removal. It is
+    /// declared once the program has finished, with this choice.
+    removal: Arc<Mutex<Option<RemovalPolicy>>>,
 }
 
 impl Namespace {
@@ -92,18 +97,48 @@ impl Namespace {
             name,
             parent,
             catalog: Arc::default(),
+            removal: Arc::default(),
         }
     }
 
     /// Own the namespace, including Kubernetes' cascading deletion of
     /// **everything** in it. Use only for a namespace dedicated to the stack.
+    /// It is retained when its stage is destroyed, unless the program says
+    /// otherwise with [`destroy`](Self::destroy).
     #[track_caller]
     pub fn dedicated(cx: &Scope, name: impl Into<String>) -> Result<Self> {
         let name = name.into();
         let manifest =
             Manifest::new(json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name}}))?;
-        let parent = cx.add(Object::new("Namespace", manifest).adopt_if(false));
-        Ok(Self::new(cx, name, Some(parent)))
+        let ns = Self::new(cx, name, Some(cx.reference::<Object>("Namespace")));
+        let (scope, removal) = (at_caller(cx), ns.removal.clone());
+        cx.on_settle(move || {
+            let namespace = Object::new("Namespace", manifest).adopt_if(false);
+            let chosen = *removal.lock().unwrap();
+            scope.add(match chosen {
+                Some(policy) => removal_policy(namespace, policy),
+                None => namespace,
+            });
+            Ok(())
+        });
+        Ok(ns)
+    }
+
+    /// Delete a dedicated namespace, and everything in it, when its stage
+    /// is destroyed or it is removed, instead of retaining it. For a stage
+    /// whose data may go with it, such as a demo.
+    pub fn destroy(self) -> Self {
+        self.removal_policy(RemovalPolicy::Destroy)
+    }
+
+    /// Refuse to delete or replace a dedicated namespace.
+    pub fn protect(self) -> Self {
+        self.removal_policy(RemovalPolicy::Protect)
+    }
+
+    fn removal_policy(self, policy: RemovalPolicy) -> Self {
+        *self.removal.lock().unwrap() = Some(policy);
+        self
     }
 
     /// Give each stage a dedicated namespace. Preserve case and separators
@@ -156,10 +191,26 @@ impl Namespace {
     }
 
     /// Apply a typed API object, or raw JSON. The namespace is filled here.
-    /// Use Object::new directly for cluster-wide resources.
+    /// Use Object::new directly for cluster-wide resources. An object whose
+    /// deletion loses data is retained when it is removed; see [`Object`].
     #[track_caller]
     pub fn apply(&self, id: &str, object: impl Serialize) -> Result<Handle<Object>> {
         self.object(&self.cx, id, serde_json::to_value(object)?, vec![])
+    }
+
+    /// [`apply`](Self::apply), with the object's removal policy chosen
+    /// here. `ns.apply_with("cache", claim, RemovalPolicy::Destroy)`
+    /// deletes a claim, and the data on it, when it is removed.
+    #[track_caller]
+    pub fn apply_with(
+        &self,
+        id: &str,
+        object: impl Serialize,
+        removal: RemovalPolicy,
+    ) -> Result<Handle<Object>> {
+        let manifest = self.manifest(id, serde_json::to_value(object)?)?;
+        let object = Object::new(id, manifest).after(self.parent.iter().map(|p| &p.name));
+        Ok(self.cx.add(removal_policy(object, removal)))
     }
 
     #[track_caller]
@@ -225,6 +276,15 @@ impl Namespace {
         }
         object["metadata"]["namespace"] = json!(self.name);
         Manifest::new(object)
+    }
+}
+
+/// The object with the removal policy the program chose for it.
+fn removal_policy(object: Object, policy: RemovalPolicy) -> Object {
+    match policy {
+        RemovalPolicy::Destroy => object.destroy(),
+        RemovalPolicy::Retain => object.retain(),
+        RemovalPolicy::Protect => object.protect(),
     }
 }
 

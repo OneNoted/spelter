@@ -840,3 +840,62 @@ async fn a_workload_is_added_to_a_namespace_and_a_caller_needs_its_port() {
     let error = report(caller).await;
     assert!(error.contains("worker has no Service"), "{error}");
 }
+
+#[tokio::test]
+async fn what_cannot_be_recreated_is_retained_unless_the_program_says_otherwise() -> Result<()> {
+    use spelter::RemovalPolicy;
+    fn claim(name: &str) -> Value {
+        json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name},
+            "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}})
+    }
+    let app = |disposable: bool| {
+        Stack::new("data").program(move |cx| async move {
+            let ns = Namespace::stage(&cx)?;
+            let ns = if disposable { ns.destroy() } else { ns };
+            ns.apply("data", claim("data"))?;
+            ns.apply_with("scratch", claim("scratch"), RemovalPolicy::Destroy)?;
+            let labels = json!({"app":"db"});
+            ns.apply("db", json!({"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"db"},
+                "spec":{"serviceName":"db","selector":{"matchLabels":labels},
+                    "template":{"metadata":{"labels":labels},"spec":{"containers":[{"name":"db","image":"db"}]}}}}))?;
+            ns.config_map("settings", [("mode", "demo")])?;
+            let kept = json!({"apiVersion":"v1","kind":"ConfigMap",
+                "metadata":{"name":"kept","annotations":{"helm.sh/resource-policy":"keep"}}});
+            let definition = json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+                "metadata":{"name":"badges.example.org"},
+                "spec":{"group":"example.org","scope":"Namespaced","names":{"kind":"Badge","plural":"badges"},
+                    "versions":[{"name":"v1","served":true,"storage":true,
+                        "schema":{"openAPIV3Schema":{"type":"object"}}}]}});
+            ns.install(Bundle::new("chart", [kept, definition])?.allow_cluster_objects())?;
+            let protected = cx.scope("guarded").with_removal_policy(RemovalPolicy::Protect);
+            Namespace::existing(&protected, "shared").apply("claim", claim("claim"))?;
+            Ok(())
+        })
+    };
+    let document = app(false).document(&Options::stage("dev")).await?;
+    let policy = |name: &str| {
+        let resource = document
+            .resources
+            .iter()
+            .find(|r| r.id == name || r.id.contains(&format!("-{name}-")))
+            .unwrap_or_else(|| panic!("{name}"));
+        (resource.retain, resource.protect)
+    };
+    let kept = (true, false);
+    assert_eq!(policy("Namespace"), kept);
+    assert_eq!(policy("data"), kept);
+    assert_eq!(policy("db"), kept);
+    assert_eq!(policy("badges.example.org"), kept);
+    // Helm would keep it, so Spelter keeps it too.
+    assert_eq!(policy("kept"), kept);
+    // What the program says on the object, and what can be recreated.
+    assert_eq!(policy("scratch"), (false, false));
+    assert_eq!(policy("settings"), (false, false));
+    // A protecting scope still protects.
+    assert_eq!(policy("guarded/claim"), (false, true));
+
+    let disposable = app(true).document(&Options::stage("dev")).await?;
+    let namespace = disposable.resource("Namespace").unwrap();
+    assert!(!namespace.retain && !namespace.protect);
+    Ok(())
+}

@@ -124,6 +124,7 @@ Redis permissions and starts a cleanup Job. Run
 during deployment and a retry with the same approval.
 
 Links intentionally uses disposable storage, one logical stream consumer
-and no public ingress. Replacing a database or Redis pod can lose data.
+and no public ingress. Its namespace is declared `.destroy()`, so a
+destroyed stage takes it along instead of retaining it. Replacing a database or Redis pod can lose data.
 The migration Job is tied to its template. It does not repair an empty
 database after storage loss. Keep this example on a dedicated test cluster.

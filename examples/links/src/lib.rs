@@ -27,7 +27,9 @@ mod storage;
 /// caches use disposable pod storage. For durable stages supply managed
 /// services and existing Secret keys.
 pub async fn stack(cx: Scope) -> Result<Outputs> {
-    let ns = Namespace::stage(&cx)?;
+    // Demo data in pod storage: the stage's namespace, and everything in
+    // it, goes with the stage instead of being retained.
+    let ns = Namespace::stage(&cx)?.destroy();
     ns.add(Postgres)?;
     ns.add(CacheServer)?;
     ns.add(EventStream)?;

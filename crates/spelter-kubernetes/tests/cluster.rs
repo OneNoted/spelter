@@ -42,7 +42,7 @@ async fn ownership_drift_dry_run_and_recovery() -> Result<()> {
             .program(move |cx| {
                 let name = name.clone();
                 async move {
-                    let namespace = Namespace::dedicated(&cx, name)?;
+                    let namespace = Namespace::dedicated(&cx, name)?.destroy();
                     namespace.config_map("theme", [("color", color)])?;
                     Ok(())
                 }
@@ -153,7 +153,7 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
             .program(move |cx| {
                 let name = name.clone();
                 async move {
-                    let namespace = Namespace::dedicated(&cx, name)?;
+                    let namespace = Namespace::dedicated(&cx, name)?.destroy();
                     let settings = namespace.config_map("settings", [("revision", rev)])?;
                     let migration =
                         namespace.add(Job::new("migrate").image(ALPINE).command(["echo", rev]))?;
@@ -287,7 +287,7 @@ data:
                 let name = name.clone();
                 let objects = objects.clone();
                 async move {
-                    let namespace = Namespace::dedicated(&cx, name)?;
+                    let namespace = Namespace::dedicated(&cx, name)?.destroy();
                     namespace.chart(Chart::local("theme", path).values(json!({"color":"blue"})))?;
                     namespace.install(Bundle::new("badges", objects)?.allow_cluster_objects())?;
                     Ok(())
@@ -322,16 +322,24 @@ data:
         "ready"
     );
     assert!(app(false).plan(&options).await?.is_noop());
+    // Removing a CRD deletes every custom resource of its kind, anyone's,
+    // so a destroyed stage leaves it in place.
+    let plan = first.plan_destroy(&options).await?;
+    let crd = plan
+        .changes
+        .iter()
+        .find(|change| {
+            change
+                .target
+                .as_deref()
+                .is_some_and(|t| t.contains("CustomResourceDefinition"))
+        })
+        .unwrap();
+    assert_eq!(crd.action, Action::Forget, "{}", plan.render(false));
     first.destroy(&options).await?;
-    assert!(
-        kubectl(&[
-            "get",
-            "crd",
-            &format!("badges.{group}"),
-            "--ignore-not-found"
-        ])
-        .is_empty()
-    );
+    let crd = format!("badges.{group}");
+    assert!(!kubectl(&["get", "crd", &crd, "--ignore-not-found"]).is_empty());
+    kubectl(&["delete", "crd", &crd]);
     Ok(())
 }
 
@@ -347,7 +355,7 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
         .program(move |cx| {
             let name = name.clone();
             async move {
-                let namespace = Namespace::dedicated(&cx, name)?;
+                let namespace = Namespace::dedicated(&cx, name)?.destroy();
                 namespace.add(kubernetes_fixture::Hello)?;
                 Ok(())
             }
@@ -391,7 +399,9 @@ async fn missing_generated_credentials_require_explicit_rotation() -> Result<()>
             .program(move |cx| {
                 let ns = ns.clone();
                 async move {
-                    Namespace::dedicated(&cx, ns)?.random_secret(id, &["token"])?;
+                    Namespace::dedicated(&cx, ns)?
+                        .destroy()
+                        .random_secret(id, &["token"])?;
                     Ok(())
                 }
             })
@@ -528,7 +538,7 @@ async fn a_failed_rollout_can_be_corrected_in_place() -> Result<()> {
             .program(move |cx| {
                 let name = name.clone();
                 async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
+                    let ns = Namespace::dedicated(&cx, name)?.destroy();
                     let command = if broken {
                         "exit 2"
                     } else {
@@ -593,7 +603,7 @@ async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -
         .program(move |cx| {
             let name = name.clone();
             async move {
-                let namespace = Namespace::dedicated(&cx, name)?;
+                let namespace = Namespace::dedicated(&cx, name)?.destroy();
                 let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
                 namespace.add(Deployment::new("web").image(image).replicas(0))?;
                 Ok(())
@@ -655,7 +665,7 @@ async fn access_added_by_other_managers_is_visible_even_outside_declared_fields(
         .program(move |cx| {
             let name = name.clone();
             async move {
-                let namespace = Namespace::dedicated(&cx, name)?;
+                let namespace = Namespace::dedicated(&cx, name)?.destroy();
                 namespace.config_map("theme", [("color", "blue")])?;
                 let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
                 namespace.add(
@@ -755,7 +765,7 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
             .program(move |cx| {
                 let name = name.clone();
                 async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
+                    let ns = Namespace::dedicated(&cx, name)?.destroy();
                     let mut api = Deployment::new("api")
                         .image(ALPINE)
                         .cpu_millis(10)
@@ -859,7 +869,7 @@ async fn a_typed_worker_is_ready_only_once_its_bindings_connect() -> Result<()> 
             .program(move |cx| {
                 let name = name.clone();
                 async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
+                    let ns = Namespace::dedicated(&cx, name)?.destroy();
                     if broken {
                         ns.existing_service("queue", 6379)?;
                         ns.add(Consumer)?;
@@ -915,7 +925,7 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
         .program(move |cx| {
             let name = name.clone();
             async move {
-                let ns = Namespace::dedicated(&cx, name)?;
+                let ns = Namespace::dedicated(&cx, name)?.destroy();
                 ns.add(
                     Deployment::new("worker")
                         .image(ALPINE)
@@ -1249,6 +1259,122 @@ async fn a_change_refused_in_place_is_named_before_what_a_new_object_would_meet(
     Ok(())
 }
 
+/// What cannot be recreated is kept unless the program says otherwise: a
+/// claim moved to another name, and on destroy, the namespace with the
+/// claims in it, one of which only Kubernetes created, and a definition
+/// with a custom resource someone else made of it.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -> Result<()> {
+    use spelter::Disposition;
+    let ns = format!("retain-{}", std::process::id());
+    let group = format!("{ns}.spelter.test");
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |claim: &'static str| {
+        let (name, group) = (ns.clone(), group.clone());
+        Stack::new("retain")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let (name, group) = (name.clone(), group.clone());
+                async move {
+                    let namespace = Namespace::dedicated(&cx, name)?;
+                    namespace.apply("data", json!({"apiVersion":"v1","kind":"PersistentVolumeClaim",
+                        "metadata":{"name":claim},"spec":{"accessModes":["ReadWriteOnce"],
+                            "resources":{"requests":{"storage":"1Mi"}}}}))?;
+                    let labels = json!({"app":"db"});
+                    namespace.apply("db", json!({"apiVersion":"apps/v1","kind":"StatefulSet",
+                        "metadata":{"name":"db"},
+                        "spec":{"replicas":1,"serviceName":"db","selector":{"matchLabels":labels},
+                            "template":{"metadata":{"labels":labels},"spec":{"containers":[
+                                {"name":"db","image":ALPINE,"command":["sh","-c",IDLE],
+                                    "volumeMounts":[{"name":"files","mountPath":"/files"}]}]}},
+                            "volumeClaimTemplates":[{"metadata":{"name":"files"},"spec":{
+                                "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}]}}))?;
+                    let definition = json!({"apiVersion":"apiextensions.k8s.io/v1",
+                        "kind":"CustomResourceDefinition","metadata":{"name":format!("notes.{group}")},
+                        "spec":{"group":group,"scope":"Namespaced",
+                            "names":{"kind":"Note","plural":"notes","singular":"note"},
+                            "versions":[{"name":"v1","served":true,"storage":true,"schema":{
+                                "openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}});
+                    let definitions = spelter_kubernetes::Bundle::new("definitions", [definition])?;
+                    namespace.install(definitions.allow_cluster_objects())?;
+                    Ok(())
+                }
+            })
+    };
+    app("data").deploy(&options).await?;
+    let exists = |kind: &str, name: &str| {
+        !kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            kind,
+            name,
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ])
+        .is_empty()
+    };
+    wait_for("the StatefulSet's claim", || exists("pvc", "files-db-0"));
+    let theirs = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(
+        &theirs,
+        &json!({"apiVersion":format!("{group}/v1"),"kind":"Note",
+        "metadata":{"name":"theirs","namespace":ns}}),
+    )?;
+    kubectl(&["create", "-f", theirs.path().to_str().unwrap()]);
+
+    // Moving the claim to another name replaces it and keeps the old one.
+    let moved = app("moved");
+    let plan = moved.plan(&options).await?;
+    let change = plan.change("data").unwrap();
+    assert_eq!(change.action, Action::Replace, "{}", plan.render(false));
+    assert!(
+        !change.removals.is_empty()
+            && change
+                .removals
+                .iter()
+                .all(|r| r.disposition == Disposition::Retain),
+        "{}",
+        plan.render(false)
+    );
+    moved.deploy(&options).await?;
+    assert!(exists("pvc", "data") && exists("pvc", "moved"));
+
+    // Destroying the stage keeps all of it.
+    let plan = moved.plan_destroy(&options).await?;
+    for change in &plan.changes {
+        let target = change.target.as_deref().unwrap_or_default();
+        let holds = [
+            "Namespace",
+            "PersistentVolumeClaim",
+            "StatefulSet",
+            "CustomResourceDefinition",
+        ]
+        .iter()
+        .any(|kind| target.contains(&format!("/{kind}/")));
+        assert!(holds, "{}", plan.render(false));
+        assert_eq!(change.action, Action::Forget, "{}", plan.render(false));
+    }
+    moved.destroy(&options).await?;
+    assert!(!kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    for (kind, name) in [
+        ("pvc", "data"),
+        ("pvc", "moved"),
+        ("pvc", "files-db-0"),
+        ("statefulset", "db"),
+        (&format!("notes.{group}"), "theirs"),
+    ] {
+        assert!(exists(kind, name), "{kind} {name} was deleted");
+    }
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    kubectl(&["delete", "crd", &format!("notes.{group}"), "--wait=false"]);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes() -> Result<()> {
@@ -1264,7 +1390,7 @@ async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes()
             .program(move |cx| {
                 let name = name.clone();
                 async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
+                    let ns = Namespace::dedicated(&cx, name)?.destroy();
                     ns.add(
                         Deployment::new("web")
                             .image(ALPINE)
@@ -1993,7 +2119,7 @@ async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
         .program(move |cx| {
             let (name, roots) = (name.clone(), roots.clone());
             async move {
-                let ns = Namespace::dedicated(&cx, name)?;
+                let ns = Namespace::dedicated(&cx, name)?.destroy();
                 // The fixture's own program declares this job without the
                 // extra root, which the pod does not need to find it.
                 let image = kubernetes_fixture::image().ca_certificates(roots);

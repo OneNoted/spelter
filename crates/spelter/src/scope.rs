@@ -193,6 +193,18 @@ struct Alone {
     refusal: fn(&str, &str, &str) -> String,
 }
 
+/// The removal policy a resource gets from its scope and its type's
+/// default, whichever keeps more: protect over retain over destroy. A
+/// resource's own choice comes before either.
+fn stronger(scope: Option<RemovalPolicy>, default: RemovalPolicy) -> Option<RemovalPolicy> {
+    use RemovalPolicy::{Destroy, Protect, Retain};
+    match (scope, default) {
+        (Some(Protect), _) | (_, Protect) => Some(Protect),
+        (Some(Retain), _) | (_, Retain) => Some(Retain),
+        (scope, Destroy) => scope,
+    }
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -540,6 +552,7 @@ impl Scope {
         let mut segments = (*self.path).clone();
         segments.push(local.clone());
         let id = segments.join("/");
+        let default = resource.default_removal();
         let declaration = resource.declaration_mut();
         match &self.parent {
             Some(parent) => {
@@ -555,7 +568,7 @@ impl Scope {
                         self.providers.get(&TypeId::of::<R::Provider>()).cloned();
                 }
                 if !declaration.lookup {
-                    declaration.removal = declaration.removal.or(self.removal);
+                    declaration.removal = declaration.removal.or(stronger(self.removal, default));
                     declaration.adopt = declaration.adopt.or(self.adopt);
                 }
             }
