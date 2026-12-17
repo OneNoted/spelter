@@ -20,18 +20,16 @@ use spelter::{
     Provider, Result,
 };
 
+use crate::Binding;
 use api::Api;
 pub use api::Cloudflare;
 use assets::Assets;
 pub use build::{BrowserWasm, WorkerBuild};
 pub use d1::D1State;
 pub use domain::*;
-use spelter_worker::{Binding, WorkerBindings};
 use website::Permit;
 pub use website::{Release, Website};
 pub use zone::Zone;
-
-spelter::manages!(Cloudflare: WorkerScript, CustomDomain);
 
 /// The managed target of a domain. The version can change without moving the domain.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,12 +137,8 @@ pub struct ScriptAttrs {
 }
 
 impl WorkerScript {
-    /// Share a typed environment with the deployed Rust Worker.
-    pub fn bindings(self, bindings: impl WorkerBindings) -> Self {
-        self.with_bindings(bindings.into_bindings())
-    }
-
-    fn with_bindings(self, bindings: BTreeMap<String, Binding>) -> Self {
+    /// Bindings by name: public text and references to existing resources.
+    pub fn with_bindings(self, bindings: BTreeMap<String, Binding>) -> Self {
         let (vars, resources) = split_bindings(bindings);
         let script = self.vars(vars);
         if resources.is_empty() {
@@ -214,6 +208,27 @@ fn split_bindings(
         }
     }
     (vars, resources)
+}
+
+fn worker_description(r: &spelter::Inspection<'_>, fields: &[&str]) -> spelter::Description {
+    let mut access = serde_json::Map::new();
+    for &field in fields {
+        if let Some(value) = r.props.get(field) {
+            access.insert(field.into(), value.clone());
+        }
+    }
+    let mut description = spelter::Description {
+        access: Some(serde_json::Value::Object(access)),
+        ..Default::default()
+    };
+    for key in ["bundle", "assets"] {
+        if let Some(digest) = r.props[key]["digest"].as_str() {
+            description.artifacts.insert(key.into(), digest.into());
+        } else if key == "bundle" || !r.props[key].is_null() {
+            description.unpinned.push(key.into());
+        }
+    }
+    description
 }
 
 impl Cloudflare {
@@ -410,7 +425,7 @@ impl Provider<WorkerScript> for Cloudflare {
     }
 
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
-        crate::worker_description(r, &["resources", "logs", "workers_dev_subdomain"])
+        worker_description(r, &["resources", "logs", "workers_dev_subdomain"])
     }
     fn physical_key(&self, id: Identity<'_>, props: &WorkerScriptProps) -> Result<String> {
         let service = props.service(id);

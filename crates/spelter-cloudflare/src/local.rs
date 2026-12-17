@@ -1,138 +1,367 @@
-//! Build a local service graph from one public Worker. Every binding comes
-//! from a field of the handler that will receive it.
+//! Local development: every declared resource stands in for itself in
+//! local Wrangler, and every Worker gets a Wrangler configuration.
+//!
+//! Nothing here reaches Cloudflare. A KV namespace, a D1 database, an R2
+//! bucket or a queue is a name and an identifier that Wrangler's local
+//! runtime keeps its data under; Workers AI, AI Search and Vectorize
+//! answer from recorded calls. What the provider writes lives under the
+//! stack's `.spelter` directory, and each record names its stack, so a
+//! file someone else put there is never taken for ours.
+
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use spelter::{App, Artifact, Error, Input, Output, Result, Scope, Stack, outputs};
-use spelter_worker::Source;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use spelter::{Artifact, Error, Found, Identity, NameOptions, Result};
 
-use super::{Worker, WorkerBuild, Wrangler, contract::Contract};
+use crate::ai::Fixtures;
+use crate::binding::{Allow, Allowed, Binding, Delivery};
+use crate::worker::WorkerProps;
 
-impl Wrangler {
-    /// A complete local stack starting at one public Worker.
-    pub fn app<W: spelter_worker::Worker>(stack: &str) -> App {
-        Stack::new(stack)
-            .provide_local(Wrangler)
-            .program(|cx| async move {
-                let configs = Self::configs::<W>(&cx)?;
-                Ok(outputs! { configs: configs })
-            })
-    }
+/// Where local development keeps what the provider writes.
+pub(crate) fn root() -> PathBuf {
+    std::env::var_os("SPELTER_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".spelter"))
+}
 
-    /// Declare the entry Worker and its transitive service dependencies.
-    /// The configs are in Wrangler order, with the public Worker first.
-    pub fn configs<W: spelter_worker::Worker>(cx: &Scope) -> Result<Input<Vec<String>>> {
-        let local = cx.local();
-        let mut sources = Vec::new();
-        visit(&W::SOURCE, &mut BTreeMap::new(), &mut sources)?;
-        let builds = modules(sources.clone());
-        let configs = sources
-            .into_iter()
-            .map(|source| declare(&local, source, &builds))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Input::list(configs))
+pub(crate) fn worker_config(root: &Path, name: impl AsRef<Path>) -> PathBuf {
+    root.join("workers").join(name).join("wrangler.json")
+}
+
+/// A physical name for local Wrangler, the same shape Cloudflare takes.
+pub(crate) fn name(identity: Identity<'_>) -> String {
+    identity.physical_name_with(&NameOptions::default().lowercase().max_length(60))
+}
+
+/// A stable identifier from a name: what Wrangler's local runtime keys a
+/// namespace or database on. The same declaration keeps its data across
+/// restarts, and two stages never share it.
+pub(crate) fn id(name: &str) -> String {
+    Artifact::content_digest(name)[..32].to_owned()
+}
+
+/// What a local resource leaves behind, so that observing it means
+/// something: it exists after apply and not after delete.
+#[derive(Serialize, Deserialize)]
+struct Record<A> {
+    owner: String,
+    attrs: A,
+}
+
+fn owner(identity: Identity<'_>) -> String {
+    format!(
+        "{}/{}/{}",
+        identity.stack, identity.stage, identity.instance
+    )
+}
+
+fn record_path(kind: &str, identity: Identity<'_>) -> Result<PathBuf> {
+    Ok(std::path::absolute(root())?
+        .join("local")
+        .join(kind)
+        .join(format!("{}.json", name(identity))))
+}
+
+pub(crate) fn observe<A: DeserializeOwned>(
+    kind: &str,
+    identity: Identity<'_>,
+) -> Result<Option<Found<A>>> {
+    let path = record_path(kind, identity)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let record: Record<A> = serde_json::from_slice(&bytes)
+        .map_err(|_| Error::invalid(format!("{} is not a local record", path.display())))?;
+    Ok(Some(if record.owner == owner(identity) {
+        Found::Owned(record.attrs)
+    } else {
+        Found::Unowned(record.attrs)
+    }))
+}
+
+pub(crate) fn apply<A: Serialize>(kind: &str, identity: Identity<'_>, attrs: &A) -> Result<()> {
+    let path = record_path(kind, identity)?;
+    write_atomic(
+        &path,
+        &serde_json::to_vec_pretty(&Record {
+            owner: owner(identity),
+            attrs,
+        })?,
+    )
+}
+
+pub(crate) fn delete(kind: &str, identity: Identity<'_>) -> Result<()> {
+    remove(&record_path(kind, identity)?)
+}
+
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
-fn visit(
-    source: &'static Source,
-    seen: &mut BTreeMap<&'static str, &'static Source>,
-    ordered: &mut Vec<&'static Source>,
-) -> Result<()> {
-    if let Some(prior) = seen.insert(source.name, source) {
-        if prior.contract != source.contract || prior.directory != source.directory {
-            return Err(Error::invalid(format!(
-                "two Workers have the name {}",
-                source.name
-            )));
-        }
-        return Ok(());
-    }
-    ordered.push(source);
-    for (_, service) in source.services {
-        visit(service, seen, ordered)?;
-    }
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, bytes)?;
+    fs::rename(temp, path)?;
     Ok(())
 }
 
-// Service calls order deployment, but each crate can be built independently.
-// Share this one computation across the graph so every module is checked
-// before Wrangler receives a configuration.
-fn modules(sources: Vec<&'static Source>) -> Output<BTreeMap<String, Artifact>> {
-    Output::compute(move || {
-        let sources = sources.clone();
-        async move {
-            let mut builds = tokio::task::JoinSet::new();
-            for source in sources {
-                builds.spawn_blocking(move || {
-                    let contract = Contract::parse(source.contract)?;
-                    let bundle = WorkerBuild::rust()
-                        .cwd(source.directory)
-                        .local(&contract)
-                        .modules()?;
-                    Contract::read(&bundle)?.check(&contract)?;
-                    Ok::<_, Error>((source.name.to_owned(), bundle))
-                });
-            }
-            let mut modules = BTreeMap::new();
-            while let Some(build) = builds.join_next().await {
-                let (name, bundle) = build??;
-                modules.insert(name, bundle);
-            }
-            Ok(modules)
-        }
-    })
+/// What a Worker's local configuration is made of.
+pub(crate) struct LocalWorker {
+    pub(crate) name: String,
+    pub(crate) config: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+    entry: Option<(PathBuf, String)>,
 }
 
-fn declare(
-    cx: &Scope,
-    source: &'static Source,
-    builds: &Output<BTreeMap<String, Artifact>>,
-) -> Result<Output<String>> {
-    let contract = Contract::parse(source.contract)?;
-    let mut kv = Vec::new();
-    let mut queues = Vec::new();
-    let mut databases = Vec::new();
-    let mut buckets = Vec::new();
-    let mut producers = Vec::new();
-    let mut services = BTreeMap::new();
-    for field in &contract.fields {
-        match field.kind.as_str() {
-            "Ai" | "AiSearch" | "Vectorize" => {} // The dev entry point supplies these locally.
-            "Kv" => kv.push(field.name.clone()),
-            "D1" => databases.push(field.name.clone()),
-            "Bucket" => buckets.push(field.name.clone()),
-            "Queue" => producers.push(field.name.clone()),
-            "QueueConsumer" => queues.push(field.name.clone()),
-            "Service" => {
-                let (_, api) = source
-                    .services
-                    .iter()
-                    .find(|(name, _)| *name == field.name)
-                    .ok_or_else(|| {
-                        Error::invalid(format!(
-                            "select a local Worker for {} with #[binding(service = ...)]",
-                            field.name
-                        ))
-                    })?;
-                let target = cx.reference::<Worker>(api.name);
-                services.insert(field.name.clone(), target.name.clone());
+/// Where the local AI fixtures are: `SPELTER_AI_FIXTURES`, or
+/// `ai.fixtures.json` beside the package.
+pub(crate) fn fixtures_path() -> Result<Option<PathBuf>> {
+    if let Some(path) = std::env::var_os("SPELTER_AI_FIXTURES") {
+        return Ok(Some(path.into()));
+    }
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = dir.join("ai.fixtures.json");
+    Ok(path.try_exists()?.then_some(path))
+}
+
+/// The bindings that local Wrangler cannot provide, by kind, which a
+/// local entry module supplies from fixtures instead.
+#[derive(Default, Serialize)]
+struct StandIns {
+    ai: Option<String>,
+    searches: Vec<String>,
+    indexes: Vec<String>,
+}
+
+impl StandIns {
+    fn is_empty(&self) -> bool {
+        self.ai.is_none() && self.searches.is_empty() && self.indexes.is_empty()
+    }
+}
+
+/// The bindings, by name, with every name used once. Two fields that
+/// reach the same thing share a binding; two that reach different things
+/// under one name are refused.
+pub(crate) fn bindings(allow: Vec<Allow>) -> Result<(BTreeMap<String, Binding>, Vec<Delivery>)> {
+    let mut bindings = BTreeMap::new();
+    let mut deliveries = Vec::new();
+    for entry in allow {
+        match entry {
+            Allow::Binding(Allowed { name, binding }) => {
+                if name.is_empty()
+                    || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    || name.starts_with("SPELTER_")
+                {
+                    return Err(Error::invalid(format!(
+                        "invalid Worker binding name {name:?}"
+                    )));
+                }
+                if let Some(previous) = bindings.insert(name.clone(), binding.clone())
+                    && previous != binding
+                {
+                    return Err(Error::invalid(format!(
+                        "two capabilities need the binding {name} for different things; rename one of the declarations"
+                    )));
+                }
             }
-            _ => {
-                return Err(Error::invalid(format!(
-                    "cannot infer a local {} binding for {}.{}",
-                    field.kind, source.name, field.name
-                )));
+            Allow::Delivery(delivery) => {
+                if !deliveries.contains(&delivery) {
+                    deliveries.push(delivery);
+                }
             }
         }
     }
-    let modules =
-        builds.map(move |mut builds| builds.remove(source.name).expect("one bundle per Worker"));
-    let worker = Worker::new(source.name, modules, "2026-10-01")
-        .kv(kv)
-        .databases(databases)
-        .buckets(buckets)
-        .producers(producers)
-        .queues(queues)
-        .services(services);
-    Ok(cx.add(worker).config.clone())
+    Ok((bindings, deliveries))
+}
+
+impl LocalWorker {
+    pub(crate) fn new(
+        identity: Identity<'_>,
+        props: &WorkerProps,
+        allow: Vec<Allow>,
+    ) -> Result<Self> {
+        let worker = name(identity);
+        let config = worker_config(&std::path::absolute(root())?, &worker);
+        let (bindings, deliveries) = bindings(allow)?;
+        if !props.module.path.join("index.js").is_file() || !props.module.is_current()? {
+            return Err(Error::invalid(
+                "the Worker module is missing or changed since it was built. Plan again",
+            ));
+        }
+        let mut vars = BTreeMap::new();
+        vars.insert("SPELTER_FUNCTION".to_owned(), identity.id.to_owned());
+        vars.insert("SPELTER_STAGE".to_owned(), identity.stage.to_owned());
+        let (mut kv, mut d1, mut r2, mut producers, mut services) =
+            (vec![], vec![], vec![], vec![], vec![]);
+        let mut stand_ins = StandIns::default();
+        for (name, binding) in &bindings {
+            match binding {
+                Binding::PlainText { text } => {
+                    vars.insert(name.clone(), text.clone());
+                }
+                Binding::KvNamespace { namespace_id } => {
+                    kv.push(json!({"binding": name, "id": namespace_id}));
+                }
+                Binding::D1 { id } => {
+                    d1.push(json!({"binding": name, "database_id": id, "database_name": id}));
+                }
+                Binding::R2Bucket { bucket_name } => {
+                    r2.push(json!({"binding": name, "bucket_name": bucket_name}));
+                }
+                Binding::Queue { queue_name } => {
+                    producers.push(json!({"binding": name, "queue": queue_name}));
+                }
+                Binding::Service { service } => {
+                    services.push(json!({"binding": name, "service": service}));
+                }
+                Binding::Ai {} => stand_ins.ai = Some(name.clone()),
+                Binding::AiSearch { .. } => stand_ins.searches.push(name.clone()),
+                Binding::Vectorize { .. } => stand_ins.indexes.push(name.clone()),
+                Binding::SecretsStoreSecret { .. } => {
+                    return Err(Error::invalid(format!(
+                        "local development cannot read the Secrets Store secret {name}; give the Worker a plain variable in its local stage instead"
+                    )));
+                }
+            }
+        }
+        let consumers: Vec<Value> = deliveries
+            .iter()
+            .map(|Delivery::QueueConsumer { queue_name, .. }| {
+                json!({"queue": queue_name, "max_batch_timeout": 1})
+            })
+            .collect();
+        let module = std::path::absolute(props.module.path.join("index.js"))?;
+        let entry = if stand_ins.is_empty() {
+            None
+        } else {
+            let fixtures = fixtures_path()?
+                .map(|path| Fixtures::read(&path))
+                .transpose()?
+                .unwrap_or_default();
+            // Fixture data is parsed as JSON at run time: even
+            // "__proto__" is data. It lives only in this local entry.
+            let source = format!(
+                "const bindings = {};\nconst fixtures = JSON.parse({});\n{}",
+                serde_json::to_string(&stand_ins)?,
+                serde_json::to_string(&serde_json::to_string(&fixtures)?)?,
+                include_str!("local/ai.mjs")
+                    .replace("./handler.js", &module.to_string_lossy().replace('\\', "/"))
+            );
+            Some((config.with_file_name("entry.js"), source))
+        };
+        let main = match &entry {
+            Some((path, _)) => path.clone(),
+            None => module,
+        };
+        let mut document = json!({
+            "name": worker,
+            "main": main,
+            "compatibility_date": props.compatibility_date,
+            "vars": vars,
+            "kv_namespaces": kv,
+            "d1_databases": d1,
+            "r2_buckets": r2,
+            "queues": {"producers": producers, "consumers": consumers},
+            "services": services,
+        });
+        if !props.crons.is_empty() {
+            document["triggers"] = json!({"crons": props.crons});
+        }
+        if let Some(ms) = props.cpu_ms {
+            document["limits"]["cpu_ms"] = json!(ms);
+        }
+        if let Some(count) = props.subrequests {
+            document["limits"]["subrequests"] = json!(count);
+        }
+        let bytes = serde_json::to_vec_pretty(&document)?;
+        Ok(LocalWorker {
+            name: worker,
+            config,
+            bytes,
+            entry,
+        })
+    }
+
+    /// The digest of what Wrangler reads: the configuration and, when
+    /// there is one, the local entry with its fixtures.
+    pub(crate) fn digest(&self) -> String {
+        digest(
+            &self.bytes,
+            self.entry.as_ref().map(|(_, source)| source.as_bytes()),
+        )
+    }
+
+    pub(crate) fn write(&self) -> Result<()> {
+        if let Some((path, source)) = &self.entry {
+            write_atomic(path, source.as_bytes())?;
+        }
+        write_atomic(&self.config, &self.bytes)
+    }
+
+    /// The digest of what is on disk now, to compare with what should be.
+    pub(crate) fn digest_on_disk(name: &str) -> Result<Option<String>> {
+        let config = worker_config(&std::path::absolute(root())?, name);
+        let bytes = match fs::read(&config) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let entry = match fs::read(config.with_file_name("entry.js")) {
+            Ok(entry) => Some(entry),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        // An entry the configuration does not use is not part of it.
+        let uses_entry = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|config| {
+                config["main"]
+                    .as_str()
+                    .map(|main| main.ends_with("/entry.js"))
+            })
+            .unwrap_or(false);
+        Ok(Some(digest(
+            &bytes,
+            entry.as_deref().filter(|_| uses_entry),
+        )))
+    }
+
+    /// The name recorded in a configuration on disk, if one is there.
+    pub(crate) fn name_on_disk(name: &str) -> Result<Option<String>> {
+        let config = worker_config(&std::path::absolute(root())?, name);
+        match fs::read(&config) {
+            Ok(bytes) => Ok(serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|config| config["name"].as_str().map(str::to_owned))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn delete(name: &str) -> Result<()> {
+        let config = worker_config(&std::path::absolute(root())?, name);
+        remove(&config.with_file_name("entry.js"))?;
+        remove(&config)
+    }
+}
+
+fn digest(config: &[u8], entry: Option<&[u8]>) -> String {
+    let mut all = config.to_vec();
+    if let Some(entry) = entry {
+        all.push(0);
+        all.extend_from_slice(entry);
+    }
+    Artifact::content_digest(all)
 }

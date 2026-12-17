@@ -659,7 +659,27 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
     let (impl_generics, _, where_clause) = generics.split_for_impl();
     let (_, ty_generics, _) = input.generics.split_for_impl();
 
+    // A WebAssembly build records the fields it was compiled with, in the
+    // same spelling as `CONTRACT`. A host compares them with what the
+    // deployer declared, so a field that only one target has is caught
+    // before the module is uploaded. The text names no values.
+    let evidence = quote! {
+        #[cfg(target_arch = "wasm32")]
+        const _: () = {
+            const TEXT: &str = ::core::concat!(
+                ::core::module_path!(), "::", ::core::stringify!(#name), "\n",
+                #(#names, "=", ::core::stringify!(#types), "\n",)*
+                "\0"
+            );
+            #[used]
+            #[unsafe(link_section = "spelter.bindings.v1")]
+            static FIELDS: [u8; TEXT.len()] = ::spelter::__contract_bytes::<{ TEXT.len() }>(TEXT);
+        };
+    };
+
     Ok(quote! {
+        #evidence
+
         impl #impl_generics ::spelter::Bindings<__Host> for #name #ty_generics
         #where_clause
         {
@@ -685,22 +705,4 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
             }
         }
     })
-}
-
-mod worker;
-
-/// Define the Worker and export its fetch handler in the Wasm build.
-#[proc_macro_derive(Worker, attributes(binding))]
-pub fn derive_worker(input: TokenStream) -> TokenStream {
-    worker::derive(&parse_macro_input!(input as DeriveInput), true)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
-}
-
-/// Supply the same field names and types to Spelter and the deployed Worker.
-#[proc_macro_derive(WorkerBindings, attributes(binding))]
-pub fn derive_worker_bindings(input: TokenStream) -> TokenStream {
-    worker::derive(&parse_macro_input!(input as DeriveInput), false)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
 }

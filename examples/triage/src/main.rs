@@ -1,11 +1,5 @@
-#[cfg(not(target_arch = "wasm32"))]
-fn main() -> spelter_cloudflare::Website {
-    use spelter_cloudflare::Website;
-    use spelter_worker::Ai;
-    use triage::Inbox;
+use spelter::{App, Stack};
 
-    Website::private(env!("CARGO_PKG_NAME"), Inbox { ai: Ai })
+fn main() -> App {
+    Stack::new("triage").program(triage::stack)
 }
-
-#[cfg(target_arch = "wasm32")]
-fn main() {}

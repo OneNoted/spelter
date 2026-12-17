@@ -1,30 +1,47 @@
 [package]
 name = "spelter-cloudflare"
-description = "Local development and deployment of Rust Workers with Spelter."
+description = "Cloudflare Workers in a Spelter program: Workers, KV, queues, R2, D1, Vectorize and Workers AI, declared and used from the same Rust."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-async-stream = "0.3"
-spelter.workspace = true
-spelter-core.workspace = true
-spelter-worker = { workspace = true, features = ["build"] }
-getrandom = "0.4"
-jiff = { version = "0.2", default-features = false, features = ["std"] }
-serde_json = "1"
+bytes = "1"
+http = "1"
+http-body = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-wasm-bindgen = "0.6"
+spelter.workspace = true
+# The module is processed by wasm-bindgen-cli-support of the same version
+# below. Pinning both keeps the generated glue and the module in step.
+wasm-bindgen = "=0.2.130"
+worker = { version = "0.9", features = ["d1", "queue", "http"] }
+
+# What only a deploy needs. The build of a Worker module sets
+# `--cfg spelter_function`, and then none of this is compiled.
+[target.'cfg(not(spelter_function))'.dependencies]
+async-stream = "0.3"
 base64 = "0.22"
 blake3 = "1"
+getrandom = "0.4"
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
-tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util", "time"] }
+spelter-core.workspace = true
 tempfile = "3"
+tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util", "time"] }
+wasm-bindgen-cli-support = "=0.2.130"
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(all(unix, not(spelter_function)))'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]
-wiremock = "0.6"
+tokio = { version = "1", features = ["macros", "rt"] }
+trybuild = "1.0.127"
 wasm-encoder = { version = "0.245", default-features = false }
+wiremock = "0.6"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(spelter_function)'] }

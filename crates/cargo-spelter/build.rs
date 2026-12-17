@@ -38,7 +38,6 @@ fn main() -> io::Result<()> {
         "spelter-macros",
         "spelter-kubernetes",
         "spelter-cloudflare",
-        "spelter-worker",
     ] {
         let dir = root.join("crates").join(name);
         println!("cargo:rerun-if-changed={}/src", dir.display());

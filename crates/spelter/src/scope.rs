@@ -205,6 +205,20 @@ impl Scope {
         }
     }
 
+    /// A scope that records nothing, for working out what a binding asks
+    /// for outside a run of a stack's program. Resources resolve to the
+    /// IDs their declarations give them; nothing is declared.
+    pub fn detached(stack: &str, stage: &str) -> Self {
+        Scope::new(
+            stack,
+            stage,
+            Phase::Runtime {
+                function: String::new(),
+            },
+            false,
+        )
+    }
+
     /// Capture the source location for an asynchronous helper. Call this
     /// from a synchronous `#[track_caller]` wrapper before creating its future.
     #[cfg(not(spelter_function))]

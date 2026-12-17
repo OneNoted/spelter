@@ -1,7 +1,9 @@
-#[cfg(not(target_arch = "wasm32"))]
-fn main() -> spelter::App {
-    spelter_cloudflare::Wrangler::app::<edge_notes::Gateway>("edge-notes")
-}
+//! The stack. `cargo spelter dev` runs both Workers in local Wrangler;
+//! `cargo spelter deploy` creates the namespaces and the queue and uploads
+//! the Workers. Built for WebAssembly, this same `main` is both Workers.
 
-#[cfg(target_arch = "wasm32")]
-fn main() {}
+use spelter::{App, Stack};
+
+fn main() -> App {
+    Stack::new("edge-notes").program(edge_notes::stack)
+}

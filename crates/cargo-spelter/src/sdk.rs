@@ -33,10 +33,6 @@ pub fn standalone_target(dir: &Path) -> PathBuf {
     dir.join("target/spelter/host")
 }
 
-pub fn worker_warm(dir: &Path) -> bool {
-    workspace_target(dir).join("spelter/wasm").exists()
-}
-
 pub fn is_ci() -> bool {
     std::env::var_os("CI").is_some_and(|value| {
         !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")

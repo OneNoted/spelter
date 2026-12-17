@@ -14,7 +14,6 @@ pub enum Target {
 }
 
 const WORKSPACE: &str = include_str!("../../../Cargo.toml");
-const LOCK: &str = include_str!("../../../Cargo.lock");
 
 fn probe(program: impl AsRef<OsStr>, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
@@ -56,31 +55,6 @@ fn installed(target: &str) -> bool {
                 name.starts_with("libstd-") && name.ends_with(".rlib")
             })
         })
-}
-
-fn bindgen(lock: &str) -> Option<String> {
-    let data = toml::from_str::<toml::Table>(lock).ok()?;
-    data.get("package")?.as_array()?.iter().find_map(|package| {
-        if package.get("name")?.as_str()? != "wasm-bindgen" {
-            return None;
-        }
-        version(package.get("version")?.as_str()?)
-    })
-}
-
-fn expected_bindgen() -> String {
-    env::current_dir()
-        .ok()
-        .and_then(|dir| {
-            dir.ancestors()
-                .map(|root| root.join("Cargo.lock"))
-                .find(|path| path.is_file())
-                .and_then(|path| fs::read_to_string(path).ok())
-        })
-        .as_deref()
-        .and_then(bindgen)
-        .or_else(|| bindgen(LOCK))
-        .expect("SDK pins wasm-bindgen")
 }
 
 struct Check {
@@ -153,16 +127,12 @@ fn checks(target: Option<Target>) -> Vec<Check> {
                 &["--version"],
                 "npm install -g wrangler@4",
             ));
-            checks.push(Check::program(
-                "worker-build",
-                &["--version"],
-                "cargo install --locked worker-build --version 0.9.0",
-            ));
-            let expected = expected_bindgen();
-            let mut fast = Check::program("wasm-bindgen", &["--version"],
-                &format!("For faster reloads run cargo install --locked wasm-bindgen-cli --version {expected}")).optional();
-            fast.ok = fast.version.as_ref() == Some(&expected);
-            checks.push(fast);
+            // The module is built by Spelter itself, with the wasm-bindgen
+            // library pinned to the version the module links. Local
+            // development runs it in workerd through Wrangler.
+            checks.push(
+                Check::program("workerd", &["--version"], "npm install -g wrangler@4").optional(),
+            );
         }
         Some(Target::Kubernetes) => {
             checks.push(Check::target(&format!(

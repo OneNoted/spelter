@@ -82,6 +82,8 @@ mod stack;
 pub mod testing;
 mod value;
 
+#[doc(hidden)]
+pub use binding::__contract_bytes;
 pub use binding::{
     BindingContract, Bindings, Connected, Connector, Given, Grant, Group, Host, StaticGrant, Wired,
     Wiring, allowed, connect,

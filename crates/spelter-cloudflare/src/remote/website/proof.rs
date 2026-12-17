@@ -6,11 +6,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use crate::Binding;
 use serde::Serialize;
 use serde_json::{Value, json};
 use spelter::{Amendment, Approver, Error, Plan, Result};
 use spelter_core::BoxFuture;
-use spelter_worker::Binding;
 
 use super::{
     super::{ScriptAttrs, Service, WorkerScriptProps},

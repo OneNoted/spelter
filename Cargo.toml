@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "crates/spelter-kubernetes/fixture", "examples/*", "examples/edge/api"]
+members = ["crates/*", "crates/spelter-kubernetes/fixture", "examples/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,7 +17,6 @@ spelter-macros = { path = "crates/spelter-macros", version = "0.1.0" }
 spelter-aws = { path = "crates/spelter-aws", version = "0.1.0" }
 spelter-cloudflare = { path = "crates/spelter-cloudflare", version = "0.1.0" }
 spelter-kubernetes = { path = "crates/spelter-kubernetes", version = "0.1.0" }
-spelter-worker = { path = "crates/spelter-worker", version = "0.1.0" }
 
 # Omit debug symbols for external dependencies in dev builds while keeping
 # full symbols for workspace crates and examples.

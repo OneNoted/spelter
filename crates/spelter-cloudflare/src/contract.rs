@@ -2,12 +2,12 @@
 //! Read it from the pinned upload, never from a second build or a sidecar.
 use std::{collections::BTreeMap, path::Path};
 
+use crate::Binding;
 use serde::Serialize;
 use spelter::{Artifact, Error, Result};
-use spelter_worker::Binding;
 use wasmparser::{Parser, Payload, Validator};
 
-const SECTION: &str = "spelter.worker.v1";
+pub(crate) const SECTION: &str = "spelter.worker.v1";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Field {
@@ -84,7 +84,9 @@ impl Contract {
                 contract = Some(Self::parse(text)?);
             }
         }
-        contract.ok_or_else(|| Error::invalid("missing Worker binding contract. Build the handler with #[derive(spelter_worker::Worker)]"))
+        contract.ok_or_else(|| {
+            Error::invalid("missing Worker binding contract. Build the Website with its own build")
+        })
     }
 
     pub fn check(&self, native: &Self) -> Result<()> {

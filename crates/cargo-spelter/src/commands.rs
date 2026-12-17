@@ -10,9 +10,9 @@ use crate::{doctor, scaffold};
 #[derive(Parser)]
 #[command(bin_name = "cargo spelter", disable_help_subcommand = true)]
 enum Tool {
-    /// Type-check the stack and any configured Worker library without running the stack.
+    /// Type-check the stack, and its Worker build when it declares Workers, without running it.
     Check {
-        /// Also check the Wasm library in a project without package.metadata.spelter.worker.
+        /// Also check the WebAssembly build of a stack that does not depend on spelter-cloudflare.
         #[arg(long)]
         worker: bool,
         /// Print checked targets as JSON and compiler diagnostics on stderr.

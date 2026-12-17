@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build both Rust Workers, then serve them locally or run a KV and queue smoke test."""
+"""Run the edge example's two Workers locally, or run a KV, service binding and queue smoke test."""
 import argparse
+import json
 import os
 from pathlib import Path
-import json
 import socket
-import sys
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -26,7 +26,7 @@ def smoke():
             return response.read()
 
     if request("/shopping", b"milk") != b"saved" or request("/shopping") != b"milk":
-        raise SystemExit("The Worker service call or KV round trip failed.")
+        raise SystemExit("The service binding or the KV round trip failed.")
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         try:
@@ -42,8 +42,11 @@ def smoke():
 
 def check_bindings(gateway, api):
     public, backend = (json.loads(path.read_text()) for path in (gateway, api))
-    if public["main"] == backend["main"]:
-        raise SystemExit("The gateway and API must be different builds.")
+    # One module serves every Worker of the stack. Cloudflare tells it which.
+    if public["main"] != backend["main"]:
+        raise SystemExit("Both Workers should run the stack's one module.")
+    if (public["vars"].get("SPELTER_FUNCTION"), backend["vars"].get("SPELTER_FUNCTION")) != ("Gateway", "Api"):
+        raise SystemExit("Each Worker should be told which declared Worker it is.")
     if (public["kv_namespaces"] or any(public["queues"].values())
             or public["services"] != [{"binding": "API", "service": backend["name"]}]):
         raise SystemExit("The gateway should only have the API service binding.")
@@ -53,7 +56,7 @@ def check_bindings(gateway, api):
     consumer, = backend["queues"]["consumers"]
     if producer["binding"] != "CHANGES" or producer["queue"] != consumer["queue"]:
         raise SystemExit("The API should receive its own change messages.")
-    print("Verified the exact binding set for each compiled Worker.")
+    print("Verified the exact binding set for each Worker.")
 
 
 def run(args, temp):
@@ -71,34 +74,28 @@ def run(args, temp):
 
     if not args.test:
         return cli("dev", "--port", env.get("PORT", "8788"))
-    cli("deploy", "--yes")
-    try:
-        gateway, api = map(Path, cli("outputs", capture=True)["configs"])
-        check_bindings(gateway, api)
-        backend, public = map(Path, cli("dev", "--prepare", "Api", capture=True))
-        check_bindings(public, backend)
-        port = cli("dev", "--", sys.executable, __file__, "--probe", capture=True)
-        with socket.socket() as sock:
-            sock.settimeout(1)
-            if sock.connect_ex(("127.0.0.1", port)) == 0:
-                raise SystemExit("Wrangler is still listening after the test command exited.")
-        print("Verified the gateway, service binding, KV write, queue receipt and listener cleanup.")
-        if any(c["action"] != "noop" for c in cli("plan", "--json", capture=True)["changes"]):
-            raise SystemExit("The second plan should be empty.")
-        cli("drift", "--json", capture=True)
-        config = gateway
-        original = config.read_bytes()
-        config.write_bytes(original + b"\n")
-        report = cli("drift", "--repair", "--json", capture=True)
-        if report["resources"]["Gateway"] != "repaired" or config.read_bytes() != original:
-            raise SystemExit("Failed to repair a modified Worker configuration.")
-        config.unlink()
-        report = cli("drift", "--repair", "--json", capture=True)
-        if report["resources"]["Gateway"] != "repaired" or config.read_bytes() != original:
-            raise SystemExit("Failed to restore a missing Worker configuration.")
-        print("Verified repair of both changed and missing Worker configurations.")
-    finally:
-        cli("destroy", "--yes")
+    gateway, api = map(Path, cli("dev", "--prepare", capture=True))
+    check_bindings(gateway, api)
+    backend, public = map(Path, cli("dev", "--prepare", "Api", capture=True))
+    check_bindings(public, backend)
+    original = gateway.read_bytes()
+    if list(map(Path, cli("dev", "--prepare", capture=True))) != [gateway, api] or gateway.read_bytes() != original:
+        raise SystemExit("Preparing an unchanged stack again should change nothing.")
+    port = cli("dev", "--", sys.executable, __file__, "--probe", capture=True)
+    with socket.socket() as sock:
+        sock.settimeout(1)
+        if sock.connect_ex(("127.0.0.1", port)) == 0:
+            raise SystemExit("Wrangler is still listening after the test command exited.")
+    print("Verified the gateway, service binding, KV write, queue receipt and listener cleanup.")
+    gateway.write_bytes(original + b"\n")
+    cli("dev", "--prepare", capture=True)
+    if gateway.read_bytes() != original:
+        raise SystemExit("Failed to repair a modified Worker configuration.")
+    gateway.unlink()
+    cli("dev", "--prepare", capture=True)
+    if gateway.read_bytes() != original:
+        raise SystemExit("Failed to restore a missing Worker configuration.")
+    print("Verified repair of both changed and missing Worker configurations.")
 
 
 if __name__ == "__main__":
@@ -109,7 +106,9 @@ if __name__ == "__main__":
     if args.probe:
         smoke()
     elif args.test:
-        with tempfile.TemporaryDirectory(prefix="spelter-workers-") as directory:
+        scratch = ROOT / "target" / "spelter-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="edge-", dir=scratch) as directory:
             run(args, Path(directory))
     else:
         run(args, None)

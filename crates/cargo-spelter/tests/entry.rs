@@ -31,31 +31,35 @@ fn run(dir: &Path, args: &[&str]) -> Output {
 
 #[cfg(unix)]
 #[test]
-fn worker_dev_shares_jobs_on_first_use_and_rebuilds() {
+fn a_package_whose_main_is_the_stack_builds_only_its_host_binary() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    // No metadata table: `src/main.rs` of a package that uses Spelter is
+    // the stack, and depending on spelter-cloudflare makes it declare
+    // Workers.
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(
         root.join("Cargo.toml"),
-        "[package.metadata.spelter]\nbin = 'web'\nworker = true\n",
+        "[package]\nname = 'web'\n[dependencies]\nspelter = '*'\nspelter-cloudflare = '*'\n",
     )
     .unwrap();
     fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
     for (name, script) in [
-        ("wasm-bindgen", "echo 'wasm-bindgen 0.2.130'"),
         ("web", "echo started"),
         (
             "cargo",
             r#"test -z "$CLOUDFLARE_API_TOKEN$KUBECONFIG$MY_ARBITRARY_APPLICATION_SECRET" || exit 1
 case "$*" in
-    locate-project*) printf '{"root":"%s/Cargo.toml"}\n' "$PWD" ;;
-    *wasm32-unknown-unknown*)
-        echo "wasm $CARGO_BUILD_JOBS" >> builds
-        if test -f broken; then echo 'shared syntax error (wasm)' >&2; exit 1; fi ;;
-    *host-tuple*)
-        echo "native $CARGO_BUILD_JOBS" >> builds
-        if test -f invalid; then echo 'shared syntax error (host)' >&2; exit 1; fi
+    check*wasm32-unknown-unknown*)
+        case "$CARGO_ENCODED_RUSTFLAGS" in *spelter_function*) ;; *) exit 1 ;; esac
+        echo "wasm check" >> builds
+        if test -f broken; then echo 'wasm-only error' >&2; exit 1; fi ;;
+    check*host-tuple*) echo "native check" >> builds ;;
+    build*host-tuple*)
+        echo "native build" >> builds
         printf '{"reason":"compiler-artifact","target":{"name":"web","kind":["bin"]},"executable":"%s/web"}\n' "$PWD" ;;
     *) exit 1 ;;
 esac"#,
@@ -65,12 +69,11 @@ esac"#,
         fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let launch = |args: &[&str], jobs: &str, success: bool, builds: &[&str]| {
+    let launch = |args: &[&str], success: bool, builds: &[&str]| {
         fs::write(root.join("builds"), "").unwrap();
         let result = cli(root)
             .env("CARGO", root.join("cargo"))
             .env("PATH", root)
-            .env("CARGO_BUILD_JOBS", jobs)
             .args(args)
             .output()
             .unwrap();
@@ -80,47 +83,20 @@ esac"#,
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_eq!(result.stdout == b"started\n", success);
-        if !success {
-            let errors = String::from_utf8_lossy(&result.stderr);
-            assert_eq!(errors.matches("shared syntax error").count(), 1, "{errors}");
-            assert_eq!(errors.contains("(host)"), root.join("invalid").exists());
-        }
         let log = fs::read_to_string(root.join("builds")).unwrap();
-        let mut actual: Vec<_> = log.lines().collect();
-        actual.sort_unstable();
-        assert_eq!(actual, builds);
+        assert_eq!(log.lines().collect::<Vec<_>>(), builds);
+        result
     };
-    launch(&["plan"], "5", true, &["native 5"]);
-    assert!(
-        cli(root)
-            .env("CARGO", root.join("missing"))
-            .args(["dev", "--help"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    launch(&["dev"], "1", true, &["native 1"]);
-    launch(
-        &["dev", "--", "test", "--help"],
-        "5",
-        true,
-        &["native 3", "wasm 2"],
-    );
+    // The module is the program's business: the stack builds it when it
+    // plans or serves. The launcher builds the host binary alone.
+    for args in [&["plan"][..], &["dev"], &["dev", "--prepare"]] {
+        let result = launch(args, true, &["native build"]);
+        assert_eq!(result.stdout, b"started\n");
+    }
+    launch(&["check"], true, &["native check", "wasm check"]);
     fs::write(root.join("broken"), "").unwrap();
-    launch(&["dev"], "5", false, &["native 3", "wasm 2"]);
-    fs::write(root.join("invalid"), "").unwrap();
-    launch(&["dev"], "5", false, &["native 3", "wasm 2"]);
-    fs::remove_file(root.join("invalid")).unwrap();
-    fs::create_dir_all(root.join("target/spelter/wasm")).unwrap();
-    launch(&["dev"], "5", true, &["native 5"]);
-    launch(
-        &["dev", "--", "test", "--prepare"],
-        "5",
-        true,
-        &["native 5"],
-    );
-    launch(&["dev", "--prepare"], "5", false, &["native 3", "wasm 2"]);
+    let result = launch(&["check"], false, &["native check", "wasm check"]);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("wasm32-unknown-unknown"));
 }
 
 #[test]
@@ -288,10 +264,17 @@ fn doctor_explains_missing_tools_before_trying_to_build_a_broken_project() {
     assert_eq!(report["ready"], false);
     assert_eq!(report["target"], "worker");
     let checks = report["checks"].as_array().unwrap();
-    assert!(checks.iter().any(|c| c["tool"] == "worker-build"
+    assert!(checks.iter().any(|c| c["tool"] == "wrangler"
         && c["required"] == true
         && c["ok"] == false
-        && c["hint"].as_str().unwrap().contains("cargo install")));
+        && c["hint"].as_str().unwrap().contains("npm install")));
+    // Spelter builds the module itself: neither worker-build nor a
+    // wasm-bindgen installation is a prerequisite.
+    assert!(
+        !checks
+            .iter()
+            .any(|c| c["tool"] == "worker-build" || c["tool"] == "wasm-bindgen")
+    );
     assert!(!root.join("target").exists());
     assert!(!run(root, &["doctor", "typo"]).status.success());
 }
@@ -334,18 +317,13 @@ fn doctor_flags_aws_cli_v1_before_lambda_packaging() {
 
 #[cfg(unix)]
 #[test]
-fn doctor_uses_the_project_lock_and_reports_only_versions() {
+fn doctor_reports_only_versions() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let src = root.join("src");
     fs::create_dir(&src).unwrap();
-    fs::write(
-        root.join("Cargo.lock"),
-        "[[package]]\nname = \"wasm-bindgen\"\nversion = \"0.2.111\"",
-    )
-    .unwrap();
     fs::write(src.join("libstd-test.rlib"), "").unwrap();
     let install = |tool: &str, version: &str| {
         let path = root.join(tool);
@@ -369,9 +347,8 @@ esac
         ("rustc", "1.96.1"),
         ("cargo", "1.96.1"),
         ("node", "v24.11.0"),
-        ("worker-build", "0.9.0"),
         ("wrangler", "4.156.0"),
-        ("wasm-bindgen", "0.2.100"),
+        ("workerd", "1.20261011.0"),
     ] {
         install(name, version);
     }
@@ -391,11 +368,11 @@ esac
     assert!(!String::from_utf8_lossy(&result.stdout).contains("do-not-print-this"));
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     let checks = report["checks"].as_array().unwrap();
-    let fast = checks.iter().find(|c| c["tool"] == "wasm-bindgen").unwrap();
-    assert_eq!(fast["required"], false);
-    assert_eq!(fast["ok"], false);
-    assert_eq!(fast["version"], "0.2.100");
-    assert!(fast["hint"].as_str().unwrap().contains("--version 0.2.111"));
+    let wrangler = checks.iter().find(|c| c["tool"] == "wrangler").unwrap();
+    assert_eq!(wrangler["version"], "4.156.0");
+    let workerd = checks.iter().find(|c| c["tool"] == "workerd").unwrap();
+    assert_eq!(workerd["required"], false);
+    assert_eq!(workerd["version"], "1.20261011.0");
     install("rustc", "1.84.0");
     assert!(!check().status.success());
 }

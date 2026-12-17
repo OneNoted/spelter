@@ -1,15 +1,14 @@
-use spelter_worker::Worker;
+//! A private Rust Worker. `cargo spelter dev` serves it in local Wrangler;
+//! `cargo spelter deploy` uploads it.
 
-#[derive(Worker)]
-pub struct Site {}
+use spelter::prelude::*;
+use spelter_cloudflare::worker::{self, Request, Response, Worker};
 
-#[cfg(target_arch = "wasm32")]
-impl spelter_worker::Fetch for Site {
-    async fn fetch(
-        &self,
-        _: worker::Request,
-        _: worker::Context,
-    ) -> worker::Result<worker::Response> {
-        worker::Response::ok("Hello from Rust")
-    }
+async fn hello(_: &(), _: Request) -> worker::Result<Response> {
+    Ok(Response::ok("Hello from Rust"))
+}
+
+pub async fn stack(cx: Scope) -> Result<Outputs> {
+    let site = cx.add(Worker::new("Site").handler(hello));
+    Ok(outputs! { worker: site.name })
 }

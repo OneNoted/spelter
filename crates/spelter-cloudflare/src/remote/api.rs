@@ -6,16 +6,32 @@ use serde_json::Value;
 use spelter::{Error, Result};
 use tokio::sync::OnceCell;
 
-/// Cloudflare's Workers API. Credentials stay on the provider, never in props or state.
+/// Cloudflare's REST API, or local Wrangler. Credentials stay on the
+/// provider, never in props or state.
 #[derive(Clone, Default)]
 pub struct Cloudflare {
     api: Arc<OnceCell<Api>>,
     wrangler: bool,
     token_env: Option<String>,
+    local: bool,
     pub(super) publication: Option<Arc<std::sync::OnceLock<super::Permit>>>,
 }
 
 impl Cloudflare {
+    /// Stand every resource in for itself in local Wrangler, as
+    /// `cargo spelter dev` does. Nothing reaches Cloudflare.
+    pub fn local() -> Self {
+        Self {
+            local: true,
+            ..Self::default()
+        }
+    }
+
+    /// True for the local stand-in of [`Cloudflare::local`].
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
     /// Use the current Wrangler login if CLOUDFLARE_API_TOKEN is unset.
     /// The CLI is invoked only on the first request to Cloudflare.
     pub fn with_wrangler() -> Self {
@@ -114,6 +130,7 @@ impl Cloudflare {
             ))),
             wrangler: false,
             token_env: None,
+            local: false,
             publication: None,
         }
     }

@@ -1,18 +1,23 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+//! Recorded Workers AI, AI Search and Vectorize calls: what answers in
+//! local development, where nothing reaches the account, and in a
+//! handler's native test.
+//!
+//! In local development the data is compiled into the Worker's local
+//! entry module only. A deployed module has neither that entry nor a path
+//! to the developer's fixtures.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spelter::{Error, Result};
 
-/// This data is compiled into a local entry module only. A deployment has
-/// neither this module nor a path to the developer's fixtures.
+/// Recorded calls, in the format of `ai.fixtures.json`.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Fixtures {
+pub struct Fixtures {
     #[serde(default)]
     calls: Vec<Call>,
     #[serde(default)]
@@ -79,10 +84,16 @@ enum Reply {
 }
 
 impl Fixtures {
-    fn read(path: &Path) -> Result<Self> {
+    /// Read and check a fixture file.
+    pub fn read(path: &Path) -> Result<Self> {
         let bytes = fs::read(path)
             .map_err(|e| Error::invalid(format!("cannot read SPELTER_AI_FIXTURES: {e}")))?;
-        let fixtures: Self = serde_json::from_slice(&bytes).map_err(|e| {
+        Self::parse(&bytes)
+    }
+
+    /// Parse and check fixtures.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let fixtures: Self = serde_json::from_slice(bytes).map_err(|e| {
             Error::invalid(format!("invalid SPELTER_AI_FIXTURES at line {}, column {}. Each call needs a model or search method and one of output, bytes or error", e.line(), e.column()))
         })?;
         let mut seen = BTreeSet::new();
@@ -137,18 +148,72 @@ impl Fixtures {
     }
 }
 
-pub(super) fn install(dir: &Path, bindings: &super::Dev, path: Option<&Path>) -> Result<()> {
-    let fixtures = path.map(Fixtures::read).transpose()?.unwrap_or_default();
-    // Parse fixture data as JSON at runtime. Even "__proto__" is data.
-    let source = format!(
-        "const bindings = {};\nconst fixtures = JSON.parse({});\n{}",
-        serde_json::to_string(bindings)?,
-        serde_json::to_string(&serde_json::to_string(&fixtures)?)?,
-        include_str!("ai.mjs")
-    );
-    fs::rename(dir.join("index.js"), dir.join("handler.js"))?;
-    fs::write(dir.join("index.js"), source)?;
-    Ok(())
+/// The same deep equality the local stand-in uses: objects compare by
+/// keys and values, in any order.
+fn same(a: &Value, b: &Value) -> bool {
+    a == b
+}
+
+impl Fixtures {
+    /// The recorded reply to `model` called through `gateway` with `input`.
+    pub(crate) fn call(&self, model: &str, gateway: Option<&str>, input: &Value) -> Result<Value> {
+        let call = self
+            .calls
+            .iter()
+            .find(|c| c.model == model && c.gateway.as_deref() == gateway && same(&c.input, input))
+            .ok_or_else(|| {
+                Error::msg(
+                    "No matching local Workers AI call. Set SPELTER_AI_FIXTURES to a JSON fixture file.",
+                )
+            })?;
+        match &call.reply {
+            Reply::Output(output) => Ok(output.clone()),
+            Reply::Error(message) => Err(Error::msg(message.clone())),
+            Reply::Bytes(_) => Err(Error::msg(
+                "this call is recorded as a stream, which a native test cannot read",
+            )),
+        }
+    }
+
+    /// The recorded catalog, filtered as Workers AI filters it.
+    pub(crate) fn models(&self, filter: &Value) -> Result<Value> {
+        let filter = filter.as_object().cloned().unwrap_or_default();
+        let supported = ["search", "author", "task", "page", "per_page"];
+        if filter.keys().any(|key| !supported.contains(&key.as_str())) {
+            return Err(Error::invalid(
+                "Unsupported filter for the local Workers AI catalog",
+            ));
+        }
+        let text = |key: &str| filter.get(key).and_then(Value::as_str);
+        let matches: Vec<&Value> = self
+            .models
+            .iter()
+            .filter(|m| {
+                let name = m["name"].as_str().unwrap_or_default();
+                text("search").is_none_or(|s| name.contains(s))
+                    && text("author").is_none_or(|a| name.split('/').nth(1) == Some(a))
+                    && text("task").is_none_or(|t| m["task"]["name"].as_str() == Some(t))
+            })
+            .collect();
+        let count = filter
+            .get("per_page")
+            .and_then(Value::as_u64)
+            .map_or(matches.len(), |n| n as usize);
+        let page = filter
+            .get("page")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let start = (page - 1) * count;
+        Ok(Value::Array(
+            matches
+                .into_iter()
+                .skip(start)
+                .take(count)
+                .cloned()
+                .collect(),
+        ))
+    }
 }
 
 #[cfg(test)]

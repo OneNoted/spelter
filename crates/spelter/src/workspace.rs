@@ -54,6 +54,11 @@ impl CargoWorkspace {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
+    /// The directory of the workspace's root manifest.
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
     /// Output directory for a build of this workspace. Keep Cargo's default
     /// location. Partition custom cache roots by the absolute workspace path
     /// and keep that choice stable when a dev session re-enters Cargo.

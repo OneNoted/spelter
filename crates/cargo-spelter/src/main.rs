@@ -2,7 +2,7 @@
 //! In particular, this command never scans the application for resources.
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, BufRead, Seek, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -32,6 +32,8 @@ struct Project<'a> {
     dir: &'a Path,
     entry: Entry,
     features: Option<Vec<String>>,
+    /// The program declares Cloudflare Workers: it depends on
+    /// `spelter-cloudflare`, and its binary is also built for WebAssembly.
     worker: bool,
 }
 
@@ -76,25 +78,11 @@ fn project(start: &Path) -> io::Result<Option<Project<'_>>> {
         let table = source.parse::<toml::Table>().unwrap_or_default();
         let found = |entry| {
             let features = cargo_features(&table, dir, &entry)?;
-            let worker = match table
-                .get("package")
-                .and_then(|v| v.get("metadata"))
-                .and_then(|v| v.get("spelter"))
-                .and_then(|v| v.get("worker"))
-            {
-                None => false,
-                Some(toml::Value::Boolean(value)) => *value,
-                _ => {
-                    return Err(io::Error::other(
-                        "expected a boolean in package.metadata.spelter.worker",
-                    ));
-                }
-            };
             Ok(Some(Project {
                 dir,
                 entry,
                 features,
-                worker,
+                worker: declares_workers(&table),
             }))
         };
         if let Some(name) = configured_bin(&table)? {
@@ -114,11 +102,51 @@ fn project(start: &Path) -> io::Result<Option<Project<'_>>> {
             }
             (true, false) => return found(Entry::Standalone),
             (false, true) => return found(Entry::Cargo),
-            _ if dir.join(".git").exists() => break,
             _ => {}
+        }
+        // A package whose own `main` is the stack: `fn main() -> App`.
+        if let Some(name) = main_binary(&table, dir) {
+            return found(Entry::Application(name));
+        }
+        if dir.join(".git").exists() {
+            break;
         }
     }
     Ok(None)
+}
+
+/// The binary built from `src/main.rs`, for a package that uses Spelter:
+/// the package's name unless a `[[bin]]` entry names that file.
+fn main_binary(table: &toml::Table, dir: &Path) -> Option<String> {
+    if !dir.join("src/main.rs").is_file() || !depends_on(table, "spelter") {
+        return None;
+    }
+    let bins = table.get("bin").and_then(toml::Value::as_array);
+    for bin in bins.into_iter().flatten() {
+        if bin.get("path").and_then(toml::Value::as_str) == Some("src/main.rs") {
+            return bin.get("name")?.as_str().map(str::to_owned);
+        }
+    }
+    let name = table.get("package")?.get("name")?.as_str()?;
+    Some(name.to_owned())
+}
+
+/// The manifest lists `package` as a normal dependency, under its own
+/// name or renamed.
+fn depends_on(table: &toml::Table, package: &str) -> bool {
+    table
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|deps| {
+            deps.iter().any(|(name, spec)| {
+                name == package
+                    || spec.get("package").and_then(toml::Value::as_str) == Some(package)
+            })
+        })
+}
+
+fn declares_workers(table: &toml::Table) -> bool {
+    depends_on(table, "spelter-cloudflare")
 }
 
 // A root spelter.rs may be a Cargo target when it imports application code.
@@ -162,6 +190,38 @@ fn cargo_features(
 }
 
 impl Project<'_> {
+    /// Type-check the stack's binary as its Workers are built: for
+    /// WebAssembly, without the deployer. Its own target directory keeps
+    /// the two builds from invalidating each other.
+    fn worker_check(&self) -> io::Result<Command> {
+        let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
+        let mut cargo = sdk::cargo_in(self.dir, &target_dir);
+        let mut flags: Vec<String> = env::var("CARGO_ENCODED_RUSTFLAGS")
+            .map(|flags| {
+                flags
+                    .split('\x1f')
+                    .filter(|flag| !flag.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The same flag the module build sets. See `spelter::RUNTIME_FLAGS`.
+        flags.extend(["--cfg", "spelter_function"].map(str::to_owned));
+        cargo
+            .env_remove("RUSTFLAGS")
+            .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
+            .args(["check", "--quiet", "--target", "wasm32-unknown-unknown"])
+            .args(["--bin", self.entry.binary(), "--manifest-path"])
+            .arg(self.dir.join("Cargo.toml"));
+        if sdk::is_ci() {
+            cargo.arg("--locked");
+        }
+        for feature in self.features.iter().flatten() {
+            cargo.arg("--features").arg(feature);
+        }
+        Ok(cargo)
+    }
+
     fn host(&self, operation: &str) -> io::Result<Command> {
         let standalone = matches!(self.entry, Entry::Standalone if self.features.is_none());
         let manifest = if standalone {
@@ -213,10 +273,7 @@ fn check(worker: bool, json: bool) -> io::Result<ExitCode> {
     };
     inspect(project.host("check")?, "host")?;
     if worker || project.worker {
-        let mut wasm = spelter_worker::build::dev_check(project.dir)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        wasm.arg("--quiet");
-        inspect(wasm, "wasm32-unknown-unknown")?;
+        inspect(project.worker_check()?, "wasm32-unknown-unknown")?;
     }
     if json {
         writeln!(
@@ -230,57 +287,8 @@ fn check(worker: bool, json: bool) -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn build(project: &Project<'_>, worker: bool) -> io::Result<PathBuf> {
-    let mut cargo = project.host("build")?;
-    let wasm = if worker {
-        start_worker(project.dir, &mut cargo)?
-    } else {
-        None
-    };
-    let native = compile(cargo, project.entry.binary(), "bin");
-    // Let Cargo reap its compiler processes even if the native build failed.
-    if let Some((mut worker, mut diagnostics)) = wasm
-        && !worker.wait()?.success()
-        && native.is_ok()
-    {
-        diagnostics.rewind()?;
-        io::copy(&mut diagnostics, &mut io::stderr().lock())?;
-        return Err(io::Error::other("could not compile the Worker library"));
-    }
-    native
-}
-
-// Separate invocations keep native networking features out of the Wasm
-// target. The provider asks Cargo for the current artifact and checks the
-// final binding contract even if files change during this build.
-fn start_worker(
-    dir: &Path,
-    host: &mut Command,
-) -> io::Result<Option<(std::process::Child, std::fs::File)>> {
-    let jobs = match env::var("CARGO_BUILD_JOBS") {
-        Ok(n) => n.parse::<usize>().unwrap_or(1),
-        Err(_) => std::thread::available_parallelism().map_or(1, usize::from),
-    };
-    if jobs < 2 || spelter_worker::build::bindgen_version(dir).is_none() {
-        return Ok(None);
-    }
-    // Avoid racing two Cargo processes creating Cargo.lock on a brand-new project.
-    if !sdk::is_ci() && !dir.join("Cargo.lock").is_file() {
-        return Ok(None);
-    }
-    let mut wasm = spelter_worker::build::dev_compile(dir)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    // Report the native error once if both compilers reject the same file.
-    // A file lets Cargo finish without waiting for us to drain a pipe.
-    let diagnostics = tempfile::tempfile()?;
-    let child = wasm
-        .env("CARGO_BUILD_JOBS", (jobs / 2).to_string())
-        .arg("--quiet")
-        .stdout(Stdio::null())
-        .stderr(diagnostics.try_clone()?)
-        .spawn()?;
-    host.env("CARGO_BUILD_JOBS", (jobs - jobs / 2).to_string());
-    Ok(Some((child, diagnostics)))
+fn build(project: &Project<'_>) -> io::Result<PathBuf> {
+    compile(project.host("build")?, project.entry.binary(), "bin")
 }
 
 fn machine_output() -> bool {
@@ -387,14 +395,7 @@ fn run() -> io::Result<ExitCode> {
     // Cargo may replace this executable during a long first build. Linux
     // reports a deleted inode as "/path (deleted)" once that happens.
     let launcher = env::current_exe()?;
-    // Overlap builds on first use and during the watcher's dev --prepare.
-    // On a warm start the extra Cargo invocation only repeats a freshness check.
-    let mut flags = args.iter().take_while(|arg| *arg != "--");
-    let compile_worker = project.worker
-        && args.first().is_some_and(|arg| arg == "dev")
-        && !flags.clone().any(|arg| arg == "-h" || arg == "--help")
-        && (!sdk::worker_warm(project.dir) || flags.any(|arg| arg == "--prepare"));
-    let mut stack = Command::new(build(&project, compile_worker)?);
+    let mut stack = Command::new(build(&project)?);
     stack
         .current_dir(project.dir)
         .args(args)

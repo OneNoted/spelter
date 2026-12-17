@@ -306,6 +306,26 @@ impl Given {
         Ok(())
     }
 
+    /// The wiring of every capability, by field, where the program knows
+    /// it without a deploy. A host whose wiring follows from types alone,
+    /// such as a Worker whose bindings are named after what they reach,
+    /// rebuilds it inside the running code from the same declarations
+    /// instead of carrying it in the deployment. A wiring that depends on
+    /// a deployed resource or a secret fails closed.
+    pub fn plain_wiring(&self) -> Result<Wired> {
+        self.by_field
+            .iter()
+            .map(|(field, grant)| {
+                let value = grant.wiring.as_plain().ok_or_else(|| {
+                    Error::invalid(format!(
+                        "the wiring of {field:?} is not known without a deploy"
+                    ))
+                })?;
+                Ok((field.clone(), Data::from(value)))
+            })
+            .collect()
+    }
+
     /// Lower bindings into a declarative API such as a Kubernetes pod spec.
     /// No callbacks run. References, named secrets and held values fail closed.
     pub fn static_grants<H: Host>(&self) -> Result<BTreeMap<String, StaticGrant<H::Allow>>> {
@@ -503,6 +523,20 @@ pub fn allowed<H: Host>(
         wiring.insert(field.clone(), entry.wiring.clone());
     }
     Ok((allow, wiring))
+}
+
+/// The bytes of a struct's field list, for the section a WebAssembly
+/// build of `#[derive(Bindings)]` records.
+#[doc(hidden)]
+pub const fn __contract_bytes<const N: usize>(text: &str) -> [u8; N] {
+    let bytes = text.as_bytes();
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = bytes[i];
+        i += 1;
+    }
+    out
 }
 
 /// The public, static shape of a binding, available in both deploy and

@@ -1,7 +1,7 @@
 //! Rebuild both sides of the binding contract. A new native stack prepares
 //! the local configs and exits. Wrangler keeps serving during compilation.
 use super::{local_dir, local_server, state};
-use crate::{WorkerBuild, worker_config};
+use crate::local::worker_config;
 use spelter::{CargoWorkspace, Error, Result, Row, StateArchive, StateStore};
 use std::env;
 use std::io::{Seek, Write};
@@ -132,8 +132,12 @@ pub(super) async fn serve(
     function: Option<String>,
     port: u16,
 ) -> Result<()> {
-    let tools = WorkerBuild::rust();
-    let workspace = CargoWorkspace::discover(tools.tool("cargo")).await?;
+    let tool = |name: &std::ffi::OsStr| {
+        let mut command = std::process::Command::new(name);
+        spelter::tool_environment(&mut command);
+        command
+    };
+    let workspace = CargoWorkspace::discover(tool("cargo".as_ref())).await?;
     // Keep every revision Wrangler could still be reading until the listener
     // stops. A session owns only its own reloads, never a saved release.
     let cache = workspace.target_directory().join("spelter/workers");
@@ -143,7 +147,7 @@ pub(super) async fn serve(
         .tempdir_in(cache)?;
     let root = reloads.path().join("local");
     fork_stage(stack, stage, &configs, &root).await?;
-    let mut build = Command::from(workspace.command(|name| tools.tool(name))?);
+    let mut build = Command::from(workspace.command(tool)?);
     build
         .args([
             "dev",

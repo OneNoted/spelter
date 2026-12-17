@@ -4,9 +4,9 @@ use std::{fs, path::Path};
 
 use super::super::{WorkerScriptProps, split_bindings};
 use super::proof::{Evidence, UpdateSite};
+use crate::Binding;
 use serde::{Deserialize, Serialize};
 use spelter::{Artifact, Deployment, Error, Options, Result, Silent};
-use spelter_worker::Binding;
 
 use super::{Cloudflare, Package, Site, Source};
 

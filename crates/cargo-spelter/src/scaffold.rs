@@ -37,7 +37,7 @@ pub enum Template {
 
 pub fn new(template: Template) -> io::Result<ExitCode> {
     let (project, extra): (&Project, &[&str]) = match &template {
-        Template::Worker { project, .. } => (project, &["spelter-cloudflare", "spelter-worker"]),
+        Template::Worker { project, .. } => (project, &["spelter-cloudflare"]),
         Template::Provider(project) => (project, &[]),
         Template::Kubernetes(project) => (project, &["spelter-kubernetes"]),
     };
@@ -146,8 +146,15 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
 }
 
 fn new_worker(out: &Path, package: &str, sdk: &Path, ai: bool) -> io::Result<()> {
+    let spelter = toml_path(sdk)?;
     let cloud = toml_path(&sdk.with_file_name("spelter-cloudflare"))?;
-    let worker = toml_path(&sdk.with_file_name("spelter-worker"))?;
+    let tests = if ai {
+        "\n[dev-dependencies]\ntokio = { version = \"1\", features = [\"macros\", \"rt\"] }\n"
+    } else {
+        ""
+    };
+    // One `main`, the same for the deployer and the Worker. No target
+    // tables, no crate type, no metadata.
     let manifest = format!(
         r#"[package]
 name = "{package}"
@@ -155,46 +162,36 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[package.metadata.spelter]
-bin = "{package}"
-worker = true
-
 [workspace]
 exclude = ["vendor"]
-
-[lib]
-name = "worker_app"
-crate-type = ["cdylib", "rlib"]
 
 [profile.dev.package."*"]
 debug = 0
 
 [dependencies]
-spelter-worker = {{ path = {worker} }}
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-worker = "0.9"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+spelter = {{ path = {spelter} }}
 spelter-cloudflare = {{ path = {cloud} }}
-"#
+{tests}"#
     );
     fs::write(out.join("Cargo.toml"), manifest)?;
-    let (main, lib) = if ai {
+    let library = package.replace('-', "_");
+    let main = include_str!("../templates/worker-main.rs")
+        .replace("__APP__", package)
+        .replace("__LIB__", &library);
+    let lib = if ai {
         fs::write(
             out.join("ai.fixtures.json"),
             include_str!("../../../examples/triage/ai.fixtures.json"),
         )?;
-        (
-            include_str!("../../../examples/triage/src/main.rs")
-                .replace("triage::", "worker_app::"),
-            include_str!("../../../examples/triage/src/lib.rs"),
-        )
+        fs::create_dir(out.join("tests"))?;
+        fs::write(
+            out.join("tests/route.rs"),
+            include_str!("../../../examples/triage/tests/route.rs")
+                .replace("triage::", &format!("{library}::")),
+        )?;
+        include_str!("../../../examples/triage/src/lib.rs")
     } else {
-        (
-            include_str!("../templates/worker-main.rs").to_owned(),
-            include_str!("../templates/worker.rs"),
-        )
+        include_str!("../templates/worker.rs")
     };
     fs::write(out.join("src/main.rs"), main)?;
     fs::write(out.join("src/lib.rs"), lib)

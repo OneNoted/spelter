@@ -1,10 +1,5 @@
-#[cfg(not(target_arch = "wasm32"))]
-fn main() -> spelter_cloudflare::Website {
-    use spelter_cloudflare::Website;
-    use worker_app::Site;
+use spelter::{App, Stack};
 
-    Website::private(env!("CARGO_PKG_NAME"), Site {})
+fn main() -> App {
+    Stack::new("__APP__").program(__LIB__::stack)
 }
-
-#[cfg(target_arch = "wasm32")]
-fn main() {}

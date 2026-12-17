@@ -373,6 +373,12 @@ pub trait Declare {
     /// The kind of resource this declares.
     type Resource: Resource;
 
+    /// The name the program gave the declaration: `Notes` for
+    /// `declare! { pub Notes: ... }`. A host that names what its code is
+    /// given after what it reaches, such as a Worker's binding, uses it.
+    /// Empty for a resource declared inline.
+    const NAME: &'static str = "";
+
     /// The declaration: the ID and the props. `stack` says which stack and
     /// stage it is for, to vary props by stage.
     fn declare(self, stack: &StackInfo) -> Self::Resource;
@@ -408,9 +414,13 @@ macro_rules! declare {
 
         impl $crate::Declare for $name {
             type Resource = $resource;
+            const NAME: &'static str = ::core::stringify!($name);
 
+            // A builder that is not yet the resource, such as a Worker
+            // with its handlers, turns into it here.
+            #[allow(clippy::useless_conversion)]
             fn declare(self, $stack: &$crate::StackInfo) -> $resource {
-                $value
+                ::core::convert::Into::into($value)
             }
         }
 

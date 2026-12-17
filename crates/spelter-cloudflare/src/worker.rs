@@ -1,0 +1,625 @@
+//! Workers: code from this program, run by Cloudflare.
+//!
+//! A Worker is a resource built from handlers. Each handler is a plain
+//! `async fn` whose first argument is what the Worker is given, a struct
+//! of capabilities, and whose second is the event. The event chooses what
+//! starts the Worker:
+//!
+//! - [`Request`]: HTTP, from a service binding, a custom domain or its
+//!   `workers.dev` address.
+//! - [`queues::Batch<Q>`](crate::queues::Batch): messages from the queue
+//!   `Q`. Adding the Worker makes it the consumer of `Q`.
+//! - [`cron::Tick`](crate::cron::Tick): a schedule, set with
+//!   [`Draft::cron`].
+//!
+//! ```no_run
+//! use spelter::prelude::*;
+//! use spelter_cloudflare::{kv, worker::{self, Request, Response, Worker}};
+//!
+//! declare! {
+//!     pub Notes: kv::Namespace = kv::Namespace::new("Notes");
+//!     pub Api: Worker<Deps> = Worker::new("Api").handler(fetch);
+//! }
+//!
+//! #[derive(Bindings)]
+//! pub struct Deps {
+//!     notes: kv::Store<Notes>,
+//! }
+//!
+//! async fn fetch(deps: &Deps, request: Request) -> worker::Result<Response> {
+//!     let note = deps.notes.get(request.path()).text().await?;
+//!     Ok(Response::ok(note.unwrap_or_default()))
+//! }
+//! ```
+//!
+//! A Worker has at most one handler per kind of event, and at least one:
+//! a second HTTP handler, or a Worker with none, does not compile.
+//! Several Workers in one stack are one module: Cloudflare tells the
+//! module which Worker it is, and the module runs that one's handlers.
+
+use std::future::Future;
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use spelter::futures::future::LocalBoxFuture;
+use spelter::prelude::*;
+use spelter::{Bindings, Data, Declaration, Given, Host, Run};
+
+mod http;
+#[cfg(all(target_arch = "wasm32", spelter_function))]
+mod runtime;
+mod service;
+
+pub use self::http::{Body, Request, Response};
+pub use ::http::{Method, StatusCode, header};
+pub use ::worker::Env;
+pub use service::Service;
+
+use crate::binding::Allow;
+use crate::cron::Tick;
+use crate::queues::Delivered;
+
+/// What a handler fails with. Anything that is a [`std::error::Error`],
+/// and text, converts into it with `?`.
+pub type Error = Box<dyn std::error::Error>;
+
+/// What a handler returns.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// A capability asks a Worker to be given a binding: what Cloudflare puts
+/// in the Worker's environment under a name, and the code reads from
+/// [`Env`].
+impl Host for Worker {
+    type Allow = Allow;
+    type Env = Env;
+}
+
+/// The bindings of a Worker that has no handler yet. A Worker without a
+/// handler is not a resource.
+pub struct NoHandler(());
+
+/// How the runtime reaches a handler: borrow what the Worker was given,
+/// hand it one event, and get back what Cloudflare receives.
+#[doc(hidden)]
+pub type Respond<B, E, O> =
+    Arc<dyn for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, Result<O>> + Send + Sync>;
+
+/// What a trigger asks of the Worker beside its bindings.
+type Delivery = fn(&Scope) -> spelter::Result<Given>;
+
+/// What a Worker's handlers are, by kind of event.
+#[doc(hidden)]
+pub struct Handlers<B> {
+    pub(crate) fetch: Option<Respond<B, Request, Response>>,
+    pub(crate) queue: Option<Respond<B, Delivered, ()>>,
+    pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
+    /// What each trigger asks of the Worker beside its bindings, by the
+    /// name it is given under.
+    deliveries: Vec<(&'static str, Delivery)>,
+}
+
+impl<B> Handlers<B> {
+    /// Ask for `delivery` beside the bindings, under `name`.
+    pub(crate) fn add_delivery(&mut self, name: &'static str, delivery: Delivery) {
+        self.deliveries.push((name, delivery));
+    }
+}
+
+impl<B> Default for Handlers<B> {
+    fn default() -> Self {
+        Handlers {
+            fetch: None,
+            queue: None,
+            scheduled: None,
+            deliveries: Vec::new(),
+        }
+    }
+}
+
+impl<B> Clone for Handlers<B> {
+    fn clone(&self) -> Self {
+        Handlers {
+            fetch: self.fetch.clone(),
+            queue: self.queue.clone(),
+            scheduled: self.scheduled.clone(),
+            deliveries: self.deliveries.clone(),
+        }
+    }
+}
+
+/// A Cloudflare Worker whose code is this program.
+///
+/// `B` is what its handlers are given: a struct of capabilities. Build
+/// one with [`Worker::new`] and [`Draft::handler`]; declare it as a type
+/// with `declare!` when something else names it, such as a
+/// [`Service`] binding.
+///
+/// A Worker is private: nothing outside the account reaches it until the
+/// program asks, with [`Draft::public`], and the plan shows it.
+pub struct Worker<B = NoHandler> {
+    declaration: Declaration,
+    pub(crate) handlers: Handlers<B>,
+    crons: Vec<String>,
+    /// The wiring, worked out inside the running Worker from the same
+    /// declarations the deploy used.
+    #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
+    wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
+}
+
+/// A Worker while its handlers are being attached. The type tracks which
+/// kinds of event already have one, so that a second handler for the same
+/// kind does not compile. It becomes a [`Worker`] once it has at least one.
+pub struct Draft<B, F = slot::Free, Q = slot::Free, S = slot::Free> {
+    worker: Worker<B>,
+    slots: Slots<F, Q, S>,
+}
+
+/// Which kinds of event a [`Draft`] handles, as types only.
+type Slots<F, Q, S> = PhantomData<fn() -> (F, Q, S)>;
+
+/// Which kinds of event a [`Draft`] handles. The names appear in the
+/// compiler's message when a kind is handled twice.
+pub mod slot {
+    /// No handler for this kind of event yet.
+    pub struct Free;
+    /// A handler for this kind of event.
+    pub struct Taken;
+    /// HTTP requests.
+    pub struct Fetch;
+    /// Batches from a queue.
+    pub struct QueueBatch;
+    /// A schedule.
+    pub struct Schedule;
+}
+
+// `new` gives the builder a Worker becomes once it has a handler, as
+// `lambda::Function::new` gives a function without one.
+#[allow(clippy::new_ret_no_self)]
+impl Worker {
+    /// A Worker with this ID. Give it its code with [`Draft::handler`].
+    ///
+    /// Everything but the handlers has a default: Cloudflare's
+    /// compatibility date that this version of Spelter was checked
+    /// against, private, Cloudflare's default limits.
+    pub fn new<B: Bindings<Worker>>(id: impl Into<String>) -> Draft<B> {
+        let mut declaration = Declaration::new(id);
+        declaration.set::<String>("compatibility_date", COMPATIBILITY_DATE);
+        #[cfg(not(spelter_function))]
+        declaration.set::<spelter::Artifact>("module", crate::build::module::<B>());
+        Draft {
+            worker: Worker {
+                declaration,
+                handlers: Handlers::default(),
+                crons: Vec::new(),
+                wiring: Arc::default(),
+            },
+            slots: PhantomData,
+        }
+    }
+}
+
+/// The compatibility date of a Worker that does not choose one.
+pub const COMPATIBILITY_DATE: &str = "2026-10-01";
+
+/// An async function from what a Worker is given and one event to an
+/// answer: the shape of every handler.
+///
+/// It is implemented for `async fn(&B, E) -> T` and async closures of
+/// that shape.
+pub trait Handler<'a, B: 'a, E>: Fn(&'a B, E) -> <Self as Handler<'a, B, E>>::Future {
+    /// The future one call returns.
+    type Future: Future<Output = Self::Reply> + 'a;
+    /// What the handler answers with.
+    type Reply;
+}
+
+impl<'a, B: 'a, E, F, Fut> Handler<'a, B, E> for F
+where
+    F: Fn(&'a B, E) -> Fut,
+    Fut: Future + 'a,
+{
+    type Future = Fut;
+    type Reply = Fut::Output;
+}
+
+/// What starts a Worker: the type of a handler's second argument.
+///
+/// - [`Request`], HTTP.
+/// - [`queues::Batch<Q>`](crate::queues::Batch), messages from the queue
+///   `Q`. The Worker becomes `Q`'s consumer, and the plan says it may
+///   consume `Q`.
+/// - [`cron::Tick`](crate::cron::Tick), the Worker's schedule.
+#[diagnostic::on_unimplemented(
+    message = "a Worker cannot be started with `{Self}`",
+    label = "not an event a Worker handles",
+    note = "an HTTP handler takes `worker::Request`, a queue consumer takes `queues::Batch<Q>`, and a scheduled handler takes `cron::Tick`"
+)]
+pub trait Trigger: Sized + 'static {
+    /// Which kind of event this is.
+    #[doc(hidden)]
+    type Slot;
+    /// What Cloudflare receives back.
+    #[doc(hidden)]
+    type Out: 'static;
+
+    #[doc(hidden)]
+    fn attach<B: 'static>(handlers: &mut Handlers<B>, respond: Respond<B, Self, Self::Out>);
+}
+
+/// What a handler of the event `E` may return.
+///
+/// - HTTP: `Result<T, E>`, where `T` is a [`Response`] or text and `E`
+///   converts into [`Error`]. An error answers 500 and is logged.
+/// - A batch or a tick: `Result<(), E>`, or `()`. An error retries the
+///   whole batch.
+#[diagnostic::on_unimplemented(
+    message = "a handler of `{E}` cannot return `{Self}`",
+    label = "not an answer to this event",
+    note = "an HTTP handler returns `worker::Result<Response>`, and a queue or scheduled handler returns `worker::Result<()>`"
+)]
+pub trait Answer<E: Trigger>: Sized {
+    #[doc(hidden)]
+    fn answer(self) -> Result<E::Out>;
+}
+
+impl Trigger for Request {
+    type Slot = slot::Fetch;
+    type Out = Response;
+
+    fn attach<B: 'static>(handlers: &mut Handlers<B>, respond: Respond<B, Self, Response>) {
+        handlers.fetch = Some(respond);
+    }
+}
+
+impl<T: Into<Response>, Err: Into<Error>> Answer<Request> for std::result::Result<T, Err> {
+    fn answer(self) -> Result<Response> {
+        self.map(Into::into).map_err(Into::into)
+    }
+}
+
+impl Answer<Request> for Response {
+    fn answer(self) -> Result<Response> {
+        Ok(self)
+    }
+}
+
+/// A [`Draft`] that can take a handler for `Slot`: one that does not have
+/// one yet.
+#[diagnostic::on_unimplemented(
+    message = "this Worker already has a handler for `{Slot}`",
+    label = "a second handler for the same kind of event",
+    note = "a Worker has one handler per kind of event; route inside that handler instead"
+)]
+pub trait Fill<Slot> {
+    /// The draft once it has the handler.
+    type Then;
+    #[doc(hidden)]
+    fn fill(self) -> Self::Then;
+}
+
+macro_rules! fill {
+    ($slot:ty, [$($free:ident),*], $from:ty => $to:ty) => {
+        impl<B, $($free),*> Fill<$slot> for $from {
+            type Then = $to;
+            fn fill(self) -> $to {
+                Draft { worker: self.worker, slots: PhantomData }
+            }
+        }
+    };
+}
+
+fill!(slot::Fetch, [Q, S], Draft<B, slot::Free, Q, S> => Draft<B, slot::Taken, Q, S>);
+fill!(slot::QueueBatch, [F, S], Draft<B, F, slot::Free, S> => Draft<B, F, slot::Taken, S>);
+fill!(slot::Schedule, [F, Q], Draft<B, F, Q, slot::Free> => Draft<B, F, Q, slot::Taken>);
+
+/// A set of handler kinds with at least one handler: what a Worker needs
+/// to be declared.
+#[diagnostic::on_unimplemented(
+    message = "a Worker needs a handler",
+    label = "this Worker has no handler",
+    note = "attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request)` or another event"
+)]
+pub trait Handled {}
+
+macro_rules! handled {
+    ($(($f:ident, $q:ident, $s:ident)),*) => {
+        $(impl Handled for (slot::$f, slot::$q, slot::$s) {})*
+    };
+}
+
+handled!(
+    (Taken, Free, Free),
+    (Free, Taken, Free),
+    (Free, Free, Taken),
+    (Taken, Taken, Free),
+    (Taken, Free, Taken),
+    (Free, Taken, Taken),
+    (Taken, Taken, Taken)
+);
+
+impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
+    /// Attach a handler: a plain `async fn` whose first argument is what
+    /// the Worker is given and whose second is the event. The event
+    /// chooses the trigger; see [`Trigger`]. What the handler may return
+    /// depends on it; see [`Answer`].
+    pub fn handler<E, H, O>(self, handler: H) -> <Self as Fill<E::Slot>>::Then
+    where
+        E: Trigger,
+        Self: Fill<E::Slot>,
+        H: for<'a> Handler<'a, B, E, Reply = O> + Send + Sync + 'static,
+        O: Answer<E> + 'static,
+    {
+        let handler = Arc::new(handler);
+        let respond: Respond<B, E, E::Out> = Arc::new(responder(move |given: &B, event: E| {
+            let handler = handler.clone();
+            Box::pin(async move { (*handler)(given, event).await.answer() })
+        }));
+        let mut draft = self;
+        E::attach(&mut draft.worker.handlers, respond);
+        let events = draft.worker.events();
+        draft
+            .worker
+            .declaration
+            .set::<Vec<String>>("events", events);
+        draft.fill()
+    }
+
+    /// The Cloudflare compatibility date, which pins runtime behavior.
+    pub fn compatibility_date(mut self, date: &str) -> Self {
+        self.worker
+            .declaration
+            .set::<String>("compatibility_date", date.to_owned());
+        self
+    }
+
+    /// The most CPU time one invocation may use, in milliseconds.
+    pub fn cpu_ms(mut self, milliseconds: u32) -> Self {
+        self.worker.declaration.set::<u32>("cpu_ms", milliseconds);
+        self
+    }
+
+    /// The most subrequests one invocation may make.
+    pub fn subrequests(mut self, count: u32) -> Self {
+        self.worker.declaration.set::<u32>("subrequests", count);
+        self
+    }
+
+    /// Keep the Worker's log lines on Cloudflare, or not. Invocation logs
+    /// stay off. Omit to keep Cloudflare's default.
+    pub fn logs(mut self, enabled: bool) -> Self {
+        self.worker.declaration.set::<bool>("logs", enabled);
+        self
+    }
+}
+
+impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
+    /// Serve the Worker on the internet at its `workers.dev` address. Only
+    /// a Worker with an HTTP handler can be public. Without this, a
+    /// Worker is reached only through service bindings and its triggers.
+    pub fn public(mut self) -> Self {
+        self.worker.declaration.set::<bool>("public", true);
+        self
+    }
+}
+
+impl<B: 'static, F, Q> Draft<B, F, Q, slot::Taken> {
+    /// Run the scheduled handler on this cron schedule, in UTC, such as
+    /// `*/5 * * * *`. Call again for more than one schedule; the handler's
+    /// [`Tick`] says which one fired.
+    pub fn cron(mut self, schedule: &str) -> Self {
+        self.worker.crons_push(schedule);
+        self
+    }
+}
+
+impl<B> Worker<B> {
+    fn crons_push(&mut self, schedule: &str) {
+        self.crons.push(schedule.to_owned());
+        self.declaration
+            .set::<Vec<String>>("crons", self.crons.clone());
+    }
+}
+
+/// Settle a closure's signature as one that works for every borrow.
+fn responder<B, E, O, C>(respond: C) -> C
+where
+    C: for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, Result<O>>,
+{
+    respond
+}
+
+impl<B, F, Q, S> spelter::Declare for Draft<B, F, Q, S>
+where
+    B: Bindings<Worker>,
+    (F, Q, S): Handled,
+{
+    type Resource = Worker<B>;
+
+    fn declare(self, _: &spelter::StackInfo) -> Worker<B> {
+        self.worker
+    }
+}
+
+impl<B, F, Q, S> From<Draft<B, F, Q, S>> for Worker<B>
+where
+    (F, Q, S): Handled,
+{
+    fn from(draft: Draft<B, F, Q, S>) -> Self {
+        draft.worker
+    }
+}
+
+impl<B> Worker<B> {
+    /// True when the Worker has an HTTP handler, so that a service binding
+    /// can call it.
+    pub fn serves_http(&self) -> bool {
+        self.handlers.fetch.is_some()
+    }
+
+    fn events(&self) -> Vec<String> {
+        [
+            ("fetch", self.handlers.fetch.is_some()),
+            ("queue", self.handlers.queue.is_some()),
+            ("scheduled", self.handlers.scheduled.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| name.to_owned())
+        .collect()
+    }
+}
+
+/// What a deployed Worker reports.
+#[spelter::attrs]
+pub struct WorkerAttrs {
+    /// The script's name on Cloudflare, or in local Wrangler.
+    pub name: String,
+    /// Its public address, if it has one.
+    pub url: Option<String>,
+    /// The content digest of what was deployed: the module and settings.
+    pub digest: String,
+    /// The version Cloudflare serves. `None` in local Wrangler.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The account it is in. `None` in local Wrangler.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// The generated Wrangler configuration, in local development.
+    #[serde(default)]
+    pub config: Option<String>,
+    /// The IDs of the queues this Worker consumes, as Cloudflare reported.
+    #[serde(default)]
+    pub consumes: Vec<String>,
+    /// Served on the internet at its `workers.dev` address.
+    #[serde(default)]
+    pub public: bool,
+}
+
+/// The props of a [`Worker`] as its provider reads them.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkerProps {
+    /// The built module every Worker of the stack runs.
+    pub module: spelter::Artifact,
+    /// Cloudflare's compatibility date.
+    pub compatibility_date: String,
+    /// The kinds of event the Worker handles.
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Cron schedules for the scheduled handler.
+    #[serde(default)]
+    pub crons: Vec<String>,
+    /// Served at its `workers.dev` address.
+    #[serde(default)]
+    pub public: bool,
+    #[serde(default)]
+    pub logs: Option<bool>,
+    #[serde(default)]
+    pub cpu_ms: Option<u32>,
+    #[serde(default)]
+    pub subrequests: Option<u32>,
+}
+
+/// Where a trigger's own grant goes beside the handler's bindings. Neither
+/// can be the name of a Rust field.
+pub(crate) const DELIVERY_FIELD: &str = "@trigger";
+const HANDLER_FIELD: &str = "@handler";
+
+impl<B> Resource for Worker<B>
+where
+    B: Bindings<Worker>,
+{
+    const TYPE: &'static str = "Cloudflare.Worker";
+    const ORIGIN: &'static str = env!("CARGO_PKG_NAME");
+    type Props = WorkerProps;
+    type Secrets = ();
+    type Attrs = WorkerAttrs;
+    type Provider = crate::Cloudflare;
+
+    fn declaration(&self) -> &Declaration {
+        &self.declaration
+    }
+
+    fn declaration_mut(&mut self) -> &mut Declaration {
+        &mut self.declaration
+    }
+
+    fn secrets(_: Data) -> spelter::Result<()> {
+        Ok(())
+    }
+
+    /// The handlers' bindings, and beside them what the triggers need.
+    fn given(&self, cx: &Scope) -> spelter::Result<Given> {
+        let handler = Given::of::<Worker, B>(cx)?;
+        let mut deliveries = Given::default();
+        for (name, delivery) in &self.handlers.deliveries {
+            deliveries = deliveries.join(delivery(cx)?.nest(name)?)?;
+        }
+        if deliveries.is_empty() {
+            return Ok(handler);
+        }
+        let handler = if handler.is_single() {
+            handler.nest(HANDLER_FIELD)?
+        } else {
+            handler
+        };
+        handler.join(deliveries.nest(DELIVERY_FIELD)?)
+    }
+
+    fn companions(&self, cx: &Scope, _: &Handle<Self>) {
+        // Inside the running Worker, the wiring follows from the same
+        // declarations: every binding is named after what it reaches.
+        if cx.is_runtime() {
+            let _ = self
+                .wiring
+                .set(Given::of::<Worker, B>(cx).and_then(|given| given.plain_wiring()));
+        }
+    }
+
+    fn run(self) -> Option<Run> {
+        #[cfg(all(target_arch = "wasm32", spelter_function))]
+        {
+            let wiring = self.wiring.clone();
+            let handlers = self.handlers;
+            Some(Box::new(move || {
+                Box::pin(async move { runtime::install::<B>(handlers, wiring).await })
+            }))
+        }
+        #[cfg(not(all(target_arch = "wasm32", spelter_function)))]
+        {
+            Some(Box::new(|| {
+                Box::pin(async {
+                    Err(spelter::Error::invalid(
+                        "a Worker runs inside Cloudflare's runtime; build it with `cargo spelter dev` or deploy it",
+                    ))
+                })
+            }))
+        }
+    }
+}
+
+impl<B> Clone for Worker<B> {
+    fn clone(&self) -> Self {
+        Worker {
+            declaration: self.declaration.clone(),
+            handlers: self.handlers.clone(),
+            crons: self.crons.clone(),
+            wiring: self.wiring.clone(),
+        }
+    }
+}
+
+impl<B, F, Q, S> Clone for Draft<B, F, Q, S> {
+    fn clone(&self) -> Self {
+        Draft {
+            worker: self.worker.clone(),
+            slots: PhantomData,
+        }
+    }
+}
+
+impl<B> std::fmt::Debug for Worker<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.declaration.fmt(f)
+    }
+}

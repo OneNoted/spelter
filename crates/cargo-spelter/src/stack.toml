@@ -12,4 +12,3 @@ path = "../../spelter.rs"
 [dependencies]
 spelter.workspace = true
 spelter-cloudflare.workspace = true
-spelter-worker.workspace = true

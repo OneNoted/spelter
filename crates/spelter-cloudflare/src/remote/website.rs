@@ -1,13 +1,24 @@
-//! A small default composition of the ordinary WorkerScript and CustomDomain
-//! resources. One site owns the apex only on prod. A release uses the same
-//! composition with already-built, verified artifacts.
+//! A compatibility layer: one Worker, deployed as the `WorkerScript` and
+//! `CustomDomain` resources sites made before Workers were declared in a
+//! stack. One site owns the apex only on prod. A release uses the same
+//! composition with already-built, verified artifacts, and the publisher
+//! checks it unchanged.
+//!
+//! New programs declare a [`Worker`](crate::worker::Worker) in a stack.
+//! A `Website` keeps the resource IDs (`Site`, `Apex`), kinds and props of
+//! a site deployed before, so it plans as unchanged against that state.
 use std::collections::BTreeMap;
 use std::process::{ExitCode, Termination};
+use std::sync::Arc;
 
 use crate::contract::Contract;
+use crate::worker::Worker;
+use crate::{Allow, Allowed, Binding};
 use serde::{Deserialize, Serialize};
-use spelter::{App, Error, Input, Output, Outputs, Phase, ResourceExt, Scope, Stack, outputs};
-use spelter_worker::{Binding, Worker};
+use spelter::{
+    App, BindingContract, Bindings, Declare, Error, Given, Output, Outputs, Phase, ResourceExt,
+    Scope, Stack, outputs,
+};
 
 use super::{Cloudflare, D1State, WorkerBuild, WorkerScript, build::Package};
 
@@ -16,28 +27,45 @@ mod release;
 pub(super) use proof::Permit;
 pub use release::Release;
 
+/// What adds the site's Worker to a scope: where the module finds its
+/// handlers, and where local development runs it.
+type AddWorker = Arc<dyn Fn(&Scope) + Send + Sync>;
+
 /// A Rust Worker with an optional production domain and shared D1 state.
 ///
+/// Its Worker is given variables and Workers AI only, and must have the
+/// ID `Site`. A Worker with resources, several Workers, queues or
+/// schedules are declared in a stack instead.
+///
 /// ```no_run
-/// use spelter_cloudflare::Website;
-/// #[derive(spelter_worker::Worker)]
-/// struct Blog { show_dates: bool }
+/// use spelter::prelude::*;
+/// use spelter_cloudflare::{Website, vars, worker::{self, Request, Response, Worker}};
+///
+/// vars! {
+///     pub ShowDates: bool = true;
+/// }
+///
+/// #[derive(Bindings)]
+/// pub struct Blog {
+///     show_dates: vars::Var<ShowDates>,
+/// }
+///
+/// async fn serve(blog: &Blog, _: Request) -> worker::Result<Response> {
+///     Ok(Response::ok(if *blog.show_dates { "dated" } else { "undated" }))
+/// }
+///
 /// fn main() -> Website {
-///     Website::new("blog", "example.org", Blog { show_dates: true })
+///     Website::new("blog", "example.org", Worker::new("Site").handler(serve))
 ///         .state_d1("blog-state")
 ///         .assets("public")
 /// }
-/// ```
-///
-/// ```compile_fail
-/// use spelter_cloudflare::Website;
-/// // A website always requires a handler, even if it has no bindings.
-/// let site = Website::new("blog", "example.org");
 /// ```
 pub struct Website {
     site: Site,
     build: WorkerBuild,
     database: Option<String>,
+    worker: Option<AddWorker>,
+    invalid: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -85,10 +113,89 @@ fn unique_bindings<'de, D: serde::Deserializer<'de>>(
     de.deserialize_map(Bindings)
 }
 
+/// The kind of value a binding holds, as the publisher's contract names
+/// it: a variable's Rust type, or the kind of resource.
+fn kind(binding: &Binding, label: &str) -> String {
+    match binding {
+        Binding::PlainText { .. } => label,
+        Binding::Ai {} => "Ai",
+        Binding::AiSearch { .. } => "AiSearch",
+        Binding::Vectorize { .. } => "Vectorize",
+        Binding::D1 { .. } => "D1",
+        Binding::KvNamespace { .. } => "Kv",
+        Binding::R2Bucket { .. } => "Bucket",
+        Binding::Queue { .. } => "Queue",
+        Binding::Service { .. } => "Service",
+        Binding::SecretsStoreSecret { .. } => "Secret",
+    }
+    .to_owned()
+}
+
+/// The label the contract of `B` gives the field at `path`.
+fn label(contract: &BindingContract, path: &str) -> String {
+    let mut node = *contract;
+    for segment in path.split('.').filter(|s| !s.is_empty()) {
+        let BindingContract::Fields(_, fields) = node else {
+            return String::new();
+        };
+        let Some((_, _, child)) = fields.iter().find(|(name, _, _)| *name == segment) else {
+            return String::new();
+        };
+        node = *child;
+    }
+    match node {
+        BindingContract::Label(label) => label.to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// What the Worker given `B` is bound to, and the contract the publisher
+/// checks, worked out from the declarations alone.
+fn describe<B: Bindings<Worker>>(
+    stack: &str,
+) -> spelter::Result<(String, BTreeMap<String, Binding>)> {
+    let BindingContract::Fields(handler, _) = B::CONTRACT else {
+        return Err(Error::invalid(
+            "a Website's Worker is given a struct of bindings",
+        ));
+    };
+    let scope = Scope::detached(stack, "prod");
+    let grants = Given::of::<Worker, B>(&scope)?
+        .static_grants::<Worker>()
+        .map_err(|_| {
+            Error::invalid(
+                "a Website's Worker can be given variables and Workers AI only; declare a Worker in a stack for anything a provider creates",
+            )
+        })?;
+    let mut bindings = BTreeMap::new();
+    let mut contract = format!("{handler}\n");
+    for (path, grant) in grants {
+        for allow in grant.allow {
+            let Allow::Binding(Allowed { name, binding }) = allow else {
+                return Err(Error::invalid(
+                    "a Website has no queue consumer; declare a Worker in a stack",
+                ));
+            };
+            contract.push_str(&format!(
+                "{name}={}\n",
+                kind(&binding, &label(&B::CONTRACT, &path))
+            ));
+            if bindings.insert(name.clone(), binding).is_some() {
+                return Err(Error::invalid(format!("the binding {name} appears twice")));
+            }
+        }
+    }
+    Ok((contract, bindings))
+}
+
 impl Website {
     /// The stack name doubles as the production Worker name. The domain
     /// must be the apex of an existing Cloudflare zone.
-    pub fn new<W: Worker>(stack: &str, domain: &str, worker: W) -> Self {
+    pub fn new<D, B>(stack: &str, domain: &str, worker: D) -> Self
+    where
+        D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,
+        B: Bindings<Worker>,
+    {
         let mut site = Self::private(stack, worker);
         site.site.domain = Some(domain.into());
         site
@@ -96,21 +203,41 @@ impl Website {
 
     /// Deploy a Worker without creating a domain or enabling workers.dev or
     /// preview URLs. Set CLOUDFLARE_ACCOUNT_ID for remote operations.
-    pub fn private<W: Worker>(stack: &str, worker: W) -> Self {
+    pub fn private<D, B>(stack: &str, worker: D) -> Self
+    where
+        D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,
+        B: Bindings<Worker>,
+    {
+        let (contract, bindings, invalid) = match describe::<B>(stack) {
+            Ok((contract, bindings)) => (contract, bindings, None),
+            Err(error) => (String::new(), BTreeMap::new(), Some(error.to_string())),
+        };
+        let id = worker.clone().declare(&spelter::StackInfo {
+            name: stack.into(),
+            stage: "prod".into(),
+        });
+        let invalid = invalid.or_else(|| {
+            (id.id() != "Site").then(|| "a Website's Worker must have the ID Site".to_owned())
+        });
+        let add: AddWorker = Arc::new(move |cx: &Scope| {
+            cx.add(worker.clone());
+        });
         Self {
+            build: WorkerBuild::rust().contract(B::CONTRACT, contract.clone()),
             site: Site {
                 stack: stack.into(),
                 domain: None,
                 compatibility_date: "2026-10-01".into(),
-                contract: W::CONTRACT.into(),
-                bindings: worker.into_bindings(),
+                contract,
+                bindings,
                 logs: None,
                 preview_stages: None,
                 cpu_ms: None,
                 subrequests: None,
             },
-            build: WorkerBuild::rust().cwd(W::SOURCE.directory),
             database: None,
+            worker: Some(add),
+            invalid,
         }
     }
 
@@ -138,7 +265,9 @@ impl Website {
 
     /// Override the default Rust build, including the directory it runs in.
     pub fn build(mut self, build: WorkerBuild) -> Self {
+        let contract = self.build.contract.take();
         self.build = build;
+        self.build.contract = self.build.contract.take().or(contract);
         self
     }
 
@@ -182,10 +311,14 @@ impl Website {
             .database
             .map(|db| D1State::for_worker(cloud.clone(), self.site.domain.clone(), db));
         let source = Source::Build(self.build.clone());
+        let invalid = self.invalid.clone();
         self.site
             .clone()
-            .app(cloud, state, source)
+            .app_with(cloud, state, source, self.worker.clone(), invalid)
             .on_build(move |stage, out| {
+                if let Some(problem) = &self.invalid {
+                    return Err(Error::invalid(problem.clone()));
+                }
                 let package = self
                     .build
                     .prepare(|modules| self.site.check(modules).map(drop))?;
@@ -277,70 +410,25 @@ impl Site {
         format!("{}-{}", prefix.trim_end_matches('-'), &digest[..12])
     }
 
-    fn local(&self, cx: &Scope, source: &Source) -> spelter::Result<Outputs> {
-        let Source::Build(build) = source else {
-            return Err(Error::invalid(
-                "a pinned production release cannot run in dev",
-            ));
-        };
-        let (vars, resources) = super::split_bindings(self.bindings.clone());
-        let mut kv = Vec::new();
-        let mut databases = Vec::new();
-        let mut buckets = Vec::new();
-        let mut producers = Vec::new();
-        for (name, resource) in resources {
-            match resource {
-                Binding::Ai {} | Binding::AiSearch { .. } | Binding::Vectorize { .. } => {}
-                Binding::KvNamespace { .. } => kv.push(name),
-                Binding::D1 { .. } => databases.push(name),
-                Binding::R2Bucket { .. } => buckets.push(name),
-                Binding::Queue { .. } => producers.push(name),
-                Binding::SecretsStoreSecret { .. } => {
-                    return Err(Error::invalid(format!(
-                        "dev requires a local secret source for {name}"
-                    )));
-                }
-                Binding::Service { .. } => {
-                    return Err(Error::invalid(format!(
-                        "dev requires a local Worker for {name}. Use #[binding(service = ...)] with Wrangler::app"
-                    )));
-                }
-                Binding::PlainText { .. } => unreachable!("separated by split_bindings"),
-            }
-        }
-        let expected = self.clone();
-        let package = build
-            .clone()
-            .local(&Contract::parse(&self.contract)?)
-            .output(move |modules| expected.check(modules).map(drop));
-        let bundle = package.map(|p| p.modules);
-        let mut script = crate::Worker::new("Site", bundle, &self.compatibility_date)
-            .vars(vars)
-            .kv(kv)
-            .databases(databases)
-            .buckets(buckets)
-            .producers(producers);
-        if build.has_assets() {
-            script = script.assets(package.try_map(|p| {
-                p.assets
-                    .ok_or_else(|| Error::invalid("missing Worker assets"))
-            }));
-        }
-        if let Some(ms) = self.cpu_ms {
-            script = script.cpu_ms(ms);
-        }
-        if let Some(count) = self.subrequests {
-            script = script.subrequests(count);
-        }
-        let worker = cx.local().add(script);
-        Ok(outputs! { configs: Input::list([&worker.config]) })
-    }
-
     fn app(
         self,
         cloud: Cloudflare,
         state: Option<impl spelter::StateStore>,
         source: Source,
+    ) -> App {
+        self.app_with(cloud, state, source, None, None)
+    }
+
+    /// The stack. Planning and deploying declare the `WorkerScript` and
+    /// the domain. Local development, and the module looking for its
+    /// handlers, declare the Worker itself.
+    fn app_with(
+        self,
+        cloud: Cloudflare,
+        state: Option<impl spelter::StateStore>,
+        source: Source,
+        worker: Option<AddWorker>,
+        invalid: Option<String>,
     ) -> App {
         let zone = self.domain.as_ref().map(|name| cloud.zone(name));
         let account = match &zone {
@@ -352,8 +440,17 @@ impl Site {
             stack = stack.state(state);
         }
         stack.program(move |cx| {
-            if cx.phase() == &Phase::Dev {
-                return std::future::ready(self.local(&cx, &source));
+            if let Some(problem) = &invalid {
+                return std::future::ready(Err(Error::invalid(problem.clone())));
+            }
+            if cx.phase() != &Phase::Plan {
+                let Some(worker) = &worker else {
+                    return std::future::ready(Err(Error::invalid(
+                        "a pinned production release cannot run in dev",
+                    )));
+                };
+                worker(&cx);
+                return std::future::ready(Ok(Outputs::default()));
             }
             let name = self.worker_name(cx.stage());
             let mut script = source
@@ -397,23 +494,64 @@ mod tests {
     use spelter::{Action, Artifact, MemoryState, Options};
     use std::fs;
 
-    #[derive(Worker)]
+    crate::vars! {
+        pub Flag: bool = false;
+    }
+
+    #[derive(spelter::Bindings)]
     struct App {
-        flag: bool,
+        flag: crate::vars::Var<Flag>,
+    }
+
+    async fn serve(
+        app: &App,
+        _: crate::worker::Request,
+    ) -> crate::worker::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(app.flag.to_string()))
+    }
+
+    fn worker() -> crate::worker::Draft<App, crate::worker::slot::Taken> {
+        Worker::new("Site").handler(serve)
     }
 
     fn demo() -> Website {
-        Website::new("demo", HOST, App { flag: false })
+        Website::new("demo", HOST, worker())
+    }
+
+    fn contract() -> String {
+        demo().site.contract
     }
 
     fn built() -> tempfile::TempDir {
         let modules = bundle();
         fs::write(
             modules.path().join("index_bg.wasm"),
-            crate::contract::module(&[App::CONTRACT]),
+            crate::contract::module(&[&contract()]),
         )
         .unwrap();
         modules
+    }
+
+    #[test]
+    fn a_site_is_described_as_the_derive_described_it() {
+        let site = demo().site;
+        assert!(
+            site.contract.ends_with("::App\nFLAG=bool\n"),
+            "{}",
+            site.contract
+        );
+        assert_eq!(
+            site.bindings,
+            BTreeMap::from([(
+                "FLAG".to_owned(),
+                Binding::PlainText {
+                    text: "false".into()
+                }
+            )])
+        );
+        assert!(demo().invalid.is_none());
+        let renamed = Website::private("demo", Worker::new("Other").handler(serve));
+        assert!(renamed.invalid.unwrap().contains("ID Site"));
     }
 
     #[test]
@@ -430,7 +568,7 @@ mod tests {
     async fn private_code_does_not_replace_the_live_handler_behind_a_custom_domain() {
         let opts = Options::stage("prod");
         let public = demo().app().document(&opts).await.unwrap().write();
-        let private = Website::private("demo", App { flag: false })
+        let private = Website::private("demo", worker())
             .app()
             .document(&opts)
             .await
@@ -590,14 +728,6 @@ mod tests {
     #[ignore = "scripts/check proof"]
     async fn lean_checks_ai_search_index_observability_and_preview_access_separately() {
         use serde_json::json;
-        use spelter_worker::{Ai, AiSearch, Vectorize};
-
-        #[derive(Worker)]
-        struct Search {
-            ai: Ai,
-            docs: Vectorize,
-            help: AiSearch,
-        }
 
         let (server, live) = mock_cloud().await;
         {
@@ -610,24 +740,31 @@ mod tests {
                 {"name":"HELP","type":"ai_search","instance_name":"help-center"}
             ]));
         }
+        // The site as a Worker given Workers AI, an index and an AI Search
+        // instance describes itself: three bindings, one contract.
+        let mut site = demo().preview_stages("team").logs(true).site;
+        site.contract = "contract::Search\nAI=Ai\nDOCS=Vectorize\nHELP=AiSearch\n".into();
+        site.bindings = BTreeMap::from([
+            ("AI".to_owned(), Binding::Ai {}),
+            (
+                "DOCS".to_owned(),
+                Binding::Vectorize {
+                    index_name: "support".into(),
+                },
+            ),
+            (
+                "HELP".to_owned(),
+                Binding::AiSearch {
+                    instance_name: "help-center".into(),
+                },
+            ),
+        ]);
         let modules = bundle();
         fs::write(
             modules.path().join("index_bg.wasm"),
-            crate::contract::module(&[Search::CONTRACT]),
+            crate::contract::module(&[&site.contract]),
         )
         .unwrap();
-        let site = Website::new(
-            "demo",
-            HOST,
-            Search {
-                ai: Ai,
-                docs: Vectorize::new("support"),
-                help: AiSearch::new("help-center"),
-            },
-        )
-        .preview_stages("team")
-        .logs(true)
-        .site;
         let modules = Artifact::from_path(modules.path()).unwrap();
         site.check(&modules).unwrap();
         let app = site.app(
@@ -708,7 +845,7 @@ mod tests {
         assert!(Release::load(&release, "demo", HOST).is_err());
         // Even editing both the host schema and its values cannot erase
         // the field the Wasm handler reads.
-        manifest["site"]["contract"] = App::CONTRACT.replace("FLAG=bool\n", "").into();
+        manifest["site"]["contract"] = contract().replace("FLAG=bool\n", "").into();
         fs::write(&path, manifest.to_string()).unwrap();
         assert!(Release::load(&release, "demo", HOST).is_err());
     }

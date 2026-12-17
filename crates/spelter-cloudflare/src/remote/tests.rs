@@ -395,15 +395,6 @@ async fn worker_logs_are_explicit_and_limited_to_the_confirmed_version() {
 #[tokio::test]
 #[ignore = "compares a multipart upload with Wrangler. Use scripts/check edge"]
 async fn ai_upload_matches_wrangler_dry_run() {
-    use spelter_worker::{Ai, AiSearch, Vectorize, WorkerBindings};
-
-    #[derive(WorkerBindings)]
-    struct Inbox {
-        inference: Ai,
-        docs: Vectorize,
-        help: AiSearch,
-    }
-
     // Let Wrangler translate an independent config into the same wire format.
     // The dry run only packages a stub. It never serves or calls a model.
     let dir = bundle();
@@ -445,11 +436,21 @@ async fn ai_upload_matches_wrangler_dry_run() {
         .program(move |cx| {
             cx.add(
                 WorkerScript::new("Worker", ACCOUNT, "demo", code.clone(), "2026-10-01")
-                    .bindings(Inbox {
-                        inference: Ai,
-                        docs: Vectorize::new("support"),
-                        help: AiSearch::new("help-center"),
-                    })
+                    .with_bindings(BTreeMap::from([
+                        ("INFERENCE".to_owned(), Binding::Ai {}),
+                        (
+                            "DOCS".to_owned(),
+                            Binding::Vectorize {
+                                index_name: "support".into(),
+                            },
+                        ),
+                        (
+                            "HELP".to_owned(),
+                            Binding::AiSearch {
+                                instance_name: "help-center".into(),
+                            },
+                        ),
+                    ]))
                     .logs(true),
             );
             std::future::ready(Ok(()))
@@ -464,11 +465,6 @@ async fn ai_upload_matches_wrangler_dry_run() {
 
 #[tokio::test]
 async fn ai_access_is_reviewed_and_uploaded_as_one_native_binding() {
-    #[derive(spelter_worker::WorkerBindings)]
-    struct Inference {
-        inference: spelter_worker::Ai,
-    }
-
     let (server, cloud) = mock_cloud().await;
     cloud.lock().unwrap().expected_bindings = Some(json!([{"name":"INFERENCE","type":"ai"}]));
     let state = MemoryState::new();
@@ -484,9 +480,10 @@ async fn ai_access_is_reviewed_and_uploaded_as_one_native_binding() {
                     WorkerScript::new("Worker", ACCOUNT, "demo", code.clone(), "2026-10-01");
                 async move {
                     cx.add(if grant {
-                        script.bindings(Inference {
-                            inference: spelter_worker::Ai,
-                        })
+                        script.with_bindings(BTreeMap::from([(
+                            "INFERENCE".to_owned(),
+                            Binding::Ai {},
+                        )]))
                     } else {
                         script
                     });
@@ -558,12 +555,6 @@ fn ai_search_requires_a_single_valid_instance_name_and_a_recent_compatibility_da
 
 #[tokio::test]
 async fn vectorize_is_bound_to_the_reviewed_index() {
-    #[derive(spelter_worker::WorkerBindings)]
-    struct Search {
-        ai: spelter_worker::Ai,
-        docs: spelter_worker::Vectorize,
-    }
-
     let (server, cloud) = mock_cloud().await;
     cloud.lock().unwrap().expected_bindings = Some(json!([
         {"name":"AI","type":"ai"},
@@ -580,10 +571,15 @@ async fn vectorize_is_bound_to_the_reviewed_index() {
             .program(move |cx| {
                 let script =
                     WorkerScript::new("Worker", ACCOUNT, "demo", code.clone(), "2026-10-01")
-                        .bindings(Search {
-                            ai: spelter_worker::Ai,
-                            docs: spelter_worker::Vectorize::new(index),
-                        });
+                        .with_bindings(BTreeMap::from([
+                            ("AI".to_owned(), Binding::Ai {}),
+                            (
+                                "DOCS".to_owned(),
+                                Binding::Vectorize {
+                                    index_name: index.into(),
+                                },
+                            ),
+                        ]));
                 async move {
                     cx.add(script);
                     Ok(())

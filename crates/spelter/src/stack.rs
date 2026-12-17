@@ -343,9 +343,17 @@ impl App {
     /// ID is `function`.
     pub async fn serve(&self, function: &str) -> Result<()> {
         let stage = self.stage(&Options::default())?;
+        self.serve_stage(&stage, function).await
+    }
+
+    /// Run as the function `function` of `stage`, for a host that hands
+    /// the stage over itself rather than through the process environment,
+    /// as a Worker's bindings do.
+    pub async fn serve_stage(&self, stage: &str, function: &str) -> Result<()> {
+        Document::empty(&self.name, stage).check()?;
         let scope = Scope::new(
             &self.name,
-            &stage,
+            stage,
             Phase::Runtime {
                 function: function.to_string(),
             },
@@ -365,10 +373,35 @@ impl App {
         run().await
     }
 
+    /// The program a WebAssembly module installed when it started, for the
+    /// host's entry points to serve events with. A Worker's module runs
+    /// `main` once at start; `main` returns the [`App`] and this keeps it.
+    #[cfg(all(target_family = "wasm", spelter_function))]
+    pub fn installed() -> Option<&'static App> {
+        INSTALLED.with(std::cell::Cell::get)
+    }
+
     /// The entry point of the binary. Inside a deployed function it serves
     /// that function. Anywhere else it is the command line: `deploy`,
     /// `plan`, `destroy`, `state`, `outputs`.
+    ///
+    /// In a WebAssembly module built to run as a function, such as a
+    /// Worker, there is no process to serve from: the host calls the
+    /// module for each event. `main` then keeps the program for
+    /// [`App::installed`] and returns.
     pub fn main(self) -> ExitCode {
+        #[cfg(all(target_family = "wasm", spelter_function))]
+        {
+            let app: &'static App = Box::leak(Box::new(self));
+            INSTALLED.with(|installed| installed.set(Some(app)));
+            ExitCode::SUCCESS
+        }
+        #[cfg(not(all(target_family = "wasm", spelter_function)))]
+        self.run_main()
+    }
+
+    #[cfg(not(all(target_family = "wasm", spelter_function)))]
+    fn run_main(self) -> ExitCode {
         // WebAssembly has one thread.
         #[cfg(not(target_family = "wasm"))]
         let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -408,6 +441,11 @@ impl App {
         );
         ExitCode::FAILURE
     }
+}
+
+#[cfg(all(target_family = "wasm", spelter_function))]
+std::thread_local! {
+    static INSTALLED: std::cell::Cell<Option<&'static App>> = const { std::cell::Cell::new(None) };
 }
 
 impl std::process::Termination for App {

@@ -1,17 +1,94 @@
-//! Pin the two upload modules for a release. In development Wrangler can
-//! bundle wasm-bindgen's output directly, including its generated snippets.
+//! Pin the two upload modules of a `Website`: the program's Worker module
+//! as one JavaScript file and its WebAssembly, with the binding contract
+//! the publisher checks written into the WebAssembly.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
-use spelter::{Artifact, Error, Input, Output, Result, ResultExt};
-
-use spelter_worker::build::{Target, configure};
+use spelter::{Artifact, BindingContract, Error, Input, Output, Result, ResultExt};
 
 use super::WorkerScript;
 
-mod local;
+/// Which build a tool runs for: the Worker, or a crate for the browser.
+enum Target {
+    Worker,
+    Browser,
+}
+
+// Use one prefix for every package. Changing it invalidates all
+// dependencies, and unremapped panic locations can ship the developer's
+// paths in Wasm.
+fn configure(command: &mut Command, dir: &Path, target: Target) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Workspace {
+        root: PathBuf,
+    }
+    let mut locate = Command::new("cargo");
+    spelter::tool_environment(&mut locate);
+    let output = locate
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .args(["locate-project", "--workspace"])
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::invalid(
+            "could not locate the Cargo workspace for the build",
+        ));
+    }
+    let workspace: Workspace = serde_json::from_slice(&output.stdout)?;
+    let root = workspace
+        .root
+        .parent()
+        .ok_or_else(|| Error::invalid("Cargo returned an invalid workspace path"))?
+        .canonicalize()?;
+    let output = match target {
+        Target::Browser => dir.canonicalize()?.join("target"),
+        Target::Worker => root.join("target/spelter/wasm"),
+    };
+    spelter::cargo_output_directory(command, &output);
+    let mut flags = vec![format!("--remap-path-prefix={}=/app", root.display())];
+    if let Some(home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+    {
+        flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
+    }
+    command.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+    Ok(())
+}
+
+/// Local AI fixtures must never become public assets.
+pub(super) fn check_assets(cache: &Path, assets: &Path) -> Result<()> {
+    let assets = assets.canonicalize()?;
+    let cache = cache.canonicalize()?;
+    if cache.starts_with(&assets) || assets.starts_with(&cache) {
+        return Err(Error::invalid(
+            "public assets must be separate from the Worker build cache",
+        ));
+    }
+    if let Some(path) = crate::local::fixtures_path()?
+        && path.try_exists()?
+        && path.canonicalize()?.starts_with(&assets)
+    {
+        return Err(Error::invalid(
+            "keep local AI fixtures outside public assets",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_modules_cannot_be_published_as_assets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("target/spelter/workers");
+    let child = cache.join("a-build");
+    fs::create_dir_all(&child).unwrap();
+    for assets in [root, &cache, &child] {
+        assert!(check_assets(&cache, assets).is_err());
+    }
+}
 
 /// A second Rust crate compiled for the browser and published with static
 /// assets. The output is a path relative to the assets root without a suffix.
@@ -123,10 +200,10 @@ fn identifier(s: &str) -> bool {
 pub struct WorkerBuild {
     cwd: PathBuf,
     profile: String,
-    dev: Option<local::Dev>,
     command: Option<(String, Vec<String>)>,
     assets: Option<PathBuf>,
     browser: Vec<BrowserWasm>,
+    pub(super) contract: Option<(BindingContract, String)>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -136,16 +213,24 @@ pub(super) struct Package {
 }
 
 impl WorkerBuild {
-    /// Run worker-build in the application directory when planning a deploy.
+    /// Build the running program into the Worker's module when planning a
+    /// deploy, as every Worker of a stack is built.
     pub fn rust() -> Self {
         Self {
             cwd: ".".into(),
             profile: "release".into(),
-            dev: None,
             command: None,
             browser: Vec::new(),
             assets: None,
+            contract: None,
         }
+    }
+
+    /// Check the module against the bindings the program declares, and
+    /// write the contract the publisher reads into it.
+    pub(super) fn contract(mut self, declared: BindingContract, text: String) -> Self {
+        self.contract = Some((declared, text));
+        self
     }
 
     pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
@@ -224,19 +309,6 @@ impl WorkerBuild {
         }
     }
 
-    pub(super) fn has_assets(&self) -> bool {
-        self.assets.is_some()
-    }
-
-    pub(crate) fn local(mut self, contract: &crate::contract::Contract) -> Self {
-        self.dev = Some(local::Dev::new(contract));
-        self
-    }
-
-    pub(crate) fn modules(self) -> Result<Artifact> {
-        Ok(self.prepare(|_| Ok(()))?.modules)
-    }
-
     pub(super) fn output(
         self,
         check: impl Fn(&Artifact) -> Result<()> + Clone + Send + Sync + 'static,
@@ -256,32 +328,22 @@ impl WorkerBuild {
             .append(true)
             .open(cache.join("build.lock"))?;
         lock.lock()?;
-        // A dev build must never overwrite the pair used by a release.
-        let reloads = self
-            .dev
-            .as_ref()
-            .and_then(|_| std::env::var_os(crate::dev::RELOAD_DIR))
-            .map(PathBuf::from);
-        let pins = reloads.as_deref().unwrap_or(&cache);
-        let staging = tempfile::tempdir_in(pins)?;
+        let staging = tempfile::tempdir_in(&cache)?;
         match &self.command {
             Some((program, args)) => {
                 self.run(Target::Worker, program, args)?;
                 stage_modules(&self.cwd.join("build"), staging.path())?;
             }
-            None if self.dev.is_none() => {
-                self.run(
-                    Target::Worker,
-                    "worker-build",
-                    ["--profile", &self.profile, "--locked"],
-                )?;
-                stage_modules(&self.cwd.join("build"), staging.path())?;
+            None => {
+                let module = crate::build::build_program(false)?;
+                let (declared, text) = self.contract.as_ref().ok_or_else(|| {
+                    Error::invalid("a Website's Worker build needs its binding contract")
+                })?;
+                crate::build::check(&module, declared)?;
+                crate::build::single_file(&module, staging.path(), text)?;
             }
-            None => self.dev_modules(staging.path())?,
         }
-        if let Some(dev) = &self.dev {
-            dev.install(&self.cwd, staging.path())?;
-        }
+        let pins = &cache;
         let modules = pin_directory(staging, pins)?;
         // A rejected Worker must leave the last browser build alone.
         check(&modules)?;
@@ -300,10 +362,7 @@ impl WorkerBuild {
                 .as_ref()
                 .map(|dir| {
                     let path = self.cwd.join(dir);
-                    local::check_assets(&self.cwd, &cache, &path)?;
-                    if let Some(reloads) = &reloads {
-                        local::check_assets(&self.cwd, reloads, &path)?;
-                    }
+                    check_assets(&cache, &path)?;
                     Artifact::from_path(path)
                 })
                 .transpose()?,
@@ -326,9 +385,6 @@ impl WorkerBuild {
         let mut command = self.tool(program);
         if self.command.is_none() {
             configure(&mut command, &self.cwd, target)?;
-            if self.dev.is_some() {
-                command.env("CARGO_PROFILE_DEV_DEBUG", "0");
-            }
         }
         // Keep stdout reserved for the CLI's JSON result.
         let status = command

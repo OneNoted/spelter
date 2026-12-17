@@ -1,6 +1,7 @@
-//! Serve only configurations emitted by this session's local-only engine.
-//! No production provider, D1 session or application wrangler.toml is needed.
-use std::collections::BTreeSet;
+//! Local development: the stack's Workers in local Wrangler, with local
+//! stand-ins for what they are given. Serve only configurations this
+//! session's local-only engine wrote. No credentials, no production
+//! provider, no application wrangler.toml.
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -9,10 +10,14 @@ use spelter::{App, Dev, DevTarget, Error, LocalState, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::{Worker, Wrangler, local_dir};
+use crate::Cloudflare;
+use crate::local::root as local_dir;
+use crate::worker::Worker;
 
 mod watch;
 
+/// Where a development session keeps the modules its reloads build, so
+/// that none of them replaces the one a prepared configuration names.
 pub(crate) const RELOAD_DIR: &str = "SPELTER_WORKER_RELOAD_DIR";
 
 spelter::contribute!(spelter::Contribution {
@@ -26,32 +31,42 @@ fn state(root: &Path) -> LocalState {
     LocalState::new(root.join("dev/state"))
 }
 
-async fn serve(app: &App, dev: Dev) -> Result<()> {
+/// Deploy the stack against local stand-ins and return the Workers'
+/// configurations, the one Wrangler serves first.
+async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<String>> {
     let store = state(&local_dir());
-    let live = app.deploy_dev(&dev.stage, Wrangler, &store).await?;
-    let workers = live.resources_of::<Worker>()?;
-    let mut configs: Vec<String> = live.output("configs")?;
-    let expected: BTreeSet<_> = workers.values().map(|w| &w.config).collect();
-    if configs.is_empty()
-        || configs.len() != expected.len()
-        || configs.iter().collect::<BTreeSet<_>>() != expected
+    let live = crate::build::LOCAL
+        .scope(true, app.deploy_dev(stage, Cloudflare::local(), &store))
+        .await?;
+    let workers = live.resources_of::<Worker<()>>()?;
+    if workers.is_empty() {
+        return Err(Error::invalid("the stack declares no Worker to run"));
+    }
+    if let Some(id) = first
+        && !workers.contains_key(id)
     {
-        return Err(Error::invalid(
-            "dev needs the local Worker configs from this stack",
-        ));
+        return Err(Error::invalid(format!("the stack has no Worker {id:?}")));
     }
-    if let DevTarget::Stack {
-        function: Some(id), ..
-    }
-    | DevTarget::Prepare { function: Some(id) } = &dev.target
-    {
-        let worker = live.resource::<Worker>(id)?;
-        let position = configs
-            .iter()
-            .position(|file| file == &worker.config)
-            .unwrap();
-        configs.swap(0, position);
-    }
+    // Wrangler serves the first configuration on the port and reaches the
+    // others through their bindings: the one asked for, else a public one.
+    let mut ordered: Vec<_> = workers.into_iter().collect();
+    ordered.sort_by_key(|(id, attrs)| (Some(*id) != first, !attrs.public, id.to_string()));
+    ordered
+        .into_iter()
+        .map(|(id, attrs)| {
+            attrs.config.ok_or_else(|| {
+                Error::invalid(format!("the Worker {id} has no local configuration"))
+            })
+        })
+        .collect()
+}
+
+async fn serve(app: &App, dev: Dev) -> Result<()> {
+    let first = match &dev.target {
+        DevTarget::Stack { function, .. } | DevTarget::Prepare { function } => function.clone(),
+        DevTarget::Command { .. } => None,
+    };
+    let configs = prepare(app, &dev.stage, first.as_deref()).await?;
     let (program, args) = match dev.target {
         DevTarget::Prepare { .. } => {
             println!("{}", serde_json::to_string(&configs)?);

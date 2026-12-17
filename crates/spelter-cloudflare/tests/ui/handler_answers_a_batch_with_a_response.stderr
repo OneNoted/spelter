@@ -1,0 +1,35 @@
+error[E0277]: a handler of `Batch<Jobs>` cannot return `Result<Response, Box<(dyn StdError + 'static)>>`
+ --> tests/ui/handler_answers_a_batch_with_a_response.rs:5:54
+  |
+5 |     pub Consume: Worker<()> = Worker::new("Consume").handler(consume);
+  |                                                      ^^^^^^^ not an answer to this event
+  |
+  = help: the trait `Answer<Batch<Jobs>>` is not implemented for `Result<Response, Box<(dyn StdError + 'static)>>`
+  = note: an HTTP handler returns `worker::Result<Response>`, and a queue or scheduled handler returns `worker::Result<()>`
+help: the following other types implement trait `Answer<E>`
+ --> src/worker.rs
+  |
+  |   impl<T: Into<Response>, Err: Into<Error>> Answer<Request> for std::result::Result<T, Err> {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<T, Err>` implements `Answer<spelter_cloudflare::worker::Request>`
+  |
+ ::: src/cron.rs
+  |
+  |   impl<Err: Into<Error>> Answer<Tick> for std::result::Result<(), Err> {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<(), Err>` implements `Answer<Tick>`
+  |
+ ::: src/queues.rs
+  |
+  | / impl<Q, T, Err> Answer<Batch<Q>> for std::result::Result<(), Err>
+  | | where
+  | |     Q: Declare<Resource = Queue<T>> + Default + 'static,
+  | |     T: 'static,
+  | |     Err: Into<Error>,
+  | |_____________________^ `Result<(), Err>` implements `Answer<Batch<Q>>`
+note: required by a bound in `Draft::<B, F, Q, S>::handler`
+ --> src/worker.rs
+  |
+  |     pub fn handler<E, H, O>(self, handler: H) -> <Self as Fill<E::Slot>>::Then
+  |            ------- required by a bound in this associated function
+...
+  |         O: Answer<E> + 'static,
+  |            ^^^^^^^^^ required by this bound in `Draft::<B, F, Q, S>::handler`
