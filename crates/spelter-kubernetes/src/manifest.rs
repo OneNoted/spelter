@@ -7,6 +7,10 @@ use spelter::{Error, Resource, Result, bail};
 use crate::Kubernetes;
 
 pub(crate) const OWNER: &str = "spelter.run/owner";
+/// The stack and stage that wrote an object, as `stack/stage`. Kubernetes
+/// copies a Deployment's annotations onto its ReplicaSets, so what a
+/// replaced Deployment left running can be told apart from another stack's.
+pub(crate) const STACK: &str = "spelter.run/stack";
 /// A single, public object with a stable name. There is deliberately no
 /// constructor for Secret bodies. Use a secretKeyRef or a mounted volume.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,6 +110,7 @@ impl TryFrom<Value> for Manifest {
             }
         }
         if metadata["annotations"].get(OWNER).is_some()
+            || metadata["annotations"].get(STACK).is_some()
             || metadata["annotations"]
                 .get("kubectl.kubernetes.io/last-applied-configuration")
                 .is_some()

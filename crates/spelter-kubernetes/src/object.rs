@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep};
 
 use crate::{
     Kubernetes, Manifest, ObjectAttrs,
-    manifest::{OWNER, ObjectKind},
+    manifest::{OWNER, ObjectKind, STACK},
     rollout::{Restarts, deployment, rolling_deployment},
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
@@ -24,10 +24,36 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
 /// The versions of the Secrets that a long-running pod template reads.
 pub(crate) const SECRETS: &str = "spelter.run/secrets";
 
+/// Who writes an object: one instance of a resource, in one stack and stage.
+#[derive(Clone, Copy)]
+pub(crate) struct Owner<'a> {
+    pub instance: &'a str,
+    stack: &'a str,
+    stage: &'a str,
+}
+
+impl<'a> From<Identity<'a>> for Owner<'a> {
+    fn from(identity: Identity<'a>) -> Self {
+        Owner {
+            instance: identity.instance,
+            stack: identity.stack,
+            stage: identity.stage,
+        }
+    }
+}
+
+impl Owner<'_> {
+    /// The value of [`STACK`] on what this owner writes.
+    pub(crate) fn stack(&self) -> String {
+        format!("{}/{}", self.stack, self.stage)
+    }
+}
+
 impl Manifest {
-    fn desired(&self, owner: &str) -> Value {
+    fn desired(&self, owner: Owner<'_>) -> Value {
         let mut desired = self.0.clone();
-        desired["metadata"]["annotations"][OWNER] = json!(owner);
+        desired["metadata"]["annotations"][OWNER] = json!(owner.instance);
+        desired["metadata"]["annotations"][STACK] = json!(owner.stack());
         desired
     }
 }
@@ -213,10 +239,10 @@ async fn try_create(
 async fn refused(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
-    owner: &str,
+    owner: Owner<'_>,
     status: &Status,
 ) -> Result<Error> {
-    match try_create(api, owner, manifest.desired(owner)).await? {
+    match try_create(api, owner.instance, manifest.desired(owner)).await? {
         // Validation and admission run before the name is checked.
         Err(kube::Error::Api(new)) if new.code == 409 => {}
         Err(error) => return Ok(classify(error)),
@@ -453,12 +479,12 @@ fn attributes(
 async fn submit(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
-    owner: &str,
+    owner: Owner<'_>,
     current: Option<&DynamicObject>,
     dry_run: bool,
     secrets: Option<&str>,
 ) -> Result<std::result::Result<DynamicObject, Box<Status>>> {
-    let manager = format!("spelter-{owner}");
+    let manager = format!("spelter-{}", owner.instance);
     let mut desired = manifest.desired(owner);
     if let Some(secrets) = secrets {
         desired["spec"]["template"]["metadata"]["annotations"][SECRETS] = json!(secrets);
@@ -522,7 +548,11 @@ async fn submit(
 /// Validate a replacement while an earlier generation still holds the name.
 /// A server-generated name lets the API server and admission check the whole
 /// object as a create, and returns it for the admission check.
-async fn validate_fresh(api: &Api<DynamicObject>, manifest: &Manifest, owner: &str) -> Result<()> {
+async fn validate_fresh(
+    api: &Api<DynamicObject>,
+    manifest: &Manifest,
+    owner: Owner<'_>,
+) -> Result<()> {
     let mut desired = manifest.desired(owner);
     let metadata = desired["metadata"].as_object_mut().unwrap();
     metadata.remove("name");
@@ -530,7 +560,9 @@ async fn validate_fresh(api: &Api<DynamicObject>, manifest: &Manifest, owner: &s
         "generateName".into(),
         json!(format!("{}-", manifest.name())),
     );
-    let object = try_create(api, owner, desired).await?.map_err(classify)?;
+    let object = try_create(api, owner.instance, desired)
+        .await?
+        .map_err(classify)?;
     check_admission(manifest, &serde_json::to_value(&object)?)
 }
 
@@ -860,13 +892,13 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                     .is_some_and(|owner| owner != req.identity.instance)
             });
         if replacing {
-            validate_fresh(&api, manifest, req.identity.instance).await?;
+            validate_fresh(&api, manifest, req.identity.into()).await?;
         } else if !waiting_for_ns || self.namespace_exists(manifest.namespace().unwrap()).await? {
             let secrets = self.secret_versions(manifest).await?;
             let submitted = submit(
                 &api,
                 manifest,
-                req.identity.instance,
+                req.identity.into(),
                 current.as_ref(),
                 true,
                 secrets.as_deref(),
@@ -885,7 +917,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                     // cannot exist twice, so the old object goes first.
                     return Ok(Forecast::<R>::replace_delete_first().know(|out| &out.name, &name));
                 }
-                return Err(refused(&api, manifest, req.identity.instance, &status).await?);
+                return Err(refused(&api, manifest, req.identity.into(), &status).await?);
             }
         }
         Ok(req.forecast().know(|out| &out.name, &name))
@@ -918,7 +950,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let (restarts, left) = if deployment(manifest) {
             (
                 Some(self.restarts(manifest, current.as_ref()).await?),
-                Some(self.left_behind(manifest).await?),
+                Some(self.left_behind(manifest, req.identity.into()).await?),
             )
         } else {
             (None, None)
@@ -929,7 +961,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let secrets = self.secret_versions(manifest).await?;
         let secrets = secrets.as_deref();
         let write = async |dry_run| {
-            let owner = req.identity.instance;
+            let owner = req.identity.into();
             submit(&api, manifest, owner, current.as_ref(), dry_run, secrets)
                 .await?
                 .map_err(|status| in_place(manifest, &status, "Plan again"))
@@ -970,8 +1002,8 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             .await?;
         if rolling && left.is_some() {
             // Listed again: the new Deployment may have adopted some.
-            self.release(manifest, &self.left_behind(manifest).await?, false)
-                .await?;
+            let left = self.left_behind(manifest, req.identity.into()).await?;
+            self.release(manifest, &left, false).await?;
         }
         Ok(attrs)
     }
@@ -1008,8 +1040,8 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         }
         if deployment(manifest) && !handover {
             // Including what an earlier, failed replacement left serving.
-            self.release(manifest, &self.left_behind(manifest).await?, true)
-                .await?;
+            let left = self.left_behind(manifest, req.identity.into()).await?;
+            self.release(manifest, &left, true).await?;
         }
         Ok(())
     }
@@ -1090,7 +1122,12 @@ mod admission {
             let result = if write == "DELETE" {
                 delete_revision(&api, &seen, false).await
             } else {
-                submit(&api, &manifest, "mine", Some(&seen), false, None)
+                let owner = Owner {
+                    instance: "mine",
+                    stack: "blog",
+                    stage: "test",
+                };
+                submit(&api, &manifest, owner, Some(&seen), false, None)
                     .await
                     .map(|_| ())
             };

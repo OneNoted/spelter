@@ -9,7 +9,11 @@ use kube::{
 };
 use spelter::{Result, bail};
 
-use crate::{Kubernetes, Manifest, manifest::OWNER, object::classify};
+use crate::{
+    Kubernetes, Manifest,
+    manifest::{OWNER, STACK},
+    object::{Owner, classify},
+};
 
 pub(crate) fn deployment(manifest: &Manifest) -> bool {
     manifest.group_version().0 == "apps" && manifest.kind() == "Deployment"
@@ -44,12 +48,15 @@ impl Kubernetes {
     // so an autoscaled workload keeps its capacity through the change.
 
     /// The ReplicaSets that a deleted Deployment of this name left running:
-    /// no controller, the owner annotation that the Deployment controller
-    /// copied from Spelter's Deployment, and the name it gives them.
+    /// no controller, the owner and stack annotations that the Deployment
+    /// controller copied from this stack's Deployment, and the name it
+    /// gives them. Another stack's leftovers in the namespace are its own.
     pub(crate) async fn left_behind(
         &self,
         manifest: &Manifest,
+        owner: Owner<'_>,
     ) -> Result<(Api<ReplicaSet>, Vec<ReplicaSet>)> {
+        let stack = owner.stack();
         let namespace = manifest.namespace().unwrap_or("default");
         let api = Api::<ReplicaSet>::namespaced(self.session().await?.client.clone(), namespace);
         let name = manifest.name();
@@ -67,7 +74,7 @@ impl Kubernetes {
                     && meta
                         .annotations
                         .as_ref()
-                        .is_some_and(|a| a.contains_key(OWNER))
+                        .is_some_and(|a| a.contains_key(OWNER) && a.get(STACK) == Some(&stack))
                     && hash.is_some_and(|hash| {
                         let kept = name.len().min(252 - hash.len());
                         meta.name.as_deref() == Some(&format!("{}-{hash}", &name[..kept]))

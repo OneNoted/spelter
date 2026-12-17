@@ -230,6 +230,7 @@ fn raw_inputs_cannot_smuggle_secret_bodies_or_override_identity() {
         json!({"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"x","annotations":"invalid"}}),
         json!({"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"x","namespace":".."}}),
         json!({"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"x","annotations":{"spelter.run/owner":"other"}}}),
+        json!({"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"x","annotations":{"spelter.run/stack":"other/test"}}}),
     ] {
         assert!(Manifest::new(body).is_err());
     }

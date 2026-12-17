@@ -1790,11 +1790,24 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
     unlabelled_web(&ns, &state).deploy(&options).await?;
     wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
     let old = ready_endpoints(&ns);
+    stop_after_the_handover(&ns, &labelled_web(&ns, &state, |web| web)).await;
+    assert_eq!(ready_endpoints(&ns), old, "the old pods stopped serving");
+    let next = labelled_web(&ns, &state, |web| web);
+    next.deploy(&options).await?;
+    one_generation(&ns, &next, 2).await?;
+    next.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// Stop a deploy of `next` once it has deleted the web Deployment and left
+/// its ReplicaSets running without it, as if its process were killed.
+async fn stop_after_the_handover(ns: &str, next: &spelter::App) {
     // Hold the old Deployment after its deletion so the deploy can be
     // stopped exactly once its ReplicaSet is left without a controller.
     kubectl(&[
         "-n",
-        &ns,
+        ns,
         "patch",
         "deployment",
         "web",
@@ -1805,7 +1818,7 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
     let orphaned = || {
         let deleting = kubectl(&[
             "-n",
-            &ns,
+            ns,
             "get",
             "deployment",
             "web",
@@ -1814,7 +1827,7 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
         ]);
         let sets = kubectl(&[
             "-n",
-            &ns,
+            ns,
             "get",
             "replicasets",
             "-o",
@@ -1822,9 +1835,9 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
         ]);
         !deleting.is_empty() && sets.is_empty()
     };
-    let deploying = labelled_web(&ns, &state, |web| web);
+    let options = Options::stage("test");
     {
-        let deploy = deploying.deploy(&options);
+        let deploy = next.deploy(&options);
         tokio::pin!(deploy);
         let watch = async {
             while !orphaned() {
@@ -1835,12 +1848,10 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
             result = &mut deploy => panic!("the deploy finished while held: {result:?}"),
             () = watch => {}
         }
-        // Dropping the deploy here stops it, as if its process were killed.
-        // State keeps what it last wrote, and the memory lock is released.
     }
     kubectl(&[
         "-n",
-        &ns,
+        ns,
         "patch",
         "deployment",
         "web",
@@ -1849,9 +1860,55 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
         r#"[{"op":"remove","path":"/metadata/finalizers"}]"#,
     ]);
     wait_for("the old Deployment to go", || {
-        kubectl(&["-n", &ns, "get", "deployments", "-o", "name"]).is_empty()
+        kubectl(&["-n", ns, "get", "deployments", "-o", "name"]).is_empty()
     });
+}
+
+/// What one stack's replaced Deployment left running belongs to that
+/// stack. Another stack's Deployment of the same name, created and
+/// destroyed in the same namespace meanwhile, leaves it alone.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Result<()> {
+    let ns = format!("handover-foreign-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    unlabelled_web(&ns, &state).deploy(&options).await?;
+    wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
+    let old = ready_endpoints(&ns);
+    stop_after_the_handover(&ns, &labelled_web(&ns, &state, |web| web)).await;
     assert_eq!(ready_endpoints(&ns), old, "the old pods stopped serving");
+
+    // Another stack takes the free name with a Deployment of its own.
+    let name = ns.clone();
+    let other = Stack::new("other")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let labels = json!({"app":"other"});
+                Namespace::existing(&cx, name).apply(
+                    "web",
+                    json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},
+                        "spec":{"replicas":1,"selector":{"matchLabels":labels},
+                            "template":{"metadata":{"labels":labels},"spec":{"containers":[
+                                {"name":"web","image":ALPINE,"command":["sh","-c",IDLE]}]}}}}),
+                )?;
+                Ok(())
+            }
+        });
+    other.deploy(&options).await?;
+    assert_eq!(ready_endpoints(&ns), old, "another stack released them");
+    other.destroy(&options).await?;
+    assert_eq!(
+        ready_endpoints(&ns),
+        old,
+        "another stack's destroy released them"
+    );
+
+    // Their own stack releases them on its next deploy.
     let next = labelled_web(&ns, &state, |web| web);
     next.deploy(&options).await?;
     one_generation(&ns, &next, 2).await?;
