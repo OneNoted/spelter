@@ -44,6 +44,8 @@ use spelter_engine::{
 mod features;
 #[path = "simulation/mixed.rs"]
 mod mixed;
+#[path = "simulation/protocol.rs"]
+mod protocol;
 
 const PASSWORD: &str = "generated-secret-78425";
 
@@ -117,6 +119,7 @@ struct World {
     takeover: Option<Durable>,
     resume: Option<futures::future::Shared<futures::channel::oneshot::Receiver<()>>>,
     refused: bool,
+    capture: Option<protocol::Capture>,
     trace: Vec<&'static str>,
     durable: Durable,
     /// Durable effects performed so far in this run.
@@ -369,6 +372,12 @@ impl Provider for Sim {
                     .to_string(),
             };
             world.effect("apply")?;
+            let World {
+                capture, durable, ..
+            } = &mut *world;
+            if let Some(c) = capture {
+                c.call(durable, request.identity, desired.region, "apply");
+            }
             let saved = world.durable.rows.get(request.identity.id);
             if !saved.is_some_and(|r| {
                 matches!(r.status(), Status::Pending(_))
@@ -443,6 +452,17 @@ impl Provider for Sim {
                 return Err(Error::not_ready("the pretend cloud is busy"));
             }
             world.effect("delete")?;
+            let World {
+                capture, durable, ..
+            } = &mut *world;
+            if let Some(c) = capture {
+                c.call(
+                    durable,
+                    request.identity,
+                    number(request.props.get("region")).unwrap(),
+                    "delete",
+                );
+            }
             let Some(key) = self.find(
                 &world,
                 &request.identity,
@@ -507,6 +527,7 @@ impl Drop for StageLock {
         let mut world = self.sim.world();
         if world.owner.as_ref() == Some(&self.token) {
             world.owner = None;
+            world.capture = None;
         }
     }
 }
@@ -528,6 +549,7 @@ impl StateStore for Sim {
             }
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let token = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
+            world.capture = protocol::begin(self.shape.naming);
             world.owner = Some(token.clone());
             Ok(Box::new(StageLock {
                 sim: self.clone(),
@@ -586,6 +608,12 @@ impl spelter_core::StateWriter for StageLock {
         Box::pin(async move {
             let mut world = self.write().await?;
             spelter_core::StateArchive::check_rows(rows)?;
+            let World {
+                capture, durable, ..
+            } = &mut *world;
+            if let Some(c) = capture {
+                c.batch(durable, rows);
+            }
             world.durable.rows.clone_from(rows);
             Ok(())
         })
@@ -594,6 +622,12 @@ impl spelter_core::StateWriter for StageLock {
     fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut world = self.write().await?;
+            let World {
+                capture, durable, ..
+            } = &mut *world;
+            if let Some(c) = capture {
+                c.save(durable, row.id(), Some(row));
+            }
             world.durable.rows.insert(row.id().to_owned(), row.clone());
             Ok(())
         })
@@ -602,6 +636,12 @@ impl spelter_core::StateWriter for StageLock {
     fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut world = self.write().await?;
+            let World {
+                capture, durable, ..
+            } = &mut *world;
+            if let Some(c) = capture {
+                c.save(durable, id, None);
+            }
             world.durable.rows.remove(id);
             Ok(())
         })

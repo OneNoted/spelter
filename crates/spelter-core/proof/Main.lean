@@ -1,9 +1,12 @@
-import Lifecycle
+import Protocol
 set_option warningAsError true
 open Lean Spelter
 
 def answer (line : String) : Except String Json := do
   let j ← Json.parse line
+  if let .ok trace := j.getObjVal? "trace" then
+    let (w, es) ← fromJson? (α := World × List Event) trace
+    return toJson (accepted w es)
   let (r, t) ← fromJson? (α := Option Row × Transition) j
   return toJson (step r t)
 

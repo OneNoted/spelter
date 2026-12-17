@@ -1,4 +1,6 @@
 import Recovery
+set_option warningAsError true
+
 #print axioms Spelter.wellFormed
 #print axioms Spelter.noOrphan
 #print axioms Spelter.releaseOnly

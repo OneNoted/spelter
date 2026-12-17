@@ -87,11 +87,14 @@ def packages():
     run("scripts/aws-local", "--", "scripts/verify-aws", "--emulator")
 
 
-def check_lean(crate, module, expected):
+def check_lean(crate, module, expected, *, native=()):
     root = ROOT / "crates" / crate / "proof"
     with tempfile.TemporaryDirectory(prefix="spelter-lean-") as directory:
         env = dict(os.environ, LEAN_PATH=directory, ELAN_TOOLCHAIN=(root / "lean-toolchain").read_text().strip())
-        run("lean", "-R", root, "-o", Path(directory) / f"{module}.olean", root / f"{module}.lean", env=env)
+        build = Path(directory)
+        for name in (*native, module):
+            code = ["-c", build / f"{name}.c"] if name in native else []
+            run("lean", "-R", root, "-o", build / f"{name}.olean", *code, root / f"{name}.lean", env=env)
         checks = subprocess.run(["lean", root / "Checks.lean"], check=False, env=env, text=True, stdout=subprocess.PIPE)
         print(checks.stdout, end="", flush=True)
         checks.check_returncode()
@@ -102,9 +105,37 @@ def check_lean(crate, module, expected):
         for name, axioms in reports:
             if set(axioms.split(", ")) - {"propext", "Quot.sound"}:
                 raise SystemExit(f"Unexpected axiom in {name}")
+        if native:
+            run("lean", "-R", root, "-c", build / "Main.c", root / "Main.lean", env=env)
+            prefix = subprocess.check_output(["lean", "--print-prefix"], env=env, text=True).strip()
+            run(Path(prefix) / "bin/leanc", "-O2", *(build / f"{name}.c" for name in (*native, "Main")),
+                "-o", build / "replay", env=env)
+            conformance(build)
+
+
+def conformance(build):
+    # Integration tests link the normal library. Enable capture only for
+    # these invocations, with a separate destination per test binary.
+    env = dict(os.environ, SPELTER_PROOF=str(build), SPELTER_EVENTS=str(build / "events"))
+    env.pop("SIM_SEED", None)
+    env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " --cfg spelter_proof --check-cfg=cfg(spelter_proof)"
+    run("rustfmt", "--edition", "2024", "--check", ROOT / "crates/spelter-core/proof/capture.rs")
+    for name, crate, args in [
+        ("core", "spelter-core", ["--lib", "state::tests"]),
+        ("lifecycle", "spelter-engine", ["--test", "lifecycle"]),
+        ("simulation", "spelter-engine", ["--test", "simulation", "--", "--nocapture"]),
+        ("enumerated", "spelter-core", ["--test", "conformance", "--", "--ignored", "--nocapture"]),
+    ]:
+        run("cargo", "test", "--locked", "-p", crate, *args,
+            env=dict(env, SPELTER_TRIPLES=str(build / name)))
 
 
 def proof():
+    check_lean("spelter-core", "Recovery", {
+        "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
+        "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "availability",
+        "editedRetries", "initialSound",
+    }, native=("Lifecycle", "Protocol"))
     check_lean("spelter-engine", "Approval", {
         "exactAuthorization", "authorized", "composition", "noPermissionExpansion", "exactCompletion",
         "noReplay", "resumedAuthorization",

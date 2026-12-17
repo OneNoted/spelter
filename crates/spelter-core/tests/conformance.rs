@@ -204,15 +204,25 @@ fn replay(exe: &Path, lines: &[String]) {
             }
             input.flush().unwrap();
         });
+        // Drain stdout before reporting the first disagreement. Otherwise
+        // a writer blocked on a full pipe could keep the scope alive.
+        let mut mismatch = None;
         for line in lines {
             let (request, expected) = line.split_once('\t').unwrap();
             let response = output.next().unwrap().unwrap();
-            if response != expected {
+            if response != expected && mismatch.is_none() {
                 let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap();
-                assert_eq!(parse(&response), parse(expected), "request {request}");
+                if parse(&response) != parse(expected) {
+                    mismatch = Some(format!(
+                        "request {request}\nRust {expected}\nLean {response}"
+                    ));
+                }
             }
         }
         assert!(output.next().is_none());
+        if let Some(error) = mismatch {
+            panic!("{error}");
+        }
     });
     assert!(child.wait().unwrap().success());
 }
@@ -236,6 +246,9 @@ fn agrees_with_lean() {
     let recorded: Vec<_> = cases.into_iter().collect();
     replay(&exe, &recorded);
     println!("{} distinct recorded triples", recorded.len());
+    let events = read("events");
+    replay(&exe, &events);
+    println!("{} per-resource traces", events.len());
     let n = enumerate();
     let rows = read("enumerated");
     assert_eq!(n, rows.len());
