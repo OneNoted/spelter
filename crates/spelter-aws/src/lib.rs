@@ -6,8 +6,8 @@
 //! Resources:
 //!
 //! - [`s3::Bucket`]
-//! - [`sqs::Queue`], which carries one message type, and
-//!   [`sqs::Subscription`]
+//! - `sqs::Queue`, which carries one message type, and
+//!   `sqs::Subscription`, with the `sqs` feature
 //! - [`lambda::Function`], a Lambda function whose code is your Rust
 //!   program. The event its handler takes chooses what starts it
 //!
@@ -15,8 +15,8 @@
 //!
 //! - [`s3::GetObject`], [`s3::PutObject`], [`s3::DeleteObject`],
 //!   [`s3::ListObjects`]
-//! - [`sqs::Send`]. A handler that takes an [`sqs::Batch`] consumes its
-//!   queue
+//! - `sqs::Send`, with the `sqs` feature. A handler that takes an
+//!   `sqs::Batch` consumes its queue
 //! - `lambda::Invoke`, with the `invoke` feature, which calls a declared
 //!   function with its own event and reply types
 //! - [`lambda::SecretValue`], a secret read at cold start from a pinned
@@ -59,10 +59,14 @@ pub mod lambda;
 #[cfg(not(spelter_function))]
 mod ownership;
 pub mod s3;
+#[cfg(feature = "sqs")]
 pub mod sqs;
 
 pub use aws::Aws;
 #[cfg(not(spelter_function))]
 pub use aws::DeploymentClient;
 
+#[cfg(feature = "sqs")]
 spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, sqs::Queue<()>, sqs::Subscription);
+#[cfg(not(feature = "sqs"))]
+spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>);

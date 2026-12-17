@@ -73,6 +73,7 @@ pub use function::{
 pub use lambda_http::{self, Body, Request, RequestExt, Response};
 pub use lambda_runtime::{self, Context};
 pub use trigger::{Answer, Trigger, context};
+#[cfg(feature = "sqs")]
 pub(crate) use trigger::{Respond, serve_events};
 
 /// The error type handlers return: any boxed error. spelter errors and AWS

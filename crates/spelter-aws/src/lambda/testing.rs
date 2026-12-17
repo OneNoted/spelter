@@ -30,6 +30,7 @@
 //! [runtime API]: https://docs.aws.amazon.com/lambda/latest/dg/runtimes-api.html
 
 mod http;
+#[cfg(feature = "sqs")]
 mod queue;
 mod session;
 pub(crate) use session::serve_stack;

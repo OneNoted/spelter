@@ -12,7 +12,7 @@ bin = "jobs"
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 spelter.workspace = true
-spelter-aws = { workspace = true, features = ["invoke"] }
+spelter-aws = { workspace = true, features = ["invoke", "sqs"] }
 
 [dev-dependencies]
 aws-config = "1.14.0"

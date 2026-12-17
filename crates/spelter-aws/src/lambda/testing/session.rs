@@ -1,6 +1,7 @@
 //! One local Lambda runtime per deployed function, sharing a private Invoke endpoint.
 use std::{collections::BTreeMap, env, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 
+#[cfg(feature = "sqs")]
 use crate::sqs::{Queue, QueueAttrs, Subscription, SubscriptionAttrs};
 use axum::{
     Router,
@@ -179,7 +180,9 @@ struct Launch {
     stack: String,
     stage: String,
     functions: BTreeMap<String, FunctionAttrs>,
+    #[cfg(feature = "sqs")]
     queues: Vec<QueueAttrs>,
+    #[cfg(feature = "sqs")]
     subscriptions: BTreeMap<String, SubscriptionAttrs>,
 }
 
@@ -194,10 +197,12 @@ impl Launch {
                 .into_iter()
                 .map(|(id, f)| (id.to_owned(), f))
                 .collect(),
+            #[cfg(feature = "sqs")]
             queues: deployment
                 .resources_of::<Queue<()>>()?
                 .into_values()
                 .collect(),
+            #[cfg(feature = "sqs")]
             subscriptions: deployment
                 .resources_of::<Subscription>()?
                 .into_iter()
@@ -300,9 +305,12 @@ impl Handlers {
                 result = stopped(&mut tasks) => { result?; return Err("a dev service stopped during startup".into()); },
             }
         }
-        let sqs = aws_sdk_sqs::Client::new(&config);
-        for source in super::queue::sources(launch.queues, launch.subscriptions, &pool)? {
-            tasks.spawn(source.run(sqs.clone()));
+        #[cfg(feature = "sqs")]
+        {
+            let sqs = aws_sdk_sqs::Client::new(&config);
+            for source in super::queue::sources(launch.queues, launch.subscriptions, &pool)? {
+                tasks.spawn(source.run(sqs.clone()));
+            }
         }
         Ok(Self {
             functions,

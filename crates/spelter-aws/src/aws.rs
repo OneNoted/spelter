@@ -37,7 +37,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct Aws {
     inner: Arc<Inner>,
-    #[cfg(not(spelter_function))]
+    #[cfg(all(not(spelter_function), feature = "sqs"))]
     pub(crate) local_delivery: bool,
     #[cfg(not(spelter_function))]
     profile: Option<(String, aws_config::Region)>,
@@ -84,6 +84,7 @@ impl Aws {
     #[cfg(not(spelter_function))]
     pub(crate) fn for_dev(config: SdkConfig) -> Self {
         Self {
+            #[cfg(feature = "sqs")]
             local_delivery: true,
             ..Self::from_config(config)
         }
@@ -91,7 +92,7 @@ impl Aws {
 
     fn new(config: Option<SdkConfig>) -> Self {
         Aws {
-            #[cfg(not(spelter_function))]
+            #[cfg(all(not(spelter_function), feature = "sqs"))]
             local_delivery: false,
             #[cfg(not(spelter_function))]
             profile: None,

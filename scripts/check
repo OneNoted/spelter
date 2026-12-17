@@ -54,6 +54,8 @@ def core():
             raise SystemExit(f"{package} includes deploy dependencies {sorted(unexpected)}")
         if ("aws-sdk-lambda" in crates) != (package == "jobs"):
             raise SystemExit(f"{package} has the wrong Lambda client dependencies")
+        if ("aws-sdk-sqs" in crates) != (package == "jobs"):
+            raise SystemExit(f"{package} has the wrong SQS client dependencies")
 
 
 def postgres():
