@@ -1,25 +1,34 @@
-//! Synchronous JSON calls to the bound Lambda function.
+//! Calling a declared function with its own event and reply types.
 use std::marker::PhantomData;
 
 use aws_sdk_lambda::{Client, primitives::Blob};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use spelter::{Error, Grant, prelude::*};
 
-use super::{Env, Function, FunctionAttrs};
+use super::{Env, Function, Trigger};
 use crate::iam::Statement;
 
-/// Grants `lambda:InvokeFunction` on the single function declared by `F`.
-/// Enable the `invoke` feature on `spelter-aws` in the calling application.
-pub struct InvokeFunction<F> {
+/// The capability to invoke the function `F` and wait for its reply:
+/// `lambda:InvokeFunction` on that function.
+///
+/// The types come from the declaration. For a function declared as
+/// `lambda::Function<Publisher, Job, String>`, [`invoke`](Invoke::invoke)
+/// takes a `&Job` and returns a `String`. Enable the `invoke` feature on
+/// `spelter-aws` in the calling application.
+pub struct Invoke<F> {
     client: Client,
     arn: String,
-    marker: PhantomData<fn() -> F>,
+    function: PhantomData<fn() -> F>,
 }
 
-impl<F> Bindings<Function> for InvokeFunction<F>
+/// Only a function invoked with JSON can be called: its event serializes,
+/// and its reply deserializes.
+impl<F, B, E, R> Bindings<Function> for Invoke<F>
 where
-    F: Declare + Default + 'static,
-    F::Resource: Resource<Attrs = FunctionAttrs>,
+    F: Declare<Resource = Function<B, E, R>> + Default + 'static,
+    B: Bindings<Function> + Send + Sync,
+    E: Trigger<R> + Serialize,
+    R: DeserializeOwned + 'static,
 {
     type Wiring = String;
 
@@ -34,66 +43,43 @@ where
         Ok(Self {
             client: Client::new(env.config()),
             arn,
-            marker: PhantomData,
+            function: PhantomData,
         })
     }
 }
 
 #[cfg(not(spelter_function))]
-impl<F> crate::DeploymentClient for InvokeFunction<F>
+impl<F, B, E, R> crate::DeploymentClient for Invoke<F>
 where
-    F: Declare + Default + 'static,
-    F::Resource: Resource<Attrs = FunctionAttrs>,
+    F: Declare<Resource = Function<B, E, R>> + Default + 'static,
+    B: Bindings<Function> + Send + Sync,
+    E: Trigger<R> + Serialize,
+    R: DeserializeOwned + 'static,
 {
-    type Target = F::Resource;
-    fn wiring(attrs: FunctionAttrs) -> String {
+    type Target = Function<B, E, R>;
+    fn wiring(attrs: super::FunctionAttrs) -> String {
         attrs.arn
     }
 }
 
-/// A JSON method whose declaration fixes the request and response types.
-pub trait Rpc: Declare {
-    type Request: Serialize + DeserializeOwned + Send + 'static;
-    type Response: Serialize + DeserializeOwned + 'static;
+/// What Lambda sends back when the function failed.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Failure {
+    error_type: Option<String>,
+    error_message: Option<String>,
 }
 
-impl<F: Rpc> EventSink<F::Request> for InvokeFunction<F> {
-    type Receipt = F::Response;
-    async fn emit(&self, event: F::Request) -> Result<Self::Receipt> {
-        self.call(event).await
-    }
-}
-
-impl<F: Rpc> InvokeFunction<F> {
-    /// Call the declared method. The callee and caller share one signature.
-    pub async fn call(&self, request: F::Request) -> Result<F::Response> {
-        self.invoke(request).await
-    }
-}
-
-/// Declare a Lambda function and check its event handler against the RPC signature.
-#[macro_export]
-macro_rules! rpc {
-    ($(#[$meta:meta])* $vis:vis $name:ident : $bindings:ty = $handler:ident($input:ty) -> $output:ty $(;)?) => {
-        ::spelter::declare! {
-            $(#[$meta])*
-            $vis $name: $crate::lambda::Function<$bindings> =
-                $crate::lambda::Function::new(stringify!($name))
-                    .events::<$bindings, $input, _, $output, _>($handler);
-        }
-
-        impl $crate::lambda::Rpc for $name {
-            type Request = $input;
-            type Response = $output;
-        }
-    };
-}
-
-impl<F> InvokeFunction<F> {
-    /// Wait for a JSON response. A function error fails the call even when
-    /// the Lambda service accepted the request.
-    pub async fn invoke<T: DeserializeOwned>(&self, request: impl Serialize) -> Result<T> {
-        let payload = Blob::new(serde_json::to_vec(&request)?);
+impl<F, B, E, R> Invoke<F>
+where
+    F: Declare<Resource = Function<B, E, R>>,
+    E: Serialize,
+    R: DeserializeOwned,
+{
+    /// Invoke the function with `event` and wait for its reply. A function
+    /// error fails the call with the message the function gave.
+    pub async fn invoke(&self, event: &E) -> Result<R> {
+        let payload = Blob::new(serde_json::to_vec(event)?);
         let response = self
             .client
             .invoke()
@@ -102,15 +88,22 @@ impl<F> InvokeFunction<F> {
             .send()
             .await
             .map_err(|error| crate::aws::describe(&error))?;
+        let body = response.payload().map(Blob::as_ref).unwrap_or_default();
         if let Some(kind) = response.function_error() {
+            let failure = serde_json::from_slice::<Failure>(body).ok();
+            let (error_type, message) = failure
+                .map(|f| (f.error_type, f.error_message))
+                .unwrap_or_default();
             return Err(Error::msg(format!(
-                "{} returned a function error ({kind})",
-                self.arn
+                "{} failed ({kind}{}): {}",
+                self.arn,
+                error_type.map(|t| format!(", {t}")).unwrap_or_default(),
+                message.as_deref().unwrap_or("Lambda gave no message"),
             )));
         }
-        let body = response
-            .payload()
-            .ok_or_else(|| Error::msg("Lambda omitted the invocation response"))?;
-        serde_json::from_slice(body.as_ref()).context("reading the Lambda response")
+        if response.payload().is_none() {
+            return Err(Error::msg("Lambda omitted the invocation response"));
+        }
+        serde_json::from_slice(body).context("reading the Lambda response")
     }
 }

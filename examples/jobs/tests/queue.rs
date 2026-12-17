@@ -1,15 +1,67 @@
-use spelter::{EventSink, MemoryState, Options, Stack, serde_json::json};
+use spelter::{MemoryState, Options, Stack, serde_json::json};
 use spelter_aws::lambda::testing::{LocalLambda, with_local_bootstrap};
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Stands in for S3 on a local port: answers every request with 200 and
+/// records each request line.
+fn local_s3() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut received = Vec::new();
+            let mut chunk = [0; 4096];
+            let complete = |received: &[u8]| {
+                let text = String::from_utf8_lossy(received);
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    return false;
+                };
+                let length = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+                match length {
+                    Some(length) => body.len() >= length,
+                    None => {
+                        !head.to_ascii_lowercase().contains("chunked") || body.ends_with("\r\n\r\n")
+                    }
+                }
+            };
+            while !complete(&received) {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => received.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let line = String::from_utf8_lossy(&received);
+            seen.lock()
+                .unwrap()
+                .push(line.lines().next().unwrap_or_default().to_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    (address, requests)
+}
 
 #[tokio::test]
 async fn lambda_returns_only_failed_ids_and_accepts_a_retry() {
+    let (s3, requests) = local_s3();
     let local = LocalLambda::start().await.unwrap();
     let mut handler = tokio::process::Command::new(env!("CARGO_BIN_EXE_jobs"))
         .envs(local.env("Consume", "test"))
-        .envs(local.wiring(&json!({"":"arn:local:queue"})))
+        .envs(local.wiring(&json!({"archive": "archive", "@event": "arn:local:queue"})))
         .env("AWS_EC2_METADATA_DISABLED", "true")
         .env("AWS_REGION", "us-east-1")
+        .env("AWS_ACCESS_KEY_ID", "local")
+        .env("AWS_SECRET_ACCESS_KEY", "local")
+        .env("AWS_ENDPOINT_URL_S3", &s3)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -38,6 +90,14 @@ async fn lambda_returns_only_failed_ids_and_accepts_a_retry() {
         .await
         .unwrap();
     handler.kill().await.unwrap();
+    // Each job the consumer processed went to the archive under its ID.
+    let archived: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|line| line.split(['?', ' ']).nth(1).unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(archived, ["/archive/one", "/archive/three", "/archive/two"]);
 }
 
 #[tokio::test]
@@ -57,7 +117,10 @@ async fn queue_lifecycle() {
     let deployment = app.deploy(&options).await.unwrap();
     let arn: String = deployment.output("arn").unwrap();
     let url: String = deployment.output("url").unwrap();
-    let listed = app.list::<spelter_aws::sqs::Queue>(&options).await.unwrap();
+    let listed = app
+        .list::<spelter_aws::sqs::Queue<jobs::Job>>(&options)
+        .await
+        .unwrap();
     assert!(listed.iter().any(|q| q.arn == arn && q.url == url));
     let mappings = lambda
         .list_event_source_mappings()
@@ -68,7 +131,7 @@ async fn queue_lifecycle() {
     let mapping = &mappings.event_source_mappings()[0];
     assert_eq!(
         mapping.uuid(),
-        deployment.resources["Delivery"]["uuid"].as_str()
+        deployment.resources["ConsumeSubscription"]["uuid"].as_str()
     );
     assert_eq!(
         mapping.function_response_types()[0].as_str(),
@@ -145,7 +208,10 @@ async fn queue_lifecycle() {
         .unwrap();
     let drift = app.drift(&options).await.unwrap();
     assert_eq!(drift.resources["Jobs"], spelter::Drift::Changed);
-    assert_eq!(drift.resources["Delivery"], spelter::Drift::Changed);
+    assert_eq!(
+        drift.resources["ConsumeSubscription"],
+        spelter::Drift::Changed
+    );
     app.repair(&options).await.unwrap();
     assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
     let role: String = deployment.output("role").unwrap();
@@ -162,7 +228,7 @@ async fn queue_lifecycle() {
     let local = LocalLambda::start().await.unwrap();
     let mut publisher = tokio::process::Command::new(env!("CARGO_BIN_EXE_jobs"))
         .envs(local.env("Publish", "test"))
-        .envs(local.wiring(&json!({"":url})))
+        .envs(local.wiring(&json!({"jobs":url})))
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -228,11 +294,11 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
     assert_ne!(ids[0], ids[1]);
     let aws = spelter_aws::Aws::from_config(config);
     let sender = aws
-        .client::<spelter_aws::sqs::SendMessage<jobs::Jobs>>(&local.deployment, "Jobs")
+        .client::<spelter_aws::sqs::Send<jobs::Jobs>>(&local.deployment, "Jobs")
         .await
         .unwrap();
     let direct = sender
-        .emit(jobs::Job {
+        .send(&jobs::Job {
             body: "from deploy".into(),
         })
         .await
@@ -294,7 +360,10 @@ mod conformance {
     use aws_sdk_sqs::{Client, types::QueueAttributeName::VisibilityTimeout};
     use spelter::Result;
     use spelter::testing::{ProviderFixture, Revision, check_approvals, check_provider};
-    use spelter_aws::{Aws, sqs::Queue};
+    use spelter_aws::Aws;
+
+    /// The provider suite's queue carries plain text.
+    type Queue = spelter_aws::sqs::Queue<String>;
 
     #[derive(Clone)]
     struct Queues {

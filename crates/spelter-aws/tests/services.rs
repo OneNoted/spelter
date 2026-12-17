@@ -72,8 +72,9 @@ async fn serve<S: NoteStore>(
 
 #[test]
 fn one_handler_serves_any_implementation_of_the_contract() {
-    let _: lambda::Function<Api<NotesInS3>> = lambda::Function::new("Api").http(serve);
-    let _: lambda::Function<Api<NotesWithArchive>> = lambda::Function::new("Api").http(serve);
+    let _: lambda::Function<Api<NotesInS3>, Request> = lambda::Function::new("Api").handler(serve);
+    let _: lambda::Function<Api<NotesWithArchive>, Request> =
+        lambda::Function::new("Api").handler(serve);
 }
 
 /// Notes held in memory. It needs no cloud, so it is not a binding.

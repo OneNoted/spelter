@@ -22,5 +22,5 @@ async fn serve(api: &Api, _request: lambda::Request) -> Result<String, lambda::E
 }
 
 fn main() {
-    let _ = lambda::Function::new("Api").http(serve);
+    let _ = lambda::Function::new("Api").handler(serve);
 }

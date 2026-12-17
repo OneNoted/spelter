@@ -96,25 +96,57 @@ curl -i --data 'first' http://127.0.0.1:8787/
 
 `Submit` calls `Publish`, which sends the message to SQS. The HTTP response
 is `202` with the message ID. Look for that ID in the `[Consume]` log.
-Only `Publish` gets the send grant. To call another Lambda from your own
-handler, enable the `invoke` feature on `spelter-aws` and bind
-[`InvokeFunction<F>`](../crates/spelter-aws/src/lambda/invoke.rs) to its declaration.
+Only `Publish` gets the send grant, and only `Consume` may poll the queue.
 
-[Jobs](../examples/jobs/src/lib.rs) gives callers and the handler a shared
-request and response type.
+Every function is attached the same way: `.handler(f)`, where `f` is an
+`async fn` that takes the function's bindings and the event. The event's
+type chooses what starts the function.
 
 ```rust
-lambda::rpc! {
-    pub Publish: sqs::SendMessage<Jobs> = publish(Job) -> String;
+spelter::declare! {
+    pub Jobs: sqs::Queue<Job> = sqs::Queue::new("Jobs").visibility_timeout(180u32);
+    pub Publish: lambda::Function<Publisher, Job, String> = lambda::Function::new("Publish").handler(publish);
+    pub Consume: lambda::Function<Worker, sqs::Batch<Jobs>> = lambda::Function::new("Consume").handler(consume);
+}
+
+#[derive(Bindings)] pub struct Publisher { jobs: sqs::Send<Jobs> }
+#[derive(Bindings)] pub struct Submitter { publish: lambda::Invoke<Publish> }
+#[derive(Bindings)] pub struct Worker { archive: s3::PutObject<Archive> }
+
+async fn publish(deps: &Publisher, job: Job) -> Result<String, lambda::Error> {
+    Ok(deps.jobs.send(&job).await?)
+}
+
+pub async fn stack(cx: Scope) -> Result<Outputs> {
+    cx.add(Jobs);
+    cx.add(Publish);
+    cx.add(lambda::Function::new("Submit").handler(submit).url(true));
+    cx.add(Consume);
+    // ...
 }
 ```
 
-A client bound to `Publish` can call `publisher.call(job).await?` and get a
-`String` back. The HTTP handler accepts any `EventSink<Job, Receipt = String>`.
-Choose `InvokeFunction<Publish>` to go through the publisher, or
-`SendMessage<Jobs>` to send directly. The [two plans](../examples/jobs/tests/calls.rs)
-give the handler different permissions. `QueueEventSource::pipe` forwards
-JSON records to a sink and retries only failed deliveries or invalid bodies.
+- A handler that takes a `lambda::Request` serves HTTP. Only such a
+  function has `.url(true)`.
+- A handler that takes `sqs::Batch<Jobs>` consumes `Jobs`. Adding it lets
+  its role poll and delete from `Jobs` and declares its event source
+  mapping, `ConsumeSubscription`, beside it. A batch yields `Job`s; a body
+  that is not a `Job` is retried on its own.
+- A handler that takes anything else that deserializes is invoked with it.
+  Its declared type names the reply: `lambda::Function<Publisher, Job,
+  String>`. A caller holds `lambda::Invoke<Publish>`, whose `invoke` takes a
+  `&Job` and returns a `String`; anything else does not compile. Enable the
+  `invoke` feature on `spelter-aws` for it.
+
+A queue carries its message type, so `sqs::Send<Jobs>::send` takes a
+`&Job`. The consumer's bindings can hold anything; here it archives each
+job to a bucket that nothing adds, so it lives at the root of the stack.
+Inside a handler, `lambda::context()` gives the request ID and deadline.
+
+The HTTP handler hands each job to an `Outbox`, a trait the example
+defines for both `lambda::Invoke<Publish>` and `sqs::Send<Jobs>`. The
+[two plans](../examples/jobs/tests/calls.rs) give the handler different
+permissions.
 
 `dev` starts every function and gives each public function URL a local
 listener. Naming a function also exposes that handler locally on the

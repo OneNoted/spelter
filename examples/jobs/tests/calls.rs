@@ -1,4 +1,6 @@
+use spelter::serde_json::{self, json};
 use spelter::{Options, Stack};
+use spelter_aws::{lambda, sqs};
 
 #[tokio::test]
 async fn the_http_entry_can_only_invoke_the_publisher() {
@@ -11,26 +13,36 @@ async fn the_http_entry_can_only_invoke_the_publisher() {
         submit.upstream().into_iter().collect::<Vec<_>>(),
         ["Publish"]
     );
-    let grant = &submit.inputs.given[""];
+    assert_eq!(submit.inputs.given.len(), 1);
+    let grant = &submit.inputs.given["publish"];
     assert_eq!(grant.capability, "AWS.Lambda.InvokeFunction");
     assert_eq!(grant.on, ["Publish"]);
-    let serialized = spelter::serde_json::to_value(&grant.allow).unwrap();
-    assert_eq!(
-        serialized[0]["actions"],
-        spelter::serde_json::json!(["lambda:InvokeFunction"])
-    );
+    let serialized = serde_json::to_value(&grant.allow).unwrap();
+    assert_eq!(serialized[0]["actions"], json!(["lambda:InvokeFunction"]));
     assert_eq!(
         serialized[0]["resources"],
-        spelter::serde_json::json!([{"$ref":["Publish","arn"]}])
+        json!([{"$ref":["Publish","arn"]}])
     );
 }
 
+/// The same request handling, handed the queue instead of the publisher,
+/// needs only the queue's grant.
 #[tokio::test]
 async fn the_same_handler_can_send_directly_with_only_the_queue_grant() {
-    use spelter_aws::{lambda::Function, sqs::SendMessage};
+    #[derive(spelter::Bindings)]
+    struct Direct {
+        jobs: sqs::Send<jobs::Jobs>,
+    }
+
+    async fn submit(
+        direct: &Direct,
+        request: lambda::Request,
+    ) -> Result<lambda::Response<String>, lambda::Error> {
+        jobs::accept(&direct.jobs, request).await
+    }
 
     let app = Stack::new("direct").program(|cx| async move {
-        cx.add(Function::new("Submit").http(jobs::submit::<SendMessage<jobs::Jobs>>));
+        cx.add(lambda::Function::new("Submit").handler(submit).url(true));
         Ok(spelter::outputs! {})
     });
     let doc = app.document(&Options::stage("test")).await.unwrap();
@@ -38,39 +50,85 @@ async fn the_same_handler_can_send_directly_with_only_the_queue_grant() {
     assert!(doc.resource("Jobs").is_some());
     let submit = doc.resource("Submit").unwrap();
     assert_eq!(submit.upstream().into_iter().collect::<Vec<_>>(), ["Jobs"]);
-    let grant = &submit.inputs.given[""];
+    let grant = &submit.inputs.given["jobs"];
     assert_eq!(grant.on, ["Jobs"]);
     assert_eq!(
-        spelter::serde_json::to_value(&grant.allow).unwrap()[0]["actions"],
-        spelter::serde_json::json!(["sqs:SendMessage"])
+        serde_json::to_value(&grant.allow).unwrap()[0]["actions"],
+        json!(["sqs:SendMessage"])
     );
 }
 
+/// A consumer's bindings and what its queue needs are granted apart, and
+/// its event source mapping is declared with it.
 #[tokio::test]
-async fn a_pipe_binds_the_input_queue_and_the_output_separately() {
-    use spelter_aws::{lambda::Function, sqs};
+async fn a_consumer_is_granted_its_queue_beside_its_bindings_and_declares_its_mapping() {
+    let app = Stack::new("jobs").program(jobs::stack);
+    let doc = app.document(&Options::stage("test")).await.unwrap();
+    let consume = doc.resource("Consume").unwrap();
+    let grants = &consume.inputs.given;
+    assert_eq!(grants.len(), 2);
+    assert_eq!(grants["@event"].capability, "AWS.SQS.QueueEventSource");
+    assert_eq!(grants["@event"].on, ["Jobs"]);
+    assert_eq!(
+        serde_json::to_value(&grants["@event"].allow).unwrap()[0]["actions"],
+        json!([
+            "sqs:ReceiveMessage",
+            "sqs:DeleteMessage",
+            "sqs:GetQueueAttributes"
+        ])
+    );
+    assert_eq!(grants["archive"].capability, "AWS.S3.PutObject");
+    assert_eq!(grants["archive"].on, ["Archive"]);
+    let mapping = doc.resource("ConsumeSubscription").unwrap();
+    assert_eq!(mapping.kind, "AWS.Lambda.EventSourceMapping");
+    assert_eq!(
+        mapping.upstream().into_iter().collect::<Vec<_>>(),
+        ["Consume", "Jobs"]
+    );
+    // Nothing adds the archive, so it is declared at the root, before the
+    // consumer that writes to it.
+    let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "Jobs",
+            "Publish",
+            "Submit",
+            "Archive",
+            "Consume",
+            "ConsumeSubscription"
+        ]
+    );
+}
+
+/// A consumer whose bindings are one capability keeps it beside the queue.
+#[tokio::test]
+async fn a_consumer_given_one_capability_keeps_it_beside_its_queue() {
     spelter::declare! {
-        Archive: sqs::Queue = sqs::Queue::new("Archive");
+        Forwarded: sqs::Queue<jobs::Job> = sqs::Queue::new("Forwarded");
     }
 
-    let app = Stack::new("archive").program(|cx| async move {
-        sqs::QueueEventSource::<jobs::Jobs>::pipe::<jobs::Job, sqs::SendMessage<Archive>>(
-            &cx,
-            "Delivery",
-            Function::new("Forward"),
-        );
+    async fn forward(
+        next: &sqs::Send<Forwarded>,
+        batch: sqs::Batch<jobs::Jobs>,
+    ) -> sqs::BatchResponse {
+        batch
+            .process(|message| async move { next.send(&message.body).await.map(drop) })
+            .await
+    }
+
+    let app = Stack::new("forward").program(|cx| async move {
+        cx.add(lambda::Function::new("Forward").handler(forward));
         Ok(spelter::outputs! {})
     });
     let doc = app.document(&Options::stage("test")).await.unwrap();
-    let relay = doc.resource("Forward").unwrap();
-    let grants = &relay.inputs.given;
+    let grants = &doc.resource("Forward").unwrap().inputs.given;
     assert_eq!(grants.len(), 2);
-    assert_eq!(grants["0"].capability, "AWS.SQS.QueueEventSource");
-    assert_eq!(grants["0"].on, ["Jobs"]);
-    assert_eq!(grants["1"].capability, "AWS.SQS.SendMessage");
-    assert_eq!(grants["1"].on, ["Archive"]);
+    assert_eq!(grants["@event"].on, ["Jobs"]);
+    assert_eq!(grants["@handler"].capability, "AWS.SQS.SendMessage");
+    assert_eq!(grants["@handler"].on, ["Forwarded"]);
     assert_eq!(
-        doc.resource("Delivery")
+        doc.resource("ForwardSubscription")
             .unwrap()
             .upstream()
             .into_iter()
@@ -80,30 +138,29 @@ async fn a_pipe_binds_the_input_queue_and_the_output_separately() {
 }
 
 #[tokio::test]
-async fn a_pipe_retries_only_the_messages_it_could_not_forward() {
-    use spelter::serde_json::{self, json};
-    use spelter_aws::sqs::Batch;
-    use std::sync::Mutex;
-
-    struct Recorder(Mutex<Vec<String>>);
-    impl spelter::EventSink<jobs::Job> for Recorder {
-        type Receipt = ();
-        async fn emit(&self, job: jobs::Job) -> spelter::Result<()> {
-            if job.body == "busy" {
-                return Err(spelter::Error::msg("unavailable"));
-            }
-            self.0.lock().unwrap().push(job.body);
-            Ok(())
-        }
-    }
-
-    let recorder = Recorder(Mutex::new(Vec::new()));
+async fn a_batch_retries_only_the_messages_it_could_not_process() {
     let record = |id, body: &str| json!({"messageId":id, "body":json!({"body":body}).to_string()});
-    let batch: Batch = serde_json::from_value(json!({"Records":[
+    let batch = sqs::Batch::<jobs::Jobs>::from_event(json!({"Records":[
         record("a", "first"), record("b", "busy"), {"messageId":"c", "body":"{"}, record("d", "last")
-    ]})).unwrap();
-    let reply = batch.forward::<jobs::Job>(&recorder).await;
-    assert_eq!(recorder.0.into_inner().unwrap(), ["first", "last"]);
+    ]}))
+    .unwrap();
+    assert_eq!(batch.len(), 4);
+    let mut processed = Vec::new();
+    let reply = batch
+        .process(|message| {
+            let busy = message.body.body == "busy";
+            if !busy {
+                processed.push(message.body.body);
+            }
+            async move {
+                match busy {
+                    true => Err("unavailable"),
+                    false => Ok(()),
+                }
+            }
+        })
+        .await;
+    assert_eq!(processed, ["first", "last"]);
     assert_eq!(
         serde_json::to_value(reply).unwrap(),
         json!({"batchItemFailures":[

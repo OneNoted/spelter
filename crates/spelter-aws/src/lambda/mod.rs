@@ -25,8 +25,8 @@
 //!     })
 //! }
 //!
-//! fn api() -> lambda::Function<Api> {
-//!     lambda::Function::new("Api").url(true).http(serve)
+//! fn api() -> lambda::Function<Api, lambda::Request> {
+//!     lambda::Function::new("Api").handler(serve).url(true)
 //! }
 //! ```
 //!
@@ -36,10 +36,18 @@
 //! Lambda the program builds an `Api`, with a client per field, and serves
 //! requests with it.
 //!
-//! The types rule out three mistakes. `api.photos.put(...)` does not
+//! The handler's event chooses what starts the function: a
+//! [`Request`] gets a URL, an [`sqs::Batch`](crate::sqs::Batch) gets the
+//! queue's event source mapping, and any other JSON type makes the
+//! function callable with `Invoke` (with the `invoke` feature). See
+//! [`Trigger`].
+//!
+//! The types rule out these mistakes. `api.photos.put(...)` does not
 //! compile, because reading was all that was granted. A function without a
-//! handler cannot be declared. Planning a function records its grants
-//! without connecting its clients. After deployment, [`crate::Aws::client`]
+//! handler cannot be declared, and only an HTTP function has a URL.
+//! Invoking a function with the wrong event, or reading the wrong reply,
+//! does not compile. Planning a function records its grants without
+//! connecting its clients. After deployment, [`crate::Aws::client`]
 //! connects a separate client using the caller's credentials.
 
 mod build;
@@ -51,19 +59,20 @@ mod function;
 #[cfg(feature = "invoke")]
 mod invoke;
 #[cfg(feature = "invoke")]
-pub use crate::rpc;
-#[cfg(feature = "invoke")]
-pub use invoke::{InvokeFunction, Rpc};
+pub use invoke::Invoke;
 #[cfg(not(spelter_function))]
 pub mod testing;
+mod trigger;
 
 pub use build::{Build, CodeArtifact, Tool};
 pub use function::{
-    Architecture, Env, Event, Function, FunctionAttrs, FunctionAttrsOutputs, FunctionProps,
-    Handler, NoHandler, SecretValue,
+    Architecture, Env, Function, FunctionAttrs, FunctionAttrsOutputs, FunctionProps, Handler,
+    NoHandler, NoReply, SecretValue,
 };
 pub use lambda_http::{self, Body, Request, RequestExt, Response};
 pub use lambda_runtime::{self, Context};
+pub use trigger::{Answer, Trigger, context};
+pub(crate) use trigger::{Respond, serve_events};
 
 /// The error type handlers return: any boxed error. spelter errors and AWS
 /// SDK errors both convert into it with `?`.

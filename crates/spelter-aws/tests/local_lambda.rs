@@ -15,12 +15,17 @@ struct Order {
 #[derive(Serialize)]
 struct Receipt {
     total: u32,
+    /// The invocation's request ID, from its context.
+    request: String,
 }
 
-/// The handler is given nothing: `()` is the empty set of bindings.
-async fn checkout(_: &(), event: lambda::Event<Order>) -> Result<Receipt, lambda::Error> {
+/// The handler is given nothing: `()` is the empty set of bindings. It is
+/// invoked with an `Order` and answers with a `Receipt`.
+async fn checkout(_: &(), order: Order) -> Result<Receipt, lambda::Error> {
+    let context = lambda::context().ok_or("a handler runs within an invocation")?;
     Ok(Receipt {
-        total: event.payload.quantity * event.payload.price,
+        total: order.quantity * order.price,
+        request: context.request_id,
     })
 }
 
@@ -28,7 +33,7 @@ async fn checkout(_: &(), event: lambda::Event<Order>) -> Result<Receipt, lambda
 async fn checkout_survives_bad_input() {
     if std::env::var_os("SPELTER_TEST_CHECKOUT").is_some() {
         let app = Stack::new("shop").program(|cx| async move {
-            cx.add(Function::new("Checkout").events(checkout));
+            cx.add(Function::new("Checkout").handler(checkout));
             Ok(())
         });
         app.serve("Checkout").await.unwrap();
@@ -51,7 +56,9 @@ async fn checkout_survives_bad_input() {
             .invoke(&json!({ "quantity": 3, "price": 4 }))
             .await
             .unwrap();
-        assert_eq!(receipt, json!({ "total": 12 }));
+        assert_eq!(receipt["total"], json!(12));
+        let first = receipt["request"].as_str().unwrap().to_owned();
+        assert!(!first.is_empty());
 
         let error = local
             .invoke(&json!({ "quantity": "three" }))
@@ -65,7 +72,8 @@ async fn checkout_survives_bad_input() {
             .invoke(&json!({ "quantity": 1, "price": 9 }))
             .await
             .unwrap();
-        assert_eq!(receipt, json!({ "total": 9 }));
+        assert_eq!(receipt["total"], json!(9));
+        assert_ne!(receipt["request"].as_str().unwrap(), first);
     };
     tokio::select! {
         () = invocations => handler.kill().await.unwrap(),
@@ -121,7 +129,7 @@ async fn lambda_builds_are_shared_only_within_the_current_declaration() -> spelt
         let build = build.clone();
         async move {
             for id in ["Sale", "Receipt"] {
-                cx.add(Function::new(id).build(build.clone()).events(checkout));
+                cx.add(Function::new(id).build(build.clone()).handler(checkout));
             }
             Ok(())
         }

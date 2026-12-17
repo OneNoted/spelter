@@ -32,8 +32,8 @@ pub struct Api {
 }
 
 /// The HTTP API in front of the bucket.
-pub fn api() -> lambda::Function<Api> {
-    lambda::Function::new("Api").url(true).http(serve)
+pub fn api() -> lambda::Function<Api, Request> {
+    lambda::Function::new("Api").handler(serve).url(true)
 }
 
 fn respond(status: u16, body: impl Into<Body>) -> Result<Response<Body>, lambda::Error> {

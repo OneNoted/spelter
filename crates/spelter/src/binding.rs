@@ -22,14 +22,6 @@ use crate::resource::{Handle, Resource};
 use crate::scope::Scope;
 use crate::value::{Input, Pending};
 
-/// Accept one event and return the destination's receipt. A caller can
-/// choose an implementation through its bindings or supply one in a test.
-/// Only acknowledge the source after the destination accepts the event.
-pub trait EventSink<T>: Sync {
-    type Receipt;
-    fn emit(&self, event: T) -> impl Future<Output = Result<Self::Receipt>> + Send;
-}
-
 /// A kind of resource that runs code: a Lambda function, a Worker, a
 /// container.
 pub trait Host: 'static {
@@ -211,6 +203,64 @@ impl Given {
         };
         flatten(B::grant(cx)?.node, String::new(), &mut given)?;
         Ok(given)
+    }
+
+    /// True when nothing is given.
+    pub fn is_empty(&self) -> bool {
+        self.by_field.is_empty()
+    }
+
+    /// True when what is given is one capability rather than fields.
+    pub fn is_single(&self) -> bool {
+        self.by_field.contains_key("")
+    }
+
+    /// Everything given, moved under the field `name`.
+    pub fn nest(self, name: &str) -> Result<Given> {
+        if name.is_empty() || name.contains('.') {
+            return Err(Error::invalid(format!("invalid binding field {name:?}")));
+        }
+        let under = |path: String| {
+            if path.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name}.{path}")
+            }
+        };
+        Ok(Given {
+            owner: self.owner,
+            by_field: self
+                .by_field
+                .into_iter()
+                .map(|(path, granted)| (under(path), granted))
+                .collect(),
+            locations: self
+                .locations
+                .into_iter()
+                .map(|(path, caller)| (under(path), caller))
+                .collect(),
+        })
+    }
+
+    /// What both give. A host uses this for a capability that comes with
+    /// how its code is started rather than with what its handler holds.
+    /// Two capabilities at one path, or a single capability beside fields,
+    /// are refused.
+    pub fn join(mut self, other: Given) -> Result<Given> {
+        if let Some(owner) = &other.owner {
+            self.check_owner(owner)?;
+            self.owner.get_or_insert_with(|| owner.clone());
+        }
+        for (path, granted) in other.by_field {
+            if self.by_field.insert(path.clone(), granted).is_some() {
+                return Err(Error::invalid(format!(
+                    "binding field {path:?} is declared twice"
+                )));
+            }
+        }
+        self.locations.extend(other.locations);
+        spelter_core::check_binding_paths(&self.by_field)?;
+        Ok(self)
     }
 }
 

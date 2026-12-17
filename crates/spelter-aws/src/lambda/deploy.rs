@@ -27,6 +27,7 @@ use super::function::{
     Architecture, Function, FunctionAttrs, FunctionProps, SECRETS_ENV, SECRETS_VERSION_ENV,
     WIRING_ENV,
 };
+use super::trigger::Trigger;
 use crate::aws::{Aws, code, describe, is_missing};
 use crate::iam::{Statement, policy_document};
 
@@ -440,10 +441,15 @@ async fn live_attrs(
     })
 }
 
-impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
+impl<B, E, R> Provider<Function<B, E, R>> for Aws
+where
+    B: Bindings<Function> + Send + Sync,
+    E: Trigger<R>,
+    R: 'static,
+{
     fn logs(
         &self,
-        target: Observe<'_, Function<B>>,
+        target: Observe<'_, Function<B, E, R>>,
         query: spelter::LogQuery,
     ) -> Result<Option<spelter::LogStream>> {
         Ok(Some(logs::source(
@@ -512,10 +518,10 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
         Ok(functions)
     }
 
-    fn stable_identity(&self, identity: Identity<'_>) -> Option<Forecast<Function<B>>> {
+    fn stable_identity(&self, identity: Identity<'_>) -> Option<Forecast<Function<B, E, R>>> {
         let name = function_name(&identity);
         Some(
-            Forecast::<Function<B>>::update()
+            Forecast::<Function<B, E, R>>::update()
                 .know(|f| &f.name, &name)
                 .know(|f| &f.role_name, &name),
         )
@@ -523,7 +529,7 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
 
     async fn observe(
         &self,
-        request: Observe<'_, Function<B>>,
+        request: Observe<'_, Function<B, E, R>>,
     ) -> Result<Option<Found<FunctionAttrs>>> {
         let parts = Components::read(self, request.identity).await?;
         let Some(live) = parts.function else {
@@ -541,7 +547,10 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
 
     /// A function's name and ARNs follow from its identity, and its code
     /// hash from its props. Its URL exists only once Lambda has made it.
-    async fn plan(&self, request: Planning<'_, Function<B>>) -> Result<Forecast<Function<B>>> {
+    async fn plan(
+        &self,
+        request: Planning<'_, Function<B, E, R>>,
+    ) -> Result<Forecast<Function<B, E, R>>> {
         let name = function_name(&request.identity);
         if let Some(props) = request.props {
             validate_env(props)?;
@@ -579,7 +588,7 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
         })
     }
 
-    async fn apply(&self, request: Apply<'_, Function<B>>) -> Result<FunctionAttrs> {
+    async fn apply(&self, request: Apply<'_, Function<B, E, R>>) -> Result<FunctionAttrs> {
         let identity = self.identity().await?;
         let config = self.config().await;
         let iam = aws_sdk_iam::Client::new(config);
@@ -766,7 +775,7 @@ impl<B: Bindings<Function> + Send + Sync> Provider<Function<B>> for Aws {
 
     /// Everything is found from the function's identity: the function, its
     /// role and its secrets all go by the one name.
-    async fn delete(&self, request: Delete<'_, Function<B>>) -> Result<()> {
+    async fn delete(&self, request: Delete<'_, Function<B, E, R>>) -> Result<()> {
         let identity = self.identity().await?;
         let config = self.config().await;
         let iam = aws_sdk_iam::Client::new(config);

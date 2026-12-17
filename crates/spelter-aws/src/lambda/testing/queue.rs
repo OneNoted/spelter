@@ -10,7 +10,7 @@ use aws_sdk_sqs::{Client, types::MessageSystemAttributeName};
 use super::LocalLambda;
 use crate::{
     lambda::Error,
-    sqs::{Batch, BatchResponse, Message, QueueAttrs, SubscriptionAttrs},
+    sqs::{BatchResponse, QueueAttrs, Record, Records, SubscriptionAttrs},
 };
 
 pub(super) struct Source {
@@ -64,7 +64,7 @@ impl Source {
             }
             let mut records = Vec::with_capacity(messages.len());
             for message in messages {
-                records.push(Message {
+                records.push(Record {
                     message_id: message
                         .message_id()
                         .ok_or("SQS omitted the message id")?
@@ -81,7 +81,7 @@ impl Source {
                         .collect(),
                 });
             }
-            let batch = Batch { records };
+            let batch = Records { records };
             let response = self.target.invoke(&serde_json::to_value(&batch)?).await;
             let failed = match response
                 .map_err(Error::from)
@@ -107,7 +107,7 @@ impl Source {
     }
 }
 
-fn failures(batch: &Batch, value: serde_json::Value) -> Result<BTreeSet<String>, Error> {
+fn failures(batch: &Records, value: serde_json::Value) -> Result<BTreeSet<String>, Error> {
     if value.is_null()
         || value.as_object().is_some_and(|object| object.is_empty())
         || value
@@ -138,9 +138,9 @@ mod tests {
 
     #[test]
     fn only_a_valid_partial_response_can_acknowledge_part_of_a_batch() {
-        let batch = Batch {
+        let batch = Records {
             records: ["one", "two"]
-                .map(|id| Message {
+                .map(|id| Record {
                     message_id: id.into(),
                     body: String::new(),
                     attributes: BTreeMap::new(),

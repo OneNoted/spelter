@@ -6,16 +6,19 @@
 //! Resources:
 //!
 //! - [`s3::Bucket`]
-//! - [`sqs::Queue`] and [`sqs::Subscription`]
+//! - [`sqs::Queue`], which carries one message type, and
+//!   [`sqs::Subscription`]
 //! - [`lambda::Function`], a Lambda function whose code is your Rust
-//!   program
+//!   program. The event its handler takes chooses what starts it
 //!
 //! Bindings, which give a function one capability on one resource:
 //!
 //! - [`s3::GetObject`], [`s3::PutObject`], [`s3::DeleteObject`],
 //!   [`s3::ListObjects`]
-//! - [`sqs::SendMessage`] and [`sqs::QueueEventSource`]
-//! - `lambda::InvokeFunction` and `lambda::rpc!` with the `invoke` feature
+//! - [`sqs::Send`]. A handler that takes an [`sqs::Batch`] consumes its
+//!   queue
+//! - `lambda::Invoke`, with the `invoke` feature, which calls a declared
+//!   function with its own event and reply types
 //! - [`lambda::SecretValue`], a secret read at cold start from a pinned
 //!   version of an encrypted parameter
 //!
@@ -39,7 +42,7 @@
 //!
 //! fn main() -> App {
 //!     Stack::new("notes").program(|cx| async move {
-//!         let api = cx.add(lambda::Function::new("Api").url(true).http(serve));
+//!         let api = cx.add(lambda::Function::new("Api").handler(serve).url(true));
 //!         Ok(outputs! { url: api.url })
 //!     })
 //! }
@@ -62,4 +65,4 @@ pub use aws::Aws;
 #[cfg(not(spelter_function))]
 pub use aws::DeploymentClient;
 
-spelter::manages!(Aws: s3::Bucket, lambda::Function<()>, sqs::Queue, sqs::Subscription);
+spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, sqs::Queue<()>, sqs::Subscription);

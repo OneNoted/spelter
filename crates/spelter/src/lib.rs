@@ -82,8 +82,8 @@ pub mod testing;
 mod value;
 
 pub use binding::{
-    BindingContract, Bindings, Connected, Connector, EventSink, Given, Grant, Group, Host,
-    StaticGrant, Wired, Wiring, allowed, connect,
+    BindingContract, Bindings, Connected, Connector, Given, Grant, Group, Host, StaticGrant, Wired,
+    Wiring, allowed, connect,
 };
 pub use command::{Artifact, Command};
 pub use provider::{
@@ -159,7 +159,7 @@ pub use serde_json;
 /// What a spelter program usually needs in scope.
 pub mod prelude {
     pub use crate::{
-        App, Bindings, Connected, Connector, Declare, EventSink, Handle, Input, Output, Outputs,
+        App, Bindings, Connected, Connector, Declare, Handle, Input, Output, Outputs,
         RemovalPolicy, Resource, ResourceExt, Result, ResultExt, Scope, Secret, Stack, StackInfo,
         StackRef, bail, declare, interpolate, outputs, secret,
     };

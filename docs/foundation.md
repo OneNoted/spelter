@@ -213,7 +213,7 @@ trait when there is more than one way to provide it.
 ### One shape on every host
 
 **This is the target. It was set on 2026-12-17 after a review found three
-authoring models.** Lambda is close to it. Workers and Kubernetes are not
+authoring models.** Lambda is on it. Workers and Kubernetes are not
 there yet; the table at the end says what each still does differently.
 
 A program is written the same way whatever runs it. The reference is
@@ -256,7 +256,12 @@ async fn consume(api: &Api, batch: queues::Batch<Changes>) -> Result<()> { /* ..
 type of a handler chooses the trigger: an HTTP request gets a URL, a batch
 from a queue gets the subscription and the right to poll it, any other
 serializable input makes the function callable with typed input and output.
-Declare it as a type when something else must name it.
+Declare it as a type when something else must name it. A callable
+function's declared type names its reply too, because Rust cannot infer a
+declared type from its value: `lambda::Function<Publisher, Job, String>`.
+What a trigger needs beside the function, such as an event source
+mapping, the function declares itself when it is added
+([`Resource::companions`](../crates/spelter/src/resource.rs)).
 
 ```rust
 cx.add(Worker::new("Api").handler(fetch).handler(consume));
@@ -297,8 +302,8 @@ What each host still does differently, as of 2026-12-17:
 | --- | --- | --- | --- |
 | Resources are created by the provider | Yes | No. KV, queues, D1, R2 and indexes are pasted in by ID | Yes |
 | A field is one `impl Bindings<Host>` | Yes | No. A second model with its own derive | Yes, through four macros |
-| Handlers are plain functions | Yes, but three ways to attach one | No. A trait on the struct, behind `cfg(target_arch)` | No. A trait with consts on the struct |
-| The event type chooses the trigger | No. `http`, `events`, `rpc!` and `subscribe` | No | Not applicable |
+| Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | No. A trait on the struct, behind `cfg(target_arch)` | No. A trait with consts on the struct |
+| The event type chooses the trigger | Yes, through `lambda::Trigger`. A function invoked with JSON names its reply as a third type parameter | No | Not applicable |
 | One `main`, no `cfg` | Yes | No. Two `main`s and target tables | No. A `deploy` feature, two `main`s or `spelter.rs`, and `dispatch!` |
 
 ### Who owns what
@@ -480,7 +485,7 @@ async fn serve<S: NoteStore>(api: &Api<S>, request: Request) -> ... {
 }
 ```
 
-Declare `lambda::Function<Api<NotesInS3>>` and the stack gains the bucket
+Declare `lambda::Function<Api<NotesInS3>, Request>` and the stack gains the bucket
 and the role its grant. Change the type parameter and both change. The
 handler does not. A unit test hands `serve` a store that lives in memory
 and never touches a cloud.
@@ -548,6 +553,8 @@ function calls. For another language they will be messages.
 | --- | --- |
 | Ungranted operation | Compile error |
 | Function without a handler | Compile error |
+| A URL on a function that does not serve HTTP | Compile error |
+| Invoking a function with the wrong event, or reading the wrong reply | Compile error. The declaration names both |
 | Capability on a host that cannot hold it | Compile error |
 | Secret printed, serialized, or passed as a plain prop | Compile error |
 | Secret read by a provider while it plans, observes or deletes | Compile error. It is handed secrets only in `apply` |

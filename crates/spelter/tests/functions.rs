@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use common::{Cloud, Widget, options};
 use serde::Deserialize;
+use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::serde_json::{Value, json};
 use spelter::{
@@ -35,7 +36,7 @@ thread_local! {
 #[derive(Clone, Default)]
 struct Platform;
 
-spelter::manages!(Platform: Func<()>);
+spelter::manages!(Platform: Func<(), Text>);
 
 #[spelter::attrs]
 struct FuncAttrs {
@@ -46,17 +47,57 @@ struct FuncAttrs {
     wiring: BTreeMap<String, Value>,
 }
 
-/// The bindings type of a function that has no handler yet. It is not a
-/// set of bindings, which is why such a function cannot be declared.
+/// The bindings and the event of a function that has no handler yet.
+/// Neither is something a function can be given or started with, which is
+/// why such a function cannot be declared.
 struct NoHandler;
 
-/// A pretend function: text in, text out. `B` is everything its handler is
-/// given.
-struct Func<B = NoHandler> {
+/// What starts a pretend function: the type of its handler's second
+/// argument. A new kind of event is one implementation, not a new method
+/// on `Func`.
+trait Event: Sized + 'static {
+    /// Declare what delivers the event, beside the function and in its
+    /// scope. Most events need nothing.
+    fn companions<B: Bindings<Func>>(cx: &Scope, function: &Handle<Func<B, Self>>) {
+        let _ = (cx, function);
+    }
+
+    /// What the pretend platform hands the function when it invokes it.
+    fn deliver() -> Self;
+}
+
+/// Text sent to the function. The pretend platform sends "ping".
+struct Text(String);
+
+impl Event for Text {
+    fn deliver() -> Self {
+        Text("ping".into())
+    }
+}
+
+/// The pretend platform's clock. A function that takes one has a timer, a
+/// widget declared beside it.
+struct Tick;
+
+impl Event for Tick {
+    fn companions<B: Bindings<Func>>(cx: &Scope, function: &Handle<Func<B, Self>>) {
+        let id = function.id().rsplit('/').next().unwrap_or_default();
+        cx.add(Widget::new(format!("{id}Timer")).label(interpolate!("ticks {}", function.name)));
+    }
+
+    fn deliver() -> Self {
+        Tick
+    }
+}
+
+type Serve<B> = Box<dyn FnOnce(B) -> LocalBoxFuture<'static, String> + Send>;
+
+/// A pretend function. `B` is everything its handler is given, and `E` is
+/// the event that starts it.
+struct Func<B = NoHandler, E = NoHandler> {
     declaration: Declaration,
-    handler: Option<fn(&B, &str) -> String>,
-    /// Whether the function keeps a log, a widget that goes with it.
-    logged: bool,
+    serve: Option<Serve<B>>,
+    event: PhantomData<fn(E)>,
 }
 
 #[derive(Deserialize)]
@@ -69,31 +110,31 @@ impl Func {
     fn new(id: &str) -> Self {
         Func {
             declaration: Declaration::new(id),
-            handler: None,
-            logged: false,
+            serve: None,
+            event: PhantomData,
+        }
+    }
+
+    /// The function's code: a plain `async fn` whose first argument is
+    /// what the function is given and whose second is the event.
+    fn handler<B: 'static, E: Event>(
+        self,
+        handler: impl AsyncFn(&B, E) -> String + Send + 'static,
+    ) -> Func<B, E> {
+        Func {
+            declaration: self.declaration,
+            serve: Some(Box::new(move |given: B| {
+                Box::pin(async move { handler(&given, E::deliver()).await })
+            })),
+            event: PhantomData,
         }
     }
 }
 
-impl<B> Func<B> {
+impl<B, E> Func<B, E> {
     fn memory(mut self, megabytes: u32) -> Self {
         self.declaration.set::<u32>("memory", megabytes);
         self
-    }
-
-    /// Keep a log: a widget declared with the function, in its scope.
-    fn logged(mut self) -> Self {
-        self.logged = true;
-        self
-    }
-
-    /// Give the function a handler.
-    fn serve<B2>(self, handler: fn(&B2, &str) -> String) -> Func<B2> {
-        Func {
-            declaration: self.declaration,
-            handler: Some(handler),
-            logged: self.logged,
-        }
     }
 }
 
@@ -105,8 +146,9 @@ impl Host for Func {
 }
 
 /// Everything it takes to be a resource that runs code: say what the code
-/// is given, and build that inside the running process.
-impl<B: Bindings<Func>> Resource for Func<B> {
+/// is given, declare what starts it, and build what it is given inside the
+/// running process.
+impl<B: Bindings<Func>, E: Event> Resource for Func<B, E> {
     const TYPE: &'static str = "Test.Func";
     const ORIGIN: &'static str = "tests";
     type Props = FuncProps;
@@ -131,14 +173,11 @@ impl<B: Bindings<Func>> Resource for Func<B> {
     }
 
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
-        if self.logged {
-            let id = format!("{}Log", self.declaration.id());
-            cx.add(Widget::new(id).label(interpolate!("log of {}", this.name)));
-        }
+        E::companions(cx, this);
     }
 
     fn run(self) -> Option<Run> {
-        let handler = self.handler?;
+        let serve = self.serve?;
         Some(Box::new(move || {
             Box::pin(async move {
                 let env = PLATFORM_ENV.with(|env| env.lock().unwrap().clone());
@@ -149,19 +188,20 @@ impl<B: Bindings<Func>> Resource for Func<B> {
                     .collect();
                 let given: B = spelter::connect::<Func, B>(wiring, &env).await?;
                 // The pretend platform invokes the function once.
-                REPLIES.with(|replies| replies.lock().unwrap().push(handler(&given, "ping")));
+                let reply = serve(given).await;
+                REPLIES.with(|replies| replies.lock().unwrap().push(reply));
                 Ok(())
             })
         }))
     }
 }
 
-impl<B: Bindings<Func>> Provider<Func<B>> for Platform {
-    fn stable_identity(&self, identity: spelter::Identity<'_>) -> Option<Forecast<Func<B>>> {
-        Some(Forecast::<Func<B>>::update().know(|f| &f.name, &identity.physical_name()))
+impl<B: Bindings<Func>, E: Event> Provider<Func<B, E>> for Platform {
+    fn stable_identity(&self, identity: spelter::Identity<'_>) -> Option<Forecast<Func<B, E>>> {
+        Some(Forecast::<Func<B, E>>::update().know(|f| &f.name, &identity.physical_name()))
     }
 
-    async fn observe(&self, req: Observe<'_, Func<B>>) -> Result<Option<Found<FuncAttrs>>> {
+    async fn observe(&self, req: Observe<'_, Func<B, E>>) -> Result<Option<Found<FuncAttrs>>> {
         Ok(FUNCTIONS.with(|functions| {
             functions
                 .lock()
@@ -172,7 +212,7 @@ impl<B: Bindings<Func>> Provider<Func<B>> for Platform {
         }))
     }
 
-    async fn plan(&self, request: Planning<'_, Func<B>>) -> Result<Forecast<Func<B>>> {
+    async fn plan(&self, request: Planning<'_, Func<B, E>>) -> Result<Forecast<Func<B, E>>> {
         Ok(request
             .forecast()
             .know(|function| &function.name, &request.identity.physical_name()))
@@ -180,7 +220,7 @@ impl<B: Bindings<Func>> Provider<Func<B>> for Platform {
 
     /// The platform's whole part in bindings: allow what was asked, and
     /// hand the code what was wired.
-    async fn apply(&self, request: Apply<'_, Func<B>>) -> Result<FuncAttrs> {
+    async fn apply(&self, request: Apply<'_, Func<B, E>>) -> Result<FuncAttrs> {
         let _ = request.props.memory;
         let (allowed, wiring) = spelter::allowed::<Func>(request.given)?;
         let attrs = FuncAttrs {
@@ -200,7 +240,7 @@ impl<B: Bindings<Func>> Provider<Func<B>> for Platform {
         Ok(attrs)
     }
 
-    async fn delete(&self, req: Delete<'_, Func<B>>) -> Result<()> {
+    async fn delete(&self, req: Delete<'_, Func<B, E>>) -> Result<()> {
         FUNCTIONS.with(|functions| {
             functions
                 .lock()
@@ -282,12 +322,12 @@ struct Api {
     inventory: ReadWidget<Inventory>,
 }
 
-fn handle(api: &Api, request: &str) -> String {
-    format!("{request}: {}", api.inventory.describe())
+async fn handle(api: &Api, text: Text) -> String {
+    format!("{}: {}", text.0, api.inventory.describe())
 }
 
-fn api() -> Func<Api> {
-    Func::new("Api").memory(128).serve(handle)
+fn api() -> Func<Api, Text> {
+    Func::new("Api").memory(128).handler(handle)
 }
 
 fn stack(cloud: &Cloud, state: &MemoryState) -> Stack {
@@ -441,15 +481,20 @@ async fn tuples_and_nested_structs_of_bindings_compose() {
         inventory: ReadWidget<Inventory>,
     }
 
-    fn handle(given: &(Storage, Greeting), request: &str) -> String {
-        format!("{}, {request}: {}", given.1.0, given.0.inventory.describe())
+    async fn handle(given: &(Storage, Greeting), text: Text) -> String {
+        format!(
+            "{}, {}: {}",
+            given.1.0,
+            text.0,
+            given.0.inventory.describe()
+        )
     }
 
     *GREETING.lock().unwrap() = "hi".to_string();
     let cloud = Cloud::default();
     let state = MemoryState::new();
     let app = stack(&cloud, &state).program(|cx| async move {
-        let function = cx.add(Func::new("Composed").serve(handle));
+        let function = cx.add(Func::new("Composed").handler(handle));
         Ok(outputs! { wiring: function.wiring })
     });
     let deployment = app.deploy(&options()).await.unwrap();
@@ -553,8 +598,8 @@ struct Shop<S> {
 }
 
 /// Written once, against the contract.
-fn sell<S: Stock>(shop: &Shop<S>, request: &str) -> String {
-    format!("{request}: {}, {}", shop.stock.describe(), shop.motto.0)
+async fn sell<S: Stock>(shop: &Shop<S>, text: Text) -> String {
+    format!("{}: {}, {}", text.0, shop.stock.describe(), shop.motto.0)
 }
 
 fn shop<S>(cloud: &Cloud, state: &MemoryState) -> spelter::App
@@ -562,7 +607,7 @@ where
     S: Stock + Bindings<Func>,
 {
     stack(cloud, state).program(|cx| async move {
-        let shop = cx.add(Func::new("Shop").serve(sell::<S>));
+        let shop = cx.add(Func::new("Shop").handler(sell::<S>));
         Ok(outputs! { wiring: shop.wiring, allowed: shop.allowed })
     })
 }
@@ -695,7 +740,7 @@ async fn a_declared_type_lives_where_it_is_added_whatever_the_order() {
                 cx.add(Inventory);
             }
             cx.scope("api").add(api());
-            cx.scope("admin").add(Func::new("Admin").serve(handle));
+            cx.scope("admin").add(Func::new("Admin").handler(handle));
             if !root_first {
                 cx.add(Inventory);
             }
@@ -764,13 +809,13 @@ async fn a_scope_that_adds_a_type_twice_under_different_ids_is_refused() {
     struct Uses {
         spare: ReadWidget<Spare>,
     }
-    fn serve(uses: &Uses, request: &str) -> String {
-        format!("{request}: {}", uses.spare.describe())
+    async fn serve(uses: &Uses, text: Text) -> String {
+        format!("{}: {}", text.0, uses.spare.describe())
     }
     let app = Stack::new("test").program(|cx| async move {
         cx.add(Spare("Left"));
         cx.add(Spare("Right"));
-        cx.add(Func::new("User").serve(serve));
+        cx.add(Func::new("User").handler(serve));
         Ok(())
     });
     let error = app.document(&options()).await.unwrap_err().to_string();
@@ -782,10 +827,14 @@ async fn a_scope_that_adds_a_type_twice_under_different_ids_is_refused() {
 
 struct Peer<const LEFT: bool>(String);
 
+async fn peer<const LEFT: bool>(peer: &Peer<LEFT>, _: Text) -> String {
+    peer.0.clone()
+}
+
 impl<const LEFT: bool> Bindings<Func> for Peer<LEFT> {
     type Wiring = String;
     fn grant(cx: &Scope) -> Result<Grant<Func, String>> {
-        let peer = cx.reference::<Func<()>>(if LEFT { "Right" } else { "Left" });
+        let peer = cx.reference::<Func<(), Text>>(if LEFT { "Right" } else { "Left" });
         Ok(Grant::new("Test.Peer", &peer.name).may("call", &peer))
     }
     async fn connect(name: String, _: &PlatformEnv) -> Result<Self> {
@@ -798,8 +847,8 @@ async fn functions_can_bind_each_other_by_stable_name() {
     let app = Stack::new("peers")
         .state(MemoryState::new())
         .program(|cx| async move {
-            let left = cx.add(Func::new("Left").serve(|peer: &Peer<true>, _| peer.0.clone()));
-            let right = cx.add(Func::new("Right").serve(|peer: &Peer<false>, _| peer.0.clone()));
+            let left = cx.add(Func::new("Left").handler(peer::<true>));
+            let right = cx.add(Func::new("Right").handler(peer::<false>));
             Ok(outputs! {left:left.name,right:right.name})
         });
     let deployed = app.deploy(&options()).await.unwrap();
@@ -882,54 +931,66 @@ async fn providers_cannot_attach_same_named_targets_from_a_different_evaluation(
     );
 }
 
-/// What `cx.add` runs for a resource can declare more resources: here a
-/// function's log. They land in the same scope, with its policies and
-/// wherever the call comes in the program.
+/// What `cx.add` runs for a resource can declare more resources: here the
+/// timer that a function started by the clock needs. They land in the same
+/// scope, with its policies, wherever the call comes in the program.
 #[tokio::test]
 async fn a_resource_declares_its_companions_in_the_scope_it_is_added_to() {
+    async fn tick(api: &Api, _: Tick) -> String {
+        api.inventory.describe()
+    }
+
     let app = Stack::new("test").program(|cx| async move {
         let team = cx.with_removal_policy(RemovalPolicy::Retain).scope("team");
         team.add(Inventory);
-        team.add(api().logged());
+        team.add(Func::new("Clock").handler(tick));
         Ok(())
     });
     let doc = app.document(&options()).await.unwrap();
     let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, ["team/Inventory", "team/Api", "team/ApiLog"]);
-    let log = doc.resource("team/ApiLog").unwrap();
-    assert!(log.retain, "the companion has its scope's policies");
-    assert_eq!(log.upstream().into_iter().collect::<Vec<_>>(), ["team/Api"]);
+    assert_eq!(ids, ["team/Inventory", "team/Clock", "team/ClockTimer"]);
+    let timer = doc.resource("team/ClockTimer").unwrap();
+    assert!(timer.retain, "the companion has its scope's policies");
+    assert_eq!(
+        timer.upstream().into_iter().collect::<Vec<_>>(),
+        ["team/Clock"]
+    );
     assert_eq!(
         doc.write()["resources"][2]["props"]["label"],
-        json!({ "$concat": ["log of ", { "$ref": ["team/Api", "name"] }] })
+        json!({ "$concat": ["ticks ", { "$ref": ["team/Clock", "name"] }] })
     );
 
-    // Declaring the function twice declares its companions once.
+    // A function started by text has no timer. Declaring one twice
+    // declares its companions once.
     let twice = Stack::new("test").program(|cx| async move {
-        cx.add(api().logged());
-        cx.add(api().logged());
+        cx.add(api());
+        cx.add(Func::new("Clock").handler(tick));
+        cx.add(Func::new("Clock").handler(tick));
         Ok(())
     });
-    assert_eq!(twice.document(&options()).await.unwrap().resources.len(), 3);
+    let doc = twice.document(&options()).await.unwrap();
+    let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["Inventory", "Api", "Clock", "ClockTimer"]);
 }
 
 #[tokio::test]
 async fn a_companion_deploys_after_what_it_goes_with_and_leaves_with_it() {
+    async fn tick(_: &(), _: Tick) -> String {
+        "tock".into()
+    }
+
     let cloud = Cloud::default();
     let state = MemoryState::new();
-    let with_log = stack(&cloud, &state).program(|cx| async move {
-        cx.add(api().logged());
+    let clock = stack(&cloud, &state).program(|cx| async move {
+        cx.add(Func::new("Clock").handler(tick));
         Ok(())
     });
-    with_log.deploy(&options()).await.unwrap();
-    assert_eq!(cloud.names().len(), 2);
-    assert!(with_log.plan(&options()).await.unwrap().is_noop());
-    let without = stack(&cloud, &state).program(|cx| async move {
-        cx.add(api());
-        Ok(())
-    });
-    let plan = without.plan(&options()).await.unwrap();
-    assert_eq!(plan.change("ApiLog").unwrap().action, Action::Delete);
-    without.deploy(&options()).await.unwrap();
-    assert_eq!(cloud.names().len(), 1);
+    clock.deploy(&options()).await.unwrap();
+    assert_eq!(cloud.names().len(), 1, "the timer is the only widget");
+    assert!(clock.plan(&options()).await.unwrap().is_noop());
+    let gone = stack(&cloud, &state).program(|_| async move { Ok(()) });
+    let plan = gone.plan(&options()).await.unwrap();
+    assert_eq!(plan.change("ClockTimer").unwrap().action, Action::Delete);
+    gone.deploy(&options()).await.unwrap();
+    assert!(cloud.names().is_empty());
 }

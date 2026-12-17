@@ -14,7 +14,7 @@ async fn serve(settings: &Settings, _request: lambda::Request) -> Result<String,
 
 fn main() {
     let _ = Stack::new("app").program(|cx| async move {
-        cx.add(lambda::Function::new("Api").http(serve));
+        cx.add(lambda::Function::new("Api").handler(serve));
         Ok(())
     });
 }

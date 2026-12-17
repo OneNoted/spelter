@@ -25,16 +25,13 @@ async fn a_version_reader_needs_only_the_version_action_on_its_bucket() {
     struct Archive {
         history: s3::GetObjectVersion<notes::Notes>,
     }
-    async fn lookup(
-        archive: &Archive,
-        event: lambda::Event<String>,
-    ) -> Result<Vec<u8>, lambda::Error> {
-        Ok(archive.history.get("entry", &event.payload).await?)
+    async fn lookup(archive: &Archive, version: String) -> Result<Vec<u8>, lambda::Error> {
+        Ok(archive.history.get("entry", &version).await?)
     }
 
     let report = Stack::new("demo")
         .program(|cx| async move {
-            cx.add(lambda::Function::new("Archive").events(lookup));
+            cx.add(lambda::Function::new("Archive").handler(lookup));
             Ok(())
         })
         .graph(&Options::stage("test"))

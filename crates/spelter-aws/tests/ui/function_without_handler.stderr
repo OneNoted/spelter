@@ -1,7 +1,7 @@
 error[E0277]: `NoHandler` is not something a `Function` can be given
  --> tests/ui/function_without_handler.rs:8:12
   |
-8 |         cx.add(lambda::Function::new("Api").url(true));
+8 |         cx.add(lambda::Function::new("Api").memory(512u32));
   |            ^^^ not a binding a `Function` can hold
   |
   = help: the trait `Bindings<Function>` is not implemented for `NoHandler`
@@ -12,12 +12,11 @@ error[E0277]: `NoHandler` is not something a `Function` can be given
             DeleteObject<B>
             GetObject<B>
             GetObjectVersion<B>
-            InvokeFunction<F>
+            Invoke<F>
             ListObjects<B>
             PutObject<B>
-            QueueEventSource<Q>
             SecretValue<S>
-            SendMessage<Q>
+            spelter_aws::sqs::Send<Q>
   = note: required for `Function` to implement `spelter::Resource`
 note: required by a bound in `spelter::Handle`
  --> $WORKSPACE/crates/spelter/src/resource.rs

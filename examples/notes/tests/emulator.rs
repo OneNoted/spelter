@@ -515,7 +515,7 @@ struct Vault {
     secret: lambda::SecretValue<Rotating>,
 }
 
-async fn open(_: &Vault, _: lambda::Event<Value>) -> Result<Value, lambda::Error> {
+async fn open(_: &Vault, _: Value) -> Result<Value, lambda::Error> {
     Ok(Value::Null)
 }
 
@@ -535,7 +535,7 @@ async fn rotate_secret() {
     let app = Stack::new(stack.as_str())
         .state(MemoryState::new())
         .program(|cx| async move {
-            let vault = cx.add(Function::new("Vault").events(open));
+            let vault = cx.add(Function::new("Vault").handler(open));
             Ok(outputs! { function: vault.name, secrets: vault.secrets_parameter })
         });
     let options = Options::stage("test");

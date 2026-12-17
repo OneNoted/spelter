@@ -17,7 +17,7 @@ lambda_runtime = "1.5.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 spelter.workspace = true
-tokio = { version = "1.54.1", features = ["sync"] }
+tokio = { version = "1.54.1", features = ["rt", "sync"] }
 
 [target.'cfg(not(spelter_function))'.dependencies]
 async-stream = "0.3"

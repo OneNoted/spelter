@@ -1,0 +1,48 @@
+error[E0277]: a handler of `Batch<Jobs>` cannot return `std::string::String`
+  --> tests/ui/handler_answers_a_queue_with_the_wrong_type.rs:14:46
+   |
+14 |     let _ = lambda::Function::new("Consume").handler(consume);
+   |                                              ^^^^^^^ not an answer to this event
+   |
+   = help: the trait `Answer<Batch<Jobs>>` is not implemented for `std::string::String`
+   = note: an HTTP handler returns `Result<T, lambda::Error>` where `T` is a response or a string
+   = note: a queue consumer returns `sqs::BatchResponse`
+   = note: a function invoked with JSON returns `Result<R, lambda::Error>`, and `R` is the third parameter of `lambda::Function`
+help: the following other types implement trait `Answer<E, R>`
+  --> src/sqs.rs
+   |
+   | / impl<Q, T> Answer<Batch<Q>> for BatchResponse
+   | | where
+   | |     Q: Declare<Resource = Queue<T>> + Default + 'static,
+   | |     T: 'static,
+   | |_______________^ `BatchResponse` implements `Answer<Batch<Q>>`
+...
+   | / impl<Q, T, Err> Answer<Batch<Q>> for std::result::Result<BatchResponse, Err>
+   | | where
+   | |     Q: Declare<Resource = Queue<T>> + Default + 'static,
+   | |     T: 'static,
+   | |     Err: Into<Diagnostic> + core::marker::Send,
+   | |_______________________________________________^ `Result<BatchResponse, Err>` implements `Answer<Batch<Q>>`
+   |
+  ::: src/lambda/trigger.rs
+   |
+   | / impl<T, Err> Answer<Request> for std::result::Result<T, Err>
+   | | where
+   | |     T: lambda_http::IntoResponse + Send,
+   | |     Err: Into<Diagnostic> + Send,
+   | |_________________________________^ `Result<T, Err>` implements `Answer<spelter_aws::lambda::lambda_http::http::Request<spelter_aws::lambda::Body>>`
+...
+   | / impl<E, R, Err> Answer<E, R> for std::result::Result<R, Err>
+   | | where
+   | |     E: Trigger<R, Out = R>,
+   | |     R: Serialize + Send,
+   | |     Err: Into<Diagnostic> + Send,
+   | |_________________________________^ `Result<R, Err>` implements `Answer<E, R>`
+note: required by a bound in `Function::handler`
+  --> src/lambda/function.rs
+   |
+   |     pub fn handler<B, E, R, F, O>(self, handler: F) -> Function<B, E, R>
+   |            ------- required by a bound in this associated function
+...
+   |         O: Answer<E, R>,
+   |            ^^^^^^^^^^^^ required by this bound in `Function::handler`

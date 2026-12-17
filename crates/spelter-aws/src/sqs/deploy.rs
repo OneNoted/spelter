@@ -95,7 +95,7 @@ async fn attributes(client: &aws_sdk_sqs::Client, name: String, url: String) -> 
     })
 }
 
-impl Provider<Queue> for Aws {
+impl<T: 'static> Provider<Queue<T>> for Aws {
     fn describe(&self, _: &spelter::Inspection<'_>) -> spelter::Description {
         spelter::Description::bindings_only()
     }
@@ -130,7 +130,7 @@ impl Provider<Queue> for Aws {
         Ok(name(identity, props))
     }
 
-    async fn plan(&self, request: Planning<'_, Queue>) -> Result<Forecast<Queue>> {
+    async fn plan(&self, request: Planning<'_, Queue<T>>) -> Result<Forecast<Queue<T>>> {
         let mut forecast = request.forecast();
         if let Some(props) = request.props {
             if props.visibility_timeout.is_some_and(|v| v > 43200) {
@@ -186,7 +186,7 @@ impl Provider<Queue> for Aws {
         Ok(forecast)
     }
 
-    async fn observe(&self, request: Observe<'_, Queue>) -> Result<Option<Found<QueueAttrs>>> {
+    async fn observe(&self, request: Observe<'_, Queue<T>>) -> Result<Option<Found<QueueAttrs>>> {
         let client = aws_sdk_sqs::Client::new(self.config().await);
         let name = name(request.identity, request.props);
         let Some(url) = url(&client, &name).await? else {
@@ -201,7 +201,7 @@ impl Provider<Queue> for Aws {
         }))
     }
 
-    async fn apply(&self, request: Apply<'_, Queue>) -> Result<QueueAttrs> {
+    async fn apply(&self, request: Apply<'_, Queue<T>>) -> Result<QueueAttrs> {
         let client = aws_sdk_sqs::Client::new(self.config().await);
         let name = name(request.identity, request.props);
         let timeout = request.props.visibility_timeout.unwrap_or(30);
@@ -259,7 +259,7 @@ impl Provider<Queue> for Aws {
         Ok(result)
     }
 
-    async fn delete(&self, request: Delete<'_, Queue>) -> Result<()> {
+    async fn delete(&self, request: Delete<'_, Queue<T>>) -> Result<()> {
         let client = aws_sdk_sqs::Client::new(self.config().await);
         if let Some(url) = url(&client, &name(request.identity, request.props)).await? {
             if !owns_queue(&client, &url, request.identity, request.attrs.is_some()).await? {

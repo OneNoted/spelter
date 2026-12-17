@@ -190,11 +190,14 @@ impl Launch {
             stack: app.name().to_owned(),
             stage: deployment.stage.clone(),
             functions: deployment
-                .resources_of::<Function<()>>()?
+                .resources_of::<Function<(), (), ()>>()?
                 .into_iter()
                 .map(|(id, f)| (id.to_owned(), f))
                 .collect(),
-            queues: deployment.resources_of::<Queue>()?.into_values().collect(),
+            queues: deployment
+                .resources_of::<Queue<()>>()?
+                .into_values()
+                .collect(),
             subscriptions: deployment
                 .resources_of::<Subscription>()?
                 .into_iter()

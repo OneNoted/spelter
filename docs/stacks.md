@@ -237,7 +237,9 @@ small program under `tests/ui` with the error the compiler must give.
 | Declaring a function that has no handler | `` `NoHandler` is not something a `Function` can be given `` |
 | A handler whose first parameter is not a set of bindings | `` `Settings` is not something a `Function` can be given `` |
 | Calling an operation that was not granted, such as `put` on a `GetObject` | ``no method named `put` found for struct `GetObject<B>` `` |
-| [Calling a typed Lambda method with the wrong argument or result type](../crates/spelter-aws/tests/ui/rpc_signature.rs) | ``expected `String`, found integer`` or ``expected `bool`, found `String` `` |
+| [Invoking a function with the wrong event, or reading the wrong reply](../crates/spelter-aws/tests/ui/invoke_signature.rs) | ``expected `&String`, found `&{integer}` `` or ``expected `bool`, found `String` `` |
+| [Giving a URL to a function that does not serve HTTP](../crates/spelter-aws/tests/ui/url_on_a_function_that_is_not_http.rs) | ``no method named `url` found for struct `Function<(), String, String>` `` |
+| [Answering a queue with something other than the messages to retry](../crates/spelter-aws/tests/ui/handler_answers_a_queue_with_the_wrong_type.rs) | ``a handler of `Batch<Jobs>` cannot return `std::string::String` `` |
 | Granting something no code uses, with `#![deny(dead_code)]` | ``field `uploads` is never read`` |
 | Printing a secret | `` `spelter::Secret` doesn't implement `std::fmt::Display` `` |
 | Writing a secret out as JSON | ``the trait bound `spelter::Secret: serde::Serialize` is not satisfied`` |
@@ -506,7 +508,7 @@ the missing row from a backup before deploying.
 | `yield* AWS.S3.GetObject(Photos)` in the constructor | A field `photos: s3::GetObject<Photos>` |
 | A binding's contract and its implementation Layer | One `impl Bindings<Host>` with `grant` and `connect` |
 | A Layer that owns its resources | A struct that derives `Bindings`, used as a field; a trait when there is more than one way to provide it |
-| Constructor Effect returning `{ fetch }` | `.http(serve)` with `async fn serve(api: &Api, request)` |
+| Constructor Effect returning `{ fetch }` | `.handler(serve)` with `async fn serve(api: &Api, request: lambda::Request)`; the event type chooses the trigger |
 | `RuntimeContext` marks what only works inside a handler | The host connects the handler's bindings at startup. A deployment client uses the caller's credentials |
 | A missing provider is a type error | Each resource type names its provider |
 | `RemovalPolicy.protect()`, `RemovalPolicy.retain()` | `.protect()`, `.retain()` |

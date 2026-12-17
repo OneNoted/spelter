@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use aws_config::{BehaviorVersion, SdkConfig};
 use lambda_http::Request;
-use serde::de::DeserializeOwned;
+use lambda_runtime::Diagnostic;
 use serde::{Deserialize, Serialize};
-use spelter::futures::future::LocalBoxFuture;
+use spelter::futures::future::{BoxFuture, LocalBoxFuture};
 use spelter::prelude::*;
 use spelter::{Data, Declaration, Error, Given, Grant, Host, Run, SecretSource};
 
 use super::build::{Build, CodeArtifact};
+use super::trigger::{Answer, Respond, Trigger};
 use crate::aws::{Aws, describe};
 use crate::iam::Statement;
 
@@ -161,86 +162,152 @@ pub struct FunctionProps {
     pub code: CodeArtifact,
 }
 
-/// An async function from what a function is given and one input to a
-/// result: the shape of every handler.
+/// An async function from what a function is given and one event to an
+/// answer: the shape of every handler.
 ///
-/// It is implemented for `async fn(&B, A) -> T` and for async closures of
+/// It is implemented for `async fn(&B, E) -> T` and for async closures of
 /// that shape. `B` is the function's [bindings](spelter::Bindings).
-pub trait Handler<'a, B: 'a, A>: Fn(&'a B, A) -> <Self as Handler<'a, B, A>>::Future {
+pub trait Handler<'a, B: 'a, E>: Fn(&'a B, E) -> <Self as Handler<'a, B, E>>::Future {
     /// The future one call returns.
     type Future: Future<Output = Self::Reply> + Send + 'a;
     /// What the handler answers with.
     type Reply;
 }
 
-impl<'a, B: 'a, A, F, Fut> Handler<'a, B, A> for F
+impl<'a, B: 'a, E, F, Fut> Handler<'a, B, E> for F
 where
-    F: Fn(&'a B, A) -> Fut,
+    F: Fn(&'a B, E) -> Fut,
     Fut: Future + Send + 'a,
 {
     type Future = Fut;
     type Reply = Fut::Output;
 }
 
-/// One invocation: the payload and Lambda's context for it.
-pub type Event<A> = lambda_runtime::LambdaEvent<A>;
-
 type ServeFn<B> = Arc<dyn Fn(B) -> LocalBoxFuture<'static, Result<()>> + Send + Sync>;
 
-/// The bindings type of a function that has no handler yet. It is not a
-/// set of bindings, which is why such a function cannot be declared.
+/// The bindings and the event of a function that has no handler yet.
+/// Neither is something a function can be given, which is why such a
+/// function cannot be declared.
 pub struct NoHandler(());
+
+/// The reply of a function that nothing invokes directly: one started by
+/// a URL or by a queue.
+pub struct NoReply(());
+
+/// Where a trigger's own grant goes beside the handler's bindings. Neither
+/// can be the name of a Rust field.
+const EVENT_FIELD: &str = "@event";
+const HANDLER_FIELD: &str = "@handler";
 
 /// A Lambda function whose code is this program.
 ///
-/// `B` is everything its handler is given: a struct of bindings.
+/// `B` is everything its handler is given: a struct of bindings. `E` is
+/// the event its handler takes, and the event chooses what starts it:
+///
+/// - [`Request`](crate::lambda::Request): HTTP. Give it a public URL with
+///   [`url`](Function::url).
+/// - [`sqs::Batch<Q>`](crate::sqs::Batch): messages from the queue `Q`. The
+///   function may poll and delete from `Q`, and its event source mapping is
+///   declared with it.
+/// - Anything else that deserializes: the function is invoked with it as
+///   JSON. `R` is what it returns, and
+///   [`lambda::Invoke`](crate::lambda) uses both to call it with types.
 ///
 /// ```no_run
 /// use spelter::prelude::*;
 /// use spelter_aws::{lambda, s3};
 ///
-/// declare! { pub Notes: s3::Bucket = s3::Bucket::new("Notes"); }
+/// declare! {
+///     pub Notes: s3::Bucket = s3::Bucket::new("Notes");
+///     /// Invoked with a note's name; answers with its text.
+///     pub Read: lambda::Function<Reader, String, Option<String>> =
+///         lambda::Function::new("Read").handler(read);
+/// }
 ///
 /// #[derive(Bindings)]
-/// struct Api {
+/// pub struct Reader {
 ///     notes: s3::GetObject<Notes>,
 /// }
 ///
-/// async fn serve(api: &Api, request: lambda::Request) -> Result<String, lambda::Error> {
-///     let key = request.uri().path().trim_start_matches('/');
-///     Ok(api.notes.get_string(key).await?.unwrap_or_default())
+/// async fn read(reader: &Reader, name: String) -> Result<Option<String>, lambda::Error> {
+///     Ok(reader.notes.get_string(&name).await?)
 /// }
 ///
-/// fn api() -> lambda::Function<Api> {
-///     lambda::Function::new("Api").url(true).http(serve)
+/// async fn serve(reader: &Reader, request: lambda::Request) -> Result<String, lambda::Error> {
+///     let name = request.uri().path().trim_start_matches('/');
+///     Ok(reader.notes.get_string(name).await?.unwrap_or_default())
+/// }
+///
+/// async fn stack(cx: Scope) -> Result<Outputs> {
+///     cx.add(Read);
+///     let api = cx.add(lambda::Function::new("Api").handler(serve).url(true));
+///     Ok(outputs! { url: api.url })
 /// }
 /// ```
 ///
 /// Everything but the handler has a default: 256 MB, a 10 second timeout,
 /// x86-64, no URL. A function without a handler cannot be declared.
-pub struct Function<B = NoHandler> {
+pub struct Function<B = NoHandler, E = NoHandler, R = NoReply> {
     declaration: Declaration,
     build: Build,
     architecture: Architecture,
     serve: Option<ServeFn<B>>,
+    event: PhantomData<fn(E) -> R>,
 }
 
-fn serve_failed(error: lambda_runtime::Error) -> Error {
+pub(super) fn serve_failed(error: lambda_runtime::Error) -> Error {
     Error::msg(format!("the Lambda runtime stopped: {error}"))
 }
 
-impl Function<NoHandler> {
-    /// A function with this ID. Give it a handler with
-    /// [`http`](Function::http) or [`events`](Function::events).
+impl Function {
+    /// A function with this ID. Give it its code with
+    /// [`handler`](Function::handler).
     pub fn new(id: impl Into<String>) -> Self {
         Function {
             declaration: Declaration::new(id),
             build: Build::default(),
             architecture: Architecture::default(),
             serve: None,
+            event: PhantomData,
         }
         .with_code()
     }
+
+    /// The function's code: a plain `async fn` whose first argument is
+    /// what the function is given and whose second is the event.
+    ///
+    /// The event chooses the trigger; see [`Trigger`]. What the handler
+    /// may return depends on it; see [`Answer`]. For the invocation's
+    /// request ID and deadline, call [`lambda::context`](crate::lambda::context)
+    /// inside the handler.
+    pub fn handler<B, E, R, F, O>(self, handler: F) -> Function<B, E, R>
+    where
+        B: Send + Sync + 'static,
+        E: Trigger<R>,
+        F: for<'a> Handler<'a, B, E, Reply = O> + Send + Sync + 'static,
+        O: Answer<E, R>,
+    {
+        let handler = Arc::new(handler);
+        let respond: Respond<B, E, E::Out> = Arc::new(responder(move |given: &B, event: E| {
+            let handler = handler.clone();
+            Box::pin(async move { (*handler)(given, event).await.answer().await })
+        }));
+        Function {
+            declaration: self.declaration,
+            build: self.build,
+            architecture: self.architecture,
+            serve: Some(Arc::new(move |given: B| E::serve(given, respond.clone()))),
+            event: PhantomData,
+        }
+    }
+}
+
+/// Settle a closure's signature as one that works for every borrow.
+fn responder<B, E, O, C>(respond: C) -> C
+where
+    C: for<'a> Fn(&'a B, E) -> BoxFuture<'a, std::result::Result<O, Diagnostic>>,
+{
+    respond
 }
 
 /// A capability asks a Lambda function's role to allow an IAM statement.
@@ -249,7 +316,7 @@ impl Host for Function {
     type Env = Env;
 }
 
-impl<B> Function<B> {
+impl<B, E, R> Function<B, E, R> {
     /// The function's code is a prop like any other: the hash of what the
     /// program builds. It is worked out when the stack is planned, so the
     /// build runs then.
@@ -269,15 +336,6 @@ impl<B> Function<B> {
         self
     }
 
-    fn with_handler<B2>(self, serve: ServeFn<B2>) -> Function<B2> {
-        Function {
-            declaration: self.declaration,
-            build: self.build,
-            architecture: self.architecture,
-            serve: Some(serve),
-        }
-    }
-
     /// Memory in MB. Lambda scales CPU with it. Defaults to 256.
     pub fn memory(mut self, megabytes: impl Into<Input<u32>>) -> Self {
         self.declaration.set("memory", megabytes);
@@ -290,12 +348,6 @@ impl<B> Function<B> {
         self
     }
 
-    /// Give the function a public HTTPS URL that anyone can call.
-    pub fn url(mut self, public: bool) -> Self {
-        self.declaration.set::<bool>("url", public);
-        self
-    }
-
     /// Run on 64-bit ARM (Graviton).
     pub fn arm64(mut self) -> Self {
         self.architecture = Architecture::Arm64;
@@ -305,7 +357,8 @@ impl<B> Function<B> {
     }
 
     /// Set environment variables. Use a binding for anything a resource
-    /// provides, and a [`SecretValue`] for anything sensitive.
+    /// provides, and a [`SecretValue`] for anything sensitive: a secret
+    /// cannot be an environment variable.
     pub fn env<K: Into<String>, V: Into<Input<String>>>(
         mut self,
         variables: impl IntoIterator<Item = (K, V)>,
@@ -320,74 +373,25 @@ impl<B> Function<B> {
         self.build = build;
         self.with_code()
     }
+}
 
-    /// Serve HTTP: requests to the function's URL, or from API Gateway or
-    /// a load balancer.
-    ///
-    /// The handler is an async function of the function's bindings and the
-    /// request. It returns a response, a string, or JSON.
-    pub fn http<B2, F, R, E>(self, handler: F) -> Function<B2>
-    where
-        B2: Send + Sync + 'static,
-        F: for<'a> Handler<'a, B2, Request, Reply = std::result::Result<R, E>>
-            + Send
-            + Sync
-            + 'static,
-        R: lambda_http::IntoResponse + 'static,
-        E: std::fmt::Debug + Into<lambda_runtime::Diagnostic> + 'static,
-    {
-        let handler = Arc::new(handler);
-        self.with_handler(Arc::new(move |given: B2| {
-            let handler = handler.clone();
-            Box::pin(async move {
-                let given = Arc::new(given);
-                let service = lambda_http::service_fn(move |request: Request| {
-                    let (given, handler) = (given.clone(), handler.clone());
-                    async move { (*handler)(&given, request).await }
-                });
-                lambda_http::run(service).await.map_err(serve_failed)
-            })
-        }))
-    }
-
-    /// Serve events: anything that invokes the function with a JSON
-    /// payload.
-    ///
-    /// The handler is an async function of the function's bindings and an
-    /// [`Event`], whose payload is deserialized into the type the handler
-    /// asks for. What it returns is serialized as the result.
-    pub fn events<B2, A, F, R, E>(self, handler: F) -> Function<B2>
-    where
-        B2: Send + Sync + 'static,
-        A: DeserializeOwned + Send + 'static,
-        F: for<'a> Handler<'a, B2, Event<A>, Reply = std::result::Result<R, E>>
-            + Send
-            + Sync
-            + 'static,
-        R: Serialize + 'static,
-        E: std::fmt::Debug + Into<lambda_runtime::Diagnostic> + 'static,
-    {
-        let handler = Arc::new(handler);
-        self.with_handler(Arc::new(move |given: B2| {
-            let handler = handler.clone();
-            Box::pin(async move {
-                let given = Arc::new(given);
-                let service = lambda_runtime::service_fn(move |event: Event<A>| {
-                    let (given, handler) = (given.clone(), handler.clone());
-                    async move { (*handler)(&given, event).await }
-                });
-                // Keep the runtime and a deeply nested user future out of
-                // the enclosing future's layout. Allocate once per service.
-                let runtime: LocalBoxFuture<'_, _> = Box::pin(lambda_runtime::run(service));
-                runtime.await.map_err(serve_failed)
-            })
-        }))
+impl<B> Function<B, Request> {
+    /// Give the function a public HTTPS URL that anyone can call. Only a
+    /// function whose handler takes a [`Request`] has one.
+    pub fn url(mut self, public: bool) -> Self {
+        self.declaration.set::<bool>("url", public);
+        self
     }
 }
 
 /// A function with a handler is a resource. What makes it one that runs
-/// code is two methods: what its code is given, and how to run it.
-impl<B: Bindings<Function> + Send + Sync> Resource for Function<B> {
+/// code is what its code is given, what starts it, and how to run it.
+impl<B, E, R> Resource for Function<B, E, R>
+where
+    B: Bindings<Function> + Send + Sync,
+    E: Trigger<R>,
+    R: 'static,
+{
     const TYPE: &'static str = "AWS.Lambda.Function";
     const ORIGIN: &'static str = env!("CARGO_PKG_NAME");
     type Props = FunctionProps;
@@ -407,8 +411,23 @@ impl<B: Bindings<Function> + Send + Sync> Resource for Function<B> {
         Ok(())
     }
 
+    /// The handler's bindings, and beside them what the trigger needs.
     fn given(&self, cx: &Scope) -> Result<Given> {
-        Given::of::<Function, B>(cx)
+        let handler = Given::of::<Function, B>(cx)?;
+        let trigger = E::grant(cx)?;
+        if trigger.is_empty() {
+            return Ok(handler);
+        }
+        let handler = if handler.is_single() {
+            handler.nest(HANDLER_FIELD)?
+        } else {
+            handler
+        };
+        handler.join(trigger.nest(EVENT_FIELD)?)
+    }
+
+    fn companions(&self, cx: &Scope, this: &Handle<Self>) {
+        E::companions(cx, this);
     }
 
     fn run(self) -> Option<Run> {
@@ -416,12 +435,22 @@ impl<B: Bindings<Function> + Send + Sync> Resource for Function<B> {
         Some(Box::new(move || {
             Box::pin(async move {
                 let env = Env::new(aws_config::load_defaults(BehaviorVersion::latest()).await);
-                let wiring = wiring(&env.config).await?;
+                let wiring = handler_wiring(wiring(&env.config).await?);
                 let given: B = spelter::connect::<Function, B>(wiring, &env).await?;
                 serve(given).await
             })
         }))
     }
+}
+
+/// What the handler's bindings were wired, without what the trigger was.
+fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<String, Data> {
+    let event = format!("{EVENT_FIELD}.");
+    wiring.retain(|path, _| path != EVENT_FIELD && !path.starts_with(&event));
+    if let Some(single) = wiring.remove(HANDLER_FIELD) {
+        wiring.insert(String::new(), single);
+    }
+    wiring
 }
 
 /// A secret the function reads at start.
