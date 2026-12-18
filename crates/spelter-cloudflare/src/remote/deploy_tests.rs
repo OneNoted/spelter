@@ -260,7 +260,18 @@ mod every_binding {
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .find(|json| json.get("main_module").is_some())
             .expect("Wrangler's metadata");
-        assert_eq!(bindings(&ours), bindings(&expected));
+        // Wrangler still names a D1 database with `id`, which Cloudflare's
+        // API reference marks deprecated in favour of `database_id`, the
+        // field Spelter sends. That is the one difference, with one value.
+        let mut expected_bindings = bindings(&expected);
+        for binding in &mut expected_bindings {
+            if binding["type"] == "d1" {
+                let object = binding.as_object_mut().unwrap();
+                let id = object.remove("id").expect("Wrangler names the database");
+                assert!(object.insert("database_id".into(), id).is_none());
+            }
+        }
+        assert_eq!(bindings(&ours), expected_bindings);
         for field in ["main_module", "compatibility_date"] {
             assert_eq!(ours[field], expected[field], "{field}");
         }
