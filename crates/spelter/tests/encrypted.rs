@@ -2102,6 +2102,7 @@ struct Credentials {
 
 #[spelter::attrs]
 struct Credential {
+    id: String,
     owner: String,
     password: Secret,
 }
@@ -2123,6 +2124,7 @@ impl Provider<AccountKey> for Keyring {
         Ok(
             (!keys.hide && keys.live.iter().any(|(i, _)| i == req.identity.instance)).then(|| {
                 Found::ours(PublicCredential {
+                    id: format!("public-{}", req.identity.instance),
                     owner: req.identity.instance.to_owned(),
                 })
             }),
@@ -2143,7 +2145,11 @@ impl Provider<AccountKey> for Keyring {
             }
             Secret::new(value)
         };
-        Ok(Credential { owner, password })
+        Ok(Credential {
+            id: format!("public-{owner}"),
+            owner,
+            password,
+        })
     }
 
     async fn delete(&self, req: Delete<'_, AccountKey>) -> Result<()> {
@@ -2252,6 +2258,82 @@ async fn every_resumed_generator_retires_each_credential_it_previously_issued() 
             live[0].0
         );
         assert!(target.plan(&opts).await?.is_noop(), "{case}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_protected_generator_never_replaces_a_credential_whose_secret_is_missing() -> Result<()> {
+    use spelter::serde_json::{Value, from_slice, json, to_vec};
+    for lost_reply in [true, false] {
+        let keys = Keyring::default();
+        keys.0.lock().unwrap().lose_reply = lost_reply;
+        let root = tempfile::tempdir()?;
+        let opts = options();
+        let app = Stack::new("vault")
+            .state(LocalState::new(root.path()))
+            .state_key(Secret::new([2; 32]))
+            .provide(keys.clone())
+            .program(|cx| async move {
+                cx.add(AccountKey::new("Key").revision(1).protect());
+                Ok(())
+            });
+        let path = root.path().join("vault/unit/resources/Key.json");
+        if lost_reply {
+            assert!(
+                app.deploy(&opts)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lost create reply")
+            );
+        } else {
+            app.deploy(&opts).await?;
+            let mut row: Value = from_slice(&fs::read(&path)?)?;
+            row["status"] = json!({"pending":"create"});
+            for field in ["attrs", "access", "encrypted_attrs"] {
+                row["current"][field] = Value::Null;
+            }
+            fs::write(&path, to_vec(&row)?)?;
+        }
+        let before = app.export_state(&opts).await?;
+        let live = keys.0.lock().unwrap().live.clone();
+        assert_eq!(live.len(), 1);
+        let id = format!("public-{}", live[0].0);
+        for error in [
+            app.plan(&opts).await.unwrap_err(),
+            app.deploy(&opts).await.unwrap_err(),
+            app.deploy(&opts).await.unwrap_err(),
+        ] {
+            let msg = error.to_string();
+            for text in [
+                "Key",
+                &id,
+                "protected generator",
+                "no record of its secret",
+                "If nothing uses it, revoke",
+                "cargo spelter deploy --stage unit",
+                "If anything uses it",
+                "lost or changed",
+                "Do not revoke",
+                "trusted backup",
+            ] {
+                assert!(msg.contains(text), "{msg}");
+            }
+            assert!(!msg.contains(&live[0].1) && !msg.contains("without protection"));
+        }
+        assert!(app.forget_state(&opts, "Key").await.is_err());
+        assert_eq!(app.export_state(&opts).await?, before);
+        assert_eq!(keys.0.lock().unwrap().live, live);
+        if lost_reply {
+            keys.0.lock().unwrap().live.clear();
+            app.deploy(&opts).await?;
+            assert!(app.plan(&opts).await?.is_noop());
+            assert!(app.export_state(&opts).await?.rows["Key"].protect());
+            let keys = keys.0.lock().unwrap();
+            assert_eq!(keys.live.len(), 1);
+            assert_ne!(keys.live[0].1, live[0].1);
+        }
     }
     Ok(())
 }

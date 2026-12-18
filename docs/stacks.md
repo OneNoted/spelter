@@ -216,6 +216,14 @@ cx.add(
   protection and to what happens on removal even if the cloud object is
   unchanged. Check `protect` and `on_removal` (`delete`, `retain` or
   `destroy`) in each JSON change for a new value.
+
+  A protected generator whose creation was interrupted is the one case
+  where finishing the deploy can require a step outside the tool. If the
+  provider made the credential but the stage has no record of its secret,
+  protection prevents Spelter from replacing it. Check the public ID shown
+  in the refusal. If nothing uses it, revoke it at the provider and deploy
+  again. If anything uses it, leave it live and restore the stage from a
+  trusted backup.
 - `.retain()` leaves the physical object behind when the stack forgets it.
   `.destroy()` selects deletion, and is also the program's word that the
   object may go with whatever the service deletes along with it, such as

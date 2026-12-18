@@ -965,7 +965,8 @@ impl<'e> Engine<'e> {
                 && interrupted(row)
                 && provider.physical_key(current, props)? == current_key;
             if resume && provider.generates_secrets() {
-                if row.current().attrs().is_some() {
+                if row.status() == Status::Pending(Step::Delete) && row.current().attrs().is_some()
+                {
                     resume = false;
                 } else {
                     let found = self
@@ -977,7 +978,14 @@ impl<'e> Engine<'e> {
                             })
                         })
                         .await?;
-                    if found.as_ref().is_some_and(Observed::is_ours) {
+                    if let Some(issued) = found.as_ref().filter(|o| o.is_ours()) {
+                        if row.protect() {
+                            let credential = issued.attrs.get("id").unwrap_or(&issued.attrs);
+                            return Err(Error::conflict(format!(
+                                "the provider found credential {credential} for this protected generator, but the stage has no record of its secret. If nothing uses it, revoke it at the provider and run cargo spelter deploy --stage {} again. If anything uses it, the stage record was lost or changed. Do not revoke it. Restore the stage from a trusted backup",
+                                current.stage
+                            )));
+                        }
                         resume = false;
                     } else {
                         resumed = Some(found);
