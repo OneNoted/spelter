@@ -458,6 +458,74 @@ mod consumers {
         assert!(account.scripts.is_empty());
     }
 
+    #[tokio::test]
+    async fn replacing_a_consumer_at_the_same_script_requires_adoption() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let mut options = Options::stage("prod");
+        let deploy = |retries: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(jobs).max_retries(retries));
+            })
+        };
+        prebuilt(deploy(3).deploy(&options)).await.unwrap();
+        account
+            .lock()
+            .unwrap()
+            .consumers
+            .values_mut()
+            .next()
+            .unwrap()
+            .id = "replacement".into();
+        let before = account.lock().unwrap().writes.len();
+        let error = prebuilt(deploy(5).plan(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("adopt"), "{error}");
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+        options.adopt = true;
+        prebuilt(deploy(5).deploy(&options)).await.unwrap();
+        let account = account.lock().unwrap();
+        let consumer = account.consumers.values().next().unwrap();
+        assert_eq!(consumer.id, "replacement");
+        assert_eq!(consumer.settings["max_retries"], 5);
+    }
+
+    #[tokio::test]
+    async fn a_destroy_leaves_the_replacement_consumer_alone() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        account
+            .lock()
+            .unwrap()
+            .consumers
+            .values_mut()
+            .next()
+            .unwrap()
+            .id = "replacement".into();
+        let before = account.lock().unwrap().writes.len();
+        let _ = prebuilt(app(&server, &state, |_| {}).destroy(&options)).await;
+        let account = account.lock().unwrap();
+        assert!(
+            !account.writes[before..]
+                .iter()
+                .any(|w| w.contains("/consumers/")),
+            "{:?}",
+            account.writes
+        );
+        assert_eq!(account.consumers.values().next().unwrap().id, "replacement");
+    }
+
     /// How a queue is delivered is its consumer's: changing it updates
     /// the consumer, and the Worker is left as it is.
     #[tokio::test]

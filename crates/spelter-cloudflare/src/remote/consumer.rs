@@ -1,11 +1,5 @@
 //! A queue's consumer on Cloudflare: which Worker the queue delivers to,
 //! and how.
-//!
-//! A queue has one consumer. A consumer is this stack's when it delivers
-//! to the script its Worker uploaded, which carries the Worker's owner
-//! tag, or when it is the consumer this stack last recorded: then a
-//! consumer whose Worker was replaced, or that a renamed resource takes
-//! over, is changed in place, and the queue is never without one.
 
 use reqwest::Method;
 use serde::Deserialize;
@@ -208,16 +202,16 @@ impl Cloudflare {
             return Ok(None);
         };
         let found = attrs(&account, &queue, &consumer);
-        let recorded = request.attrs.and_then(|a| a.consumer_id.as_ref());
-        if consumer.script_name.as_deref() == Some(request.props.script.as_str())
-            || recorded == Some(&consumer.consumer_id)
-        {
-            return Ok(Some(Found::ours(found)));
+        if let Some(recorded) = request.attrs {
+            return Ok(
+                (recorded.consumer_id.as_ref() == Some(&consumer.consumer_id))
+                    .then(|| Found::ours(found)),
+            );
         }
         // A consumer this resource never recorded, that delivers to another
         // Worker of this stack: adopting it would leave two resources with
         // one consumer, so say what the program means instead.
-        if request.attrs.is_none()
+        if consumer.script_name.as_deref() != Some(request.props.script.as_str())
             && let Some(script) = &consumer.script_name
             && let Some(worker) = stack_worker(api, &account, script, request.identity).await?
         {
@@ -258,11 +252,7 @@ impl Cloudflare {
             {
                 existing
             }
-            Some(existing)
-                if existing.script_name.as_deref() == Some(props.script.as_str())
-                    || recorded == Some(&existing.consumer_id)
-                    || request.adopting =>
-            {
+            Some(existing) if recorded == Some(&existing.consumer_id) => {
                 // In place: a queue keeps delivering while its consumer
                 // moves to another script or changes its settings.
                 api.send(
@@ -288,8 +278,6 @@ impl Cloudflare {
         })
     }
 
-    /// Delete the consumer, if the queue still delivers to this Worker's
-    /// script. A consumer another resource has since taken over is left.
     pub(crate) async fn consumer_delete(&self, request: Delete<'_, Consumer>) -> Result<()> {
         let account = self.account_id()?;
         let api = self.api().await?;
@@ -299,7 +287,8 @@ impl Cloudflare {
         let Some(consumer) = worker_consumer(api, &account, &queue).await? else {
             return Ok(());
         };
-        if consumer.script_name.as_deref() != Some(request.props.script.as_str()) {
+        if request.attrs.and_then(|attrs| attrs.consumer_id.as_ref()) != Some(&consumer.consumer_id)
+        {
             return Ok(());
         }
         let path = format!(
