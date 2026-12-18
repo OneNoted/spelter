@@ -923,9 +923,8 @@ impl StateArchive {
         self.check(&self.stack, &self.stage)?;
         let mut archive = serde_json::to_value(self)?;
         archive.sort_all_objects();
-        Ok(crate::seal::hex(&Sha256::digest(serde_json::to_vec(
-            &archive,
-        )?)))
+        let hash = crate::seal::hex(&Sha256::digest(serde_json::to_vec(&archive)?));
+        Ok(format!("{}:{hash}", self.stage))
     }
 
     pub fn obsolete_format() -> Error {

@@ -23,7 +23,6 @@ pub struct Runtime {
     pub(crate) keys: Option<Arc<crate::keys::Keys>>,
     pub(crate) record: Option<spelter_core::WrappedKey>,
     pub(crate) installing: bool,
-    pub(crate) conversion: Option<(String, String)>,
     sleep: Arc<Sleep>,
     entropy: Arc<Entropy>,
 }
@@ -37,7 +36,6 @@ impl Runtime {
             keys: None,
             record: None,
             installing: false,
-            conversion: None,
             sleep: Arc::new(sleep),
             entropy: Arc::new(|bytes| {
                 getrandom::fill(bytes)
@@ -72,12 +70,6 @@ impl Runtime {
         self.source
             .as_deref()
             .map(|source| LazyLock::force(source).as_ref())
-    }
-
-    /// Permit explicit conversion of verified, never-protected stages.
-    pub fn temporarily_allow_state_protection(mut self, stage: String, digest: String) -> Self {
-        self.conversion = Some((stage, digest));
-        self
     }
 
     /// Never wait. For tests, where a retry should happen at once.

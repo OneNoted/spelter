@@ -32,7 +32,6 @@ impl Deploy {
         state: Option<Arc<dyn StateStore>>,
         key: Option<super::Protection>,
         next: Option<Arc<dyn crate::KeySource>>,
-        conversion: Option<(String, String)>,
     ) -> Self {
         let configure = move || {
             let mut runtime = runtime();
@@ -41,9 +40,6 @@ impl Deploy {
                     super::Protection::Raw(key) => runtime.state_key(key.into_exposed()),
                     super::Protection::Source(source) => runtime.key_source_with(source),
                 };
-            }
-            if let Some((stage, digest)) = conversion {
-                runtime = runtime.temporarily_allow_state_protection(stage, digest);
             }
             runtime
         };
@@ -623,8 +619,11 @@ impl App {
     }
 
     /// Bring a trusted, existing stage under its first wrapping source.
-    pub async fn protect_state(&self, options: &Options) -> Result<()> {
+    pub async fn protect_state(&self, options: &Options, digest: &str) -> Result<()> {
         options.require_full("state protect")?;
+        if options.stage.is_none() {
+            return Err(Error::invalid("state protect requires an explicit --stage"));
+        }
         let stage = self.stage(options)?;
         let state = self.deploy.state.as_ref();
         state
@@ -632,7 +631,7 @@ impl App {
             .await?
             .run(async |writer| {
                 let archive = self.snapshot(state, &stage).await?;
-                self.deploy.runtime.protect(writer, archive).await
+                self.deploy.runtime.protect(writer, archive, digest).await
             })
             .await
     }

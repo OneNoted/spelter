@@ -237,18 +237,12 @@ impl Runtime {
         if self.source.is_none() {
             return self.project(stack, stage, &mut archive.rows, &mut archive.outputs, None);
         }
-        if self.conversion.is_some() {
-            self.check_conversion(&archive)?;
-            return Err(Error::invalid(
-                "the pinned stage has no key record yet. Verify that this is the trusted original before converting. If already converted, restore the latest protected backup",
-            ));
-        }
         Err(Self::unkeyed_error(&archive.rows, archive.outputs.as_ref()))
     }
 
     fn legacy_error() -> Error {
         Error::invalid(
-            "legacy generated attributes require the original raw Stack::state_key and a pinned conversion in place. For a trusted 337c41f archive, restore it with that deployer in an isolated store first",
+            "legacy generated attributes require the original raw Stack::state_key. Run state digest FILE on a trusted export, then convert the existing stage in place. If the stage exists only as a 337c41f export, use the old deployer to restore it into an isolated store first",
         )
     }
 
@@ -277,24 +271,23 @@ impl Runtime {
             Self::legacy_error()
         } else {
             Error::invalid(
-                "this populated stage has no key record. If never protected, pin a trusted copy for conversion in place. If previously protected, restore a complete protected backup",
+                "this populated stage has no key record. If never protected, run state digest FILE on a trusted export first, then supply that digest for conversion in place. If previously protected, restore a complete protected backup",
             )
         }
     }
 
-    fn check_conversion(&self, archive: &StateArchive) -> Result<()> {
-        let Some((stage, digest)) = &self.conversion else {
-            if archive.is_empty() {
-                return Err(Error::invalid(
-                    "no conversion pinned in the stack. For a new stage, configure a key source and deploy normally",
-                ));
-            }
-            return Err(Self::unkeyed_error(&archive.rows, archive.outputs.as_ref())
-                .context("no conversion pinned in the stack"));
-        };
-        if stage != &archive.stage || digest != &archive.digest()? {
+    fn check_conversion(&self, archive: &StateArchive, digest: &str) -> Result<()> {
+        let (stage, _) = digest.split_once(':').ok_or_else(|| {
+            Error::invalid("invalid digest. Run state digest FILE on a trusted export and pass the entire result with --digest")
+        })?;
+        if stage != archive.stage {
             return Err(Error::invalid(
-                "the stage or digest differs from the pinned snapshot. Stop and investigate against the independent trusted backup. Do not copy a digest from this store",
+                "the stage in the supplied digest differs from --stage. Check the trusted export",
+            ));
+        }
+        if digest != archive.digest()? {
+            return Err(Error::invalid(
+                "the digest differs from the supplied snapshot. Stop and investigate against the independent trusted backup. Do not copy a digest from this store",
             ));
         }
         if archive.rows.values().any(|row| {
@@ -414,14 +407,19 @@ impl Runtime {
     }
 
     /// Only this explicit, locked operation may consume legacy material.
-    pub async fn protect(&self, writer: &dyn StateWriter, mut archive: StateArchive) -> Result<()> {
+    pub async fn protect(
+        &self,
+        writer: &dyn StateWriter,
+        mut archive: StateArchive,
+        digest: &str,
+    ) -> Result<()> {
         archive.check(&archive.stack, &archive.stage)?;
         if archive.key.is_some() {
             return Err(Error::conflict(
                 "this stage is already protected. Use rewrap to change the source or rotate-key to change the data key",
             ));
         }
-        self.check_conversion(&archive)?;
+        self.check_conversion(&archive, digest)?;
         let (stack, stage) = (&archive.stack, &archive.stage);
         let new = self.generate(stack, stage).await?;
         self.project(

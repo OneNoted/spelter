@@ -509,24 +509,20 @@ async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
     assert_eq!(check_seals(&to_value(&old)?, false), 1);
 
     let configured = || stack().state_key(Secret::new([9; 32]));
-    let normal = supplied(configured(), &cloud);
+    let protected = supplied(configured(), &cloud);
     for err in [
-        normal.plan(&opts).await.unwrap_err(),
-        normal.protect_state(&opts).await.unwrap_err(),
-        normal.state_protection(&opts).await.unwrap_err(),
+        protected.plan(&opts).await.unwrap_err(),
+        protected.state_protection(&opts).await.unwrap_err(),
     ] {
         let message = err.to_string();
         assert!(
-            message.contains("pin a trusted copy")
+            message.contains("state digest FILE")
                 && message.contains("backup")
                 && !message.contains("state protect"),
             "{message}"
         );
     }
-    let protected = supplied(
-        configured().temporarily_allow_state_protection("unit", old.digest()?),
-        &cloud,
-    );
+    let digest = old.digest()?;
     cloud.clear_log();
     let error = protected.plan(&opts).await.unwrap_err().to_string();
     assert!(error.contains("no key record") && !error.contains("state protect"));
@@ -536,12 +532,13 @@ async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
     assert!(protected.export_state(&opts).await.is_err());
     assert_eq!(plain.export_state(&opts).await?, old);
     let partial = spelter::Options::stage("unit").include("Site");
-    assert!(protected.protect_state(&partial).await.is_err());
+    assert!(protected.protect_state(&partial, &digest).await.is_err());
     let held = state.lock("app", "unit").await?;
-    assert!(protected.protect_state(&opts).await.is_err());
+    assert!(protected.state_digest(&opts).await.is_err());
+    assert!(protected.protect_state(&opts, &digest).await.is_err());
     drop(held);
-    protected.protect_state(&opts).await?;
-    assert!(protected.protect_state(&opts).await.is_err());
+    protected.protect_state(&opts, &digest).await?;
+    assert!(protected.protect_state(&opts, &digest).await.is_err());
     let (plan, saved) = protected.save_plan(&opts).await?;
     assert_eq!(plan.change("Site").unwrap().action, spelter::Action::Update);
     for text in [plan.to_string(), saved.render(false)] {
@@ -595,7 +592,6 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
         Stack::new("vault")
             .state(state)
             .state_key(Secret::new([key; 32]))
-            .temporarily_allow_state_protection("unit", archive.digest().unwrap())
             .program(|cx| async move {
                 let generated = cx.add(Password::new("First").label("First"));
                 Ok(outputs! { value:generated.password })
@@ -620,7 +616,7 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
             .await
             .unwrap_err()
             .to_string()
-            .contains("restore it with that deployer")
+            .contains("only as a 337c41f export")
     );
     state.lock("vault", "unit").await?.restore(&archive).await?;
     assert!(
@@ -642,12 +638,32 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
     assert!(first.plan(&opts).await.is_err());
     assert!(first.deploy(&opts).await.is_err());
     assert!(first.export_state(&opts).await.is_err());
-    assert!(app(state.clone(), 8).protect_state(&opts).await.is_err());
+    let digest = archive.digest()?;
+    let never = Stack::new("vault")
+        .state(state.clone())
+        .key_source_with(|| -> spelter::LocalKey {
+            panic!("contacted a source without the original raw key")
+        })
+        .program(|_| async { Ok(()) });
+    assert!(
+        never
+            .protect_state(&opts, &digest)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("original raw Stack::state_key")
+    );
+    assert!(
+        app(state.clone(), 8)
+            .protect_state(&opts, &digest)
+            .await
+            .is_err()
+    );
     assert_eq!(
         spelter::StateArchive::read(&state, "vault", "unit").await?,
         archive
     );
-    first.protect_state(&opts).await?;
+    first.protect_state(&opts, &digest).await?;
     let plan = first.plan(&opts).await?;
     assert!(
         plan.changes
@@ -987,24 +1003,20 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
     let plain = supplied(stack(), &cloud);
     let opts = options();
     plain.deploy(&opts).await?;
-    let keyed = supplied(
-        stack()
-            .state_key(Secret::new([2; 32]))
-            .temporarily_allow_state_protection("unit", plain.state_digest(&opts).await?),
-        &cloud,
-    );
+    let keyed = supplied(stack().state_key(Secret::new([2; 32])), &cloud);
+    let digest = plain.state_digest(&opts).await?;
     let dir = root.path().join("app/unit");
     let row = dir.join("resources/Site.json");
     let old = fs::read(&row)?;
     cloud.clear_log();
     // Interrupted before commit, then after publication but before any row.
     fs::create_dir(dir.join("restore.json.tmp"))?;
-    assert!(keyed.protect_state(&opts).await.is_err());
+    assert!(keyed.protect_state(&opts, &digest).await.is_err());
     fs::remove_dir(dir.join("restore.json.tmp"))?;
     assert_eq!(fs::read(&row)?, old);
     let stop = dir.join("resources/$format.json.tmp");
     fs::create_dir(&stop)?;
-    keyed.protect_state(&opts).await?;
+    keyed.protect_state(&opts, &digest).await?;
     assert!(dir.join("restore.json").exists());
     assert!(!keyed.plan(&opts).await?.is_noop());
     fs::remove_dir(stop)?;
@@ -1029,10 +1041,18 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
             .contains("no key record")
     );
     fs::write(&row, &new)?;
+    assert!(
+        keyed
+            .state_protection(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Restore the complete stage")
+    );
     for app in [&plain, &keyed] {
         assert!(app.deploy(&opts).await.is_err());
     }
-    assert!(keyed.protect_state(&opts).await.is_err());
+    assert!(keyed.protect_state(&opts, &digest).await.is_err());
     assert_eq!(fs::read(&row)?, new);
     assert!(!dir.join("key.json").exists());
     assert!(cloud.log().is_empty());
@@ -1060,12 +1080,19 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
     );
     let restored = Stack::new("vault")
         .state(store)
-        .temporarily_allow_state_protection("unit", only.digest()?)
         .state_key(Secret::new([7; 32]))
         .program(|_| async { Ok(()) });
     assert!(
         restored
-            .protect_state(&opts)
+            .state_protection(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Restore the complete stage")
+    );
+    assert!(
+        restored
+            .protect_state(&opts, &only.digest()?)
             .await
             .unwrap_err()
             .to_string()
@@ -1184,25 +1211,25 @@ async fn every_install_checks_the_source_before_publishing() -> Result<()> {
         Stack::new("app")
             .state(state.clone())
             .key_source(source)
-            .temporarily_allow_state_protection(
-                "unit",
-                spelter::StateArchive::empty("app", "unit")
-                    .digest()
-                    .unwrap(),
-            )
             .program(|_| async { Ok(()) })
     };
     let opts = options();
+    let digest = spelter::StateArchive::empty("app", "unit").digest()?;
     let good = app(slot(1, 0, false));
     assert!(app(slot(1, 0, true)).deploy(&opts).await.is_err());
     assert!(good.state_protection(&opts).await?.is_none());
     // Explicit conversion checks the projected archive once more before publication.
-    assert!(app(slot(1, 2, false)).protect_state(&opts).await.is_err());
+    assert!(
+        app(slot(1, 2, false))
+            .protect_state(&opts, &digest)
+            .await
+            .is_err()
+    );
     assert!(good.state_protection(&opts).await?.is_none());
     good.deploy(&opts).await?;
     let before = good.export_state(&opts).await?;
     assert!(
-        good.protect_state(&opts)
+        good.protect_state(&opts, &digest)
             .await
             .unwrap_err()
             .to_string()
@@ -1353,13 +1380,9 @@ async fn provider_upgrades_reseal_renamed_secret_properties() -> Result<()> {
         .await?
         .replace_stage(&from_value(old)?)
         .await?;
-    let next = supplied(
-        stack()
-            .state_key(Secret::new([2; 32]))
-            .temporarily_allow_state_protection("unit", first.state_digest(&opts).await?),
-        &cloud,
-    );
-    next.protect_state(&opts).await?;
+    let next = supplied(stack().state_key(Secret::new([2; 32])), &cloud);
+    next.protect_state(&opts, &first.state_digest(&opts).await?)
+        .await?;
     cloud.clear_log();
     next.deploy(&opts).await?;
     assert!(cloud.log().contains(&"rotate Site".into()));
@@ -1510,7 +1533,7 @@ async fn nonempty_unkeyed_stages_stop_before_source_contact() -> Result<()> {
         assert!(keyed.deploy(&opts).await.is_err());
         assert!(keyed.export_state(&opts).await.is_err());
         assert!(keyed.drift(&opts).await.is_err());
-        assert!(keyed.protect_state(&opts).await.is_err());
+        assert!(keyed.protect_state(&opts, "wrong").await.is_err());
     }
     Ok(())
 }
@@ -1569,13 +1592,9 @@ async fn conversion_discards_matching_and_different_digests_before_planning() ->
             .replace_stage(&from_value(archive)?)
             .await?;
         let configured = || stack().state_key(Secret::new([4; 32]));
-        supplied(
-            configured()
-                .temporarily_allow_state_protection("unit", plain.state_digest(&opts).await?),
-            &cloud,
-        )
-        .protect_state(&opts)
-        .await?;
+        supplied(configured(), &cloud)
+            .protect_state(&opts, &plain.state_digest(&opts).await?)
+            .await?;
         let app = supplied(configured(), &cloud);
         cloud.clear_log();
         app.rotate_state_key(&opts).await?;
@@ -1682,38 +1701,41 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
             .contains("generation instance")
     );
     let digest = archive.digest()?;
-    assert_eq!(
-        digest,
-        "def00e04a5df11ab9e05f1d9e7ee88e840e007f42e41ade942e25b96b65faf05"
-    );
+    let mut other = archive.clone();
+    other.stack = "another".into();
+    assert_ne!(other.digest()?, digest);
+    other = archive.clone();
+    other.stage = "staging".into();
+    assert_ne!(other.digest()?, digest);
     let store = spelter::MemoryState::new();
     let stack = || Stack::new("vault").state(store.clone());
-    let app = |stage| {
-        stack()
-            .state_key(Secret::new([7; 32]))
-            .temporarily_allow_state_protection(stage, &digest)
-            .program(|_| async { Ok(()) })
-    };
+    let pinned = stack()
+        .state_key(Secret::new([7; 32]))
+        .program(|_| async { Ok(()) });
     let opts = options();
-    let pinned = app("unit");
     store.lock("vault", "unit").await?.restore(&archive).await?;
     assert_eq!(pinned.state_digest(&opts).await?, digest);
     assert!(
-        app("different")
-            .protect_state(&opts)
+        pinned
+            .protect_state(&spelter::Options::default(), &digest)
             .await
             .unwrap_err()
             .to_string()
-            .contains("pinned snapshot")
+            .contains("--stage")
     );
-    pinned.protect_state(&opts).await?;
+    let wrong = digest.replacen("unit:", "staging:", 1);
+    let error = pinned.protect_state(&opts, &wrong).await.unwrap_err();
+    assert!(
+        error.to_string().contains("differs from --stage"),
+        "{error}"
+    );
+    pinned.protect_state(&opts, &digest).await?;
     let never = stack()
         .key_source_with(|| -> spelter::LocalKey {
             panic!("constructed a source before checking the pin")
         })
-        .temporarily_allow_state_protection("unit", &digest)
         .program(|_| async { Ok(()) });
-    for change in ["id", "outputs", "public", "private"] {
+    for change in ["id", "outputs", "public", "private", "inputs", "retired"] {
         let mut copy = to_value(&archive)?;
         let row = &mut copy["rows"]["First"];
         match change {
@@ -1724,6 +1746,8 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
             }
             "outputs" => copy["outputs"] = json!(null),
             "public" => row["retain"] = json!(true),
+            "inputs" => row["current"]["inputs"]["props"]["label"] = json!("Second"),
+            "retired" => row["retired"] = json!([{"instance":"old","props":{"label":"old"}}]),
             _ => row["current"]["encrypted_attrs"][1] = json!(42),
         }
         let changed = from_value(copy)?;
@@ -1734,16 +1758,16 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
             .await?;
         for candidate in [&pinned, &never] {
             let error = candidate
-                .protect_state(&opts)
+                .protect_state(&opts, &digest)
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("pinned snapshot") && !error.contains("state protect"),
+                error.contains("digest differs") && !error.contains("state protect"),
                 "{change}: {error}"
             );
             let refusal = candidate.plan(&opts).await.unwrap_err().to_string();
-            assert!(refusal.contains("pinned snapshot") && !refusal.contains("state protect"));
+            assert!(refusal.contains("original raw") && !refusal.contains("state protect"));
         }
         assert_eq!(
             spelter::StateArchive::read(&store, "vault", "unit").await?,
@@ -1755,7 +1779,10 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
         .await?
         .replace_stage(&archive)
         .await?;
-    pinned.protect_state(&opts).await?;
+    assert!(pinned.plan(&opts).await.is_err());
+    assert!(pinned.deploy(&opts).await.is_err());
+    assert!(pinned.protect_state(&opts, "").await.is_err());
+    assert_eq!(pinned.state_digest(&opts).await?, digest);
     Ok(())
 }
 

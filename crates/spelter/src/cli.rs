@@ -736,20 +736,23 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                     archive.check(app.name(), &app.stage(&options)?)?;
                     archive.digest()?
                 } else {
+                    eprintln!(
+                        "Warning: a digest of the current store proves nothing about its history. Prefer state digest FILE on an independent, trusted export."
+                    );
                     app.state_digest(&options).await?
                 };
                 write_stdout(|out| writeln!(out, "{digest}"))?;
             }
-            StateCommand::Protect { yes } => {
+            StateCommand::Protect { digest, yes } => {
                 let stage = app.stage(&options)?;
                 if !yes
                     && !ask(&format!(
-                        "Convert the pinned snapshot of {stage}? Continue only if the digest came from a trusted, never-protected copy. The next deploy will resend secrets."
+                        "Convert the snapshot of {stage} with digest {digest}? Continue only if the digest came from a trusted, never-protected copy. The next deploy will resend secrets."
                     ))
                 {
                     return Ok(ExitCode::FAILURE);
                 }
-                app.protect_state(&options).await?;
+                app.protect_state(&options, &digest).await?;
             }
             StateCommand::Protection => {
                 let info = app.state_protection(&options).await?;
@@ -968,9 +971,10 @@ mod tests {
         plain.deploy(&opts).await?;
         let mut keyed = stack()
             .state_key(crate::Secret::new([2; 32]))
-            .temporarily_allow_state_protection("unit", plain.state_digest(&opts).await?)
             .program(program);
-        keyed.protect_state(&opts).await?;
+        keyed
+            .protect_state(&opts, &plain.state_digest(&opts).await?)
+            .await?;
         let check = || Cli::parse_from(["app", "--stage", "unit", "plan", "--check"]);
         assert_eq!(
             execute(&mut keyed, check(), false).await?,
@@ -1040,7 +1044,6 @@ mod tests {
         let digest = crate::StateArchive::empty("app", "unit").digest()?;
         let mut original = stack()
             .state_passphrase::<Original>()
-            .temporarily_allow_state_protection("unit", &digest)
             .program(|_| async { Ok(()) });
         execute(
             &mut original,
@@ -1062,7 +1065,15 @@ mod tests {
         };
         execute(&mut offline, file("unit"), false).await?;
         assert!(execute(&mut offline, file("wrong"), false).await.is_err());
-        let protect = Cli::parse_from(["app", "--stage", "unit", "state", "protect", "--yes"]);
+        let protect = Cli::parse_from([
+            "app", "state", "protect", "--stage", "unit", "--digest", &digest, "--yes",
+        ]);
+        assert!(
+            Cli::try_parse_from(["app", "state", "protect", "--stage", "unit", "--yes"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["app", "state", "protect", "--digest", &digest, "--yes"]).is_err()
+        );
         execute(&mut original, protect, false).await?;
         let before = original.export_state(&opts).await?;
         let kdf = &before.key.as_ref().unwrap().payload["kdf"];

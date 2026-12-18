@@ -61,8 +61,6 @@ pub struct Stack {
     key: Option<Protection>,
     #[cfg(not(spelter_function))]
     next: Option<Arc<dyn crate::KeySource>>,
-    #[cfg(not(spelter_function))]
-    conversion: Option<(String, String)>,
 }
 
 impl Stack {
@@ -79,8 +77,6 @@ impl Stack {
             key: None,
             #[cfg(not(spelter_function))]
             next: None,
-            #[cfg(not(spelter_function))]
-            conversion: None,
         }
     }
 
@@ -191,23 +187,6 @@ impl Stack {
         self
     }
 
-    pub fn temporarily_allow_state_protection(
-        self,
-        stage: impl Into<String>,
-        digest: impl Into<String>,
-    ) -> Self {
-        #[cfg(not(spelter_function))]
-        return Self {
-            conversion: Some((stage.into(), digest.into())),
-            ..self
-        };
-        #[cfg(spelter_function)]
-        {
-            let _ = (stage, digest);
-            self
-        }
-    }
-
     /// Protect this stack with a client-side stage key service.
     #[cfg(not(spelter_function))]
     pub fn key_source(self, source: impl crate::KeySource) -> Self {
@@ -306,13 +285,7 @@ impl Stack {
             name: self.name,
             program,
             #[cfg(not(spelter_function))]
-            deploy: deploy::Deploy::new(
-                self.provide,
-                self.state,
-                self.key,
-                self.next,
-                self.conversion,
-            ),
+            deploy: deploy::Deploy::new(self.provide, self.state, self.key, self.next),
             #[cfg(not(spelter_function))]
             build: None,
         }
