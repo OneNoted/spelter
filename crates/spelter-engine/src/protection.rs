@@ -484,6 +484,33 @@ impl Runtime {
 }
 
 impl Engine<'_> {
+    pub(crate) fn check_records(&self, rows: &BTreeMap<String, Row>) -> Result<()> {
+        for row in rows.values() {
+            let Some(provider) = self.providers.select(row.kind(), row.current().provider()) else {
+                continue;
+            };
+            if row.recreating() && !provider.recreate_missing() {
+                return Err(Error::invalid(format!(
+                    "invalid archive row {:?}: the provider cannot recreate missing objects",
+                    row.id()
+                )));
+            }
+            if matches!(
+                row.status(),
+                spelter_core::Status::Live
+                    | spelter_core::Status::Pending(spelter_core::Step::Update)
+            ) && provider.generates_secrets()
+                && row.current().encrypted_attrs().is_none()
+            {
+                return Err(Error::invalid(format!(
+                    "{} is missing its encrypted attributes. Restore the complete stage from a trusted backup",
+                    row.id()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// A saved consumer proves this is not the first declaration. Check
     /// former IDs too, since the missing row could not have been renamed.
     pub(crate) fn check_missing_generators(

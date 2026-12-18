@@ -257,6 +257,8 @@ pub struct Row {
     origin: Option<String>,
     /// Where it is in its lifecycle.
     status: Status,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recreating: bool,
     /// What becomes of its object when it leaves the stack, as the last
     /// deploy recorded it. Written as `retain` and `destroy`.
     #[serde(flatten, with = "removal")]
@@ -314,6 +316,9 @@ impl Row {
     }
     pub fn origin(&self) -> Option<&str> {
         self.origin.as_deref()
+    }
+    pub fn recreating(&self) -> bool {
+        self.recreating
     }
     pub fn status(&self) -> Status {
         self.status
@@ -393,6 +398,53 @@ pub struct InputLink {
 }
 
 impl Row {
+    fn valid_checkpoint(&self) -> bool {
+        let observed = self.current.attrs.is_some();
+        let recorded = self.current.encrypted_attrs.is_some() || self.current.access.is_some();
+        let mut first = self.retired.iter().filter(|old| old.delete_first);
+        let pending_delete = first.next();
+        if pending_delete.is_some_and(|old| old.attrs.is_none() || self.recreating)
+            || first.next().is_some()
+        {
+            return false;
+        }
+        match self.status {
+            Status::Live | Status::Pending(Step::Update) => {
+                observed && !self.recreating && pending_delete.is_none()
+            }
+            Status::Pending(Step::Create) => !recorded,
+            Status::Pending(Step::Replace) => !recorded && !self.recreating,
+            Status::Pending(Step::Delete) => {
+                !self.protect
+                    && !self.retain()
+                    && (!recorded || (observed && !self.recreating && pending_delete.is_none()))
+            }
+        }
+    }
+
+    fn confirmed_reference(&self, id: &str) -> bool {
+        (self.current.attrs.is_some() && self.current.upstream.iter().any(|name| name == id))
+            || self.links.iter().any(|link| link.source.resource == id)
+            || self
+                .retired
+                .iter()
+                .any(|old| old.attrs.is_some() && old.upstream.iter().any(|name| name == id))
+    }
+
+    fn in_cycle_with(&self, other: &Row, rows: &BTreeMap<String, Row>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![self];
+        while let Some(row) = pending.pop() {
+            if row.id == other.id {
+                return true;
+            }
+            if seen.insert(&row.id) {
+                pending.extend(row.current.upstream.iter().filter_map(|id| rows.get(id)));
+            }
+        }
+        false
+    }
+
     /// The provenance of the last confirmed inputs.
     pub fn recorded(&self) -> Recorded {
         Recorded {
@@ -713,6 +765,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             kind,
             origin,
             status: Pending(Step::Create),
+            recreating: false,
             on_removal,
             protect,
             current: generation.start(),
@@ -756,6 +809,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             && generation.attrs.is_none() =>
         {
             let mut next = row.start_attempt(Pending(Step::Create), generation, on_removal, false);
+            next.recreating = true;
             next.protect |= protect;
             next
         }
@@ -803,6 +857,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
         {
             Row {
                 status: Live,
+                recreating: false,
                 links: recorded.links,
                 default_provider: recorded.default_provider,
                 on_removal,
@@ -995,6 +1050,32 @@ impl StateArchive {
         )
     }
 
+    fn check_attempts(rows: &BTreeMap<String, Row>) -> Result<()> {
+        for row in rows.values() {
+            if !row.valid_checkpoint() {
+                return Err(Error::invalid(format!("invalid archive row {:?}", row.id)));
+            }
+            if row.status != Status::Pending(Step::Create)
+                || row.recreating
+                || !row.retired.is_empty()
+            {
+                continue;
+            }
+            for other in rows.values() {
+                if other.id != row.id
+                    && other.confirmed_reference(&row.id)
+                    && !row.in_cycle_with(other, rows)
+                {
+                    return Err(Error::invalid(format!(
+                        "invalid archive row {:?}: {} refers to an unconfirmed first create",
+                        row.id, other.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check all identities before making a replacement durable.
     pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
         let mut instances = BTreeSet::new();
@@ -1008,15 +1089,11 @@ impl StateArchive {
                     )));
                 }
             }
-            if id != &row.id
-                || crate::invalid_id(id).is_some()
-                || row.kind.is_empty()
-                || (row.status == Status::Live && row.current.attrs.is_none())
-            {
+            if id != &row.id || crate::invalid_id(id).is_some() || row.kind.is_empty() {
                 return Err(Error::invalid(format!("invalid archive row {id:?}")));
             }
         }
-        Ok(())
+        Self::check_attempts(rows)
     }
 }
 

@@ -557,6 +557,7 @@ impl<'e> Engine<'e> {
             ));
         }
         let rows = Row::index(rows)?;
+        self.check_records(&rows)?;
         let kinds = self
             .options
             .selection
@@ -734,16 +735,10 @@ impl<'e> Engine<'e> {
             interrupted |=
                 !crate::inspection::same_statement(requested.as_ref(), row.current().access());
         }
-        let Some(attrs) = &row.current().attrs() else {
-            // Never confirmed, so there is nothing to compare with.
-            return Ok(Settled {
-                action: Action::Update,
-                conditional: false,
-                delete_first: false,
-                attrs: Tree::Leaf(Opaque::Unknown),
-                diff,
-            });
-        };
+        let attrs = row
+            .current()
+            .attrs()
+            .ok_or_else(|| Error::invalid(format!("invalid archive row {:?}", row.id())))?;
         if provider.generates_secrets() && row.current().encrypted_attrs().is_none() {
             return Err(Error::invalid(format!(
                 "{} is missing its encrypted attributes. Restore the complete stage from a trusted backup",
