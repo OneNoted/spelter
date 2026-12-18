@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use spelter_cloudflare::worker::Service;
 use spelter_cloudflare::{d1, kv, queues, r2};
-use worker_parity::{Answer, CallsDeps, echo};
+use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 /// The calls' forms in memory.
 fn memory() -> CallsDeps {
@@ -28,56 +28,44 @@ fn memory() -> CallsDeps {
         rows: d1::Sql::memory(),
         letters: queues::Send::memory(),
         echo: Service::answering(|request| echo(&(), request)),
-        arrived: kv::Store::memory(),
     }
 }
 
-/// Where Cloudflare documents another answer than local Wrangler gives,
-/// by the call's label: the documented answer, and the page.
-fn documented() -> Vec<(&'static str, Answer, &'static str)> {
-    const QUEUES: &str = "https://developers.cloudflare.com/queues/platform/limits/";
-    vec![(
-        // "Maximum messages per sendBatch call: 100 (or 256KB in total)",
-        // and "1 KB is measured as 1000 bytes": 4 messages of 64,001
-        // bytes are over. Local Wrangler takes them.
-        "QueueSendBatch(4, 63990)",
-        Answer::Refused {
-            kind: "Other".into(),
-            message: "Queue send failed: the batch is 256004 bytes as JSON, over the 256000 a batch takes (15000)".into(),
-        },
-        QUEUES,
-    )]
-}
-
-/// What a refusal says that a handler can act on: its kind, and the
-/// service's code where its message has one (KV's status, R2's and
-/// Queues' number, SQLite's code), else the whole message.
-fn decisive(answer: &Answer) -> Answer {
-    let Answer::Refused { kind, message } = answer else {
-        return answer.clone();
+// https://developers.cloudflare.com/queues/platform/limits/ uses decimal KB.
+// Local refusals give only a generic error. Check that whole message and
+// the size detail supplied in memory independently, including the batch
+// which the local runtime accepts above the documented limit.
+fn queue_limits(call: &Call) -> Option<(Answer, Answer)> {
+    let refusal = |message: String| Answer::Refused {
+        kind: "Other".into(),
+        message,
     };
-    let code = || -> Option<String> {
-        if let Some(open) = message.rfind('(')
-            && let Some(number) = message[open + 1..].strip_suffix(')')
-            && number.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Some(format!("({number})"));
+    let local = refusal("Unknown Internal Error (15000)".into());
+    let reason = match call {
+        Call::QueueSend(127990) | Call::QueueSendBatch(1, 127990) => {
+            "the message is 128001 bytes as JSON, over the 128000 a queue takes"
         }
-        if let Some((_, rest)) = message.split_once(" failed: ")
-            && rest.len() >= 3
-            && rest.as_bytes()[..3].iter().all(u8::is_ascii_digit)
-        {
-            return Some(rest[..3].to_owned());
+        Call::QueueSend(200000) => {
+            "the message is 200011 bytes as JSON, over the 128000 a queue takes"
         }
-        message
-            .split(|c: char| !(c.is_ascii_uppercase() || c == '_'))
-            .find(|word| word.starts_with("SQLITE_"))
-            .map(str::to_owned)
+        Call::QueueSendBatch(101, 10) => "the batch holds 101 messages, over the 100 a batch takes",
+        Call::QueueSendBatch(3, 100000) => {
+            "the batch is 300033 bytes as JSON, over the 256000 a batch takes"
+        }
+        Call::QueueSendBatch(4, 63990) => {
+            "the batch is 256004 bytes as JSON, over the 256000 a batch takes"
+        }
+        _ => return None,
     };
-    Answer::Refused {
-        kind: kind.clone(),
-        message: code().unwrap_or_else(|| message.clone()),
-    }
+    let local = if matches!(call, Call::QueueSendBatch(4, 63990)) {
+        Answer::Done
+    } else {
+        local
+    };
+    Some((
+        local,
+        refusal(format!("Queue send failed: {reason} (15000)")),
+    ))
 }
 
 /// `GET path` on the Worker `dev` serves, and the body.
@@ -141,7 +129,7 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
     // recorded there, to compare the forms in memory again without a
     // Worker, as when each is broken in turn to see that this test notices.
     let recorded = std::env::var_os("SPELTER_PARITY_RECORDED");
-    let (live, arrivals): (Vec<(String, Answer)>, Option<Vec<String>>) = match recorded
+    let (live, arrivals): (Vec<(String, Answer)>, Option<Vec<Delivery>>) = match recorded
         .as_ref()
         .filter(|path| std::path::Path::new(path).exists())
     {
@@ -167,78 +155,121 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
     let deps = memory();
     let in_memory = worker_parity::run(&deps, &worker_parity::the_calls()).await;
     assert_eq!(live.len(), in_memory.len());
-    let documented = documented();
     let mut differences = Vec::new();
-    for ((label, deployed), (_, remembered)) in live.iter().zip(&in_memory) {
-        let shown = |answer: &Answer| {
-            let text = format!("{answer:?}");
-            text.chars().take(300).collect::<String>()
-        };
-        match documented.iter().find(|(case, _, _)| case == label) {
-            Some((_, answer, page)) => {
-                println!(
-                    "documented, not local Wrangler's answer: {label}: Wrangler {}, documented {} ({page})",
-                    shown(deployed),
-                    shown(answer)
-                );
-                if decisive(remembered) != decisive(answer) {
-                    differences.push(format!(
-                        "{label}: documented {} ({page}), memory {}",
-                        shown(answer),
-                        shown(remembered)
-                    ));
-                }
+    let mut extras = Vec::new();
+    for (call, ((label, deployed), (name, remembered))) in worker_parity::the_calls()
+        .iter()
+        .zip(live.iter().zip(&in_memory))
+    {
+        assert_eq!(label, name);
+        let same = if let Some((local, expected)) = queue_limits(call) {
+            if let Call::QueueSendBatch(count, size) = call
+                && local == Answer::Done
+            {
+                extras.extend(std::iter::repeat_n("x".repeat(*size), *count));
             }
-            None if decisive(deployed) != decisive(remembered) => differences.push(format!(
+            deployed == &local && remembered == &expected
+        } else {
+            deployed == remembered
+        };
+        if !same {
+            let shown = |answer: &Answer| match answer {
+                Answer::Keys(keys) => format!("{} keys, last {:?}", keys.len(), keys.last()),
+                _ => format!("{answer:?}"),
+            };
+            differences.push(format!(
                 "{label}:\n    Wrangler {}\n    memory   {}",
                 shown(deployed),
                 shown(remembered)
-            )),
-            None => {}
+            ));
+        }
+        if let Call::D1Query(_, params, worker_parity::Read::Integer) = call
+            && let [worker_parity::Param::Bool(value)] = params.as_slice()
+            && deployed != &Answer::Json(serde_json::json!([i64::from(*value)]))
+        {
+            differences.push(format!("{label}: bound boolean became {deployed:?}"));
+        }
+        for answer in [deployed, remembered] {
+            if let Answer::Refused { message, .. } = answer
+                && [
+                    "file://",
+                    "/home/",
+                    "/tmp/",
+                    ".wasm:",
+                    ".js:",
+                    "\n    at ",
+                    "JsValue(",
+                ]
+                .iter()
+                .any(|trace| message.contains(trace))
+            {
+                differences.push(format!("{label}: stack or path in {message}"));
+            }
         }
     }
 
-    // What the queue delivered is what the queue in memory kept, but for
-    // a batch local Wrangler takes and the documentation does not.
-    let mut kept: Vec<String> = deps.letters.sent().into_iter().map(|l| l.body).collect();
-    kept.sort();
-    let mut not_documented = Vec::new();
-    for (call, (label, deployed)) in worker_parity::the_calls().iter().zip(&live) {
-        if let worker_parity::Call::QueueSendBatch(count, size) = call
-            && *deployed == Answer::Done
-            && documented.iter().any(|(case, _, _)| case == label)
-        {
-            not_documented.extend(std::iter::repeat_n(*size, *count));
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let arrived = loop {
-        let mut arrived: Vec<String> = match &arrivals {
-            Some(arrived) => arrived.clone(),
-            None => serde_json::from_slice(&get("/arrived")).unwrap(),
-        };
-        for size in &not_documented {
-            if let Some(at) = arrived.iter().position(|body| body.len() == *size) {
-                arrived.remove(at);
+    let batch = queues::Batch::<Letters>::new(deps.letters.sent());
+    let kept = worker_parity::process(&batch).await.unwrap();
+    let marks = batch.retried();
+    let retried: Vec<_> = kept
+        .iter()
+        .filter(|d| marks.contains(&d.id))
+        .map(|d| d.body.as_str())
+        .collect();
+    let expected = ["fail", "retry"];
+    let mut arrived = match arrivals {
+        Some(recorded) => recorded,
+        None => {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let all = loop {
+                let all: Vec<Delivery> = serde_json::from_slice(&get("/arrived")).unwrap();
+                if all.len() >= kept.len() + extras.len() + expected.len()
+                    || Instant::now() > deadline
+                {
+                    break all;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
+            if let Some(path) = recorded {
+                std::fs::write(path, serde_json::to_vec(&(&live, &all)).unwrap()).unwrap();
             }
+            all
         }
-        arrived.sort();
-        if arrived.len() >= kept.len() || Instant::now() > deadline {
-            break arrived;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    if let Some(path) = recorded.filter(|_| arrivals.is_none()) {
-        let all: Vec<String> = serde_json::from_slice(&get("/arrived")).unwrap();
-        std::fs::write(path, serde_json::to_vec(&(&live, all)).unwrap()).unwrap();
+    for extra in extras {
+        if let Some(index) = arrived
+            .iter()
+            .position(|d| d.attempt == 1 && d.body == extra)
+        {
+            arrived.remove(index);
+        } else {
+            differences.push("missing local delivery above the documented batch limit".into());
+        }
     }
-    if arrived != kept {
+    let (first, later): (Vec<_>, Vec<_>) = arrived.iter().partition(|d| d.attempt == 1);
+    if first.len() != kept.len()
+        || first
+            .iter()
+            .zip(&kept)
+            .any(|(a, b)| a.body != b.body || a.attempt != b.attempt)
+    {
+        let sizes =
+            |messages: &[&Delivery]| messages.iter().map(|d| d.body.len()).collect::<Vec<_>>();
         differences.push(format!(
-            "the queue delivered {} messages of {:?} bytes, and the queue in memory kept {} of {:?} bytes",
-            arrived.len(),
-            arrived.iter().map(String::len).collect::<Vec<_>>(),
-            kept.len(),
-            kept.iter().map(String::len).collect::<Vec<_>>(),
+            "queue delivery order or contents: Wrangler {:?}, memory {:?}",
+            sizes(&first),
+            sizes(&kept.iter().collect::<Vec<_>>())
+        ));
+    }
+    let redelivered: Vec<_> = later.iter().map(|d| d.body.as_str()).collect();
+    if retried != expected
+        || redelivered != expected
+        || later
+            .iter()
+            .any(|d| d.attempt != 2 || !first.iter().any(|a| a.id == d.id && a.body == d.body))
+    {
+        differences.push(format!(
+            "queue retries: Wrangler {redelivered:?}, memory {retried:?}, expected {expected:?}"
         ));
     }
     assert!(

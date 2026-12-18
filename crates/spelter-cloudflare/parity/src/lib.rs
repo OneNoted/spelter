@@ -18,8 +18,6 @@ pub struct Letter {
 spelter::declare! {
     /// The namespace the calls use.
     pub Store: kv::Namespace = kv::Namespace::new("Store");
-    /// What the consumer received, by message ID.
-    pub Arrived: kv::Namespace = kv::Namespace::new("Arrived");
     /// The bucket the calls use.
     pub Files: r2::Bucket = r2::Bucket::new("Files");
     /// The database the calls use.
@@ -32,6 +30,9 @@ spelter::declare! {
     pub Calls: Worker<CallsDeps> = Worker::new("Calls")
         .handler(calls)
         .handler(receive)
+        .batch_size(10)
+        .max_retries(1)
+        .max_concurrency(1)
         .public();
 }
 
@@ -43,7 +44,6 @@ pub struct CallsDeps {
     pub rows: d1::Sql<Rows>,
     pub letters: queues::Send<Letters>,
     pub echo: Service<Echo>,
-    pub arrived: kv::Store<Arrived>,
 }
 
 /// What a handler saw of one call.
@@ -140,6 +140,7 @@ pub enum Call {
     R2List(String),
     /// A message whose body is this many `x`s.
     QueueSend(usize),
+    QueueDecisions,
     QueueSendText(String),
     /// This many messages, each with a body of so many `x`s.
     QueueSendBatch(usize, usize),
@@ -269,19 +270,26 @@ pub fn the_calls() -> Vec<Call> {
         R2List(s("page/")),
         R2List(s("")),
         // Queues: the limit is on the message as sent.
+        sql("CREATE TABLE deliveries (batch TEXT)", vec![]),
+        QueueDecisions,
         QueueSend(10),
         QueueSendText(s("a\u{1}b \"quoted\" é \u{10000}")),
-        QueueSend(127_000),
+        QueueSend(128_000 - 12),
         QueueSend(128_000 - 11),
         QueueSend(128_000 - 10),
         QueueSend(200_000),
+        QueueSendBatch(0, 0),
         QueueSendBatch(2, 10),
+        QueueSendBatch(99, 10),
         QueueSendBatch(100, 10),
         QueueSendBatch(101, 10),
         QueueSendBatch(3, 100_000),
         // 4 of 64,000 bytes as JSON: 256,000 in all, and 4 more bytes.
+        QueueSendBatch(4, 64_000 - 12),
         QueueSendBatch(4, 64_000 - 11),
         QueueSendBatch(4, 64_000 - 10),
+        QueueSendBatch(1, 128_000 - 12),
+        QueueSendBatch(1, 128_000 - 11),
         QueueSendBatch(1, 128_000 - 10),
         // D1: what a bound value becomes, and what comes back.
         sql(
@@ -400,6 +408,8 @@ pub fn the_calls() -> Vec<Call> {
         sql("SELECT 1", vec![Param::Integer(1)]),
         sql("INSERT INTO t (id) VALUES (?1)", vec![Param::Integer(1)]),
         sql("SELEC 1", vec![]),
+        sql("   SELEC 2", vec![]),
+        sql("SELECT 1;    SELECT missing", vec![]),
         query("SELECT nope FROM t", vec![], Read::Json),
         sql("INSERT INTO t (id) VALUES (?1)", vec![]),
         sql("CREATE TABLE u (n INTEGER UNIQUE NOT NULL CHECK(n > 0))", vec![]),
@@ -447,6 +457,15 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
         R2GetText(key) => Answer::of(deps.files.get_text(key).await, text),
         R2Delete(key) => Answer::of(deps.files.delete(key).await, done),
         R2List(prefix) => Answer::of(deps.files.list(prefix).await, Answer::Keys),
+        QueueDecisions => Answer::of(
+            deps.letters
+                .send_batch(
+                    ["ok", "fail", "ack", "retry", "ack then fail"]
+                        .map(|body| Letter { body: s(body) }),
+                )
+                .await,
+            done,
+        ),
         QueueSend(size) => Answer::of(deps.letters.send(&Letter { body: x(*size) }).await, done),
         QueueSendText(body) => Answer::of(
             deps.letters.send(&Letter { body: body.clone() }).await,
@@ -589,11 +608,15 @@ pub const CHUNK: usize = 400;
 
 async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
     if request.path() == "/arrived" {
-        let mut bodies = Vec::new();
-        for key in deps.arrived.list("").await? {
-            bodies.extend(deps.arrived.get(&key).await?);
+        let rows = deps
+            .rows
+            .query::<One<String>>("SELECT batch AS v FROM deliveries ORDER BY rowid", &[])
+            .await?;
+        let mut deliveries = Vec::new();
+        for row in rows {
+            deliveries.extend(serde_json::from_str::<Vec<Delivery>>(&row.v)?);
         }
-        return Response::json(&bodies);
+        return Response::json(&deliveries);
     }
     let index = request
         .path()
@@ -605,11 +628,59 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
     Response::json(&run(deps, chunk).await)
 }
 
-/// Keep each message's body, by its ID.
-async fn receive(deps: &CallsDeps, batch: queues::Batch<Letters>) -> Result<()> {
+#[derive(Serialize, Deserialize)]
+pub struct Delivery {
+    pub id: String,
+    pub attempt: u32,
+    pub body: String,
+}
+
+pub async fn process(batch: &queues::Batch<Letters>) -> Result<Vec<Delivery>> {
+    let mut deliveries = Vec::new();
     batch
-        .process(|message| async move { deps.arrived.put(&message.id, &message.body.body).await })
-        .await
+        .process(|message| {
+            let body = message.body.body.as_str();
+            let first = message.attempts == 1;
+            if first {
+                match body {
+                    "ack" => {
+                        message.ack();
+                        message.retry();
+                    }
+                    "retry" => {
+                        message.retry();
+                        message.ack();
+                    }
+                    "ack then fail" => message.ack(),
+                    _ => {}
+                }
+            }
+            let failed = first && matches!(body, "fail" | "ack then fail");
+            deliveries.push(Delivery {
+                id: message.id,
+                attempt: message.attempts,
+                body: message.body.body,
+            });
+            async move {
+                if failed {
+                    return Err(spelter::Error::msg("delivery failed"));
+                }
+                Ok(())
+            }
+        })
+        .await?;
+    Ok(deliveries)
+}
+
+async fn receive(deps: &CallsDeps, batch: queues::Batch<Letters>) -> Result<()> {
+    let deliveries = process(&batch).await?;
+    deps.rows
+        .execute(
+            "INSERT INTO deliveries VALUES (?1)",
+            &[serde_json::to_string(&deliveries)?.into()],
+        )
+        .await?;
+    Ok(())
 }
 
 /// What the service binding reaches: the request as it arrived, a status

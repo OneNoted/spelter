@@ -267,6 +267,11 @@ mod limits {
     }
 
     pub(super) fn batch<T: Serialize>(messages: &[T]) -> spelter::Result<()> {
+        if messages.is_empty() {
+            return Err(spelter::Error::msg(
+                "sendBatch() requires at least one message",
+            ));
+        }
         if messages.len() > MOST_MESSAGES {
             return Err(refused(format!(
                 "the batch holds {} messages, over the {MOST_MESSAGES} a batch takes",

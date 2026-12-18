@@ -215,15 +215,8 @@ fn refused(error: rusqlite::Error) -> spelter::Error {
     };
     let message = match error {
         rusqlite::Error::SqlInputError {
-            error,
-            msg,
-            offset,
-            sql,
-        } => {
-            let leading = sql.len() - sql.trim_start().len();
-            let offset = (offset as usize).saturating_sub(leading);
-            format!("{msg} at offset {offset}: {}", code(error.code))
-        }
+            error, msg, offset, ..
+        } => format!("{msg} at offset {offset}: {}", code(error.code)),
         rusqlite::Error::SqliteFailure(error, Some(message)) => {
             match extended(error.extended_code.into()) {
                 Some(extended) => format!("{message}: {} (extended: {extended})", code(error.code)),
@@ -259,7 +252,14 @@ fn each<T>(
         // statement comes, and what ran before is rolled back.
         let mut parameters_before = false;
         let mut statements = rusqlite::Batch::new(connection, sql);
-        while let Some(mut statement) = statements.next().map_err(refused)? {
+        while let Some(mut statement) = statements.next().map_err(|mut error| {
+            if !results.is_empty()
+                && let rusqlite::Error::SqlInputError { offset, sql, .. } = &mut error
+            {
+                *offset -= (sql.len() - sql.trim_start().len()) as i32;
+            }
+            refused(error)
+        })? {
             if parameters_before {
                 return Err(spelter::Error::msg(
                     "D1_ERROR: When executing multiple SQL statements in a single call, only the last statement can have parameters.",
