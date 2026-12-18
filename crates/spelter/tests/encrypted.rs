@@ -1646,7 +1646,14 @@ async fn a_remote_generator_requires_its_row_only_after_a_consumer_refers_to_it(
     );
     let before = cloud.get("db").unwrap();
     let mut archive = app.export_state(&opts).await?;
-    archive.rows.remove("Key").unwrap();
+    let mut pending = to_value(archive.rows.remove("Key").unwrap())?;
+    pending["status"] = json!({"pending":"create"});
+    pending["current"]["attrs"] = json!(null);
+    pending["current"]
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_attrs");
+    pending["current"].as_object_mut().unwrap().remove("access");
     cloud.clear_log();
     for reference in ["links", "current", "retired"] {
         let mut copy = to_value(&archive)?;
@@ -1662,6 +1669,15 @@ async fn a_remote_generator_requires_its_row_only_after_a_consumer_refers_to_it(
                 "version":1,"instance":"previous","props":{},"attrs":{},"upstream":["Key"]
             }]);
         }
+        let mut attempt: spelter::StateArchive = from_value(copy.clone())?;
+        attempt
+            .rows
+            .insert("Key".into(), from_value(pending.clone())?);
+        let error = attempt.check("remote", "unit").unwrap_err().to_string();
+        assert!(
+            error.contains("Consumer refers to an unconfirmed first create"),
+            "{reference}: {error}"
+        );
         store
             .lock("remote", "unit")
             .await?
@@ -1721,7 +1737,7 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
             .await
             .unwrap_err()
             .to_string()
-            .contains("--stage")
+            .contains("state protect requires an explicit --stage")
     );
     let wrong = digest.replacen("unit:", "staging:", 1);
     let error = pinned.protect_state(&opts, &wrong).await.unwrap_err();

@@ -20,8 +20,9 @@ struct Checkpoint {
     protected: bool,
     retained: bool,
     recreating: bool,
-    retired: bool,
-    delete_first: bool,
+    retired_observed: bool,
+    retired_unobserved: bool,
+    delete_first: Option<bool>,
 }
 
 impl From<&Row> for Checkpoint {
@@ -34,8 +35,19 @@ impl From<&Row> for Checkpoint {
             protected: row.protect(),
             retained: row.retain(),
             recreating: row.recreating(),
-            retired: !row.retired().is_empty(),
-            delete_first: row.retired().iter().any(|old| old.delete_first()),
+            retired_observed: row
+                .retired()
+                .iter()
+                .any(|old| !old.delete_first() && old.attrs().is_some()),
+            retired_unobserved: row
+                .retired()
+                .iter()
+                .any(|old| !old.delete_first() && old.attrs().is_none()),
+            delete_first: row
+                .retired()
+                .iter()
+                .find(|old| old.delete_first())
+                .map(|old| old.attrs().is_some()),
         }
     }
 }
@@ -170,6 +182,18 @@ fn variants(row: &Row) -> Vec<Row> {
         *slot = if slot.is_null() { value } else { Value::Null };
         variants.push(serde_json::from_value(changed).unwrap());
     }
+    for (index, old) in row.retired().iter().enumerate() {
+        let mut changed = original.clone();
+        changed["retired"][index]["attrs"] = if old.attrs().is_some() {
+            Value::Null
+        } else {
+            json!({})
+        };
+        variants.push(serde_json::from_value(changed).unwrap());
+    }
+    let mut changed = original;
+    changed["recreating"] = json!(!row.recreating());
+    variants.push(serde_json::from_value(changed).unwrap());
     variants
 }
 
@@ -232,7 +256,7 @@ pub(super) fn check(rows: &BTreeMap<String, Row>) {
             let next = Checkpoint::from(&changed);
             let first = changed.status() == Status::Pending(Step::Create)
                 && !next.recreating
-                && !next.retired;
+                && changed.retired().is_empty();
             edited.insert(row.id().into(), changed);
             if StateArchive::check_rows(&edited).is_ok() {
                 assert!(WITNESSES.contains_key(&next), "{class:?} -> {next:?}");

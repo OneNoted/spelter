@@ -270,7 +270,8 @@ async fn stale_scratch_recovery_respects_locks_and_remote_rows() -> Result<()> {
     let before = app.export_state(&opts).await?;
     let dev = || app.deploy_dev_cached("dev", Cloud::default(), cache.path());
     let held = state.lock("suite", "dev").await?;
-    assert!(dev().await.is_err());
+    let error = dev().await.unwrap_err().to_string();
+    assert!(error.contains("another deploy"), "{error}");
     drop(held);
     let error = dev().await.unwrap_err().to_string();
     assert!(
