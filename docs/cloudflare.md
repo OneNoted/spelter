@@ -153,6 +153,14 @@ then runs in an ordinary native test; see the tests in
 [Triage's test](../examples/triage/tests/route.rs). Lambda has the same
 forms under the same names; see [Testing handlers](aws.md#testing-handlers).
 
+Unlike Lambda's, these forms are not yet checked call by call against the
+service. Lambda's are compared with the AWS Emulator by a
+[differential test](../examples/jobs/tests/differential.rs); the same for
+KV, R2, queues and D1 needs a Worker that makes a fixed list of calls
+under local Wrangler and hands back the answers, which does not exist yet.
+Until it does, a test that passes against a form in memory says nothing
+about an edge case such as a missing key, a range or a large value.
+
 ```toml
 [dev-dependencies]
 spelter-cloudflare = { version = "0.1", features = ["testing"] }

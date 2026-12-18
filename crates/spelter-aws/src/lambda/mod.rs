@@ -78,7 +78,7 @@ pub use trigger::{Answer, HANDLER_ERROR, Respond, Trigger, context, diagnose, se
 
 /// The name a declaration type was given: `Publish` for
 /// `declare! { pub Publish: ... }`, or the last segment of its Rust path.
-#[cfg(all(feature = "invoke", feature = "testing", not(spelter_function)))]
+#[cfg(feature = "invoke")]
 pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
     if D::NAME.is_empty() {
         let full = std::any::type_name::<D>();
