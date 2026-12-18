@@ -20,12 +20,15 @@ runtime and check the exact name in the log before removing anything.
 | `scripts/check postgres` | `initdb` and `pg_ctl` on PATH or in `PG_BIN`. Starts a temporary server on a private Unix socket for locking, rollback and CLI migration. |
 | `scripts/check aws` | AWS Emulator on PATH or at `AWS_EMULATOR_BIN`. Exercises Notes and Jobs, including the HTTP listener, S3, SQS and Lambda calls. |
 | `scripts/check lambda` | Lean, AWS Emulator, AWS CLI v2 and Cargo Lambda or cargo-zigbuild with Zig. Checks uploaded release packages, grants, updates, drift and teardown. On Linux x86-64 it runs both packaged binaries against the local runtime. |
-| `scripts/check proof` | Lean 4.35.0 on PATH or installed with elan. Checks the [shared approval proof](../crates/spelter-engine/proof), the [production policy](../crates/spelter-cloudflare/proof), theorem dependencies, refusals and publisher against a simulated API. |
+| `scripts/check proof` | Lean 4.35.0 on PATH or installed with elan. Checks the [lifecycle proof and simulation replay](../crates/spelter-core/proof), the [shared approval proof](../crates/spelter-engine/proof), the [production policy](../crates/spelter-cloudflare/proof), theorem dependencies, refusals and publisher against a simulated API. |
 | `scripts/check kubernetes` | Linux x86-64, Docker or rootless Podman, kind, kubectl, Helm, skopeo, OpenSSL, curl, Lean and the Rust musl target. Runs real clusters, an independent generated app, a private TLS registry, a restricted publisher, Links, recovery, cleanup and reload. |
 | `scripts/check edge` | Node.js 24, npm, Wrangler, `workerd`, and the Wasm target. CI installs `npm install --global wrangler@4.156.0 workerd@1.20261023.1`. The module build uses the wasm-bindgen library; no CLI is needed. Checks typed bindings, GitHub identity, conditional SQL, KV, queues, reload, drift, and a generated AI application. Compares Worker upload metadata for every binding kind and persisted logs with Wrangler's dry run. |
 
 The simulation prints a seed when it fails. Run one case again with
 `SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`.
+The [mixed walks](foundation.md#the-engine-killed-at-every-point) keep
+the original regional seeds and also exercise removal, renames and partial
+returns. The proof suite clears `SIM_SEED` to replay the entire simulation.
 
 The compile-fail tests compare compiler output word for word, so a compiler
 upgrade can change them. Regenerate with `TRYBUILD=overwrite` and read the

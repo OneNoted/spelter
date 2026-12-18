@@ -163,23 +163,42 @@ nothing half-finished; planning again finds nothing to do; and nothing was
 ever deleted while something the stack still held pointed at it. Without a
 crash, the deploy did to each resource what the plan said.
 
-Two seeded walks mix these edits with renames, cycles, partial deploys,
-saved plans and policy changes: 1,271 crash points with names from the
-engine's identity, and 1,128 with regional names, where things are also let
-go by retaining them as they move, 32 times, and moved back to where one
-was let go, 14 times. Each move back is refused without `--adopt` before
-anything is written, and with it converges from every crash point. The
-pretend cloud says which instance an object carries, and the engine
-decides from its state whether the stack let it go. The Lean model of
-recovery refuses any target that holds a released object, even with
-adoption, which the engine allows, so those deploys are left out of what
-the proof replays. The engine is right, and the model is to follow it.
+The mixed walks use 24 seeds each. They also cover policy changes,
+renames, cycles, partial selection, saved plans and taking back objects the
+stack kept. The original regional seeds still run separately because
+drawing a rename changes all the edits that follow it.
+
+| Names | Edits | Crash points | Releases | Returns | Retry refusals | Rollback refusals |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Engine | 192 | 1,271 | 0 | 0 | — | — |
+| Regional, original moves | 192 | 1,128 | 37 | 14 | 28 | 37 |
+| Regional, including renames and removal | 360 | 1,927 | 96 | 61 | 122 | 59 |
+
+The last walk moves back 37 times and reintroduces a removed resource
+24 times. Of the 37 moves back, 24 follow a rename and use a partial
+selection. Releases count objects actually left behind on the clean path,
+including a retained move back that leaves another object behind.
+
+Every regional return is refused without adoption before the first write.
+At every crash point both retry and rollback also run with adoption off.
+Each must give the specific refusal without writing anything, or converge
+without touching any released object. The pretend cloud reports the tag
+on the object. Only the engine decides ownership. An independent record
+of retained drops and forgets distinguishes released objects from lost
+ones when checking deletion order.
+
+The [lifecycle proof](../crates/spelter-core/proof) replays all 19,907
+deploys from these walks, including refusals and crashes before a write.
+Its event rules distinguish a reservation at an occupied address from the
+provider call that takes the object back.
 
 The check can fail. Three deliberate breakages of the engine were each
 caught: an update not recorded before it is applied (179 to 408 findings
 per provider), a deploy that follows its plan even when the inputs are not
 the ones it was made for (32 findings, only under the wrong forecast), and
-deletes in the wrong order (152 to 263 findings).
+deletes in the wrong order (152 to 263 findings). The
+[proof notes](../crates/spelter-core/proof#deliberate-breakages) give the
+results for ownership, release and removal policy faults.
 
 The first version had two known defects, kept as ignored tests. Both are
 gone and no test is ignored. The plan disagreed with the deploy in 9 cases;
