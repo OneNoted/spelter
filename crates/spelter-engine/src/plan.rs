@@ -8,6 +8,9 @@ use spelter_core::{Difference, Given, Inputs, Seal, Sealed, Tree};
 
 use crate::seal::{SECRET, UNKNOWN, Veil, Veiled, show};
 
+/// The one word a plan uses for what it keeps in the cloud and forgets.
+const RETAINED: &str = "retained";
+
 /// What a deploy does to one resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,10 +184,71 @@ pub struct Removal {
     pub provider: spelter_core::ProviderConfig,
     pub destination: Option<String>,
     pub target: Option<String>,
-    /// What deleting this generation destroys along with it, as its
-    /// provider describes it. Absent when it is kept or holds nothing.
+}
+
+/// When what a [`Line`] says happens. A plan says what happens now first.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    /// In this deploy.
+    Now,
+    /// When the resource is later removed from the program, or its stage
+    /// destroyed: this deploy changes what that will do.
+    OnRemoval,
+    /// Nothing happens because of it, and a reviewer should know it.
+    Info,
+}
+
+/// What a [`Line`] says.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fact {
+    /// Deleting the generation destroys this along with it, as its
+    /// provider says it: "the data in its volume".
+    Loses(String),
+    /// Content that the provider names by digest, such as a container
+    /// image, that this change replaces with other content.
+    Changed(String),
+    /// What the provider says a reviewer must know about this change that
+    /// the differing props do not show.
+    Note(String),
+}
+
+/// One thing a plan says under a change beside its props, grants and
+/// removals, in the order the plan prints them.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Line {
+    /// When it happens.
+    pub when: When,
+    /// The generation it concerns, by instance, where it concerns one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loses: Option<String>,
+    pub generation: Option<String>,
+    /// What it says.
+    #[serde(flatten)]
+    pub fact: Fact,
+}
+
+impl Line {
+    /// The line as a plan prints it under a change whose action is
+    /// `action`, without color.
+    pub fn text(&self, action: Action) -> String {
+        match (&self.fact, self.when) {
+            (Fact::Loses(what), When::OnRemoval) => {
+                format!("removing it then also deletes {what}")
+            }
+            // The engine never carries anything from one generation to the
+            // next, whatever the provider: say so, so a reviewer does not
+            // take a replacement for a move.
+            (Fact::Loses(what), _) if action == Action::Replace => {
+                format!("this also deletes {what}; none of it is copied to the replacement")
+            }
+            (Fact::Loses(what), _) => format!("this also deletes {what}"),
+            (Fact::Changed(name), _) => format!("{name} changed"),
+            (Fact::Note(note), _) => note.clone(),
+        }
+    }
 }
 
 /// What a deploy does to one resource, and why.
@@ -233,18 +297,11 @@ pub struct Change {
     /// Displaced generations first, followed by the current one if removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removals: Vec<Removal>,
-    /// When the change stops keeping the resource on removal: what
-    /// removing it will then delete with it, as its provider describes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loses_on_removal: Option<String>,
-    /// Content the provider names by digest, such as a container image,
-    /// that this change replaces with other content.
+    /// What else the plan says about the change, in order: what goes with
+    /// a generation it deletes, what a later removal will delete, content
+    /// that changes and what the provider says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub artifacts: Vec<String>,
-    /// What the provider says a reviewer must know about this change that
-    /// the differing props do not show.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
+    pub lines: Vec<Line>,
 }
 
 impl Change {
@@ -261,6 +318,7 @@ impl Change {
     fn render_in(&self, color: bool, common: Option<&str>) -> String {
         let paint = Paint { color };
         let note = match (self.action, self.conditional) {
+            // The same word as everywhere else the plan keeps something.
             (Action::Forget, _) => " retained",
             (Action::Adopt, _) => " exists already",
             _ if self.adopting => " adopting an existing target",
@@ -290,25 +348,13 @@ impl Change {
         if let Some(old) = &self.renamed_from {
             text.push_str(&format!("    renamed from {old}\n"));
         }
-        for artifact in &self.artifacts {
-            text.push_str(&format!("    {artifact} changed\n"));
-        }
-        if self.action != Action::Noop {
-            for note in &self.notes {
-                text.push_str(&format!("    {}\n", paint.red(note)));
-            }
-        }
         if let Some(protect) = self.protect {
             let verb = if protect { "enable" } else { "disable" };
             text.push_str(&format!("    {verb} deletion protection\n"));
         }
         if let Some(retain) = self.retain {
-            let verb = if retain { "retain" } else { "delete" };
+            let verb = if retain { RETAINED } else { "deleted" };
             text.push_str(&format!("    {verb} on removal\n"));
-            if let Some(loses) = self.loses_on_removal.as_ref().filter(|_| !retain) {
-                let line = format!("removing it then also deletes {loses}");
-                text.push_str(&format!("    {}\n", paint.red(&line)));
-            }
         }
         if (self.action != Action::Noop || self.changes_management())
             && let Some(target) = &self.target
@@ -329,13 +375,6 @@ impl Change {
             };
             text.push_str(&format!("    {}\n", paint.dim(&line)));
         }
-        if self.leftovers > 0 {
-            let line = format!(
-                "- {} replaced instance(s) left by an earlier deploy",
-                self.leftovers
-            );
-            text.push_str(&format!("    {}\n", paint.dim(&line)));
-        }
         // A direct deletion already names the current target above.
         let count = match self.action {
             Action::Delete | Action::Forget => self.leftovers,
@@ -345,7 +384,7 @@ impl Change {
             let when = match removal.disposition {
                 Disposition::BeforeReplacement => "delete before replacement",
                 Disposition::AfterDeployment => "delete after deployment",
-                Disposition::Retain => "retain",
+                Disposition::Retain => RETAINED,
             };
             let target = removal.target.as_ref().unwrap_or(&removal.instance);
             let mut line = format!("{when} {target:?}");
@@ -362,25 +401,20 @@ impl Change {
                 line.push_str(&format!(" at {place}"));
             }
             text.push_str(&format!("    {line}\n"));
-            if let Some(loses) = &removal.loses {
-                // The engine never carries anything from one generation to
-                // the next, whatever the provider: say so, so a reviewer
-                // does not take a replacement for a move.
-                let line = if self.action == Action::Replace {
-                    format!("this also deletes {loses}; none of it is copied to the replacement")
-                } else {
-                    format!("this also deletes {loses}")
-                };
-                text.push_str(&format!("    {}\n", paint.red(&line)));
-            }
         }
-        // A direct deletion names its target in the heading, so say there
-        // what goes with it.
-        if self.action == Action::Delete
-            && let Some(loses) = self.removals.last().and_then(|last| last.loses.as_ref())
-        {
-            let line = format!("this also deletes {loses}");
-            text.push_str(&format!("    {}\n", paint.red(&line)));
+        // Each thing is said once, though several generations that go hold
+        // the same: one sentence for what goes, under the removals.
+        let mut said = Vec::new();
+        for line in &self.lines {
+            let words = line.text(self.action);
+            if said.contains(&words) {
+                continue;
+            }
+            text.push_str(&match line.when {
+                When::Info => format!("    {words}\n"),
+                When::Now | When::OnRemoval => format!("    {}\n", paint.red(&words)),
+            });
+            said.push(words);
         }
         if let Some(access) = &self.access {
             if access.requires_review && !access.unresolved {

@@ -1122,7 +1122,7 @@ async fn management_changes_cannot_hide_behind_a_provider_noop() -> Result<()> {
     let (_, review) = release.save_plan(&options()).await?;
     assert!(review.effects().is_empty());
     assert!(review.render(false).contains("disable deletion protection"));
-    assert!(review.render(false).contains("delete on removal"));
+    assert!(review.render(false).contains("deleted on removal"));
     for (index, field) in ["protect", "retain"].into_iter().enumerate() {
         let mut file = to_value(&review)?;
         let data = &mut file["review"];

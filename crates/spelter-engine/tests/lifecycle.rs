@@ -11,7 +11,8 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 use spelter_core::{Document, ErrorKind};
 use spelter_engine::{
-    Action, ApproveAll, ApprovePlanned, LocalState, MemoryState, StateStore, Status, Step,
+    Action, ApproveAll, ApprovePlanned, Fact, Line, LocalState, MemoryState, StateStore, Status,
+    Step, When,
 };
 
 #[test]
@@ -337,11 +338,11 @@ fn a_deploy_stops_and_asks_before_doing_more_than_the_plan_showed() {
     let base = plan.change("Base").unwrap();
     assert_eq!((base.action, base.leftovers), (Action::Noop, 1));
     assert!(!plan.is_noop());
-    assert!(
-        plan.to_string()
-            .contains("    - 1 replaced instance(s) left by an earlier deploy\n"),
-        "{plan}"
-    );
+    // The generation left over is listed once, as what goes.
+    let text = plan.to_string();
+    let under = &text[text.find("• Base").unwrap_or_else(|| panic!("{text}"))..];
+    assert!(under.contains("    delete after deployment \""), "{text}");
+    assert!(!text.contains("replaced instance(s)"), "{text}");
     let deployment = world.deploy_with(&app("us"), &ApprovePlanned).unwrap();
     assert_eq!(deployment.action("User"), Some(Action::Replace));
     assert_eq!(world.cloud.names().len(), 2);
@@ -556,7 +557,14 @@ fn a_plan_prints_what_a_provider_says_about_a_change() {
     let plan = world.plan(&site(2)).unwrap();
     let change = plan.change("Site").unwrap();
     assert_eq!(change.action, Action::Update);
-    assert_eq!(change.notes, ["its public address changes"]);
+    assert_eq!(
+        change.lines,
+        [Line {
+            when: When::Now,
+            generation: None,
+            fact: Fact::Note("its public address changes".into()),
+        }]
+    );
     let text = plan.to_string();
     assert!(
         text.lines()
@@ -595,10 +603,27 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
         format!("{loss}; none of it is copied to the replacement"),
         "{text}"
     );
+    let change = plan.change("Archive").unwrap();
     assert_eq!(
-        plan.change("Archive").unwrap().removals[0].loses.as_deref(),
-        Some("every record in it")
+        change.lines,
+        [Line {
+            when: When::Now,
+            generation: Some(change.removals[0].instance.clone()),
+            fact: Fact::Loses("every record in it".into()),
+        }]
     );
+    // The JSON plan says the same, and reads back as it was written.
+    let json = serde_json::to_value(change).unwrap();
+    assert_eq!(
+        json["lines"],
+        json!([{
+            "when": "now",
+            "generation": change.removals[0].instance,
+            "loses": "every record in it",
+        }])
+    );
+    let read: spelter_engine::Change = serde_json::from_value(json).unwrap();
+    assert_eq!(&read, change);
 
     // Removed from the program: the line sits under the heading.
     let plan = world.plan(&document(json!([]))).unwrap();
@@ -616,7 +641,7 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
     world.deploy(&kept).unwrap();
     let plan = world.plan(&document(json!([]))).unwrap();
     assert!(!plan.to_string().contains("this also deletes"), "{plan}");
-    assert!(plan.change("Archive").unwrap().removals[0].loses.is_none());
+    assert!(plan.change("Archive").unwrap().lines.is_empty());
 
     // An object that holds nothing says nothing.
     let world = World::new();
@@ -822,18 +847,17 @@ fn opting_out_of_keeping_an_object_says_what_its_removal_then_deletes() {
     let lines: Vec<&str> = text.lines().collect();
     let at = lines
         .iter()
-        .position(|line| *line == "    delete on removal")
+        .position(|line| *line == "    deleted on removal")
         .unwrap_or_else(|| panic!("{text}"));
-    assert_eq!(
-        lines[at + 1],
-        "    removing it then also deletes every record in it",
+    assert!(
+        lines[at..].contains(&"    removing it then also deletes every record in it"),
         "{text}"
     );
     // Keeping it again says nothing about what would go.
     world.deploy(&archive(false)).unwrap();
     let text = world.plan(&archive(true)).unwrap().to_string();
     assert!(
-        text.contains("retain on removal") && !text.contains("deletes"),
+        text.contains("retained on removal") && !text.contains("deletes"),
         "{text}"
     );
 }
@@ -848,7 +872,7 @@ fn a_plan_says_in_words_that_content_a_provider_names_changed() {
     let text = world.plan(&site("bbb", 1)).unwrap().to_string();
     let lines: Vec<&str> = text.lines().collect();
     let heading = lines.iter().position(|l| l.starts_with("~ Site")).unwrap();
-    assert_eq!(lines[heading + 1], "    code changed", "{text}");
+    assert!(lines[heading..].contains(&"    code changed"), "{text}");
     // Another change leaves the content alone and says nothing about it.
     let text = world.plan(&site("aaa", 2)).unwrap().to_string();
     assert!(!text.contains("changed"), "{text}");
@@ -1720,7 +1744,7 @@ fn plans_distinguish_retention_from_both_orders_of_destructive_replacement() {
             "delete before replacement",
         ),
         (false, false, "after_deployment", "delete after deployment"),
-        (true, false, "retain", "retain"),
+        (true, false, "retain", "retained"),
     ] {
         let world = World::new();
         world.cloud.state().delete_first = delete_first;
@@ -1874,4 +1898,105 @@ fn rename_preserves_the_physical_name_of_a_replacement_awaiting_cleanup() {
     assert_eq!(world.cloud.names().len(), 2);
     assert!(world.row("New").unwrap().retired().is_empty());
     assert!(world.plan(&moved).unwrap().is_noop());
+}
+
+/// Everything a plan says under a change beside its props and grants is
+/// one list, printed in one place, each thing once, with one word for
+/// what it keeps: create, update, replace, delete, forget, rename, an
+/// opt-out of retention, and a delete with a generation left over.
+#[test]
+fn a_plan_says_each_thing_under_a_change_once_from_one_list() {
+    let world = World::new();
+    let archive = |name: &str, code: &str, retain: bool, note: Option<&str>| {
+        let mut props = json!({"name": name, "code": code, "holds": "every record in it"});
+        if let Some(note) = note {
+            props["note"] = json!(note);
+        }
+        let mut archive = widget("Archive", props);
+        archive["retain"] = json!(retain);
+        archive
+    };
+    // The plan, without the line on permissions, which other tests own.
+    let expect = |doc: &Value, expected: &str| {
+        let text = world.plan(doc).unwrap().to_string();
+        let shown: Vec<_> = text
+            .lines()
+            .filter(|line| !line.contains("permissions"))
+            .collect();
+        assert_eq!(shown.join("\n"), expected, "{text}");
+        world.deploy(doc).unwrap();
+    };
+    expect(
+        &document(json!([archive("one", "aaa", true, None)])),
+        "Plan: 1 to create\n\n+ Archive (Test.Widget)\n    retained on removal\n    target \"one\"\n    + code: \"aaa\"\n    + holds: \"every record in it\"\n    + name: \"one\"",
+    );
+    expect(
+        &document(json!([archive(
+            "one",
+            "bbb",
+            true,
+            Some("its address changes")
+        )])),
+        "Plan: 1 to update\n\n~ Archive (Test.Widget)\n    target \"one\"\n    ~ code: \"aaa\" → \"bbb\"\n    + note: \"its address changes\"\n    its address changes\n    code changed",
+    );
+    expect(
+        &document(json!([archive(
+            "one",
+            "bbb",
+            false,
+            Some("its address changes")
+        )])),
+        "Plan: 1 state change(s)\n\n• Archive (Test.Widget)\n    deleted on removal\n    target \"one\"\n    removing it then also deletes every record in it",
+    );
+    expect(
+        &document(json!([archive("two", "bbb", false, None)])),
+        "Plan: 1 to replace\n\n± Archive (Test.Widget)\n    target \"two\"\n    ~ name: \"one\" → \"two\"\n    - note: \"its address changes\"\n    delete after deployment \"one\"\n    this also deletes every record in it; none of it is copied to the replacement",
+    );
+    let mut records = archive("two", "bbb", false, None);
+    records["id"] = json!("Records");
+    records["renamedFrom"] = json!(["Archive"]);
+    expect(
+        &document(json!([records.clone()])),
+        "Plan: 1 to update\n\n~ Records (Test.Widget)\n    renamed from Archive\n    target \"two\"",
+    );
+    records["retain"] = json!(true);
+    expect(
+        &document(json!([records])),
+        "Plan: 1 state change(s)\n\n• Records (Test.Widget)\n    retained on removal\n    target \"two\"",
+    );
+    expect(
+        &document(json!([])),
+        "Plan: 1 to forget\n\n- Records (Test.Widget) retained\n    target \"two\"",
+    );
+
+    // A generation that a stopped deploy left over holds the same as the
+    // current one: what goes is said once, under both.
+    let world = World::new();
+    world.cloud.state().foresees_nothing = true;
+    let app = |region: &str| {
+        document(json!([
+            widget(
+                "Base",
+                json!({ "region": region, "holds": "every record in it" })
+            ),
+            widget("User", json!({ "region": reference("Base", "name") })),
+        ]))
+    };
+    world.deploy(&app("eu")).unwrap();
+    world.deploy_with(&app("us"), &ApprovePlanned).unwrap_err();
+    let plan = world.plan(&document(json!([]))).unwrap();
+    let change = plan.change("Base").unwrap();
+    assert_eq!(change.leftovers, 1);
+    let current = change.target.clone().unwrap();
+    let left = change.removals[0].target.clone().unwrap();
+    assert_ne!(current, left);
+    let text = plan.to_string();
+    let base = &text[text.find("- Base").unwrap()..text.find("- User").unwrap()];
+    assert_eq!(
+        base,
+        format!(
+            "- Base (Test.Widget)\n    target {current:?}\n    delete after deployment {left:?}\n    this also deletes every record in it\n"
+        ),
+        "{text}"
+    );
 }

@@ -69,6 +69,11 @@ impl Claims {
         Ok(())
     }
 
+    /// What deleting a recorded generation destroys along with it.
+    pub(super) fn holds(&self, row: &Row, instance: &str) -> Option<&String> {
+        self.holds.get(&(row.id().to_owned(), instance.to_owned()))
+    }
+
     pub(super) fn address(&self, row: &Row, instance: &str) -> Option<String> {
         self.generations
             .get(&(row.id().to_owned(), instance.to_owned()))
@@ -110,14 +115,6 @@ impl Claims {
                 crate::Disposition::AfterDeployment
             },
             target: self.address(row, instance),
-            // What is kept in the cloud loses nothing.
-            loses: (!retain)
-                .then(|| {
-                    self.holds
-                        .get(&(row.id().to_owned(), instance.to_owned()))
-                        .cloned()
-                })
-                .flatten(),
             provider: provider.clone(),
             destination: destination
                 .map(str::to_owned)

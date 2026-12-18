@@ -127,11 +127,11 @@ pub use registry::Registration;
 pub use registry::{Listed, Manages, Registry, listed};
 #[cfg(not(spelter_function))]
 pub use spelter_engine::{
-    AccessChange, AccessReport, Action, Amendment, ApproveAll, ApprovePlanned, Approver,
-    AuthorizedEffect, Change, Disposition, Drift, DriftReport, Event, Explanation, GrantChange,
-    GrantKind, Graph, GraphEdge, GraphNode, ImportUse, LogEntry, Permission, Permissions, Plan,
-    PolicyVerdict, PolicyViolation, PropChange, Receipt, Removal, Reporter, SavedPlan, Silent,
-    SourceLocation, Sources,
+    AccessChange, AccessReport, Action, Advice, Amendment, ApproveAll, ApprovePlanned, Approver,
+    AuthorizedEffect, Change, Disposition, Drift, DriftReport, Event, Explanation, Fact,
+    GrantChange, GrantKind, Graph, GraphEdge, GraphNode, ImportUse, Line, LogEntry, Permission,
+    Permissions, Plan, PolicyVerdict, PolicyViolation, PropChange, Receipt, Removal, Reporter,
+    SavedPlan, Silent, SourceLocation, Sources, When,
 };
 #[cfg(not(spelter_function))]
 pub use stack::{Deployment, TestStack};

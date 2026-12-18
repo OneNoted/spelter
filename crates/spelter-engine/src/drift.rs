@@ -331,9 +331,7 @@ impl Engine<'_> {
                 retain: None,
                 leftovers: 0,
                 removals: vec![],
-                loses_on_removal: None,
-                artifacts: Vec::new(),
-                notes: Vec::new(),
+                lines: Vec::new(),
             });
             decided.push(Decided {
                 instance: row.current().instance().to_owned(),

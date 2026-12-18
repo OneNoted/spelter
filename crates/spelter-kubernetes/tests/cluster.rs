@@ -2033,7 +2033,7 @@ async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
     let plan = opted.plan(&options).await?;
     let shown = plan.render(false);
     assert_eq!(plan.change("data").unwrap().retain, Some(false), "{shown}");
-    let line = shown.find("delete on removal").expect(&shown);
+    let line = shown.find("deleted on removal").expect(&shown);
     assert!(
         shown[line..].contains("deletes the data in its volume"),
         "{shown}"

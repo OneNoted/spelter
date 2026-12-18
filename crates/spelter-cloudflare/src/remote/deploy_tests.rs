@@ -871,10 +871,10 @@ async fn a_plan_says_what_deleting_a_store_loses() {
     let plan = app(true).plan(&options).await.unwrap();
     let loses = |id: &str| {
         let change = plan.change(id).unwrap();
-        change
-            .removals
-            .last()
-            .and_then(|removal| removal.loses.clone())
+        change.lines.iter().find_map(|line| match &line.fact {
+            spelter::Fact::Loses(what) => Some(what.clone()),
+            _ => None,
+        })
     };
     assert_eq!(plan.change("Notes").unwrap().action, Action::Replace);
     assert_eq!(loses("Notes").as_deref(), Some("every key and value in it"));

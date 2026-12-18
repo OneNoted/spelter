@@ -53,7 +53,8 @@ pub use inspection::{
     Permissions, PolicyVerdict, PolicyViolation, SourceLocation, Sources,
 };
 pub use plan::{
-    Action, Change, Disposition, GrantChange, GrantKind, Paint, Plan, PropChange, Removal,
+    Action, Change, Disposition, Fact, GrantChange, GrantKind, Line, Paint, Plan, PropChange,
+    Removal, When,
 };
 pub use provider::{NoProgram, Providers};
 pub use runtime::Runtime;

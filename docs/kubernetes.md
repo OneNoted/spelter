@@ -339,9 +339,9 @@ and every custom resource of a CustomResourceDefinition. These are
 retained when they are removed from the program or their stage is
 destroyed: Spelter forgets them and leaves them in the cluster. So is any
 object a chart marks `helm.sh/resource-policy: keep`, as Helm does. A plan
-shows `retain on removal` when such an object is first declared, and
-`forget … retained` where it would otherwise have deleted it. Wherever a
-plan deletes one, or stops keeping one, it says what goes with it: `this
+shows `retained on removal` when such an object is first declared, and
+`- … retained` where it would otherwise have deleted it. Wherever a plan
+deletes one, or stops keeping one, it says what goes with it, once: `this
 also deletes the data in its volume`.
 
 Kubernetes deletes a namespace's contents with it, so a dedicated namespace

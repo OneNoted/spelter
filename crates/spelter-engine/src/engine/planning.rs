@@ -4,8 +4,9 @@ use super::{
     Claims, Engine, Generations, Planned, action_result, can_settle, interrupted, known_inputs,
     naming_id, plain, protected, walk,
 };
+use crate::Disposition;
 use crate::graph::{Graph, Reservation, Reservations};
-use crate::plan::{Action, Change, Decided, Diff, Plan, Work, diff};
+use crate::plan::{Action, Change, Decided, Diff, Fact, Line, Plan, When, Work, diff};
 use crate::resolve::{Attrs, Resolver};
 use crate::seal::{seal_inputs, settled, settled_inputs};
 use futures_util::future::LocalBoxFuture;
@@ -156,6 +157,21 @@ impl Engine<'_> {
             instance,
             naming_id: naming_id(row, instance),
         };
+        // What the provider says about a change that turns out to do
+        // nothing is not said.
+        let notes = |action, notes: Vec<String>| -> Vec<Line> {
+            if action == Action::Noop {
+                return Vec::new();
+            }
+            notes
+                .into_iter()
+                .map(|note| Line {
+                    when: When::Now,
+                    generation: None,
+                    fact: Fact::Note(note),
+                })
+                .collect()
+        };
         let change = |action, conditional, diff: Diff, leftovers| Change {
             id: resource.id.clone(),
             kind: resource.kind.clone(),
@@ -173,9 +189,7 @@ impl Engine<'_> {
             retain: None,
             leftovers,
             removals: Vec::new(),
-            loses_on_removal: None,
-            artifacts: Vec::new(),
-            notes: diff.notes,
+            lines: notes(action, diff.notes),
         };
         let fresh = |action| {
             let initial = if action == Action::Run {
@@ -595,9 +609,7 @@ impl Engine<'_> {
                 retain: None,
                 leftovers: 0,
                 removals: Vec::new(),
-                loses_on_removal: None,
-                artifacts: Vec::new(),
-                notes: Vec::new(),
+                lines: Vec::new(),
             });
         }
         if !problems.is_empty() {
@@ -632,9 +644,14 @@ impl Engine<'_> {
                         instance,
                         naming_id: naming_id(prior, instance),
                     };
-                    change.loses_on_removal = self
+                    let loses = self
                         .provider(&resource.kind, &resource.provider)?
                         .holds(identity, &inputs.props)?;
+                    change.lines.extend(loses.map(|what| Line {
+                        when: When::OnRemoval,
+                        generation: Some(instance.clone()),
+                        fact: Fact::Loses(what),
+                    }));
                 }
             }
             if let Some(row) = prior {
@@ -645,6 +662,19 @@ impl Engine<'_> {
                     .map_or(row.retain(), |r| r.retain);
                 let first = decided.get(index).is_some_and(|d| d.delete_first);
                 change.removals = claims.removals(row, successor, retain, first);
+                // What is kept in the cloud loses nothing.
+                for removal in &change.removals {
+                    if removal.disposition == Disposition::Retain {
+                        continue;
+                    }
+                    if let Some(what) = claims.holds(row, &removal.instance) {
+                        change.lines.push(Line {
+                            when: When::Now,
+                            generation: Some(removal.instance.clone()),
+                            fact: Fact::Loses(what.clone()),
+                        });
+                    }
+                }
                 change.leftovers = row
                     .retired()
                     .iter()
@@ -681,17 +711,17 @@ impl Engine<'_> {
                         target,
                         change.destination.as_deref(),
                     );
-                    change.artifacts = description
-                        .artifacts
-                        .iter()
-                        .filter(|(name, digest)| {
-                            before
-                                .artifacts
-                                .get(*name)
-                                .is_some_and(|old| old != *digest)
-                        })
-                        .map(|(name, _)| name.clone())
-                        .collect();
+                    let changed = description.artifacts.iter().filter(|(name, digest)| {
+                        before
+                            .artifacts
+                            .get(*name)
+                            .is_some_and(|old| old != *digest)
+                    });
+                    change.lines.extend(changed.map(|(name, _)| Line {
+                        when: When::Info,
+                        generation: None,
+                        fact: Fact::Changed(name.clone()),
+                    }));
                 }
                 Some(crate::AccessReport::new(
                     &document.resources[index],
@@ -708,6 +738,9 @@ impl Engine<'_> {
                 unresolved,
                 change.action == Action::Replace,
             );
+        }
+        for change in &mut changes {
+            change.lines.sort_by_key(|line| line.when);
         }
         if let Some(selection) = &self.options.selection {
             selection.protect(document, rows, &changes)?;
