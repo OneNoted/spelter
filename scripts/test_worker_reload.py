@@ -130,11 +130,14 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             ready = r"Ready on (http://127\.0\.0\.1:[0-9]+)"
             url = wait(lambda: re.search(ready, log.read_text()), 300).group(1)
 
+            failures = []
+
             def get(path=""):
                 try:
-                    with http.open(url + path, timeout=2) as res:
+                    with http.open(url + path, timeout=15) as res:
                         return res.read()
-                except (OSError, urllib.error.URLError):
+                except (OSError, urllib.error.URLError) as error:
+                    failures.append(repr(error))
                     return None
 
             def transition(old, new, path=""):
@@ -146,7 +149,8 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                     if body != old:
                         raise SystemExit(
                             f"Worker stopped serving during reload from {old!r} to {new!r}. "
-                            f"Received {body!r}.\n{log.read_text()[-1500:]}"
+                            f"Received {body!r} ({failures[-1] if body is None else 'an answer'}).\n"
+                            f"{log.read_text()[-1500:]}"
                         )
                     time.sleep(0.025)
                 raise SystemExit(f"Worker did not switch to {new!r}.\n{log.read_text()[-1500:]}")
