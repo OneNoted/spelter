@@ -395,6 +395,31 @@ impl Runtime {
         }
     }
 
+    pub async fn incompatible_cache(&self, archive: &StateArchive) -> Result<bool> {
+        let Some(record) = &archive.key else {
+            return Ok(!archive.is_empty());
+        };
+        let source = self.source().ok_or_else(|| missing(&record.source))?;
+        if record.source != source.id() {
+            return Ok(true);
+        }
+        let Ok(key) = source
+            .unwrap(&archive.stack, &archive.stage, &record.payload)
+            .await
+        else {
+            return Ok(true);
+        };
+        let runtime = self.scoped(&archive.stack, &archive.stage, key, record.clone(), false)?;
+        runtime.project(
+            &archive.stack,
+            &archive.stage,
+            &mut archive.rows.clone(),
+            &mut archive.outputs.clone(),
+            None,
+        )?;
+        Ok(false)
+    }
+
     /// Authenticate a copied stage without touching it.
     pub async fn verify_archive(&self, archive: &StateArchive) -> Result<()> {
         archive.check(&archive.stack, &archive.stage)?;
@@ -603,7 +628,7 @@ impl Engine<'_> {
                 || self.state.outputs(stack, stage).await?.is_some()
             {
                 return Err(Error::invalid(
-                    "dev state has no scratch key record. Recreate the local dev cache",
+                    "dev state has no scratch key record. Preserve the store and pass a fresh private store to App::deploy_dev",
                 ));
             }
         } else if stored.is_none() && self.runtime.source.is_some() {
@@ -616,7 +641,7 @@ impl Engine<'_> {
                 .open(stack, stage, key, stored.is_none())
                 .await
                 .map_err(|_| {
-                    Error::invalid("could not open the local dev cache. Restart the dev session")
+                    Error::invalid("could not open this dev stage. App::deploy_dev uses a process-local key. Reuse the original process or pass a fresh private store. For reuse across processes use App::deploy_dev_cached")
                 }),
             Some(key) => self.runtime.open(stack, stage, key, stored.is_none()).await,
             None if self.runtime.source.is_some() => self.runtime.generate(stack, stage).await,

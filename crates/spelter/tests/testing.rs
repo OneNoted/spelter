@@ -282,3 +282,96 @@ async fn stale_scratch_recovery_respects_locks_and_remote_rows() -> Result<()> {
     assert_eq!(app.export_state(&opts).await?, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn only_a_lost_local_key_can_discard_a_cache() -> Result<()> {
+    use spelter::serde_json::{Value, from_slice, json, to_vec};
+    use std::fs;
+    let app = Stack::new("suite").program(|cx| async move {
+        cx.add(Widget::new("Data"));
+        Ok(())
+    });
+    let cache = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let run = || app.deploy_dev_cached("dev", cloud.clone(), cache.path());
+    run().await?;
+    let dir = cache.path().join("state/suite/dev");
+    let path = dir.join("resources/Data.json");
+    let marker = dir.join("resources/$format.json");
+    let key = dir.join("key.json");
+    let original = fs::read(&path)?;
+    let wrapped = fs::read(&key)?;
+    let format = fs::read(&marker)?;
+    for case in [
+        "future",
+        "unreadable",
+        "invalid remote",
+        "retired",
+        "local checkpoint",
+        "broken envelope",
+        "bad fingerprint",
+    ] {
+        let mut row: Value = from_slice(&original)?;
+        fs::write(&key, &wrapped)?;
+        fs::write(&marker, &format)?;
+        match case {
+            "future" => fs::write(&marker, b"444")?,
+            "unreadable" => fs::write(&path, b"{")?,
+            "invalid remote" => {
+                row["current"]["local"] = json!(false);
+                row["current"]["attrs"] = Value::Null;
+            }
+            "retired" => row["retired"] = json!([{"instance":"old","props":{},"local":false}]),
+            "local checkpoint" => row["current"]["attrs"] = Value::Null,
+            "broken envelope" => fs::write(&key, b"{")?,
+            "bad fingerprint" => {
+                row["current"]["inputs"]["props"]["label"] = json!({"$sealed":"v3:bad"})
+            }
+            _ => unreachable!(),
+        }
+        if case != "unreadable" {
+            fs::write(&path, to_vec(&row)?)?;
+        }
+        if !matches!(case, "bad fingerprint" | "broken envelope") {
+            fs::remove_file(&key)?;
+        }
+        let before = fs::read(&path)?;
+        let error = run().await.unwrap_err().to_string();
+        for word in [dir.to_str().unwrap(), "unmanaged", "fresh dev directory"] {
+            assert!(error.contains(word), "{case}: {error}");
+        }
+        assert_eq!(fs::read(&path)?, before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scratch_checks_names_before_taking_the_lock_and_explains_kept_stores() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = spelter::LocalState::new(dir.path());
+    assert!(
+        state
+            .prepare_scratch("suite", "bad/name", async |_| Ok(false))
+            .await
+            .is_err()
+    );
+    assert!(!dir.path().join("suite").exists());
+    let state = MemoryState::new();
+    let app = Stack::new("suite")
+        .state(state.clone())
+        .state_key(Secret::new([2; 32]))
+        .program(|_| async { Ok(()) });
+    app.deploy(&Options::stage("dev")).await?;
+    let msg = app
+        .deploy_dev("dev", Cloud::default(), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        msg.contains("process-local key")
+            && msg.contains("fresh private store")
+            && msg.contains("deploy_dev_cached"),
+        "{msg}"
+    );
+    Ok(())
+}

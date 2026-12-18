@@ -234,20 +234,10 @@ impl App {
         let path = root.join(&self.name).join(stage);
         let discarded = state
             .prepare_scratch(&self.name, stage, async |archive| {
-                let remote = archive.rows.values().any(|row| {
-                    row.kind() != spelter_core::ACTION
-                        && (!row.current().provider().local
-                            || row.retired().iter().any(|old| !old.provider().local))
-                });
-                if remote {
-                    return Err(Error::conflict(
-                        "dev state names remote resources. Deleting it leaves those objects unmanaged",
-                    ));
-                }
-                runtime.verify_archive(archive).await
+                runtime.incompatible_cache(archive).await
             })
             .await
-            .with_context(|| format!("checking dev cache {}", path.display()))?;
+            .with_context(|| format!("Cannot use dev cache {}. Deleting it could leave remote objects unmanaged. Preserve the directory, restore a complete backup or choose a fresh dev directory", path.display()))?;
         if discarded {
             eprintln!(
                 "Discarded incompatible dev cache at {}. Rebuilding local state.",

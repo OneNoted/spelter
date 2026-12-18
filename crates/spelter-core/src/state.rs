@@ -1386,7 +1386,7 @@ impl LocalState {
             .join(MARKER)
     }
 
-    fn protected(&self, stack: &str, stage: &str) -> Result<bool> {
+    fn marked(&self, stack: &str, stage: &str) -> Result<bool> {
         let path = self.marker(stack, stage);
         let marked = match std::fs::read(&path) {
             Ok(bytes) if bytes == PROTECTED => true,
@@ -1402,6 +1402,11 @@ impl LocalState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
+        Ok(marked)
+    }
+
+    fn protected(&self, stack: &str, stage: &str) -> Result<bool> {
+        let marked = self.marked(stack, stage)?;
         match (
             marked,
             self.stage_directory(stack, stage)
@@ -1433,6 +1438,10 @@ impl LocalState {
             return Ok(archive.outputs);
         }
         self.protected(stack, stage)?;
+        self.output_file(stack, stage)
+    }
+
+    fn output_file(&self, stack: &str, stage: &str) -> Result<Option<Sealed>> {
         let path = self.stage_directory(stack, stage).join("outputs.json");
         match std::fs::read(&path) {
             Ok(contents) => Ok(Some(decode_state(&path, &contents)?)),
@@ -1449,6 +1458,10 @@ impl LocalState {
         if let Some(rows) = self.snapshot(stack, stage)? {
             return Ok(rows.into_values().collect());
         }
+        self.resource_files(stack, stage)
+    }
+
+    fn resource_files(&self, stack: &str, stage: &str) -> Result<Vec<Row>> {
         let directory = self.stage_directory(stack, stage).join("resources");
         let mut rows = Vec::new();
         for path in read_directory(&directory)? {
@@ -1506,22 +1519,53 @@ impl LocalState {
         &self,
         stack: &str,
         stage: &str,
-        verify: impl AsyncFnOnce(&StateArchive) -> Result<()>,
+        incompatible: impl AsyncFnOnce(&StateArchive) -> Result<bool>,
     ) -> Result<bool> {
         crate::Document::empty(stack, stage).check()?;
         let _held = self.acquire(stack, stage)?;
-        let result = match StateArchive::read(self, stack, stage).await {
-            Ok(archive) => verify(&archive).await,
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(()) => Ok(false),
-            Err(error) if error.kind() == crate::ErrorKind::Invalid => {
-                self.write_archive(&StateArchive::empty(stack, stage))?;
-                Ok(true)
+        let directory = self.stage_directory(stack, stage);
+        let mut archive = StateArchive::empty(stack, stage);
+        let raw = Row::index(self.resource_files(stack, stage)?)?;
+        let migration = self.snapshot(stack, stage)?;
+        let restoring = self.restoring(stack, stage)?;
+        let mut local = true;
+        for rows in std::iter::once(&raw)
+            .chain(migration.as_ref())
+            .chain(restoring.as_ref().map(|a| &a.rows))
+        {
+            for row in rows.values() {
+                let remote = !row.current.provider.local
+                    || row.retired.iter().any(|old| !old.provider.local);
+                local &= !remote;
+                if remote && row.kind() != crate::ACTION {
+                    return Err(Error::conflict(format!(
+                        "{} names a remote resource",
+                        row.id
+                    )));
+                }
             }
-            Err(error) => Err(error),
+            if let Some((id, reason)) = StateArchive::refusals(rows, |_| false).first_key_value() {
+                return Err(Error::invalid(format!("{id}: {reason}")));
+            }
         }
+        let missing = !directory.join("key.json").try_exists()?;
+        let marked = self.marked(stack, stage)?;
+        archive.outputs = self.output_file(stack, stage)?;
+        archive.rows = migration.unwrap_or(raw);
+        if !missing && let Some(key) = self.read_wrapped_key(stack, stage)? {
+            archive.set_key(key);
+        }
+        let archive = restoring.unwrap_or(archive);
+        if !(missing && marked && archive.key.is_none()) && !incompatible(&archive).await? {
+            return Ok(false);
+        }
+        if !local {
+            return Err(Error::invalid(
+                "the cache contains a generation without a local provider",
+            ));
+        }
+        self.write_archive(&StateArchive::empty(stack, stage))?;
+        Ok(true)
     }
 
     fn stage_directory(&self, stack: &str, stage: &str) -> PathBuf {
