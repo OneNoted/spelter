@@ -1,8 +1,9 @@
 //! What Kubernetes deletes along with an object, read from the cluster:
 //! everything someone made in a namespace, every custom resource of a
-//! definition, the claims a StatefulSet deletes with it, the claims whose
-//! owner references lead to the object, and the volume a claim's deletion
-//! takes. Only a report: the engine decides what a plan may delete.
+//! definition, the claims whose owner references lead to the object, which
+//! are a StatefulSet's when its policy deletes them, and the volume a
+//! claim's deletion takes. Only a report: the engine decides what a plan
+//! may delete.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -411,10 +412,13 @@ impl Reading {
 }
 
 impl Kubernetes {
-    /// What Kubernetes deletes along with this object.
+    /// What Kubernetes deletes along with the object of the generation
+    /// `owner`. An object that is no longer that generation's is not
+    /// deleted for it, and nothing goes.
     pub(crate) async fn contents_of(
         &self,
         props: &ObjectProps,
+        owner: crate::object::Owner<'_>,
         attrs: Option<&ObjectAttrs>,
     ) -> Result<Contents> {
         let manifest = &props.manifest;
@@ -422,18 +426,13 @@ impl Kubernetes {
             return Ok(Contents::default());
         }
         let api = self.api(manifest).await?;
-        let Some(live) = api
-            .get_metadata_opt(manifest.name())
-            .await
-            .map_err(classify)?
-        else {
+        let Some(live) = api.get_opt(manifest.name()).await.map_err(classify)? else {
             return Ok(Contents::default());
         };
-        let uid = live.metadata.uid.clone().unwrap_or_default();
-        if attrs.is_some_and(|attrs| attrs.uid != uid) {
-            // Another object now: its owner check refuses the deletion.
+        if !crate::object::owned(&live, owner.instance, attrs) {
             return Ok(Contents::default());
         }
+        let uid = live.metadata.uid.clone().unwrap_or_default();
         let mut reading = Reading {
             client: self.session().await?.client.clone(),
             objects: Vec::new(),
@@ -448,31 +447,6 @@ impl Kubernetes {
             ("", "Namespace") => reading.namespace(manifest.name()).await,
             ("apiextensions.k8s.io", "CustomResourceDefinition") => {
                 roots.extend(reading.definition(&json["spec"]).await);
-            }
-            ("apps", "StatefulSet")
-                if json["spec"]["persistentVolumeClaimRetentionPolicy"]["whenDeleted"]
-                    == "Delete" =>
-            {
-                // Its claims, by the names its templates give them, before
-                // the controller has marked them as its own.
-                let templates: Vec<String> = json["spec"]["volumeClaimTemplates"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|template| template["metadata"]["name"].as_str())
-                    .map(|template| format!("{template}-{}-", manifest.name()))
-                    .collect();
-                for claim in reading.list_claims(manifest.namespace()).await {
-                    let name = claim.name_any();
-                    let ordinal = |prefix: &String| {
-                        name.strip_prefix(prefix.as_str()).is_some_and(|rest| {
-                            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-                        })
-                    };
-                    if templates.iter().any(ordinal) {
-                        reading.add_claim(claim);
-                    }
-                }
             }
             ("", "PersistentVolumeClaim") => {
                 let claims = Api::<PersistentVolumeClaim>::namespaced(

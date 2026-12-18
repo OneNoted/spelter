@@ -914,3 +914,48 @@ async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
     kubectl(&["delete", "namespace", &ns, "--wait=false"]);
     Ok(())
 }
+
+/// What goes with an object is read only for the object of the generation
+/// a plan deletes. A namespace whose owner annotation someone changed is
+/// no longer this stage's: the plan says so, and does not list what is in
+/// it as if its deletion would take it.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() -> Result<()> {
+    let ns = format!("changed-{}", std::process::id());
+    let name = ns.clone();
+    let app = Stack::new("changed")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?;
+                ns.config_map("page", [("greeting", "hello")])?;
+                Ok(())
+            }
+        });
+    let options = Options::stage("test");
+    app.deploy(&options).await?;
+    kubectl(&[
+        "-n",
+        &ns,
+        "create",
+        "secret",
+        "generic",
+        "token",
+        "--from-literal=a=b",
+    ]);
+    kubectl(&[
+        "annotate",
+        "namespace",
+        &ns,
+        "--overwrite",
+        "spelter.run/owner=someone",
+    ]);
+    let error = refused_and_nothing_goes(&app, &ns, &["secret/token", "cm/page"]).await;
+    assert!(error.contains("no longer owns its object"), "{error}");
+    assert!(!error.contains("core/Secret"), "{error}");
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}

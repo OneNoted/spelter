@@ -443,7 +443,7 @@ fn readiness(manifest: &Manifest, object: &DynamicObject) -> Result<bool> {
     Ok(ready)
 }
 
-fn owned(object: &DynamicObject, owner: &str, attrs: Option<&ObjectAttrs>) -> bool {
+pub(crate) fn owned(object: &DynamicObject, owner: &str, attrs: Option<&ObjectAttrs>) -> bool {
     object.annotations().get(OWNER).is_some_and(|o| o == owner)
         && attrs.is_none_or(|a| object.metadata.uid.as_deref() == Some(&a.uid))
 }
@@ -1059,7 +1059,8 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
     /// with a StatefulSet or follow from the object through owner
     /// references, and a claim's volume. See `contents.rs`.
     async fn contents(&self, target: Observe<'_, R>) -> Result<spelter::Contents> {
-        self.contents_of(target.props, target.attrs).await
+        self.contents_of(target.props, target.identity.into(), target.attrs)
+            .await
     }
 
     async fn observe(&self, req: Observe<'_, R>) -> Result<Option<Found<ObjectAttrs>>> {

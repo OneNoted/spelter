@@ -213,11 +213,18 @@ cx.add(
 
 - `.protect()` blocks deletion and replacement. To lift protection, deploy
   the resource under another policy first. The plan shows changes to
-  protection and retention even if the cloud object is unchanged. Check
-  `protect` and `retain` in each JSON change for a new policy value.
+  protection and to what happens on removal even if the cloud object is
+  unchanged. Check `protect` and `on_removal` (`delete`, `retain` or
+  `destroy`) in each JSON change for a new value.
 - `.retain()` leaves the physical object behind when the stack forgets it.
-  `.destroy()` selects normal deletion. `.protect_if(false)` preserves the
-  previous choice, and `.retain_if(false)` selects deletion.
+  `.destroy()` selects deletion, and is also the program's word that the
+  object may go with whatever the service deletes along with it, such as
+  what is in a Kubernetes namespace, including what the stack never
+  declared. Without it such a deletion is refused. Only the word on the
+  resource itself counts: a scope's policy or a type's default does not.
+  State records it, so a destroy of the stage knows it once it is
+  deployed. `.protect_if(false)` preserves the previous choice, and
+  `.retain_if(false)` is `.destroy()`.
 - `.adopt()` allows a takeover for this resource. A known target is checked
   during planning and again before creation or replacement. If a name only
   resolves during deployment, its dependencies may already have run.
