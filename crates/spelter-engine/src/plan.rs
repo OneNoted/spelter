@@ -233,6 +233,10 @@ pub struct Change {
     /// Displaced generations first, followed by the current one if removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removals: Vec<Removal>,
+    /// When the change stops keeping the resource on removal: what
+    /// removing it will then delete with it, as its provider describes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loses_on_removal: Option<String>,
 }
 
 impl Change {
@@ -285,6 +289,10 @@ impl Change {
         if let Some(retain) = self.retain {
             let verb = if retain { "retain" } else { "delete" };
             text.push_str(&format!("    {verb} on removal\n"));
+            if let Some(loses) = self.loses_on_removal.as_ref().filter(|_| !retain) {
+                let line = format!("removing it then also deletes {loses}");
+                text.push_str(&format!("    {}\n", paint.red(&line)));
+            }
         }
         if (self.action != Action::Noop || self.changes_management())
             && let Some(target) = &self.target

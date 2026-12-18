@@ -331,6 +331,7 @@ impl Engine<'_> {
                 retain: None,
                 leftovers: 0,
                 removals: vec![],
+                loses_on_removal: None,
             });
             decided.push(Decided {
                 instance: row.current().instance().to_owned(),

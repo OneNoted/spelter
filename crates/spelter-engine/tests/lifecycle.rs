@@ -658,6 +658,77 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
 }
 
 #[test]
+fn an_object_this_stack_kept_is_taken_back_only_with_adopt_and_the_refusal_says_why() {
+    let mut world = World::new();
+    world.cloud.insert_released("kept-widget", "test");
+    let declared = |adopt: Option<bool>| {
+        let mut kept = widget("Kept", json!({ "name": "kept-widget", "size": 9 }));
+        if let Some(adopt) = adopt {
+            kept["adopt"] = json!(adopt);
+        }
+        document(json!([kept]))
+    };
+    // Disabling adoption on the resource refuses what this stack did not
+    // create. What it created and let go is refused for the same reason
+    // as anything else without --adopt, and the refusal says what it is.
+    for adopt in [None, Some(false)] {
+        let error = world.plan(&declared(adopt)).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Kept: it already exists: it was kept by an earlier deploy or destroy of this stack and stage; deploy with --adopt to take it back"
+        );
+    }
+    world.options.adopt = true;
+    for adopt in [None, Some(false)] {
+        let plan = world.plan(&declared(adopt)).unwrap();
+        assert_eq!(plan.change("Kept").unwrap().action, Action::Adopt);
+    }
+    world.deploy(&declared(Some(false))).unwrap();
+    assert_eq!(world.cloud.get("kept-widget").unwrap().size, 9);
+
+    // What another stack kept is that stack's, and adoption that the
+    // resource disables stays disabled for it.
+    let mut world = World::new();
+    world.options.adopt = true;
+    world.cloud.insert_released("kept-widget", "another");
+    let error = world.plan(&declared(Some(false))).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "Kept: it already exists and adoption is disabled on this resource"
+    );
+}
+
+#[test]
+fn opting_out_of_keeping_an_object_says_what_its_removal_then_deletes() {
+    let world = World::new();
+    let archive = |retain: bool| {
+        let mut archive = widget("Archive", json!({"holds": "every record in it"}));
+        archive["retain"] = json!(retain);
+        document(json!([archive]))
+    };
+    world.deploy(&archive(true)).unwrap();
+    let plan = world.plan(&archive(false)).unwrap();
+    let text = plan.to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| *line == "    delete on removal")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        lines[at + 1],
+        "    removing it then also deletes every record in it",
+        "{text}"
+    );
+    // Keeping it again says nothing about what would go.
+    world.deploy(&archive(false)).unwrap();
+    let text = world.plan(&archive(true)).unwrap().to_string();
+    assert!(
+        text.contains("retain on removal") && !text.contains("deletes"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_resource_whose_state_was_lost_is_found_again_not_duplicated() {
     let world = World::new();
     let app = document(json!([widget("Named", json!({ "name": "fixed-name" }))]));

@@ -171,6 +171,7 @@ impl Engine<'_> {
             retain: None,
             leftovers,
             removals: Vec::new(),
+            loses_on_removal: None,
         };
         let fresh = |action| {
             let initial = if action == Action::Run {
@@ -570,6 +571,7 @@ impl Engine<'_> {
                 retain: None,
                 leftovers: 0,
                 removals: Vec::new(),
+                loses_on_removal: None,
             });
         }
         if !problems.is_empty() {
@@ -592,6 +594,22 @@ impl Engine<'_> {
                     .then_some(resource.protect);
                 change.retain = (resource.retain != prior.is_some_and(|r| r.retain()))
                     .then_some(resource.retain);
+                // Opting out of keeping it says what will go with it.
+                if change.retain == Some(false)
+                    && let Some(inputs) = decided.get(index).and_then(|d| d.expect.as_ref())
+                {
+                    let instance = &decided[index].instance;
+                    let identity = Identity {
+                        stack: &document.stack,
+                        stage: &document.stage,
+                        id: &resource.id,
+                        instance,
+                        naming_id: naming_id(prior, instance),
+                    };
+                    change.loses_on_removal = self
+                        .provider(&resource.kind, &resource.provider)?
+                        .holds(identity, &inputs.props)?;
+                }
             }
             if let Some(row) = prior {
                 let successor = decided.get(index).map(|d| d.instance.as_str());

@@ -907,6 +907,7 @@ mod tests {
             retain: None,
             leftovers: 0,
             removals: vec![],
+            loses_on_removal: None,
             props: vec![],
             grants: vec![],
             access: None,

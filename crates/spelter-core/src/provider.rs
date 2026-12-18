@@ -134,6 +134,10 @@ pub struct Observed {
     /// True if this stack created it. The engine refuses to take over
     /// anything else unless adoption was asked for.
     pub owned: bool,
+    /// True if it is not owned because this stack and stage let it go: an
+    /// earlier deploy or destroy kept it when it left the stack. Taking it
+    /// back needs adoption too, and the engine says why it is there.
+    pub released: bool,
 }
 
 /// A request for recent application logs or an ongoing stream. History

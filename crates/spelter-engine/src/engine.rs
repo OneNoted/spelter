@@ -366,6 +366,12 @@ fn already_exists() -> Error {
     )
 }
 
+fn kept_earlier() -> Error {
+    Error::conflict(
+        "it already exists: it was kept by an earlier deploy or destroy of this stack and stage; deploy with --adopt to take it back",
+    )
+}
+
 // A unit action returns JSON null. Wrap results so the serialized row
 // distinguishes success with no value from an unconfirmed attempt.
 fn action_result(row: &Row) -> Result<&Value> {
@@ -943,20 +949,28 @@ impl<'e> Engine<'e> {
         if recreating && observed.is_some() {
             return Err(Error::conflict("the missing object reappeared. Plan again"));
         }
-        if observed.as_ref().is_some_and(|found| !found.owned) {
+        if let Some(found) = observed.as_ref().filter(|found| !found.owned) {
             if retiring.is_some() {
                 return Err(Error::conflict(
                     "the generation to delete no longer owns its target",
                 ));
             }
-            match resource.adopt {
-                Some(false) => {
-                    return Err(Error::conflict(
-                        "it already exists and adoption is disabled on this resource",
-                    ));
-                }
-                None if !self.options.adopt => return Err(already_exists()),
-                _ => {}
+            // Adoption disabled on a resource refuses what this stack did
+            // not create. What it created and let go is taken back like
+            // anything else, with --adopt.
+            let allowed = match resource.adopt {
+                Some(true) => true,
+                Some(false) => found.released && self.options.adopt,
+                None => self.options.adopt,
+            };
+            if !allowed {
+                return Err(if found.released {
+                    kept_earlier()
+                } else if resource.adopt == Some(false) {
+                    Error::conflict("it already exists and adoption is disabled on this resource")
+                } else {
+                    already_exists()
+                });
             }
         }
         Ok(Target {

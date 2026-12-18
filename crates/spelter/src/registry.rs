@@ -320,25 +320,23 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         Box::pin(async move {
             let props = props::<R, _>(&request.identity, request.props)?;
             let known = request.attrs.map(public::<R>).transpose()?;
-            let found = self
-                .provider
-                .observe(Observe {
-                    identity: request.identity,
-                    props: &props,
-                    attrs: known.as_ref(),
-                })
-                .await?;
-            Ok(match found {
-                None => None,
-                Some(Found::Owned(attrs)) => Some(spelter_core::Observed {
-                    attrs: observed::<R>(attrs, request.attrs)?,
-                    owned: true,
-                }),
-                Some(Found::Unowned(attrs)) => Some(spelter_core::Observed {
-                    attrs: observed::<R>(attrs, request.attrs)?,
-                    owned: false,
-                }),
-            })
+            let observe = || Observe {
+                identity: request.identity,
+                props: &props,
+                attrs: known.as_ref(),
+            };
+            let (attrs, owned, released) = match self.provider.observe(observe()).await? {
+                None => return Ok(None),
+                Some(Found::Owned(attrs)) => (attrs, true, false),
+                Some(Found::Unowned(attrs)) => {
+                    (attrs, false, self.provider.released(observe()).await?)
+                }
+            };
+            Ok(Some(spelter_core::Observed {
+                attrs: observed::<R>(attrs, request.attrs)?,
+                owned,
+                released,
+            }))
         })
     }
 

@@ -97,6 +97,13 @@ impl Cloud {
             },
         );
     }
+
+    /// An object an earlier deploy of the stack `stack` kept when it let
+    /// it go: it still says who wrote it.
+    pub fn insert_released(&self, name: &str, stack: &str) {
+        self.insert_foreign(name);
+        self.state().widgets.get_mut(name).unwrap().owner = Some(format!("{stack} (released)"));
+    }
 }
 
 /// Lets other futures run once.
@@ -152,6 +159,7 @@ impl Provider for Cloud {
             Ok(cloud.widgets.get(&name).map(|live| Observed {
                 attrs: attrs(&name, live.size),
                 owned: live.owner.as_deref() == Some(request.identity.stack),
+                released: live.owner == Some(format!("{} (released)", request.identity.stack)),
             }))
         })
     }
@@ -310,7 +318,11 @@ impl Provider for Functions {
                 .unwrap()
                 .get(&req.identity.physical_name())
                 .cloned()
-                .map(|attrs| Observed { attrs, owned: true }))
+                .map(|attrs| Observed {
+                    attrs,
+                    owned: true,
+                    released: false,
+                }))
         })
     }
 

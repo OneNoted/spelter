@@ -73,6 +73,14 @@ impl Declaration {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    /// The removal policy the program chose on this resource itself, if it
+    /// chose one. Where it did not, the scope's policy and the type's
+    /// [`default_removal`](Resource::default_removal) decide when it is
+    /// added.
+    pub fn removal(&self) -> Option<RemovalPolicy> {
+        self.removal
+    }
 }
 
 impl fmt::Debug for Declaration {
@@ -277,8 +285,11 @@ pub trait ResourceExt: Resource {
         self.adopt_if(true)
     }
 
-    /// Set adoption for this resource. Passing false refuses takeover even
-    /// if the deploy uses `--adopt`. Omit this call to inherit the deploy flag.
+    /// Set adoption for this resource. Passing false refuses to take over
+    /// an object this stack did not create, even if the deploy uses
+    /// `--adopt`. An object that an earlier deploy or destroy of this stack
+    /// and stage kept, as its provider can tell, is still taken back with
+    /// `--adopt`. Omit this call to inherit the deploy flag.
     fn adopt_if(mut self, adopt: bool) -> Self {
         self.declaration_mut().adopt = Some(adopt);
         self

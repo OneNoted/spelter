@@ -360,6 +360,18 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         None
     }
 
+    /// Whether an object that [`observe`](Self::observe) found, and this
+    /// stack does not own, was written by this stack and stage and let go:
+    /// an earlier deploy or destroy kept it when it left the stack. The
+    /// engine then says so when it refuses to take the object back without
+    /// adoption. Answer only from what the object itself records about who
+    /// wrote it. Called only for an object found unowned. The default says
+    /// it was not.
+    fn released(&self, request: Observe<'_, R>) -> impl Future<Output = Result<bool>> + Send {
+        let _ = request;
+        async { Ok(false) }
+    }
+
     /// Find a resource from its identity and props. The engine checks
     /// ownership before creating or replacing an object, on retries and
     /// before cleaning up an unconfirmed attempt. Attributes are optional.

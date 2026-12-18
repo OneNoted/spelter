@@ -297,6 +297,7 @@ impl Provider for Sim {
                         result
                     },
                     owned: !world.durable.cloud[&key].owner.is_empty(),
+                    released: false,
                 }))
         })
     }
