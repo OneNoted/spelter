@@ -148,21 +148,7 @@ impl Approver for Terminal<'_> {
     fn amendment<'a>(&'a self, amendment: Amendment<'a>) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             if !display_plan(|out| {
-                if amendment.planned.action == amendment.now.action {
-                    writeln!(
-                        out,
-                        "\n{} now needs deletion before replacement.\n",
-                        amendment.now.id
-                    )?;
-                } else {
-                    writeln!(
-                        out,
-                        "\n{} needs {}, and the plan showed {}. A value it depends on was not known until now.\n",
-                        amendment.now.id,
-                        wording(amendment.now.action),
-                        wording(amendment.planned.action),
-                    )?;
-                }
+                writeln!(out, "\n{}\n", amended(&amendment))?;
                 writeln!(
                     out,
                     "{}",
@@ -248,6 +234,21 @@ fn read_saved(path: &Path, app: &App, options: &Options) -> Result<SavedPlan> {
 // command's exit status with a panic while reporting a failure.
 fn diagnostic(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "{message}");
+}
+
+fn amended(amendment: &Amendment<'_>) -> String {
+    let id = &amendment.now.id;
+    if amendment.now.adopting && !amendment.planned.adopting {
+        format!("{id} would take over an object that already exists, which the plan did not show.")
+    } else if amendment.planned.action == amendment.now.action {
+        format!("{id} now needs deletion before replacement.")
+    } else {
+        format!(
+            "{id} needs {}, and the plan showed {}. A value it depends on was not known until now.",
+            wording(amendment.now.action),
+            wording(amendment.planned.action),
+        )
+    }
 }
 
 fn display_plan(render: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> bool {
@@ -929,6 +930,33 @@ mod tests {
                 .await
         );
         assert!(!terminal.declined.load(Ordering::SeqCst));
+        let says = |planned: &spelter_engine::Change, now: &spelter_engine::Change| {
+            amended(&Amendment { planned, now })
+        };
+        assert_eq!(
+            says(&planned, &now),
+            "Site needs a replacement, and the plan showed an update. A value it depends on was not known until now."
+        );
+        let created = spelter_engine::Change {
+            action: Action::Create,
+            ..planned.clone()
+        };
+        let adopting = spelter_engine::Change {
+            adopting: true,
+            ..created.clone()
+        };
+        assert_eq!(
+            says(&created, &adopting),
+            "Site would take over an object that already exists, which the plan did not show."
+        );
+        let replaced = spelter_engine::Change {
+            action: Action::Replace,
+            ..planned.clone()
+        };
+        assert_eq!(
+            says(&replaced, &replaced),
+            "Site now needs deletion before replacement."
+        );
     }
 
     #[test]

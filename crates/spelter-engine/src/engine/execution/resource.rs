@@ -358,6 +358,12 @@ impl Engine<'_> {
                 _ => action,
             };
             let adopting = target.observed.as_ref().is_some_and(|obj| !obj.is_ours());
+            if adopting && rows.repair.is_some() {
+                return Err(Error::conflict(format!(
+                    "its recorded object is gone and another is in its place, and a repair takes over nothing; {}",
+                    (self.options.advise)(&crate::Advice::Adopt { kept: false })
+                )));
+            }
             if rows.guard.is_some()
                 && (action != planned.action
                     || target.instance != decided.instance

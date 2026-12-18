@@ -300,7 +300,7 @@ impl Engine<'_> {
                 provider: row.current().provider().clone(),
                 on_removal: row.on_removal(),
                 protect: row.protect(),
-                adopt: Some(false),
+                adopt: None,
                 lookup: false,
                 former: Vec::new(),
                 inputs: recover(row.current().inputs(), id, self.options.advise)?,

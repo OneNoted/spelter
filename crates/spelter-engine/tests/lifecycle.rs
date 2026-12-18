@@ -829,6 +829,7 @@ fn a_recorded_object_that_is_gone_is_made_again_only_over_nothing_or_with_adopt(
             .contains("Main (Test.Widget) adopting an existing target"),
         "{plan}"
     );
+    assert_eq!(world.cloud.state().planned_adopting, ["Main"]);
     world.deploy(&app(4)).unwrap();
     let taken = world.cloud.get(&name).unwrap();
     assert_eq!(taken.owner.as_deref(), Some("test"));
@@ -838,22 +839,32 @@ fn a_recorded_object_that_is_gone_is_made_again_only_over_nothing_or_with_adopt(
 }
 
 #[test]
-fn removing_a_resource_whose_recorded_object_is_gone_leaves_what_stands_in_its_place() {
-    for destroy in [false, true] {
-        let world = World::new();
+fn a_repair_takes_over_nothing_and_says_so() {
+    for adopt in [false, true] {
+        let mut world = World::new();
         let app = document(json!([widget("Main", json!({ "size": 3 }))]));
         world.deploy(&app).unwrap();
         let name = world.cloud.names()[0].clone();
         world.cloud.replace_by_hand(&name);
         world.cloud.clear_log();
+        world.options.adopt = adopt;
 
-        if destroy {
-            world.destroy("unit").unwrap();
-        } else {
-            world.deploy(&document(json!([]))).unwrap();
-        }
-        assert!(world.row("Main").is_none());
+        let error = block_on(world.engine().repair("test", "unit"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("its recorded object is gone and another is in its place")
+                && error.contains("deploy allowing adoption to take it over")
+                && !error.contains("adoption is disabled on this resource"),
+            "{error}"
+        );
+        assert_eq!(
+            error.contains("a repair takes over nothing"),
+            adopt,
+            "{error}"
+        );
         assert_eq!(world.cloud.get(&name).unwrap().owner, None);
+        assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
     }
 }
 

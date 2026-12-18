@@ -76,6 +76,7 @@ pub struct CloudState {
     /// The destination the cloud reports, if any.
     pub destination: Option<String>,
     pub replaced: std::collections::BTreeSet<String>,
+    pub planned_adopting: Vec<String>,
 }
 
 /// The pretend cloud, and the provider of everything in it.
@@ -323,6 +324,11 @@ impl Provider for Cloud {
                 difference.known
                     && matches!(difference.path.as_str(), "props.name" | "props.region")
             });
+            if request.adopting {
+                self.state()
+                    .planned_adopting
+                    .push(request.identity.id.to_owned());
+            }
             let cosmetic = !request.differences.is_empty()
                 && request
                     .differences
@@ -500,9 +506,6 @@ impl Provider for Cloud {
             let name = name_of(request.props, &request.identity);
             let mut cloud = self.state();
             cloud.log.push(format!("delete {}", request.identity.id));
-            if request.attrs.is_some() && cloud.replaced.contains(&name) {
-                return Ok(());
-            }
             cloud.widgets.remove(&name);
             if request.props.get("container") == Some(&Tree::Bool(true)) {
                 // What is in it goes, each once all it goes with is gone.
