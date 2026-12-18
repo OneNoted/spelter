@@ -269,6 +269,7 @@ fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
         Some(
             "NoSuchBucket"
             | "NoSuchKey"
+            | "NoSuchVersion"
             | "QueueDoesNotExist"
             | "AWS.SimpleQueueService.NonExistentQueue"
             | "NoSuchEntity"

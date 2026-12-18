@@ -19,7 +19,7 @@ spelter::declare! {
 
 #[derive(Bindings)]
 pub struct PublishDeps {
-    jobs: sqs::Send<Jobs>,
+    pub jobs: sqs::Send<Jobs>,
 }
 
 #[derive(Bindings)]
@@ -32,7 +32,8 @@ pub struct ConsumeDeps {
     archive: s3::PutObject<Archive>,
 }
 
-async fn publish(deps: &PublishDeps, job: Job) -> Result<String> {
+/// Put a job on the queue, and answer with its message ID.
+pub async fn publish(deps: &PublishDeps, job: Job) -> Result<String> {
     deps.jobs.send(&job).await
 }
 
@@ -131,7 +132,8 @@ mod tests {
         };
         let accepted = submit(&deps, post("first")).await.unwrap();
         assert_eq!(accepted.status(), 202);
-        assert_eq!(accepted.body(), "0");
+        // A message ID, shaped as SQS gives one.
+        assert_eq!(accepted.body().len(), 36, "{}", accepted.body());
         let sent: Vec<String> = publisher
             .jobs
             .sent()

@@ -90,11 +90,23 @@ tokio = { version = "1", features = ["macros", "rt"] }
 
 | Field | In memory |
 | --- | --- |
-| `s3::GetObject<B>`, `GetObjectVersion<B>`, `PutObject<B>`, `DeleteObject<B>`, `ListObjects<B>` | `memory(&bucket)`, on one `s3::Memory` bucket that keeps versions and honours ranges and conditions |
+| `s3::GetObject<B>`, `GetObjectVersion<B>`, `PutObject<B>`, `DeleteObject<B>`, `ListObjects<B>` | `memory(&bucket)`, on one `s3::Memory` bucket: `Memory::new()` for a bucket without versioning, as a new one is, and `Memory::versioned()` for one declared with `.versioning(true)` |
 | `sqs::Send<Q>` | `memory()`, read back with `sent()` |
-| `lambda::Invoke<F>` | `answering(f)`, which can call the target's own handler; an error reaches the caller as Lambda would report it |
+| `lambda::Invoke<F>` | `answering(f)`, which can call the target's own handler |
 | `Var<V>` | `Var::new(value)`, no feature needed |
 | `SecretValue<S>` | `SecretValue::new(value)`, no feature needed |
+
+What a form in memory answers is what the service answers: S3's ETags,
+ranges, conditions, versions, delete markers, key limits and error codes;
+SQS's message IDs, 1 MiB limit and the characters it carries; Lambda's
+6 MB limits and the error a caller of a failed handler is told. The
+[differential test](../examples/jobs/tests/differential.rs) is the
+definition: it makes each call on the list against the emulator through
+the live capability and against the form in memory, and the answers must
+be the same. `scripts/check aws` runs it. Where AWS's documentation says
+otherwise than the emulator, the form in memory follows the
+documentation, and the case is listed under
+[Not yet verified on AWS](#not-yet-verified-on-aws).
 
 ```rust
 let notes = s3::Memory::new();
@@ -276,10 +288,15 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
   String>`. A caller holds `lambda::Invoke<Publish>`, whose `invoke` takes a
   `&Job` and returns a `String`; anything else does not compile. It needs
   the `invoke` feature. A failed call returns a
-  `lambda::InvokeError` that says why: the handler's error, as
-  `HandlerError` with its message, a
+  `lambda::InvokeError` that says why: the handler's error, a
   timeout, a throttle (the only one worth repeating as it was), an event or
-  reply over Lambda's 6 MB, or a function Lambda could not run.
+  reply over Lambda's 6 MB, or a function Lambda could not run. A
+  handler's error reaches the caller with its message and its kind: Lambda
+  reports `Error::not_found(..)` as the type `NotFound`, and likewise
+  `Conflict`, `NotReady` and `Invalid`, and any other error, such as
+  `bail!`, as `HandlerError`. `?` turns the `InvokeError` back into a
+  `spelter::Error` of the same kind, so a caller can tell a missing job
+  from a broken publisher without reading the message.
 
 A queue carries its message type, so `sqs::Send<Jobs>::send` takes a
 `&Job`. The consumer's bindings can hold anything; here it archives each
@@ -531,6 +548,23 @@ against a live account.
   `CreateFunction` right after `CreateRole`, and `CreateEventSourceMapping`
   right after `PutRolePolicy`, and compare Lambda's messages with "cannot
   be assumed by Lambda" and "execution role does not have permissions".
+- **What S3 answers where the emulator and the documentation differ.**
+  The [differential test](../examples/jobs/tests/differential.rs) gives
+  the form in memory the documented answer in two cases: a suffix range
+  such as `bytes=-1` on an empty object, which
+  [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-byte-ranges)
+  calls satisfiable (the emulator answers `InvalidRange`), and a failed
+  `If-Match` with a range past the end, where `Range` "is evaluated after
+  evaluating the precondition header fields"
+  ([RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-range); the
+  emulator answers `InvalidRange`, not `PreconditionFailed`). Where the
+  documents allow either answer the form in memory follows the emulator,
+  and these too want a check on S3: two ranges or an invalid one read the
+  whole object, `If-Match` takes one ETag (not a list, a weak one or `*`)
+  and `If-None-Match` takes a list, a weak ETag or `*`, and a version ID
+  S3 could not have given is `InvalidArgument`. The emulator's rule for
+  such IDs is not documented, so a bucket in memory takes only its own
+  IDs and `null`.
 - **Which bodies a function URL hands over in base64.** Send a URL bodies
   of each content type in [the local list](../crates/spelter-aws/src/lambda/testing/url.rs),
   one of another type, one of none and one with a `Content-Encoding`, to a

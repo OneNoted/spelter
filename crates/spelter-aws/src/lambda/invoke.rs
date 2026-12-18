@@ -96,9 +96,10 @@ where
     /// A caller that answers each event with `answer`, for a native test:
     /// `Invoke::answering(move |job| publish(&deps, job))` calls the target
     /// function's own handler. The event and the reply go through JSON as
-    /// they would through Lambda, and an error reaches the caller as an
-    /// [`InvokeError::Handler`], with the type and message Lambda would
-    /// report.
+    /// they would through Lambda, and an error reaches the caller as the
+    /// [`InvokeError::Handler`] a deployed call gives, with the same type
+    /// and message. An event or a reply over Lambda's 6 MB fails as it
+    /// would deployed.
     pub fn answering<A, Fut>(answer: A) -> Self
     where
         A: Fn(E) -> Fut + Send + Sync + 'static,
@@ -144,12 +145,18 @@ struct Failure {
 /// Match on it to decide what to do: only a throttled call is worth
 /// repeating as it was.
 ///
-/// It converts into a `spelter::Error` with `?`.
+/// It converts into a `spelter::Error` with `?`, of the kind the handler's
+/// error had for [`InvokeError::Handler`], `NotReady` for a throttled
+/// call, and `Other` for the rest.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InvokeError {
-    /// The handler returned an error. `kind` is the type it gave, or
-    /// [`HANDLER_ERROR`](crate::lambda::HANDLER_ERROR) when it gave none.
+    /// The handler returned an error. `kind` is the error type Lambda
+    /// reported, which names the error's
+    /// [`ErrorKind`](spelter::ErrorKind): `NotFound`, `Conflict`,
+    /// `NotReady`, `Invalid`, or [`HANDLER_ERROR`](crate::lambda::HANDLER_ERROR)
+    /// for any other, so a caller can tell them apart. `message` names the
+    /// function and holds the handler's message.
     Handler { kind: String, message: String },
     /// The function ran past its timeout (`Sandbox.Timedout`).
     TimedOut { message: String },
@@ -196,7 +203,20 @@ impl std::fmt::Display for InvokeError {
     }
 }
 
-impl std::error::Error for InvokeError {}
+impl From<InvokeError> for Error {
+    fn from(error: InvokeError) -> Self {
+        let kind = match &error {
+            InvokeError::Handler { kind, .. } => super::trigger::error_kind(kind),
+            InvokeError::Throttled { .. } => spelter::ErrorKind::NotReady,
+            InvokeError::Other(error) => error.kind(),
+            _ => spelter::ErrorKind::Other,
+        };
+        match error {
+            InvokeError::Other(error) => error,
+            error => Error::new(kind, error.to_string()),
+        }
+    }
+}
 
 /// Lambda's error codes for a function it cannot start, from
 /// <https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html>.
@@ -259,12 +279,38 @@ where
             Target::Live { client, arn } => (client, arn),
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Target::Answering(answer) => {
+                use super::testing::url::{REQUEST_LIMIT, RESPONSE_LIMIT};
+                let event = serde_json::to_vec(event).map_err(|e| InvokeError::Other(e.into()))?;
+                if event.len() > REQUEST_LIMIT {
+                    return Err(InvokeError::RequestTooLarge {
+                        message: format!(
+                            "RequestTooLargeException: Request must be smaller than {REQUEST_LIMIT} bytes for the InvokeFunction operation"
+                        ),
+                    });
+                }
                 let event =
-                    serde_json::to_value(event).map_err(|e| InvokeError::Other(e.into()))?;
+                    serde_json::from_slice(&event).map_err(|e| InvokeError::Other(e.into()))?;
                 return match answer(event).await {
-                    Ok(reply) => serde_json::from_value(reply)
-                        .context("reading the Lambda response")
-                        .map_err(InvokeError::Other),
+                    Ok(reply) => {
+                        let reply =
+                            serde_json::to_vec(&reply).map_err(|e| InvokeError::Other(e.into()))?;
+                        if reply.len() > RESPONSE_LIMIT {
+                            let body = serde_json::json!({
+                                "errorType": "Function.ResponseSizeTooLarge",
+                                "errorMessage": format!(
+                                    "Response payload size exceeded maximum allowed payload size ({RESPONSE_LIMIT} bytes)."
+                                ),
+                            });
+                            return Err(failed(
+                                super::declared_name::<F>(),
+                                "Unhandled",
+                                body.to_string().as_bytes(),
+                            ));
+                        }
+                        serde_json::from_slice(&reply)
+                            .context("reading the Lambda response")
+                            .map_err(InvokeError::Other)
+                    }
                     Err(error) => {
                         let body = serde_json::to_vec(&super::diagnose(error))
                             .map_err(|e| InvokeError::Other(e.into()))?;
@@ -284,7 +330,7 @@ where
             .map_err(|error| refused(&error))?;
         let body = response.payload().map(Blob::as_ref).unwrap_or_default();
         if let Some(kind) = response.function_error() {
-            return Err(failed(arn, kind, body));
+            return Err(failed(super::declared_name::<F>(), kind, body));
         }
         if response.payload().is_none() {
             return Err(InvokeError::Other(Error::msg(
@@ -298,7 +344,8 @@ where
 }
 
 /// What a caller is told when the function failed: by the error type
-/// Lambda or the function gave, with the message it gave.
+/// Lambda or the function gave, with the message it gave. `function` is
+/// the declared name, the same in memory as deployed.
 fn failed(function: &str, kind: &str, body: &[u8]) -> InvokeError {
     let Failure {
         error_type,
@@ -343,6 +390,16 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "the handler failed (HandlerError): publish failed (Unhandled): the queue is full"
+        );
+        let body = serde_json::to_vec(&crate::lambda::diagnose(spelter::Error::not_found(
+            "no such job",
+        )))
+        .unwrap();
+        let error = failed("publish", "Unhandled", &body);
+        assert!(matches!(&error, InvokeError::Handler { kind, .. } if kind == "NotFound"));
+        assert_eq!(
+            spelter::Error::from(error).kind(),
+            spelter::ErrorKind::NotFound
         );
         let error = failed("publish", "Unhandled", b"not json");
         assert!(matches!(&error, InvokeError::Handler { kind, .. } if kind == "Unknown"));

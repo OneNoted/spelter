@@ -80,7 +80,7 @@ def run(args):
         command.extend(["--", sys.executable, str(Path(__file__).resolve()), "--session", *sys.argv[1:]])
     elif args.test:
         command.extend(["--", "cargo", "test", "--locked", "-p", "notes", "--test", "emulator",
-                        "-p", "jobs", "--test", "queue", "--", "--include-ignored", "--nocapture"])
+                        "-p", "jobs", "--test", "queue", "--test", "differential", "--", "--include-ignored", "--nocapture"])
     elif args.command:
         command.extend(["--", *args.command])
     else:

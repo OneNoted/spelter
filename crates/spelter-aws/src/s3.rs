@@ -267,7 +267,10 @@ impl<'a> Get<'a> {
         }
     }
 
-    /// Read only these bytes, as an HTTP range such as `bytes=0-99`.
+    /// Read only these bytes, as an HTTP range such as `bytes=0-99`. A range
+    /// S3 does not apply, such as two ranges or `bytes=5-2`, reads the
+    /// whole object; one that starts past the end fails with S3's
+    /// `InvalidRange`.
     pub fn range(mut self, range: impl Into<String>) -> Self {
         match &mut self.request {
             GetRequest::Live(request) => **request = (**request).clone().range(range),
@@ -277,7 +280,8 @@ impl<'a> Get<'a> {
         self
     }
 
-    /// Read only if the object's ETag is this one. Otherwise the read fails.
+    /// Read only if the object's ETag is this one, with or without its
+    /// quotes. Otherwise the read fails with S3's `PreconditionFailed`.
     pub fn if_match(mut self, etag: impl Into<String>) -> Self {
         match &mut self.request {
             GetRequest::Live(request) => **request = (**request).clone().if_match(etag),
@@ -287,8 +291,9 @@ impl<'a> Get<'a> {
         self
     }
 
-    /// Read only if the object's ETag is not this one. Otherwise the read
-    /// fails with S3's "not modified".
+    /// Read only if the object's ETag is none of these: one ETag, a list,
+    /// or `*` for any. Otherwise the read fails with `NotModified`, S3's
+    /// `304 Not Modified`.
     pub fn if_none_match(mut self, etag: impl Into<String>) -> Self {
         match &mut self.request {
             GetRequest::Live(request) => **request = (**request).clone().if_none_match(etag),
@@ -298,13 +303,24 @@ impl<'a> Get<'a> {
         self
     }
 
-    /// The bytes, or `None` if there is no such key.
+    /// The bytes, or `None` if there is no such key, or no such version of
+    /// it (S3's `NoSuchKey` and `NoSuchVersion`). A version that is a
+    /// delete marker is S3's `MethodNotAllowed` error, and a version ID S3
+    /// could not have given is its `InvalidArgument`.
     pub async fn send(self) -> Result<Option<Vec<u8>>> {
         let (bucket, key) = (self.bucket, self.key.as_str());
+        check_key(key).map_err(|error| error.context(format!("getting s3://{bucket}/{key}")))?;
         match self.request {
             GetRequest::Live(request) => match request.send().await {
                 Ok(object) => collect(object.body, bucket, key).await.map(Some),
                 Err(error) if is_missing(&error) => Ok(None),
+                Err(error)
+                    if error
+                        .raw_response()
+                        .is_some_and(|response| response.status().as_u16() == 304) =>
+                {
+                    Err(not_modified().context(format!("getting s3://{bucket}/{key}")))
+                }
                 Err(error) => Err(describe(&error).context(format!("getting s3://{bucket}/{key}"))),
             },
             #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -323,7 +339,8 @@ bucket_capability! {
 }
 
 impl<B> GetObjectVersion<B> {
-    /// Read the requested version. A missing version is an error.
+    /// Read the requested version. A version S3 does not have, whose
+    /// request answers `None`, is an error here.
     pub async fn get(&self, key: &str, version: &str) -> Result<Vec<u8>> {
         self.request(key, version).send().await?.ok_or_else(|| {
             Error::msg(format!(
@@ -338,6 +355,23 @@ impl<B> GetObjectVersion<B> {
     pub fn request(&self, key: &str, version: &str) -> Get<'_> {
         Get::new(&self.backend, &self.bucket, key, Some(version))
     }
+}
+
+/// Refuse a key S3 cannot be asked about: an empty one. The SDK refuses
+/// it too, before sending, with a message about its own request builder;
+/// S3's keys are 1 to 1,024 bytes
+/// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html>).
+fn check_key(key: &str) -> Result<()> {
+    if key.is_empty() {
+        return Err(Error::invalid("an S3 key cannot be empty"));
+    }
+    Ok(())
+}
+
+/// What a read whose `If-None-Match` matched the object is told. S3
+/// answers `304 Not Modified` with no code of its own.
+fn not_modified() -> Error {
+    Error::msg("NotModified: The object's ETag matches If-None-Match")
 }
 
 async fn collect(body: ByteStream, bucket: &str, key: &str) -> Result<Vec<u8>> {
@@ -431,6 +465,7 @@ impl Put<'_> {
     /// Store the object, replacing any object already there.
     pub async fn send(self) -> Result<()> {
         let (bucket, key) = (self.bucket, self.key);
+        check_key(&key).map_err(|error| error.context(format!("putting s3://{bucket}/{key}")))?;
         match self.request {
             PutRequest::Live(request) => {
                 request.send().await.map_err(|error| {
@@ -439,7 +474,9 @@ impl Put<'_> {
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             PutRequest::Memory(memory, body) => {
-                memory.put(&key, body);
+                memory
+                    .put(&key, body)
+                    .map_err(|error| error.context(format!("putting s3://{bucket}/{key}")))?;
             }
         }
         Ok(())
@@ -453,8 +490,12 @@ bucket_capability! {
 }
 
 impl<B> DeleteObject<B> {
-    /// Delete the object under `key`. Deleting a missing key succeeds.
+    /// Delete the object under `key`. Deleting a missing key succeeds. In a
+    /// bucket with versioning, a delete marker becomes the key's current
+    /// version, whether or not it had an object.
     pub async fn delete(&self, key: &str) -> Result<()> {
+        check_key(key)
+            .map_err(|error| error.context(format!("deleting s3://{}/{key}", self.bucket)))?;
         let client = match &self.backend {
             Backend::Live(client) => client,
             #[cfg(all(feature = "testing", not(spelter_function)))]

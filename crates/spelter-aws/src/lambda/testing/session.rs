@@ -251,6 +251,8 @@ pub struct LocalStack {
 
 struct Handlers {
     functions: Vec<FunctionProcess>,
+    /// Where the session answers Lambda's Invoke API.
+    endpoint: String,
     tasks: Tasks,
     logs: Logs,
 }
@@ -325,6 +327,13 @@ impl LocalStack {
             .find(|f| f.id == id)
             .map(|f| f.runtime.as_ref())
             .ok_or_else(|| format!("no Lambda function named {id:?} in this stack").into())
+    }
+
+    /// Where this session answers Lambda's Invoke API, for a caller outside
+    /// it: give it to an SDK configuration as the endpoint, and
+    /// `Aws::client::<lambda::Invoke<F>>` calls the function's handler.
+    pub fn invoke_endpoint(&self) -> &str {
+        &self.handlers.endpoint
     }
 
     /// Wait until a local listener, event source or child exits.
@@ -411,6 +420,7 @@ impl Handlers {
         }
         Ok(Self {
             functions,
+            endpoint,
             tasks,
             logs,
         })

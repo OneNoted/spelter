@@ -286,16 +286,45 @@ where
     }
 }
 
-/// The type a caller is told a handler's error has when the handler did
-/// not choose one.
+/// The type a caller is told a handler's error has when its kind is
+/// [`ErrorKind::Other`](spelter::ErrorKind::Other), as for `bail!`.
 pub const HANDLER_ERROR: &str = "HandlerError";
 
-/// What Lambda tells a caller about a handler's error: its type is
-/// [`HANDLER_ERROR`], and its message is the error's, with its context.
+/// The error type Lambda reports for a handler's error of this kind. A
+/// caller reads it back into the same kind, so a handler that returns
+/// `Error::not_found(..)` gives its caller a `NotFound` error.
+pub(crate) fn error_type(kind: spelter::ErrorKind) -> &'static str {
+    use spelter::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => "NotFound",
+        ErrorKind::Conflict => "Conflict",
+        ErrorKind::NotReady => "NotReady",
+        ErrorKind::Invalid => "Invalid",
+        _ => HANDLER_ERROR,
+    }
+}
+
+/// The kind of a handler's error, from the type Lambda reported.
+#[cfg(feature = "invoke")]
+pub(crate) fn error_kind(error_type: &str) -> spelter::ErrorKind {
+    use spelter::ErrorKind;
+    match error_type {
+        "NotFound" => ErrorKind::NotFound,
+        "Conflict" => ErrorKind::Conflict,
+        "NotReady" => ErrorKind::NotReady,
+        "Invalid" => ErrorKind::Invalid,
+        _ => ErrorKind::Other,
+    }
+}
+
+/// What Lambda tells a caller about a handler's error: its type names the
+/// error's [`kind`](spelter::Error::kind) (`NotFound`, `Conflict`,
+/// `NotReady`, `Invalid`, or [`HANDLER_ERROR`] for any other), and its
+/// message is the error's, with its context.
 /// [`lambda::InvokeError`](crate::lambda) reads both back.
 pub fn diagnose(error: spelter::Error) -> Diagnostic {
     Diagnostic {
-        error_type: HANDLER_ERROR.to_string(),
+        error_type: error_type(error.kind()).to_string(),
         error_message: error.to_string(),
     }
 }
@@ -336,6 +365,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::{Diagnostic, HANDLER_ERROR, diagnose};
+
+    #[test]
+    fn a_handler_error_is_named_by_its_kind() {
+        for kind in [
+            spelter::ErrorKind::NotFound,
+            spelter::ErrorKind::Conflict,
+            spelter::ErrorKind::NotReady,
+            spelter::ErrorKind::Invalid,
+            spelter::ErrorKind::Other,
+        ] {
+            let named = diagnose(spelter::Error::new(kind, "no")).error_type;
+            assert_eq!(super::error_kind(&named), kind, "{named}");
+        }
+        assert_eq!(
+            diagnose(spelter::Error::not_found("no such job")).error_type,
+            "NotFound"
+        );
+    }
 
     #[test]
     fn a_handler_error_is_named_for_callers() {

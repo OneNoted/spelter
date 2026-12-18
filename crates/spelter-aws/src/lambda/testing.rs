@@ -36,7 +36,7 @@ mod http;
 #[cfg(feature = "sqs")]
 mod queue;
 mod session;
-mod url;
+pub(crate) mod url;
 pub(crate) use session::serve_stack;
 pub use session::{FunctionLog, LocalStack, Stream};
 

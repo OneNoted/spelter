@@ -23,12 +23,12 @@ use super::HttpResponse;
 /// (<https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html>).
 /// The exact count is observed, not documented: Lambda refuses more with
 /// "Request must be smaller than 6291456 bytes".
-pub(super) const REQUEST_LIMIT: usize = 6 * 1024 * 1024;
+pub(crate) const REQUEST_LIMIT: usize = 6 * 1024 * 1024;
 
 /// The most a function may answer a synchronous invocation with: 6 MB, as
 /// documented. The exact count is observed, not documented: Lambda fails a
 /// larger answer with `Function.ResponseSizeTooLarge`, naming this size.
-pub(super) const RESPONSE_LIMIT: usize = 6 * 1024 * 1024 + 100;
+pub(crate) const RESPONSE_LIMIT: usize = 6 * 1024 * 1024 + 100;
 
 /// The host a local function URL claims to be.
 const DOMAIN: &str = "local.lambda-url.us-east-1.on.aws";

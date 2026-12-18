@@ -222,7 +222,9 @@ where
     }
 
     /// Send one message, and return the ID SQS gave it. A queue in memory
-    /// gives the message's position.
+    /// gives an ID of the same shape, and refuses what SQS refuses: a
+    /// message over 1 MiB as JSON, or one with a character SQS does not
+    /// carry, such as U+FFFE.
     pub async fn send(&self, message: &T) -> Result<String> {
         match &self.sink {
             Sink::Live { client, url } => {
@@ -239,9 +241,11 @@ where
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Sink::Memory(sent) => {
+                accepted(&serde_json::to_string(message)?)?;
                 let mut sent = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 sent.push(serde_json::to_value(message)?);
-                Ok((sent.len() - 1).to_string())
+                // SQS gives a UUID; this one counts the messages sent.
+                Ok(format!("00000000-0000-4000-8000-{:012x}", sent.len()))
             }
         }
     }
@@ -263,6 +267,28 @@ where
                 .collect(),
         }
     }
+}
+
+/// Refuse a message body SQS refuses, with its error code. From
+/// <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html>:
+/// at most 1,048,576 bytes, and only the characters `#x9 | #xA | #xD |
+/// #x20` to `#xD7FF` | `#xE000` to `#xFFFD` | `#x10000` to `#x10FFFF`.
+#[cfg(all(feature = "testing", not(spelter_function)))]
+fn accepted(body: &str) -> Result<()> {
+    const LARGEST: usize = 1_048_576;
+    if body.len() > LARGEST {
+        return Err(spelter::Error::msg(format!(
+            "InvalidParameterValue: One or more parameters are invalid. Reason: Message must be shorter than {LARGEST} bytes."
+        )));
+    }
+    let carried = |c: char| matches!(c, '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..);
+    if let Some(c) = body.chars().find(|&c| !carried(c)) {
+        return Err(spelter::Error::msg(format!(
+            "InvalidMessageContents: Invalid binary character '#x{:X}' was found in the message body",
+            u32::from(c)
+        )));
+    }
+    Ok(())
 }
 
 /// What Lambda's poller needs on the queue a function consumes. It is not
