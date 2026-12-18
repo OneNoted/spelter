@@ -12,6 +12,26 @@ mod scaffold;
 mod sdk;
 
 const BIN: &str = "spelter";
+const WASM_RUSTFLAGS: &str = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
+
+fn configure_wasm_flags(cargo: &mut Command) {
+    // The same flag the module build sets. See `spelter::RUNTIME_FLAGS`.
+    let flag = "--cfg spelter_function";
+    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
+        let mut all: Vec<String> = encoded
+            .split('\x1f')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect();
+        all.extend(["--cfg", "spelter_function"].map(str::to_owned));
+        cargo.env("CARGO_ENCODED_RUSTFLAGS", all.join("\x1f"));
+    } else if let Ok(plain) = env::var("RUSTFLAGS") {
+        cargo.env("RUSTFLAGS", format!("{plain} {flag}"));
+    } else {
+        let existing = env::var(WASM_RUSTFLAGS).unwrap_or_default();
+        cargo.env(WASM_RUSTFLAGS, format!("{existing} {flag}").trim());
+    }
+}
 
 enum Entry {
     Standalone,
@@ -191,25 +211,15 @@ fn cargo_features(
 
 impl Project<'_> {
     /// Type-check the stack's binary as its Workers are built: for
-    /// WebAssembly, without the deployer. Its own target directory keeps
-    /// the two builds from invalidating each other.
+    /// WebAssembly, without the deployer. Uses the same target directory,
+    /// target-scoped rustflags and debug setting as local `dev` so the two
+    /// share host and Wasm units.
     fn worker_check(&self) -> io::Result<Command> {
         let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        let mut flags: Vec<String> = env::var("CARGO_ENCODED_RUSTFLAGS")
-            .map(|flags| {
-                flags
-                    .split('\x1f')
-                    .filter(|flag| !flag.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        // The same flag the module build sets. See `spelter::RUNTIME_FLAGS`.
-        flags.extend(["--cfg", "spelter_function"].map(str::to_owned));
+        configure_wasm_flags(&mut cargo);
         cargo
-            .env_remove("RUSTFLAGS")
-            .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .args(["check", "--quiet", "--target", "wasm32-unknown-unknown"])
             .args(["--bin", self.entry.binary(), "--manifest-path"])
             .arg(self.dir.join("Cargo.toml"));

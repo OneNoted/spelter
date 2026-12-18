@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 use spelter::{Artifact, BindingContract, Bindings, Error, Output, Result, ResultExt};
@@ -154,6 +155,13 @@ struct Target {
     kind: Vec<String>,
 }
 
+/// Pinned `wasm-bindgen` version matching `Cargo.toml`.
+const WASM_BINDGEN_VERSION: &str = "0.2.130";
+
+/// Environment variable Cargo reads for `wasm32-unknown-unknown` target flags
+/// without applying them to host proc-macros or build scripts.
+const WASM_RUSTFLAGS: &str = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
+
 /// Compile `bin` for WebAssembly and return the path of the module.
 fn compile(
     workspace: &spelter::CargoWorkspace,
@@ -162,14 +170,15 @@ fn compile(
     local: bool,
 ) -> Result<PathBuf> {
     let mut command = std::process::Command::new("cargo");
-    workspace.runtime_build(&mut command);
-    // Its own directory, so that this build and a plain `cargo check
-    // --target wasm32-unknown-unknown` do not keep invalidating each other.
+    spelter::cargo_environment(&mut command);
+    // Keep Worker Wasm artifacts in their own target directory so `dev` can
+    // compile host and Wasm in parallel without contending on `.cargo-lock`,
+    // while `dev`, `check`, `plan`, and `build` share the same host units.
     spelter::cargo_output_directory(
         &mut command,
         &workspace.target_directory().join("spelter/worker"),
     );
-    remap_paths(&mut command, workspace.workspace_root());
+    configure_wasm_flags(&mut command, workspace.workspace_root(), local);
     command.args([
         "build",
         "--bin",
@@ -240,41 +249,40 @@ fn is_ci() -> bool {
     })
 }
 
-/// Keep the developer's paths out of the module: panic locations name
-/// files by a prefix that is the same on every machine.
-fn remap_paths(command: &mut std::process::Command, root: &Path) {
-    let mut flags = vec![format!("--remap-path-prefix={}=/app", root.display())];
-    if let Some(home) = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
-    {
-        flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
-    }
-    // `runtime_build` put its flag in whichever variable cargo reads;
-    // these go beside it.
-    let set: BTreeMap<String, Option<String>> = command
-        .get_envs()
-        .map(|(key, value)| {
-            (
-                key.to_string_lossy().into_owned(),
-                value.map(|v| v.to_string_lossy().into_owned()),
-            )
-        })
+/// Pass `--cfg spelter_function` (and `--remap-path-prefix` for uploads)
+/// to the `wasm32-unknown-unknown` target without splitting host proc-macros
+/// or build scripts. Local development omits path remapping so `dev` and
+/// `cargo spelter check` share compiled Wasm units.
+fn configure_wasm_flags(command: &mut std::process::Command, root: &Path, local: bool) {
+    let mut flags: Vec<String> = spelter::RUNTIME_FLAGS
+        .iter()
+        .map(|flag| (*flag).to_owned())
         .collect();
-    if let Some(Some(encoded)) = set.get("CARGO_ENCODED_RUSTFLAGS") {
-        let mut all: Vec<&str> = encoded.split('\x1f').filter(|f| !f.is_empty()).collect();
-        all.extend(flags.iter().map(String::as_str));
+    if !local {
+        flags.push(format!("--remap-path-prefix={}=/app", root.display()));
+        if let Some(home) = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+        {
+            flags.push(format!("--remap-path-prefix={}=/cargo", home.display()));
+        }
+    }
+    // Cargo ignores target-specific rustflags when CARGO_ENCODED_RUSTFLAGS or
+    // RUSTFLAGS is set, so append there if present; otherwise target wasm32.
+    if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        let mut all: Vec<String> = encoded
+            .split('\x1f')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect();
+        all.extend(flags);
         command.env("CARGO_ENCODED_RUSTFLAGS", all.join("\x1f"));
-    } else if let Some(Some(plain)) = set.get("RUSTFLAGS") {
+    } else if let Ok(plain) = std::env::var("RUSTFLAGS") {
         command.env("RUSTFLAGS", format!("{plain} {}", flags.join(" ")));
     } else {
-        let existing = set
-            .get("CARGO_BUILD_RUSTFLAGS")
-            .cloned()
-            .flatten()
-            .unwrap_or_default();
+        let existing = std::env::var(WASM_RUSTFLAGS).unwrap_or_default();
         command.env(
-            "CARGO_BUILD_RUSTFLAGS",
+            WASM_RUSTFLAGS,
             format!("{existing} {}", flags.join(" ")).trim(),
         );
     }
@@ -287,19 +295,62 @@ fn carries_the_deployer(module: &[u8]) -> bool {
     module.windows(needle.len()).any(|window| window == needle)
 }
 
-/// Turn the compiled module into what a Worker uploads: wasm-bindgen's
-/// glue as `bindings.js`, the module as `index_bg.wasm`, any JavaScript
-/// snippets, and `index.js`, the entry that hands Cloudflare's events to
-/// the module. The directory is named by its content.
-fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
-    let bytes = fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
-    if carries_the_deployer(&bytes) {
+/// The matching `wasm-bindgen` CLI on `PATH`, if installed. It runs compiled
+/// with optimizations, whereas the in-process library runs at the stack's
+/// own dev optimization level.
+fn bindgen_cli() -> Option<&'static Path> {
+    static CLI: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CLI.get_or_init(|| {
+        let mut command = std::process::Command::new("wasm-bindgen");
+        spelter::tool_environment(&mut command);
+        let output = command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let version = String::from_utf8_lossy(&output.stdout);
+        (version.trim() == format!("wasm-bindgen {WASM_BINDGEN_VERSION}"))
+            .then(|| PathBuf::from("wasm-bindgen"))
+    })
+    .as_deref()
+}
+
+fn package_with_cli(cli: &Path, wasm: &Path, dir: &Path, local: bool) -> Result<()> {
+    let mut command = std::process::Command::new(cli);
+    spelter::tool_environment(&mut command);
+    command
+        .args([
+            "--target",
+            "module",
+            "--out-name",
+            "index",
+            "--no-typescript",
+            "--omit-default-module-path",
+            "--experimental-reset-state-function",
+            "--force-enable-abort-handler",
+            "--remove-producers-section",
+        ])
+        .arg("--out-dir")
+        .arg(dir);
+    if !local {
+        command.arg("--remove-name-section");
+    }
+    command.arg(wasm).stdin(Stdio::null()).stdout(Stdio::null());
+    let output = command.output().context("running wasm-bindgen")?;
+    if !output.status.success() {
         return Err(Error::msg(format!(
-            "{} was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only: if you set `target.wasm32-unknown-unknown.rustflags`, add the flag there",
-            wasm.display(),
-            spelter::RUNTIME_FLAGS.join(" ")
+            "wasm-bindgen: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
+    fs::rename(dir.join("index.js"), dir.join("bindings.js"))?;
+    Ok(())
+}
+
+fn package_in_process(bytes: Vec<u8>, dir: &Path, local: bool) -> Result<()> {
     let mut bindgen = wasm_bindgen_cli_support::Bindgen::new();
     bindgen
         .input_bytes("index", bytes)
@@ -317,9 +368,6 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
     let mut output = bindgen
         .generate_output()
         .map_err(|error| Error::msg(format!("wasm-bindgen: {error:#}")))?;
-    fs::create_dir_all(cache)?;
-    let staging = tempfile::tempdir_in(cache)?;
-    let dir = staging.path();
     fs::write(dir.join("bindings.js"), output.js())?;
     fs::write(dir.join("index_bg.wasm"), output.wasm_mut().emit_wasm())?;
     for (identifier, list) in output.snippets() {
@@ -336,6 +384,30 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
         let path = dir.join("snippets").join(path);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, contents)?;
+    }
+    Ok(())
+}
+
+/// Turn the compiled module into what a Worker uploads: wasm-bindgen's
+/// glue as `bindings.js`, the module as `index_bg.wasm`, any JavaScript
+/// snippets, and `index.js`, the entry that hands Cloudflare's events to
+/// the module. The directory is named by its content.
+fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
+    let bytes = fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
+    if carries_the_deployer(&bytes) {
+        return Err(Error::msg(format!(
+            "{} was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only: if you set `target.wasm32-unknown-unknown.rustflags`, add the flag there",
+            wasm.display(),
+            spelter::RUNTIME_FLAGS.join(" ")
+        )));
+    }
+    fs::create_dir_all(cache)?;
+    let staging = tempfile::tempdir_in(cache)?;
+    let dir = staging.path();
+    if let Some(cli) = bindgen_cli() {
+        package_with_cli(cli, wasm, dir, local)?;
+    } else {
+        package_in_process(bytes, dir, local)?;
     }
     fs::write(dir.join("index.js"), include_str!("build/entry.mjs"))?;
     pin(staging, cache)
@@ -504,8 +576,11 @@ fn custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
 fn pin(staging: tempfile::TempDir, cache: &Path) -> Result<Artifact> {
     let staged = Artifact::from_path(staging.path())?;
     let dest = cache.join(&staged.digest);
-    if !dest.exists() {
-        fs::rename(staging.path(), &dest)?;
+    if !dest.exists() && fs::rename(staging.path(), &dest).is_ok() {
+        return Ok(Artifact {
+            path: std::path::absolute(dest)?,
+            digest: staged.digest,
+        });
     }
     let pinned = Artifact::from_path(dest)?;
     if pinned.digest != staged.digest {
@@ -559,15 +634,33 @@ pub(crate) fn compiled_fields(wasm: &[u8]) -> Result<BTreeMap<String, Vec<(Strin
     Ok(structs)
 }
 
+type CompiledContracts = BTreeMap<String, Vec<(String, String)>>;
+
 /// The module must have been compiled with the bindings the deployer
 /// declares: the same struct, the same fields, the same types, all the
 /// way down. A field that only one of the two builds has, for example
 /// behind `#[cfg(target_arch = "wasm32")]`, is caught here, before an
 /// upload.
 pub(crate) fn check(module: &Artifact, contract: &BindingContract) -> Result<()> {
-    let wasm = fs::read(module.path.join("index_bg.wasm"))
-        .with_context(|| format!("reading the module in {}", module.path.display()))?;
-    let compiled = compiled_fields(&wasm)?;
+    static CACHE: OnceLock<Mutex<Option<(String, CompiledContracts)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let compiled = {
+        let guard = cache.lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|(digest, _)| digest == &module.digest)
+            .map(|(_, fields)| fields.clone())
+    };
+    let compiled = match compiled {
+        Some(fields) => fields,
+        None => {
+            let wasm = fs::read(module.path.join("index_bg.wasm"))
+                .with_context(|| format!("reading the module in {}", module.path.display()))?;
+            let fields = compiled_fields(&wasm)?;
+            *cache.lock().unwrap() = Some((module.digest.clone(), fields.clone()));
+            fields
+        }
+    };
     compare(&compiled, contract)
 }
 
