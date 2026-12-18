@@ -164,7 +164,6 @@ impl Namespace {
                 .adopt_if(false)
                 .kept_by_default(!kept.is_empty());
             scope.add(match removal.chosen {
-                Some(RemovalPolicy::Destroy) => namespace.destroying_contents().destroy(),
                 Some(policy) => removal_policy(namespace, policy),
                 None => namespace,
             });

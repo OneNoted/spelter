@@ -19,8 +19,8 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Artifact, Delete, Error, ErrorKind, Forecast, Found, Identity, Observe, Planning,
-    Provider, Result,
+    Apply, Artifact, Delete, Error, ErrorKind, Forecast, Found, Holder, Identity, Observe,
+    Planning, Provider, Result,
 };
 
 use crate::Binding;
@@ -375,8 +375,8 @@ impl Service {
 
     async fn managed(&self, api: &Api) -> Result<Option<ScriptAttrs>> {
         match self.observe(api).await? {
-            Some(Found::Unowned(_) | Found::Held(..)) => Err(self.conflict()),
-            Some(Found::Owned(attrs)) => Ok(Some(attrs)),
+            Some(found) if found.holder == Holder::Ours => Ok(Some(found.attrs)),
+            Some(_) => Err(self.conflict()),
             None => Ok(None),
         }
     }
@@ -428,9 +428,9 @@ impl Service {
             preview_urls: worker.subdomain.previews_enabled,
         };
         Ok(Some(if owned {
-            Found::Owned(attrs)
+            Found::ours(attrs)
         } else {
-            Found::Unowned(attrs)
+            Found::foreign(attrs)
         }))
     }
 }

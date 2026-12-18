@@ -1160,7 +1160,7 @@ impl Provider<Delivery> for Kubernetes {
         if req.attrs.is_none() || !self.loaded(req.props).await? {
             return Ok(None);
         }
-        Ok(Some(Found::Owned(DeliveryAttrs {
+        Ok(Some(Found::ours(DeliveryAttrs {
             reference: req.props.reference.clone(),
         })))
     }

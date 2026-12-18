@@ -2,7 +2,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Identity, Observe, Planning, Provider, Result,
+    Apply, Delete, Error, Forecast, Found, Holder, Identity, Observe, Planning, Provider, Result,
 };
 
 use super::{Cloudflare, Service, api::Api, validate_id};
@@ -102,9 +102,9 @@ impl CustomDomainProps {
             previews_enabled: record.previews_enabled,
         };
         Ok(Some(if owned {
-            Found::Owned(attrs)
+            Found::ours(attrs)
         } else {
-            Found::Unowned(attrs)
+            Found::foreign(attrs)
         }))
     }
 
@@ -151,8 +151,8 @@ impl Provider<CustomDomain> for Cloudflare {
         let api = self.api().await?;
         let p = req.props;
         match p.observe(api, req.attrs).await? {
-            Some(Found::Unowned(_)) => return Err(p.conflict()),
-            Some(Found::Owned(attrs)) if attrs.enabled && !attrs.previews_enabled => {
+            Some(found) if found.holder != Holder::Ours => return Err(p.conflict()),
+            Some(Found { attrs, .. }) if attrs.enabled && !attrs.previews_enabled => {
                 return Ok(attrs);
             }
             _ => {}
@@ -171,8 +171,8 @@ impl Provider<CustomDomain> for Cloudflare {
             })))
             .await?;
         match p.observe(api, req.attrs).await? {
-            Some(Found::Owned(attrs)) if attrs.enabled && !attrs.previews_enabled => Ok(attrs),
-            Some(Found::Unowned(_)) => Err(p.conflict()),
+            Some(found) if found.holder != Holder::Ours => Err(p.conflict()),
+            Some(Found { attrs, .. }) if attrs.enabled && !attrs.previews_enabled => Ok(attrs),
             _ => Err(Error::not_ready(
                 "waiting for Cloudflare to confirm the custom domain",
             )),
@@ -185,8 +185,8 @@ impl Provider<CustomDomain> for Cloudflare {
         let p = req.props;
         let attrs = match p.observe(api, req.attrs).await? {
             None => return Ok(()),
-            Some(Found::Unowned(_) | Found::Held(..)) => return Err(p.conflict()),
-            Some(Found::Owned(attrs)) => attrs,
+            Some(found) if found.holder == Holder::Ours => found.attrs,
+            Some(_) => return Err(p.conflict()),
         };
         let _: Value = api
             .send(api.request(Method::DELETE, &format!("{}/{}", p.path(), attrs.id)))

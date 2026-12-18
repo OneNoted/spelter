@@ -871,8 +871,11 @@ async fn a_plan_says_what_deleting_a_store_loses() {
     let plan = app(true).plan(&options).await.unwrap();
     let loses = |id: &str| {
         let change = plan.change(id).unwrap();
-        change.lines.iter().find_map(|line| match &line.fact {
-            spelter::Fact::Loses(what) => Some(what.clone()),
+        change.lines.iter().find_map(|line| match line {
+            spelter::Line::Goes {
+                what: spelter::Gone::Loses(what),
+                ..
+            } => Some(what.clone()),
             _ => None,
         })
     };

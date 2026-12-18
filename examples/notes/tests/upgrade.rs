@@ -188,7 +188,11 @@ async fn upgrade() -> Result<()> {
             );
             // Its URL moves to the alias: a new one.
             let api = plan.change("Api").unwrap();
-            let said: Vec<String> = api.lines.iter().map(|l| l.text(api.action)).collect();
+            let said: Vec<String> = api
+                .lines
+                .iter()
+                .filter_map(|l| l.text(api.action))
+                .collect();
             assert!(
                 said.iter()
                     .any(|line| line

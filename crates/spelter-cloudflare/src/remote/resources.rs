@@ -261,9 +261,9 @@ impl Cloudflare {
         )
         .await?;
         Ok(Some(if owned {
-            Found::Owned(found)
+            Found::ours(found)
         } else {
-            Found::Unowned(found)
+            Found::foreign(found)
         }))
     }
 
@@ -341,7 +341,7 @@ fn replaced<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>
     let name = R::found_name(found);
     (name == R::found_name(recorded)).then(|| {
         Error::conflict(format!(
-            "{} {name} is not the one this stack created: Cloudflare reports {}, and this stack recorded {}. This stack's was deleted and another made under its name, so Spelter changes and deletes nothing of it. Delete it by hand if it should go; to keep it and stop managing it, declare the resource with .retain() and deploy, or take it over with --adopt",
+            "{} {name} is not the one this stack created: Cloudflare reports {}, and this stack recorded {}. This stack's was deleted and another made under its name, so Spelter changes and deletes nothing of it. Delete it by hand if it should go; to keep it and stop managing it, declare the resource as kept on removal and deploy, then remove it, or take it over with --adopt",
             R::TYPE,
             R::identity(found),
             R::identity(recorded)
@@ -1350,7 +1350,7 @@ pub(crate) async fn find_search_instance(
     Ok(all
         .into_iter()
         .find(|instance| &instance.id == name)
-        .map(|instance| Found::Unowned(SearchInstanceAttrs { name: instance.id })))
+        .map(|instance| Found::foreign(SearchInstanceAttrs { name: instance.id })))
 }
 
 /// An existing Secrets Store secret, by name. Its value is never read.
@@ -1375,7 +1375,7 @@ pub(crate) async fn find_secret(
         .into_iter()
         .find(|secret| secret.name == props.name)
         .map(|secret| {
-            Found::Unowned(SecretAttrs {
+            Found::foreign(SecretAttrs {
                 store_id: props.store_id.clone(),
                 name: secret.name,
             })

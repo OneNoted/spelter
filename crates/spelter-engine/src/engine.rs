@@ -153,7 +153,7 @@ pub struct Options {
     /// How long to keep retrying a provider that says it is not ready.
     pub patience: Duration,
     /// How a refusal says what to write, in the language of the program.
-    /// The default speaks for the Rust SDK ([`Advice::rust`]).
+    /// The default says it in words alone ([`Advice::plain`]).
     pub advise: fn(&Advice) -> String,
 }
 
@@ -166,7 +166,7 @@ impl Default for Options {
             force: false,
             concurrency: 16,
             patience: Duration::from_secs(180),
-            advise: Advice::rust,
+            advise: Advice::plain,
         }
     }
 }
@@ -403,9 +403,10 @@ impl Engine<'_> {
 }
 
 /// The generations of a stage, by instance: which resource each belongs
-/// to, and which resources the program declares.
+/// to, through which provider configuration, and which resources the
+/// program declares.
 pub(crate) struct Generations {
-    owners: BTreeMap<String, String>,
+    owners: BTreeMap<String, (String, spelter_core::ProviderConfig)>,
     declared: std::collections::BTreeSet<String>,
 }
 
@@ -415,9 +416,13 @@ pub(crate) fn generations<'a>(
 ) -> Generations {
     let mut owners = BTreeMap::new();
     for row in rows {
-        let current = std::iter::once(row.current().instance());
-        for instance in current.chain(row.retired().iter().map(|old| old.instance())) {
-            owners.insert(instance.to_owned(), row.id().to_owned());
+        let current = std::iter::once((row.current().instance(), row.current().provider()));
+        let retired = row
+            .retired()
+            .iter()
+            .map(|old| (old.instance(), old.provider()));
+        for (instance, config) in current.chain(retired) {
+            owners.insert(instance.to_owned(), (row.id().to_owned(), config.clone()));
         }
     }
     let declared = document.resources.iter().map(|r| r.id.clone()).collect();
@@ -1039,14 +1044,24 @@ impl<'e> Engine<'e> {
             // Another resource of this stage holds it: taking it would
             // leave that resource managing an object it no longer has.
             Holder::Generation(instance) => match generations.owners.get(instance) {
-                Some(old) if *old == resource.id => Err(Error::conflict(
-                    "another generation of this resource holds the object. Deploy again to finish what an earlier deploy left in progress",
-                )),
-                Some(old) if generations.declared.contains(old) => Err(Error::conflict(format!(
-                    "it is held by {old}, which the program declares too: {old} and {} claim the same physical object",
-                    resource.id
+                // The planner resumes or replaces a generation of the same
+                // resource and configuration by its address, so this is one
+                // deployed through another configuration that reaches the
+                // same object. A change of configuration replaces the
+                // resource, and the replacement would be what it replaces.
+                Some((old, config)) if *old == resource.id => Err(Error::conflict(format!(
+                    "it was deployed through {}, which reaches the same object as {}, which it is declared with now. A change of configuration replaces a resource, and a replacement cannot be the object it replaces. Declare it with {} again",
+                    configuration(config),
+                    configuration(&resource.provider),
+                    configuration(config),
                 ))),
-                Some(old) => {
+                Some((old, _)) if generations.declared.contains(old) => {
+                    Err(Error::conflict(format!(
+                        "it is held by {old}, which the program declares too: {old} and {} claim the same physical object",
+                        resource.id
+                    )))
+                }
+                Some((old, _)) => {
                     let advice = (self.options.advise)(&Advice::Rename {
                         id: resource.id.clone(),
                         old: old.clone(),
@@ -1137,6 +1152,15 @@ impl<'e> Engine<'e> {
         approver: &dyn Approver,
     ) -> Result<Deployment> {
         self.deploy(&Document::empty(stack, stage), approver).await
+    }
+}
+
+/// A provider configuration in words: `provider configuration "east"`.
+fn configuration(config: &spelter_core::ProviderConfig) -> String {
+    let local = if config.local { "local " } else { "" };
+    match &config.name {
+        Some(name) => format!("the {local}provider configuration {name:?}"),
+        None => format!("the default {local}provider configuration"),
     }
 }
 

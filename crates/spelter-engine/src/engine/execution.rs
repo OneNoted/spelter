@@ -5,7 +5,7 @@ use super::{
     naming_id, walk,
 };
 use crate::graph::{Graph, Reservations};
-use crate::plan::{Action, Change, Decided, Fact, Plan, When};
+use crate::plan::{Action, Change, Decided, Going, Plan};
 use crate::resolve::{Attrs, Resolver};
 use crate::seal::{known, seal, settled};
 use futures_util::future::LocalBoxFuture;
@@ -41,24 +41,20 @@ struct Rows<'a> {
     claims: RefCell<Claims>,
     /// What the plan showed going with each generation it deletes, by
     /// resource and instance.
-    shown: BTreeMap<(String, String), BTreeSet<String>>,
+    shown: BTreeMap<(String, String), BTreeSet<Going>>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
     secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
 }
 
 /// What a plan showed going with each generation it deletes.
-fn shown(changes: &[Change]) -> BTreeMap<(String, String), BTreeSet<String>> {
-    let mut shown = BTreeMap::<_, BTreeSet<String>>::new();
+fn shown(changes: &[Change]) -> BTreeMap<(String, String), BTreeSet<Going>> {
+    let mut shown = BTreeMap::<_, BTreeSet<Going>>::new();
     for change in changes {
-        for line in change.lines.iter().filter(|line| line.when == When::Now) {
-            if let (Some(generation), Fact::Contains { address, .. }) =
-                (&line.generation, &line.fact)
-            {
-                shown
-                    .entry((change.id.clone(), generation.clone()))
-                    .or_default()
-                    .insert(address.clone());
-            }
+        for (generation, going) in change.going() {
+            shown
+                .entry((change.id.clone(), generation.to_owned()))
+                .or_default()
+                .insert(going);
         }
     }
     shown

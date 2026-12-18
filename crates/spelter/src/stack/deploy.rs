@@ -286,6 +286,7 @@ impl App {
                 selection: collected.selection.clone(),
                 adopt: options.adopt,
                 force: options.force,
+                advise: crate::advice::rust,
                 ..spelter_engine::Options::default()
             },
         }

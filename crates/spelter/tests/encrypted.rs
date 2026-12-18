@@ -278,9 +278,9 @@ impl Provider<Access> for Issuer {
             if req.identity.instance == value.owner
                 && req.attrs.is_none_or(|a| a.owner == value.owner)
             {
-                Found::Owned(value)
+                Found::ours(value)
             } else {
-                Found::Unowned(value)
+                Found::foreign(value)
             }
         }))
     }

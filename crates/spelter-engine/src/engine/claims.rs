@@ -67,23 +67,6 @@ impl Claims {
         Ok(())
     }
 
-    /// Every physical address claimed at a destination, by any kind.
-    pub(super) fn known(&self, destination: Option<&str>) -> Vec<String> {
-        self.owners
-            .keys()
-            .filter(|(_, at, _)| at.as_deref() == destination)
-            .map(|(_, _, key)| key.clone())
-            .collect()
-    }
-
-    /// Which resource claims an address at a destination, of any kind.
-    pub(super) fn owner(&self, destination: Option<&str>, key: &str) -> Option<&str> {
-        self.owners
-            .iter()
-            .find(|((_, at, claimed), _)| at.as_deref() == destination && claimed == key)
-            .map(|(_, (id, _))| id.as_str())
-    }
-
     pub(super) fn address(&self, row: &Row, instance: &str) -> Option<String> {
         self.generations
             .get(&(row.id().to_owned(), instance.to_owned()))

@@ -208,7 +208,7 @@ impl<B: Bindings<Func>, E: Event> Provider<Func<B, E>> for Platform {
                 .unwrap()
                 .get(&req.identity.physical_name())
                 .cloned()
-                .map(Found::Owned)
+                .map(Found::ours)
         }))
     }
 

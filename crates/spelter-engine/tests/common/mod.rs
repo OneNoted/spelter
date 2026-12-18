@@ -34,6 +34,8 @@ pub struct Stored {
     pub owner: Option<String>,
     /// The generation that last wrote it, by instance.
     pub writer: Option<String>,
+    /// What deleting it destroys of its own, as its `holds` prop said.
+    pub holds: Option<String>,
 }
 
 #[derive(Default)]
@@ -97,6 +99,7 @@ impl Cloud {
                 token: None,
                 owner: None,
                 writer: None,
+                holds: None,
             },
         );
     }
@@ -194,47 +197,33 @@ impl Provider for Cloud {
 
     /// A widget says what it holds with `holds`. One with `container` is
     /// like a namespace: every widget named `{name}/...` is in it and goes
-    /// with it. It refuses to take a widget the stack does not declare
-    /// unless it has `takes`.
+    /// with it, and `unseen` names what it could not read. It only reports.
     fn contents<'a>(
         &'a self,
-        request: spelter_core::Contents<'a>,
+        target: Observe<'a>,
     ) -> BoxFuture<'a, Result<spelter_core::Contained>> {
         Box::pin(async move {
-            let props = request.target.props;
-            let loses = text(props.get("holds"));
+            let props = target.props;
+            let mut contained = spelter_core::Contained {
+                loses: text(props.get("holds")),
+                ..Default::default()
+            };
             if props.get("container") != Some(&Tree::Bool(true)) {
-                return Ok(spelter_core::Contained {
-                    loses,
-                    objects: Vec::new(),
-                });
+                return Ok(contained);
             }
-            let prefix = format!("{}/", name_of(props, &request.target.identity));
+            let prefix = format!("{}/", name_of(props, &target.identity));
             let cloud = self.state();
-            let objects: Vec<spelter_core::Inside> = cloud
+            contained.objects = cloud
                 .widgets
-                .keys()
-                .filter(|name| name.starts_with(&prefix))
-                .map(|name| spelter_core::Inside {
+                .iter()
+                .filter(|(name, _)| name.starts_with(&prefix))
+                .map(|(name, widget)| spelter_core::Inside {
                     address: format!("{}{name}", cloud.namespace),
-                    loses: None,
+                    loses: widget.holds.clone(),
                 })
                 .collect();
-            let strays: Vec<&str> = objects
-                .iter()
-                .map(|inside| inside.address.as_str())
-                .filter(|address| !request.known.iter().any(|known| known == address))
-                .collect();
-            if request.reason.is_some()
-                && !strays.is_empty()
-                && props.get("takes") != Some(&Tree::Bool(true))
-            {
-                return Err(Error::conflict(format!(
-                    "it holds {}, which the stack does not declare; say `takes` to delete them with it",
-                    strays.join(", ")
-                )));
-            }
-            Ok(spelter_core::Contained { loses, objects })
+            contained.unseen = text(props.get("unseen")).into_iter().collect();
+            Ok(contained)
         })
     }
 
@@ -251,15 +240,23 @@ impl Provider for Cloud {
 
     fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
         Box::pin(async move {
-            // A widget is replaced when its name or its region changes.
+            // A widget is replaced when its name or its region changes. A
+            // change to `cosmetic` alone, or to `note`, touches nothing.
             let replaced = request.differences.iter().any(|difference| {
                 difference.known
                     && matches!(difference.path.as_str(), "props.name" | "props.region")
             });
+            let cosmetic = !request.differences.is_empty()
+                && request
+                    .differences
+                    .iter()
+                    .all(|difference| matches!(difference.path.as_str(), "props.cosmetic"));
             let effect = if replaced {
                 Effect::Replace {
                     delete_first: self.state().delete_first,
                 }
+            } else if cosmetic {
+                Effect::None
             } else {
                 Effect::Update
             };
@@ -371,6 +368,7 @@ impl Provider for Cloud {
                 token,
                 owner: Some(request.identity.stack.to_string()),
                 writer: Some(request.identity.instance.to_string()),
+                holds: text(props.get("holds")),
             };
             match cloud.widgets.get(&name) {
                 None => cloud.log.push(format!("create {id}")),

@@ -293,21 +293,24 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
 
     fn contents<'a>(
         &'a self,
-        request: spelter_core::Contents<'a>,
+        target: spelter_core::Observe<'a>,
     ) -> BoxFuture<'a, Result<spelter_core::Contained>> {
         Box::pin(async move {
-            let target = request.target;
             let props = props::<R, _>(&target.identity, target.props)?;
             let known = target.attrs.map(public::<R>).transpose()?;
-            self.provider
-                .contents(crate::provider::Contents {
+            let contents = self
+                .provider
+                .contents(crate::provider::Observe {
                     identity: target.identity,
                     props: &props,
                     attrs: known.as_ref(),
-                    reason: request.reason,
-                    known: request.known,
                 })
-                .await
+                .await?;
+            Ok(spelter_core::Contained {
+                loses: self.provider.holds(&props),
+                objects: contents.objects,
+                unseen: contents.unseen,
+            })
         })
     }
 
@@ -340,11 +343,8 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 props: &props,
                 attrs: known.as_ref(),
             };
-            let (attrs, holder) = match self.provider.observe(observe()).await? {
-                None => return Ok(None),
-                Some(Found::Owned(attrs)) => (attrs, spelter_core::Holder::Ours),
-                Some(Found::Unowned(attrs)) => (attrs, spelter_core::Holder::Foreign),
-                Some(Found::Held(attrs, holder)) => (attrs, holder),
+            let Some(Found { attrs, holder }) = self.provider.observe(observe()).await? else {
+                return Ok(None);
             };
             Ok(Some(spelter_core::Observed {
                 attrs: observed::<R>(attrs, request.attrs)?,

@@ -152,16 +152,6 @@ impl Observed {
         }
     }
 
-    /// For a provider that can only say whether the requested generation
-    /// holds the object: [`Holder::Ours`] or [`Holder::Foreign`].
-    pub fn mine(attrs: Value, mine: bool) -> Self {
-        if mine {
-            Self::ours(attrs)
-        } else {
-            Self::foreign(attrs)
-        }
-    }
-
     /// Whether the requested generation holds it.
     pub fn is_ours(&self) -> bool {
         self.holder == Holder::Ours
@@ -321,37 +311,35 @@ pub struct Delete<'a> {
     pub attrs: Option<&'a Value>,
 }
 
-/// Ask what goes with a generation when it is deleted.
-#[derive(Clone, Copy, Debug)]
-pub struct Contents<'a> {
-    /// The generation, as it was deployed.
-    pub target: Observe<'a>,
-    /// Why this deploy deletes it. `None` when the plan asks what removing
-    /// the resource later would take: the answer then only informs.
-    pub reason: Option<DeleteReason>,
-    /// The physical addresses of the other objects that the stack records
-    /// or declares at the generation's destination. A provider says which
-    /// of them go with the generation without reading them, and tells
-    /// them apart from what the stack does not declare.
-    pub known: &'a [String],
-}
-
-/// What goes with a generation when it is deleted, as its provider found
-/// it.
+/// What the service deletes along with a generation, as its provider
+/// found it.
+///
+/// A report, never a verdict: the engine decides from it, and from what
+/// the plan keeps, whether a plan may delete the generation and what the
+/// plan says under it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Contained {
     /// What deleting it destroys of its own, in a few words that finish
-    /// "this also deletes ...": "the data in its volume", "every object in
-    /// it". `None` for an object that holds nothing of its own.
+    /// "this also deletes ...": "the data in its volume". `None` for an
+    /// object that holds nothing of its own.
     pub loses: Option<String>,
-    /// The other objects deleted with it, such as what is in a namespace.
+    /// Every other object that the service deletes along with it and that
+    /// someone could miss, such as what is in a namespace. Leave out what
+    /// the service made by itself and what merely follows from an object
+    /// listed here.
     pub objects: Vec<Inside>,
+    /// What the provider could not look into, each in words that finish
+    /// "it could not read ...": "the Widgets in namespace shop, which this
+    /// identity may not list". Whatever is there goes too.
+    pub unseen: Vec<String>,
 }
 
 /// An object deleted along with another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inside {
-    /// Its physical address, as the provider that manages it keys it.
+    /// Its physical address, exactly as its own provider's `physical_key`
+    /// gives it. The engine matches it, at the same destination, with what
+    /// the stack declares and keeps.
     pub address: String,
     /// What deleting it destroys of its own, as [`Contained::loses`].
     pub loses: Option<String>,
@@ -482,17 +470,15 @@ pub trait Provider: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
-    /// What goes with this generation when it is deleted: what it holds
-    /// of its own, and the other objects deleted with it.
+    /// What the service deletes along with this generation: what it holds
+    /// of its own, the other objects that go with it, and what the
+    /// provider could not look into.
     ///
-    /// The engine asks while planning, only for a generation the plan
-    /// deletes or replaces, and for one whose resource the plan stops
-    /// keeping, for what its removal would later take. It may read the
-    /// service and must not write. A plan prints the answer under the
-    /// deletion, and refuses one that would delete an object it keeps.
-    /// Refuse a deletion that would take what the program never named
-    /// unless the program said it may.
-    fn contents<'a>(&'a self, _request: Contents<'a>) -> BoxFuture<'a, Result<Contained>> {
+    /// The engine asks while planning, for a generation the plan deletes
+    /// and for one whose removal the plan changes, and again just before
+    /// it deletes one. Read the service; never write. Report, never refuse:
+    /// the engine decides what a plan may delete.
+    fn contents<'a>(&'a self, _target: Observe<'a>) -> BoxFuture<'a, Result<Contained>> {
         Box::pin(async { Ok(Contained::default()) })
     }
 

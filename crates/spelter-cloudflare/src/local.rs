@@ -87,9 +87,9 @@ pub(crate) fn observe<A: DeserializeOwned>(
     let record: Record<A> = serde_json::from_slice(&bytes)
         .map_err(|_| Error::invalid(format!("{} is not a local record", path.display())))?;
     Ok(Some(if record.owner == owner(identity) {
-        Found::Owned(record.attrs)
+        Found::ours(record.attrs)
     } else {
-        Found::Unowned(record.attrs)
+        Found::foreign(record.attrs)
     }))
 }
 

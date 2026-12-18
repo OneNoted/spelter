@@ -112,9 +112,9 @@ impl Provider<File> for Files {
                 };
                 Ok(Some(
                     if request.attrs.is_some_and(|prior| prior.path == found.path) {
-                        Found::Owned(found)
+                        Found::ours(found)
                     } else {
-                        Found::Unowned(found)
+                        Found::foreign(found)
                     },
                 ))
             }

@@ -51,6 +51,8 @@
 
 extern crate self as spelter;
 
+#[cfg(not(spelter_function))]
+mod advice;
 mod binding;
 #[cfg(not(spelter_function))]
 mod cli;
@@ -108,8 +110,8 @@ pub use stack::{App, FUNCTION_ENV, Options, STAGE_ENV, Stack};
 pub use value::{__Interpolate, Computation, Input, Output, Outputs, Secret, Value};
 
 pub use spelter_core::{
-    Contained, Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden,
-    Holder, Identity, Inside, Inspection, LocalState, LogLine, LogQuery, LogStream, MemoryState,
+    Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden, Holder,
+    Identity, Inside, Inspection, LocalState, LogLine, LogQuery, LogStream, MemoryState,
     NameOptions, Observation, OnRemoval, ProviderConfig, Result, ResultExt, Row, SecretUse,
     Source as ImportSource, StateArchive, StateStore, StateWriter, Status, Step, Upgrade, bail,
     physical_name,
@@ -130,10 +132,10 @@ pub use registry::{Listed, Manages, Registry, listed};
 #[cfg(not(spelter_function))]
 pub use spelter_engine::{
     AccessChange, AccessReport, Action, Advice, Amendment, ApproveAll, ApprovePlanned, Approver,
-    AuthorizedEffect, Change, Disposition, Drift, DriftReport, Event, Explanation, Fact,
+    AuthorizedEffect, Change, Disposition, Drift, DriftReport, Event, Explanation, Gone,
     GrantChange, GrantKind, Graph, GraphEdge, GraphNode, ImportUse, Line, LogEntry, Permission,
     Permissions, Plan, PolicyVerdict, PolicyViolation, PropChange, Receipt, Removal, Reporter,
-    SavedPlan, Silent, SourceLocation, Sources, When,
+    SavedPlan, Silent, SourceLocation, Sources,
 };
 #[cfg(not(spelter_function))]
 pub use stack::{Deployment, TestStack};

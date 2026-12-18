@@ -5,7 +5,7 @@ use super::{
     naming_id, plain, protected, walk,
 };
 use crate::graph::{Graph, Reservation, Reservations};
-use crate::plan::{Action, Change, Decided, Diff, Fact, Line, Plan, When, Work, diff};
+use crate::plan::{Action, Change, Decided, Diff, Line, Plan, Work, diff};
 use crate::resolve::{Attrs, Resolver};
 use crate::seal::{seal_inputs, settled, settled_inputs};
 use futures_util::future::LocalBoxFuture;
@@ -161,14 +161,7 @@ impl Engine<'_> {
             if action == Action::Noop {
                 return Vec::new();
             }
-            notes
-                .into_iter()
-                .map(|note| Line {
-                    when: When::Now,
-                    generation: None,
-                    fact: Fact::Note(note),
-                })
-                .collect()
+            notes.into_iter().map(Line::Note).collect()
         };
         let change = |action, conditional, diff: Diff, leftovers| Change {
             id: resource.id.clone(),
@@ -682,11 +675,9 @@ impl Engine<'_> {
                             .get(*name)
                             .is_some_and(|old| old != *digest)
                     });
-                    change.lines.extend(changed.map(|(name, _)| Line {
-                        when: When::Info,
-                        generation: None,
-                        fact: Fact::Changed(name.clone()),
-                    }));
+                    change
+                        .lines
+                        .extend(changed.map(|(name, _)| Line::Changed(name.clone())));
                 }
                 Some(crate::AccessReport::new(
                     &document.resources[index],
@@ -713,7 +704,7 @@ impl Engine<'_> {
             return Err(Error::conflict(summarize(problems)));
         }
         for change in &mut changes {
-            change.lines.sort_by_key(|line| line.when);
+            change.lines.sort_by_key(Line::order);
         }
         if let Some(selection) = &self.options.selection {
             selection.protect(document, rows, &changes)?;
@@ -776,7 +767,7 @@ fn summarize(problems: Vec<Error>) -> String {
 }
 
 /// `A`, `A and B`, `A, B and C`.
-fn list(items: &[impl AsRef<str>]) -> String {
+pub(super) fn list(items: &[impl AsRef<str>]) -> String {
     match items {
         [] => String::new(),
         [one] => one.as_ref().to_owned(),

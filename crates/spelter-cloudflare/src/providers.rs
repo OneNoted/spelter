@@ -147,7 +147,7 @@ async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>
 fn local_observe<R: Standing>(request: Observe<'_, R>) -> Result<Option<Found<PublicAttrs<R>>>> {
     if R::LOOKUP {
         // It stands in for something outside the stack, which is there.
-        return Ok(Some(Found::Unowned(R::local_attrs(
+        return Ok(Some(Found::foreign(R::local_attrs(
             request.identity,
             request.props,
         ))));
@@ -456,9 +456,9 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             fixtures,
         };
         Ok(Some(if ours {
-            Found::Owned(attrs)
+            Found::ours(attrs)
         } else {
-            Found::Unowned(attrs)
+            Found::foreign(attrs)
         }))
     }
 

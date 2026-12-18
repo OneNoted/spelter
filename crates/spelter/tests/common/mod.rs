@@ -196,9 +196,9 @@ impl Provider<Widget> for Cloud {
         cloud.observations.push(name.clone());
         Ok(cloud.widgets.get(&name).map(|live| {
             if live.owner.as_deref() == Some(request.identity.instance) {
-                Found::Owned(attrs(&name, live.size))
+                Found::ours(attrs(&name, live.size))
             } else {
-                Found::Unowned(attrs(&name, live.size))
+                Found::foreign(attrs(&name, live.size))
             }
         }))
     }

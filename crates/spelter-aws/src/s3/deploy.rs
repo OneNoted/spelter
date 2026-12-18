@@ -217,9 +217,9 @@ impl Provider<Bucket> for Aws {
         };
         let attrs = self.bucket_attrs(name, tags, managed).await?;
         Ok(Some(if ours {
-            Found::Owned(attrs)
+            Found::ours(attrs)
         } else {
-            Found::Unowned(attrs)
+            Found::foreign(attrs)
         }))
     }
 

@@ -212,7 +212,7 @@ impl Cloudflare {
         if consumer.script_name.as_deref() == Some(request.props.script.as_str())
             || recorded == Some(&consumer.consumer_id)
         {
-            return Ok(Some(Found::Owned(found)));
+            return Ok(Some(Found::ours(found)));
         }
         // A consumer this resource never recorded, that delivers to another
         // Worker of this stack: adopting it would leave two resources with
@@ -223,7 +223,7 @@ impl Cloudflare {
         {
             return Err(held_by(&request.props.queue, &worker));
         }
-        Ok(Some(Found::Unowned(found)))
+        Ok(Some(Found::foreign(found)))
     }
 
     pub(crate) async fn consumer_apply(

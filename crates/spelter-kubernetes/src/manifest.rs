@@ -342,17 +342,7 @@ pub struct ObjectProps {
     /// The CRD that this object depends on, when installed in one graph.
     #[serde(default)]
     pub definition: Option<String>,
-    /// For a namespace: `"destroy"` when the program declared it with
-    /// `.destroy()`, so that deleting it may take what holds data in it
-    /// that the stack does not declare. It is recorded with the namespace,
-    /// so a destroy of the stage, which declares nothing, still knows it.
-    #[serde(default)]
-    pub contents: Option<String>,
 }
-
-/// What [`ObjectProps::contents`] says for a namespace declared to take
-/// what is in it.
-pub(crate) const DESTROY_CONTENTS: &str = "destroy";
 
 /// What an [`Object`] is declared with: a [`Manifest`], whose kind says
 /// whether the object holds data, or an [`Input`] built from other
@@ -412,14 +402,6 @@ impl Object {
     /// The CRD that this object depends on, when installed in one graph.
     pub fn definition(mut self, value: impl Into<Input<String>>) -> Self {
         self.declaration.set::<String>("definition", value);
-        self
-    }
-
-    /// For a namespace the program declared with `.destroy()`: its
-    /// deletion may take what the stack does not declare in it.
-    pub(crate) fn destroying_contents(mut self) -> Self {
-        self.declaration
-            .set::<String>("contents", DESTROY_CONTENTS.to_owned());
         self
     }
 }

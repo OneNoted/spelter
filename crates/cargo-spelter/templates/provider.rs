@@ -58,9 +58,9 @@ impl Provider<Project> for Client {
         let projects = self.projects.lock().unwrap();
         Ok(projects.get(&req.props.slug).cloned().map(|project| {
             if project.attrs.owner == req.identity.instance {
-                Found::Owned(project.attrs)
+                Found::ours(project.attrs)
             } else {
-                Found::Unowned(project.attrs)
+                Found::foreign(project.attrs)
             }
         }))
     }

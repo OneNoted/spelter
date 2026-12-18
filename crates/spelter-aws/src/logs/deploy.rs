@@ -313,11 +313,11 @@ impl Provider<Group> for Aws {
         .await?;
         let attrs = attrs(&group)?;
         Ok(match owner {
-            Owner::This => Some(Found::Owned(attrs)),
+            Owner::This => Some(Found::ours(attrs)),
             // As the plan said, the deploy creates it: it did, a moment
             // early, so that the function never ran without it.
             Owner::Made => None,
-            Owner::Other => Some(Found::Unowned(attrs)),
+            Owner::Other => Some(Found::foreign(attrs)),
         })
     }
 

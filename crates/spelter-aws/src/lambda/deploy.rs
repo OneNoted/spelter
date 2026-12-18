@@ -931,7 +931,7 @@ where
                 "the function no longer uses its managed execution role",
             ));
         }
-        Ok(Some(Found::Owned(attrs)))
+        Ok(Some(Found::ours(attrs)))
     }
 
     /// A function's name and ARNs follow from its identity, and its code

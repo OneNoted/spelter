@@ -619,17 +619,22 @@ impl SavedPlan {
         // A deletion may take with it only what the review showed: what is
         // in a namespace can change between review and apply, and the base
         // that the display check compares changes after a partial apply.
-        let shown: std::collections::BTreeSet<(&str, &str)> = saved
+        let shown: std::collections::BTreeSet<(&str, crate::plan::Going)> = saved
             .changes
             .iter()
-            .flat_map(|change| contained(change).map(|address| (change.id.as_str(), address)))
+            .flat_map(|change| {
+                change
+                    .going()
+                    .map(move |(_, going)| (change.id.as_str(), going))
+            })
             .collect();
         for change in &candidate.changes {
-            if let Some(address) =
-                contained(change).find(|address| !shown.contains(&(change.id.as_str(), *address)))
+            if let Some((_, going)) = change
+                .going()
+                .find(|(_, going)| !shown.contains(&(change.id.as_str(), going.clone())))
             {
                 return Err(Error::conflict(format!(
-                    "{} would now also delete {address}, which the review did not show. Plan again",
+                    "{} would now also delete {going}, which the review did not show. Plan again",
                     change.id
                 )));
             }
@@ -672,16 +677,6 @@ impl SavedPlan {
             completed: RefCell::default(),
         })
     }
-}
-
-/// The objects a change shows going with what it deletes now.
-fn contained(change: &Change) -> impl Iterator<Item = &str> {
-    change.lines.iter().filter_map(|line| match &line.fact {
-        crate::Fact::Contains { address, .. } if line.when == crate::When::Now => {
-            Some(address.as_str())
-        }
-        _ => None,
-    })
 }
 
 pub(crate) struct Guard<'a> {

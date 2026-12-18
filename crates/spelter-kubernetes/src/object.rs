@@ -1074,52 +1074,22 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         props.manifest.holds()
     }
 
-    /// A namespace takes everything in it with it. It names what holds
-    /// data in it, read from the cluster, and what the stack declares in
-    /// it, and refuses to take what holds data and the stack never
-    /// declared unless the namespace was declared with `.destroy()`.
-    async fn contents(&self, req: spelter::Contents<'_, R>) -> Result<spelter::Contained> {
-        let manifest = &req.props.manifest;
-        let loses = manifest.holds();
+    /// A namespace takes everything in it with it: what holds data in it,
+    /// read from the cluster.
+    async fn contents(&self, target: Observe<'_, R>) -> Result<spelter::Contents> {
+        let manifest = &target.props.manifest;
         if manifest.kind() != "Namespace" || !manifest.group_version().0.is_empty() {
-            return Ok(spelter::Contained {
-                loses,
-                objects: Vec::new(),
-            });
+            return Ok(spelter::Contents::default());
         }
         let name = manifest.name();
-        let mut objects = self
+        let objects = self
             .holding_data(name)
             .await
             .map_err(|error| error.context(format!("reading what namespace {name} holds")))?;
-        for key in req.known {
-            let in_it =
-                matches!(key.split('/').collect::<Vec<_>>()[..], [_, _, ns, _] if ns == name);
-            if in_it && !objects.iter().any(|inside| inside.address == *key) {
-                objects.push(spelter::Inside {
-                    address: key.clone(),
-                    loses: None,
-                });
-            }
-        }
-        objects.sort_by(|a, b| a.address.cmp(&b.address));
-        let strays: Vec<&str> = objects
-            .iter()
-            .filter(|inside| !req.known.contains(&inside.address))
-            .map(|inside| inside.address.as_str())
-            .collect();
-        if req.reason.is_some()
-            && !strays.is_empty()
-            && req.props.contents.as_deref() != Some(crate::manifest::DESTROY_CONTENTS)
-        {
-            return Err(Error::conflict(format!(
-                "namespace {name} holds {}, which this stack does not declare, and Kubernetes \
-                 deletes everything in a namespace with it. Write .destroy() on the namespace to \
-                 delete them with it, or .retain() to keep the namespace",
-                strays.join(", ")
-            )));
-        }
-        Ok(spelter::Contained { loses, objects })
+        Ok(spelter::Contents {
+            objects,
+            unseen: Vec::new(),
+        })
     }
 
     async fn observe(&self, req: Observe<'_, R>) -> Result<Option<Found<ObjectAttrs>>> {
@@ -1133,12 +1103,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         };
         let secrets = self.secret_versions(manifest).await?;
         let attrs = attributes(manifest, &object, secrets.as_deref())?;
-        Ok(Some(
-            match holder(manifest, &object, req.identity.into(), req.attrs) {
-                Holder::Ours => Found::Owned(attrs),
-                held => Found::Held(attrs, held),
-            },
-        ))
+        Ok(Some(Found {
+            attrs,
+            holder: holder(manifest, &object, req.identity.into(), req.attrs),
+        }))
     }
 
     async fn plan(&self, req: Planning<'_, R>) -> Result<Forecast<R>> {

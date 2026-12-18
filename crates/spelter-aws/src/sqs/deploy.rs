@@ -206,9 +206,9 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
         let ours = owns_queue(&client, &url, request.identity, request.attrs.is_some()).await?;
         let attrs = attributes(&client, name, url).await?;
         Ok(Some(if ours {
-            Found::Owned(attrs)
+            Found::ours(attrs)
         } else {
-            Found::Unowned(attrs)
+            Found::foreign(attrs)
         }))
     }
 
@@ -463,9 +463,9 @@ impl Provider<Subscription> for Aws {
         let attrs = subscription_attrs(&m)?;
         let ours = owns_mapping(&client, &m, request.identity, request.attrs).await?;
         Ok(Some(if ours {
-            Found::Owned(attrs)
+            Found::ours(attrs)
         } else {
-            Found::Unowned(attrs)
+            Found::foreign(attrs)
         }))
     }
 

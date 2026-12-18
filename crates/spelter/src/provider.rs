@@ -85,19 +85,39 @@ pub struct Observe<'a, R: Resource> {
     pub attrs: Option<&'a PublicAttrs<R>>,
 }
 
-/// What [`Provider::observe`] found in the cloud.
+/// What [`Provider::observe`] found in the cloud: the object's attributes,
+/// and who holds it, as far as the object says.
+///
+/// Most providers can tell only "mine or not", and say it with
+/// [`Found::ours`] or [`Found::foreign`]. One that can tell more names the
+/// [`Holder`](spelter_core::Holder): another generation of this stack and
+/// stage, or a holder that must not be displaced. The engine decides from
+/// its state what that means and words the refusal.
 #[derive(Clone, Debug)]
-pub enum Found<A> {
-    /// The resource exists and this stack owns it.
-    Owned(A),
-    /// The resource exists but something else created it. The engine
-    /// refuses to take it over unless adoption was asked for.
-    Unowned(A),
-    /// The resource exists, and the provider can say more about who holds
-    /// it than "mine or not": another generation of this stack and stage,
-    /// or a holder that must not be displaced. The engine decides from
-    /// its state what that means and words the refusal.
-    Held(A, spelter_core::Holder),
+pub struct Found<A> {
+    /// The object's attributes as they are now.
+    pub attrs: A,
+    /// Who holds it.
+    pub holder: spelter_core::Holder,
+}
+
+impl<A> Found<A> {
+    /// An object the requested generation holds.
+    pub fn ours(attrs: A) -> Self {
+        Found {
+            attrs,
+            holder: spelter_core::Holder::Ours,
+        }
+    }
+
+    /// An object this stack did not create. The engine refuses to take it
+    /// over unless adoption was asked for.
+    pub fn foreign(attrs: A) -> Self {
+        Found {
+            attrs,
+            holder: spelter_core::Holder::Foreign,
+        }
+    }
 }
 
 /// The input of [`Provider::plan`].
@@ -280,22 +300,21 @@ pub struct Delete<'a, R: Resource> {
     pub attrs: Option<&'a PublicAttrs<R>>,
 }
 
-/// The input of [`Provider::contents`].
-pub struct Contents<'a, R: Resource> {
-    /// Which instance of which resource.
-    pub identity: Identity<'a>,
-    /// The props it was deployed with.
-    pub props: &'a R::Props,
-    /// The attributes last reported for it, if any were.
-    pub attrs: Option<&'a PublicAttrs<R>>,
-    /// Why this deploy deletes it. `None` when the plan asks what removing
-    /// it later would take: the answer then only informs, and refuses
-    /// nothing.
-    pub reason: Option<DeleteReason>,
-    /// The physical addresses of the other objects the stack records or
-    /// declares at the same destination: what an object found inside this
-    /// one is, if the stack declares it.
-    pub known: &'a [String],
+/// What [`Provider::contents`] answers: what the service deletes along
+/// with an object, besides what [`holds`](Provider::holds) says it holds of
+/// its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Contents {
+    /// Every other object the service deletes along with it and that
+    /// someone could miss, each by the address its own
+    /// [`physical_key`](Provider::physical_key) gives. Leave out what the
+    /// service made by itself and what merely follows from an object
+    /// listed here.
+    pub objects: Vec<spelter_core::Inside>,
+    /// What could not be looked into, each in words that finish "it could
+    /// not read ...", such as the kinds whose list was forbidden. Whatever
+    /// is there goes too.
+    pub unseen: Vec<String>,
 }
 
 /// The lifecycle of one kind of resource.
@@ -384,36 +403,25 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
-    /// What deleting this object destroys along with it, in a few words
-    /// that finish the sentence "this also deletes ...": "every object in
-    /// it", "its log history". `None` for an object that holds nothing of
-    /// its own. A plan shows it wherever it deletes or replaces the
-    /// object, so a reviewer cannot miss that data goes. Answer from the
-    /// props alone. It is what [`contents`](Self::contents) answers unless
-    /// a provider says more there.
+    /// What deleting this object destroys of its own, in a few words that
+    /// finish the sentence "this also deletes ...": "the data in its
+    /// volume", "its log history". `None` for an object that holds nothing
+    /// of its own. Answer from the props alone. A plan shows it wherever it
+    /// deletes or replaces the object, so a reviewer cannot miss that data
+    /// goes.
     fn holds(&self, _props: &R::Props) -> Option<String> {
         None
     }
 
-    /// What goes with the object when it is deleted: what it holds of its
-    /// own, and the other objects deleted with it, by physical address,
-    /// such as what is in a namespace. Read the service if that is where
-    /// the answer is, and never write. Spelter asks while planning, for an
-    /// object the plan deletes or replaces, and refuses a plan that would
-    /// delete with it an object the plan keeps. Refuse a deletion that
-    /// would take objects the stack does not declare, unless the program
-    /// said they may go. The default answers with [`holds`](Self::holds).
-    fn contents(
-        &self,
-        request: Contents<'_, R>,
-    ) -> impl Future<Output = Result<spelter_core::Contained>> + Send {
-        let loses = self.holds(request.props);
-        async move {
-            Ok(spelter_core::Contained {
-                loses,
-                objects: Vec::new(),
-            })
-        }
+    /// What else the service deletes along with the object: the other
+    /// objects that go with it, such as what is in a namespace, and what
+    /// could not be looked into. Read the service if that is where the
+    /// answer is, and never write. Report, never refuse: Spelter decides
+    /// from the answer what a plan may delete. It asks while planning, for
+    /// an object the plan deletes or whose removal it changes, and again
+    /// just before it deletes one. The default is nothing.
+    fn contents(&self, _target: Observe<'_, R>) -> impl Future<Output = Result<Contents>> + Send {
+        async { Ok(Contents::default()) }
     }
 
     /// Find a resource from its identity and props. The engine checks
