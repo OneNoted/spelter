@@ -354,9 +354,6 @@ pub enum Step {
     /// Deploy, expecting a refusal (to probe what a refusal says).
     TryDeploy(Vec<Decl>),
     Create(Value),
-    /// Create or update, as `kubectl apply` does, for what several
-    /// scenarios share.
-    Apply(Value),
     /// A merge patch of `resource/name` in `ns` ("-" for cluster-scoped).
     Patch(String, String, String, Value),
     /// Make a claim bound: a pod mounts it until it is, then goes.
@@ -512,12 +509,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             let (ok, _, err) = kubectl_stdin(&["create", "-f", "-"], &value.to_string());
             if !ok {
                 log.push_str(&format!("SETUP CREATE FAILED: {err}\n"));
-            }
-        }
-        Step::Apply(value) => {
-            let (ok, _, err) = kubectl_stdin(&["apply", "-f", "-"], &value.to_string());
-            if !ok {
-                log.push_str(&format!("SETUP APPLY FAILED: {err}\n"));
             }
         }
         Step::Patch(resource, ns, name, patch) => {
@@ -1902,6 +1893,7 @@ fn what_a_plan_shows_is_exactly_what_goes() {
     let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("guarantee");
     std::fs::create_dir_all(&out).unwrap();
     let started = Instant::now();
+    scenarios::install_snapshots(&chosen);
     let watcher = Watcher::start(context.clone());
     let first = {
         let runtime = tokio::runtime::Builder::new_current_thread()

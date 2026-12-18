@@ -1944,23 +1944,35 @@ pub fn all() -> Vec<Scenario> {
             let t = book.tag();
             let a = format!("{t}-a");
             let content = format!("{t}-content");
-            let mut setup = snapshot_definitions();
-            setup.extend([
-                Step::Deploy(vec![dedicated(&a, pol), obj("page", Some(&a), cm(&t, "page", None, vec![]), None)]),
-                Step::Create(json!({"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshotContent",
+            let setup = vec![
+                Step::Deploy(vec![
+                    dedicated(&a, pol),
+                    obj("page", Some(&a), cm(&t, "page", None, vec![]), None),
+                ]),
+                Step::Create(
+                    json!({"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshotContent",
                     "metadata": meta(&t, &content, None, Value::Null),
                     "spec":{"deletionPolicy":"Delete","driver":"review.example",
                         "source":{"snapshotHandle":"snap-1"},
-                        "volumeSnapshotRef":{"name":"nightly","namespace":a}}})),
-                Step::Create(json!({"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshot",
+                        "volumeSnapshotRef":{"name":"nightly","namespace":a}}}),
+                ),
+                Step::Create(
+                    json!({"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshot",
                     "metadata":{"name":"nightly","namespace":a,"labels":labels(&t),
                         "finalizers":["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"]},
                     "spec":{"source":{"volumeSnapshotContentName":content}},
-                    "status":{"boundVolumeSnapshotContentName":content,"readyToUse":true}})),
+                    "status":{"boundVolumeSnapshotContentName":content,"readyToUse":true}}),
+                ),
                 // The snapshot controller deletes the content as the snapshot goes.
-                Step::Controller("volumesnapshots.snapshot.storage.k8s.io".into(), a.clone(), "nightly".into(),
-                    "volumesnapshotcontents.snapshot.storage.k8s.io".into(), a.clone(), content.clone()),
-            ]);
+                Step::Controller(
+                    "volumesnapshots.snapshot.storage.k8s.io".into(),
+                    a.clone(),
+                    "nightly".into(),
+                    "volumesnapshotcontents.snapshot.storage.k8s.io".into(),
+                    a.clone(),
+                    content.clone(),
+                ),
+            ];
             book.add(
                 format!(
                     "namespace {}: VolumeSnapshot whose content goes with it",
@@ -2103,7 +2115,12 @@ pub fn all() -> Vec<Scenario> {
 /// The definitions of volume snapshots, as the snapshot controller's
 /// project installs them, reduced to what the scenarios use. Shared by the
 /// scenarios that need them and left installed.
-fn snapshot_definitions() -> Vec<Step> {
+pub(super) fn install_snapshots(chosen: &[Scenario]) {
+    if !chosen.iter().flat_map(|s| &s.setup).any(
+        |step| matches!(step, Step::Create(o) if o["apiVersion"] == "snapshot.storage.k8s.io/v1"),
+    ) {
+        return;
+    }
     let definition = |kind: &str, plural: &str, scope: &str| {
         json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
             "metadata":{"name":format!("{plural}.snapshot.storage.k8s.io"),
@@ -2113,18 +2130,21 @@ fn snapshot_definitions() -> Vec<Step> {
                 "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":
                     {"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}})
     };
-    vec![
-        Step::Apply(definition(
-            "VolumeSnapshot",
-            "volumesnapshots",
-            "Namespaced",
-        )),
-        Step::Apply(definition(
-            "VolumeSnapshotContent",
-            "volumesnapshotcontents",
-            "Cluster",
-        )),
-        Step::Established("volumesnapshots.snapshot.storage.k8s.io".into()),
-        Step::Established("volumesnapshotcontents.snapshot.storage.k8s.io".into()),
-    ]
+    for object in [
+        definition("VolumeSnapshot", "volumesnapshots", "Namespaced"),
+        definition("VolumeSnapshotContent", "volumesnapshotcontents", "Cluster"),
+    ] {
+        let name = object["metadata"]["name"].as_str().unwrap();
+        let (ok, _, error) =
+            crate::kubectl_stdin(&["apply", "--server-side", "-f", "-"], &object.to_string());
+        assert!(ok, "could not install {name}: {error}");
+        let (ok, _, error) = crate::kubectl(&[
+            "wait",
+            "--for=condition=Established",
+            "--timeout=60s",
+            "crd",
+            name,
+        ]);
+        assert!(ok, "{name} was not established: {error}");
+    }
 }
