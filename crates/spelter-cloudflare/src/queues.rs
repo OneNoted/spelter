@@ -46,7 +46,7 @@
 //! # use spelter_cloudflare::{queues, worker::Worker};
 //! # #[derive(serde::Serialize, serde::Deserialize)]
 //! # pub struct Change { key: String }
-//! # async fn consume(_: &(), _: queues::Batch<Changes>) -> Result<()> { Ok(()) }
+//! # async fn consume(_deps: &(), _: queues::Batch<Changes>) -> Result<()> { Ok(()) }
 //! declare! {
 //!     pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
 //!     pub Failed: queues::Queue<Change> = queues::Queue::new("Failed");
@@ -780,7 +780,7 @@ where
     /// # #[derive(serde::Serialize, serde::Deserialize)]
     /// # pub struct Change { key: String }
     /// # declare! { pub Changes: queues::Queue<Change> = queues::Queue::new("Changes"); }
-    /// async fn consume(_: &(), batch: queues::Batch<Changes>) -> Result<()> {
+    /// async fn consume(_deps: &(), batch: queues::Batch<Changes>) -> Result<()> {
     ///     batch
     ///         .process(|message| async move {
     ///             spelter_cloudflare::log!("{} changed", message.body.key);

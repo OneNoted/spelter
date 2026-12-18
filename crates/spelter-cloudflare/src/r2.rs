@@ -2,18 +2,18 @@
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{r2, worker::{self, Request, Response}};
+//! use spelter_cloudflare::{r2, worker::{Request, Response}};
 //!
 //! declare! {
 //!     pub Uploads: r2::Bucket = r2::Bucket::new("Uploads");
 //! }
 //!
 //! #[derive(Bindings)]
-//! pub struct Deps {
+//! pub struct ApiDeps {
 //!     uploads: r2::Objects<Uploads>,
 //! }
 //!
-//! async fn store(deps: &Deps, request: Request) -> spelter::Result<Response> {
+//! async fn store(deps: &ApiDeps, request: Request) -> Result<Response> {
 //!     let key = request.path().trim_start_matches('/').to_owned();
 //!     let body = request.bytes().await?;
 //!     deps.uploads.put(&key, body.to_vec()).await?;

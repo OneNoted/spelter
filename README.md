@@ -129,6 +129,43 @@ It needs no account. A missing match fails locally.
 See [Workers AI, AI Search and Vectorize](docs/workers-ai.md) for model
 calls, document retrieval, embeddings and the access a Worker receives.
 
+### The same API on Lambda and on Workers
+
+[Notes](examples/notes) runs on Lambda and [Edge Notes](examples/edge) on
+Workers, and their APIs are written the same way: a secret and a variable
+declared once, a struct of what the handler is given, and a handler that
+returns `spelter::Result`.
+
+```rust
+spelter::secret! {
+    /// Whoever sends this token may write notes.
+    pub WriteToken = "NOTES_WRITE_TOKEN";
+}
+
+vars! {
+    /// The longest note the API keeps, in bytes.
+    pub MaxNoteBytes: usize = 4096;
+}
+
+#[derive(Bindings)]
+pub struct ApiDeps {
+    read: s3::GetObject<Notes>,     // on Workers: notes: kv::Store<Notes>
+    write: s3::PutObject<Notes>,
+    max_note_bytes: Var<MaxNoteBytes>,
+    token: SecretValue<WriteToken>,
+}
+
+async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<lambda::Response<lambda::Body>> {
+    // ...
+}
+```
+
+Each host delivers the variable and the secret its own way: an environment
+variable and an encrypted parameter on Lambda, a plain text binding and a
+secret uploaded with the Worker on Cloudflare. A unit test builds `ApiDeps`
+in memory and calls the handler. See [Notes and Jobs](docs/aws.md) and
+[Edge Notes](docs/cloudflare.md).
+
 ### Run a service on Kubernetes
 
 For a new Rust service, install the [local Kubernetes tools](docs/kubernetes.md#local-development).
@@ -201,8 +238,9 @@ The [Kubernetes provider](crates/spelter-kubernetes) uses the same public SDK.
   the effect records. A receipt can be checked against the reviewed plan.
   Native programs, providers, the Rust projection and the service responses
   remain trusted. A proof about records cannot attest to a cloud API call.
-- Named secret inputs appear by source and field. Public values and public
-  metadata remain visible. Keep private data out of ordinary properties,
+- Named secret inputs appear by source and field. A declared variable
+  appears with its value, and a declared secret by its name alone. Public
+  values and public metadata remain visible. Keep private data out of ordinary properties,
   manifests and logs. See [secret handling](docs/stacks.md#secrets).
 
 Spelter is under development. The [coverage checklist](docs/parity.md)

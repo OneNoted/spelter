@@ -3,14 +3,14 @@
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{d1, worker::{self, Request, Response}};
+//! use spelter_cloudflare::{d1, worker::{Request, Response}};
 //!
 //! declare! {
 //!     pub Orders: d1::Database = d1::Database::new("Orders");
 //! }
 //!
 //! #[derive(Bindings)]
-//! pub struct Deps {
+//! pub struct ApiDeps {
 //!     orders: d1::Sql<Orders>,
 //! }
 //!
@@ -19,7 +19,7 @@
 //!     n: u64,
 //! }
 //!
-//! async fn count(deps: &Deps, _: Request) -> spelter::Result<Response> {
+//! async fn count(deps: &ApiDeps, _: Request) -> Result<Response> {
 //!     let count: Option<Count> = deps.orders.first("SELECT count(*) AS n FROM orders", &[]).await?;
 //!     Ok(Response::ok(format!("{} orders", count.map_or(0, |c| c.n))))
 //! }

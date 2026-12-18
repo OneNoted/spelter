@@ -8,7 +8,7 @@
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{kv, queues, worker::{self, Request, Response, Worker}};
+//! use spelter_cloudflare::{kv, queues, worker::{Request, Response, Worker}};
 //!
 //! #[derive(serde::Serialize, serde::Deserialize)]
 //! pub struct Change { key: String }
@@ -25,14 +25,14 @@
 //!     changes: queues::Send<Changes>,
 //! }
 //!
-//! async fn fetch(deps: &ApiDeps, request: Request) -> spelter::Result<Response> {
+//! async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
 //!     let key = request.path().trim_start_matches('/').to_owned();
 //!     deps.notes.put(&key, request.text().await?).await?;
 //!     deps.changes.send(&Change { key }).await?;
 //!     Ok(Response::ok("saved"))
 //! }
 //!
-//! async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> spelter::Result<()> {
+//! async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> {
 //!     for message in batch.messages() {
 //!         spelter_cloudflare::log!("{} changed", message?.body.key);
 //!     }

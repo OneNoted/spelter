@@ -10,21 +10,34 @@ every Worker of the stack.
 ```rust
 // src/lib.rs
 use spelter::prelude::*;
-use spelter_cloudflare::{kv, queues, worker::{self, Request, Response, Service, Worker}};
+use spelter_cloudflare::{kv, queues, worker::{Request, Response, Service, Worker}};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Change { key: String }
+
+spelter::secret! {
+    /// Whoever sends this token may write notes.
+    pub WriteToken = "EDGE_WRITE_TOKEN";
+}
+
+vars! {
+    /// The longest note the API keeps, in bytes.
+    pub MaxNoteBytes: usize = 4096;
+}
 
 spelter::declare! {
     pub Notes: kv::Namespace = kv::Namespace::new("Notes");
     pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
     pub Api: Worker<ApiDeps> = Worker::new("Api").handler(fetch).handler(consume);
+    pub Gateway: Worker<GatewayDeps> = Worker::new("Gateway").handler(gateway).public();
 }
 
 #[derive(Bindings)]
 pub struct ApiDeps {
     notes: kv::Store<Notes>,
     changes: queues::Send<Changes>,
+    max_note_bytes: Var<MaxNoteBytes>,
+    token: SecretValue<WriteToken>,
 }
 
 #[derive(Bindings)]
@@ -32,15 +45,15 @@ pub struct GatewayDeps {
     api: Service<Api>,
 }
 
-async fn fetch(deps: &ApiDeps, request: Request) -> worker::Result<Response> { /* ... */ }
-async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> worker::Result<()> { /* ... */ }
-async fn gateway(deps: &GatewayDeps, request: Request) -> worker::Result<Response> {
+async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> { /* ... */ }
+async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> { /* ... */ }
+async fn gateway(deps: &GatewayDeps, request: Request) -> Result<Response> {
     deps.api.fetch(request).await
 }
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
     // The API comes with the gateway, which names it.
-    let gateway = cx.add(Worker::new("Gateway").handler(gateway).public());
+    let gateway = cx.add(Gateway);
     Ok(outputs! { url: gateway.url })
 }
 
@@ -54,7 +67,12 @@ The crate's `Cargo.toml` lists `spelter`, `spelter-cloudflare` and what its
 own code uses. It has no `cfg`, no second `main`, no target tables, no
 `crate-type` and no metadata table. [Edge Notes](../examples/edge) is this
 program, with an R2 archive, a D1 history and a nightly schedule added;
-[Triage](../examples/triage) is a Worker given Workers AI.
+[Triage](../examples/triage) is a Worker given Workers AI. Edge Notes reads
+as [Notes on Lambda](aws.md#notes) does: the same token, the same variable,
+the same handler signature.
+
+A declared Worker takes the bare name, `Api`; the struct of what its
+handlers are given is `ApiDeps`; a handler's first parameter is `deps`.
 
 A type a capability names is declared where it is added, or at the root of
 the stack when nothing adds it, by the same rule in the deployer and in the
@@ -67,9 +85,13 @@ The second argument of a handler chooses what starts the Worker:
 
 | Event | Trigger | Returns |
 | --- | --- | --- |
-| `worker::Request` | HTTP: a service binding, a domain, or `workers.dev` | `worker::Result<Response>` |
-| `queues::Batch<Q>` | Messages from the queue `Q`. The Worker becomes its consumer | `worker::Result<()>` |
-| `cron::Tick` | The schedules given with `.cron("0 * * * *")` | `worker::Result<()>` |
+| `worker::Request` | HTTP: a service binding, a domain, or `workers.dev` | `Result<Response>` |
+| `queues::Batch<Q>` | Messages from the queue `Q`. The Worker becomes its consumer | `Result<()>` |
+| `cron::Tick` | The schedules given with `.cron("0 * * * *")` | `Result<()>` |
+
+`Result` is `spelter::Result`, as on every host: `?` works on the SDK's
+errors and on any `std::error::Error`, and `bail!` returns one with a
+message.
 
 A Worker has one handler per type of event and at least one; it can consume
 several queues, one handler each. A second HTTP handler, a second handler
@@ -81,7 +103,8 @@ messages.
 
 A failed scheduled handler fails its run: the error rejects the promise
 handed to `waitUntil`, which Cloudflare records as the run's status. A
-failed queue handler retries the batch; a failed HTTP handler answers 500.
+failed queue handler has every message it did not acknowledge delivered
+again; a failed HTTP handler answers 500.
 `spelter_cloudflare::log!("{key} changed")` writes a line to the Worker's
 log on Cloudflare and in Wrangler, and to standard error in a native test.
 `println!` writes nowhere in a Worker.
@@ -95,6 +118,15 @@ queue's handler, `.batch_size(n)` (1 to 100), `.batch_window(seconds)` (0
 to 60), `.max_retries(n)` (0 to 100), `.retry_delay(seconds)`,
 `.max_concurrency(n)` (1 to 250) and `.dead_letter_queue::<D>()` set how
 that queue is delivered, with the ranges Cloudflare's API takes.
+
+A batch reads as it does on Lambda. `batch.process(|message| async move {
+... Ok(()) })` hands each message to the closure, acknowledges it when the
+closure succeeds, and retries it alone when the closure fails or the body
+is not the queue's type. `batch.messages()` gives each message to handle by
+hand, with `ack()` and `retry()`; the first of the two wins, as
+[Cloudflare documents](https://developers.cloudflare.com/queues/configuration/batching-retries/).
+When the handler returns `Ok`, every message it did not retry is
+acknowledged.
 
 A queue has one consumer. A program in which two Workers consume one
 queue fails as soon as it has run, before anything is built, and names
@@ -112,9 +144,14 @@ can build from bytes, and every capability has a form in memory with the
 `testing` feature: `kv::Store::memory()`, `queues::Send::memory()` (read
 back with `sent()`), `r2::Objects::memory()`, `d1::Sql::memory()` (SQLite,
 the engine D1 runs), `vectorize::Vectors::memory(metric)` and
-`Service::answering(|request| ...)`. A handler then runs in an ordinary
-native test; see the tests in [Edge Notes](../examples/edge/src/lib.rs) and
-[Triage's test](../examples/triage/tests/route.rs).
+`Service::answering(|request| ...)`. A variable and a secret are built from
+their value, `Var::new(4096)` and `SecretValue::new("token")`, with no
+feature. A test builds a batch with `queues::Batch::new(messages)` and
+reads back what the handler retried with `retried()` on a clone. A handler
+then runs in an ordinary native test; see the tests in
+[Edge Notes](../examples/edge/src/lib.rs) and
+[Triage's test](../examples/triage/tests/route.rs). Lambda has the same
+forms under the same names; see [Testing handlers](aws.md#testing-handlers).
 
 ```toml
 [dev-dependencies]
@@ -138,16 +175,61 @@ narrower than the platform enforces.
 | `d1::Sql<D>` | `d1::Database`, created | run any SQL | `execute`, `query`, `first` | `memory()`: SQLite |
 | `vectorize::Vectors<I>` | `vectorize::Index`, created | query, insert, upsert and delete | typed client | `memory(metric)` |
 | `worker::Service<W>` | another declared Worker with an HTTP handler | call it | `fetch` | `answering(f)` |
-| `vars::Var<V>` | a value declared with `vars!` | read it; it is public | the value | `Var::new(value)` |
-| `secrets::Value<S>` | a Secrets Store secret, looked up | read its value at run time | `get` | none |
+| `spelter::Var<V>` | a variable declared with `vars!` | read it; it is public | the value | `Var::new(value)` |
+| `spelter::SecretValue<S>` | a secret declared with `secret!`, uploaded with the Worker | read its value | the value, as a `Secret` | `SecretValue::new(value)` |
+| `secrets_store::Read<S>` | a Secrets Store secret someone else keeps, looked up | read its value at run time | `get` | none |
 | `ai::Run` | Workers AI on the account | run any model, billed to the account | typed client | recorded calls |
 | `ai::Search<S>` | an AI Search instance, looked up | search, chat and manage it | typed client | recorded calls |
 
 `binding()` on KV, R2 and D1 gives workers-rs's own binding for what these
 methods leave out, such as expiry or ranges; it is `None` in memory. A
-service binding is checked against the Worker its type settles on, so a
-scope that binds another Worker without an HTTP handler is refused while
-planning.
+service binding names the script of the Worker its type settles on, which
+the permission report shows as `{"$ref": ["Api", "name"]}`. That Worker must
+have an HTTP handler: one that has none is refused when the program has
+run, before anything is planned, also when a scope binds another Worker.
+
+## Variables and secrets
+
+A program declares a variable once with `vars!` and a secret once with
+`spelter::secret!`, and code reads them through `Var<V>` and
+`SecretValue<S>` fields, as on Lambda. A Worker gets each as a binding
+named after its declaration: `MaxNoteBytes` is `MAX_NOTE_BYTES` and
+`WriteToken` is `WRITE_TOKEN`.
+
+- A variable is a `plain_text` binding. The plan shows its value, and a
+  new value is an update of the Worker. Anyone who can read the Worker's
+  settings can read it.
+- A secret's value is read from the deployer's environment or `.env` when
+  the stack is deployed, under the name `secret!` gives it. It travels only
+  in the upload, as a `secret_text` binding, the way
+  `wrangler deploy --secrets-file` sends one (checked against Wrangler
+  4.156's source) and as the
+  [Worker upload reference](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/)
+  lists it. Cloudflare
+  [hides its value](https://developers.cloudflare.com/workers/configuration/secrets/)
+  in Wrangler and the dashboard. The plan, the permission report and state
+  name the secret and never hold its value; the digest of the upload, which
+  state and the script's annotation keep, names the secret's binding and
+  not its value. A new value is an update that the plan shows as "is given
+  a different token", and the deploy uploads it although nothing else
+  changed. Wrangler sends `keep_bindings` for secrets so that a deploy never
+  removes one; Spelter sends none, so by the reference a secret the program
+  stops declaring is gone from the Worker. That last part is not yet
+  verified on a live account.
+- In local development the secret is in a `.dev.vars` file beside the
+  Worker's generated configuration, where
+  [local Wrangler reads secrets](https://developers.cloudflare.com/workers/configuration/secrets/#local-development-with-secrets),
+  readable by its owner alone. The configuration holds no secret. The file
+  begins with a random line, so the digest of it that state keeps says
+  nothing about the secret without the file.
+- A `Website` refuses a Worker given a secret: its releases carry plain
+  variables only.
+
+A Secrets Store secret is something else: one someone else keeps in the
+account's store, which Spelter only looks up. Declare it as a
+`secrets_store::Secret` with `cx.lookup` and read it through
+`secrets_store::Read<S>`, whose `get()` asks Cloudflare for the value at
+run time. Local development cannot read it.
 
 Something that exists and that Spelter must not manage is looked up, not
 named by a string: `cx.lookup(Help)` with
@@ -158,8 +240,9 @@ The plan reads it; deploys never change or delete it.
 
 `cargo spelter dev` deploys the stack against local stand-ins and serves
 every Worker in Wrangler: a KV namespace, D1 database, R2 bucket or queue
-is a local name and identifier that Wrangler keeps its data under, and
-Workers AI, AI Search and Vectorize answer from
+is a local name and identifier that Wrangler keeps its data under, a
+declared secret is in a `.dev.vars` file beside the Worker's configuration,
+and Workers AI, AI Search and Vectorize answer from
 [recorded calls](workers-ai.md#local-fixture-format). Wrangler serves the
 Worker named after `dev`, else a public one, on the port; the others are
 reached through their service bindings. No credentials, no account, no
@@ -351,6 +434,12 @@ below needs a check against a live account, with a token limited to it.
   between should say it is still to come, not change it twice.
 - **A domain's certificate.** Attach a hostname in an active zone, and time
   how long until HTTPS answers after the deploy finishes.
+- **A secret uploaded with the Worker.** Deploy Edge Notes with
+  `EDGE_WRITE_TOKEN` set: a write with the token should succeed and one
+  without should answer 401, the Worker's settings should list
+  `WRITE_TOKEN` as a secret without its value, and a deploy with a new
+  token should make the old one fail. Then remove the field and deploy: the
+  secret should be gone from the Worker.
 - **Persisted logs.** Deploy a Worker with `.logs(true)`, call it, and find
   its `log!` line in the dashboard's logs and none of its invocation logs.
 - **Workers AI.** Deploy [Triage](../examples/triage) and send it one
@@ -390,7 +479,7 @@ date, with its domain unchanged and no `workers.dev` or preview address.
 vars! { pub ShowDates: bool = true; }
 
 #[derive(Bindings)]
-pub struct Blog { show_dates: vars::Var<ShowDates> }
+pub struct SiteDeps { show_dates: Var<ShowDates> }
 
 fn main() -> Website {
     Website::new("blog", "example.org", Worker::new("Site").handler(serve))

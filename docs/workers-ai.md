@@ -42,12 +42,16 @@ The [handler](../examples/triage/src/lib.rs) is a plain `async fn`. What it
 is given is a struct with one capability:
 
 ```rust
+spelter::declare! {
+    pub Inbox: Worker<InboxDeps> = Worker::new("Inbox").handler(route);
+}
+
 #[derive(Bindings)]
-pub struct Inbox {
+pub struct InboxDeps {
     pub ai: ai::Run,
 }
 
-pub async fn route(deps: &Inbox, request: Request) -> worker::Result<Response> {
+pub async fn route(deps: &InboxDeps, request: Request) -> Result<Response> {
     let message = request.text().await?;
     let route = deps
         .ai
@@ -62,7 +66,7 @@ pub async fn route(deps: &Inbox, request: Request) -> worker::Result<Response> {
 }
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
-    let inbox = cx.add(Worker::new("Inbox").handler(route));
+    let inbox = cx.add(Inbox);
     Ok(outputs! { worker: inbox.name })
 }
 ```
@@ -85,8 +89,8 @@ stream is a `worker::Body`: return it as a response body or read it with
 A native test hands the handler a client that answers from recorded calls:
 
 ```rust
-let inbox = Inbox { ai: ai::Run::fixtures(include_str!("../ai.fixtures.json"))? };
-let response = route(&inbox, Request::post("/", "I need a receipt")).await?;
+let deps = InboxDeps { ai: ai::Run::fixtures(include_str!("../ai.fixtures.json"))? };
+let response = route(&deps, Request::post("/", "I need a receipt")).await?;
 ```
 
 The fixture reader is left out of the Worker module.
@@ -104,7 +108,7 @@ spelter::declare! {
 }
 
 #[derive(Bindings)]
-pub struct Inbox {
+pub struct InboxDeps {
     pub ai: ai::Run,
     pub help: ai::Search<Help>,
 }
@@ -132,7 +136,7 @@ spelter::declare! {
 }
 
 #[derive(Bindings)]
-pub struct Inbox {
+pub struct InboxDeps {
     pub ai: ai::Run,
     pub docs: vectorize::Vectors<Docs>,
 }

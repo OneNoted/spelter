@@ -20,13 +20,19 @@ spelter::secret! {
     pub WriteToken = "NOTES_WRITE_TOKEN";
 }
 
+vars! {
+    /// The longest note the API keeps, in bytes.
+    pub MaxNoteBytes: usize = 4096;
+}
+
 /// What the handler is given. The provider also lets the function write
 /// to its own log group, and no other.
 #[derive(Bindings)]
 pub struct ApiDeps {
     read: s3::GetObject<Notes>,
     write: s3::PutObject<Notes>,
-    token: lambda::SecretValue<WriteToken>,
+    max_note_bytes: Var<MaxNoteBytes>,
+    token: SecretValue<WriteToken>,
 }
 
 spelter::declare! {
@@ -38,13 +44,73 @@ pub fn api() -> lambda::Function<ApiDeps, lambda::Request> {
     lambda::Function::new("Api").handler(serve).url(true)
 }
 
-async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<lambda::Response<lambda::Body>, lambda::Error> {
+async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<lambda::Response<lambda::Body>> {
     // ...
 }
 ```
 
 A declared resource takes the bare name, `Api`; the struct of what its
-handler is given is `ApiDeps`; the handler's first parameter is `deps`.
+handler is given is `ApiDeps`; the handler's first parameter is `deps`. A
+handler returns `spelter::Result`, as on every host. [Edge Notes](cloudflare.md)
+is the same program on Workers.
+
+### Variables and secrets
+
+A variable is declared once with `vars!` and read through a `Var<V>`
+field; a secret is declared once with `spelter::secret!` and read through a
+`SecretValue<S>` field. Code never calls `std::env::var` for either.
+
+- A function gets a variable as an environment variable named after its
+  declaration, `MAX_NOTE_BYTES` for `MaxNoteBytes`. The plan and the
+  permission report show its value, and a new value is an update of the
+  function. A name that starts with `AWS_`, `LAMBDA_`, `_` or `SPELTER_` is
+  refused when the program runs, since
+  [Lambda and Spelter set those](https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime).
+  A variable grants the function nothing, and the Lean policy reads it
+  that way.
+- A secret is read from the deployer's environment or `.env` when the stack
+  is deployed. It goes into an encrypted Parameter Store parameter, which
+  the role may read and the function reads once per cold start; see
+  [What gets deployed](#what-gets-deployed). A new value is an update that
+  the plan shows as "is given a different secret", never with the value.
+- `lambda::Function::env` stays for a library that reads its own
+  environment variable, such as `RUST_LOG`. Spelter refuses a name that
+  `.env` sets and a variable also uses.
+
+### Testing handlers
+
+Every capability has a form in memory with the `testing` feature, under
+the names Workers uses, so a handler runs in an ordinary native test:
+
+```toml
+[dev-dependencies]
+spelter-aws = { version = "0.1", features = ["testing"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+| Field | In memory |
+| --- | --- |
+| `s3::GetObject<B>`, `GetObjectVersion<B>`, `PutObject<B>`, `DeleteObject<B>`, `ListObjects<B>` | `memory(&bucket)`, on one `s3::Memory` bucket that keeps versions and honours ranges and conditions |
+| `sqs::Send<Q>` | `memory()`, read back with `sent()` |
+| `lambda::Invoke<F>` | `answering(f)`, which can call the target's own handler; an error reaches the caller as Lambda would report it |
+| `Var<V>` | `Var::new(value)`, no feature needed |
+| `SecretValue<S>` | `SecretValue::new(value)`, no feature needed |
+
+```rust
+let notes = s3::Memory::new();
+let deps = ApiDeps {
+    read: s3::GetObject::memory(&notes),
+    write: s3::PutObject::memory(&notes),
+    max_note_bytes: Var::new(8),
+    token: SecretValue::new("test-token"),
+};
+let response = serve(&deps, request).await?;
+```
+
+The tests in [Notes](../examples/notes/src/lib.rs) and
+[Jobs](../examples/jobs/src/lib.rs) call each handler this way. A test
+builds a queue's batch with `sqs::Batch::new(messages)` and reads what the
+handler retried with `retried()` on a clone.
 
 The [binary](../examples/notes/src/main.rs) returns the app. In the runtime build the same entry point dispatches the handler.
 
@@ -128,10 +194,11 @@ example enables:
 spelter-aws = { version = "0.1", features = ["invoke", "sqs"] }
 ```
 
-Without `sqs`, `spelter_aws::sqs` does not exist. The compiler's first
-error says the module is gated behind the `sqs` feature; the errors after
-it, such as "expected associated type, found `spelter::Group`" from
-`#[derive(Bindings)]`, follow from that one.
+Without `sqs`, `spelter_aws::sqs` does not exist, and without `invoke`,
+neither does `lambda::Invoke`. The compiler says each is gated behind its
+feature, and those are the only errors: `#[derive(Bindings)]` adds none of
+its own for a field whose type is missing. Checked with Rust 1.96.1 and
+with 1.94.1, the workspace's `rust-version`.
 
 ```sh
 cargo run --locked -p jobs -- dev Submit
@@ -148,8 +215,8 @@ is `202` with the message ID. Look for that ID in the `[Consume]` log.
 Only `Publish` gets the send grant, and only `Consume` may poll the queue.
 
 Every function is attached the same way: `.handler(f)`, where `f` is an
-`async fn` that takes the function's bindings and the event. The event's
-type chooses what starts the function.
+`async fn` that takes the function's bindings and the event and returns
+`spelter::Result`. The event's type chooses what starts the function.
 
 ```rust
 spelter::declare! {
@@ -162,8 +229,16 @@ spelter::declare! {
 #[derive(Bindings)] pub struct SubmitDeps { publish: lambda::Invoke<Publish> }
 #[derive(Bindings)] pub struct ConsumeDeps { archive: s3::PutObject<Archive> }
 
-async fn publish(deps: &PublishDeps, job: Job) -> Result<String, lambda::Error> {
-    Ok(deps.jobs.send(&job).await?)
+async fn publish(deps: &PublishDeps, job: Job) -> Result<String> {
+    deps.jobs.send(&job).await
+}
+
+async fn consume(deps: &ConsumeDeps, batch: sqs::Batch<Jobs>) -> Result<()> {
+    batch
+        .process(|message| async move {
+            deps.archive.put(&message.id, message.body.body).await
+        })
+        .await
 }
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
@@ -179,8 +254,15 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
   function has `.url(true)`.
 - A handler that takes `sqs::Batch<Jobs>` consumes `Jobs`. Adding it lets
   its role poll and delete from `Jobs` and declares its event source
-  mapping, `ConsumeSubscription`, beside it. A batch yields `Job`s; a body
-  that is not a `Job` is retried on its own. A consumer deployed when the
+  mapping, `ConsumeSubscription`, beside it. A batch reads as it does on
+  Workers: `process` acknowledges each message its closure handles and
+  retries alone one it fails or whose body is not a `Job`, and
+  `messages()` gives each message with `ack()` and `retry()`, of which the
+  first call wins. When the handler fails, every message it did not
+  acknowledge is retried; when it acknowledged none, the invocation fails,
+  so Lambda counts the error and retries the batch. The function answers
+  Lambda with a [partial batch response](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html#services-sqs-batchfailurereporting).
+  A consumer deployed when the
   program named its mapping, as in `.subscribe(&cx, "Delivery")`, keeps it
   with `.subscription_renamed_from("Delivery")`: the next deploy renames
   the mapping instead of creating it again. Only a consumer has
@@ -194,7 +276,8 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
   String>`. A caller holds `lambda::Invoke<Publish>`, whose `invoke` takes a
   `&Job` and returns a `String`; anything else does not compile. It needs
   the `invoke` feature. A failed call returns a
-  `lambda::InvokeError` that says why: the handler's error by name, a
+  `lambda::InvokeError` that says why: the handler's error, as
+  `HandlerError` with its message, a
   timeout, a throttle (the only one worth repeating as it was), an event or
   reply over Lambda's 6 MB, or a function Lambda could not run.
 

@@ -264,7 +264,10 @@ small program under `tests/ui` with the error the compiler must give.
 | Writing a secret out as JSON | ``the trait bound `spelter::Secret: serde::Serialize` is not satisfied`` |
 | Passing a secret to a prop that holds an ordinary value | ``the trait bound `Input<String>: From<Secret>` is not satisfied`` |
 | [Building text from a secret](../crates/spelter/tests/ui/secret_interpolated_into_a_plain_prop.rs) and passing it there | ``the trait bound `Input<String>: From<Output<Secret>>` is not satisfied`` |
-| [Building a Lambda environment variable from a secret](../crates/spelter-aws/tests/ui/secret_in_an_environment_variable.rs) | `` `Output<Secret>` cannot be an environment variable ``, with the note to use `lambda::SecretValue` |
+| [Building a Lambda environment variable from a secret](../crates/spelter-aws/tests/ui/secret_in_an_environment_variable.rs) | `` `Output<Secret>` cannot be an environment variable ``, with the note to use `spelter::SecretValue` |
+| [Reading a secret that was never declared](../crates/spelter/tests/ui/secret_never_declared.rs) | `` `WriteToken` is not a declared secret ``, with the `secret!` line to write |
+| [Reading a variable that was never declared](../crates/spelter/tests/ui/variable_never_declared.rs) | `` `MaxNoteBytes` is not a declared variable ``, with the `vars!` line to write |
+| [Giving a secret to a host that cannot deliver one](../crates/spelter/tests/ui/secret_on_a_host_that_cannot_deliver_it.rs) | `` `SecretValue<WriteToken>` is not something a `Site` can be given `` |
 | [Pointing an S3 capability's request at another bucket](../crates/spelter-aws/tests/ui/capability_addresses_another_bucket.rs) | ``no method named `bucket` found for struct `Get<'a>` `` |
 | A provider reading a secret while it plans or deletes | ``no field `token` on type `&WidgetProps` `` |
 | A forecast reading a generated password | ``no field `password` on type `&PublicIssued` `` |
@@ -313,15 +316,29 @@ plan and saved approval retain fingerprints. Resolution still handles
 the plaintext transiently. A salted fingerprint can permit guessing, so
 use random credentials and keep plans and state private.
 
+Code reads a declared secret through a `spelter::SecretValue<S>` field of
+the struct its handler is given, on every host. It dereferences to a
+`Secret`; a test builds one with `SecretValue::new("value")`. Each host
+delivers it its own way, under the name of the declared type in capitals,
+`WRITE_TOKEN` for `WriteToken`:
+
+- A Lambda function's secrets are in an encrypted Parameter Store
+  parameter. The role grants access to that parameter. The handler fetches
+  the value once per cold start.
+- A Worker's secret is a `secret_text` binding uploaded with the script,
+  which Cloudflare keeps encrypted and never returns. In local Wrangler it
+  is in a `.dev.vars` file beside the Worker's generated configuration that
+  only its owner can read. See [Cloudflare](cloudflare.md#variables-and-secrets).
+- A Worker's Secrets Store secret is not declared this way: it belongs to
+  someone else and is looked up, through `secrets_store::Read<S>`.
+
 For an application that just needs a credential under Kubernetes, prefer
 a [typed key reference](kubernetes.md#application-clients). Only the name and
 key are part of the declaration. The credential stays in the cluster.
 
 - Supplied inputs and stack outputs keep only salted fingerprints in state.
-  A rotation appears as `<secret> → <secret>` in the plan.
-- A Lambda `SecretValue` uses an encrypted Parameter Store parameter.
-  The role grants access to that parameter. The handler fetches the value
-  once per cold start.
+  A rotation appears in the plan as an update that says the field is given
+  a different secret, never with the value.
 - A `Secret` redacts debug output and cannot be serialized or displayed.
   Access the value explicitly with `.expose()`. Providers receive the
   contents of secret props only during apply.
@@ -536,7 +553,8 @@ the missing row from a backup before deploying.
 | A missing provider is a type error | Each resource type names its provider |
 | `RemovalPolicy.protect()`, `RemovalPolicy.retain()` | `.protect()`, `.retain()` |
 | `adopt(true)`, `adopt(false)` | `.adopt()`, `.adopt_if(false)` |
-| `Config.Redacted("API_KEY")` bound as a secret | `secret! { pub ApiKey = "API_KEY"; }` and a `lambda::SecretValue<ApiKey>` field |
+| `Config.Redacted("API_KEY")` bound as a secret | `secret! { pub ApiKey = "API_KEY"; }` and a `SecretValue<ApiKey>` field |
+| `Config.string("TITLE")` bound as a plain value | `vars! { pub Title: String = "Notes"; }` and a `Var<Title>` field |
 | Secrets in state are encrypted if you configure it | Supplied values are fingerprinted. Generated private attributes require a state key |
 | The bundler ships the same file to the function | Cargo builds the same program for the function, without the deployer |
 | `alchemy deploy --stage prod` | [`cargo spelter deploy --stage prod`](#run-a-stack-from-the-app) or `cargo run -- deploy --stage prod` |

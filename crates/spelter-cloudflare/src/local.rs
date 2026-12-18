@@ -41,7 +41,9 @@ pub(crate) fn worker_config(root: &Path, name: impl AsRef<Path>) -> PathBuf {
 }
 
 /// Where local Wrangler reads a Worker's secrets: `.dev.vars` beside its
-/// configuration, as Wrangler 4 looks for it (`getVarsForDev`).
+/// configuration, as Wrangler 4 looks for it (`getVarsForDev`) and
+/// <https://developers.cloudflare.com/workers/configuration/secrets/#local-development-with-secrets>
+/// says.
 fn dev_vars(config: &Path) -> PathBuf {
     config.with_file_name(".dev.vars")
 }

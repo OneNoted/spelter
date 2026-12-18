@@ -5,14 +5,14 @@
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{ai, worker::{self, Request, Response}};
+//! use spelter_cloudflare::{ai, worker::{Request, Response}};
 //!
 //! #[derive(Bindings)]
-//! pub struct Inbox {
+//! pub struct InboxDeps {
 //!     ai: ai::Run,
 //! }
 //!
-//! async fn route(deps: &Inbox, request: Request) -> spelter::Result<Response> {
+//! async fn route(deps: &InboxDeps, request: Request) -> Result<Response> {
 //!     let message = request.text().await?;
 //!     let route = deps
 //!         .ai

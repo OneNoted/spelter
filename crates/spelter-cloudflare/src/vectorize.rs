@@ -2,19 +2,19 @@
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{ai, vectorize, worker::{self, Request, Response}};
+//! use spelter_cloudflare::{ai, vectorize, worker::{Request, Response}};
 //!
 //! declare! {
 //!     pub Docs: vectorize::Index = vectorize::Index::new("Docs", 768u32, vectorize::Metric::Cosine);
 //! }
 //!
 //! #[derive(Bindings)]
-//! pub struct Deps {
+//! pub struct ApiDeps {
 //!     ai: ai::Run,
 //!     docs: vectorize::Vectors<Docs>,
 //! }
 //!
-//! async fn nearest(deps: &Deps, request: Request) -> spelter::Result<Response> {
+//! async fn nearest(deps: &ApiDeps, request: Request) -> Result<Response> {
 //!     let text = request.text().await?;
 //!     let vector = deps.ai.model("@cf/baai/bge-base-en-v1.5").embed(&text).await?;
 //!     let matches = deps.docs.query(&vector, 3).await?;

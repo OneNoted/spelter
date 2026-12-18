@@ -3,18 +3,18 @@
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{kv, worker::{self, Request, Response}};
+//! use spelter_cloudflare::{kv, worker::{Request, Response}};
 //!
 //! declare! {
 //!     pub Notes: kv::Namespace = kv::Namespace::new("Notes");
 //! }
 //!
 //! #[derive(Bindings)]
-//! pub struct Deps {
+//! pub struct ApiDeps {
 //!     notes: kv::Store<Notes>,
 //! }
 //!
-//! async fn read(deps: &Deps, request: Request) -> spelter::Result<Response> {
+//! async fn read(deps: &ApiDeps, request: Request) -> Result<Response> {
 //!     let note = deps.notes.get(request.path()).await?;
 //!     Ok(Response::ok(note.unwrap_or_default()))
 //! }

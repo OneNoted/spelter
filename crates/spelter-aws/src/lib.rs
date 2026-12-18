@@ -21,8 +21,16 @@
 //!   `sqs::Batch` consumes its queue
 //! - `lambda::Invoke`, with the `invoke` feature, which calls a declared
 //!   function with its own event and reply types
-//! - [`lambda::SecretValue`], a secret read at cold start from a pinned
-//!   version of an encrypted parameter
+//! - [`spelter::Var`], a variable declared with `spelter::vars!`, which a
+//!   function gets as an environment variable named after it
+//! - [`spelter::SecretValue`], a secret declared with `spelter::secret!`,
+//!   read at cold start from a pinned version of an encrypted parameter
+//!
+//! A handler returns [`spelter::Result`]. With the `testing` feature every
+//! capability has a form in memory, so a handler can be called in a native
+//! test: `s3::GetObject::memory(&bucket)` on an [`s3::Memory`] bucket,
+//! `sqs::Send::memory()`, `lambda::Invoke::answering(f)`, and
+//! `Var::new(value)` and `SecretValue::new(value)` from the SDK.
 //!
 //! ```no_run
 //! use spelter::prelude::*;
@@ -37,7 +45,7 @@
 //!     notes: s3::GetObject<Notes>,
 //! }
 //!
-//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> spelter::Result<String> {
+//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<String> {
 //!     let key = request.uri().path().trim_start_matches('/');
 //!     Ok(deps.notes.get_string(key).await?.unwrap_or_else(|| "no such note".to_string()))
 //! }

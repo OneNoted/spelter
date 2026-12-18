@@ -248,12 +248,12 @@ const HANDLER_FIELD: &str = "@handler";
 ///     notes: s3::GetObject<Notes>,
 /// }
 ///
-/// async fn read(deps: &ReadDeps, name: String) -> spelter::Result<Option<String>> {
+/// async fn read(deps: &ReadDeps, name: String) -> Result<Option<String>> {
 ///     Ok(deps.notes.get_string(&name).await?)
 /// }
 ///
 /// // Two functions can be given the same things.
-/// async fn serve(deps: &ReadDeps, request: lambda::Request) -> spelter::Result<String> {
+/// async fn serve(deps: &ReadDeps, request: lambda::Request) -> Result<String> {
 ///     let name = request.uri().path().trim_start_matches('/');
 ///     Ok(deps.notes.get_string(name).await?.unwrap_or_default())
 /// }

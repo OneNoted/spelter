@@ -5,7 +5,7 @@
 //! use spelter::prelude::*;
 //! use spelter_cloudflare::{cron, worker::Worker};
 //!
-//! async fn tidy(_: &(), tick: cron::Tick) -> Result<()> {
+//! async fn tidy(_deps: &(), tick: cron::Tick) -> Result<()> {
 //!     spelter_cloudflare::log!("{} fired", tick.cron);
 //!     Ok(())
 //! }

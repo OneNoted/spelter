@@ -84,7 +84,7 @@ pub type Respond<B, E, O> = Arc<
 /// }
 ///
 /// impl Answer<Tick> for spelter::Result<()> {
-///     async fn answer(self) -> Result<(), Diagnostic> {
+///     async fn answer(self) -> spelter::Result<(), Diagnostic> {
 ///         self.map_err(lambda::diagnose)
 ///     }
 /// }

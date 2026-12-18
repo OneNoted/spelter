@@ -272,14 +272,23 @@ pub struct ApiDeps {
     notes: kv::Store<Notes>,
     changes: queues::Send<Changes>,
     ai: ai::Run,
+    max_note_bytes: Var<MaxNoteBytes>,
+    token: SecretValue<WriteToken>,
 }
 ```
 
-The struct is named after what it serves, `ApiDeps` for `Api`.
+The struct is named after what it serves, `ApiDeps` for `Api`. A plain
+setting is declared once with `vars!` and read through a `Var<V>` field; a
+secret is declared once with `secret!` and read through a `SecretValue<S>`
+field. Both are the SDK's, and each host implements `Bindings` for them in
+its own crate, naming them by one rule, `MAX_NOTE_BYTES` for
+`MaxNoteBytes`. Code never reads the environment for something the
+program declared.
 
 **3. A handler is a plain `async fn`.** Its first argument is the struct,
-called `deps`. Its second is the event. It compiles on the developer's
-machine as well as on the host, so a unit test can call it.
+called `deps`. Its second is the event. It returns `spelter::Result`. It
+compiles on the developer's machine as well as on the host, so a unit test
+can call it, with every capability in memory.
 
 ```rust
 async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> { /* ... */ }
@@ -351,6 +360,11 @@ What each host still does differently, as of 2026-12-18:
 
 | | Lambda | Workers | Kubernetes |
 | --- | --- | --- | --- |
+| A variable is declared once and read through the struct | Yes. `Var<V>` is an environment variable named by the SDK's rule; `Function::env` is for a library's own variable | Yes. `Var<V>` is a plain text binding | Not yet. Configuration uses `config_key!` |
+| A secret is declared once and read through `SecretValue<S>` | Yes. From an encrypted parameter, once per cold start | Yes. A secret binding uploaded with the Worker, and `.dev.vars` in local Wrangler. A Secrets Store secret is a lookup, `secrets_store::Read<S>` | Not yet. Secrets use `secret_key!` and `generated_key!` |
+| A handler returns `spelter::Result` | Yes. A caller still sees `HandlerError` and the message | Yes. An HTTP handler's error answers 500 | Yes |
+| Every capability has a form in memory | Yes, with the `testing` feature | Yes, with the `testing` feature | Not checked in this change |
+| The permission report shows what a field names | Yes | Yes. A service binding is `{"$ref": [Worker, "name"]}` | Yes |
 | Resources are created by the provider | Yes | Yes. KV namespaces, queues, R2 buckets, D1 databases and Vectorize indexes through the REST API, owned by their generated name and by state; AI Search instances and Secrets Store secrets are looked up | Yes |
 | A field is one `impl Bindings<Host>` | Yes | Yes. Named after the declaration it reaches | Yes. `Service<T>` names a declared Deployment; keys and configuration use three macros |
 | Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | Yes. `.handler(f)`, at most one per type of event and at least one, checked by the compiler; a handler per queue it consumes | Yes. `.handler(f)` is the only way to attach one; a `Router` is served and `()` runs as a process |
@@ -609,6 +623,8 @@ function calls. For another language they will be messages.
 | Guarantee | How |
 | --- | --- |
 | Ungranted operation | Compile error |
+| A variable or secret that was never declared | Compile error, which says how to declare it |
+| A secret given to a host that cannot deliver one | Compile error |
 | Function without a handler | Compile error |
 | A URL on a function that does not serve HTTP | Compile error |
 | Invoking a function with the wrong event, or reading the wrong reply | Compile error. The declaration names both |

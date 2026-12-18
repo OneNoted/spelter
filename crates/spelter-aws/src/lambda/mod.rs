@@ -17,7 +17,7 @@
 //!     photos: s3::GetObject<Photos>,
 //! }
 //!
-//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> spelter::Result<lambda::Response<lambda::Body>> {
+//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<lambda::Response<lambda::Body>> {
 //!     let key = request.uri().path().trim_start_matches('/');
 //!     Ok(match deps.photos.get(key).await? {
 //!         Some(bytes) => lambda::Response::new(bytes.into()),
