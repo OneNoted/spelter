@@ -724,6 +724,11 @@ impl<'e> Engine<'e> {
             || row.current().secret_inputs() != &resource.secret_inputs();
         // Provider updates can expand implicit rights even with identical
         // authored inputs. Such a change must go through review and apply.
+        // An unconfirmed input needs a write even if the provider would
+        // normally ignore a difference in the private field.
+        if !diff.is_empty() && !self.runtime.unconfirmed_inputs(row)?.is_empty() {
+            interrupted = true;
+        }
         if diff.is_empty() && row.current().access().is_some() {
             let requested = crate::inspection::confirmed(provider, identity, row.current())?;
             interrupted |=

@@ -209,7 +209,9 @@ impl Runtime {
             if (self.source.is_some() && target.is_none()) || !seal.encoded().starts_with("v1:") {
                 return Err(StateArchive::missing_key());
             }
-            seal.clone()
+            // The old salt and digest are untrusted. Do not retain either,
+            // even for retired inputs or outputs without a current value.
+            Seal::unconfirmed()
         } else {
             if seal.encoded().starts_with("v1:") {
                 return Err(StateArchive::older_writer());
@@ -225,6 +227,56 @@ impl Runtime {
         }
     }
 
+    /// Refuse a populated stage before generating or opening a pending key.
+    pub async fn check_unkeyed(
+        &self,
+        store: &dyn spelter_core::StateStore,
+        stack: &str,
+        stage: &str,
+    ) -> Result<()> {
+        if self.source.is_some()
+            && (!store.list(stack, stage).await?.is_empty()
+                || store.outputs(stack, stage).await?.is_some())
+        {
+            return Err(self.no_record());
+        }
+        Ok(())
+    }
+
+    fn no_record(&self) -> Error {
+        if self.converting {
+            Error::invalid(
+                "missing stage key record. Compare the stage with a trusted copy or export of the last deployment. Only if it matches and was never protected, run `cargo spelter state protect`. Otherwise restore a trusted backup",
+            )
+        } else {
+            StateArchive::missing_key()
+        }
+    }
+
+    pub(crate) fn unconfirmed_inputs(&self, row: &Row) -> Result<Vec<String>> {
+        if self.keys.is_none() {
+            return Ok(Vec::new());
+        }
+        self.unconfirmed(
+            &row.current().inputs().to_tree(),
+            Location::Inputs(row.id(), row.current().instance()),
+        )
+    }
+
+    /// Return the public addresses where conversion discarded a fingerprint.
+    pub(crate) fn unconfirmed(&self, tree: &Sealed, location: Location<'_>) -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        if let Some(keys) = &self.keys {
+            at_paths(tree, None, &mut |seal, _, path| {
+                if keys.open(seal, location, path)? == Seal::unconfirmed() {
+                    paths.push(serde_json::to_string(path)?);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(paths)
+    }
+
     /// Authenticate every record, including those outside a partial selection.
     /// On upgrade or rotation, project the entire replacement before writing.
     pub(crate) fn project(
@@ -235,6 +287,13 @@ impl Runtime {
         outputs: &mut Option<Sealed>,
         target: Option<&Runtime>,
     ) -> Result<()> {
+        if target.is_none()
+            && self.source.is_some()
+            && (self.installing || self.record.is_none())
+            && (!rows.is_empty() || outputs.is_some())
+        {
+            return Err(self.no_record());
+        }
         let keys = target.and_then(|t| t.keys.as_deref());
         for row in rows.values_mut() {
             let id = row.id().to_owned();
@@ -302,6 +361,9 @@ impl Runtime {
         if archive.key.is_some() {
             return Err(Error::conflict("this stage is already protected"));
         }
+        if !self.converting {
+            return Err(StateArchive::missing_key());
+        }
         let (stack, stage) = (&archive.stack, &archive.stage);
         let new = self.generate(stack, stage).await?;
         self.project(
@@ -324,6 +386,7 @@ impl Runtime {
         mut archive: StateArchive,
         destination: Option<&dyn KeySource>,
     ) -> Result<()> {
+        archive.check(&archive.stack, &archive.stage)?;
         let old = self.archive_runtime(&archive).await?;
         let data = &old
             .keys
@@ -434,15 +497,8 @@ impl Engine<'_> {
         }
         // Reject unprotected private state before invoking a new source, even
         // for a saved first deploy or a plan that waited outside the lock.
-        if stored.is_none() && self.runtime.source.is_some() {
-            let mut rows = Row::index(self.state.list(stack, stage).await?)?;
-            self.runtime.project(
-                stack,
-                stage,
-                &mut rows,
-                &mut self.state.outputs(stack, stage).await?,
-                None,
-            )?;
+        if stored.is_none() {
+            self.runtime.check_unkeyed(self.state, stack, stage).await?;
         }
         let pending = reviewed.and_then(Option::as_ref);
         match stored.as_ref().or(pending) {
@@ -458,6 +514,17 @@ mod tests {
     use super::*;
     use serde_json::json;
     use spelter_core::Tree;
+
+    #[test]
+    fn only_conversion_can_transform_an_unprotected_digest() {
+        let runtime = Runtime::instant().state_key([7; 32]);
+        let old = Seal::legacy("v1:untrusted".into()).unwrap();
+        assert!(
+            runtime
+                .transform(&old, None, Location::Outputs, &[])
+                .is_err()
+        );
+    }
 
     #[test]
     fn moves_and_schema_upgrades_require_the_original_authenticated_path() -> Result<()> {

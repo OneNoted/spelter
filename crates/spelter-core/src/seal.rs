@@ -34,6 +34,12 @@ impl Seal {
         Self(format!("v3:{ciphertext}"))
     }
 
+    /// A marker for conversion. Never compare an unauthenticated old digest.
+    /// The engine authenticates this marker at the same address as a digest.
+    pub fn unconfirmed() -> Self {
+        Self("unconfirmed".into())
+    }
+
     pub fn legacy(encoded: String) -> Result<Self> {
         if !encoded.starts_with("v1:") {
             return Err(Error::invalid("invalid salted fingerprint"));

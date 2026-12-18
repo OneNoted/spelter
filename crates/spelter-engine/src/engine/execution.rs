@@ -427,6 +427,7 @@ impl Engine<'_> {
             selection,
             changes: planned,
             work,
+            ..
         } = plan;
         if self.options.selection != selection {
             return Err(Error::conflict(

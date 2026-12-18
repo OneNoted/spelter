@@ -246,6 +246,8 @@ struct Review {
     secrets: BTreeMap<String, Sealed>,
     resources: BTreeMap<String, Pin>,
     cleanup: Vec<AuthorizedEffect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reseal_outputs: Vec<String>,
     changes: Vec<Change>,
 }
 
@@ -321,7 +323,13 @@ impl SavedPlan {
 
     /// [`SavedPlan::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&crate::Advice) -> String) -> String {
-        crate::plan::render_changes(&self.review.changes, color, self.is_partial(), advise)
+        crate::plan::render_changes(
+            &self.review.changes,
+            &self.review.reseal_outputs,
+            color,
+            self.is_partial(),
+            advise,
+        )
     }
 
     pub fn changes(&self) -> &[Change] {
@@ -585,6 +593,7 @@ impl Engine<'_> {
             secrets: work.secret_pins.clone(),
             resources,
             cleanup,
+            reseal_outputs: plan.reseal_outputs.clone(),
             changes: plan.changes.clone(),
         })
     }

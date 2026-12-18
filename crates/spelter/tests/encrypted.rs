@@ -508,10 +508,23 @@ async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
     assert!(old.key.is_none());
     assert_eq!(check_seals(&to_value(&old)?, false), 1);
 
-    let protected = supplied(stack().state_key(Secret::new([9; 32])), &cloud);
+    let configured = || stack().state_key(Secret::new([9; 32]));
+    let normal = supplied(configured(), &cloud);
+    for err in [
+        normal.plan(&opts).await.unwrap_err(),
+        normal.protect_state(&opts).await.unwrap_err(),
+        normal.state_protection(&opts).await.unwrap_err(),
+    ] {
+        let message = err.to_string();
+        assert!(
+            message.contains("backup") && !message.contains("state protect"),
+            "{message}"
+        );
+    }
+    let protected = supplied(configured().temporarily_allow_state_protection(), &cloud);
     cloud.clear_log();
     let error = protected.plan(&opts).await.unwrap_err().to_string();
-    assert!(error.contains("state protect") && error.contains("backup"));
+    assert!(error.contains("state protect") && error.contains("trusted copy or export"));
     assert!(protected.deploy(&opts).await.is_err());
     assert!(protected.save_plan(&opts).await.is_err());
     assert!(protected.drift(&opts).await.is_err());
@@ -525,11 +538,19 @@ async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
     protected.protect_state(&opts).await?;
     assert!(protected.protect_state(&opts).await.is_err());
     let (plan, saved) = protected.save_plan(&opts).await?;
-    assert!(plan.is_noop(), "{plan}");
+    assert_eq!(plan.change("Site").unwrap().action, spelter::Action::Update);
+    for text in [plan.to_string(), saved.render(false)] {
+        assert_eq!(
+            text.matches("Send its current value again").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("token"));
+    }
     assert!(check_seals(&to_value(&saved)?, true) >= 2);
     let saved = spelter::SavedPlan::read(to_value(&saved)?)?;
     let (deployment, receipt) = protected.apply_saved(&saved, saved.digest(), false).await?;
-    assert!(cloud.log().is_empty());
+    assert!(cloud.log().contains(&"rotate Site".into()));
     let archive = protected.export_state(&opts).await?;
     assert_eq!(check_seals(&to_value(&archive)?, true), 1);
     let report = format!(
@@ -569,6 +590,7 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
         Stack::new("vault")
             .state(state)
             .state_key(Secret::new([key; 32]))
+            .temporarily_allow_state_protection()
             .program(|cx| async move {
                 let generated = cx.add(Password::new("First").label("First"));
                 Ok(outputs! { value:generated.password })
@@ -584,6 +606,17 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
     );
     let first = app(state.clone(), 7);
     assert!(first.import_state(&opts, &archive).await.is_err());
+    let unkeyed = Stack::new("vault")
+        .state(state.clone())
+        .program(|_| async { Ok(()) });
+    assert!(
+        unkeyed
+            .import_state(&opts, &archive)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("key record")
+    );
     state.lock("vault", "unit").await?.restore(&archive).await?;
     assert!(first.plan(&opts).await.is_err());
     assert!(first.deploy(&opts).await.is_err());
@@ -594,7 +627,13 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
         archive
     );
     first.protect_state(&opts).await?;
-    assert!(first.plan(&opts).await?.is_noop());
+    assert!(
+        first
+            .plan(&opts)
+            .await?
+            .to_string()
+            .contains("Secret output")
+    );
     assert_eq!(
         first
             .deploy(&opts)
@@ -819,6 +858,15 @@ async fn protected_format_blocks_old_readers_even_without_rows() -> Result<()> {
     let opts = options();
     app.deploy(&opts).await?;
     let archive = app.export_state(&opts).await?;
+    let mut missing = archive.clone();
+    missing.key = None;
+    assert!(
+        missing
+            .check("empty", "unit")
+            .unwrap_err()
+            .to_string()
+            .contains("key record")
+    );
     let mut json = to_value(&archive)?;
     assert_eq!(json["format"], "protected-v3");
     // 337c41f expects a u32 and tries to deserialize every *.json resource as a Row.
@@ -843,6 +891,17 @@ async fn protected_format_blocks_old_readers_even_without_rows() -> Result<()> {
             .to_string()
             .contains("format")
     );
+    let key = root.path().join("empty/unit/key.json");
+    let bytes = fs::read(&key)?;
+    fs::remove_file(&key)?;
+    assert!(
+        app.plan(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported state format")
+    );
+    fs::write(&key, bytes)?;
     fs::remove_file(marker)?;
     assert!(
         app.deploy(&opts)
@@ -902,7 +961,12 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cloud = Cloud::default();
     let stack = || Stack::new("app").state(LocalState::new(root.path()));
-    let keyed = supplied(stack().state_key(Secret::new([2; 32])), &cloud);
+    let keyed = supplied(
+        stack()
+            .state_key(Secret::new([2; 32]))
+            .temporarily_allow_state_protection(),
+        &cloud,
+    );
     let plain = supplied(stack(), &cloud);
     let opts = options();
     plain.deploy(&opts).await?;
@@ -919,7 +983,7 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
     fs::create_dir(&stop)?;
     keyed.protect_state(&opts).await?;
     assert!(dir.join("restore.json").exists());
-    assert!(keyed.plan(&opts).await?.is_noop());
+    assert!(!keyed.plan(&opts).await?.is_noop());
     fs::remove_dir(stop)?;
     keyed.export_state(&opts).await?;
     let new = fs::read(&row)?;
@@ -973,6 +1037,7 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
     );
     let restored = Stack::new("vault")
         .state(store)
+        .temporarily_allow_state_protection()
         .state_key(Secret::new([7; 32]))
         .program(|_| async { Ok(()) });
     assert!(
@@ -1019,6 +1084,12 @@ async fn drift_and_export_authenticate_outputs_even_without_rows() -> Result<()>
         .await?;
     assert!(app.drift(&opts).await.is_err());
     assert!(app.repair(&opts).await.is_err());
+    let before = store.wrapped_key("app", "unit").await?;
+    let never =
+        spelter::LocalKey::passphrase(|| panic!("contacted destination before verifying state"));
+    let error = app.rewrap_state(&opts, &never).await.unwrap_err();
+    assert!(error.to_string().contains("authenticate"));
+    assert_eq!(store.wrapped_key("app", "unit").await?, before);
     assert!(app.export_state(&opts).await.is_err());
     Ok(())
 }
@@ -1084,6 +1155,7 @@ async fn every_install_checks_the_source_before_publishing() -> Result<()> {
         Stack::new("app")
             .state(state.clone())
             .key_source(source)
+            .temporarily_allow_state_protection()
             .program(|_| async { Ok(()) })
     };
     let opts = options();
@@ -1095,6 +1167,13 @@ async fn every_install_checks_the_source_before_publishing() -> Result<()> {
     assert!(good.state_protection(&opts).await?.is_none());
     good.deploy(&opts).await?;
     let before = good.export_state(&opts).await?;
+    assert!(
+        good.protect_state(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("already protected")
+    );
     assert!(good.rewrap_state(&opts, &slot(1, 0, true)).await.is_err());
     assert!(good.rotate_state_key(&opts).await.is_err());
     // Opening the old key and checking generate succeed. Reopening the
@@ -1240,11 +1319,16 @@ async fn provider_upgrades_reseal_renamed_secret_properties() -> Result<()> {
         .await?
         .replace_stage(&from_value(old)?)
         .await?;
-    let next = supplied(stack().state_key(Secret::new([2; 32])), &cloud);
+    let next = supplied(
+        stack()
+            .state_key(Secret::new([2; 32]))
+            .temporarily_allow_state_protection(),
+        &cloud,
+    );
     next.protect_state(&opts).await?;
     cloud.clear_log();
     next.deploy(&opts).await?;
-    assert!(!cloud.log().iter().any(|entry| entry.starts_with("rotate")));
+    assert!(cloud.log().contains(&"rotate Site".into()));
     assert!(next.plan(&opts).await?.is_noop());
     next.rotate_state_key(&opts).await?;
     assert!(next.plan(&opts).await?.is_noop());
@@ -1358,5 +1442,115 @@ async fn missing_referenced_generator_stops_before_regeneration() -> Result<()> 
     }
     assert!(cloud.log().is_empty());
     assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nonempty_unkeyed_stages_stop_before_source_contact() -> Result<()> {
+    for output_only in [false, true] {
+        let store = spelter::MemoryState::new();
+        let opts = options();
+        let stack = || Stack::new("app").state(store.clone());
+        stack()
+            .program(move |cx| async move {
+                if !output_only {
+                    cx.action("Once", 0, |n: i32| async move { Ok(n) });
+                }
+                Ok(outputs! { public: "value" })
+            })
+            .deploy(&opts)
+            .await?;
+        if !output_only {
+            store.lock("app", "unit").await?.put_outputs(None).await?;
+        }
+        let never = spelter::LocalKey::passphrase(|| panic!("contacted new source"));
+        let keyed = stack().key_source(never).program(|_| async { Ok(()) });
+        assert!(
+            keyed
+                .plan(&opts)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("backup")
+        );
+        assert!(keyed.deploy(&opts).await.is_err());
+        assert!(keyed.export_state(&opts).await.is_err());
+        assert!(keyed.drift(&opts).await.is_err());
+        assert!(keyed.protect_state(&opts).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_row_replacement_keeps_the_archive_barrier_during_recovery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = LocalState::new(root.path());
+    let app = supplied(
+        Stack::new("app")
+            .state(store.clone())
+            .state_key(Secret::new([2; 32])),
+        &Cloud::default(),
+    );
+    let opts = options();
+    app.deploy(&opts).await?;
+    let archive = app.export_state(&opts).await?;
+    let stage = root.path().join("app/unit");
+    let stop = stage.join("resources/Site.json.tmp");
+    fs::create_dir(&stop)?;
+    store
+        .lock("app", "unit")
+        .await?
+        .replace_rows(&archive.rows)
+        .await?;
+    assert!(!stage.join("migration.json").exists());
+    let committed: spelter::StateArchive =
+        spelter::serde_json::from_slice(&fs::read(stage.join("restore.json"))?)?;
+    assert_eq!(committed, archive);
+    fs::remove_dir(stop)?;
+    assert_eq!(app.export_state(&opts).await?, archive);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversion_discards_matching_and_different_digests_before_planning() -> Result<()> {
+    use spelter::serde_json::{from_value, json, to_value};
+    let mut outcomes = Vec::new();
+    for prior in [SUPPLIED, "another value"] {
+        let store = spelter::MemoryState::new();
+        let cloud = Cloud::default();
+        let opts = options();
+        let stack = || Stack::new("app").state(store.clone());
+        let plain = supplied(stack(), &cloud);
+        plain.deploy(&opts).await?;
+        let mut archive = to_value(plain.export_state(&opts).await?)?;
+        let digest = spelter_core::Seal::of("test-salt", &json!(prior));
+        archive["rows"]["Site"]["current"]["inputs"]["props"]["token"]["$sealed"] =
+            json!(digest.encoded());
+        store
+            .lock("app", "unit")
+            .await?
+            .replace_stage(&from_value(archive)?)
+            .await?;
+        let configured = || stack().state_key(Secret::new([4; 32]));
+        supplied(configured().temporarily_allow_state_protection(), &cloud)
+            .protect_state(&opts)
+            .await?;
+        let app = supplied(configured(), &cloud);
+        cloud.clear_log();
+        app.rotate_state_key(&opts).await?;
+        let before = app.export_state(&opts).await?;
+        let plan = app.plan(&opts).await?.to_string();
+        assert_eq!(plan.matches("Send its current value again").count(), 1);
+        app.deploy(&opts).await?;
+        assert!(cloud.log().contains(&"rotate Site".into()));
+        let after = app.export_state(&opts).await?;
+        assert_ne!(
+            before.rows["Site"].current().inputs(),
+            after.rows["Site"].current().inputs()
+        );
+        assert!(app.plan(&opts).await?.is_noop());
+        outcomes.push((plan, cloud.log()));
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
     Ok(())
 }

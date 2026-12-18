@@ -607,6 +607,13 @@ impl Engine<'_> {
             entry.0.renamed_from = migration
                 .as_ref()
                 .and_then(|m| m.sources.get(&entry.0.id).cloned());
+            if let Some(row) = rows.get(&entry.0.id) {
+                for path in self.runtime.unconfirmed_inputs(row)? {
+                    entry.0.lines.push(Line::Note(format!(
+                        "Secret at {path} was unverified before protection. Send its current value again."
+                    )));
+                }
+            }
             changes.push(entry.0);
             decided.push(entry.1);
         }
@@ -771,7 +778,14 @@ impl Engine<'_> {
             selection.protect(document, rows, &changes)?;
         }
         self.check_removals(document, rows, &changes).await?;
+        let reseal_outputs = match (&self.options.selection, &outputs) {
+            (None, Some(tree)) => self
+                .runtime
+                .unconfirmed(tree, crate::seal::Location::Outputs)?,
+            _ => Vec::new(),
+        };
         Ok(Plan {
+            reseal_outputs,
             stack: document.stack.clone(),
             stage: document.stage.clone(),
             selection: self.options.selection.clone(),

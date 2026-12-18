@@ -29,6 +29,7 @@ impl Deploy {
         state: Option<Arc<dyn StateStore>>,
         key: Option<super::Protection>,
         next: Option<Arc<dyn crate::KeySource>>,
+        converting: bool,
     ) -> Self {
         let mut runtime = Runtime::new(|duration| Box::pin(tokio::time::sleep(duration)));
         if let Some(key) = key {
@@ -36,6 +37,9 @@ impl Deploy {
                 super::Protection::Raw(key) => runtime.state_key(key.into_exposed()),
                 super::Protection::Source(source) => runtime.key_source(source),
             };
+        }
+        if converting {
+            runtime = runtime.temporarily_allow_state_protection();
         }
         Deploy {
             next,
@@ -525,12 +529,15 @@ impl App {
     /// Public wrapping metadata. Does not read credentials or call a key service.
     pub async fn state_protection(&self, options: &Options) -> Result<Option<(String, u64)>> {
         let stage = self.stage(options)?;
-        Ok(self
-            .deploy
-            .state
-            .wrapped_key(&self.name, &stage)
-            .await?
-            .map(|k| (k.source, k.wrapped_at)))
+        let state = self.deploy.state.as_ref();
+        let key = state.wrapped_key(&self.name, &stage).await?;
+        if key.is_none() {
+            self.deploy
+                .runtime
+                .check_unkeyed(state, &self.name, &stage)
+                .await?;
+        }
+        Ok(key.map(|k| (k.source, k.wrapped_at)))
     }
 
     /// Bring a trusted, existing stage under its first wrapping source.

@@ -832,6 +832,9 @@ pub struct Plan {
     pub stage: String,
     /// One entry per resource, declared ones first in declaration order.
     pub changes: Vec<Change>,
+    /// Private output paths awaiting their first authenticated value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) reseal_outputs: Vec<String>,
     #[serde(
         rename = "partial",
         skip_serializing_if = "Option::is_none",
@@ -883,11 +886,12 @@ impl Plan {
 
     /// True if applying the plan changes nothing.
     pub fn is_noop(&self) -> bool {
-        self.changes.iter().all(|change| {
-            matches!(change.action, Action::Read | Action::Noop)
-                && change.removals.is_empty()
-                && !change.changes_management()
-        })
+        self.reseal_outputs.is_empty()
+            && self.changes.iter().all(|change| {
+                matches!(change.action, Action::Read | Action::Noop)
+                    && change.removals.is_empty()
+                    && !change.changes_management()
+            })
     }
 
     /// The change planned for one resource.
@@ -902,7 +906,13 @@ impl Plan {
 
     /// [`Plan::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&Advice) -> String) -> String {
-        render_changes(&self.changes, color, self.is_partial(), advise)
+        render_changes(
+            &self.changes,
+            &self.reseal_outputs,
+            color,
+            self.is_partial(),
+            advise,
+        )
     }
 }
 
@@ -915,6 +925,7 @@ fn count(changes: &[Change], action: Action) -> usize {
 
 pub(crate) fn render_changes(
     changes: &[Change],
+    reseal_outputs: &[String],
     color: bool,
     partial: bool,
     advise: fn(&Advice) -> String,
@@ -951,12 +962,18 @@ pub(crate) fn render_changes(
     if leftovers != 0 {
         counts.push(format!("{leftovers} pending cleanup"));
     }
+    if !reseal_outputs.is_empty() {
+        counts.push(format!("{} output(s) to reseal", reseal_outputs.len()));
+    }
     let headline = if counts.is_empty() {
         "no changes".to_string()
     } else {
         counts.join(", ")
     };
     text.push_str(&format!("{}: {headline}\n", paint.underline("Plan")));
+    for path in reseal_outputs {
+        text.push_str(&format!("    Secret output at {path} was unverified before protection. Seal its current value.\n"));
+    }
     let common = changes
         .first()
         .and_then(|first| first.destination.as_deref())

@@ -387,6 +387,7 @@ impl Engine<'_> {
         }
         let claims = Claims::collect(self, &document, &rows, &decided).await?;
         let plan = Plan {
+            reseal_outputs: Vec::new(),
             stack: stack.into(),
             stage: stage.into(),
             selection: None,

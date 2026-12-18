@@ -964,9 +964,7 @@ impl StateArchive {
     }
 
     pub fn missing_key() -> Error {
-        Error::invalid(
-            "missing stage key record. If this stage was never protected, verify it and run `cargo spelter state protect`. If it lost its key record, restore the complete stage from a trusted backup",
-        )
+        Error::invalid("missing stage key record. Restore the complete stage from a trusted backup")
     }
 
     pub fn older_writer() -> Error {

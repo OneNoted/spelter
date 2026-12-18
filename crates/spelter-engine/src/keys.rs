@@ -293,6 +293,9 @@ impl Keys {
         let plain = Aes256Siv::new((&*self.fingerprint).into())
             .decrypt([self.binding(location, path)?], &bytes)
             .map_err(|_| invalid())?;
+        if plain == Seal::unconfirmed().encoded().as_bytes() {
+            return Ok(Seal::unconfirmed());
+        }
         Seal::legacy(String::from_utf8(plain).map_err(|_| invalid())?)
     }
 }

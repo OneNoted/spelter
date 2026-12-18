@@ -733,7 +733,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 let stage = app.stage(&options)?;
                 if !yes
                     && !ask(&format!(
-                        "Protect stage {stage}? Continue only if this is trusted state that has never had a wrapped key."
+                        "Protect stage {stage}? Compare it with a trusted copy or export of the last deployment first. Continue only for a never-protected stage. The next deploy will resend secrets."
                     ))
                 {
                     return Ok(ExitCode::FAILURE);
@@ -974,6 +974,7 @@ mod tests {
         let stack = || crate::Stack::new("app").state(state.clone());
         let mut original = stack()
             .state_passphrase::<Original>()
+            .temporarily_allow_state_protection()
             .program(|_| async { Ok(()) });
         let protect = Cli::parse_from(["app", "--stage", "unit", "state", "protect", "--yes"]);
         execute(&mut original, protect, false).await?;
