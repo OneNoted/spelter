@@ -227,21 +227,40 @@ source again, including in a long-lived Rust host. An edit that changes a
 shared binary updates every function using it. To ship functions
 independently, give them separate binaries with `lambda::Build::bin`.
 
-A Lambda function, its execution role, its optional SecureString and the
-log group it created each receive a `spelter:instance` tag. Spelter checks
-all four before writing or deleting, including after an interrupted
-deployment. The deployer needs permission to tag at creation and read the
-tags, including
-[Lambda tags](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html),
-[parameter tags](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ListTagsForResource.html)
-and log group tags (`logs:CreateLogGroup` with `logs:TagResource`,
-`logs:DescribeLogGroups`, `logs:ListTagsForResource`, `logs:DeleteLogGroup`).
-For versions and the alias it also needs `lambda:PublishVersion`,
-`lambda:ListVersionsByFunction`, `lambda:GetAlias`, `lambda:CreateAlias`,
-`lambda:UpdateAlias` and `lambda:GetPolicy`, and for roles deployed by an
-earlier version `iam:GetRolePolicy` and `iam:ListAttachedRolePolicies`.
-A matching name alone cannot authorize adoption of a Lambda function or
-its supporting resources.
+A Lambda function, its execution role and its optional SecureString each
+receive a `spelter:instance` tag, and Spelter checks all three before
+writing or deleting, including after an interrupted deployment. Its log
+group is a resource of its own; see [Lambda logs](#lambda-logs). A
+matching name alone cannot authorize adoption of a Lambda function or its
+supporting resources.
+
+The deployer needs, for a function:
+
+- Lambda: `GetFunction`, `GetFunctionConfiguration`, `ListFunctions`,
+  `CreateFunction` with `TagResource`, `UpdateFunctionCode`,
+  `UpdateFunctionConfiguration`, `DeleteFunction`, `PublishVersion`,
+  `ListVersionsByFunction`, `GetAlias`, `CreateAlias`, `UpdateAlias`,
+  `GetFunctionUrlConfig`, `CreateFunctionUrlConfig`,
+  `DeleteFunctionUrlConfig`, `GetPolicy`, `AddPermission` and
+  `RemovePermission`, and for a queue's mapping
+  `CreateEventSourceMapping`, `GetEventSourceMapping`,
+  `ListEventSourceMappings`, `UpdateEventSourceMapping`,
+  `DeleteEventSourceMapping` and `ListTags`.
+- IAM: `CreateRole` with `TagRole`, `GetRole`, `PassRole`,
+  `GetRolePolicy`, `PutRolePolicy`, `DeleteRolePolicy`,
+  `ListAttachedRolePolicies`, `DetachRolePolicy` (for roles an earlier
+  version gave the managed logging policy) and `DeleteRole`.
+- Systems Manager: `PutParameter` with `AddTagsToResource`, `GetParameter`
+  with decryption, `ListTagsForResource` and `DeleteParameter`.
+- CloudWatch Logs: `DescribeLogGroups`, `CreateLogGroup` with
+  `TagResource`, `ListTagsForResource`, `PutRetentionPolicy`,
+  `DeleteRetentionPolicy`, `DeleteLogGroup`, and `FilterLogEvents` to
+  read logs.
+
+The tags are read through
+[Lambda](https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html),
+[IAM](https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetRole.html)
+and [Systems Manager](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_ListTagsForResource.html).
 
 For an existing untagged Lambda deployment, verify each ARN and its history
 against the state record before assigning that record's `current.instance`
@@ -254,9 +273,9 @@ which requires `s3:TagResource`.
 The handler receives the parameter's name and version. A cold start
 [reads that version](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_GetParameter.html)
 and rejects a missing version or unexpected value type. Rotating the
-parameter does not silently rewire an older function. Keep the version
-available until the old deployment has drained. This pins what the SDK
-loads. The execution role still has read access to that parameter.
+parameter does not silently rewire an older function: a deploy keeps the
+parameter until the version that reads it has drained. This pins what the
+SDK loads. The execution role still has read access to that parameter.
 
 ## How a deploy reaches callers
 
@@ -264,42 +283,95 @@ Callers never reach a function's `$LATEST`. Its `arn` is the ARN of its
 `live` [alias](https://docs.aws.amazon.com/lambda/latest/dg/configuration-aliases.html),
 and everything that starts it uses that: the function URL and its two
 permissions, a queue's event source mapping, and `lambda::Invoke`, whose
-grant names the alias and nothing else. A deploy updates the code and then
-the configuration of `$LATEST`, publishes it as a version, and moves the
-alias. New invocations then run the new code with the new bindings;
-invocations already running finish on the old version. A deploy that
-stops part way leaves callers on the old version, and the next deploy
-finishes the work. The [provider](../crates/spelter-aws/src/lambda/deploy/release.rs)
-lists each call, what a caller sees after it, and what a crash there
-leaves.
+grant names the alias and nothing else. An invocation already running
+when the alias moves finishes on the version it started on. Until it has
+had time to, that version is *draining*, and nothing it needs is removed.
 
-While the alias moves, the role allows what both versions need. When the
-new version needs less, the role shrinks to exactly what it needs after
-the old version's timeout, so an invocation still running on it keeps its
-permissions. A deploy keeps at most three published versions: the current
-one, the one before it, and the one callers reached when it started. A
-rollback is an ordinary deploy of the earlier program; it publishes that
+A deploy that changes a function makes these calls, in order. A deploy
+killed after any of them leaves callers on a version that can start and
+has what it needs, and the next deploy finishes the work. The
+[provider](../crates/spelter-aws/src/lambda/deploy/release.rs) says the same
+next to the code.
+
+0. Nothing is written until the role's policy is known to fit IAM's limit
+   of 10,240 characters with what both the version callers reach and the
+   new one need. Callers see no change.
+1. The secrets parameter gets a new version, if a secret changed. Callers
+   still start with the version theirs names.
+2. The role's policy grows to what both versions need. Callers gain
+   permissions and lose none, and statements no deploy wrote go.
+3. `$LATEST` gets the new code and then the new configuration. Nobody
+   calls `$LATEST`.
+4. The function's log group is made, if it is missing, so that the new
+   version has somewhere to write.
+5. `$LATEST` is published as a version. Versions callers cannot be on are
+   deleted, so a function keeps at most three: the one callers reach, the
+   one draining, and the one just published.
+6. If an earlier deploy left a version draining, the rest of its wait
+   passes, and it is deleted.
+7. The alias moves to the new version, and its description says until
+   when the version it left drains. New invocations run the new code with
+   the new bindings from here on.
+8. The URL is made on the alias. A URL the function no longer has, and a
+   URL from before aliases, go now: new requests to them fail, which the
+   plan said.
+9. If anything remains to be removed, the deploy waits for the draining
+   version. Then it removes the policy statements the new version does
+   not need, the secrets parameter if the new version has no secret, the
+   managed logging policy from roles that had it, and every version but
+   the one callers reach. Callers lose only what their version does not
+   need.
+
+The wait is the old version's timeout, at most a minute. An invocation
+that runs longer than that, on the old version, may lose a permission the
+new program dropped, and the version itself is deleted under it. Declare
+the function with `.let_old_invocations_finish()` to wait out the whole
+timeout, up to Lambda's 1,800 seconds. A deploy that removes nothing
+does not wait. One stopped during the wait, by Ctrl-C or a crash, leaves
+the time on the alias, and the next deploy of the stage, changed or not,
+waits only for what remains and then removes the rest.
+
+A rollback is an ordinary deploy of the earlier program; it publishes that
 code and configuration again as a new version.
 
 **Upgrading.** The first deploy after upgrading moves an existing function
 behind its alias. A function URL belongs to a qualifier, so the URL moves
-to the alias and changes: the plan shows it as known after deploy, and the
-old URL stops working. A queue's mapping is replaced by one on the alias.
-During that one deploy, callers that still use the old URL or the old
-mapping reach `$LATEST` while it changes, as before.
+to the alias and changes, and the old URL stops working at step 8. The
+plan shows the function's `url` as known after deploy; Spelter cannot yet
+say more in a plan. A queue's mapping is replaced by one on the alias.
+`$LATEST`, which callers reached until then, drains like a version. During
+that one deploy, callers that still use the old URL or the old mapping
+reach `$LATEST` while it changes, as before.
 
 ## Lambda logs
 
 A function's role may write to its own log group, `/aws/lambda/FUNCTION`,
-and no other: `logs:CreateLogStream` and `logs:PutLogEvents` on that group.
-The deploy creates the group, tagged as the function's, before the function
-can run, so the role needs no `logs:CreateLogGroup`. The group belongs to
-the function: it goes when the function is destroyed. Its retention is
-Lambda's own default, never expire. A group Lambda made for a function
-deployed before this, untagged, is written to but never changed or
-deleted. The first deploy after upgrading gives the role its own statement
-before it detaches the managed `AWSLambdaBasicExecutionRole`, which allowed
-every log group in the account.
+and no other: `logs:CreateLogStream` and `logs:PutLogEvents` on that group,
+and not `logs:CreateLogGroup`. The group is a resource declared with the
+function, `ApiLogs` for `Api`, of type `AWS.Logs.LogGroup`. Plans show it,
+drift finds it missing or with another retention, and it follows the
+function: its removal policy, protection and renames are the function's.
+Deleting it deletes the log history, so destroying or replacing a function
+takes its logs with it, and retaining a function keeps them. Set how long
+events are kept with `.log_retention(days)`, one of the values
+[CloudWatch Logs accepts](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutRetentionPolicy.html);
+without it they are kept for ever.
+
+A group named after a function whose name Spelter generated is that
+function's, tagged or not: the name ends in a suffix only that function
+has. This takes over the groups Lambda made for functions deployed before
+the group was a resource, and deletes them with their functions. A group
+of any other name is taken over only with `--adopt`.
+
+A companion is ordered after the resource it goes with, and the group's
+name comes from the function's. So that no version callers can reach is
+without a group, the function's deploy makes the group first if it is
+missing, tagged `spelter:made-for-function` with the function's name, and
+the group resource then creates it, as its plan said, by taking it over.
+
+The first deploy after upgrading gives the role its own statement before
+it detaches the managed `AWSLambdaBasicExecutionRole`, which allowed every
+log group in the account.
 
 Run `cargo spelter logs --stage NAME -r Api --since 15m --limit 50` in
 `examples/notes`. Spelter checks the recorded function, then reads its
@@ -309,6 +381,33 @@ History defaults to the last hour. The log group includes earlier versions
 of that function.
 `--tail` polls every five seconds and deduplicates event IDs in a 30-second
 overlap. Late arrivals outside the overlap can be missed.
+
+## Not yet verified on AWS
+
+The emulator and the tests here do not show these. Each needs a check
+against a live account.
+
+- **In-flight invocations finish on the old version after the alias
+  moves.** Invoke, through the alias, a function that sleeps 20 seconds
+  and returns `AWS_LAMBDA_FUNCTION_VERSION`; move the alias during the
+  sleep; the reply should name the old version.
+- **What deleting a version does to an invocation still running on it.**
+  Start the same invocation on version N, move the alias, and delete
+  version N during the sleep: see whether the delete is refused, the
+  invocation is cut off, or it finishes.
+- **`logs:CreateLogGroup` is not needed when the group exists.** Deploy a
+  function whose role has only `logs:CreateLogStream` and
+  `logs:PutLogEvents` on its existing group, invoke it, and find its
+  events in the group and no access error in them.
+- **The wording of the two IAM-propagation messages** that
+  [`waits_for_iam`](../crates/spelter-aws/src/aws.rs) reads: call
+  `CreateFunction` right after `CreateRole`, and `CreateEventSourceMapping`
+  right after `PutRolePolicy`, and compare Lambda's messages with "cannot
+  be assumed by Lambda" and "execution role does not have permissions".
+- **Which bodies a function URL hands over in base64.** Send a URL bodies
+  of each content type in [the local list](../crates/spelter-aws/src/lambda/testing/url.rs),
+  one of another type, one of none and one with a `Content-Encoding`, to a
+  handler that returns `isBase64Encoded`, and compare.
 
 ## Deploy to a dedicated account
 

@@ -37,6 +37,9 @@
 //!    not need is not removed here; see 9.
 //! 2. The role's policy grows to what both the serving version and the new
 //!    one need. Callers gain permissions and lose none.
+//!
+//!    **Removal**: statements in the policy that are not in the shape this
+//!    provider writes. No deploy wrote them, so no version needs them.
 //! 3. `$LATEST` gets the new code, then (on the next pass, once Lambda has
 //!    taken it) the new configuration. Nobody calls `$LATEST`. A deploy
 //!    killed here leaves it half changed, and the next one finishes it.
