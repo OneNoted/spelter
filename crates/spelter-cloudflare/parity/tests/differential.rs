@@ -128,6 +128,7 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
     // `SPELTER_PARITY_RECORDED` names a file of answers an earlier run
     // recorded there, to compare the forms in memory again without a
     // Worker, as when each is broken in turn to see that this test notices.
+    let calls = worker_parity::the_calls();
     let recorded = std::env::var_os("SPELTER_PARITY_RECORDED");
     let (live, arrivals): (Vec<(String, Answer)>, Option<Vec<Delivery>>) = match recorded
         .as_ref()
@@ -136,10 +137,7 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
         Some(path) => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
         None => {
             let mut answers = Vec::new();
-            for (index, _) in worker_parity::the_calls()
-                .chunks(worker_parity::CHUNK)
-                .enumerate()
-            {
+            for (index, _) in calls.chunks(worker_parity::CHUNK).enumerate() {
                 let chunk: Vec<(String, Answer)> =
                     serde_json::from_slice(&get(&format!("/{index}"))).unwrap();
                 answers.extend(chunk);
@@ -153,13 +151,12 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
         }
     }
     let deps = memory();
-    let in_memory = worker_parity::run(&deps, &worker_parity::the_calls()).await;
+    let in_memory = worker_parity::run(&deps, &calls).await;
     assert_eq!(live.len(), in_memory.len());
     let mut differences = Vec::new();
     let mut extras = Vec::new();
-    for (call, ((label, deployed), (name, remembered))) in worker_parity::the_calls()
-        .iter()
-        .zip(live.iter().zip(&in_memory))
+    for (call, ((label, deployed), (name, remembered))) in
+        calls.iter().zip(live.iter().zip(&in_memory))
     {
         assert_eq!(label, name);
         let same = if let Some((local, expected)) = queue_limits(call) {
@@ -208,14 +205,36 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
         }
     }
 
-    let batch = queues::Batch::<Letters>::new(deps.letters.sent());
-    let kept = worker_parity::process(&batch).await.unwrap();
-    let marks = batch.retried();
-    let retried: Vec<_> = kept
-        .iter()
-        .filter(|d| marks.contains(&d.id))
-        .map(|d| d.body.as_str())
-        .collect();
+    check_deliveries(&deps, &live, arrivals, recorded, extras, &mut differences).await;
+    assert!(
+        differences.is_empty(),
+        "the forms in memory answer otherwise:\n{}",
+        differences.join("\n")
+    );
+}
+
+async fn check_deliveries(
+    deps: &CallsDeps,
+    live: &[(String, Answer)],
+    arrivals: Option<Vec<Delivery>>,
+    recorded: Option<std::ffi::OsString>,
+    extras: Vec<String>,
+    differences: &mut Vec<String>,
+) {
+    let mut kept = Vec::new();
+    let mut retried = Vec::new();
+    for messages in deps.letters.sent().chunks(10) {
+        let batch = queues::Batch::<Letters>::new(messages.iter().cloned());
+        let deliveries = worker_parity::process(&batch).await.unwrap();
+        let marks = batch.retried();
+        retried.extend(
+            deliveries
+                .iter()
+                .filter(|d| marks.contains(&d.id))
+                .map(|d| d.body.clone()),
+        );
+        kept.extend(deliveries);
+    }
     let expected = ["fail", "retry"];
     let mut arrived = match arrivals {
         Some(recorded) => recorded,
@@ -231,7 +250,7 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             };
             if let Some(path) = recorded {
-                std::fs::write(path, serde_json::to_vec(&(&live, &all)).unwrap()).unwrap();
+                std::fs::write(path, serde_json::to_vec(&(live, &all)).unwrap()).unwrap();
             }
             all
         }
@@ -247,18 +266,31 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
         }
     }
     let (first, later): (Vec<_>, Vec<_>) = arrived.iter().partition(|d| d.attempt == 1);
-    if first.len() != kept.len()
-        || first
-            .iter()
-            .zip(&kept)
-            .any(|(a, b)| a.body != b.body || a.attempt != b.attempt)
-    {
-        let sizes =
-            |messages: &[&Delivery]| messages.iter().map(|d| d.body.len()).collect::<Vec<_>>();
+    if first.len() != kept.len() {
         differences.push(format!(
-            "queue delivery order or contents: Wrangler {:?}, memory {:?}",
-            sizes(&first),
-            sizes(&kept.iter().collect::<Vec<_>>())
+            "first deliveries: Wrangler {}, memory {}",
+            first.len(),
+            kept.len()
+        ));
+    }
+    if let Some((index, (a, b))) = first
+        .iter()
+        .zip(&kept)
+        .enumerate()
+        .find(|(_, (a, b))| a.body != b.body || a.attempt != b.attempt)
+    {
+        let show = |d: &Delivery| {
+            format!(
+                "attempt {}, {} bytes starting with {:?}",
+                d.attempt,
+                d.body.len(),
+                d.body.chars().take(24).collect::<String>()
+            )
+        };
+        differences.push(format!(
+            "delivery {index}: Wrangler {}, memory {}",
+            show(a),
+            show(b)
         ));
     }
     let redelivered: Vec<_> = later.iter().map(|d| d.body.as_str()).collect();
@@ -272,11 +304,6 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
             "queue retries: Wrangler {redelivered:?}, memory {retried:?}, expected {expected:?}"
         ));
     }
-    assert!(
-        differences.is_empty(),
-        "the forms in memory answer otherwise:\n{}",
-        differences.join("\n")
-    );
 }
 
 /// The list runs through the forms in memory alone, with no Worker.
