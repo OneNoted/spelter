@@ -29,3 +29,6 @@ set_option warningAsError true
 /-- info: 'Spelter.ownership' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Spelter.ownership
+/-- info: 'Spelter.managedExit' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Spelter.managedExit

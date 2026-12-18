@@ -331,9 +331,18 @@ def edited (o : Order) (e : Edit) (removal : OnRemoval) (protect adopt : Bool) :
   if e == .remove then none else
     some ⟨.replace,0,rev,⟨address,2⟩,o != .createFirst,removal,protect,⟨adopt,none⟩⟩
 
+-- In the replacement matrix the only released target is the original
+-- address on rollback. Test success as well as safety there: refusing
+-- every retry would otherwise pass the empty-trace check.
+def returnsToRelease (u : World) (p : Program) : Bool :=
+  p.any fun d => u.cloud.any fun o =>
+    o.kind == .released && o.name.address == d.target.address
+
 def retrySafe (p : Program) (w : World) : Bool :=
   let u := restart w
-  admissible u ((recover u p).getD [])
+  let plan := recover u p
+  admissible u (plan.getD []) &&
+    (!returnsToRelease u p || plan.isSome == p.any (fun d => d.permission.takeBack && !d.protect))
 
 set_option maxHeartbeats 60000000 in
 set_option maxRecDepth 8000 in
@@ -365,8 +374,11 @@ theorem editedRetries (o : Order) (r : OnRemoval) (e : Edit) (keep : OnRemoval) 
     let (w, es) := replacement o r
     let before := es.take n
     let u := restart (run w before)
-    let retry := ((recover u (edited o e keep lock adopt)).getD []).take m
-    Path w (before ++ retry) (run u retry) := by
+    let p := edited o e keep lock adopt
+    let retry := ((recover u p).getD []).take m
+    Path w (before ++ retry) (run u retry) ∧
+      (returnsToRelease u p = true →
+        (recover u p).isSome = p.any (fun d => d.permission.takeBack && !d.protect)) := by
   have first : accepted (replacement o r).1 (replacement o r).2 = true := by
     have h := allActions (orderAction o) r false
     unfold converges at h
@@ -378,8 +390,12 @@ theorem editedRetries (o : Order) (r : OnRemoval) (e : Edit) (keep : OnRemoval) 
       simp only [admissible, Bool.and_eq_true] at h
       exact h.1.1.1
   have second := eachPrefix (edits o r e keep lock adopt) n
-  exact combine (acceptedPath (acceptedTake first n))
-    (.crash (acceptedPath (acceptedTake (Bool.and_eq_true_iff.mp second).1 m)))
+  unfold retrySafe at second
+  simp only [admissible, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq] at second
+  refine ⟨combine (acceptedPath (acceptedTake first n))
+    (.crash (acceptedPath (acceptedTake second.1.1 m))), ?_⟩
+  intro hit
+  exact second.2.resolve_left (fun miss => Bool.noConfusion (hit.symm.trans miss))
 
 theorem initialSound (a : Action) (r : OnRemoval) (b : Bool) : Sound (initial a r b) := by
   cases a <;> constructor <;>

@@ -267,10 +267,6 @@ private theorem afterRemove {r n x} (l : layout r) (rm : remove r x n) :
       fun a ha => (l s rfl).2 a (List.mem_filter.mp ha).1⟩
   · intro t eq; contradiction
 
-private theorem cleanName {r x b} (h : cleanup r x b) : x ∈ names r := by
-  obtain ⟨s, rfl, _, h⟩ := h
-  exact List.mem_cons.mpr (h.elim (fun a => .inr a.1) (fun a => .inl a.1))
-
 private theorem preserved {w e} (h : Sound w) (a : allows w e) : Sound (perform w e) := by
   cases e with
   | save n =>
@@ -444,6 +440,44 @@ theorem retainedSurvives {w v es x} (ok : Path w es v) (h : Sound w)
       exact stillRetained a k (no _ (.head _)) (next.named x live)
     · exact .inr (releasedSurvives p released (fun f mem => back f (.tail _ mem)))
   | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k m no back
+
+-- Abandoning a reservation never suffices for a managed object. Even
+-- with adoption enabled, another instance cannot displace it in place.
+theorem managedExit {w v es x} (ok : Path w es v) (h : Sound w)
+    (live : holds w x) (gone : ¬holds v x) :
+    .delete x ∈ es ∨ ∃ n, .release x n ∈ es := by
+  induction ok with
+  | nil => contradiction
+  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ live gone
+  | @more w v es e a _ ih =>
+    by_cases next : ⟨x,Kind.managed⟩ ∈ (perform w e).cloud
+    · rcases ih (preserved h a) next gone with d | ⟨n,r⟩
+      · exact .inl (.tail _ d)
+      · exact .inr ⟨n,.tail _ r⟩
+    cases e with
+    | save | abandon => exact False.elim (next live)
+    | release y n =>
+      by_cases eq : x = y
+      · subst y; exact .inr ⟨n,.head _⟩
+      · exact False.elim (next (left.mpr (.inl ⟨live,fun e => False.elim (eq e)⟩)))
+    | delete y =>
+      by_cases same : x.address = y.address
+      · have eq : x = y := (a.2 _ live same).1
+        exact .inl (by rw [eq]; exact .head _)
+      · exact False.elim (next (List.mem_filter.mpr ⟨live,bne_iff_ne.mpr same⟩))
+    | apply y p =>
+      apply False.elim
+      apply next
+      apply List.mem_cons.mpr
+      by_cases same : x.address = y.address
+      · have take := a.2 _ live same
+        have owned : (names w.row).any (·.owner == x.owner) = true :=
+          List.any_eq_true.mpr ⟨x,h.named x live,Nat.beq_refl _⟩
+        by_cases eq : x.owner = y.owner
+        · left; cases x; cases y; congr 2
+        · simp only [holder, ite_eq_right (show ¬(x.owner == y.owner) = true from fun e => eq (eq_of_beq e)),
+            mayTake, owned, Bool.or_true, Bool.not_true, Bool.false_and, Bool.false_eq_true] at take
+      · exact .inr (List.mem_filter.mpr ⟨live,bne_iff_ne.mpr same⟩)
 
 def discharge (x : Target) (e : Event) : Prop :=
   e = .delete x ∨ ∃ n, e = .release x n ∨ e = .abandon x n
