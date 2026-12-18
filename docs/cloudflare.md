@@ -157,28 +157,37 @@ What a form in memory answers is what the binding answers in a Worker.
 The [parity Worker](../crates/spelter-cloudflare/parity/src/lib.rs) makes
 one fixed list of calls through KV, R2, a queue, D1 and a service binding,
 and its [differential test](../crates/spelter-cloudflare/parity/tests/differential.rs)
-makes the same calls through the forms in memory: the value, or the
-error's kind and the service's code, must be the same, and what the queue
-delivered must be what the queue in memory kept. `scripts/check edge`
-runs the Worker in local Wrangler for it. So in memory, as in a Worker:
+makes the same calls through the forms in memory. `scripts/check edge`
+runs the list in local Wrangler, split across requests so both stores
+can list more than one page. The test compares each value or the error's
+kind and full message. For queue size refusals it checks both messages
+separately. Local Wrangler gives a generic error, and memory explains
+which limit was exceeded.
 
-- KV refuses an empty key, `.` and `..`, a key over 512 bytes and a value
-  over 25 MiB, with KV's words; R2 refuses a key over 1,024 bytes; a queue
-  refuses a message over 128,000 bytes as JSON and a batch of more than
-  100 messages or more than 256,000 bytes.
-- D1 binds every number as a JavaScript number, as the Worker API does:
-  SQLite stores a bound integer as `REAL` unless a column says otherwise,
-  an integer past 2^53 is rounded, and a whole number reads back as an
-  `i64` while one past 2^53 reads only as an `f64`. A call runs every
-  statement it holds; only the last may take parameters; and when one
-  fails, none of them has run. A refusal reads as D1's: `D1_ERROR:`,
-  SQLite's message, then its code, such as `SQLITE_CONSTRAINT`.
-- An error a service binding's Worker returns reaches the caller as a 500
-  whose body is `INTERNAL SERVER ERROR`, not as the error.
-- A refusal says what the service said, as a JavaScript Worker reads it in
-  `error.message`; workers-rs's own form of some errors carried the
-  JavaScript stack, with the paths of the machine that built the module,
-  and no longer reaches a handler.
+- [KV](https://developers.cloudflare.com/kv/api/write-key-value-pairs/)
+  rejects empty keys, `.`, `..`, keys over 512 bytes and values over 25 MiB.
+  [R2](https://developers.cloudflare.com/r2/platform/limits/) rejects keys
+  over 1,024 bytes. Both lists follow cursors until complete, preserving
+  the order across pages of up to 1,000 keys
+  ([KV](https://developers.cloudflare.com/kv/api/list-keys/),
+  [R2](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/)).
+- [Queues](https://developers.cloudflare.com/queues/platform/limits/) take
+  messages of up to 128,000 bytes as JSON, in batches of 1 to 100 messages
+  totaling at most 256,000 bytes. The test compares bodies in order, then
+  checks which messages came back for a second attempt.
+  [The first acknowledgement or retry wins](https://developers.cloudflare.com/queues/configuration/batching-retries/),
+  even if the handler subsequently returns an error.
+- [D1](https://developers.cloudflare.com/d1/worker-api/#type-conversion)
+  passes numbers through JavaScript in both directions. The largest safe
+  integer is 2^53 − 1. A whole number outside the safe range reads as an
+  `f64` and may have lost precision. Duplicate column names keep the last
+  value at the first position. A multi-statement call binds parameters
+  only on its last statement and rolls back all writes on failure.
+- A service binding rejects a GET or HEAD request with a body. HEAD
+  responses keep the status and headers and have no body. A handler
+  error reaches the caller as a 500 with the body `INTERNAL SERVER ERROR`.
+- Refusals preserve the service's message, including SQLite's error
+  details and codes, without the JavaScript stack or build paths.
 
 Vectorize is not on the list: local Wrangler has no Vectorize of its own,
 and local development answers from [recorded calls](workers-ai.md#local-fixture-format).
@@ -490,21 +499,25 @@ below needs a check against a live account, with a token limited to it.
   secret should be gone from the Worker.
 - **What the forms in memory are held to.** The
   [parity test](../crates/spelter-cloudflare/parity/tests/differential.rs)
-  compares them with local Wrangler 4.156. Where the documentation says
-  otherwise, the form in memory follows it, and these want a check on
-  Cloudflare: a batch of 4 messages of 64,001 bytes as JSON, 256,004 in
-  all, which local Wrangler takes and
-  [the limits](https://developers.cloudflare.com/queues/platform/limits/)
-  put over 256 KB ("1 KB is measured as 1000 bytes"). Where the
-  documentation says nothing, the form in memory follows local Wrangler,
-  and these want a check too: a message of exactly 128,000 bytes as JSON,
-  which local Wrangler takes, while the limits page says "up to ~100 bytes
-  of internal metadata" count towards it; what Cloudflare says of a message
-  or batch over its limit, which local Wrangler words as "Unknown Internal
-  Error (15000)"; that D1 stores a bound whole number as `REAL`, which
-  [its type table](https://developers.cloudflare.com/d1/worker-api/#type-conversion)
-  allows ("REAL" or "INTEGER") without saying when; and that R2 takes an
-  empty key, which its limits do not mention.
+  compares them with local Wrangler 4.156. These observations still need
+  checking on Cloudflare.
+  - Wrangler accepts four 64,001-byte messages in a batch. Memory rejects
+    those 256,004 bytes under the [decimal KB limit](https://developers.cloudflare.com/queues/platform/limits/).
+    Wrangler accepts an individual message of exactly 128,000 bytes and
+    a batch of exactly 256,000 bytes. Production may count up to about
+    100 bytes of internal metadata. Wrangler reports `Unknown Internal Error (15000)`
+    on larger sends and rejects an empty batch.
+  - The local consumer receives first attempts in send order. Cloudflare
+    [only promises best-effort ordering](https://developers.cloudflare.com/queues/configuration/javascript-apis/).
+  - KV applies its key byte limit to a list prefix, but accepts empty and
+    dot prefixes. R2 accepts empty and dot keys and a prefix longer than
+    its key limit.
+  - D1 stores bound whole numbers as `REAL` without column affinity.
+    [Its type table](https://developers.cloudflare.com/d1/worker-api/#type-conversion)
+    allows `REAL` or `INTEGER`. Check multi-statement rollback, offsets
+    after a semicolon, duplicate column names and exact refusal text too.
+  - A service binding returns a plain 500 for a failed handler. Check the
+    response body and headers as well as the status.
 - **Persisted logs.** Deploy a Worker with `.logs(true)`, call it, and find
   its `log!` line in the dashboard's logs and none of its invocation logs.
 - **Workers AI.** Deploy [Triage](../examples/triage) and send it one
