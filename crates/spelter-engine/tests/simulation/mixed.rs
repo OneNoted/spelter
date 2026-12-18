@@ -4,6 +4,15 @@ use super::*;
 use spelter_engine::{ApproveAll, SavedPlan, Selection};
 use std::collections::BTreeSet;
 
+// Keep the original move-only seeds as well. Drawing a rename changes
+// every subsequent random edit and would otherwise lose those cases.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Walk {
+    Engine,
+    Moves,
+    Region,
+}
+
 #[derive(Default, Debug)]
 struct Coverage {
     edits: usize,
@@ -15,11 +24,18 @@ struct Coverage {
     retains: usize,
     protects: usize,
     saved: usize,
-    /// Objects let go at an address: retained when their thing moved.
     releases: usize,
-    /// Edits back to a released address: refused without adoption, then
-    /// deployed with it.
+    removals: usize,
     returns: usize,
+    moved_back: usize,
+    reintroduced: usize,
+    after_rename: usize,
+    partial_returns: usize,
+    retry_refusals: usize,
+    rollback_refusals: usize,
+    retries_without_adoption: usize,
+    rollbacks_without_adoption: usize,
+    deploys: usize,
 }
 
 fn change_policy(t: &mut ThingSpec, retain: bool, coverage: &mut Coverage) {
@@ -40,7 +56,7 @@ fn change(
     rng: &mut Rng,
     spec: &mut Spec,
     next: &mut usize,
-    regional: bool,
+    walk: Walk,
     coverage: &mut Coverage,
 ) -> Vec<String> {
     for thing in spec.iter_mut() {
@@ -54,27 +70,21 @@ fn change(
         spec[i].size += 1;
     }
     if rng.below(4) == 0 {
-        coverage.selections += 1;
         return vec![spec[i].id.clone()];
     }
     // A replacement in a reversible walk must not destroy a protected
     // object or intentionally leave an unmanaged generation on rollback.
     if rng.below(4) == 0 && replaceable && !spec[i].lifecycle.protect && !spec[i].lifecycle.retain {
         spec[i].region += 1;
-        coverage.replacements += 1;
     }
-    // The pretend cloud's regional address follows the logical ID, where a
-    // real one keeps the naming ID through a move, so moves stay with the
-    // names the engine makes.
-    if rng.below(3) == 0 && !regional {
+    if rng.below(3) == 0 && walk != Walk::Moves {
         let j = rng.below(spec.len());
         let target = &mut spec[j];
         target.lifecycle.former = Some(std::mem::replace(&mut target.id, format!("T{next}")));
         *next += 1;
-        coverage.renames += 1;
     }
     // Binding cycles need names the engine can reserve.
-    if rng.below(3) == 0 && !regional {
+    if rng.below(3) == 0 && walk == Walk::Engine {
         // Form, rewire or break a cycle. Labels can add other members.
         if let Some(j) = spec[i].lifecycle.peer.take() {
             spec[j].lifecycle.peer = None;
@@ -98,12 +108,7 @@ fn address(thing: &ThingSpec) -> String {
 /// Let a thing's object go by retaining it while the thing moves to
 /// another region, or move a thing back to an address where an object of
 /// it was let go, retaining or not what it has now.
-fn release_or_return(
-    rng: &mut Rng,
-    spec: &mut Spec,
-    released: &BTreeSet<String>,
-    coverage: &mut Coverage,
-) {
+fn release_or_return(rng: &mut Rng, spec: &mut Spec, released: &BTreeSet<String>) {
     for thing in spec.iter_mut() {
         thing.lifecycle.former = None;
     }
@@ -133,62 +138,103 @@ fn release_or_return(
     if !thing.lifecycle.protect {
         thing.lifecycle.retain = true;
         thing.region += 1 + rng.below(2) as u64;
-        coverage.releases += 1;
     }
 }
 
-/// Addresses a deploy from `from` to `to` may let go: where a thing was,
-/// when it moves and the document retains it.
-fn releasable(from: &Spec, to: &Spec) -> impl Iterator<Item = String> {
-    from.iter()
-        .zip(to)
-        .filter(|(old, new)| new.lifecycle.retain && address(old) != address(new))
-        .map(|(old, _)| address(old))
-        .collect::<Vec<_>>()
-        .into_iter()
+// A leaf has no unselected consumers. Remove it and put it back, then
+// move it between two renames. The generation keeps its naming ID across
+// each rename, but a fresh generation uses the ID in the new program.
+fn return_edits(step: usize, rng: &mut Rng, spec: &mut Spec, leaf: &ThingSpec) -> Vec<String> {
+    for thing in spec.iter_mut() {
+        thing.lifecycle.former = None;
+    }
+    match step {
+        8 | 10 => spec.push(leaf.clone()),
+        9 => {
+            spec.pop().unwrap();
+        }
+        11 | 13 => {
+            let t = spec.last_mut().unwrap();
+            let id = if step == 11 {
+                format!("{}Moved", leaf.id)
+            } else {
+                leaf.id.clone()
+            };
+            t.lifecycle.former = Some(std::mem::replace(&mut t.id, id));
+        }
+        12 => spec.last_mut().unwrap().region += 1 + rng.below(3) as u64,
+        14 => {
+            let t = spec.last_mut().unwrap();
+            t.region = leaf.region;
+            t.lifecycle.retain = rng.below(2) == 0;
+            return vec![t.id.clone()];
+        }
+        _ => unreachable!(),
+    }
+    Vec::new()
 }
 
-/// Whether deploying `spec` onto `durable` takes back an object the stack
-/// let go, or starts where an earlier deploy began to: a thing, or a
-/// generation a row holds, is at an address where the object is one no
-/// row holds.
-fn takes_back(durable: &Durable, spec: &Spec) -> bool {
-    let held: BTreeSet<&str> = durable
-        .rows
-        .values()
-        .flat_map(|row| {
-            std::iter::once(row.current().instance())
-                .chain(row.retired().iter().map(|old| old.instance()))
-        })
-        .collect();
-    let regional =
-        |id: &str, props: &Sealed| format!("{id}-{}", number(props.get("region")).unwrap());
-    let named = durable.rows.values().flat_map(|row| {
-        std::iter::once(regional(row.id(), &row.current().inputs().props)).chain(
-            row.retired()
-                .iter()
-                .map(|old| regional(row.id(), old.props())),
-        )
-    });
-    spec.iter().map(address).chain(named).any(|name| {
-        durable
-            .cloud
-            .get(&name)
-            .is_some_and(|object| !held.contains(object.instance.as_str()))
-    })
+fn adoption_refused(machine: &Machine, base: &Durable, error: Error, case: &str) {
+    assert_eq!(
+        error.kind(),
+        spelter_core::ErrorKind::Invalid,
+        "{case}: {error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains("kept by an earlier deploy or destroy")
+            && error.message().contains("--adopt"),
+        "{case}: {error}"
+    );
+    assert_eq!(machine.sim.world().effects, 0, "{case}: {error}");
+    assert!(machine.snapshot() == *base, "{case} refused, yet wrote");
 }
 
-/// Leave a deploy that takes back a released object out of the capture
-/// the proof replays: the formal model has no adoption of a released
-/// address, and refuses it.
-fn capture_unless_taking_back(machine: &Machine, durable: &Durable, spec: &Spec) {
-    machine.sim.world().uncaptured = takes_back(durable, spec);
+// Run both alternatives from the very same crash snapshot. A successful
+// retry may release more objects, but may not even temporarily write one
+// that was already released.
+fn without_adoption(
+    machine: &Machine,
+    base: &Durable,
+    doc: &Document,
+    selection: Option<Selection>,
+    case: &str,
+) -> bool {
+    machine.restore(base, None);
+    let mut engine = machine.engine();
+    engine.options.selection = selection;
+    if let Err(e) = block_on(machine.deploy_document(&engine, doc, &ApproveAll)) {
+        adoption_refused(machine, base, e, case);
+        return false;
+    }
+    let world = machine.sim.world();
+    assert!(
+        world.touched.is_empty(),
+        "{case}: touched {:?}",
+        world.touched
+    );
+    for address in &base.released {
+        assert_eq!(
+            world.durable.cloud.get(address),
+            base.cloud.get(address),
+            "{case}"
+        );
+        assert!(world.durable.released.contains(address), "{case}");
+    }
+    true
 }
 
 /// A seeded walk. With regional names a thing's address follows its
 /// region, so objects are also let go and returned to.
-fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
-    let regional = naming == Naming::Region;
+fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
+    let regional = walk != Walk::Engine;
+    let naming = if regional {
+        Naming::Region
+    } else {
+        Naming::Engine
+    };
+    let start = coverage.deploys;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let machine = Machine::new(
         seed,
@@ -201,10 +247,11 @@ fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
     );
     let mut spec = Spec::new();
     let mut next = 0;
-    // Every address the walk let go of so far, or may have, when a deploy
-    // was stopped part way.
-    let mut released = BTreeSet::new();
-    for step in 0..8 {
+    let mut leaf = data(seed % 3).pop().unwrap();
+    leaf.lifecycle.retain = true;
+    let mut visited = BTreeSet::new();
+    for step in 0..if walk == Walk::Region { 15 } else { 8 } {
+        let base = machine.snapshot();
         let mut before = spec.clone();
         let include = if spec.is_empty() {
             let count = 3 + rng.below(4);
@@ -220,27 +267,79 @@ fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
             }
             Vec::new()
         } else {
-            let include = if regional && rng.below(3) == 0 {
-                release_or_return(&mut rng, &mut spec, &released, coverage);
+            let include = if step >= 8 {
+                return_edits(step, &mut rng, &mut spec, &leaf)
+            } else if regional && rng.below(3) == 0 {
+                let candidates = if walk == Walk::Moves {
+                    &visited
+                } else {
+                    &base.released
+                };
+                release_or_return(&mut rng, &mut spec, candidates);
                 Vec::new()
             } else {
-                change(&mut rng, &mut spec, &mut next, regional, coverage)
+                change(&mut rng, &mut spec, &mut next, walk, coverage)
             };
             for (old, new) in before.iter_mut().zip(&spec) {
                 // Undo a move at either side of the migration checkpoint.
                 old.lifecycle.former = (old.id != new.id).then(|| new.id.clone());
+                coverage.renames += usize::from(old.id != new.id);
+                coverage.replacements += usize::from(old.region != new.region);
+                // The move-only generator samples every address a forward
+                // edit or its rollback could release. Verification always
+                // uses the actual cloud, independent of this candidate set.
+                if walk == Walk::Moves && old.region != new.region {
+                    if new.lifecycle.retain {
+                        visited.insert(address(old));
+                    }
+                    if old.lifecycle.retain {
+                        visited.insert(address(new));
+                    }
+                }
             }
             include
         };
-        let base = machine.snapshot();
-        // Moving to an address where an object was let go takes it back,
-        // which needs adoption.
-        let returning = regional
-            && before.iter().zip(&spec).any(|(old, new)| {
-                address(old) != address(new) && base.cloud.contains_key(&address(new))
-            });
-        released.extend(releasable(&before, &spec));
-        released.extend(releasable(&spec, &before));
+        coverage.selections += usize::from(!include.is_empty());
+        let mut released = base.released.clone();
+        let mut returned = BTreeSet::new();
+        // Predict releases from the document and physical names in the
+        // previous deployment, independently of the checkpoint observer.
+        if regional {
+            for (i, t) in spec.iter().enumerate() {
+                let prior = before.get(i);
+                let moved = prior.is_some_and(|old| old.region != t.region);
+                if moved && t.lifecycle.retain {
+                    let old = &base.rows[&prior.unwrap().id];
+                    released.insert(
+                        old.current().attrs().unwrap()["name"]
+                            .as_str()
+                            .unwrap()
+                            .into(),
+                    );
+                }
+                if (moved || prior.is_none()) && base.released.contains(&address(t)) {
+                    returned.insert(address(t));
+                    if let Some(old) = prior {
+                        coverage.moved_back += 1;
+                        coverage.after_rename +=
+                            usize::from(base.rows[&old.id].current().naming_id().is_some());
+                    } else {
+                        coverage.reintroduced += 1;
+                    }
+                }
+            }
+            for old in before.iter().skip(spec.len()) {
+                assert!(old.lifecycle.retain);
+                coverage.removals += 1;
+                released.insert(
+                    base.rows[&old.id].current().attrs().unwrap()["name"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                );
+            }
+        }
+        let returning = !returned.is_empty();
         let mut doc = document(&spec);
         let mut engine = machine.engine();
         engine.options.selection = Selection::project(&mut doc, &include, &[]).unwrap();
@@ -249,17 +348,20 @@ fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
         let save = wants_save && !returning;
         let case = |point| {
             format!(
-                "{naming:?} seed {seed}, step {step}, stop {point}, saved={save}, returning={returning}, selection={include:?}, before={:?}, after={:?}",
+                "{walk:?} seed {seed}, step {step}, stop {point}, saved={save}, returning={returning}, selection={include:?}, before={:?}, after={:?}",
                 document(&before).write(),
                 document(&spec).write()
             )
         };
         if returning {
             machine.restore(&base, None);
-            let refused = block_on(engine.deploy(&doc, &ApproveAll));
-            assert!(refused.is_err(), "{} without adoption", case(0));
-            assert_eq!(machine.sim.world().effects, 0, "{}", case(0));
-            assert!(machine.snapshot() == base, "{} refused, yet wrote", case(0));
+            let err = block_on(machine.deploy_document(&engine, &doc, &ApproveAll))
+                .err()
+                .unwrap_or_else(|| panic!("{} returned without adoption", case(0)));
+            adoption_refused(&machine, &base, err, &case(0));
+            coverage.deploys += 1;
+            coverage.partial_returns +=
+                usize::from(!include.is_empty() && doc.resources.len() < spec.len());
             coverage.returns += 1;
         }
         engine.options.adopt = regional;
@@ -281,12 +383,14 @@ fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
         let apply = || -> Result<Deployment> {
             if let Some(bytes) = &saved {
                 let plan = SavedPlan::read(bytes.clone())?;
+                machine.sim.world().permission =
+                    protocol::Permission::new(engine.options.adopt, &doc);
                 let (deployment, receipt) =
                     block_on(engine.apply_saved(&plan, plan.digest(), false))?;
                 plan.verify_receipt(&receipt)?;
                 Ok(deployment)
             } else {
-                block_on(engine.deploy(&doc, &ApproveAll))
+                block_on(machine.deploy_document(&engine, &doc, &ApproveAll))
             }
         };
         let check = |point| {
@@ -294,6 +398,28 @@ fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
                 .check_converged_releasing(&spec, &released)
                 .unwrap_or_else(|e| panic!("{}: {e}", case(point)));
             let state = machine.snapshot();
+            assert_eq!(
+                state.released,
+                released.difference(&returned).cloned().collect(),
+                "{}",
+                case(point)
+            );
+            for (old, new) in before.iter().zip(&spec) {
+                if old.id != new.id && old.region == new.region {
+                    let prior = base.rows[&old.id].current();
+                    let now = state.rows[&new.id].current();
+                    assert_eq!(prior.instance(), now.instance(), "{}", case(point));
+                    assert_eq!(
+                        prior.attrs().unwrap()["name"],
+                        now.attrs().unwrap()["name"],
+                        "{}",
+                        case(point)
+                    );
+                }
+            }
+            for name in base.released.difference(&returned) {
+                assert_eq!(state.cloud[name], base.cloud[name], "{}", case(point));
+            }
             if !include.is_empty() {
                 assert_eq!(state.outputs, base.outputs, "{}", case(point));
                 for (id, row) in &base.rows {
@@ -303,7 +429,10 @@ fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
                 }
             }
             for t in &spec {
-                let name = &state.rows[&t.id].current().attrs().unwrap()["name"];
+                // Partial deploys preserve the entire previous output map,
+                // even when a selected producer now has a different name.
+                let published = if include.is_empty() { &state } else { &base };
+                let name = &published.rows[&t.id].current().attrs().unwrap()["name"];
                 assert_eq!(
                     state
                         .outputs
@@ -322,9 +451,6 @@ fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
             assert!(plan.is_noop(), "{}: {plan}", case(point));
         };
         machine.restore(&base, None);
-        if regional {
-            capture_unless_taking_back(&machine, &base, &spec);
-        }
         let plan = block_on(engine.plan(&doc)).unwrap_or_else(|e| panic!("{} plan: {e}", case(0)));
         let deployment = apply().unwrap_or_else(|e| panic!("{} clean: {e}", case(0)));
         for change in &plan.changes {
@@ -337,53 +463,95 @@ fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
         }
         check(0);
         let clean = machine.snapshot();
+        assert_eq!(machine.sim.world().touched, returned, "{}", case(0));
+        coverage.releases += clean.released.difference(&base.released).count();
+        coverage.deploys += 1;
         let effects = machine.sim.world().effects;
         assert!(effects > 0);
         coverage.edits += 1;
         for point in 0..effects {
             machine.restore(&base, Some(point));
-            if regional {
-                capture_unless_taking_back(&machine, &base, &spec);
-            }
             assert!(
                 apply().is_err() && machine.sim.world().dead,
                 "{}",
                 case(point)
             );
             let interrupted = machine.snapshot();
+            assert!(machine.sim.world().violations.is_empty(), "{}", case(point));
             machine.revive();
-            if regional {
-                capture_unless_taking_back(&machine, &interrupted, &spec);
-            }
             apply().unwrap_or_else(|e| panic!("{} retry: {e}", case(point)));
             check(point);
-            machine.restore(&interrupted, None);
-            // A rollback may return to an address it let go.
-            if regional {
-                capture_unless_taking_back(&machine, &interrupted, &before);
+            coverage.deploys += 3;
+            // A rollback can release a newly created generation, or
+            // restore a retirement. Count only the former as an exception.
+            let mut rollback = released.clone();
+            for row in interrupted.rows.values() {
+                if before.iter().any(|t| {
+                    t.lifecycle.retain
+                        && (t.id == row.id() || t.lifecycle.former.as_deref() == Some(row.id()))
+                }) || (!before.iter().any(|t| t.id == row.id()) && row.retain())
+                {
+                    for (key, obj) in &interrupted.cloud {
+                        if names(row, &obj.instance) {
+                            rollback.insert(key.clone());
+                        }
+                    }
+                }
             }
+            let previous = document(&before);
+            if regional {
+                coverage.deploys += 2;
+                coverage.retries_without_adoption += 1;
+                if without_adoption(
+                    &machine,
+                    &interrupted,
+                    &doc,
+                    engine.options.selection.clone(),
+                    &case(point),
+                ) {
+                    check(point);
+                } else {
+                    coverage.retry_refusals += 1;
+                }
+                coverage.rollbacks_without_adoption += 1;
+                if without_adoption(&machine, &interrupted, &previous, None, &case(point)) {
+                    machine
+                        .check_converged_releasing(&before, &rollback)
+                        .unwrap_or_else(|e| {
+                            panic!("{} rollback without adoption: {e}", case(point))
+                        });
+                } else {
+                    coverage.rollback_refusals += 1;
+                }
+            }
+            machine.restore(&interrupted, None);
             let mut back = machine.engine();
             back.options.adopt = regional;
-            block_on(back.deploy(&document(&before), &ApproveAll))
+            block_on(machine.deploy_document(&back, &previous, &ApproveAll))
                 .unwrap_or_else(|e| panic!("{} rollback: {e}", case(point)));
             machine
-                .check_converged_releasing(&before, &released)
+                .check_converged_releasing(&before, &rollback)
                 .unwrap_or_else(|e| panic!("{} rollback: {e}", case(point)));
             coverage.crashes += 1;
         }
         machine.restore(&clean, None);
     }
+    let world = machine.sim.world();
+    assert_eq!(coverage.deploys - start, world.locks);
+    if std::env::var_os("SPELTER_EVENTS").is_some() {
+        assert_eq!(world.captured, world.locks);
+    }
 }
 
 #[test]
 fn random_edits_combine_lifecycle_changes_cycles_selection_saved_plans_and_released_addresses() {
-    for naming in [Naming::Engine, Naming::Region] {
+    for kind in [Walk::Engine, Walk::Moves, Walk::Region] {
         let mut coverage = Coverage::default();
         if let Ok(seed) = std::env::var("SIM_SEED") {
-            walk(seed.parse().unwrap(), naming, &mut coverage);
+            walk(seed.parse().unwrap(), kind, &mut coverage);
         } else {
             for seed in 1..=24 {
-                walk(seed, naming, &mut coverage);
+                walk(seed, kind, &mut coverage);
             }
             let mut counts = vec![
                 coverage.replacements,
@@ -391,14 +559,41 @@ fn random_edits_combine_lifecycle_changes_cycles_selection_saved_plans_and_relea
                 coverage.retains,
                 coverage.protects,
                 coverage.saved,
+                coverage.edits,
+                coverage.crashes,
             ];
-            counts.extend(match naming {
-                Naming::Region => [coverage.releases, coverage.returns],
-                _ => [coverage.renames, coverage.cycles],
-            });
+            if kind != Walk::Moves {
+                counts.push(coverage.renames);
+            }
+            if kind == Walk::Region {
+                counts.extend([
+                    coverage.removals,
+                    coverage.reintroduced,
+                    coverage.after_rename,
+                    coverage.partial_returns,
+                ]);
+                assert_eq!(coverage.removals, coverage.reintroduced);
+            }
+            if kind != Walk::Engine {
+                counts.extend([
+                    coverage.releases,
+                    coverage.returns,
+                    coverage.moved_back,
+                    coverage.retry_refusals,
+                    coverage.rollback_refusals,
+                ]);
+                assert_eq!(
+                    coverage.returns,
+                    coverage.reintroduced + coverage.moved_back
+                );
+                assert_eq!(coverage.crashes, coverage.retries_without_adoption);
+                assert_eq!(coverage.crashes, coverage.rollbacks_without_adoption);
+            } else {
+                counts.push(coverage.cycles);
+            }
             assert!(counts.into_iter().all(|count| count > 0), "{coverage:?}");
         }
-        println!("Mixed {naming:?} {coverage:?}");
+        println!("Mixed {kind:?} {coverage:?}");
     }
 }
 
@@ -410,6 +605,83 @@ fn data(region: u64) -> Spec {
         uses: Uses::Nothing,
         lifecycle: Lifecycle::default(),
     }]
+}
+
+#[test]
+fn destroy_then_redeploy_checks_both_sources_of_adoption_and_all_removal_policies() {
+    use spelter_core::OnRemoval;
+    let machine = Machine::new(
+        1,
+        Shape {
+            naming: Naming::Region,
+            forecast: Forecast::Exact,
+            faults: false,
+            delete_first: false,
+        },
+    );
+    let mut doc = document(&data(1));
+    doc.resources[0].on_removal = OnRemoval::Retain;
+    let mut engine = machine.engine();
+    block_on(machine.deploy_document(&engine, &doc, &ApproveAll)).unwrap();
+    let original = machine.snapshot();
+    block_on(engine.destroy("sim", "sim", &ApproveAll)).unwrap();
+    let released = machine.snapshot();
+    assert!(released.rows.is_empty());
+    assert_eq!(released.cloud, original.cloud);
+    assert!(released.released.contains("Data-1"));
+
+    for (global, local) in [(true, false), (false, true)] {
+        for policy in [OnRemoval::Delete, OnRemoval::Destroy] {
+            machine.restore(&released, None);
+            doc.resources[0].on_removal = policy;
+            doc.resources[0].adopt = Some(local);
+            engine.options.adopt = global;
+            block_on(machine.deploy_document(&engine, &doc, &ApproveAll)).unwrap();
+            let live = machine.snapshot();
+            assert_eq!(live.rows["Data"].on_removal(), policy);
+            assert_eq!(
+                live.rows["Data"].current().instance(),
+                live.cloud["Data-1"].instance
+            );
+            assert!(live.released.is_empty());
+            block_on(engine.destroy("sim", "sim", &ApproveAll)).unwrap();
+            let world = machine.sim.world();
+            assert!(world.violations.is_empty());
+            assert!(world.durable.cloud.is_empty() && world.durable.rows.is_empty());
+            assert_eq!(world.trace.iter().filter(|&&e| e == "delete").count(), 1);
+        }
+    }
+}
+
+// Two identical clouds, both missing the consumer's row. Only a
+// retained Forget should excuse the dangling reference at deletion.
+#[test]
+fn deletion_counts_lost_consumers_but_not_released_ones() {
+    let machine = Machine::new(
+        1,
+        Shape {
+            naming: Naming::Region,
+            forecast: Forecast::Exact,
+            faults: false,
+            delete_first: false,
+        },
+    );
+    let mut spec = data(1);
+    let mut client = spec[0].clone();
+    client.id = "Client".into();
+    client.uses = Uses::NameOf(0);
+    client.lifecycle.retain = true;
+    spec.push(client);
+    machine.deploy(&spec, &ApproveAll).unwrap();
+    let mut lost = machine.snapshot();
+    lost.rows.remove("Client");
+    assert_eq!(lost.pointing_at("Data-1"), ["Client-1"]);
+    spec.pop();
+    machine.deploy(&spec, &ApproveAll).unwrap();
+    let released = machine.snapshot();
+    assert_eq!(lost.cloud, released.cloud);
+    assert_eq!(lost.rows, released.rows);
+    assert!(released.pointing_at("Data-1").is_empty());
 }
 
 #[test]
@@ -435,10 +707,9 @@ fn returning_to_a_released_address_should_require_adoption() {
     assert!(machine.sim.world().dead);
     assert!(crash.rows["Data"].retired().is_empty());
     assert_eq!(crash.cloud, base.cloud);
-    machine.revive();
-    let retry = machine.deploy(&original, &ApproveAll);
-    assert_eq!(machine.snapshot().cloud, base.cloud);
-    assert!(retry.is_err());
+    machine.restore(&crash, None);
+    let retry = machine.deploy(&original, &ApproveAll).err().unwrap();
+    adoption_refused(&machine, &crash, retry, "delete-first rollback");
 }
 
 // Branch from each crash on a seeded walk. Don't restore the clean state
@@ -480,8 +751,28 @@ fn edit_the_replacement_and_its_policies_before_retrying_a_physical_name() {
                     coverage.crashes += 1;
                     let crash = machine.snapshot();
                     let row = &crash.rows["Data"];
-                    // Returning to a released regional name has its own
-                    // regression above. Roll back while it is still named.
+                    // Also retry a rollback that would take back the
+                    // released predecessor. Keep the random policy edits
+                    // below on their original sequence of named targets.
+                    let original = address(&before[0]);
+                    if crash.released.contains(&original) {
+                        machine.restore(&crash, None);
+                        let refused = machine.deploy(&before, &ApproveAll).err().unwrap();
+                        adoption_refused(&machine, &crash, refused, "released predecessor");
+                        let mut engine = machine.engine();
+                        engine.options.adopt = true;
+                        block_on(machine.deploy_document(&engine, &document(&before), &ApproveAll))
+                            .unwrap();
+                        let world = machine.sim.world();
+                        assert!(world.violations.is_empty());
+                        assert!(world.touched.contains(&original));
+                        assert!(!world.durable.released.contains(&original));
+                        assert_eq!(
+                            world.durable.cloud[&original].instance,
+                            world.durable.rows["Data"].current().instance()
+                        );
+                        coverage.returns += 1;
+                    }
                     let mut targets = vec![after[0].region, after[0].region + 1 + rng.next() % 5];
                     if naming == Naming::Fixed
                         || row
@@ -557,5 +848,5 @@ fn edit_the_replacement_and_its_policies_before_retrying_a_physical_name() {
         }
     }
     println!("Physical names {coverage:?}, {refused} refusals before writes");
-    assert!(refused > 0 && coverage.crashes > 400);
+    assert!(refused > 0 && coverage.crashes > 400 && coverage.returns > 0);
 }

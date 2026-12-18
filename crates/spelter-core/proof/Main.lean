@@ -4,9 +4,9 @@ open Lean Spelter
 
 def answer (line : String) : Except String Json := do
   let j ← Json.parse line
-  if let .ok trace := j.getObjVal? "trace" then
-    let (w, es) ← fromJson? (α := World × List Event) trace
-    return toJson (checkTrace w es)
+  if let .ok traces := j.getObjVal? "traces" then
+    let runs ← fromJson? (α := List (World × List Event)) traces
+    return toJson (!runs.isEmpty && runs.all fun (w, es) => checkTrace w es)
   let (r, t) ← fromJson? (α := Option Row × Transition) j
   return toJson (step r t)
 

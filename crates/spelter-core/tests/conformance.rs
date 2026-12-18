@@ -252,7 +252,20 @@ fn agrees_with_lean() {
     println!("{} distinct recorded triples", recorded.len());
     let events = read("events");
     replay(&exe, &events);
-    println!("{} per-resource traces", events.len());
+    let mut traces = 0;
+    let mut empty = 0;
+    let mut probes = 0;
+    for line in &events {
+        let run: Value = serde_json::from_str(line.split_once('\t').unwrap().0).unwrap();
+        let streams = run["traces"].as_array().unwrap();
+        traces += streams.len();
+        probes += usize::from(run["probe"].as_bool().unwrap());
+        empty += usize::from(streams.iter().all(|s| s[1].as_array().unwrap().is_empty()));
+    }
+    println!(
+        "{} deployments and repairs, {probes} lock probes, {empty} runs without lifecycle writes, {traces} per-resource traces",
+        events.len() - probes
+    );
     let n = enumerate();
     let rows = read("enumerated");
     assert_eq!(n, rows.len());

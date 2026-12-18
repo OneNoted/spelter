@@ -245,7 +245,7 @@ impl Edit {
                 engine.deploy(&doc, &ApproveAll).await?;
             }
             _ => {
-                engine.deploy(&self.after, &ApproveAll).await?;
+                m.deploy_document(&engine, &self.after, &ApproveAll).await?;
             }
         }
         Ok(())
@@ -374,10 +374,10 @@ impl Edit {
             Operation::Select => {
                 block_on(self.run(m, saved))?;
                 self.check_selection(m, base)?;
-                block_on(m.engine().deploy(doc, &ApproveAll))?;
+                block_on(m.deploy_document(&m.engine(), doc, &ApproveAll))?;
             }
             _ => {
-                block_on(m.engine().deploy(doc, &ApproveAll))?;
+                block_on(m.deploy_document(&m.engine(), doc, &ApproveAll))?;
             }
         }
         self.check(m, base, doc)
@@ -436,7 +436,7 @@ impl Edit {
         next.outputs.insert("owner".into(), Tree::from("successor"));
         let mut engine = m.engine();
         engine.options.force = self.op == Operation::Repair;
-        engine.deploy(&next, &ApproveAll).await?;
+        m.deploy_document(&engine, &next, &ApproveAll).await?;
         let completed = m.snapshot();
         if !completed.rows.contains_key("Successor")
             || completed
@@ -449,7 +449,7 @@ impl Edit {
             return Err(Error::msg("successor did not commit its edit"));
         }
         // Keep the stage occupied to detect a stale drop freeing it.
-        let _held = m.sim.lock("sim", "sim").await?;
+        let _held = m.sim.lock_probe().lock("sim", "sim").await?;
         let owner = m.sim.world().owner.clone();
         resume
             .send(())

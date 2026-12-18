@@ -1,5 +1,6 @@
 //! Project actual writes at the state and provider boundaries. One file line
-//! per affected resource per lock. Intern names within a deploy. No hashing.
+//! per lock, including refusals and crashes before the first write.
+//! Intern names within a deploy. No hashing.
 use super::*;
 use std::io::Write;
 use std::sync::OnceLock;
@@ -10,7 +11,29 @@ struct Stream {
     events: Vec<Value>,
 }
 
+#[derive(Default)]
+pub(super) struct Permission {
+    global: bool,
+    overrides: BTreeMap<String, bool>,
+}
+
+impl Permission {
+    pub(super) fn new(global: bool, doc: &Document) -> Self {
+        Self {
+            global,
+            overrides: doc
+                .resources
+                .iter()
+                .filter_map(|r| Some((r.id.clone(), r.adopt?)))
+                .collect(),
+        }
+    }
+}
+
 pub(super) struct Capture {
+    probe: bool,
+    initial: Durable,
+    permission: Permission,
     naming: Naming,
     ids: BTreeMap<String, usize>,
     streams: BTreeMap<String, Stream>,
@@ -18,12 +41,20 @@ pub(super) struct Capture {
 
 static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
 
-pub(super) fn begin(naming: Naming) -> Option<Capture> {
+pub(super) fn begin(
+    naming: Naming,
+    initial: &Durable,
+    permission: Permission,
+    probe: bool,
+) -> Option<Capture> {
     FILE.get_or_init(|| {
         std::env::var_os("SPELTER_EVENTS").map(|p| Mutex::new(std::fs::File::create(p).unwrap()))
     })
     .as_ref()?;
     Some(Capture {
+        probe,
+        initial: initial.clone(),
+        permission,
         naming,
         ids: BTreeMap::new(),
         streams: BTreeMap::new(),
@@ -33,12 +64,24 @@ pub(super) fn begin(naming: Naming) -> Option<Capture> {
 impl Drop for Capture {
     fn drop(&mut self) {
         let file = FILE.get().unwrap().as_ref().unwrap();
-        for t in self.streams.values() {
-            if !t.events.is_empty() {
-                let line = format!("{}\ttrue\n", json!({"trace":[t.start,t.events]}));
-                file.lock().unwrap().write_all(line.as_bytes()).unwrap();
+        // A refusal or a crash before any row or provider write still
+        // checks the actual starting state with an empty event list.
+        if self.streams.is_empty() {
+            let initial = std::mem::take(&mut self.initial);
+            for row in initial.rows.values() {
+                self.start(&initial, row.id());
+            }
+            if self.streams.is_empty() {
+                self.start(&initial, "");
             }
         }
+        let traces: Vec<_> = self
+            .streams
+            .values()
+            .map(|t| json!([t.start, t.events]))
+            .collect();
+        let line = format!("{}\ttrue\n", json!({"traces":traces,"probe":self.probe}));
+        file.lock().unwrap().write_all(line.as_bytes()).unwrap();
     }
 }
 
@@ -80,7 +123,7 @@ impl Capture {
             .iter()
             .map(|o| {
                 json!({
-                    "name":target(o.instance(),o.naming_id(),o.props()),"first":o.delete_first()
+                    "name":target(o.instance(),o.naming_id(),o.props()),"first":o.delete_first(),"confirmed":o.attrs().is_some()
                 })
             })
             .collect::<Vec<_>>();
@@ -89,7 +132,7 @@ impl Capture {
             Status::Pending(s) => json!(s),
         };
         json!({"id":self.intern(r.id()),"revision":self.intern(&c.inputs().write().to_string()),
-               "current":current,"status":status,"old":old,"retain":r.retain(),"protect":r.protect()})
+               "current":current,"status":status,"old":old,"removal":r.on_removal(),"confirmed":c.attrs().is_some(),"protect":r.protect()})
     }
 
     fn start(&mut self, d: &Durable, id: &str) {
@@ -100,13 +143,7 @@ impl Capture {
         let row = r.map(|r| self.row(r));
         let mut cloud = vec![];
         for (addr, obj) in &d.cloud {
-            let named = r.is_some_and(|r| {
-                r.current().instance() == obj.instance
-                    || r.retired().iter().any(|o| o.instance() == obj.instance)
-            });
-            if !named && obj.owner != id && !obj.owner.is_empty() {
-                continue;
-            }
+            let named = r.is_some_and(|r| names(r, &obj.instance));
             let key = if self.naming == Naming::Cloud {
                 &obj.instance
             } else {
@@ -114,10 +151,15 @@ impl Capture {
             };
             let kind = if obj.owner.is_empty() {
                 "foreign"
+            } else if d.released.contains(addr) {
+                "released"
             } else if named {
                 "managed"
+            } else if d.rows.values().any(|other| names(other, &obj.instance)) {
+                "held"
             } else {
-                "released"
+                // A lost tag is an orphan. Let ready reject it.
+                "managed"
             };
             cloud.push(json!({"name":{"address":self.intern(key),"owner":self.intern(&obj.instance)},"kind":kind}));
         }
@@ -134,11 +176,14 @@ impl Capture {
     pub(super) fn call(&mut self, d: &Durable, i: Identity<'_>, region: u64, op: &str) {
         self.start(d, i.id);
         let name = self.target(i, region);
-        self.streams
-            .get_mut(i.id)
-            .unwrap()
-            .events
-            .push(json!({(op):{"name":name}}));
+        let event = match op {
+            "apply" => json!({"apply":{"name":name, "permission":{
+                "global":self.permission.global, "resource": self.permission.overrides.get(i.id)
+            }}}),
+            "delete" => json!({"delete":{"name":name}}),
+            _ => unreachable!(),
+        };
+        self.streams.get_mut(i.id).unwrap().events.push(event);
     }
 
     pub(super) fn save(&mut self, d: &Durable, id: &str, next: Option<&Row>) {
@@ -151,7 +196,7 @@ impl Capture {
         self.start(d, id);
         let row = next.map(|r| self.row(r));
         let prior = d.rows.get(id);
-        let release = prior.filter(|r| r.retain()).and_then(|r| {
+        let removed = prior.and_then(|r| {
             let old = self.row(r);
             let Some(n) = next else {
                 return Some(old["current"].clone());
@@ -166,11 +211,21 @@ impl Capture {
                 })
                 .map(|i| old["old"][i]["name"].clone())
         });
-        let event = match release {
-            Some(x) => json!({"release":{"name":x,"row":row}}),
-            None => json!({"save":{"row":row}}),
-        };
         let mut stream = self.streams.remove(id).unwrap();
+        let event = match removed {
+            Some(x) if prior.unwrap().retain() => json!({"release":{"name":x,"row":row}}),
+            // A nonretaining Drop or Forget without a delete receipt must
+            // prove that it abandoned an unconfirmed, occupied attempt.
+            Some(x)
+                if !stream
+                    .events
+                    .last()
+                    .is_some_and(|e| e["delete"]["name"] == x) =>
+            {
+                json!({"abandon":{"name":x,"row":row}})
+            }
+            _ => json!({"save":{"row":row}}),
+        };
         stream.events.push(event);
         self.streams.insert(next.map_or(id, Row::id).into(), stream);
     }

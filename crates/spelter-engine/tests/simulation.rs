@@ -103,6 +103,9 @@ struct Object {
 #[derive(Clone, Default, PartialEq)]
 struct Durable {
     cloud: BTreeMap<String, Object>,
+    /// Addresses of objects actually left behind by a retained Drop or
+    /// Forget. A missing row alone is never evidence of a release.
+    released: BTreeSet<String>,
     rows: BTreeMap<String, Row>,
     outputs: Option<Sealed>,
     action: Option<Value>,
@@ -112,6 +115,50 @@ struct Durable {
     calls: u64,
 }
 
+fn names(row: &Row, instance: &str) -> bool {
+    row.current().instance() == instance || row.retired().iter().any(|o| o.instance() == instance)
+}
+
+impl Durable {
+    // Count even a lost object. Only an intentional release ends
+    // our responsibility for what its label points to.
+    fn pointing_at(&self, key: &str) -> Vec<String> {
+        self.cloud
+            .iter()
+            .filter(|(other, object)| {
+                other.as_str() != key && object.label == key && !self.released.contains(*other)
+            })
+            .map(|(other, _)| other.clone())
+            .collect()
+    }
+
+    // A rollback can promote a retired generation. Only a tag that leaves
+    // both positions through a retained cleanup releases an actual object.
+    fn checkpoint(&mut self, id: &str, next: Option<&Row>) {
+        let Some(row) = self.rows.get(id).filter(|row| row.retain()) else {
+            return;
+        };
+        let leaving = match next {
+            None if row.retired().is_empty() => row.current().instance(),
+            Some(n)
+                if n.current().instance() == row.current().instance()
+                    && n.retired().len() + 1 == row.retired().len() =>
+            {
+                let Some(old) = row.retired().iter().find(|o| !names(n, o.instance())) else {
+                    return;
+                };
+                old.instance()
+            }
+            _ => return,
+        };
+        for (address, obj) in &self.cloud {
+            if obj.instance == leaving {
+                self.released.insert(address.clone());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct World {
     owner: Option<String>,
@@ -119,11 +166,12 @@ struct World {
     takeover: Option<Durable>,
     resume: Option<futures::future::Shared<futures::channel::oneshot::Receiver<()>>>,
     refused: bool,
+    locks: usize,
+    captured: usize,
     capture: Option<protocol::Capture>,
-    /// Leave the next deploys out of the capture the proof replays. The
-    /// formal model refuses any target that holds a released object, even
-    /// with adoption, which the engine allows; see `takes_back`.
-    uncaptured: bool,
+    permission: protocol::Permission,
+    /// Provider effects at an address the stack had released.
+    touched: BTreeSet<String>,
     trace: Vec<&'static str>,
     durable: Durable,
     /// Durable effects performed so far in this run.
@@ -172,6 +220,7 @@ impl World {
 
 #[derive(Clone)]
 struct Sim {
+    lock_probe: bool,
     private: bool,
     version: u32,
     world: Arc<Mutex<World>>,
@@ -186,6 +235,14 @@ enum Fault {
 }
 
 impl Sim {
+    // Direct lock tests share capture with deploys. Count them separately.
+    fn lock_probe(&self) -> Self {
+        Self {
+            lock_probe: true,
+            ..self.clone()
+        }
+    }
+
     fn world(&self) -> std::sync::MutexGuard<'_, World> {
         self.world.lock().unwrap()
     }
@@ -263,7 +320,7 @@ fn number<L>(tree: Option<&Tree<L>>) -> Option<u64> {
 }
 
 fn regional_name(identity: &Identity<'_>, region: u64) -> String {
-    format!("{}-{region}", identity.id)
+    format!("{}-{region}", identity.naming_id.unwrap_or(identity.id))
 }
 
 impl Provider for Sim {
@@ -429,6 +486,14 @@ impl Provider for Sim {
             }
             let key = match self.find(&world, &request.identity, desired.region) {
                 Some(key) => {
+                    if world.durable.released.remove(&key) {
+                        world.touched.insert(key.clone());
+                        if !request.adopting {
+                            world
+                                .violations
+                                .push(format!("took {key} without adoption"));
+                        }
+                    }
                     if world.durable.cloud[&key].owner.is_empty() && !request.adopting {
                         return Err(Error::conflict("foreign object without adoption"));
                     }
@@ -496,26 +561,13 @@ impl Provider for Sim {
             ) else {
                 return Err(Error::not_found("there is no such object"));
             };
-            // Only what the stack still holds counts: an object it let go
-            // is no longer its to keep working.
-            let held: BTreeSet<&str> = world
-                .durable
-                .rows
-                .values()
-                .flat_map(|row| {
-                    std::iter::once(row.current().instance())
-                        .chain(row.retired().iter().map(|old| old.instance()))
-                })
-                .collect();
-            let pointing: Vec<String> = world
-                .durable
-                .cloud
-                .iter()
-                .filter(|(other, object)| {
-                    **other != key && object.label == key && held.contains(object.instance.as_str())
-                })
-                .map(|(other, _)| other.clone())
-                .collect();
+            if world.durable.released.remove(&key) {
+                world.touched.insert(key.clone());
+                world
+                    .violations
+                    .push(format!("deleted released object {key}"));
+            }
+            let pointing = world.durable.pointing_at(&key);
             if !pointing.is_empty() {
                 world.violations.push(format!(
                     "{key} was deleted while {pointing:?} still pointed at it"
@@ -588,11 +640,15 @@ impl StateStore for Sim {
             }
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let token = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
-            world.capture = if world.uncaptured {
-                None
-            } else {
-                protocol::begin(self.shape.naming)
-            };
+            let permission = std::mem::take(&mut world.permission);
+            world.capture = protocol::begin(
+                self.shape.naming,
+                &world.durable,
+                permission,
+                self.lock_probe,
+            );
+            world.locks += 1;
+            world.captured += usize::from(world.capture.is_some());
             world.owner = Some(token.clone());
             Ok(Box::new(StageLock {
                 sim: self.clone(),
@@ -671,6 +727,7 @@ impl spelter_core::StateWriter for StageLock {
             if let Some(c) = capture {
                 c.save(durable, row.id(), Some(row));
             }
+            durable.checkpoint(row.id(), Some(row));
             world.durable.rows.insert(row.id().to_owned(), row.clone());
             Ok(())
         })
@@ -685,6 +742,7 @@ impl spelter_core::StateWriter for StageLock {
             if let Some(c) = capture {
                 c.save(durable, id, None);
             }
+            durable.checkpoint(id, None);
             world.durable.rows.remove(id);
             Ok(())
         })
@@ -922,6 +980,7 @@ struct Machine {
 impl Machine {
     fn new(seed: u64, shape: Shape) -> Machine {
         let sim = Sim {
+            lock_probe: false,
             private: false,
             version: 0,
             world: Arc::new(Mutex::new(World::default())),
@@ -962,12 +1021,24 @@ impl Machine {
         }
     }
 
+    // Carry the caller's permission independently of Apply::adopting.
+    // The default for a lock is no permission.
+    async fn deploy_document(
+        &self,
+        engine: &Engine<'_>,
+        doc: &Document,
+        approver: &dyn Approver,
+    ) -> Result<Deployment> {
+        self.sim.world().permission = protocol::Permission::new(engine.options.adopt, doc);
+        engine.deploy(doc, approver).await
+    }
+
     fn plan(&self, spec: &Spec) -> Result<Plan> {
         block_on(self.engine().plan(&document(spec)))
     }
 
     fn deploy(&self, spec: &Spec, approver: &dyn Approver) -> Result<Deployment> {
-        block_on(self.engine().deploy(&document(spec), approver))
+        block_on(self.deploy_document(&self.engine(), &document(spec), approver))
     }
 
     /// Deploy as a person would after a failure: again, until it works. A
@@ -998,6 +1069,7 @@ impl Machine {
         world.resume = None;
         world.refused = false;
         world.trace.clear();
+        world.touched.clear();
         world.effects = 0;
         world.crash_after = crash_after;
         world.dead = false;
@@ -1029,23 +1101,18 @@ impl Machine {
             return Err(world.violations.join("; "));
         }
         let cloud = &world.durable.cloud;
-        let current = |thing: &ThingSpec| {
-            world
-                .durable
-                .rows
-                .get(&thing.id)
-                .map(|row| row.current().instance().to_owned())
-        };
+        if !world.durable.released.is_subset(released) {
+            return Err(format!(
+                "unexpected release: {:?}",
+                world.durable.released.difference(released)
+            ));
+        }
+        let released = &world.durable.released;
         let mut names: Vec<Option<String>> = Vec::new();
         for thing in spec {
-            let current = current(thing);
             let owned: Vec<&String> = cloud
                 .iter()
-                .filter(|(name, object)| {
-                    object.owner == thing.id
-                        && (!released.contains(*name)
-                            || current.as_deref() == Some(object.instance.as_str()))
-                })
+                .filter(|(name, object)| object.owner == thing.id && !released.contains(*name))
                 .map(|(name, _)| name)
                 .collect();
             let [name] = owned.as_slice() else {
@@ -1660,7 +1727,7 @@ fn simulated_writes_fail_after_takeover() {
             delete_first: false,
         },
     );
-    block_on(fencing::check(&m.sim, "sim", "sim", async {
+    block_on(fencing::check(&m.sim.lock_probe(), "sim", "sim", async {
         m.sim.world().owner = None;
     }));
 }
