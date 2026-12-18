@@ -503,6 +503,9 @@ def check(root):
         restricted_host(env, root, target / "debug/examples")
         test = ["cargo", "test", "--locked", "-p", "spelter-kubernetes", "--test"]
         run(env, *test, "cluster", "--", "--ignored")
+        # Alone: while its API service is down, every plan on the cluster
+        # that deletes a namespaced object could not look into it.
+        run(env, *test, "unavailable", "--", "--ignored")
         with registry(env, root) as publishing:
             run(publishing, *test, "registry", "--", "--ignored")
         with tempfile.TemporaryDirectory(prefix="starter-", dir=root) as work:

@@ -268,7 +268,7 @@ async fn a_claim_an_object_owns_goes_with_it_only_with_the_programs_word() -> Re
     assert!(app(None).deploy(&options).await.is_err());
     for words in [
         format!("{group}/Widget/{ns}/database"),
-        format!("{address}, which this stack does not declare"),
+        format!("{address} (the data in its volume), which this stack does not declare"),
         "Declare database again with .destroy()".to_owned(),
     ] {
         assert!(error.contains(&words), "{words}: {error}");
@@ -474,22 +474,20 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
     Ok(())
 }
 
-/// Findings 8 and 1, a namespace. Everything someone made in it goes with
-/// it: a Secret made by hand, a StatefulSet and its claim, and a custom
-/// resource, none of which the stack declares. Without the program's word
-/// on the namespace the stage's destroy is refused, naming each, and a plan
-/// that turns its retention off says so instead of what would go. With the
-/// word, a plan says what its removal will take, and the destroy names each
-/// and takes them. What Kubernetes makes by itself, and the pods the
-/// StatefulSet owns, are not named.
+/// What someone made in a namespace goes with it, named, and what holds
+/// data goes only with the program's word on the namespace: a Secret, a
+/// StatefulSet and a custom resource made by hand are named and go; the
+/// StatefulSet's claim holds data, so without the word the destroy is
+/// refused, saying so, and a plan that turns retention off says so first.
+/// What Kubernetes makes by itself is not named.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
-async fn what_someone_made_in_a_namespace_goes_with_it_only_with_the_programs_word() -> Result<()> {
+async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> Result<()> {
     let ns = format!("undeclared-{}", std::process::id());
     let group = format!("{ns}.spelter.test");
     let state = MemoryState::new();
     let options = Options::stage("test");
-    let app = |removal: RemovalPolicy| {
+    let app = |removal: Option<RemovalPolicy>| {
         let name = ns.clone();
         Stack::new("undeclared")
             .provide(Kubernetes::context(context()))
@@ -499,30 +497,17 @@ async fn what_someone_made_in_a_namespace_goes_with_it_only_with_the_programs_wo
                 async move {
                     let ns = Namespace::dedicated(&cx, name)?;
                     let ns = match removal {
-                        RemovalPolicy::Destroy => ns.destroy(),
-                        RemovalPolicy::Retain => ns.retain(),
-                        RemovalPolicy::Protect => ns.protect(),
+                        Some(RemovalPolicy::Destroy) => ns.destroy(),
+                        Some(RemovalPolicy::Retain) => ns.retain(),
+                        Some(RemovalPolicy::Protect) => ns.protect(),
+                        None => ns,
                     };
                     ns.config_map("page", [("greeting", "hello")])?;
                     Ok(())
                 }
             })
     };
-    let plain = |state: &MemoryState| {
-        let name = ns.clone();
-        Stack::new("undeclared")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
-                    ns.config_map("page", [("greeting", "hello")])?;
-                    Ok(())
-                }
-            })
-    };
-    app(RemovalPolicy::Retain).deploy(&options).await?;
+    app(Some(RemovalPolicy::Retain)).deploy(&options).await?;
     create(&definition(&group));
     wait_for("the definition", || {
         kubectl(&[
@@ -547,12 +532,12 @@ async fn what_someone_made_in_a_namespace_goes_with_it_only_with_the_programs_wo
     set["metadata"]["namespace"] = json!(ns);
     create(&set);
     wait_for("the StatefulSet's claim", || present(&ns, "pvc/files-db-0"));
-    let undeclared = [
+    let named = [
         format!("core/Secret/{ns}/token"),
         format!("apps/StatefulSet/{ns}/db"),
-        format!("core/PersistentVolumeClaim/{ns}/files-db-0"),
         format!("{group}/Widget/{ns}/theirs"),
     ];
+    let data = format!("core/PersistentVolumeClaim/{ns}/files-db-0");
     let unnamed = [
         "kube-root-ca.crt".to_owned(),
         format!("core/ServiceAccount/{ns}/default"),
@@ -563,21 +548,18 @@ async fn what_someone_made_in_a_namespace_goes_with_it_only_with_the_programs_wo
     ];
 
     // Retention off, no word: the plan only informs, and says the removal
-    // will be refused.
-    let shown = plain(&state).plan(&options).await?.render(false);
-    for address in &undeclared {
-        assert!(
-            shown.contains(&format!(
-                "removing it then is refused: it would also delete {address}, which this stack does not declare"
-            )),
-            "{address}: {shown}"
-        );
-    }
+    // will be refused for the claim's data alone.
+    let shown = app(None).plan(&options).await?.render(false);
+    assert!(
+        shown.contains(&format!(
+            "removing it then is refused without the program's word: it would also delete {data}, not declared by this stack, and the data in its volume"
+        )),
+        "{shown}"
+    );
     assert!(!shown.contains("removing it then also deletes"), "{shown}");
-    plain(&state).deploy(&options).await?;
-    let started = std::time::Instant::now();
+    app(None).deploy(&options).await?;
     let error = refused_and_nothing_goes(
-        &plain(&state),
+        &app(None),
         &ns,
         &[
             "secret/token",
@@ -587,28 +569,18 @@ async fn what_someone_made_in_a_namespace_goes_with_it_only_with_the_programs_wo
         ],
     )
     .await;
-    println!(
-        "a namespace's contents, read twice over: {:?}; kinds the deployer may list in a namespace: {}",
-        started.elapsed(),
-        kubectl(&[
-            "api-resources",
-            "--namespaced=true",
-            "--verbs=list",
-            "-o",
-            "name"
-        ])
-        .lines()
-        .count()
+    assert!(
+        error.starts_with(&format!(
+            "Namespace: this plan deletes core/Namespace/-/{ns}, which takes with it {data} (the data in its volume)"
+        )),
+        "{error}"
     );
-    for address in &undeclared {
-        assert!(error.contains(address.as_str()), "{address}: {error}");
-    }
-    for words in &unnamed {
-        assert!(!error.contains(words.as_str()), "{words}: {error}");
+    for address in &named {
+        assert!(!error.contains(address.as_str()), "{address}: {error}");
     }
 
-    // The word on the namespace: what its removal will take.
-    let shown = app(RemovalPolicy::Destroy)
+    // The word on the namespace: what its removal will take, each named.
+    let shown = app(Some(RemovalPolicy::Destroy))
         .plan(&options)
         .await?
         .render(false);
@@ -616,7 +588,7 @@ async fn what_someone_made_in_a_namespace_goes_with_it_only_with_the_programs_wo
         shown.contains("deleted on removal, with whatever it holds"),
         "{shown}"
     );
-    for address in &undeclared {
+    for address in named.iter().chain([&data]) {
         assert!(
             shown.contains(&format!(
                 "removing it then also deletes {address}, not declared by this stack"
@@ -624,10 +596,12 @@ async fn what_someone_made_in_a_namespace_goes_with_it_only_with_the_programs_wo
             "{address}: {shown}"
         );
     }
-    app(RemovalPolicy::Destroy).deploy(&options).await?;
-    let plan = app(RemovalPolicy::Destroy).plan_destroy(&options).await?;
+    app(Some(RemovalPolicy::Destroy)).deploy(&options).await?;
+    let plan = app(Some(RemovalPolicy::Destroy))
+        .plan_destroy(&options)
+        .await?;
     let shown = plan.render(false);
-    for address in &undeclared {
+    for address in named.iter().chain([&data]) {
         assert!(
             shown.contains(&format!(
                 "this also deletes {address}, not declared by this stack"
@@ -638,7 +612,7 @@ async fn what_someone_made_in_a_namespace_goes_with_it_only_with_the_programs_wo
     for words in &unnamed {
         assert!(!shown.contains(words.as_str()), "{words}: {shown}");
     }
-    app(RemovalPolicy::Destroy).destroy(&options).await?;
+    app(Some(RemovalPolicy::Destroy)).destroy(&options).await?;
     wait_for("the namespace to go", || {
         kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty()
     });
@@ -849,11 +823,19 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         .deploy(&options)
         .await?;
     create(&widget("theirs", &ns, &group));
-    let unseen = format!(
-        "the Widget objects (widgets.{group}) in namespace {ns}, which this identity may not list"
+    // Another test's definition, made since the role was, is out of reach
+    // too: only this one is looked for.
+    let widgets = format!(
+        "the Widget objects (widgets.{group}) in namespace {ns} (this identity may not list them)"
     );
+    let unseen = format!("what could not be looked into: {widgets}");
     let error = refused_and_nothing_goes(&restricted(false), &ns, &["cm/page"]).await;
-    assert!(error.contains(&unseen), "{error}");
+    assert!(
+        error.starts_with(&format!(
+            "Namespace: this plan deletes core/Namespace/-/{ns}, which takes with it what could not be looked into: "
+        )) && error.contains(&widgets),
+        "{error}"
+    );
     assert!(present(&ns, &format!("widgets.{group}/theirs")));
 
     app(Kubernetes::context(context()), true)
@@ -862,9 +844,7 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
     let plan = restricted(true).plan_destroy(&options).await?;
     let shown = plan.render(false);
     assert!(
-        shown.contains(&format!(
-            "this also deletes whatever is in what could not be read: {unseen}"
-        )),
+        shown.contains(&format!("this also deletes {unseen}")),
         "{shown}"
     );
     restricted(true).destroy(&options).await?;

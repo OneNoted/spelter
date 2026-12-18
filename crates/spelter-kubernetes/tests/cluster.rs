@@ -8,6 +8,8 @@ use spelter_kubernetes::{Kubernetes, Namespace};
 
 #[path = "cluster/cascade.rs"]
 mod cascade;
+#[path = "cluster/tiers.rs"]
+mod tiers;
 
 fn context() -> String {
     let context = std::env::var("SPELTER_TEST_CLUSTER").expect("scripts/check kubernetes");
@@ -1435,32 +1437,50 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
     Ok(())
 }
 
-/// A namespace the program lets go takes its claims, and the plan says
-/// each goes rather than call one retained.
+/// A namespace's word is its own: a claim in a namespace that may go with
+/// whatever it holds is still kept on removal, so destroying the stage is
+/// refused until the claim says `.destroy()` too. Then both go, and the
+/// plan says the data goes with the claim.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> Result<()> {
+    use spelter::RemovalPolicy;
     let ns = format!("letgo-{}", std::process::id());
-    let name = ns.clone();
     let options = Options::stage("test");
-    let app = Stack::new("letgo")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                namespace.apply(
-                    "data",
-                    json!({"apiVersion":"v1","kind":"PersistentVolumeClaim",
-                    "metadata":{"name":"data"},"spec":{"accessModes":["ReadWriteOnce"],
-                        "resources":{"requests":{"storage":"1Mi"}}}}),
-                )?;
-                Ok(())
-            }
-        });
-    app.deploy(&options).await?;
-    let plan = app.plan_destroy(&options).await?;
+    let state = MemoryState::new();
+    let app = |claim_word: bool| {
+        let name = ns.clone();
+        Stack::new("letgo")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let namespace = Namespace::dedicated(&cx, name)?.destroy();
+                    let data = claim("data");
+                    if claim_word {
+                        namespace.apply_with("data", data, RemovalPolicy::Destroy)?;
+                    } else {
+                        namespace.apply("data", data)?;
+                    }
+                    Ok(())
+                }
+            })
+    };
+    app(false).deploy(&options).await?;
+    let error = app(false)
+        .plan_destroy(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "which takes core/PersistentVolumeClaim/{ns}/data with it, and the plan keeps that object as data"
+        )),
+        "{error}"
+    );
+    app(true).deploy(&options).await?;
+    let plan = app(true).plan_destroy(&options).await?;
     for id in ["Namespace", "data"] {
         let change = plan.change(id).unwrap();
         assert_eq!(change.action, Action::Delete, "{}", plan.render(false));
@@ -1470,7 +1490,7 @@ async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> R
         shown.contains("this also deletes the data in its volume"),
         "{shown}"
     );
-    app.destroy(&options).await?;
+    app(true).destroy(&options).await?;
     assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
     Ok(())
 }
