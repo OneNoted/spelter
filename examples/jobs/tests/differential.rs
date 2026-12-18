@@ -192,6 +192,8 @@ fn s3_cases() -> Vec<Case> {
         both(put("a%2Bb", "percent")),
         both(put("", "x")),
         both(Put("k".repeat(1024), "longest")),
+        // One byte too long.
+        both(Put("j".repeat(1025), "x")),
         both(Put(long.clone(), "x")),
         both(Put("é".repeat(513), "1,026 bytes")),
         // Reads.
@@ -210,6 +212,7 @@ fn s3_cases() -> Vec<Case> {
         both(Range("note", "bytes=3-100")),
         both(Range("note", "bytes=-100")),
         both(Range("note", "bytes= 1-2 ")),
+        both(Range("note", " bytes=1-2")),
         both(Range("note", "bytes=100-")),
         both(Range("note", "bytes=-0")),
         both(Range("note", "bytes=5-2")),
