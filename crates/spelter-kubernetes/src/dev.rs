@@ -30,16 +30,68 @@ struct Cluster {
     context: String,
     provider: Kubernetes,
     state: MemoryState,
+    reusable: bool,
     started: bool,
+    deployed: bool,
+}
+
+fn reusable_cluster_name() -> Result<Option<String>> {
+    let Ok(raw) = env::var("SPELTER_DEV_CLUSTER") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "0" | "false" | "FALSE") {
+        return Ok(None);
+    }
+    let name = if matches!(trimmed, "1" | "true" | "TRUE") {
+        "spelter-dev".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    if !crate::manifest::dns_label(&name) {
+        bail!(
+            "SPELTER_DEV_CLUSTER must be a lowercase DNS label (1-63 letters, digits or hyphens), got {name:?}"
+        );
+    }
+    Ok(Some(name))
+}
+
+fn declared_namespaces(doc: &Document) -> Vec<String> {
+    let mut namespaces = Vec::new();
+    for resource in &doc.resources {
+        if resource.kind != "Kubernetes.Object" {
+            continue;
+        }
+        let Some(object) = resource
+            .inputs
+            .props
+            .get("manifest")
+            .and_then(|tree| tree.as_plain())
+        else {
+            continue;
+        };
+        if object["kind"] == "Namespace"
+            && let Some(name) = object["metadata"]["name"].as_str()
+        {
+            namespaces.push(name.to_owned());
+        }
+    }
+    namespaces
 }
 
 impl Cluster {
     fn new(kind: Kind) -> Result<Self> {
         let home = tempfile::tempdir()?;
         let config = home.path().join("kubeconfig");
-        let mut bytes = [0; 12];
-        getrandom::fill(&mut bytes).map_err(|_| Error::msg("cannot generate a cluster ID"))?;
-        let name = format!("spelter-dev-{}", &crate::sha(&bytes)[..14]);
+        let (name, reusable) = match reusable_cluster_name()? {
+            Some(name) => (name, true),
+            None => {
+                let mut bytes = [0; 12];
+                getrandom::fill(&mut bytes)
+                    .map_err(|_| Error::msg("cannot generate a cluster ID"))?;
+                (format!("spelter-dev-{}", &crate::sha(&bytes)[..14]), false)
+            }
+        };
         let context = format!("kind-{name}");
         let mut provider = Kubernetes::from_kubeconfig(&config, &context);
         provider.dev_kind = Some(kind);
@@ -50,7 +102,9 @@ impl Cluster {
             context,
             provider,
             state: MemoryState::new(),
+            reusable,
             started: false,
+            deployed: false,
         })
     }
 
@@ -62,34 +116,132 @@ impl Cluster {
         cmd
     }
 
-    async fn start(&mut self) -> Result<()> {
-        let kind = self.provider.kind()?;
-        let mut create = kind.create();
-        create
-            .env("KUBECONFIG", &self.config)
-            .args([
-                "create",
-                "cluster",
-                "--name",
-                &self.name,
-                "--wait",
-                "120s",
-                "--kubeconfig",
-            ])
-            .arg(&self.config)
-            .stdout(Stdio::null())
-            .kill_on_drop(true);
-        if let Some(image) = env::var_os("SPELTER_KIND_IMAGE") {
-            create.arg("--image").arg(image);
-        }
-        self.started = true;
-        if !create
-            .status()
+    async fn exists(&self, kind: &Kind) -> Result<bool> {
+        let output = kind
+            .command()
+            .args(["get", "clusters"])
+            .kill_on_drop(true)
+            .output()
             .await
-            .context("starting a disposable cluster with kind")?
-            .success()
-        {
-            bail!("kind could not start {}", self.name);
+            .context("listing kind clusters")?;
+        if !output.status.success() {
+            return Ok(false);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.trim() == self.name))
+    }
+
+    async fn start(&mut self, doc: &Document) -> Result<()> {
+        let kind = self.provider.kind()?;
+        let mut reused = false;
+        if self.reusable && self.exists(&kind).await? {
+            let exported = kind
+                .command()
+                .env("KUBECONFIG", &self.config)
+                .args(["export", "kubeconfig", "--name", &self.name, "--kubeconfig"])
+                .arg(&self.config)
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .status()
+                .await
+                .context("exporting kubeconfig for reusable kind cluster")?;
+            if !exported.success() {
+                bail!(
+                    "could not export kubeconfig for reusable kind cluster {}",
+                    self.name
+                );
+            }
+            let ready = timeout(
+                Duration::from_secs(10),
+                Command::new("kubectl")
+                    .env("KUBECONFIG", &self.config)
+                    .args(["--context", &self.context, "get", "--raw", "/readyz"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .is_some_and(|status| status.success());
+            if !ready {
+                bail!(
+                    "reusable kind cluster {} is not reachable; remove it with `kind delete cluster --name {}`",
+                    self.name,
+                    self.name
+                );
+            }
+            // If an earlier session was killed without cleanup, wipe any
+            // stage namespaces this stack declares before redeploying so
+            // leftover pods, Secrets, PVCs or Jobs cannot leak into this run.
+            for namespace in declared_namespaces(doc) {
+                let exists = Command::new("kubectl")
+                    .env("KUBECONFIG", &self.config)
+                    .args(["--context", &self.context, "get", "namespace", &namespace])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
+                if exists {
+                    let deleted = Command::new("kubectl")
+                        .env("KUBECONFIG", &self.config)
+                        .args([
+                            "--context",
+                            &self.context,
+                            "delete",
+                            "namespace",
+                            &namespace,
+                            "--ignore-not-found=true",
+                            "--wait=true",
+                        ])
+                        .stdout(Stdio::null())
+                        .kill_on_drop(true)
+                        .status()
+                        .await
+                        .with_context(|| format!("clearing leftover namespace {namespace}"))?;
+                    if !deleted.success() {
+                        bail!(
+                            "could not clear leftover namespace {namespace} in {}",
+                            self.name
+                        );
+                    }
+                }
+            }
+            eprintln!("Reusing kind cluster {}", self.name);
+            reused = true;
+        }
+        if !reused {
+            let mut create = kind.create();
+            create
+                .env("KUBECONFIG", &self.config)
+                .args([
+                    "create",
+                    "cluster",
+                    "--name",
+                    &self.name,
+                    "--wait",
+                    "120s",
+                    "--kubeconfig",
+                ])
+                .arg(&self.config)
+                .stdout(Stdio::null())
+                .kill_on_drop(true);
+            if let Some(image) = env::var_os("SPELTER_KIND_IMAGE") {
+                create.arg("--image").arg(image);
+            }
+            self.started = true;
+            if !create
+                .status()
+                .await
+                .context("starting a disposable cluster with kind")?
+                .success()
+            {
+                bail!("kind could not start {}", self.name);
+            }
         }
         self.provider.kind_cluster().await?;
         if let Some(archive) = env::var_os("SPELTER_KIND_ARCHIVE")
@@ -108,8 +260,17 @@ impl Cluster {
         Ok(())
     }
 
+    async fn cleanup(&mut self, app: &App, stage: &str) -> Result<()> {
+        if self.reusable && self.deployed {
+            app.destroy_dev_document(stage, self.provider.clone(), &self.state)
+                .await?;
+            self.deployed = false;
+        }
+        Ok(())
+    }
+
     fn remove(&mut self) -> Result<()> {
-        if self.started {
+        if !self.reusable && self.started {
             let status = self
                 .provider
                 .kind()?
@@ -128,7 +289,8 @@ impl Cluster {
         Ok(())
     }
 
-    async fn deploy(&self, app: &App, stage: &str, doc: Document) -> Result<()> {
+    async fn deploy(&mut self, app: &App, stage: &str, doc: Document) -> Result<()> {
+        self.deployed = true;
         let deployed = app
             .deploy_dev_document(stage, doc, self.provider.clone(), &self.state)
             .await?;
@@ -436,7 +598,7 @@ async fn session(
         _ => (None, 0),
     };
     let mut service = Service::find(&doc, function)?;
-    cluster.start().await?;
+    cluster.start(&doc).await?;
     cluster.deploy(app, stage, doc).await?;
     if let DevTarget::Command { program, args } = target {
         let (mut forward, port) = service.forward(cluster, port, true).await?;
@@ -513,9 +675,15 @@ async fn run(app: &App, dev: Dev) -> Result<()> {
     }
     let mut cluster = Cluster::new(Kind::dev().await?)?;
     let result = tokio::select! {
-        result = session(&mut cluster,app,&dev.stage,document,dev.target) => result,
+        result = session(&mut cluster, app, &dev.stage, document, dev.target) => result,
         signal = spelter::shutdown_signal() => signal,
     };
-    cluster.remove()?;
+    if cluster.reusable {
+        if let Err(error) = cluster.cleanup(app, &dev.stage).await {
+            eprintln!("{error}");
+        }
+    } else {
+        cluster.remove()?;
+    }
     result
 }

@@ -198,6 +198,26 @@ impl App {
             .map(Into::into)
     }
 
+    /// Destroy resources recorded in a dev session's isolated state store,
+    /// used when a dev session reuses a long-lived local cluster.
+    pub async fn destroy_dev_document<P: crate::Manages>(
+        &self,
+        stage: &str,
+        provider: P,
+        state: &dyn StateStore,
+    ) -> Result<Deployment> {
+        let scope = Scope::new(&self.name, stage, Phase::Dev, true);
+        scope.provide_local(provider);
+        let collected = scope.collect(Vec::new())?;
+        let mut engine = self.engine(&collected, &Options::stage(stage), &Silent);
+        engine.state = state;
+        engine.options.local_only = true;
+        engine
+            .destroy(&self.name, stage, &ApproveAll)
+            .await
+            .map(Into::into)
+    }
+
     /// List public attributes by linked resource type without evaluating
     /// the program. Provider configuration on the stack takes precedence.
     pub async fn list_kind(&self, kind: &str, options: &Options) -> Result<Vec<Json>> {
