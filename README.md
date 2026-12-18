@@ -77,8 +77,10 @@ fn main() -> App {
 
 ## Try it
 
-Use Rust 1.96.1 and a checkout of this repository. Install the command once
-or use a [checkout-local launcher](docs/stacks.md#run-a-stack-from-the-app).
+Use a checkout of this repository and Rust 1.94.1 or later, the minimum the
+workspace declares. The suites and CI run on 1.96.1; nothing tests 1.94.1.
+Install the command once or use a
+[checkout-local launcher](docs/stacks.md#run-a-stack-from-the-app).
 
 ```sh
 cargo install --locked --path crates/cargo-spelter
@@ -107,7 +109,7 @@ work outside the plan it displayed.
 
 ### Route support requests with Workers AI
 
-Install the [Worker tools](docs/cloudflare.md#local-services). Start in a
+Install the [Worker tools](docs/cloudflare.md#local-development). Start in a
 directory where you keep Rust projects.
 
 ```sh
@@ -119,7 +121,7 @@ cargo spelter dev --port 8787
 ```
 
 In another terminal, run `curl --data 'I need a receipt' http://127.0.0.1:8787`.
-The [handler](examples/triage/src/lib.rs) replies `billing`. Its `ai: Ai`
+The [handler](examples/triage/src/lib.rs) replies `billing`. Its `ai: ai::Run`
 field declares the binding that appears in the permission report.
 The local Worker uses [fixture responses](examples/triage/ai.fixtures.json).
 It needs no account. A missing match fails locally.

@@ -196,9 +196,11 @@ for supported statements, managed policy assumptions and proof boundaries.
 
 The [Notes emulator test](../examples/notes/tests/emulator.rs)
 `deploying_gives_the_function_exactly_what_its_bindings_name` compares the
-inline IAM policy with four expected action/resource pairs. The [Jobs test](../examples/jobs/tests/queue.rs)
-`a_queue_binds_both_lambdas_and_owns_its_mapping` checks two consumer actions.
-Neither verifies managed policy contents or general provider fidelity.
+inline IAM policy with six expected action/resource pairs. The
+[Jobs test](../examples/jobs/tests/queue.rs)
+`a_queue_binds_both_lambdas_and_owns_its_mapping` checks that the consumer
+may receive messages and may not send them. Neither verifies managed policy
+contents or general provider fidelity.
 
 Both the Rust project and the selected Lean file can run code. Protect the
 policy in CI. This command works without a plan and grants no deployment

@@ -296,6 +296,58 @@ because [Wrangler requests every scope by default](https://developers.cloudflare
 `.logs(true)` on a Worker enables persistent application logs and leaves
 invocation logging off. Keep secrets and personal data out of log messages.
 
+## Not yet verified on Cloudflare
+
+Nothing in this guide has run against a Cloudflare account. The calls that
+create KV namespaces, queues, R2 buckets, D1 databases and Vectorize
+indexes, upload Worker scripts, attach domains and set queue consumers
+have met only a [simulated account](../crates/spelter-cloudflare/src/remote/simulator.rs),
+built from Cloudflare's API reference. The Workers AI, AI Search and
+Vectorize clients have met only recorded calls and `workerd`. Each item
+below needs a check against a live account, with a token limited to it.
+
+- **A deploy, replan and destroy of Edge Notes.** Run
+  `cargo spelter deploy`, `plan` and `destroy` in `examples/edge` on a
+  fresh stage: the plan after the deploy should be empty, the Worker
+  should answer through its service binding and deliver through its queue,
+  and nothing named after the stage should be left in the account.
+- **Lists come in pages.** With more than one page of KV namespaces (over
+  20) and of queues (over 100), plan a stack whose namespace and queue are
+  on the last page: both should be found, not created again.
+- **R2's bucket list continues by cursor.** The same with more R2 buckets
+  than one page holds.
+- **D1's list leaves out read replication.** Create a D1 database with
+  read replication on, list databases, and compare with a get of that
+  database: a plan of the stack should show no change.
+- **Deletes of a queue, a consumer and a domain answer without a
+  `result`.** Destroy a stage with each and see that the destroy reports
+  success.
+- **A queue takes one consumer.** Add a second consumer to a queue by hand
+  and see Cloudflare's answer, which the deploy reports.
+- **A bucket that holds an object cannot be deleted.** Put one object in a
+  stage's R2 bucket and destroy the stage: the delete should fail, the
+  object should stay, and the error should say why.
+- **A Worker in use is not deleted.** Delete a Worker that a domain still
+  routes to, then one a queue still delivers to: each should be refused.
+  Delete one another Worker's service binding calls: it should be refused
+  without `force` and deleted with it.
+- **The deprecated version endpoint carries no annotations.** Upload a
+  Worker and read its version from both `/workers/scripts/{name}` and the
+  Workers API: only the second should name the deploy that made it.
+- **Vectorize applies metadata index changes later.** Add a metadata index
+  to an index and read it back at once and a minute later; a plan in
+  between should say it is still to come, not change it twice.
+- **A domain's certificate.** Attach a hostname in an active zone, and time
+  how long until HTTPS answers after the deploy finishes.
+- **Persisted logs.** Deploy a Worker with `.logs(true)`, call it, and find
+  its `log!` line in the dashboard's logs and none of its invocation logs.
+- **Workers AI.** Deploy [Triage](../examples/triage) and send it one
+  message: the model's answer should parse as the typed decision.
+- **AI Search and Vectorize.** Deploy a Worker given `ai::Search<S>` on an
+  existing instance and `vectorize::Vectors<I>`, then search once and
+  insert and query one vector: each answer should parse in the shape the
+  recorded calls have.
+
 ## Website: sites deployed before
 
 `Website` is a compatibility layer for sites deployed before Workers were

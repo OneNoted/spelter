@@ -64,7 +64,7 @@ docs at 2.0.0-beta.88.
 | 5 | A service carries its own infrastructure, and can be swapped | "Providing the Layer is what brings the infrastructure in." (docs, Layers) | Yes. A trait and a type |
 | 6 | Clients exist only at run time | Runtime code requires `RuntimeContext` (docs, Phases) | Planning records grants. The handler gets clients at startup. A separate client can connect to a completed deployment with the caller's credentials |
 | 7 | Take the code and deploy it yourself | "The only thing that should exist would be the code." (50:35) | Yes. Clone and run |
-| 8 | The same program on your machine, in a preview, in production | "There's no difference between your local version and your deployed version." (07:06) | Notes passed the same HTTP checks locally and on AWS. Two Workers run in local Wrangler. Sharing runs on a live Worker. Hosted previews remain open |
+| 8 | The same program on your machine, in a preview, in production | "There's no difference between your local version and your deployed version." (07:06) | Notes passed the same HTTP checks locally and, on 13 December 2026, on AWS: binary readback, a refused write and a rotated token. That run was before aliases and log group resources; the deploy as it is now has met only the emulator. Two Workers run in local Wrangler. Sharing runs on a live Worker. Hosted previews remain open |
 | 9 | The function does not carry the deployer | "The provisioning lives behind the guard, never on the runtime path." (docs, Phases) | Yes. The function is built without it, and the build checks |
 | 10 | Anything with an API | "We're targeting anything with an API." (08:06) | S3, Lambda, SQS, event source mappings, Workers, assets and custom domains. See the [provider inventory](provider-inventory.md) |
 
@@ -137,8 +137,9 @@ The first version had these problems. Each line says what was done.
 | 9 | `a_binary_that_can_deploy_is_told_from_one_that_cannot`, and the build itself | The build of a function refuses a binary with the deployer in it |
 
 The unused-grant lint only sees private fields. The service substitution
-test compares two plans. The live Jobs deployment exercises the version
-that calls a publisher through Lambda.
+test compares two plans. The live Jobs deployment of 13 December 2026,
+before aliases, exercised the version that calls a publisher through
+Lambda.
 
 ### The engine, killed at every point
 
@@ -159,8 +160,20 @@ deploys that. The default run covers 9,889 crash points across the cases below.
 What is checked after every recovery: the next deploy succeeds; the cloud
 holds exactly what the document declares; state records exactly that with
 nothing half-finished; planning again finds nothing to do; and nothing was
-ever deleted while something still pointed at it. Without a crash, the
-deploy did to each resource what the plan said.
+ever deleted while something the stack still held pointed at it. Without a
+crash, the deploy did to each resource what the plan said.
+
+Two seeded walks mix these edits with renames, cycles, partial deploys,
+saved plans and policy changes: 1,271 crash points with names from the
+engine's identity, and 1,128 with regional names, where things are also let
+go by retaining them as they move, 32 times, and moved back to where one
+was let go, 14 times. Each move back is refused without `--adopt` before
+anything is written, and with it converges from every crash point. The
+pretend cloud says an object is owned only by the instance that made it,
+and released when the same resource let it go. The Lean model of recovery
+refuses any target that holds a released object, even with adoption, which
+the engine allows, so those deploys are left out of what the proof
+replays.
 
 The check can fail. Three deliberate breakages of the engine were each
 caught: an update not recorded before it is applied (179 to 408 findings
@@ -213,7 +226,8 @@ trait when there is more than one way to provide it.
 ### One shape on every host
 
 **This is the target. It was set on 2026-12-17 after a review found three
-authoring models.** Lambda, Workers and Kubernetes are on it; the table at the end says what each still does differently.
+authoring models.** Lambda, Workers and Kubernetes are on it; the table at
+the end says what each still does differently.
 
 A program is written the same way whatever runs it. The reference is
 Alchemy, where every runtime is an ID, props, and a constructor that binds
@@ -235,20 +249,22 @@ The field type names the resource, so the plan can say who may do what.
 
 ```rust
 #[derive(Bindings)]
-pub struct Api {
+pub struct ApiDeps {
     notes: kv::Store<Notes>,
     changes: queues::Send<Changes>,
     ai: ai::Run,
 }
 ```
 
-**3. A handler is a plain `async fn`.** Its first argument is the struct.
-Its second is the event. It compiles on the developer's machine as well as
-on the host, so a unit test can call it.
+The struct is named after what it serves, `ApiDeps` for `Api`.
+
+**3. A handler is a plain `async fn`.** Its first argument is the struct,
+called `deps`. Its second is the event. It compiles on the developer's
+machine as well as on the host, so a unit test can call it.
 
 ```rust
-async fn fetch(api: &Api, request: Request) -> Result<Response> { /* ... */ }
-async fn consume(api: &Api, batch: queues::Batch<Changes>) -> Result<()> { /* ... */ }
+async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> { /* ... */ }
+async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> { /* ... */ }
 ```
 
 **4. A thing that runs code is a resource built from handlers.** The event
@@ -312,7 +328,7 @@ and run time; one handler per event type. A trigger written outside
 `lambda::serve_events`; its event type deserializes a private type rather
 than implementing `Deserialize` itself.
 
-What each host still does differently, as of 2026-12-17:
+What each host still does differently, as of 2026-12-18:
 
 | | Lambda | Workers | Kubernetes |
 | --- | --- | --- | --- |
@@ -320,7 +336,7 @@ What each host still does differently, as of 2026-12-17:
 | A field is one `impl Bindings<Host>` | Yes | Yes. Named after the declaration it reaches | Yes. `Service<T>` names a declared Deployment; keys and configuration use three macros |
 | Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | Yes. `.handler(f)`, at most one per type of event and at least one, checked by the compiler; a handler per queue it consumes | Yes. `.handler(f)` is the only way to attach one; a `Router` is served and `()` runs as a process |
 | The event type chooses the trigger | Yes, through `lambda::Trigger`. A function invoked with JSON names its reply as a third type parameter | Yes, through `worker::Trigger`: a request, `queues::Batch<Q>` (which declares `Q`'s consumer beside the Worker), or `cron::Tick` | Not applicable |
-| The four rules for a host that runs code | Yes | Yes. Domains and queue consumers are companions; a consumer's grant sits under `@trigger`; the module settles types as the deployer does; one handler per type of event | Yes |
+| The four rules for a host that runs code | Yes. The log group and a queue's mapping are companions; a trigger's grant sits under `@event` | Yes. Domains and queue consumers are companions; a consumer's grant sits under `@trigger`; the module settles types as the deployer does; one handler per type of event | Yes |
 | One `main`, no `cfg` | Yes | Yes. The binary itself is built for WebAssembly; one module serves every Worker of the stack | Yes |
 
 ### Who owns what
@@ -705,7 +721,7 @@ Rust behaviour against Alchemy before a second language SDK.
 | 2 | The engine: state machine, plan as a promise, error kinds, lock | The simulation passes with no ignored test | Done |
 | 3 | The primitives: one way to declare, honest prop types, a capability defined once, providers built from the environment | The property tests pass; the notes example loses its plumbing | Done. The tests were rewritten to the new shapes, so "unchanged" did not hold |
 | 4 | The function build leaves the deployer out. Providers move to lean clients | The function binary links no control-plane SDK, and its size is measured | Half done. 17.0 MB against 23.9 MB, no IAM or Lambda client. STS is still in it through the credentials crate, and providers still use whole SDKs |
-| 5 | Start an emulator, deploy and serve a function. Point the same checks at a deployed stage | The same tests pass locally and in a deployed stage | [HTTP checks](../scripts/notes-check) passed with the [dev service](../crates/spelter-aws/src/emulator.rs) and a [disposable stage on AWS](../scripts/verify-aws) |
+| 5 | Start an emulator, deploy and serve a function. Point the same checks at a deployed stage | The same tests pass locally and in a deployed stage | [HTTP checks](../scripts/notes-check) passed with the [dev service](../crates/spelter-aws/src/emulator.rs), and on 13 December 2026 with a [disposable stage on AWS](../scripts/verify-aws), before aliases and log group resources. The deploy as it is now has not run on AWS |
 | 6 | A Go SDK for one bucket, one function, one capability, with the engine packaged inside it | The Go and Rust programs emit the same document and both deploy to the emulator; the closure rules pass through the real boundary | Deferred |
 | 7 | Encrypted state for generated secrets | Copied state restores the secret with the correct key and rejects tampering | [Tested](../crates/spelter/tests/encrypted.rs) |
 

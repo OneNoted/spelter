@@ -170,7 +170,8 @@ scripts/check postgres
   init errors, timeouts and tagged logs. Check for remote resources while
   holding the stage lock. Use the same deployment for handler discovery.
 - [x] Run the [same HTTP checks](../scripts/notes-check) against a live
-  Notes function URL in `eu-north-1`. Verify binary readback, rotate the
+  Notes function URL in `eu-north-1`, on 13 December 2026, before
+  functions had an alias or a log group resource. Verify binary readback, rotate the
   Parameter Store secret and confirm the old token receives HTTP 401.
   Check for an empty next plan and no drift, then verify resource deletion
   through the AWS APIs.
@@ -188,7 +189,7 @@ scripts/check postgres
 - [x] [Check current and versioned S3 reads separately](../examples/notes/tests/scopes.rs).
   Inspect the generated grants and [read two versions](../examples/notes/tests/emulator.rs)
   against the emulator, including a historical read after deletion.
-- [x] [Typed RPC](../crates/spelter-aws/tests/ui/rpc_signature.rs) rejects
+- [x] [Typed RPC](../crates/spelter-aws/tests/ui/invoke_signature.rs) rejects
   mismatched arguments and results. [Swap the HTTP handler's destination](../examples/jobs/tests/calls.rs)
   between Lambda and SQS. Check both plans, the input and output grants of
   a queue pipe, and partial retries for malformed JSON or a failed sink.
@@ -199,7 +200,8 @@ scripts/check postgres
   uploaded bytes and inline IAM grants with the expected values, run the
   packaged binaries locally, rotate the Notes token, check the next plan
   and drift, destroy and verify absence through the emulator APIs.
-- [x] [Live Jobs deployment](../scripts/verify-aws) in `eu-north-1`. Invoke
+- [x] [Live Jobs deployment](../scripts/verify-aws) in `eu-north-1`, on
+  13 December 2026, before aliases. Invoke
   the private Submit function and match the SQS message IDs returned by
   Publish to the Consume logs in CloudWatch. The first job succeeded on
   its first delivery. AWS redelivered the failed job with the same ID
@@ -211,7 +213,8 @@ scripts/check postgres
   bucket and delete all versions and delete markers when force destroy is set.
 - [x] Deploy new execution roles on AWS, compare the action and resource
   pairs in the inline policies with each handler's declared permissions,
-  and exercise the handlers under those roles.
+  and exercise the handlers under those roles (13 December 2026, before
+  each function had its own logging statement).
 - [ ] **[AWS](https://alchemy.run/aws/).** Test that AWS denies operations
   outside each role's grants. Expand S3 and Lambda options,
   including notifications, aliases and networking. Track IAM,

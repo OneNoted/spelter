@@ -120,7 +120,18 @@ one is busy. A green local test still does not show that:
 
 ## Jobs
 
-Start the [jobs example](../examples/jobs/src/lib.rs).
+Start the [jobs example](../examples/jobs/src/lib.rs). Queues and calls
+between functions are behind two features of `spelter-aws`, which the
+example enables:
+
+```toml
+spelter-aws = { version = "0.1", features = ["invoke", "sqs"] }
+```
+
+Without `sqs`, `spelter_aws::sqs` does not exist. The compiler's first
+error says the module is gated behind the `sqs` feature; the errors after
+it, such as "expected associated type, found `spelter::Group`" from
+`#[derive(Bindings)]`, follow from that one.
 
 ```sh
 cargo run --locked -p jobs -- dev Submit
@@ -181,8 +192,8 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
 - A handler that takes anything else that deserializes is invoked with it.
   Its declared type names the reply: `lambda::Function<PublishDeps, Job,
   String>`. A caller holds `lambda::Invoke<Publish>`, whose `invoke` takes a
-  `&Job` and returns a `String`; anything else does not compile. Enable the
-  `invoke` feature on `spelter-aws` for it. A failed call returns a
+  `&Job` and returns a `String`; anything else does not compile. It needs
+  the `invoke` feature. A failed call returns a
   `lambda::InvokeError` that says why: the handler's error by name, a
   timeout, a throttle (the only one worth repeating as it was), an event or
   reply over Lambda's 6 MB, or a function Lambda could not run.
@@ -340,9 +351,11 @@ next to the code.
 
 The wait is the old version's timeout, at most a minute. An invocation
 that runs longer than that, on the old version, may lose a permission the
-new program dropped, and the version itself is deleted under it. Declare
-the function with `.let_old_invocations_finish()` to wait out the whole
-timeout, up to Lambda's 1,800 seconds. A deploy that removes nothing
+new program dropped, and the version itself may be deleted under it. AWS
+does not document what deleting a version does to an invocation still
+running on it. When this can happen, the plan says so under the function.
+Declare the function with `.let_old_invocations_finish()` to wait out the
+whole timeout, up to Lambda's 1,800 seconds. A deploy that removes nothing
 does not wait. One stopped during the wait, by Ctrl-C or a crash, leaves
 the time on the alias, and the next deploy of the stage, changed or not,
 waits only for what remains and then removes the rest.
@@ -353,8 +366,8 @@ code and configuration again as a new version.
 **Upgrading.** The first deploy after upgrading moves an existing function
 behind its alias. A function URL belongs to a qualifier, so the URL moves
 to the alias and changes, and the old URL stops working at step 8. The
-plan shows the function's `url` as known after deploy; Spelter cannot yet
-say more in a plan. A queue's mapping is replaced by one on the alias.
+plan says so under the function. When a URL is removed, the plan says it
+is removed. A queue's mapping is replaced by one on the alias.
 `$LATEST`, which callers reached until then, drains like a version. During
 that one deploy, callers that still use the old URL or the old mapping
 reach `$LATEST` while it changes, as before.
@@ -373,17 +386,22 @@ events are kept with `.log_retention(days)`, one of the values
 [CloudWatch Logs accepts](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutRetentionPolicy.html);
 without it they are kept for ever.
 
-A group named after a function whose name Spelter generated is that
-function's, tagged or not: the name ends in a suffix only that function
-has. This takes over the groups Lambda made for functions deployed before
-the group was a resource, and deletes them with their functions. A group
-of any other name is taken over only with `--adopt`.
+A group is the stack's by evidence: its `spelter:instance` tag, its record
+in state, or, for the untagged group Lambda made for a function deployed
+before the group was a resource, the function's own instance tag. That
+group is taken over on the next deploy. A group tagged by another instance
+is someone else's, even under the function's name: drift reports it as
+`unowned`, and a deploy or destroy refuses to touch it. Any other group is
+taken over only with `--adopt`.
 
 A companion is ordered after the resource it goes with, and the group's
 name comes from the function's. So that no version callers can reach is
 without a group, the function's deploy makes the group first if it is
 missing, tagged `spelter:made-for-function` with the function's name, and
-the group resource then creates it, as its plan said, by taking it over.
+the group resource then creates it, as its plan said, by taking it over
+and tagging it. Until then the function answers for the group: if a
+deploy stops in between and the function is removed, the group goes with
+it.
 
 The first deploy after upgrading gives the role its own statement before
 it detaches the managed `AWSLambdaBasicExecutionRole`, which allowed every

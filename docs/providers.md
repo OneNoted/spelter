@@ -311,7 +311,7 @@ inputs and implement `Connector::open(self)`. A field of type
 `Connected<Inputs>` then holds the ready client. [Links' Postgres login](../examples/links/src/database.rs)
 connects this way. For a new host, `Given::of` collects fields,
 `static_grants` reads literal grants and `target` attaches a dependency
-to a field. For Workers see [custom adapters](cloudflare.md).
+to a field. For Workers see [capabilities](cloudflare.md#capabilities).
 
 ## Prove the lifecycle against a fixture
 

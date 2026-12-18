@@ -35,8 +35,9 @@ verify an account.
 Run `cargo spelter check` to type-check the deployment binary without
 running it. A stack that depends on `spelter-cloudflare` also checks its
 WebAssembly build, so code that only the Worker build compiles still
-fails the check. Pass `--worker` to check that build for any stack. Cargo still runs build scripts and procedural
-macros. Type checking skips linking, binding comparison and provider calls.
+fails the check. Pass `--worker` to check that build for any stack. Cargo
+still runs build scripts and procedural macros. Type checking skips
+linking, binding comparison and provider calls.
 
 - A package whose `src/main.rs` returns `spelter::App` and which depends on
   `spelter` is found as it is. See [Edge Notes](../examples/edge/Cargo.toml).
@@ -354,8 +355,8 @@ physical addresses, `props` for new or changed inputs and `access` for the
 before and after permissions. `access.requires_review` flags a request
 that Spelter cannot establish was already permitted. For the complete list
 of named secrets, binding statements and additional provider requests,
-inspect `permissions FILE --json`. The JSON omits executable work and secret values. A separate
-`deploy` invocation plans again.
+inspect `permissions FILE --json`. The JSON omits executable work and
+secret values. A separate `deploy` invocation plans again.
 
 Both plan and deploy accept `--adopt` and `--force`. Run `drift --json` to
 compare observed attributes with the deployed state. Exit 2 means drift,
@@ -414,8 +415,9 @@ errors include the message and the operations that led to it in `context`.
 `cargo spelter check --json` lists the targets that passed in `checked`.
 Compiler diagnostics include a `compiler` object with the target, Rust error
 code and positions. If Cargo fails before reporting a compiler error,
-run without `--json` for its output. External tools can also write plain text to stderr. Read
-command results from stdout and always check the exit code. For example,
+run without `--json` for its output. External tools can also write plain
+text to stderr. Read command results from stdout and always check the exit
+code. For example,
 a policy refusal can include [details on stdout](approvals.md).
 
 ### Inspecting providers and state
@@ -465,7 +467,7 @@ sources. `--tail` starts at the current time and follows arrivals. Use
 `--limit` caps the combined count. Repeat `-r` or supply comma-separated
 IDs. JSON history is an array. A JSON tail prints one object per line.
 The messages come from application logs and may contain sensitive data.
-See the limits for [Lambda](aws.md#lambda-logs), [Workers](cloudflare.md#stage-urls-and-logs),
+See the limits for [Lambda](aws.md#lambda-logs), [Workers](cloudflare.md#logs),
 and [Kubernetes](kubernetes.md#workload-logs).
 
 ### Moving state
@@ -522,7 +524,7 @@ the missing row from a backup before deploying.
 | `yield* AWS.S3.GetObject(Photos)` in the constructor | A field `photos: s3::GetObject<Photos>` |
 | A binding's contract and its implementation Layer | One `impl Bindings<Host>` with `grant` and `connect` |
 | A Layer that owns its resources | A struct that derives `Bindings`, used as a field; a trait when there is more than one way to provide it |
-| Constructor Effect returning `{ fetch }` | `.handler(serve)` with `async fn serve(api: &Api, request: lambda::Request)`; the event type chooses the trigger |
+| Constructor Effect returning `{ fetch }` | `.handler(serve)` with `async fn serve(deps: &ApiDeps, request: lambda::Request)`; the event type chooses the trigger |
 | `RuntimeContext` marks what only works inside a handler | The host connects the handler's bindings at startup. A deployment client uses the caller's credentials |
 | A missing provider is a type error | Each resource type names its provider |
 | `RemovalPolicy.protect()`, `RemovalPolicy.retain()` | `.protect()`, `.retain()` |
