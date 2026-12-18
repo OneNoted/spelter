@@ -321,7 +321,7 @@ impl App {
             return Ok(());
         }
         Err(Error::invalid(
-            "this stack has nothing to build: none of its providers builds an artifact",
+            "this stack has nothing to build. `build` makes what a deploy uploads, such as the module of a stack's Workers, without credentials, and this stack declares nothing of the kind. To create its resources, use `plan` and `deploy`",
         ))
     }
 

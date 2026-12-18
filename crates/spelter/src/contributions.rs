@@ -126,11 +126,13 @@ inventory::collect!(Contribution);
 /// What `cargo spelter build` runs for a stack that registers no build of
 /// its own with [`App::on_build`](crate::App::on_build): the stage, and
 /// where to put what it builds. It must not need provider credentials.
+/// It answers whether it built anything: `false` for a stack that declares
+/// nothing this provider builds.
 pub type BuildService = for<'a> fn(
     &'a crate::App,
     &'a str,
     Option<&'a std::path::Path>,
-) -> LocalBoxFuture<'a, Result<()>>;
+) -> LocalBoxFuture<'a, Result<bool>>;
 
 /// A standalone build supplied by a linked provider crate, for the kinds
 /// of resource it manages, such as the module of a stack's Workers.
@@ -142,7 +144,8 @@ pub struct ProviderBuild {
 
 inventory::collect!(ProviderBuild);
 
-/// Run every linked provider's standalone build.
+/// Run every linked provider's standalone build, and say whether any of
+/// them built something.
 pub(crate) async fn provider_builds(
     app: &crate::App,
     stage: &str,
@@ -150,8 +153,7 @@ pub(crate) async fn provider_builds(
 ) -> Result<bool> {
     let mut built = false;
     for provider in inventory::iter::<ProviderBuild> {
-        (provider.build)(app, stage, out).await?;
-        built = true;
+        built |= (provider.build)(app, stage, out).await?;
     }
     Ok(built)
 }

@@ -36,7 +36,8 @@ spelter::contribute!(spelter::ProviderBuild {
 /// credentials: the stack is deployed to local stand-ins in a scratch
 /// directory, which builds the module and checks it against every
 /// Worker's bindings. With `out`, the module's files are copied there.
-async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<()> {
+/// Answers `false`, having built nothing, for a stack without a Worker.
+async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<bool> {
     let scratch = tempfile::tempdir()?;
     let store = LocalState::new(scratch.path().join("state"));
     let live = crate::local::ROOT
@@ -47,8 +48,7 @@ async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<()> {
         .await?;
     let workers = live.resources_of::<Worker<()>>()?;
     let Some(attrs) = workers.values().next() else {
-        // A stack without Workers has nothing for this provider to build.
-        return Ok(());
+        return Ok(false);
     };
     let config = attrs
         .config
@@ -87,7 +87,7 @@ async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<()> {
             module.display()
         ),
     }
-    Ok(())
+    Ok(true)
 }
 
 fn state(root: &Path) -> LocalState {
@@ -248,4 +248,28 @@ async fn stop(server: &mut Child) -> Result<()> {
     }
     server.kill().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use spelter::{Options, Stack};
+
+    /// A stack without a Worker has nothing for `build` to make, and says
+    /// so instead of reporting success.
+    #[tokio::test]
+    async fn a_stack_without_a_worker_has_nothing_to_build() {
+        let out = tempfile::tempdir().unwrap();
+        let app = Stack::new("stores").program(|cx| async move {
+            cx.add(crate::kv::Namespace::new("Notes"));
+            Ok(())
+        });
+        let error = app
+            .build(&Options::stage("prod"), Some(&out.path().join("release")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("this stack has nothing to build"), "{error}");
+        assert!(error.contains("the module of a stack's Workers"), "{error}");
+        assert!(!out.path().join("release").exists());
+    }
 }
