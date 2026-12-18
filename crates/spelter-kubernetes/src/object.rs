@@ -851,7 +851,17 @@ impl Kubernetes {
                     manifest.key()
                 )));
             }
-            let ready = readiness(manifest, &object);
+            let ready = match readiness(manifest, &object) {
+                // A failed Job says why, from what its container wrote.
+                Err(_) if manifest.kind() == "Job" && manifest.group_version().0 == "batch" => {
+                    let failed = condition(&object.data["status"], "Failed", "True");
+                    let reason = failed
+                        .and_then(|c| c["reason"].as_str())
+                        .unwrap_or("Failed");
+                    return Err(self.failed_job(manifest, &object, reason).await);
+                }
+                ready => ready,
+            };
             // Never blame the new revision for the crashes of the one before.
             if let Some(restarts) = restarts
                 && observed(&object)

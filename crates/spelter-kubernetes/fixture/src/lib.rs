@@ -4,7 +4,7 @@
 //! workloads under the same IDs, to find its handler.
 use std::time::Duration;
 
-use spelter::{Bindings, Connected, Connector, Result, Scope, bail};
+use spelter::{Bindings, Connected, Connector, Result, ResultExt, Scope, bail};
 use spelter_kubernetes::{Deployment, Job, Namespace, RustImage, service, shutdown};
 
 service!(pub Queue, "queue", 6379);
@@ -48,6 +48,9 @@ spelter::declare! {
     pub Hello: Job<()> = Job::new("hello").handler(hello).build(image());
     /// [`probe`], as a job.
     pub Probe: Job<()> = Job::new("probe").handler(probe).build(image());
+    /// A job whose pod never reaches its handler: the program body reads a
+    /// file the image does not have, see [`stack`].
+    pub Faulty: Job<()> = Job::new("faulty").handler(hello).build(image());
 }
 
 async fn wait(_: Unreachable) -> Result<()> {
@@ -128,5 +131,12 @@ pub async fn stack(cx: Scope) -> Result<()> {
     ns.add(Idle);
     ns.add(Hello);
     ns.add(Probe);
+    ns.add(Faulty);
+    // A program body that reads a file fails where the file is missing,
+    // as in the image, before the pod finds its handler. Only the faulty
+    // job's pod meets this.
+    if std::env::var(spelter::FUNCTION_ENV).as_deref() == Ok("faulty") {
+        std::fs::read_to_string("/etc/faulty.toml").context("reading /etc/faulty.toml")?;
+    }
     Ok(())
 }

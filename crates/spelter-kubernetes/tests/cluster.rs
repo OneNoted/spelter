@@ -953,6 +953,61 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
     Ok(())
 }
 
+/// A Job that fails says why, from its container's last lines, as a
+/// Deployment does: an image's own output, and the SDK's message when the
+/// stack program fails as a Rust Job's pod starts.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_failed_job_says_why_with_its_last_log_lines() -> Result<()> {
+    use spelter_kubernetes::Job;
+    let ns = format!("failed-{}", std::process::id());
+    let options = Options::stage("test");
+    let app = |rust: bool| {
+        let name = ns.clone();
+        Stack::new("failed")
+            .provide(Kubernetes::context(context()))
+            .state(MemoryState::new())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name)?;
+                    if rust {
+                        ns.add(kubernetes_fixture::Faulty);
+                    } else {
+                        ns.add(Job::new("once").image(ALPINE).command([
+                            "sh",
+                            "-c",
+                            "echo starting; echo 'the input is missing' >&2; exit 3",
+                        ]));
+                    }
+                    Ok(())
+                }
+            })
+    };
+    for (rust, expected) in [
+        (false, vec!["exit code 3", "the input is missing"]),
+        (
+            true,
+            vec![
+                "the stack program failed while the function \"faulty\" was starting",
+                "reading /etc/faulty.toml",
+            ],
+        ),
+    ] {
+        let failing = app(rust);
+        let Err(error) = failing.deploy(&options).await else {
+            panic!("a failing Job was reported complete")
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("failed (") && expected.iter().all(|line| error.contains(line)),
+            "{error}"
+        );
+        failing.destroy(&options).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn immutable_changes_plan_a_replacement_and_errors_never_echo_values() -> Result<()> {

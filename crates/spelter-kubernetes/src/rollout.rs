@@ -2,7 +2,10 @@
 //! its pods over when a changed selector replaces it.
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::{apps::v1::ReplicaSet, core::v1::Pod};
+use k8s_openapi::api::{
+    apps::v1::ReplicaSet,
+    core::v1::{ContainerStatus, Pod},
+};
 use kube::{
     Api, ResourceExt,
     api::{DeleteParams, DynamicObject, Preconditions},
@@ -182,10 +185,56 @@ impl Kubernetes {
         deployment: &DynamicObject,
         baseline: &Restarts,
     ) -> Result<()> {
-        use kube::api::LogParams;
+        let pods = self.revision_pods(manifest, deployment).await?;
+        if let Some((stopped, output)) = self.stopped(manifest, pods, baseline).await? {
+            bail!(
+                "{}: {stopped} during the rollout. Last log lines:{output}",
+                manifest.key()
+            );
+        }
+        Ok(())
+    }
+
+    /// Why a Job failed: Kubernetes' reason, and what one of its containers
+    /// wrote before it stopped, as a rollout reports a Deployment's. A pod
+    /// whose program fails as it starts says so there.
+    pub(crate) async fn failed_job(
+        &self,
+        manifest: &Manifest,
+        job: &DynamicObject,
+        reason: &str,
+    ) -> spelter::Error {
+        let failed = spelter::Error::msg(format!("Job {} failed ({reason})", manifest.name()));
+        let (Some(namespace), Some(uid)) = (manifest.namespace(), job.metadata.uid.clone()) else {
+            return failed;
+        };
+        let stopped = async {
+            let client = self.session().await?.client.clone();
+            let pods = crate::logs::controlled_pods(client, namespace, "Job", uid, |_| true)
+                .await
+                .map_err(classify)?;
+            self.stopped(manifest, pods, &Restarts::new()).await
+        };
+        match stopped.await {
+            Ok(Some((stopped, output))) => spelter::Error::msg(format!(
+                "Job {} failed ({reason}): {stopped}. Last log lines:{output}",
+                manifest.name()
+            )),
+            _ => failed,
+        }
+    }
+
+    /// The first container among `pods` that stopped with an error, or
+    /// restarted since `baseline`: how it stopped, and its last lines.
+    async fn stopped(
+        &self,
+        manifest: &Manifest,
+        pods: Vec<Pod>,
+        baseline: &Restarts,
+    ) -> Result<Option<(String, String)>> {
         let client = self.session().await?.client.clone();
-        let pods = Api::<Pod>::namespaced(client, manifest.namespace().unwrap_or("default"));
-        for pod in self.revision_pods(manifest, deployment).await? {
+        let api = Api::<Pod>::namespaced(client, manifest.namespace().unwrap_or("default"));
+        for pod in pods {
             let (Some(name), Some(pod_uid)) = (&pod.metadata.name, &pod.metadata.uid) else {
                 continue;
             };
@@ -203,33 +252,50 @@ impl Kubernetes {
                     (_, Some(last)) if status.restart_count > before => last,
                     _ => continue,
                 };
-                // After a restart, the failed run's output is the previous log.
-                let params = LogParams {
-                    container: Some(status.name.clone()),
-                    previous: now.is_none(),
-                    tail_lines: Some(10),
-                    limit_bytes: Some(4096),
-                    ..Default::default()
-                };
-                let output = pods.logs(name, &params).await.unwrap_or_default();
-                let mut output: String =
-                    output.lines().map(|line| format!("\n  | {line}")).collect();
-                if output.is_empty() {
-                    output = " none".into();
-                }
+                let output = last_lines(&api, name, &status, now.is_some()).await;
                 let why = exited
                     .reason
                     .as_deref()
                     .map(|r| format!(" ({r})"))
                     .unwrap_or_default();
-                bail!(
-                    "{}: container {} in pod {name} stopped with exit code {}{why} during the rollout. Last log lines:{output}",
-                    manifest.key(),
-                    status.name,
-                    exited.exit_code,
+                let stopped = format!(
+                    "container {} in pod {name} stopped with exit code {}{why}",
+                    status.name, exited.exit_code,
                 );
+                return Ok(Some((stopped, output)));
             }
         }
-        Ok(())
+        Ok(None)
+    }
+}
+
+/// The last lines a container wrote in the run that stopped. That is the
+/// current run while it is still the one that stopped, and the previous
+/// one once kubelet has started it again, which can happen between reading
+/// its status and reading its log.
+async fn last_lines(pods: &Api<Pod>, pod: &str, status: &ContainerStatus, current: bool) -> String {
+    use kube::api::LogParams;
+    let read = |previous| LogParams {
+        container: Some(status.name.clone()),
+        previous,
+        tail_lines: Some(10),
+        limit_bytes: Some(4096),
+        ..Default::default()
+    };
+    let mut output = pods.logs(pod, &read(!current)).await.unwrap_or_default();
+    if current {
+        let restarted = pods.get(pod).await.ok().and_then(|pod| {
+            let statuses = pod.status?.container_statuses?;
+            statuses.into_iter().find(|now| now.name == status.name)
+        });
+        if restarted.is_some_and(|now| now.restart_count > status.restart_count) {
+            output = pods.logs(pod, &read(true)).await.unwrap_or_default();
+        }
+    }
+    let output: String = output.lines().map(|line| format!("\n  | {line}")).collect();
+    if output.is_empty() {
+        " none".into()
+    } else {
+        output
     }
 }
