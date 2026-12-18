@@ -5,9 +5,11 @@
 //! disposable kind cluster. The starter keeps the handler, dependencies
 //! and deployment in one Rust file.
 //!
-//! - A workload is a [`Deployment`], [`Job`] or [`CronJob`] built from a
-//!   handler, a plain `async fn` of what it is given, or from an image.
-//!   Add it to a [`Namespace`] with `ns.add(...)`.
+//! - A workload is a [`Deployment`], [`Job`] or [`CronJob`] given its code
+//!   with `.handler(f)`, a plain `async fn` of what it is given, or an
+//!   image with `.image(reference)`. A Deployment whose handler returns a
+//!   `Router` is served; one that returns `()` runs as a process. Add it
+//!   to a [`Namespace`] with `ns.add(...)`.
 //! - Derive `spelter::Bindings` on what a handler is given. Bind
 //!   [`Service<T>`](Service) for a declared Deployment's address,
 //!   [`config_key!`] for a ConfigMap field or [`secret_key!`] for an
@@ -38,7 +40,7 @@ pub use manifest::{IntoManifest, Manifest, Object, ObjectAttrs, ObjectProps};
 mod namespace;
 pub use namespace::Namespace;
 mod workload;
-pub use workload::{CronJob, Deployed, Deployment, Image, Job, NoHandler, Workload};
+pub use workload::{CronJob, Deployed, Deployment, Image, Job, NoHandler, Returns, Runs, Workload};
 mod bundle;
 pub use bundle::{Bundle, Chart};
 mod image;

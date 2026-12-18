@@ -25,9 +25,9 @@ spelter::declare! {
         .secret::<Migrator>("POSTGRES_PASSWORD");
     /// Creates the tables and a login for each role. The program's other
     /// workloads wait for it.
-    pub Migrate: Job<Migration> = Job::new("migrate").run(migrate).runs_first();
+    pub Migrate: Job<Migration> = Job::new("migrate").handler(migrate).runs_first();
     /// Expires clicks older than thirty days, nightly.
-    pub Cleanup: CronJob<Expiry> = CronJob::new("cleanup", "0 3 * * *").run(expire);
+    pub Cleanup: CronJob<Expiry> = CronJob::new("cleanup", "0 3 * * *").handler(expire);
 }
 
 /// A live client that logs in as `Role`.

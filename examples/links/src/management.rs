@@ -22,7 +22,7 @@ generated_key!(EditorToken, "editor", "token");
 
 spelter::declare! {
     /// Creates links and reports their clicks, for whoever holds the token.
-    pub ManagementService: Deployment<Management> = Deployment::new("management").serve(serve);
+    pub ManagementService: Deployment<Management> = Deployment::new("management").handler(serve);
 }
 
 #[derive(Bindings)]

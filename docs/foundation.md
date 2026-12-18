@@ -267,7 +267,7 @@ provider and local mode, and its renames.
 ```rust
 cx.add(Worker::new("Api").handler(fetch).handler(consume));
 cx.add(lambda::Function::new("Consume").handler(work));
-ns.add(Deployment::new("redirect").serve(serve));
+ns.add(Deployment::new("redirect").handler(serve));
 ```
 
 **5. One `main`, and no `cfg`.**
@@ -318,7 +318,7 @@ What each host still does differently, as of 2026-12-17:
 | --- | --- | --- | --- |
 | Resources are created by the provider | Yes | Yes. KV namespaces, queues, R2 buckets, D1 databases and Vectorize indexes through the REST API, owned by their generated name and by state; AI Search instances and Secrets Store secrets are looked up | Yes |
 | A field is one `impl Bindings<Host>` | Yes | Yes. Named after the declaration it reaches | Yes. `Service<T>` names a declared Deployment; keys and configuration use three macros |
-| Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | Yes. `.handler(f)`, at most one per type of event and at least one, checked by the compiler; a handler per queue it consumes | Yes. `.serve(f)` for HTTP or `.run(f)` for a process is the only way to attach one |
+| Handlers are plain functions | Yes. `.handler(f)` is the only way to attach one | Yes. `.handler(f)`, at most one per type of event and at least one, checked by the compiler; a handler per queue it consumes | Yes. `.handler(f)` is the only way to attach one; a `Router` is served and `()` runs as a process |
 | The event type chooses the trigger | Yes, through `lambda::Trigger`. A function invoked with JSON names its reply as a third type parameter | Yes, through `worker::Trigger`: a request, `queues::Batch<Q>` (which declares `Q`'s consumer beside the Worker), or `cron::Tick` | Not applicable |
 | The four rules for a host that runs code | Yes | Yes. Domains and queue consumers are companions; a consumer's grant sits under `@trigger`; the module settles types as the deployer does; one handler per type of event | Yes |
 | One `main`, no `cfg` | Yes | Yes. The binary itself is built for WebAssembly; one module serves every Worker of the stack | Yes |

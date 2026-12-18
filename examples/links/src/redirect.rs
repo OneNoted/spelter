@@ -19,7 +19,7 @@ use crate::{
 
 spelter::declare! {
     /// Follows a short link and queues the click.
-    pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").serve(serve);
+    pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").handler(serve);
 }
 
 /// What the service is given: a database login that may only read, the

@@ -22,6 +22,9 @@ pub(crate) struct Catalog {
     pub rotations: BTreeMap<String, u32>,
     /// Jobs that the program's other workloads wait for.
     pub first: Vec<Handle<Object>>,
+    /// The declared types that callers bind as `Service<T>`, by the
+    /// Service's name: what to add when one is missing.
+    pub named: BTreeMap<String, String>,
 }
 
 impl Catalog {
@@ -319,7 +322,7 @@ impl Namespace {
                 bail!("ConfigMap {id} repeats key {key:?}");
             }
         }
-        let name = dns(id);
+        let name = named("ConfigMap", id)?;
         let handle = self.apply(
             id,
             json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name},"data":data}),
@@ -390,6 +393,17 @@ pub(crate) fn at_caller(cx: &Scope) -> Scope {
     return cx.at_caller();
     #[cfg(spelter_function)]
     cx.clone()
+}
+
+/// The Kubernetes name of an object whose ID is its name. An ID that is
+/// not a valid name is refused rather than changed.
+pub(crate) fn named(kind: &str, id: &str) -> Result<String> {
+    if !crate::manifest::dns_label(id) {
+        bail!(
+            "the {kind} ID {id:?} is its Kubernetes name, so it must be a DNS label: 1 to 63 lowercase letters, digits and '-', starting and ending with a letter or digit"
+        );
+    }
+    Ok(id.to_owned())
 }
 
 pub(crate) fn dns(id: &str) -> String {

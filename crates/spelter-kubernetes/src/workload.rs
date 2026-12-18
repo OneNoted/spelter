@@ -12,9 +12,10 @@ use std::future::Future;
 
 use axum::Router;
 use serde_json::{Value, json};
+use spelter::futures::future::LocalBoxFuture;
 use spelter::{
-    Bindings, Data, Declaration, Declare, Error, Given, Handle, Input, Output, Resource, Result,
-    Run, Scope, bail,
+    Bindings, Data, Declaration, Declare, Error, Given, Handle, Input, Output, Resource,
+    ResourceExt, Result, Run, Scope, bail,
 };
 
 use crate::{
@@ -27,8 +28,8 @@ use crate::{
 };
 
 /// The code of a workload that has none yet: neither a handler nor an
-/// image. Give it one with `serve`, `run` or `image`. Until then it is not
-/// a resource, so it can be neither declared nor added.
+/// image. Give it one with `handler` or `image`. Until then it is not a
+/// resource, so it can be neither declared nor added.
 pub struct NoHandler(());
 
 /// The code of a workload that runs a container image built elsewhere,
@@ -125,13 +126,13 @@ impl Parts {
 /// }
 ///
 /// declare! {
-///     pub Site: Deployment<Web> = Deployment::new("web").serve(serve);
+///     pub Site: Deployment<Web> = Deployment::new("web").handler(serve);
 /// }
 ///
 /// async fn stack(cx: Scope) -> Result<Outputs> {
 ///     let ns = Namespace::stage(&cx)?;
 ///     ns.config_map("page", [("greeting", "Hello")])?;
-///     let web = ns.add(Site)?;
+///     let web = ns.add(Site);
 ///     Ok(outputs! { service: web.name() })
 /// }
 /// ```
@@ -145,6 +146,37 @@ pub struct Deployment<B = Image> {
 enum Handler<B> {
     Serve(runtime::Serve<B>),
     Run(runtime::Process<B>),
+}
+
+/// What a Deployment's handler returns, which chooses how its pod runs it:
+/// a [`Router`] that Spelter serves, or `()` for a process that runs until
+/// it ends or is told to stop.
+#[diagnostic::on_unimplemented(
+    message = "a Deployment's handler returns `Result<Router>` to be served or `Result<()>` to run until it ends, not `Result<{Self}>`",
+    label = "this handler's result chooses neither"
+)]
+pub trait Returns: Sized + 'static {
+    #[doc(hidden)]
+    fn code<B: Bindings<Pod>>(handler: Code<Self, B>) -> Kinds<B>;
+}
+
+#[doc(hidden)]
+pub type Code<T, B> = Box<dyn FnOnce(B) -> LocalBoxFuture<'static, Result<T>> + Send>;
+
+/// How a pod runs a Deployment's handler.
+#[doc(hidden)]
+pub struct Kinds<B>(Handler<B>);
+
+impl Returns for Router {
+    fn code<B: Bindings<Pod>>(handler: Code<Self, B>) -> Kinds<B> {
+        Kinds(Handler::Serve(handler))
+    }
+}
+
+impl Returns for () {
+    fn code<B: Bindings<Pod>>(handler: Code<Self, B>) -> Kinds<B> {
+        Kinds(Handler::Run(handler))
+    }
 }
 
 struct Rollout {
@@ -172,28 +204,19 @@ pub struct CronJob<B = Image> {
     schedule: String,
 }
 
-fn serve_handler<B, F, Fut>(handler: F) -> runtime::Serve<B>
+fn boxed<B, T, F, Fut>(handler: F) -> Code<T, B>
 where
     B: Bindings<Pod>,
     F: FnOnce(B) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<Router>> + 'static,
-{
-    Box::new(move |given| Box::pin(handler(given)))
-}
-
-fn process_handler<B, F, Fut>(handler: F) -> runtime::Process<B>
-where
-    B: Bindings<Pod>,
-    F: FnOnce(B) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<()>> + 'static,
+    Fut: Future<Output = Result<T>> + 'static,
 {
     Box::new(move |given| Box::pin(handler(given)))
 }
 
 impl Deployment<NoHandler> {
     /// A Deployment with this ID, which is also its Kubernetes name. Give
-    /// it code with [`serve`](Self::serve) or [`run`](Self::run), or an image
-    /// with [`image`](Self::image).
+    /// it code with [`handler`](Self::handler) or an image with
+    /// [`image`](Self::image).
     pub fn new(id: impl Into<String>) -> Self {
         Deployment {
             parts: Parts::new(id),
@@ -209,37 +232,28 @@ impl Deployment<NoHandler> {
         }
     }
 
-    /// Serve HTTP: `handler` builds the routes from what the workload is
-    /// given. Spelter listens on port 8080 unless [`port`](Self::port)
-    /// says otherwise, answers the readiness probe at `/ready` unless the
-    /// routes answer it, and finishes the requests in flight when the pod
-    /// is asked to stop.
-    pub fn serve<B, F, Fut>(self, handler: F) -> Deployment<B>
+    /// Run `handler`, a plain `async fn` of what the workload is given.
+    /// What it returns chooses how:
+    ///
+    /// - A [`Router`] is served. Spelter listens on port 8080 unless
+    ///   [`port`](Self::port) says otherwise, answers the readiness probe
+    ///   at `/ready` unless the routes answer it, and finishes the requests
+    ///   in flight when the pod is asked to stop. Other workloads can call
+    ///   it as [`Service<T>`](crate::Service).
+    /// - `()` is a process that is not HTTP, such as a queue consumer, which
+    ///   runs until it ends or is told to stop. Without a port it is ready
+    ///   once what it is given has connected and its own code has started.
+    ///   Select on [`shutdown`](crate::shutdown) to stop cleanly.
+    pub fn handler<B, T, F, Fut>(self, handler: F) -> Deployment<B>
     where
         B: Bindings<Pod>,
+        T: Returns,
         F: FnOnce(B) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Router>> + 'static,
+        Fut: Future<Output = Result<T>> + 'static,
     {
         Deployment {
             parts: self.parts,
-            handler: Some(Handler::Serve(serve_handler(handler))),
-            rollout: self.rollout,
-        }
-    }
-
-    /// Run a process that is not HTTP, such as a queue consumer. Without a
-    /// port it is ready once what it is given has connected and its own code
-    /// has started. It owns its lifecycle: select on
-    /// [`shutdown`](crate::shutdown) to stop cleanly.
-    pub fn run<B, F, Fut>(self, handler: F) -> Deployment<B>
-    where
-        B: Bindings<Pod>,
-        F: FnOnce(B) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<()>> + 'static,
-    {
-        Deployment {
-            parts: self.parts,
-            handler: Some(Handler::Run(process_handler(handler))),
+            handler: Some(T::code(boxed(handler)).0),
             rollout: self.rollout,
         }
     }
@@ -258,8 +272,8 @@ impl Deployment<NoHandler> {
 }
 
 impl Job<NoHandler> {
-    /// A Job with this ID. Give it code with [`run`](Self::run) or an image
-    /// with [`image`](Self::image).
+    /// A Job with this ID. Give it code with [`handler`](Self::handler) or
+    /// an image with [`image`](Self::image).
     pub fn new(id: impl Into<String>) -> Self {
         Job {
             parts: Parts::new(id),
@@ -268,8 +282,9 @@ impl Job<NoHandler> {
         }
     }
 
-    /// Run `handler` with what the Job is given, to completion.
-    pub fn run<B, F, Fut>(self, handler: F) -> Job<B>
+    /// Run `handler`, a plain `async fn` of what the Job is given, to
+    /// completion.
+    pub fn handler<B, F, Fut>(self, handler: F) -> Job<B>
     where
         B: Bindings<Pod>,
         F: FnOnce(B) -> Fut + Send + 'static,
@@ -277,7 +292,7 @@ impl Job<NoHandler> {
     {
         Job {
             parts: self.parts,
-            handler: Some(process_handler(handler)),
+            handler: Some(boxed(handler)),
             first: self.first,
         }
     }
@@ -296,7 +311,8 @@ impl Job<NoHandler> {
 
 impl CronJob<NoHandler> {
     /// A CronJob with this ID that runs on `schedule`, in cron syntax. Give
-    /// it code with [`run`](Self::run) or an image with [`image`](Self::image).
+    /// it code with [`handler`](Self::handler) or an image with
+    /// [`image`](Self::image).
     pub fn new(id: impl Into<String>, schedule: impl Into<String>) -> Self {
         CronJob {
             parts: Parts::new(id),
@@ -305,8 +321,9 @@ impl CronJob<NoHandler> {
         }
     }
 
-    /// Run `handler` with what the CronJob is given, on each run.
-    pub fn run<B, F, Fut>(self, handler: F) -> CronJob<B>
+    /// Run `handler`, a plain `async fn` of what the CronJob is given, on
+    /// each run, to completion.
+    pub fn handler<B, F, Fut>(self, handler: F) -> CronJob<B>
     where
         B: Bindings<Pod>,
         F: FnOnce(B) -> Fut + Send + 'static,
@@ -314,7 +331,7 @@ impl CronJob<NoHandler> {
     {
         CronJob {
             parts: self.parts,
-            handler: Some(process_handler(handler)),
+            handler: Some(boxed(handler)),
             schedule: self.schedule,
         }
     }
@@ -519,13 +536,41 @@ pub trait Kind: ObjectKind + Send {
 }
 
 /// A Deployment, Job or CronJob with code or an image: what
-/// [`Namespace::add`] takes.
+/// [`Namespace::add`] runs.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has neither a handler nor an image",
     label = "nothing to run",
-    note = "give it code with `.serve(handler)` or `.run(handler)`, or a container image with `.image(reference)`"
+    note = "give it code with `.handler(f)`, a plain `async fn` of what it is given, or a container image with `.image(reference)`"
 )]
 pub trait Workload: Kind {}
+
+/// What [`Namespace::add`] takes: a Deployment, Job or CronJob that has
+/// code or an image, as a value or as the type that declares it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a workload with something to run",
+    label = "not a Deployment, Job or CronJob with a handler or an image",
+    note = "give a Deployment, Job or CronJob its code with `.handler(f)`, a plain `async fn` of what it is given, or a container image with `.image(reference)`"
+)]
+pub trait Runs {
+    #[doc(hidden)]
+    type Workload: Workload;
+    #[doc(hidden)]
+    fn workload(self, stack: &spelter::StackInfo) -> Self::Workload;
+}
+
+// Report what ns.add was given, not the bound inside: a Deployment
+// without code would otherwise be reported as bindings a pod cannot be
+// given.
+#[diagnostic::do_not_recommend]
+impl<D: Declare> Runs for D
+where
+    D::Resource: Workload,
+{
+    type Workload = D::Resource;
+    fn workload(self, stack: &spelter::StackInfo) -> D::Resource {
+        self.declare(stack)
+    }
+}
 
 impl<B: Bindings<Pod>> Kind for Deployment<B> {
     fn parts(&self) -> &Parts {
@@ -810,20 +855,59 @@ impl Namespace {
     /// ([`Scope::on_settle`]). Its ID is its Kubernetes name, and its
     /// ServiceAccount, Role, RoleBinding and Service have IDs below it, such
     /// as `redirect/Service`.
+    ///
+    /// A mistake in it is reported with the program's other mistakes once
+    /// the program has finished, with the `ns.add` it was made in, as
+    /// `cx.add` collects its own.
     #[track_caller]
-    pub fn add<D: Declare>(&self, workload: D) -> Result<Deployed>
-    where
-        D::Resource: Workload,
-    {
-        let mut workload = workload.declare(self.cx.info());
+    pub fn add<D: Runs>(&self, workload: D) -> Deployed {
+        let added = format!(
+            "ns.add({}) at {}",
+            plain(std::any::type_name::<D>()),
+            std::panic::Location::caller()
+        );
+        let workload = workload.workload(self.cx.info());
         let id = workload.parts().id().to_owned();
-        let name = dns(&id);
+        let port = workload.port();
+        match self.place(workload, &added) {
+            Ok(deployed) => deployed,
+            Err(error) => {
+                let error = error.context(added);
+                self.cx.on_settle(move || Err(error));
+                // Callers are told what is wrong here, not that the
+                // workload they bind is missing.
+                let service = port.and_then(|port| self.service(&id, &dns(&id), port).ok());
+                Deployed {
+                    workload: self.cx.reference::<Object>(&id),
+                    service,
+                    name: dns(&id),
+                    namespace: self.name.clone(),
+                    port,
+                }
+            }
+        }
+    }
+
+    /// Check a workload and declare it once the program has finished.
+    #[track_caller]
+    fn place<W: Workload>(&self, workload: W, added: &str) -> Result<Deployed> {
+        let id = workload.parts().id().to_owned();
+        let name = crate::namespace::named("workload", &id)?;
+        // Before a workload was built from a handler, its object had the ID
+        // `{id}/Workload`. A stack deployed then moves to this ID by itself,
+        // and its companions, whose IDs did not change, stay where they are.
+        let mut workload = workload.renamed_from(format!("{id}/Workload"));
         // What is completed at the settle step keeps this source location.
         let scope = at_caller(&self.cx);
         self.note_workload(&id, Resource::declaration(&workload).removal());
         let (rust, port, ready) = (workload.rust(), workload.port(), workload.reports_ready());
         let first = workload.runs_first();
-        let given = D::Resource::grants(&self.cx)?;
+        let given = W::grants(&self.cx);
+        // The declared types that bindings named as Service<T>, for a
+        // Service that is missing at the end.
+        let named = crate::bindings::named_services();
+        let given = given?;
+        self.catalog.lock().unwrap().named.extend(named);
         let parts = workload.parts_mut();
         if parts.user.is_none_or(|uid| uid <= 0) {
             bail!("workloads must use a non-root UID");
@@ -866,11 +950,13 @@ impl Namespace {
             self.catalog.lock().unwrap().first.push(handle.clone());
         }
         let ns = self.clone();
+        let added = added.to_owned();
         self.cx.on_settle(move || {
             // The pod needs only the handler. Its object is the deployer's.
             if !scope.is_runtime() {
                 let catalog = ns.catalog.lock().unwrap();
-                complete(&mut workload, &ns, given, accesses, &catalog)?;
+                complete(&mut workload, &ns, given, accesses, &catalog)
+                    .map_err(|error| error.context(added))?;
             }
             scope.add(workload);
             Ok(())
@@ -917,6 +1003,7 @@ impl Namespace {
         let (Some(port), Some(service)) = (target.port, &target.service) else {
             bail!("Ingress {id} needs a Service");
         };
+        let name = crate::namespace::named("Ingress", id)?;
         if target.namespace != self.name || class.is_empty() || host.is_empty() {
             bail!("Ingress {id} needs a class, a host and a Service in the same namespace");
         }
@@ -924,7 +1011,7 @@ impl Namespace {
             &self.cx,
             id,
             json!({
-                "apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":dns(id)},
+                "apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":name},
                 "spec":{"ingressClassName":class,"rules":[{"host":host,"http":{"paths":[{
                     "path":"/","pathType":"Prefix",
                     "backend":{"service":{"name":target.name,"port":{"number":port}}}
@@ -1219,6 +1306,11 @@ impl Parts {
             match access {
                 Access::Service { name, port } => {
                     let Some(service) = catalog.services.get(&name) else {
+                        if let Some(declared) = catalog.named.get(&name) {
+                            bail!(
+                                "{who} needs Service {name}:{port}, which the Deployment {declared} declares, but nothing adds {declared} to this namespace. Add it with ns.add({declared})"
+                            );
+                        }
                         return Err(missing(
                             &who,
                             "Service",
@@ -1448,6 +1540,25 @@ fn mount(template: &mut Value, volume: &str, path: &str, empty_dir: Value) {
         .as_array_mut()
         .unwrap()
         .push(json!({"name":volume,"emptyDir":empty_dir}));
+}
+
+/// A type's name as a program writes it: each path without its modules,
+/// as `Deployment<Redirect>` for `spelter_kubernetes::workload::Deployment<links::redirect::Redirect>`.
+pub(crate) fn plain(name: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in name.chars().chain([' ']) {
+        if c.is_alphanumeric() || c == '_' || c == ':' {
+            word.push(c);
+            continue;
+        }
+        out.push_str(word.rsplit("::").next().unwrap_or_default());
+        word.clear();
+        if c != ' ' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Pod labels and selectors. The common name label alone is shared with

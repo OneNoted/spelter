@@ -1,0 +1,13 @@
+error[E0277]: `spelter_kubernetes::Deployment<NoHandler>` is not a workload with something to run
+ --> tests/ui/workload_without_code.rs:7:12
+  |
+7 |     ns.add(Deployment::new("web").port(8080));
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ not a Deployment, Job or CronJob with a handler or an image
+  |
+  = help: the trait `spelter_kubernetes::workload::Runs` is not implemented for `spelter_kubernetes::Deployment<NoHandler>`
+  = note: give a Deployment, Job or CronJob its code with `.handler(f)`, a plain `async fn` of what it is given, or a container image with `.image(reference)`
+note: required by a bound in `spelter_kubernetes::workload::<impl Namespace>::add`
+ --> src/workload.rs
+  |
+  |     pub fn add<D: Runs>(&self, workload: D) -> Deployed {
+  |                   ^^^^ required by this bound in `spelter_kubernetes::workload::<impl Namespace>::add`

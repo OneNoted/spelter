@@ -13,7 +13,7 @@ running on Kubernetes.
 ```rust
 spelter::declare! {
     /// Follows a short link and queues the click.
-    pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").serve(serve);
+    pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").handler(serve);
 }
 
 /// What the service is given: a database login that may only read, the
@@ -43,8 +43,10 @@ async fn follow(
 ```
 
 Each field is a typed binding: Spelter grants it when it deploys and
-connects it in the pod. The handler is a plain `async fn`. Spelter listens,
-answers the readiness probe and drains requests when the pod stops. The
+connects it in the pod. The handler is a plain `async fn`, and what it
+returns says how it runs: a `Router` is served, so Spelter listens, answers
+the readiness probe and drains requests when the pod stops, and `()` is a
+process that runs until it ends or is told to stop. The
 [analytics worker](examples/links/src/analytics.rs) gets the consumer
 credential and a different database role.
 

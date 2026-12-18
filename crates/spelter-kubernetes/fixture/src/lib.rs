@@ -41,13 +41,13 @@ pub struct Unreachable {
 
 spelter::declare! {
     /// A worker whose binding never connects.
-    pub Consumer: Deployment<Unreachable> = Deployment::new("consumer").run(wait).build(image());
+    pub Consumer: Deployment<Unreachable> = Deployment::new("consumer").handler(wait).build(image());
     /// A worker with no bindings that runs until it is stopped.
-    pub Idle: Deployment<()> = Deployment::new("idle").run(idle).build(image());
+    pub Idle: Deployment<()> = Deployment::new("idle").handler(idle).build(image());
     /// A job with no bindings that says hello and finishes.
-    pub Hello: Job<()> = Job::new("hello").run(hello).build(image());
+    pub Hello: Job<()> = Job::new("hello").handler(hello).build(image());
     /// [`probe`], as a job.
-    pub Probe: Job<()> = Job::new("probe").run(probe).build(image());
+    pub Probe: Job<()> = Job::new("probe").handler(probe).build(image());
 }
 
 async fn wait(_: Unreachable) -> Result<()> {
@@ -124,9 +124,9 @@ pub fn image() -> RustImage {
 pub async fn stack(cx: Scope) -> Result<()> {
     let ns = Namespace::existing(&cx, "fixture");
     ns.existing_service("queue", 6379)?;
-    ns.add(Consumer)?;
-    ns.add(Idle)?;
-    ns.add(Hello)?;
-    ns.add(Probe)?;
+    ns.add(Consumer);
+    ns.add(Idle);
+    ns.add(Hello);
+    ns.add(Probe);
     Ok(())
 }

@@ -21,7 +21,7 @@ const STORE: &str =
 
 spelter::declare! {
     StoreServer: Deployment = Deployment::new("store").image(STORE).port(5432);
-    ApiServer: Deployment<Connected<Api>> = Deployment::new("api").run(answer).port(8080);
+    ApiServer: Deployment<Connected<Api>> = Deployment::new("api").handler(answer).port(8080);
 }
 
 #[derive(Bindings)]
@@ -62,8 +62,8 @@ fn app(message: &'static str) -> spelter::App {
             let ns = Namespace::stage(&cx.with_provider::<Kubernetes>("west"))?;
             ns.random_secret("database", &["reader", "writer"])?;
             ns.config_map("settings", [("message", message)])?;
-            ns.add(StoreServer)?;
-            ns.add(ApiServer)?;
+            ns.add(StoreServer);
+            ns.add(ApiServer);
             Ok(())
         })
 }
@@ -202,11 +202,11 @@ async fn configuration_errors_are_local_and_explain_the_missing_key_or_port() {
                 "database",
                 &[if case == "secret" { "reader" } else { "writer" }],
             )?;
-            let mut pod = Deployment::new("api").run(idle::<Client>);
+            let mut pod = Deployment::new("api").handler(idle::<Client>);
             if case == "variable" {
                 pod = pod.env("SPELTER_KEY_WRITER", "bad");
             }
-            ns.add(pod)?;
+            ns.add(pod);
             Ok(())
         });
         let err = stack.document(&Options::stage("dev")).await.unwrap_err();
@@ -328,16 +328,16 @@ async fn inspecting_a_rust_application_never_invokes_the_image_build() -> Result
         let ns = Namespace::stage(&cx)?;
         ns.add(
             Deployment::new("api")
-                .run(idle::<()>)
+                .handler(idle::<()>)
                 .port(8080)
                 .build(image()),
-        )?;
-        ns.add(Job::new("migration").run(idle::<()>).build(image()))?;
+        );
+        ns.add(Job::new("migration").handler(idle::<()>).build(image()));
         ns.add(
             CronJob::new("cleanup", "0 * * * *")
-                .run(idle::<()>)
+                .handler(idle::<()>)
                 .build(image()),
-        )?;
+        );
         Ok(())
     });
     let opts = Options::stage("preview");
@@ -401,15 +401,15 @@ async fn credentials_follow_consumers_and_shared_generated_keys_have_one_owner()
                     .image("postgres")
                     .secret::<NotNeeded>("POSTGRES_PASSWORD")
                     .secret::<Password>("POSTGRES_PASSWORD"),
-            )?;
-            ns.add(Deployment::new("api").run(idle::<Credentials>))?;
-            ns.add(Deployment::new("worker").run(idle::<Credentials>))?;
+            );
+            ns.add(Deployment::new("api").handler(idle::<Credentials>));
+            ns.add(Deployment::new("worker").handler(idle::<Credentials>));
             if collision {
                 ns.add(
                     Deployment::new("bad")
                         .image("bad")
                         .secret::<Collision>("WRONG"),
-                )?;
+                );
             }
             Ok(())
         })
@@ -472,7 +472,7 @@ async fn account(account: Account) -> Result<axum::Router> {
 
 spelter::declare! {
     AccountService: Deployment<Account> =
-        Deployment::new("account").serve(account).port(8081).readiness("/health");
+        Deployment::new("account").handler(account).port(8081).readiness("/health");
 }
 
 #[derive(Bindings)]
@@ -485,8 +485,8 @@ async fn calling_a_rust_service_passes_its_address_only() -> Result<()> {
     let app = Stack::new("web").program(|cx| async move {
         let ns = Namespace::stage(&cx)?;
         ns.random_secret("database", &["writer"])?;
-        ns.add(AccountService)?;
-        ns.add(Deployment::new("proxy").run(idle::<Proxy>))?;
+        ns.add(AccountService);
+        ns.add(Deployment::new("proxy").handler(idle::<Proxy>));
         Ok(())
     });
     let options = Options::stage("test");
@@ -574,7 +574,7 @@ async fn key_rules_apply_to_raw_manifests_and_borrowed_sources() {
                     } else {
                         pod.config_key("PORT", "shared", &key)
                     };
-                    Namespace::existing(&cx, "demo").add(pod)?;
+                    Namespace::existing(&cx, "demo").add(pod);
                     Ok(())
                 }
             });
@@ -603,7 +603,7 @@ async fn only_an_explicit_replica_count_is_declared() -> Result<()> {
     async fn replicas(configure: fn(Deployment) -> Deployment) -> Result<Value> {
         let app = Stack::new("web").program(move |cx| async move {
             let api = configure(Deployment::new("api").image("api"));
-            Namespace::existing(&cx, "demo").add(api)?;
+            Namespace::existing(&cx, "demo").add(api);
             Ok(())
         });
         let doc = app.document(&Options::stage("dev")).await?;
@@ -625,13 +625,13 @@ async fn declaration_order_does_not_change_the_document() -> Result<()> {
         Stack::new("blog").program(move |cx| async move {
             let ns = Namespace::stage(&cx)?;
             if consumers_first {
-                ns.add(ApiServer)?;
+                ns.add(ApiServer);
             }
             ns.random_secret("database", &["reader", "writer"])?;
             ns.config_map("settings", [("message", "hi")])?;
-            ns.add(StoreServer)?;
+            ns.add(StoreServer);
             if !consumers_first {
-                ns.add(ApiServer)?;
+                ns.add(ApiServer);
             }
             Ok(())
         })
@@ -685,7 +685,7 @@ async fn a_namespace_kept_past_the_program_still_completes_its_workloads() -> Re
                 .image("api")
                 .config_key("MESSAGE", "settings", "message")
                 .port(8080),
-        )?;
+        );
         // A clone that outlives the program, as a closure that runs at
         // deploy time keeps it.
         let kept = ns.clone();
@@ -708,7 +708,7 @@ async fn work_left_for_the_end_of_the_program_reports_its_own_error() {
             Deployment::new("api")
                 .image("api")
                 .config_key("MESSAGE", "setings", "message"),
-        )?;
+        );
         ns.config_map("settings", [("message", "hi")])?;
         ns.rotate_secret("session", 1)?;
         Ok(())
@@ -735,7 +735,7 @@ async fn an_undeclared_config_map_must_be_declared_or_borrowed_explicitly() -> R
     async fn error<B: Bindings<spelter_kubernetes::Pod> + 'static>(borrow: bool) -> Option<String> {
         let app = Stack::new("blog").program(move |cx| async move {
             let ns = Namespace::stage(&cx)?;
-            ns.add(Deployment::new("api").run(idle::<B>))?;
+            ns.add(Deployment::new("api").handler(idle::<B>));
             ns.config_map("settings", [("message", "hi")])?;
             if borrow {
                 ns.existing_config_map("shared-settings")?;
@@ -767,7 +767,7 @@ async fn an_http_handler_is_served_on_8080_and_asked_at_ready() -> Result<()> {
         Ok(axum::Router::new())
     }
     let app = Stack::new("web").program(|cx| async move {
-        let web = Namespace::stage(&cx)?.add(Deployment::new("web").serve(routes))?;
+        let web = Namespace::stage(&cx)?.add(Deployment::new("web").handler(routes));
         Ok(spelter::outputs! { service: web.name(), port: web.port() })
     });
     let doc = app.document(&Options::stage("dev")).await?.write();
@@ -787,12 +787,12 @@ async fn an_http_handler_is_served_on_8080_and_asked_at_ready() -> Result<()> {
 async fn the_programs_workloads_wait_for_a_job_that_runs_first() -> Result<()> {
     let app = Stack::new("web").program(|cx| async move {
         let ns = Namespace::stage(&cx)?;
-        ns.add(Deployment::new("web").run(idle::<()>))?;
-        ns.add(CronJob::new("nightly", "0 3 * * *").run(idle::<()>))?;
-        ns.add(Job::new("report").run(idle::<()>))?;
+        ns.add(Deployment::new("web").handler(idle::<()>));
+        ns.add(CronJob::new("nightly", "0 3 * * *").handler(idle::<()>));
+        ns.add(Job::new("report").handler(idle::<()>));
         // Added after what waits for it: the order does not matter.
-        ns.add(Job::new("migrate").run(idle::<()>).runs_first())?;
-        ns.add(StoreServer)?;
+        ns.add(Job::new("migrate").handler(idle::<()>).runs_first());
+        ns.add(StoreServer);
         Ok(())
     });
     let graph = app.graph(&Options::stage("dev")).await?;
@@ -833,8 +833,8 @@ async fn a_workload_is_added_to_a_namespace_and_a_caller_needs_its_port() {
 
     let caller = Stack::new("web").program(|cx| async move {
         let ns = Namespace::stage(&cx)?;
-        ns.add(Worker)?;
-        ns.add(Deployment::new("caller").run(idle::<Caller>))?;
+        ns.add(Worker);
+        ns.add(Deployment::new("caller").handler(idle::<Caller>));
         Ok(())
     });
     let error = report(caller).await;
@@ -1003,8 +1003,8 @@ fn stage(
             Content::ClaimLetGo => {
                 drop(ns.apply_with("data", claim("data"), RemovalPolicy::Destroy)?)
             }
-            Content::Workload => drop(ns.add(Deployment::new("web").image("web"))?),
-            Content::KeptWorkload => drop(ns.add(Deployment::new("web").image("web").retain())?),
+            Content::Workload => drop(ns.add(Deployment::new("web").image("web"))),
+            Content::KeptWorkload => drop(ns.add(Deployment::new("web").image("web").retain())),
             Content::StatefulSet => drop(ns.apply(
                 "db",
                 json!({"apiVersion":"apps/v1",
@@ -1133,5 +1133,122 @@ async fn nothing_kept_is_declared_inside_a_namespace_that_goes() -> Result<()> {
         }
     }
     assert!(accepted > 64, "{accepted}");
+    Ok(())
+}
+
+async fn backend(_: ()) -> Result<axum::Router> {
+    Ok(axum::Router::new())
+}
+
+spelter::declare! {
+    Backend: Deployment<()> = Deployment::new("backend").handler(backend);
+}
+
+#[allow(dead_code)]
+#[derive(Bindings)]
+struct Front {
+    backend: Service<Backend>,
+}
+
+async fn mistakes(program: fn(&Namespace) -> Result<()>) -> String {
+    let app = Stack::new("web").program(move |cx| async move {
+        program(&Namespace::stage(&cx)?)?;
+        Ok(())
+    });
+    app.document(&Options::stage("dev"))
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+/// A caller that binds `Service<Backend>` while nothing adds `Backend` is
+/// told to add it, and where the caller was added.
+#[tokio::test]
+async fn a_missing_service_names_the_ns_add_that_declares_it() {
+    let line = line!() + 2;
+    let error = mistakes(|ns| {
+        ns.add(Deployment::new("front").handler(idle::<Front>));
+        Ok(())
+    })
+    .await;
+    assert!(
+        error.contains("ns.add(Backend)")
+            && error.contains(&format!(
+                "ns.add(Deployment<Front>) at {}:{line}:12",
+                file!()
+            ))
+            && !error.contains("existing_service"),
+        "{error}"
+    );
+}
+
+/// `ns.add` collects its mistakes with where each was made and reports them
+/// together, as `cx.add` does, and an ID that is not a Kubernetes name is
+/// refused rather than changed.
+#[tokio::test]
+async fn ns_add_collects_mistakes_and_refuses_ids_that_are_not_names() {
+    let error = mistakes(|ns| {
+        ns.add(Deployment::new("Bad_Name").image("web"));
+        ns.add(Deployment::new("root").image("web").run_as(0));
+        Ok(())
+    })
+    .await;
+    assert!(
+        error.contains("\"Bad_Name\" is its Kubernetes name")
+            && error.contains("DNS label")
+            && !error.contains("bad-name-")
+            && error.contains("non-root UID"),
+        "{error}"
+    );
+    assert_eq!(
+        error.matches("ns.add(Deployment) at ").count(),
+        2,
+        "{error}"
+    );
+    let error = mistakes(|ns| {
+        ns.config_map("Settings", [("mode", "demo")])?;
+        Ok(())
+    })
+    .await;
+    assert!(error.contains("the ConfigMap ID \"Settings\""), "{error}");
+}
+
+/// Two workloads with one name are reported with both places.
+#[tokio::test]
+async fn two_workloads_with_one_name_name_both_places() {
+    let first = line!() + 2;
+    let error = mistakes(|ns| {
+        ns.add(Deployment::new("web").image("one"));
+        ns.add(Deployment::new("web").image("two"));
+        Ok(())
+    })
+    .await;
+    let file = file!();
+    assert!(
+        error.contains("declared twice")
+            && error.contains(&format!("{file}:{first}:12"))
+            && error.contains(&format!("{file}:{}:12", first + 1)),
+        "{error}"
+    );
+}
+
+/// A stack deployed before workloads were built from handlers had each
+/// workload's object at `ID/Workload`. The workload names that ID as its
+/// former one, so the next deploy moves it without the program saying so.
+#[tokio::test]
+async fn a_workload_claims_the_id_it_had_before_it_was_built_from_a_handler() -> Result<()> {
+    let app = Stack::new("web").program(|cx| async move {
+        let ns = Namespace::stage(&cx.scope("app"))?;
+        ns.add(Deployment::new("web").image("web").port(80));
+        ns.add(Job::new("migrate").handler(idle::<()>));
+        Ok(())
+    });
+    let document = app.document(&Options::stage("dev")).await?;
+    for (id, former) in [
+        ("app/web", "app/web/Workload"),
+        ("app/migrate", "app/migrate/Workload"),
+    ] {
+        assert_eq!(document.resource(id).unwrap().former, [former], "{id}");
+    }
     Ok(())
 }

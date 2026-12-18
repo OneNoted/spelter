@@ -12,7 +12,7 @@ use crate::{
 spelter::declare! {
     /// Counts clicks into the database, as one consumer of the stream.
     pub AnalyticsWorker: Deployment<Analytics> =
-        Deployment::new("analytics").run(count).recreate();
+        Deployment::new("analytics").handler(count).recreate();
 }
 
 #[derive(Bindings)]

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 use spelter::{Bindings, Data, Declare, Error, Host, Result};
@@ -68,7 +68,8 @@ pub fn service_grant(name: &str, port: u16) -> spelter::Grant<Pod, String> {
     })
 }
 
-/// Something that has a Kubernetes Service: a [`Deployment`](crate::Deployment).
+/// Something that has a Kubernetes Service: a [`Deployment`](crate::Deployment)
+/// whose handler returns a `Router`, or an image's with a port.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no Kubernetes Service",
     label = "only a Deployment serves",
@@ -84,7 +85,7 @@ pub trait Serves: crate::workload::Kind {}
 /// use spelter_kubernetes::{Job, Service};
 ///
 /// spelter::declare! {
-///     pub Cleanup: Job<()> = Job::new("cleanup").run(|_: ()| async { Ok(()) });
+///     pub Cleanup: Job<()> = Job::new("cleanup").handler(|_: ()| async { Ok(()) });
 /// }
 ///
 /// // A Job has no Service.
@@ -142,6 +143,12 @@ impl<S: Declare<Resource: Serves> + Default + 'static> Bindings<Pod> for Service
     fn grant(cx: &spelter::Scope) -> Result<spelter::Grant<Pod, String>> {
         let server = S::default().declare(cx.info());
         let (name, port) = crate::workload::Kind::endpoint(&server)?;
+        NAMED.with_borrow_mut(|named| {
+            named.insert(
+                name.clone(),
+                crate::workload::plain(std::any::type_name::<S>()),
+            );
+        });
         Ok(service_grant(&name, port))
     }
 
@@ -155,6 +162,20 @@ impl<S: Declare<Resource: Serves> + Default + 'static> Bindings<Pod> for Service
         }
         Ok(service)
     }
+}
+
+thread_local! {
+    /// The declared types that bindings named as `Service<T>`, by the
+    /// Service's name, since the namespace that adds the caller last took
+    /// them. A namespace reports a missing Service with the `ns.add` that
+    /// would declare it. `ns.add` asks for grants and takes these in one
+    /// synchronous call, so they are the caller's own.
+    static NAMED: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// The declared types named as `Service<T>` since this was last called.
+pub(crate) fn named_services() -> BTreeMap<String, String> {
+    NAMED.with_borrow_mut(std::mem::take)
 }
 
 /// One mounted key. A client may be generic over the credential it needs.

@@ -132,8 +132,8 @@ use spelter::prelude::*;
 use spelter_kubernetes::{Deployment, Job, Namespace, Service};
 
 declare! {
-    pub Api: Deployment<Store> = Deployment::new("api").serve(serve).replicas(2);
-    pub Migrate: Job<Store> = Job::new("migrate").run(migrate).runs_first();
+    pub Api: Deployment<Store> = Deployment::new("api").handler(serve).replicas(2);
+    pub Migrate: Job<Store> = Job::new("migrate").handler(migrate).runs_first();
     pub Postgres: Deployment = Deployment::new("postgres").image(POSTGRES).port(5432);
 }
 
@@ -154,35 +154,50 @@ async fn migrate(store: Store) -> Result<()> {
 
 async fn stack(cx: Scope) -> Result<Outputs> {
     let ns = Namespace::stage(&cx)?;
-    ns.add(Postgres)?;
-    ns.add(Migrate)?;
-    let api = ns.add(Api)?;
+    ns.add(Postgres);
+    ns.add(Migrate);
+    let api = ns.add(Api);
     Ok(outputs! { service: api.name(), port: api.port() })
 }
 ```
 
-- `.serve(handler)` serves HTTP. The handler returns its routes. Spelter
-  listens on port 8080 unless `.port(n)` says otherwise, answers the
-  readiness probe at `/ready` unless the routes answer it themselves, and
-  finishes the requests in flight when the pod is asked to stop. Use
-  `.readiness(path)` for another path.
-- `.run(handler)` runs a process that is not HTTP. A Deployment without a
-  port is ready once what it is given has connected and its own code has
-  started. The process owns its lifecycle: select on
-  `spelter_kubernetes::shutdown()` to stop cleanly on SIGTERM.
+`.handler(f)` attaches the code, as it does on a Lambda function or a
+Worker, and what `f` returns says how the pod runs it:
+
+- A `Router` is served. Spelter listens on port 8080 unless `.port(n)`
+  says otherwise, answers the readiness probe at
+  `/ready` unless the routes answer it themselves, and finishes the
+  requests in flight when the pod is asked to stop. Use `.readiness(path)`
+  for another path. Only a served Deployment, or an image's with a port,
+  can be called as `Service<T>`.
+- `()` is a process that is not HTTP, such as a queue consumer, which runs
+  until it ends or is told to stop. A Deployment without a port is ready
+  once what it is given has connected and its own code has started.
+  Select on `spelter_kubernetes::shutdown()` to stop cleanly on SIGTERM.
+  A Job's and a CronJob's handler return `()` and run to completion.
 - `.image(reference)` runs a container image built elsewhere. Only such a
   workload has `command`, `args`, `run_as`, `writable_root`, `secret`,
   `secret_key` and `config_key`, since a handler's command is this program.
-  A workload with neither a handler nor an image does not compile.
+  A workload with neither a handler nor an image does not compile, and
+  the compiler says to give it `.handler(f)` or `.image(reference)`.
 - `Job::runs_first()` makes every other workload in the namespace that
   runs this program wait until the Job has completed, as services wait
   for their migration. `.after(&deployed)` orders one workload after
   another.
 
-A workload's ID is its Kubernetes name. Its ServiceAccount, its Role and
+A workload's ID is its Kubernetes name, so it must be a DNS label:
+lowercase letters, digits and `-`. Its ServiceAccount, its Role and
 RoleBinding when it reads ConfigMaps through the API, and its Service when
 it has a port, go with it, with IDs below it such as `api/Service`. They
-follow its removal policy, protection, provider and renames.
+follow its removal policy, protection, provider and renames. A stack
+deployed before workloads were built from handlers had each workload's
+object at `api/Workload`; it moves to `api` on the next deploy without the
+program saying so.
+
+`ns.add` returns what the workload became, not a `Result`. A mistake in
+it, such as a binding that names a ConfigMap nobody declares, is reported
+with the program's other mistakes once the program has finished, with the
+`ns.add` and the source line it was made at, as `cx.add` collects its own.
 
 One `main` deploys the stack and runs in every pod.
 
@@ -206,10 +221,9 @@ an actual `repository@sha256:…` digest for a [saved approval](approvals.md).
 derives a dedicated name from the stack and stage. `Namespace::dedicated`
 takes a name directly. **Deleting a dedicated namespace also deletes
 objects added by others, and every claim's data in it.** Never use it for
-a shared namespace. A dedicated namespace is therefore
-[retained](#what-holds-data) when its stage is destroyed. Say
-`Namespace::stage(&cx)?.destroy()` for a stage whose data may go with it,
-such as a demo.
+a shared namespace. A dedicated namespace goes with its stage when nothing
+declared in it is kept, as in Links. When something in it is kept, such as
+a claim, the namespace is [kept](#what-holds-data) too.
 
 Every workload gets its own ServiceAccount. The pod runs as non-root with
 a read-only root filesystem, a default seccomp profile, no added
@@ -314,25 +328,45 @@ not automatically have a readiness or permissions model.
 ### What holds data
 
 Deleting some objects loses what cannot be recreated: a
-PersistentVolumeClaim's or PersistentVolume's data, a StatefulSet's claims,
-every custom resource of a CustomResourceDefinition, and everything in a
-dedicated namespace. These are retained when they are removed from the
-program, replaced, for example by a rename that changes their name, or
-when their stage is destroyed: Spelter forgets them and leaves them in the
-cluster. So is any object a chart marks `helm.sh/resource-policy: keep`, as
-Helm does. A plan shows `retain on removal` when such an object is first
-declared, and `forget … retained` or `retain "…"` where it would otherwise
-have deleted it.
+PersistentVolumeClaim's or PersistentVolume's data, a StatefulSet's claims
+and every custom resource of a CustomResourceDefinition. These are
+retained when they are removed from the program or their stage is
+destroyed: Spelter forgets them and leaves them in the cluster. So is any
+object a chart marks `helm.sh/resource-policy: keep`, as Helm does. A plan
+shows `retain on removal` when such an object is first declared, and
+`forget … retained` where it would otherwise have deleted it. Wherever a
+plan deletes one, or stops keeping one, it says what goes with it: `this
+also deletes the data in its volume`.
+
+Kubernetes deletes a namespace's contents with it, so a dedicated namespace
+is kept when something declared in it is kept, by default or by the
+program's choice, and goes with its stage otherwise.
 
 A scope's policy only makes this stronger: a protecting scope protects
 them, and a destroying scope does not destroy them. To let one go, say so
-on it: `ns.apply_with("cache", claim, RemovalPolicy::Destroy)`,
-`Object::new(...).destroy()`, or `.destroy()` on a dedicated namespace. A
-namespace that may go takes everything in it, so what holds data in it
-goes too, and a plan lists each such object as deleted rather than call
-one retained. Say `.destroy()` when the namespace is created, before
-anything is added to it. A chart's objects take Helm's policy. Delete a
-retained object yourself once its data may go.
+on it: `ns.apply_with("cache", claim, RemovalPolicy::Destroy)` or
+`Object::new(...).destroy()`. `.destroy()` on a dedicated namespace takes
+everything in it, data included: what holds data in it goes too, and a
+plan lists each such object as deleted with what it holds. Say it when the
+namespace is created, before anything is added to it. Something in it
+that is kept by its own choice or its scope's is refused, naming both, so
+a plan never calls retained an object that the namespace's deletion
+takes. A chart's objects take Helm's policy. Delete a retained object
+yourself once its data may go.
+
+An ID names one object. Changing an object's kind or API group under its
+ID is refused, and so is changing the name or namespace of one that holds
+data, a namespace included: give the new object its own ID, and the old
+one leaves the stack under the policy it was deployed with. A name or
+namespace change of what can be recreated, such as a Job whose name
+follows its template or a renamed ConfigMap, stays a replacement.
+
+What a deploy or destroy kept stays in the cluster with this stack and
+stage written on it. Declaring it again is refused with that reason until
+the deploy says `--adopt`, which takes it back as it is, a namespace
+included. An object that another stack, or nobody, wrote is refused
+without `--adopt` as before, and a namespace or chart's cluster object
+that this stack did not write is never taken over.
 
 ## Reconciliation
 

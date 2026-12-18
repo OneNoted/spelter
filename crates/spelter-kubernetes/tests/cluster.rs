@@ -156,7 +156,7 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
                     let namespace = Namespace::dedicated(&cx, name)?.destroy();
                     let settings = namespace.config_map("settings", [("revision", rev)])?;
                     let migration =
-                        namespace.add(Job::new("migrate").image(ALPINE).command(["echo", rev]))?;
+                        namespace.add(Job::new("migrate").image(ALPINE).command(["echo", rev]));
                     let web = namespace.add(
                         Deployment::new("web")
                             .image(ALPINE)
@@ -167,7 +167,7 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
                             .memory_mib(24)
                             .env("REVISION", rev)
                             .command(["sh", "-c", "while :; do nc -l -p 8080 </dev/null; done"]),
-                    )?;
+                    );
                     namespace.ingress("public", "test", "web.example.org", &web)?;
                     namespace.add(
                         CronJob::new("housekeeping", "0 1 * * *")
@@ -175,7 +175,7 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
                             .read_config_map("settings")
                             .after(&settings)
                             .command(["echo", "done"]),
-                    )?;
+                    );
                     Ok(())
                 }
             })
@@ -356,7 +356,7 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
             let name = name.clone();
             async move {
                 let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                namespace.add(kubernetes_fixture::Hello)?;
+                namespace.add(kubernetes_fixture::Hello);
                 Ok(())
             }
         });
@@ -549,7 +549,7 @@ async fn a_failed_rollout_can_be_corrected_in_place() -> Result<()> {
                             .image("docker.io/library/alpine:3.23")
                             .progress_deadline_seconds(8)
                             .command(["sh", "-c", command]),
-                    )?;
+                    );
                     Ok(())
                 }
             })
@@ -605,7 +605,7 @@ async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -
             async move {
                 let namespace = Namespace::dedicated(&cx, name)?.destroy();
                 let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
-                namespace.add(Deployment::new("web").image(image).replicas(0))?;
+                namespace.add(Deployment::new("web").image(image).replicas(0));
                 Ok(())
             }
         });
@@ -674,7 +674,7 @@ async fn access_added_by_other_managers_is_visible_even_outside_declared_fields(
                         .read_config_map("theme")
                         .port(8080)
                         .replicas(0),
-                )?;
+                );
                 Ok(())
             }
         });
@@ -776,7 +776,7 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
                     if let Some(count) = replicas {
                         api = api.replicas(count);
                     }
-                    ns.add(api)?;
+                    ns.add(api);
                     Ok(())
                 }
             })
@@ -872,9 +872,9 @@ async fn a_typed_worker_is_ready_only_once_its_bindings_connect() -> Result<()> 
                     let ns = Namespace::dedicated(&cx, name)?.destroy();
                     if broken {
                         ns.existing_service("queue", 6379)?;
-                        ns.add(Consumer)?;
+                        ns.add(Consumer);
                     } else {
-                        ns.add(Idle)?;
+                        ns.add(Idle);
                     }
                     Ok(())
                 }
@@ -935,7 +935,7 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
                             "-c",
                             "echo booting; echo 'cannot reach the queue' >&2; sleep 1; exit 3",
                         ]),
-                )?;
+                );
                 Ok(())
             }
         });
@@ -1555,7 +1555,7 @@ async fn a_stage_that_keeps_nothing_goes_with_its_namespace_and_deploys_again() 
                     Deployment::new("idle")
                         .image(ALPINE)
                         .command(["sh", "-c", IDLE]),
-                )?;
+                );
                 Ok(())
             }
         });
@@ -1822,7 +1822,7 @@ async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes()
                             .image(ALPINE)
                             .config_key("GREETING", "page", "greeting")
                             .command(["sh", "-c", IDLE]),
-                    )?;
+                    );
                     ns.config_map("page", [("greeting", greeting)])?;
                     Ok(())
                 }
@@ -1901,7 +1901,7 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
                             .secret_key("TOKEN", "api-token", "token")
                             .secret::<Session>("SESSION")
                             .command(["sh", "-c", IDLE]),
-                    )?;
+                    );
                     if let Some(rotation) = rotation {
                         ns.rotate_secret("session", rotation)?;
                     }
@@ -2038,7 +2038,7 @@ fn labelled_web(
                     .port(8080)
                     .writable_root()
                     .command(["sh", "-c", SERVE]);
-                Namespace::existing(&cx, name).add(change(web))?;
+                Namespace::existing(&cx, name).add(change(web));
                 Ok(())
             }
         })
@@ -2551,9 +2551,9 @@ async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
                 let image = kubernetes_fixture::image().ca_certificates(roots);
                 ns.add(
                     spelter_kubernetes::Job::new("probe")
-                        .run(kubernetes_fixture::probe)
+                        .handler(kubernetes_fixture::probe)
                         .build(image),
-                )?;
+                );
                 Ok(())
             }
         });
@@ -2786,7 +2786,7 @@ async fn admission_substitution(
                 let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
                 let namespace = Namespace::existing(&cx, name);
                 namespace.config_map("page", [("title", "expected")])?;
-                namespace.add(Deployment::new("web").image(image).replicas(0))?;
+                namespace.add(Deployment::new("web").image(image).replicas(0));
                 Ok(())
             }
         });
