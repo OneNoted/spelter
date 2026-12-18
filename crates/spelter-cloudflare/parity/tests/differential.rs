@@ -130,7 +130,7 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
     // Worker, as when each is broken in turn to see that this test notices.
     let calls = worker_parity::the_calls();
     let recorded = std::env::var_os("SPELTER_PARITY_RECORDED");
-    let (live, arrivals): (Vec<(String, Answer)>, Option<Vec<Delivery>>) = match recorded
+    let (live, arrivals): (_, Option<Vec<Delivery>>) = match recorded
         .as_ref()
         .filter(|path| std::path::Path::new(path).exists())
     {
@@ -300,8 +300,18 @@ async fn check_deliveries(
             .iter()
             .any(|d| d.attempt != 2 || !first.iter().any(|a| a.id == d.id && a.body == d.body))
     {
+        let summary = |bodies: &[&str]| {
+            let sample: Vec<_> = bodies
+                .iter()
+                .take(5)
+                .map(|body| body.chars().take(24).collect::<String>())
+                .collect();
+            format!("{} messages starting with {sample:?}", bodies.len())
+        };
         differences.push(format!(
-            "queue retries: Wrangler {redelivered:?}, memory {retried:?}, expected {expected:?}"
+            "queue retries: Wrangler {}, memory {}, expected {expected:?}",
+            summary(&redelivered),
+            summary(&retried.iter().map(String::as_str).collect::<Vec<_>>())
         ));
     }
 }

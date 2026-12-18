@@ -619,7 +619,7 @@ pub async fn run(deps: &CallsDeps, calls: &[Call]) -> Vec<(String, Answer)> {
 }
 
 // https://developers.cloudflare.com/kv/platform/limits/ caps operations per invocation.
-pub const CHUNK: usize = 400;
+pub const CHUNK: usize = 200;
 
 async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
     if request.path() == "/arrived" {
