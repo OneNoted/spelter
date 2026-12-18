@@ -405,6 +405,10 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     identity: request.identity,
                     prior: prior.as_ref().map(|(props, attrs)| Prior { props, attrs }),
                     props: news.as_ref(),
+                    grants: (
+                        &request.inputs.given,
+                        request.prior.map(|prior| &prior.inputs.given),
+                    ),
                     changes: &changes,
                 })
                 .await?;
