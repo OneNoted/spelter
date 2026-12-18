@@ -246,56 +246,8 @@ pub(super) fn explain(g: &Graph, id: &str, field: Option<String>, json: bool) ->
     })
 }
 
-fn declared_value(value: &serde_json::Value) -> Result<serde_json::Value> {
-    use serde_json::Value;
-    use spelter_core::{Expr, Hole, SecretRef, Tree, shown};
-    fn text(expr: &Expr) -> String {
-        match expr {
-            Tree::Null => String::new(),
-            Tree::Bool(value) => value.to_string(),
-            Tree::Number(value) => value.to_string(),
-            Tree::String(value) => shown::joined(value),
-            Tree::Leaf(Hole::Ref(r)) => {
-                shown::reference(&r.resource, r.path.iter().map(String::as_str))
-            }
-            Tree::Leaf(Hole::Secret(SecretRef::Named(name))) => shown::secret([name.as_str()]),
-            Tree::Leaf(Hole::Secret(SecretRef::Held(_))) => shown::SECRET.to_owned(),
-            Tree::Leaf(Hole::Concat(parts)) => parts.iter().map(text).collect(),
-            Tree::Leaf(Hole::External(_) | Hole::Call(_)) => shown::COMPUTED.to_owned(),
-            Tree::List(_) | Tree::Map(_) => shown::VALUE.to_owned(),
-        }
-    }
-    fn show(expr: &Expr) -> Value {
-        match expr {
-            Tree::Map(fields) => Value::Object(
-                fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), show(value)))
-                    .collect(),
-            ),
-            Tree::List(values) => Value::Array(values.iter().map(show).collect()),
-            Tree::String(text) => Value::String(shown::literal(text)),
-            Tree::Leaf(_) => Value::String(text(expr)),
-            _ => expr.write(),
-        }
-    }
-    Ok(show(&Expr::read(value)?))
-}
-
 pub(super) fn permissions(g: &Graph, json: bool) -> Result<()> {
-    let mut permissions = g.permissions();
-    if !permissions.resolved {
-        for resource in permissions.resources.values_mut() {
-            for binding in resource
-                .access
-                .bindings
-                .values_mut()
-                .chain(resource.access.additional.iter_mut())
-            {
-                *binding = declared_value(binding)?;
-            }
-        }
-    }
+    let permissions = g.permissions();
     if json {
         return print_json(&serde_json::to_value(permissions)?);
     }
@@ -327,36 +279,6 @@ pub(super) fn permissions(g: &Graph, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::{AccessReport, SecretUse};
-
-    #[test]
-    fn declared_expressions_are_distinct_from_maps_and_text() {
-        use serde_json::json;
-        let reference = json!({"$ref":["Notes","arn"]});
-        let joined = json!({"$concat":["<", reference, "/*"]});
-        let call = json!({"$call":{"closure":0,"args":[]}});
-        let values = json!([
-            reference, {"$literal":reference}, "<Notes.arn>",
-            joined, {"$literal":{"$concat":["<",{"$literal":reference},"/*"]}}, call, {"$literal":call}, "<computed>"
-        ]);
-        assert_eq!(
-            super::declared_value(&values).unwrap(),
-            json!([
-                "<Notes.arn>", reference, "<text <Notes.arn>>",
-                "<<<Notes.arn>/*", {"$concat":["<text <>", reference, "/*"]},
-                "<computed>", call, "<text <computed>>"
-            ])
-        );
-    }
-
-    #[test]
-    fn declared_permissions_distinguish_secrets_from_literal_text() {
-        use serde_json::json;
-        let value = json!([{"$secret":"TOKEN"},"<secret TOKEN>",{"$secret":{"held":1}},{"$literal":{"$secret":"TOKEN"}},{"$concat":["abc",{"$secret":"KEY"}]}]);
-        assert_eq!(
-            super::declared_value(&value).unwrap(),
-            json!(["<secret TOKEN>","<text <secret TOKEN>>","<secret>",{"$secret":"TOKEN"},"abc<secret KEY>"])
-        );
-    }
 
     /// The permission report names each secret where its value would be,
     /// and shows the text one is joined to beside it.
