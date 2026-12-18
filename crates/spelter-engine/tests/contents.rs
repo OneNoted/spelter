@@ -834,18 +834,52 @@ fn a_later_destroy_names_each_object_once() {
 }
 
 /// A replacement that also changes its removal foretells nothing: the
-/// object a later removal would delete does not exist yet.
+/// object a later removal would delete does not exist yet, though the old
+/// one at the same address holds what it would take.
 #[test]
 fn a_replacement_foretells_nothing() {
     let world = World::new();
-    world
-        .deploy(&document(json!([with(container("Box", "box"), "retain")])))
-        .unwrap();
+    let boxed = |region: &str, word: &str| {
+        let boxed = widget(
+            "Box",
+            json!({"name": "box", "container": true, "region": region}),
+        );
+        document(json!([if word.is_empty() {
+            boxed
+        } else {
+            with(boxed, word)
+        }]))
+    };
+    world.deploy(&boxed("eu", "")).unwrap();
     stray(&world, "box/loose", None);
-    let replaced = document(json!([with(container("Box", "box2"), "destroy")]));
-    let plan = world.plan(&replaced).unwrap();
+    world.cloud.state().delete_first = true;
+    let plan = world.plan(&boxed("us", "destroy")).unwrap();
     assert_eq!(plan.change("Box").unwrap().action, Action::Replace);
     assert!(!plan.to_string().contains("removing it then"), "{plan}");
+}
+
+/// The word another resource carries counts in what is foretold: data in
+/// a resource that goes inside one whose destroy has the word goes with
+/// that one, and the later removal is not refused for it.
+#[test]
+fn a_later_destroy_counts_the_word_of_what_it_goes_with() {
+    let world = World::new();
+    let boxes = |inner: &str| {
+        document(json!([
+            with(container("Outer", "box"), "destroy"),
+            with(container("Inner", "box/inner"), inner)
+        ]))
+    };
+    world.deploy(&boxes("retain")).unwrap();
+    stray(&world, "box/inner/files", Some("the data in it"));
+    let mut plain = boxes("retain");
+    plain["resources"][1]["retain"] = json!(false);
+    assert_eq!(
+        foretold(&world, &plain, "Inner"),
+        [
+            "removing it then also deletes box/inner/files, not declared by this stack, and the data in it"
+        ]
+    );
 }
 
 /// What could not be looked into, reported by an inner deletion without

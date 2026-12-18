@@ -647,8 +647,10 @@ async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -
     app.destroy(&options).await?;
     assert_eq!(drift, 2, "missed a new Secret reference");
     let err = plan.unwrap_err().to_string();
+    // The program declares no environment, which is the same as an empty
+    // one: the field named is the list itself.
     assert!(
-        err.contains("undeclared") && err.contains("containers.web.env[0]"),
+        err.contains("undeclared") && err.contains("containers.web.env"),
         "{err}"
     );
     assert!(stale.is_err());
@@ -3039,7 +3041,13 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
     unlabelled_web(&ns, &state).deploy(&options).await?;
     wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
     let old = ready_endpoints(&ns);
-    stop_after_the_handover(&ns, &labelled_web(&ns, &state, |web| web)).await;
+    // The test holds the old Deployment with a finalizer of its own, whose
+    // controller a plan cannot see: the program says it may go.
+    stop_after_the_handover(
+        &ns,
+        &labelled_web(&ns, &state, |web| spelter::ResourceExt::destroy(web)),
+    )
+    .await;
     assert_eq!(ready_endpoints(&ns), old, "the old pods stopped serving");
     let next = labelled_web(&ns, &state, |web| web);
     next.deploy(&options).await?;
@@ -3126,7 +3134,13 @@ async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Resu
     unlabelled_web(&ns, &state).deploy(&options).await?;
     wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
     let old = ready_endpoints(&ns);
-    stop_after_the_handover(&ns, &labelled_web(&ns, &state, |web| web)).await;
+    // The test holds the old Deployment with a finalizer of its own, whose
+    // controller a plan cannot see: the program says it may go.
+    stop_after_the_handover(
+        &ns,
+        &labelled_web(&ns, &state, |web| spelter::ResourceExt::destroy(web)),
+    )
+    .await;
     assert_eq!(ready_endpoints(&ns), old, "the old pods stopped serving");
 
     // Another stack takes the free name with a Deployment of its own.

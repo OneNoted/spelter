@@ -758,6 +758,10 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
             "jsonpath={.status.conditions[?(@.type=='Established')].status}",
         ]) == "True"
     });
+    // The garbage collector watches a new kind from its next discovery, at
+    // most thirty seconds on: until then, what names a deleted owner and is
+    // of that kind keeps the reference, and would go once it is watched.
+    std::thread::sleep(std::time::Duration::from_secs(32));
     // Everything but the Widgets.
     let mut rules: Vec<Value> = kubectl(&["api-resources", "-o", "name"])
         .lines()
