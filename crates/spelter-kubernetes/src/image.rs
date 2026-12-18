@@ -1073,8 +1073,16 @@ impl Kubernetes {
     /// Stream the OCI archive directly into each kind node's containerd via
     /// `ctr images import`, skipping the temporary archive file and `kind` CLI
     /// wrapper. Falls back to `kind load image-archive` if `ctr` is unavailable.
-    async fn load_into_kind(&self, archive: &[u8]) -> Result<bool> {
+    async fn load_into_kind(&self, props: &DeliveryProps, archive: &[u8]) -> Result<bool> {
         use tokio::io::AsyncWriteExt;
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        let _guard = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        if self.loaded(props).await? {
+            return Ok(true);
+        }
         let (kind, name, nodes) = self.kind_nodes().await?;
         let mut all_ok = !nodes.is_empty();
         for node in &nodes {
@@ -1089,6 +1097,7 @@ impl Kubernetes {
                     "images",
                     "import",
                     "--digests",
+                    "--all-platforms",
                     "--snapshotter=overlayfs",
                     "-",
                 ])
@@ -1187,7 +1196,7 @@ impl Provider<Delivery> for Kubernetes {
         props.validate(self.dev_kind.is_some())?;
         let archive = props.archive()?;
         let delivered = if props.kind {
-            self.load_into_kind(&archive.bytes).await?
+            self.load_into_kind(props, &archive.bytes).await?
         } else {
             // The archive was constructed here, never supplied by a caller.
             // Use an OCI layout for skopeo. Its archive transport may try to
