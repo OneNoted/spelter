@@ -124,6 +124,11 @@ impl<A> Found<A> {
 pub struct Planning<'a, R: Resource> {
     /// Let providers refuse destructive in-place changes while protected.
     pub protected: bool,
+    /// The plan takes over an existing object that this generation does
+    /// not hold. Check now what taking it will meet, as
+    /// [`Apply::adopting`] will, so a refusal comes before anything is
+    /// written.
+    pub adopting: bool,
     /// Which instance of which resource. For a create or a replacement,
     /// the instance that does not exist yet.
     pub identity: Identity<'a>,

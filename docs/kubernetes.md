@@ -349,42 +349,60 @@ not automatically have a readiness or permissions model.
 
 ### What holds data
 
-Deleting some objects loses what cannot be recreated: a
-PersistentVolumeClaim's or PersistentVolume's data, a StatefulSet's claims
-and every custom resource of a CustomResourceDefinition. These are
-retained when they are removed from the program or their stage is
-destroyed: Spelter forgets them and leaves them in the cluster. So is any
-object a chart marks `helm.sh/resource-policy: keep`, as Helm does. A plan
-shows `retained on removal` when such an object is first declared, and
-`- … retained` where it would otherwise have deleted it. Wherever a plan
-deletes one, or stops keeping one, it says what goes with it, once: `this
-also deletes the data in its volume`.
+Deleting some objects loses what cannot be recreated, and Kubernetes
+deletes some objects along with others: everything in a namespace, every
+custom resource of a definition, a StatefulSet's claims when its
+`persistentVolumeClaimRetentionPolicy.whenDeleted` is `Delete`, the claims
+whose owner references lead to an object, and a claim's volume when its
+reclaim policy is `Delete`.
 
-Kubernetes deletes a namespace's contents with it, so a dedicated namespace
-is kept when something declared in it is kept, by default or by the
-program's choice, and goes with its stage otherwise. A plan that deletes a
-namespace reads from the cluster what holds data in it (claims,
-StatefulSets and custom resources) and names each object under the
-deletion, saying whether the stack declares it. The plan is refused while
-the namespace holds an object the plan keeps, whichever `Namespace` value
-or scope declared it, naming both. It is refused too while the namespace
-holds data the stack never declared, such as a StatefulSet's claims or a
-claim the program stopped declaring, unless the namespace was declared
-with `.destroy()`; `.retain()` keeps it instead. A saved plan applies only
-if its deletions take what the review showed, and a deploy asks again just
-before it deletes the namespace.
+A PersistentVolumeClaim, a PersistentVolume, a StatefulSet, a
+CustomResourceDefinition and any object a chart marks
+`helm.sh/resource-policy: keep` are retained when they are removed from the
+program or their stage is destroyed: Spelter forgets them and leaves them
+in the cluster. A dedicated namespace is kept when something declared in
+it is kept, by default or by the program's choice, and goes with its stage
+otherwise. A scope's policy only makes this stronger: a protecting scope
+protects them, and a destroying scope does not destroy them.
 
-A scope's policy only makes this stronger: a protecting scope protects
-them, and a destroying scope does not destroy them. To let one go, say so
-on it: `ns.apply_with("cache", claim, RemovalPolicy::Destroy)` or
-`Object::new(...).destroy()`. `.destroy()` on a dedicated namespace takes
-everything in it, data included: what holds data in it goes too, and a
-plan lists each such object as deleted with what it holds. Say it when the
-namespace is created, before anything is added to it. Something in it
-that is kept by its own choice or its scope's is refused, naming both, so
-a plan never calls retained an object that the namespace's deletion
-takes. A chart's objects take Helm's policy. Delete a retained object
-yourself once its data may go.
+A plan that deletes an object reads from the cluster what goes with it,
+and then:
+
+| Case | What the plan does |
+| --- | --- |
+| A claim, volume, StatefulSet or definition is first declared | Says `retained on removal` |
+| It is removed, or its stage destroyed | Forgets it and leaves it: `- data retained` |
+| `.destroy()` on it, and it is removed | Deletes it and says what it loses: `this also deletes the data in its volume` |
+| A dedicated namespace with something kept in it, and the stage is destroyed | Keeps the namespace and what is in it |
+| A dedicated namespace that holds only what the stack declares and lets go | Deletes it, with what is in it |
+| What a deletion takes is an object the plan keeps, forgets or declares: a claim in a namespace, a custom resource of a definition, a claim of a StatefulSet that deletes them, a volume of a claim | Refused, naming both. Nothing goes |
+| What a deletion takes is an object the stack does not declare: a Secret made by hand, a StatefulSet's claim, a custom resource, a claim an object owns, a claim's volume | Refused, naming each, unless the program said `.destroy()` on what is deleted. Then it names each: `this also deletes core/Secret/shop/token, not declared by this stack` |
+| The deployer may not list a kind of object in a namespace that goes | Refused, saying what could not be read, unless `.destroy()`. Then: `this also deletes whatever is in what could not be read: ...` |
+| A plan turns retention off, or says `.destroy()`, on what exists | Refuses nothing, and says what a later removal will take, `removing it then also deletes ...`, or that it will be refused and why, `removing it then is refused: ...` |
+
+`.destroy()` on an object, a plain `Object` included, is the program's
+word that it may be deleted with whatever it holds, including what the
+stack never declared. On a dedicated namespace say it when the namespace
+is created, before anything is added to it: what holds data in it then
+goes too, and something in it that is kept by its own choice or its
+scope's is refused, naming both. Only the program's word on the object
+itself counts. State records it, and a destroy of the stage reads state,
+so deploy it before destroying. `.retain()` keeps the object instead. A
+chart's objects take Helm's policy. Delete a retained object yourself
+once its data may go.
+
+What Kubernetes makes by itself in every namespace is not named: events,
+Endpoints and EndpointSlices, Leases, ControllerRevisions, the `default`
+ServiceAccount, the `kube-root-ca.crt` ConfigMap, service account tokens
+and metrics. Nor is an object that another object in the namespace owns,
+which goes with that one, except a claim, which is always named since it
+holds the data. A saved plan applies only if its deletions take what the
+review showed, and a deploy asks again just before it deletes.
+
+Reading a namespace takes two discovery calls and one list per kind that
+can be in it, at once: 28 lists on a kind cluster of Kubernetes 1.36,
+about 200 ms. Spelter reads it only for a plan that deletes the namespace
+or changes its removal.
 
 An ID names one object. Changing the name, namespace, kind or API group
 of an object that holds data under its ID is refused, a namespace
@@ -397,11 +415,16 @@ a Deployment that becomes a Job.
 What a deploy or destroy kept stays in the cluster with this stack and
 stage, and the generation that wrote it, written on it. Declaring it again
 is refused with that reason until the deploy says `--adopt`, which takes
-it back as it is, a namespace included. Spelter believes those annotations
-only where the API server's record of who set each field says Spelter's
-field manager for that generation set them. Annotations copied onto
-another object by hand are set under the tool that copied them, and that
-object is foreign.
+it back as it is, a namespace included, in one write that gives it to the
+new generation: if the cluster refuses that write, the object stays as it
+was. Spelter believes it wrote an object only where the API server's
+record of who set each field says Spelter's field manager for that
+generation set the annotations. Annotations copied onto another object by
+hand are set under the tool that copied them, and that object is foreign.
+Annotations that name another stack or stage are enough to refuse an
+object, whoever set them. An adoption runs while planning the same
+server-side apply that the deploy will run, so a field another manager
+holds, or an admission policy, refuses it before anything is written.
 
 An object that another resource of the stack and stage still holds is
 refused, naming that resource. To move it to a new ID, say so with
@@ -439,7 +462,8 @@ ready. Under `recreate()` the old pods stop first.
 
 Errors name the object, field and kind of problem. They never repeat the
 API server's or an admission webhook's message, which can contain the
-submitted values.
+submitted values. A ValidatingAdmissionPolicy's denial is said to its
+first line, since it is the reason the cluster's administrator wrote.
 
 Typed Deployments use `minReadySeconds: 3`. Kubernetes records readiness
 with whole-second timestamps. The extra second leaves room for a full
@@ -460,7 +484,11 @@ architecture, and the metadata of each Secret a long-running workload
 reads (`get secrets`) to roll it when the Secret changes. For Deployments
 it lists ReplicaSets and pods and reads `pods/log` to report a container
 that cannot start, and deletes ReplicaSets and patches `deployments/scale`
-to hand over a Deployment whose selector changes.
+to hand over a Deployment whose selector changes. To say what goes with an
+object it deletes, it lists the kinds that can be in a namespace it
+deletes, a definition's custom resources and the claims in the namespace
+of what it deletes, and reads the owners of those claims and their
+volumes. What it may not read is named in the plan instead.
 
 ### Workload logs
 

@@ -6,6 +6,9 @@ use serde_json::json;
 use spelter::{Action, MemoryState, Options, Result, Stack};
 use spelter_kubernetes::{Kubernetes, Namespace};
 
+#[path = "cluster/cascade.rs"]
+mod cascade;
+
 fn context() -> String {
     let context = std::env::var("SPELTER_TEST_CLUSTER").expect("scripts/check kubernetes");
     assert!(context.starts_with("kind-spelter-"));
@@ -1463,12 +1466,10 @@ async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> R
         assert_eq!(change.action, Action::Delete, "{}", plan.render(false));
     }
     let shown = plan.render(false);
-    for goes in ["the data in its volume", "everything in it"] {
-        assert!(
-            shown.contains(&format!("this also deletes {goes}")),
-            "{shown}"
-        );
-    }
+    assert!(
+        shown.contains("this also deletes the data in its volume"),
+        "{shown}"
+    );
     app.destroy(&options).await?;
     assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
     Ok(())

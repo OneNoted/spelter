@@ -63,12 +63,12 @@ pub(crate) struct Keys<R: Resource> {
 /// it. Use [`Namespace::existing`] when another team or stack owns the
 /// namespace.
 ///
-/// A plan that deletes a namespace reads from the cluster what holds data
-/// in it, and names each object under the deletion. It is refused while
-/// the namespace holds an object the plan keeps, whichever value or scope
-/// declared it, and while it holds data the stack never declared, such as
-/// a StatefulSet's claims, unless the namespace was declared with
-/// `destroy`.
+/// A plan that deletes a namespace reads from the cluster everything
+/// someone made in it. It is refused while the namespace holds an object
+/// the plan keeps, whichever value or scope declared it, naming both, and
+/// while it holds what the stack never declared, such as a StatefulSet's
+/// claims or a Secret made by hand, unless the namespace was declared with
+/// [`destroy`](Namespace::destroy); then the plan names each.
 ///
 /// What a stage kept can be taken back: deploying it again is refused until
 /// the deploy says `--adopt`, which takes back the namespace and the
@@ -175,13 +175,13 @@ impl Namespace {
     /// Delete a dedicated namespace, and everything in it, when its stage
     /// is destroyed or it is removed, even if what is in it holds data. For
     /// a stage whose data may go with it, such as a demo. What holds data
-    /// in it then goes too, and a plan lists each with what it holds,
-    /// rather than call one retained that the namespace's deletion takes
-    /// anyway: what the program declares, and what it never declared, such
-    /// as the claims of a StatefulSet, read from the cluster. Say it when
-    /// the namespace is created, before anything is added to it. Something
-    /// in it that the program keeps by its own choice, or its scope's, is
-    /// refused.
+    /// in it then goes too, rather than be called retained while the
+    /// namespace's deletion takes it, and a plan names what the stack never
+    /// declared in it, read from the cluster, such as the claims of a
+    /// StatefulSet. Say it when the namespace is created, before anything
+    /// is added to it. Something in it that the program keeps by its own
+    /// choice, or its scope's, is refused. State records the choice, so a
+    /// destroy of the stage knows it once it is deployed.
     pub fn destroy(self) -> Self {
         self.removal_policy(RemovalPolicy::Destroy)
     }

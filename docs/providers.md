@@ -80,21 +80,23 @@ saving the reply.
 | `destination` | Return a stable public account, region or cluster identity. Return `None` only when the physical key already identifies the destination. |
 | `physical_key` | Return the exact address used by every operation. Apply the same naming and normalization rules. Use a public value. Saved plans require a concrete key beyond the default instance ID. |
 | `describe` | Project access and artifact digests without I/O. Support symbolic inputs. `Description::bindings_only()` explicitly reports no additional grants. The default is unreported and fails permission policy checks. |
-| `observe` | Locate the object using identity and props, even without attributes. Distinguish missing, owned and unowned. Use an immutable service ID or ownership marker. Say only what the object shows; Spelter decides the rest from its state. |
+| `observe` | Locate the object using identity and props, even without attributes. Answer `None` for a missing object, or `Found` with its attributes and who holds it. Use an immutable service ID or ownership marker. Say only what the object shows; Spelter decides the rest from its state. |
 | `plan` | Validate without durable writes. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. |
 | `apply` | Recheck the target and ownership, including on retries. Use service preconditions or atomic creation. Read private input only through `request.secrets` or private wiring. Return the confirmed attributes. |
 | `delete` | Use the recorded address and guard against another owner's replacement. An already missing object is a successful deletion. |
-| `holds` | Say what deleting the object destroys along with it, from the props alone, in words that finish "this also deletes ...". A plan prints it wherever it deletes or replaces the object. |
-| `contents` | Say which other objects are deleted with this one, by physical address, such as what is in a namespace. Read the service; never write. Refuse a deletion that would take objects the stack does not declare, unless the program said they may go. The default answers with `holds`. |
+| `holds` | Say what deleting the object destroys of its own, from the props alone, in words that finish "this also deletes ...": "the data in its volume". A plan prints it wherever it deletes or replaces the object. |
+| `contents` | Report what else the service deletes along with the object: every other object someone could miss, and what could not be looked into. Read the service; never write; never refuse. See [what goes with a deletion](#say-what-goes-with-a-deletion). The default is nothing. |
 | `list` | Enumerate visible objects across all pages when supported. |
 
 `Error::not_ready` requests a retry. Return a conflict for a failed
 ownership check. Only `request.adopting` authorizes taking ownership of
 an unowned object. Verify its immutable identity before transfer.
 
-`observe` answers `Found::Owned` or `Found::Unowned` when all the provider
-can tell is "mine or not". When the object shows more, answer
-`Found::Held` with a [`Holder`](../crates/spelter-core/src/provider.rs):
+`observe` answers a `Found`: the object's attributes and its
+[`Holder`](../crates/spelter-core/src/provider.rs). A provider that can
+tell only "mine or not" says `Found::ours(attrs)` or
+`Found::foreign(attrs)`, and today every provider but Kubernetes does. One
+that can tell more names the holder:
 
 - `Holder::Generation(instance)` when another instance of this stack and
   stage wrote it, on evidence a person cannot copy onto another object.
@@ -103,9 +105,14 @@ can tell is "mine or not". When the object shows more, answer
   stack let the object go earlier, and `--adopt` takes it back.
 - `Holder::Claimed(words)` when someone holds it who must not be
   displaced, such as another stack. The plan is refused with `--adopt` or
-  without. The words finish "it is held by ...".
+  without. The words finish "it is held by ...". Evidence is needed to
+  take an object, never to refuse one: marks that name another owner are
+  enough to answer this.
 
 Every such refusal happens while planning, before anything is written.
+`Planning::adopting` says that a plan takes over an object; check then
+what taking it will meet, as `apply` will, so that a refusal comes before
+anything is written.
 When
 `request.prior` is present, a missing object requires a new plan.
 Respect `request.protected` for destructive updates.
@@ -113,6 +120,37 @@ When replacement needs the same name, return `Forecast::replace_delete_first()`.
 Spelter checks ownership using the instance being removed, including on
 retry. The subsequent create gets its own instance. Never equate matching
 names with matching generations.
+
+### Say what goes with a deletion
+
+Some services delete other objects along with one: a Kubernetes namespace
+takes everything in it, a definition its custom resources, a claim its
+volume. A provider reports this in `contents`, and the engine decides.
+
+- List every object the service deletes along with this one that someone
+  could miss, each by its physical address in exactly the form that
+  object's own `physical_key` has. Make both with one function. Add what
+  each loses of its own, as `holds` says it.
+- Leave out what the service made by itself and what merely follows from
+  an object listed.
+- Put what could not be looked into, such as a kind whose list was
+  forbidden, in `unseen`, in words. Do not fail the plan for it.
+
+Spelter matches each address exactly at the destination. An object the
+plan keeps, declares or forgets refuses the deletion, naming both. An
+object no resource of the stack holds, or what could not be read, goes
+only when the program said on the resource itself that it may go with
+whatever it holds: `.destroy()` in the Rust SDK, recorded in state as the
+resource's removal choice, so a destroy of the stage knows it. A scope's
+policy or a type's default is not that word. Without it the plan is
+refused, with what to write. With it, the plan names each object. A plan
+that only changes the choice says what a later removal will take, or that
+it will be refused, and refuses nothing. Just before it deletes, Spelter
+asks again, and a deletion takes only what the review showed.
+
+Errors and words a provider returns are read by programs in every
+language. Say what to do, never a language's syntax, such as a Rust
+method.
 
 ### Observe objects that produce a credential
 

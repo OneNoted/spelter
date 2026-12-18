@@ -49,6 +49,8 @@ mod credential;
 pub use credential::{RandomSecret, RandomSecretAttrs, RandomSecretProps};
 
 #[cfg(not(spelter_function))]
+mod contents;
+#[cfg(not(spelter_function))]
 mod dev;
 #[cfg(not(spelter_function))]
 mod inspect;

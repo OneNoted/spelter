@@ -218,6 +218,10 @@ pub struct Difference {
 pub struct PlanRequest<'a> {
     /// Whether the declared policy guards destructive in-place updates.
     pub protected: bool,
+    /// The plan takes over an existing object that the request's
+    /// generation does not hold. A provider checks now what taking it will
+    /// meet, so that a refusal comes before anything is written.
+    pub adopting: bool,
     /// Which resource. For a create or a replacement, the new instance.
     pub identity: Identity<'a>,
     /// The last confirmed deploy. `None` when the resource is being

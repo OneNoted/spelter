@@ -396,6 +396,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 .provider
                 .plan(Planning {
                     protected: request.protected,
+                    adopting: request.adopting,
                     identity: request.identity,
                     prior: prior.as_ref().map(|(props, attrs)| Prior { props, attrs }),
                     props: news.as_ref(),

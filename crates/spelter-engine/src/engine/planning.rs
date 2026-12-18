@@ -344,7 +344,12 @@ impl Engine<'_> {
                 change.action = Action::Adopt;
             }
             let forecast = self
-                .foresee(identity(&target.instance), provider, &veiled)
+                .foresee(
+                    identity(&target.instance),
+                    provider,
+                    &veiled,
+                    change.adopting,
+                )
                 .await?;
             instance = target.instance;
             forecast
@@ -352,7 +357,7 @@ impl Engine<'_> {
             // The address will decide which saved generation to resume.
             Tree::Leaf(Opaque::Unknown)
         } else {
-            self.foresee(candidate, provider, &veiled).await?
+            self.foresee(candidate, provider, &veiled, false).await?
         };
         Ok(Planned {
             change,

@@ -783,6 +783,7 @@ impl<'e> Engine<'e> {
             .patiently(identity.id, || {
                 provider.plan(PlanRequest {
                     identity,
+                    adopting: false,
                     protected: resource.protect || row.protect(),
                     prior: Some(Prior {
                         inputs: row.current().inputs(),
@@ -804,7 +805,7 @@ impl<'e> Engine<'e> {
                 action: Action::Create,
                 conditional: false,
                 delete_first: false,
-                attrs: self.foresee(identity, provider, veiled).await?,
+                attrs: self.foresee(identity, provider, veiled, false).await?,
                 diff,
             });
         }
@@ -875,17 +876,20 @@ impl<'e> Engine<'e> {
         Ok(())
     }
 
-    /// What a provider foresees for an instance that does not exist yet.
+    /// What a provider foresees for an instance that does not exist yet,
+    /// or that it takes over when `adopting`.
     async fn foresee(
         &self,
         identity: Identity<'_>,
         provider: &dyn Provider,
         inputs: &Inputs<Veil>,
+        adopting: bool,
     ) -> Result<Partial> {
         let planned = self
             .patiently(identity.id, || {
                 provider.plan(PlanRequest {
                     identity,
+                    adopting,
                     protected: false,
                     prior: None,
                     inputs,

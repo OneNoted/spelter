@@ -180,15 +180,25 @@ impl Manifest {
     }
     // Changing the API version of an object does not allocate another object.
     pub(crate) fn key(&self) -> String {
-        let group = self.group_version().0;
-        format!(
-            "{}/{}/{}/{}",
-            if group.is_empty() { "core" } else { group },
+        key(
+            self.group_version().0,
             self.kind(),
-            self.namespace().unwrap_or("-"),
-            self.name()
+            self.namespace(),
+            self.name(),
         )
     }
+}
+
+/// The physical address of a Kubernetes object: its API group, kind,
+/// namespace and name, without the version. An object's own address and
+/// the address of one found going with another are both made here, so the
+/// engine can match them exactly.
+pub(crate) fn key(group: &str, kind: &str, namespace: Option<&str>, name: &str) -> String {
+    format!(
+        "{}/{kind}/{}/{name}",
+        if group.is_empty() { "core" } else { group },
+        namespace.unwrap_or("-"),
+    )
 }
 
 impl Manifest {
@@ -209,63 +219,16 @@ impl Manifest {
         )
     }
 
-    /// What deleting the object takes with it, to finish "this also
+    /// What deleting the object destroys of its own, to finish "this also
     /// deletes ...", or `None` for an object whose deletion loses nothing
-    /// it holds. Kubernetes' own defaults apply where the manifest says
-    /// nothing.
+    /// it holds. What else goes with it, such as a namespace's objects or
+    /// a StatefulSet's claims, is read from the cluster as other objects.
     pub(crate) fn holds(&self) -> Option<String> {
-        let value = &self.0;
-        match (self.group_version().0, self.kind()) {
-            ("", "PersistentVolumeClaim") => Some("the data in its volume".into()),
-            // A volume declared by hand is retained by default. Deleting a
-            // volume whose policy is Delete deletes the storage behind it.
-            ("", "PersistentVolume") => match value["spec"]["persistentVolumeReclaimPolicy"]
-                .as_str()
-                .unwrap_or("Retain")
-            {
-                "Delete" => Some("the storage behind it".into()),
-                "Recycle" => Some("the data on it, which Recycle scrubs".into()),
-                _ => None,
-            },
-            ("apps", "StatefulSet") => {
-                let templates = value["spec"]["volumeClaimTemplates"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|template| template["metadata"]["name"].as_str())
-                    .map(|claim| format!("{claim}-{}-*", self.name()))
-                    .collect::<Vec<_>>();
-                if templates.is_empty() {
-                    return None;
-                }
-                let claims = templates.join(", ");
-                let policy = &value["spec"]["persistentVolumeClaimRetentionPolicy"]["whenDeleted"];
-                Some(if policy == "Delete" {
-                    format!(
-                        "its pods and its claims {claims}, with the data in their volumes \
-                         (persistentVolumeClaimRetentionPolicy whenDeleted: Delete)"
-                    )
-                } else {
-                    format!(
-                        "its pods, but not its claims {claims}: Kubernetes keeps them, with \
-                         their data (persistentVolumeClaimRetentionPolicy whenDeleted: Retain)"
-                    )
-                })
-            }
-            ("apiextensions.k8s.io", "CustomResourceDefinition") => {
-                let spec = &value["spec"];
-                let kind = spec["names"]["kind"].as_str().unwrap_or("object");
-                let plural = spec["names"]["plural"].as_str().unwrap_or_default();
-                let group = spec["group"].as_str().unwrap_or_default();
-                Some(format!(
-                    "every {kind} ({plural}.{group}) in the cluster, in every namespace"
-                ))
-            }
-            ("", "Namespace") => {
-                Some("everything in it, including what this stack does not declare".into())
-            }
-            _ => None,
-        }
+        holds(
+            self.group_version().0,
+            self.kind(),
+            self.0["spec"]["persistentVolumeReclaimPolicy"].as_str(),
+        )
     }
 
     /// Why this object cannot take the place of `before`, the object last
@@ -312,8 +275,28 @@ impl Manifest {
     }
 }
 
+/// What deleting an object of this kind destroys of its own: a claim's
+/// data, or the storage behind a volume whose reclaim policy deletes it.
+/// Kubernetes' own default applies where the volume says nothing: a volume
+/// declared by hand is retained.
+pub(crate) fn holds(group: &str, kind: &str, reclaim: Option<&str>) -> Option<String> {
+    match (group, kind) {
+        ("", "PersistentVolumeClaim") => Some("the data in its volume".into()),
+        ("", "PersistentVolume") => match reclaim.unwrap_or("Retain") {
+            "Delete" => Some("the storage behind it".into()),
+            "Recycle" => Some("the data on it, which Recycle scrubs".into()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// One graph node for each object, including objects expanded from charts.
 /// Dependencies are ordinary references and are never sent to the API.
+///
+/// [`destroy`](spelter::ResourceExt::destroy) on an object is the
+/// program's word that it may be deleted with whatever Kubernetes deletes
+/// along with it, including what the stack never declared.
 ///
 /// An object whose deletion loses what cannot be recreated is retained
 /// when it is removed or its stage is destroyed, unless the program says

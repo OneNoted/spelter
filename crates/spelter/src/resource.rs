@@ -321,7 +321,8 @@ pub trait ResourceExt: Resource {
         self.retain_if(true)
     }
 
-    /// Retain when true, destroy when false.
+    /// Retain when true, destroy when false, as [`destroy`](Self::destroy)
+    /// says it.
     fn retain_if(mut self, retain: bool) -> Self {
         self.declaration_mut().removal = Some(if retain {
             RemovalPolicy::Retain
@@ -331,7 +332,13 @@ pub trait ResourceExt: Resource {
         self
     }
 
-    /// Select deletion explicitly, overriding a retention default.
+    /// Delete the cloud object when this resource is removed from the
+    /// stack or the stack is destroyed, overriding a retention default,
+    /// together with whatever the service deletes along with it, including
+    /// what the stack never declared, such as what is in a Kubernetes
+    /// namespace. Without this word on the resource itself, a plan that
+    /// would delete what the stack does not declare is refused. State
+    /// records it, so deploy it before destroying the stage.
     fn destroy(self) -> Self {
         self.retain_if(false)
     }
