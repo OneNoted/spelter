@@ -61,10 +61,21 @@ impl spelter::Bindings<Worker> for Names {
     }
 }
 
+pub struct TestToken1;
+
+impl spelter::SecretSource for TestToken1 {
+    const NAME: &'static str = "TEST_TOKEN_1";
+
+    fn read() -> Result<spelter::Secret<String>> {
+        Ok(spelter::Secret::new("local-test-value".into()))
+    }
+}
+
 /// Every capability the calls go through.
 #[derive(Bindings)]
 pub struct CallsDeps {
     pub names: Names,
+    pub token: SecretValue<TestToken1>,
     pub store: kv::Store<Store>,
     pub files: r2::Objects<Files>,
     pub rows: d1::Sql<Rows>,
@@ -511,7 +522,11 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
         R2GetText(key) => Answer::of(deps.files.get_text(key).await, text),
         R2Delete(key) => Answer::of(deps.files.delete(key).await, done),
         R2List(prefix) => Answer::of(deps.files.list(prefix).await, Answer::Keys),
-        NamesRead => Answer::Text(deps.names.0.clone()),
+        NamesRead => Answer::Text(format!(
+            "{} secret matches: {}",
+            deps.names.0,
+            deps.token.expose() == "local-test-value"
+        )),
         BindingRefusal => {
             #[cfg(target_arch = "wasm32")]
             let error = {

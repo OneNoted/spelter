@@ -23,6 +23,7 @@ use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 /// The calls' forms in memory.
 fn memory() -> CallsDeps {
     CallsDeps {
+        token: spelter::SecretValue::new("local-test-value"),
         names: worker_parity::Names("$KV 東京".into()),
         store: kv::Store::memory(),
         files: r2::Objects::memory(),
@@ -61,7 +62,7 @@ fn documented_limits(call: &Call) -> Option<(Answer, Answer)> {
         return Some((
             local,
             refusal(format!(
-                "Queue send failed: reduce the {size}-byte JSON message to 127900 bytes. Memory reserves 100 of the 128000 bytes for internal metadata (15000)"
+                "Queue send failed: reduce the {size}-byte JSON message to 127900 bytes. The in-memory queue reserves 100 of the 128000 bytes for internal metadata (15000)"
             )),
         ));
     }

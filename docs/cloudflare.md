@@ -232,7 +232,7 @@ narrower than the platform enforces.
 `binding()` on KV, R2 and D1 gives workers-rs's own binding for what these
 methods leave out, such as expiry or ranges; it is `None` in memory. A
 service binding names the script of the Worker its type settles on, which
-the permission report shows as `{"$ref": ["Api", "name"]}`. That Worker must
+the permission report shows as `<Api.name>`. That Worker must
 have an HTTP handler: one that has none is refused when the program has
 run, before anything is planned, also when a scope binds another Worker.
 
@@ -284,7 +284,10 @@ named after its declaration: `MaxNoteBytes` is `MAX_NOTE_BYTES` and
   number for that check. Only the number appears in the comparison.
   [Binding names](https://developers.cloudflare.com/kv/concepts/kv-bindings/)
   follow JavaScript identifier syntax, including `$`, `_` and Unicode
-  letters. A digit may follow the first character. The deployer checks
+  letters. A digit may follow the first character. For a `secret_text`
+  binding use ASCII letters, digits and underscores only. Wrangler skips
+  names containing `$` or Unicode letters when reading `.dev.vars`.
+  Plain variables and other bindings keep the wider rule. The deployer checks
   names before writing anything.
 - A `Website` given a secret does not compile: its releases carry plain
   variables and Workers AI only, which `spelter_cloudflare::CarriedByARelease`
