@@ -45,6 +45,10 @@ pub struct Declaration {
     /// with whatever it holds. A scope's policy or a type's default is not
     /// that word, and a declaration keeps this once those are applied.
     pub(crate) destroys: bool,
+    /// The program said [`Retain`](RemovalPolicy::Retain) on this resource
+    /// itself, or on the resource it goes with: it keeps the object, even
+    /// in a dev session, which deletes everything else it declares.
+    pub(crate) retains: bool,
     pub(crate) adopt: Option<bool>,
     pub(crate) former: Vec<String>,
     pub(crate) lookup: bool,

@@ -102,6 +102,7 @@ struct Parent {
     former: Vec<String>,
     removal: Option<RemovalPolicy>,
     destroys: bool,
+    retains: bool,
     adopt: Option<bool>,
     local: bool,
     /// Its kind of provider and the configuration it selected, which a
@@ -123,6 +124,7 @@ impl Parent {
                 .collect(),
             removal: declaration.removal,
             destroys: declaration.destroys,
+            retains: declaration.retains,
             adopt: declaration.adopt,
             local: declaration.local.unwrap_or_default(),
             #[cfg(not(spelter_function))]
@@ -178,6 +180,7 @@ impl Parent {
             }
             declaration.removal = self.removal;
             declaration.destroys = self.destroys;
+            declaration.retains = self.retains;
             if declaration.adopt.is_some() && declaration.adopt != self.adopt {
                 chosen.push("adoption");
             }
@@ -639,6 +642,7 @@ impl Scope {
                 }
                 if !declaration.lookup {
                     declaration.destroys = declaration.removal == Some(RemovalPolicy::Destroy);
+                    declaration.retains = declaration.removal == Some(RemovalPolicy::Retain);
                     declaration.removal = declaration.removal.or(stronger(self.removal, default));
                     declaration.adopt = declaration.adopt.or(self.adopt);
                 }

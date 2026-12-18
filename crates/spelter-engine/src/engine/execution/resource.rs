@@ -49,7 +49,7 @@ impl Engine<'_> {
     ) -> Result<(Action, Data)> {
         let partial = if let Some(before) = rows.repair {
             let sealed = crate::drift::rewire(&before[&resource.id], before, &rows.rows.borrow())?;
-            crate::drift::recover(&sealed, &resource.id)?
+            crate::drift::recover(&sealed, &resource.id, self.options.advise)?
         } else {
             resolver.inputs(&resource.inputs, attrs).await?
         };
@@ -443,6 +443,35 @@ impl Engine<'_> {
             .ok_or_else(|| Error::msg("spelter bug: missing row for an existing resource"))?;
         match action {
             Action::Update => {
+                // What the update takes with it, asked again just before it
+                // is made: only what the plan showed may go.
+                if let Some(attrs) = row.current().attrs() {
+                    let difference = crate::plan::diff(row.current().inputs(), &veiled);
+                    let again = self
+                        .patiently(&resource.id, || {
+                            provider.plan(spelter_core::PlanRequest {
+                                identity: identity(row.current().instance()),
+                                adopting: false,
+                                protected: row.protect() || resource.protect,
+                                prior: Some(Prior {
+                                    inputs: row.current().inputs(),
+                                    attrs,
+                                }),
+                                inputs: &veiled,
+                                differences: &difference.differences,
+                            })
+                        })
+                        .await?;
+                    let own = planned
+                        .target
+                        .as_deref()
+                        .unwrap_or(row.current().instance());
+                    rows.unshown(
+                        (&format!("updating {own}"), own),
+                        &again.takes,
+                        planned.destination.as_deref(),
+                    )?;
+                }
                 let since = self.started(resource, Action::Update);
                 // The row keeps the last confirmed inputs and attributes
                 // until the update is confirmed, so a failure is compared

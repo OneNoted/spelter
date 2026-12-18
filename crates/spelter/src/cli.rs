@@ -163,7 +163,11 @@ impl Approver for Terminal<'_> {
                         wording(amendment.planned.action),
                     )?;
                 }
-                writeln!(out, "{}", amendment.now.render(self.color))
+                writeln!(
+                    out,
+                    "{}",
+                    amendment.now.render_with(self.color, crate::advice::rust)
+                )
             }) {
                 return false;
             }
@@ -297,7 +301,7 @@ fn write_plan(out: &mut dyn Write, stack: &str, plan: &Plan, color: bool) -> io:
         paint.bold(stack),
         paint.dim(&format!("stage {}", plan.stage))
     )?;
-    writeln!(out, "{}", plan.render(color))
+    writeln!(out, "{}", plan.render_with(color, crate::advice::rust))
 }
 
 async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
@@ -531,7 +535,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             } else {
                 write_report(|out| {
                     if receipt.is_none() {
-                        write!(out, "{}", saved.render(color))?;
+                        write!(out, "{}", saved.render_with(color, crate::advice::rust))?;
                     }
                     writeln!(
                         out,

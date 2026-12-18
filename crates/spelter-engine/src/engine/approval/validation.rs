@@ -38,6 +38,7 @@ impl SavedPlan {
         }
         if document.write() != plan.review.document
             || document.resources.len() != plan.review.resources.len()
+            || (plan.review.destroy && !document.resources.is_empty())
         {
             return Err(Error::invalid("invalid saved declaration"));
         }
@@ -217,7 +218,7 @@ impl Review {
                 && new.protect == old.protect
                 && new.on_removal == old.on_removal
                 && new.removals == old.removals;
-            if new.compared() != old.compared() && !repaired {
+            if !fewer(new, old) && !repaired {
                 return Err(Error::conflict(format!(
                     "{} differs from the displayed review. Plan again",
                     new.id
@@ -226,4 +227,48 @@ impl Review {
         }
         Ok(())
     }
+}
+
+/// Whether `new` is the change `old` showed, or the same with less going:
+/// an object the review named going, or what could not be looked into,
+/// is gone already. A plan may take less than its review showed, never
+/// more and never anything else.
+fn fewer(new: &Change, old: &Change) -> bool {
+    use crate::plan::{Gone, Line};
+    let (mut new, mut old) = (new.compared(), old.compared());
+    let (lines, shown) = (
+        std::mem::take(&mut new.lines),
+        std::mem::take(&mut old.lines),
+    );
+    if new != old {
+        return false;
+    }
+    let mut shown = shown.into_iter();
+    'lines: for line in lines {
+        for was in shown.by_ref() {
+            if was == line {
+                continue 'lines;
+            }
+            let less = matches!(
+                was,
+                Line::Goes {
+                    what: Gone::Object(_) | Gone::Unseen(_),
+                    ..
+                } | Line::OnRemoval(Gone::Object(_) | Gone::Unseen(_))
+            );
+            if !less {
+                return false;
+            }
+        }
+        return false;
+    }
+    shown.all(|was| {
+        matches!(
+            was,
+            Line::Goes {
+                what: Gone::Object(_) | Gone::Unseen(_),
+                ..
+            } | Line::OnRemoval(Gone::Object(_) | Gone::Unseen(_))
+        )
+    })
 }

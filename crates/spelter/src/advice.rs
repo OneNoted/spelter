@@ -26,6 +26,7 @@ pub(crate) fn rust(advice: &Advice) -> String {
                     "Declare {container} again with .retain() and deploy that first"
                 )),
                 Deletion::Destroyed => Some(format!("Deploy {container} with .retain() first")),
+                Deletion::Updated => Some(format!("Change {container} so that its update keeps it")),
             };
             let go = match (declared, retains) {
                 (true, false) => format!("stop declaring {contained}, so that it goes too"),
@@ -54,6 +55,9 @@ pub(crate) fn rust(advice: &Advice) -> String {
             Deletion::Destroyed => format!(
                 "Deploy {id} with .destroy() to delete it with whatever it holds, or with .retain() to keep it, before destroying the stage: a destroy reads that choice from state"
             ),
+            Deletion::Updated => format!(
+                "Write .destroy() on {id} to let its update delete what goes with it, or change the update so that it keeps it"
+            ),
         },
         Advice::Forget { id } => {
             format!("To leave it and forget {id}: cargo spelter state delete {id}")
@@ -61,6 +65,20 @@ pub(crate) fn rust(advice: &Advice) -> String {
         Advice::Unprotect => "Deploy it without .protect() first".to_owned(),
         Advice::Adopt { kept: false } => "deploy with --adopt to take it over".to_owned(),
         Advice::Adopt { kept: true } => "deploy with --adopt to take it back".to_owned(),
+        Advice::EveryOne => "cargo spelter plan --json names every one".to_owned(),
+        Advice::Details => "plan --json for details".to_owned(),
+        Advice::Pattern { exclude: false } => "--include pattern".to_owned(),
+        Advice::Pattern { exclude: true } => "--exclude pattern".to_owned(),
+        Advice::Negated => "use --exclude instead of a negated pattern".to_owned(),
+        Advice::LocalProvider => "Register it with Stack::provide_local".to_owned(),
+        Advice::LocalProviders => "Plan and deploy with --local use only the local providers the program registers with Stack::provide_local; `cargo spelter dev` runs a stack locally without them when its provider has a local session".to_owned(),
+        Advice::ProviderNames => "Register distinct names with Stack::provide_as".to_owned(),
+        Advice::ProviderGone {
+            origin: Some(origin),
+        } => format!("depend on `{origin}` again"),
+        Advice::ResolvedPolicies => "Use permissions FILE --json".to_owned(),
+        Advice::Force { supply: true } => "Run deploy --force to supply it".to_owned(),
+        Advice::Force { supply: false } => "Run deploy --force to review the change".to_owned(),
         other => other.plain(),
     }
 }
@@ -109,6 +127,7 @@ mod tests {
             Deletion::Replaced { keep: false },
             Deletion::Removed,
             Deletion::Destroyed,
+            Deletion::Updated,
         ];
         let mut all = vec![
             Advice::Rename {
@@ -119,6 +138,21 @@ mod tests {
             Advice::Unprotect,
             Advice::Adopt { kept: false },
             Advice::Adopt { kept: true },
+            Advice::EveryOne,
+            Advice::Details,
+            Advice::Pattern { exclude: false },
+            Advice::Pattern { exclude: true },
+            Advice::Negated,
+            Advice::LocalProvider,
+            Advice::LocalProviders,
+            Advice::ProviderNames,
+            Advice::ProviderGone {
+                origin: Some("spelter-kubernetes".into()),
+            },
+            Advice::ProviderGone { origin: None },
+            Advice::ResolvedPolicies,
+            Advice::Force { supply: true },
+            Advice::Force { supply: false },
         ];
         for deletion in deletions {
             all.push(Advice::TakeOrKeep {
@@ -145,7 +179,11 @@ mod tests {
         for advice in &every() {
             let plain = advice.plain();
             assert!(
-                !plain.contains('(') && !plain.contains("cargo") && !plain.contains("--"),
+                !plain.contains('(')
+                    && !plain.contains("cargo")
+                    && !plain.contains("--")
+                    && !plain.contains("::")
+                    && !plain.contains("json"),
                 "{plain}"
             );
             // The same words only where nothing is to be written.
@@ -177,6 +215,14 @@ mod tests {
                         assert!(!words.contains("Declare"), "{words}");
                         assert!(words.contains("before destroying the stage"), "{words}");
                     }
+                    // The program declares it and says now: nothing to
+                    // deploy first, and nothing to keep but by the update.
+                    Deletion::Updated => {
+                        assert!(
+                            !words.contains("first") && !words.contains(".retain()"),
+                            "{words}"
+                        );
+                    }
                 },
                 Advice::KeepOrLetGo {
                     deletion, declared, ..
@@ -192,6 +238,7 @@ mod tests {
                             assert!(!words.contains("Declare"), "{words}");
                             assert!(words.contains(".retain() first"), "{words}");
                         }
+                        Deletion::Updated => assert!(!words.contains(".retain()"), "{words}"),
                     }
                     // What state keeps goes only once its word is deployed.
                     if !declared {

@@ -643,10 +643,11 @@ impl App {
         let stage = self.stage(options)?;
         let mut rows = self.deploy.state.list(&self.name, &stage).await?;
         if options.filtered() {
-            let ids = spelter_engine::Selection::matching(
+            let ids = spelter_engine::Selection::matching_with(
                 rows.iter().map(|r| r.id()),
                 &options.include,
                 &options.exclude,
+                crate::advice::rust,
             )?;
             rows.retain(|r| ids.contains(r.id()));
         }

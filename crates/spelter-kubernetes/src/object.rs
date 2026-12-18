@@ -728,18 +728,25 @@ fn names_item(name: &str, item: &Value, index: usize) -> bool {
 /// Whether admission left what the program declares as declared: refused
 /// with the first field it changed. What the API server fills in by
 /// default is asked of the server only where the declared fields alone
-/// differ.
+/// differ, and only for a field whose default Spelter does not know: the
+/// server's answer went through the same admission, so a policy that
+/// changes a field the server defaults would pass as that default.
 async fn admitted(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
     instance: &str,
     live: &Value,
 ) -> Result<()> {
-    if check_admission(manifest, manifest.as_json(), live).is_ok() {
+    use crate::inspect::admission_fields;
+    let mut declared = admission_fields(manifest.as_json());
+    if check_admission(manifest, declared.as_ref(), live).is_ok() {
         return Ok(());
     }
-    let declared = defaulted(api, manifest, instance).await?;
-    check_admission(manifest, &declared, live)
+    let server = defaulted(api, manifest, instance).await?;
+    if let (Some(declared), Some(server)) = (&mut declared, admission_fields(&server)) {
+        fill(declared, &server);
+    }
+    check_admission(manifest, declared.as_ref(), live)
 }
 
 /// [`admitted`], as a yes or a no. A refusal is a no; a failed read is an
@@ -757,9 +764,11 @@ async fn admission_holds(
     }
 }
 
-fn check_admission(manifest: &Manifest, declared: &Value, live: &Value) -> Result<()> {
+/// Whether the admitted object `live` has what the projection `declared`
+/// of the program's object has, with its known defaults.
+fn check_admission(manifest: &Manifest, declared: Option<&Value>, live: &Value) -> Result<()> {
     use crate::inspect::admission_fields;
-    let declared = admission_fields(declared);
+    let declared = declared.cloned();
     let admitted = admission_fields(live);
     if declared != admitted {
         let field = match (&declared, &admitted) {
@@ -1041,6 +1050,35 @@ async fn status_only(
     Ok(version)
 }
 
+/// Set the `orphan` finalizer on a definition, so that what names it as
+/// owner stays when it goes: the API server does not honour
+/// `propagationPolicy: Orphan` on a definition's deletion, and the garbage
+/// collector acts on the finalizer whoever set it. See
+/// <https://kubernetes.io/docs/concepts/architecture/garbage-collection/#orphaned-dependents>.
+async fn orphaning(api: &Api<DynamicObject>, object: &DynamicObject) -> Result<DynamicObject> {
+    let finalizers = object.metadata.finalizers.as_deref().unwrap_or_default();
+    if finalizers.iter().any(|finalizer| finalizer == "orphan") {
+        return Ok(object.clone());
+    }
+    let add = if finalizers.is_empty() {
+        json!({"op":"add","path":"/metadata/finalizers","value":["orphan"]})
+    } else {
+        json!({"op":"add","path":"/metadata/finalizers/-","value":"orphan"})
+    };
+    let operations = json!([
+        {"op":"test","path":"/metadata/uid","value":object.metadata.uid},
+        {"op":"test","path":"/metadata/resourceVersion","value":object.metadata.resource_version},
+        add,
+    ]);
+    api.patch(
+        &object.name_any(),
+        &PatchParams::default(),
+        &Patch::<Value>::Json(serde_json::from_value(operations)?),
+    )
+    .await
+    .map_err(classify)
+}
+
 /// Delete exactly this revision. Orphaning leaves a Deployment's
 /// ReplicaSets and pods running for its successor to retire, and leaves
 /// what names a cluster-scoped object as owner where it is.
@@ -1222,9 +1260,14 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
     /// namespace, a definition's custom resources, the claims that go
     /// with a StatefulSet or follow from the object through owner
     /// references, and a claim's volume. See `contents.rs`.
-    async fn contents(&self, target: Observe<'_, R>) -> Result<spelter::Contents> {
-        self.contents_of(target.props, target.identity.into(), target.attrs)
-            .await
+    async fn contents(&self, request: Delete<'_, R>) -> Result<spelter::Contents> {
+        self.contents_of(
+            request.props,
+            request.identity.into(),
+            request.attrs,
+            request.reason,
+        )
+        .await
     }
 
     async fn observe(&self, req: Observe<'_, R>) -> Result<Option<Found<ObjectAttrs>>> {
@@ -1332,7 +1375,16 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 return Err(refused(&api, manifest, req.identity.into(), &status).await?);
             }
         }
-        Ok(req.forecast().know(|out| &out.name, &name))
+        // What an update deletes: the claims a StatefulSet's scale-down
+        // gives up.
+        let mut forecast = req.forecast().know(|out| &out.name, &name);
+        if req.prior.is_some()
+            && let Some(live) = &current
+            && (manifest.group_version().0, manifest.kind()) == ("apps", "StatefulSet")
+        {
+            forecast = forecast.takes(self.scaled_away(manifest, live).await?);
+        }
+        Ok(forecast)
     }
 
     async fn apply(&self, req: Apply<'_, R>) -> Result<ObjectAttrs> {
@@ -1463,9 +1515,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
         // What names a cluster-scoped object as owner can be in any
         // namespace, and a plan does not read them all: nothing follows
-        // it. A namespace takes what is in it whatever the policy.
-        let alone = manifest.namespace().is_none()
-            && !(manifest.kind() == "Namespace" && manifest.group_version().0.is_empty());
+        // it. A namespace still takes what is in it: its own finalization
+        // deletes that, whatever the policy, and only what names it as
+        // owner outside it stays.
+        let cluster = manifest.namespace().is_none();
         if let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? {
             if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
                 return Err(Error::conflict(format!(
@@ -1474,7 +1527,29 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 )));
             }
             if object.metadata.deletion_timestamp.is_none() {
-                delete_revision(&api, &object, handover || alone).await?;
+                let group = manifest.group_version().0;
+                let revision = if (group, manifest.kind())
+                    == ("apiextensions.k8s.io", "CustomResourceDefinition")
+                {
+                    orphaning(&api, &object).await?
+                } else {
+                    object.clone()
+                };
+                // What could not be looked into in the namespace does not
+                // follow: it and what goes with it are deleted one by one.
+                let alone = match (manifest.namespace(), revision.metadata.uid.as_deref()) {
+                    (Some(namespace), Some(uid)) if !handover => {
+                        let what = (group, manifest.kind(), manifest.name(), uid);
+                        self.delete_alone(namespace, what, async || {
+                            delete_revision(&api, &revision, true).await
+                        })
+                        .await?
+                    }
+                    _ => false,
+                };
+                if !alone {
+                    delete_revision(&api, &revision, handover || cluster).await?;
+                }
             }
             let (api, uid) = (&api, &object.metadata.uid);
             self.until("its deletion. Check finalizers", manifest, || async move {
@@ -1743,15 +1818,23 @@ mod admission {
             let mut actual = pod.clone();
             actual["spec"][field][0]["terminationMessagePath"] = json!("/dev/termination-log");
             actual["spec"]["serviceAccountName"] = json!("default");
-            check_admission(&manifest, manifest.as_json(), &actual)?;
+            check_admission(
+                &manifest,
+                crate::inspect::admission_fields(manifest.as_json()).as_ref(),
+                &actual,
+            )?;
             for path in ["image", "command/0", "args/0", "env/0/value"] {
                 let mut changed = actual.clone();
                 *changed
                     .pointer_mut(&format!("/spec/{field}/0/{path}"))
                     .unwrap() = json!("unexpected-value");
-                let err = check_admission(&manifest, manifest.as_json(), &changed)
-                    .unwrap_err()
-                    .to_string();
+                let err = check_admission(
+                    &manifest,
+                    crate::inspect::admission_fields(manifest.as_json()).as_ref(),
+                    &changed,
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(err.contains(&format!("{field}.web.")), "{err}");
                 assert!(!err.contains("unexpected-value"));
             }
@@ -1759,9 +1842,13 @@ mod admission {
                 {"name":"MODE","value":"dev"},
                 {"name":"OTHER","valueFrom":{"secretKeyRef":{"name":"unexpected-value","key":"pass"}}}
             ]);
-            let err = check_admission(&manifest, manifest.as_json(), &actual)
-                .unwrap_err()
-                .to_string();
+            let err = check_admission(
+                &manifest,
+                crate::inspect::admission_fields(manifest.as_json()).as_ref(),
+                &actual,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 err.contains("env[1]") && !err.contains("unexpected-value"),
                 "{err}"
@@ -1779,14 +1866,32 @@ mod admission {
         actual["spec"]["policyTypes"] = json!(["Ingress"]);
         actual["spec"]["podSelector"] = json!({});
         actual["spec"]["ingress"][0]["ports"][0]["protocol"] = json!("TCP");
-        check_admission(&manifest, manifest.as_json(), &actual)?;
+        check_admission(
+            &manifest,
+            crate::inspect::admission_fields(manifest.as_json()).as_ref(),
+            &actual,
+        )?;
         actual["spec"]["ingress"][0]["ports"][0]["port"] = json!(81);
-        assert!(check_admission(&manifest, manifest.as_json(), &actual).is_err());
+        assert!(
+            check_admission(
+                &manifest,
+                crate::inspect::admission_fields(manifest.as_json()).as_ref(),
+                &actual
+            )
+            .is_err()
+        );
         let mut route = json!({"apiVersion":"networking.k8s.io/v1","kind":"Ingress",
             "metadata":{"name":"traffic"},"spec":{"rules":[{"host":"web.test"}]}});
         let manifest = Manifest::new(&route)?;
         route["spec"]["rules"][0]["host"] = json!("public.test");
-        assert!(check_admission(&manifest, manifest.as_json(), &route).is_err());
+        assert!(
+            check_admission(
+                &manifest,
+                crate::inspect::admission_fields(manifest.as_json()).as_ref(),
+                &route
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

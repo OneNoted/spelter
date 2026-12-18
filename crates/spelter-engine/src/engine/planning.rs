@@ -220,6 +220,7 @@ impl Engine<'_> {
                     instance,
                     delete_first: false,
                     expect,
+                    takes: Default::default(),
                 },
                 attrs,
             });
@@ -249,6 +250,7 @@ impl Engine<'_> {
                     instance: "lookup".into(),
                     delete_first: false,
                     expect,
+                    takes: Default::default(),
                 },
                 attrs,
             });
@@ -280,22 +282,29 @@ impl Engine<'_> {
             }
             Some(row) => {
                 let current = identity(row.current().instance());
-                let result = self
+                let mut result = self
                     .settle(current, provider, row, &veiled, resource, checked)
                     .await?;
                 if result.action != Action::Replace {
+                    // Only an update takes anything with it.
+                    let takes = std::mem::take(&mut result.diff.takes);
                     return Ok(Planned {
+                        decided: Decided {
+                            instance: row.current().instance().to_owned(),
+                            delete_first: false,
+                            expect,
+                            takes: if result.action == Action::Update {
+                                takes
+                            } else {
+                                Default::default()
+                            },
+                        },
                         change: change(
                             result.action,
                             result.conditional,
                             result.diff,
                             row.retired().len(),
                         ),
-                        decided: Decided {
-                            instance: row.current().instance().to_owned(),
-                            delete_first: false,
-                            expect,
-                        },
                         attrs: result.attrs,
                     });
                 }
@@ -365,6 +374,7 @@ impl Engine<'_> {
                 instance,
                 delete_first,
                 expect,
+                takes: Default::default(),
             },
             attrs,
         })
@@ -828,8 +838,9 @@ impl Engine<'_> {
         // Every local kind at once, with what to do about them.
         if !local.is_empty() {
             lines.push(format!(
-                "no local provider for {}. Plan and deploy with --local use only the local providers the program registers with Stack::provide_local; `cargo spelter dev` runs a stack locally without them when its provider has a local session",
-                list(&local)
+                "no local provider for {}. {}",
+                list(&local),
+                (self.options.advise)(&crate::Advice::LocalProviders)
             ));
         }
         Err(Error::invalid(lines.join("\n")))

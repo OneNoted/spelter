@@ -223,6 +223,12 @@ impl PolicyVerdict {
 
     /// Convert a comparison to the same diagnostic as [`Permissions::check`].
     pub fn check(&self) -> Result<()> {
+        self.check_with(crate::Advice::plain)
+    }
+
+    /// [`PolicyVerdict::check`], saying what to do in the words of
+    /// `advise`.
+    pub fn check_with(&self, advise: fn(&crate::Advice) -> String) -> Result<()> {
         if self.authorized() {
             return Ok(());
         }
@@ -245,7 +251,14 @@ impl PolicyVerdict {
                         | MissingVersion
                         | Unreported
                 );
-                reasons.push(format!("{subject} {issue}"));
+                reasons.push(if *issue == Unresolved {
+                    format!(
+                        "{subject} {issue}. {}",
+                        advise(&crate::Advice::ResolvedPolicies)
+                    )
+                } else {
+                    format!("{subject} {issue}")
+                });
             }
         }
         let message = reasons.join("\n");
@@ -275,7 +288,7 @@ impl fmt::Display for PolicyViolation {
             Format => f.write_str("requires the spelter.permissions.v1 policy format"),
             Stack => f.write_str("name differs from the approved stack"),
             Stage => f.write_str("stage differs from the approved stage"),
-            Unresolved => f.write_str("requires resolved policies. Use permissions FILE --json"),
+            Unresolved => f.write_str("requires resolved policies"),
             MissingResource => f.write_str("has no permission policy"),
             MissingTarget => f.write_str("has no resolved target"),
             MissingVersion => f.write_str("has no provider version"),

@@ -80,7 +80,8 @@ impl Registry {
     ) -> Result<()> {
         let mut group = Self::default();
         group.provide(provider);
-        self.by_kind.configure(config.clone(), group.by_kind)?;
+        self.by_kind
+            .configure_with(config.clone(), group.by_kind, crate::advice::rust)?;
         if config == spelter_core::ProviderConfig::default() {
             self.instances.extend(group.instances);
             self.complete.extend(group.complete);
@@ -298,14 +299,15 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
 
     fn contents<'a>(
         &'a self,
-        target: spelter_core::Observe<'a>,
+        request: spelter_core::Delete<'a>,
     ) -> BoxFuture<'a, Result<spelter_core::Contents>> {
         Box::pin(async move {
-            let props = props::<R, _>(&target.identity, target.props)?;
-            let known = target.attrs.map(public::<R>).transpose()?;
+            let props = props::<R, _>(&request.identity, request.props)?;
+            let known = request.attrs.map(public::<R>).transpose()?;
             self.provider
-                .contents(crate::provider::Observe {
-                    identity: target.identity,
+                .contents(Delete {
+                    reason: request.reason,
+                    identity: request.identity,
                     props: &props,
                     attrs: known.as_ref(),
                 })
@@ -404,6 +406,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 .await?;
             Ok(spelter_core::Planned {
                 notes: forecast.notes,
+                takes: forecast.takes,
                 effect: forecast.effect,
                 attrs: {
                     let mut attrs = forecast.attrs;

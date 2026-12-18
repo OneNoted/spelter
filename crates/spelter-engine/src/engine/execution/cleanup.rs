@@ -2,7 +2,7 @@
 
 use super::super::{Engine, Event, approval};
 use super::{Doomed, Rows};
-use crate::plan::{Action, Going};
+use crate::plan::Action;
 use futures_util::future::join_all;
 use spelter_core::{
     Delete, DeleteReason, Error, ErrorKind, Identity, Observe, Result, Retired, Row, Transition,
@@ -38,43 +38,49 @@ impl Engine<'_> {
     /// Ask again what goes with a generation just before deleting it. What
     /// the plan did not show goes only after another review: an object
     /// can appear in a namespace between the plan and the deletion.
-    async fn recheck_contents(&self, rows: &Rows<'_>, row: &Row, old: &Retired) -> Result<()> {
-        let provider = self.provider_of(row, old.provider())?;
+    async fn recheck_contents(
+        &self,
+        rows: &Rows<'_>,
+        row: &Row,
+        request: Delete<'_>,
+    ) -> Result<()> {
+        let old = request.identity.instance;
+        let config = std::iter::once(row.current())
+            .map(|current| {
+                (
+                    current.instance(),
+                    current.provider(),
+                    current.destination(),
+                )
+            })
+            .chain(row.retired().iter().map(|retired| {
+                (
+                    retired.instance(),
+                    retired.provider(),
+                    retired.destination(),
+                )
+            }))
+            .find(|(instance, ..)| *instance == old);
+        let Some((_, config, destination)) = config else {
+            return Ok(());
+        };
+        let provider = self.provider_of(row, config)?;
         let own = rows
             .claims
             .borrow()
-            .address(row, old.instance())
-            .unwrap_or_else(|| old.instance().to_owned());
-        let place = old
-            .destination()
+            .address(row, old)
+            .unwrap_or_else(|| old.to_owned());
+        let place = destination
             .map(str::to_owned)
-            .or_else(|| rows.claims.borrow().destination(row.kind(), old.provider()));
-        let target = Observe {
-            identity: Identity {
-                stack: rows.stack,
-                stage: rows.stage,
-                id: row.id(),
-                instance: old.instance(),
-                naming_id: old.naming_id(),
-            },
-            props: old.props(),
-            attrs: old.attrs(),
-        };
+            .or_else(|| rows.claims.borrow().destination(row.kind(), config));
         let contents = self
-            .patiently(row.id(), || provider.contents(target))
+            .patiently(row.id(), || provider.contents(request))
             .await?;
-        let unshown: Vec<String> = Going::of(&contents, place.as_deref())
-            .into_iter()
-            .filter(|going| !rows.shown.contains(going))
-            .map(|going| going.to_string())
-            .collect();
-        if !unshown.is_empty() {
-            return Err(Error::conflict(format!(
-                "deleting {own} would now also delete {}, which the plan did not show. Plan again",
-                unshown.join(", ")
-            )));
-        }
-        Ok(())
+        rows.unshown(
+            (&format!("deleting {own}"), &own),
+            &contents,
+            place.as_deref(),
+        )
     }
 
     /// Delete one generation of a resource from the cloud. It is found
@@ -119,7 +125,7 @@ impl Engine<'_> {
             return Ok(());
         }
         if observed.is_some() {
-            self.recheck_contents(rows, row, old).await?;
+            self.recheck_contents(rows, row, request).await?;
         }
         self.patiently(row.id(), || async {
             let effect = if let Some(guard) = rows.guard {

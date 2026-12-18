@@ -251,10 +251,11 @@ pub(crate) struct Collected {
 
 impl Collected {
     pub(crate) fn select(&mut self, options: &crate::Options) -> Result<()> {
-        self.selection = spelter_engine::Selection::project(
+        self.selection = spelter_engine::Selection::project_with(
             &mut self.document,
             &options.include,
             &options.exclude,
+            crate::advice::rust,
         )?;
         if self.selection.is_some() {
             let ids: std::collections::BTreeSet<_> = self
@@ -480,8 +481,14 @@ impl Declared {
             if self.disposable && !declaration.lookup && kind != spelter_core::ACTION {
                 // A dev session is disposable by definition: everything it
                 // declares goes with it, with whatever it holds, on every
-                // host. This is the one place that decides it.
-                (spelter_core::OnRemoval::Destroy, false)
+                // host, but what the program said to keep on the resource
+                // itself, such as an object it adopts and must leave. This
+                // is the one place that decides it.
+                if declaration.retains {
+                    (spelter_core::OnRemoval::Retain, false)
+                } else {
+                    (spelter_core::OnRemoval::Destroy, false)
+                }
             } else {
                 let on_removal = match declaration.removal {
                     Some(RemovalPolicy::Retain) => spelter_core::OnRemoval::Retain,

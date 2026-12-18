@@ -234,6 +234,10 @@ struct Review {
     document: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection: Option<crate::Selection>,
+    /// The review destroys the stage, rather than deploy a program that
+    /// declares nothing: its refusals say what to do before a destroy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    destroy: bool,
     sources: Sources,
     base: BTreeMap<String, Baseline>,
     imports: String,
@@ -310,7 +314,12 @@ impl SavedPlan {
 
     /// Display exactly what was approved without consulting the live stage.
     pub fn render(&self, color: bool) -> String {
-        crate::plan::render_changes(&self.review.changes, color, self.is_partial())
+        self.render_with(color, crate::Advice::plain)
+    }
+
+    /// [`SavedPlan::render`], with what to do in the words of `advise`.
+    pub fn render_with(&self, color: bool, advise: fn(&crate::Advice) -> String) -> String {
+        crate::plan::render_changes(&self.review.changes, color, self.is_partial(), advise)
     }
 
     pub fn changes(&self) -> &[Change] {
@@ -566,6 +575,7 @@ impl Engine<'_> {
             executable: executable()?,
             document: document.write(),
             selection: plan.selection.clone(),
+            destroy: self.options.destroying,
             sources: Sources::new(),
             base,
             imports: fingerprint(&work.imports.iter().collect::<Vec<_>>())?,
@@ -621,6 +631,7 @@ impl Engine<'_> {
         lock.run(async |writer| {
             let mut engine = self.reviewing();
             engine.options.selection = saved.review.selection.clone();
+            engine.options.destroying = saved.review.destroy;
             let plan = engine.plan_pinned(&document, Some(saved)).await?;
             let previous = saved.check_base(&plan.work.rows)?;
             let candidate = engine.review(&plan).await?;
@@ -664,6 +675,7 @@ impl SavedPlan {
             || candidate.imports != saved.imports
             || candidate.document != saved.document
             || candidate.selection != saved.selection
+            || candidate.destroy != saved.destroy
             || candidate.executable != saved.executable
             || candidate.secrets != saved.secrets
         {

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use spelter_core::{Document, Error, Result, Row};
 
-use crate::{Action, Change};
+use crate::{Action, Advice, Change};
 
 /// The part of a declaration authorized for a partial deployment. Construct
 /// this together with its reduced document using [Selection::project].
@@ -24,7 +24,18 @@ impl Selection {
         include: &[String],
         exclude: &[String],
     ) -> Result<BTreeSet<String>> {
-        let (matched, _) = roots(ids, include, exclude)?;
+        Self::matching_with(ids, include, exclude, Advice::plain)
+    }
+
+    /// [`Selection::matching`], naming the patterns in the words of
+    /// `advise`.
+    pub fn matching_with<'a>(
+        ids: impl IntoIterator<Item = &'a str>,
+        include: &[String],
+        exclude: &[String],
+        advise: fn(&Advice) -> String,
+    ) -> Result<BTreeSet<String>> {
+        let (matched, _) = roots(ids, include, exclude, advise)?;
         Ok(matched)
     }
 
@@ -35,12 +46,23 @@ impl Selection {
         include: &[String],
         exclude: &[String],
     ) -> Result<Option<Self>> {
+        Self::project_with(doc, include, exclude, Advice::plain)
+    }
+
+    /// [`Selection::project`], naming the patterns in the words of
+    /// `advise`.
+    pub fn project_with(
+        doc: &mut Document,
+        include: &[String],
+        exclude: &[String],
+        advise: fn(&Advice) -> String,
+    ) -> Result<Option<Self>> {
         if include.is_empty() && exclude.is_empty() {
             return Ok(None);
         }
         doc.check()?;
         let nodes: BTreeMap<_, _> = doc.resources.iter().map(|r| (r.id.as_str(), r)).collect();
-        let (mut ids, blocked) = roots(nodes.keys().copied(), include, exclude)?;
+        let (mut ids, blocked) = roots(nodes.keys().copied(), include, exclude, advise)?;
         if ids.is_empty() {
             return Err(Error::invalid("resource selection is empty"));
         }
@@ -56,7 +78,8 @@ impl Selection {
                     }
                     path.reverse();
                     return Err(Error::invalid(format!(
-                        "--exclude blocks dependency {}",
+                        "{} blocks dependency {}",
+                        advise(&Advice::Pattern { exclude: true }),
                         path.join(" -> ")
                     )));
                 }
@@ -182,28 +205,33 @@ fn roots<'a>(
     ids: impl IntoIterator<Item = &'a str>,
     include: &[String],
     exclude: &[String],
+    advise: fn(&Advice) -> String,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
     let nodes: BTreeSet<_> = ids.into_iter().collect();
     let mut ids = if include.is_empty() {
         nodes.iter().map(|id| id.to_string()).collect()
     } else {
-        patterns(&nodes, "include", include)?
+        patterns(&nodes, false, include, advise)?
     };
-    let blocked = patterns(&nodes, "exclude", exclude)?;
+    let blocked = patterns(&nodes, true, exclude, advise)?;
     ids.retain(|id| !blocked.contains(id));
     Ok((ids, blocked))
 }
 
-fn patterns(nodes: &BTreeSet<&str>, flag: &str, patterns: &[String]) -> Result<BTreeSet<String>> {
+fn patterns(
+    nodes: &BTreeSet<&str>,
+    exclude: bool,
+    patterns: &[String],
+    advise: fn(&Advice) -> String,
+) -> Result<BTreeSet<String>> {
+    let flag = advise(&Advice::Pattern { exclude });
     let mut matched = BTreeSet::new();
     for pattern in patterns {
         if pattern.trim().is_empty() {
-            return Err(Error::invalid(format!(
-                "--{flag} pattern must not be empty"
-            )));
+            return Err(Error::invalid(format!("{flag} must not be empty")));
         }
         if pattern.starts_with('!') {
-            return Err(Error::invalid("use --exclude instead of a negated pattern"));
+            return Err(Error::invalid(advise(&Advice::Negated)));
         }
         if nodes.contains(pattern.as_str()) {
             matched.insert(pattern.clone());
@@ -213,7 +241,7 @@ fn patterns(nodes: &BTreeSet<&str>, flag: &str, patterns: &[String]) -> Result<B
         let matcher = globset::GlobBuilder::new(pattern)
             .literal_separator(true)
             .build()
-            .map_err(|e| Error::invalid(format!("invalid --{flag} pattern: {e}")))?
+            .map_err(|e| Error::invalid(format!("invalid {flag}: {e}")))?
             .compile_matcher();
         let matches: Vec<_> = nodes
             .iter()
@@ -228,13 +256,13 @@ fn patterns(nodes: &BTreeSet<&str>, flag: &str, patterns: &[String]) -> Result<B
             .collect();
         if matches.is_empty() {
             return Err(Error::invalid(format!(
-                "--{flag} {pattern:?} matched nothing. Available resources: {}",
+                "{flag} {pattern:?} matched nothing. Available resources: {}",
                 nodes.iter().copied().collect::<Vec<_>>().join(", ")
             )));
         }
         if !glob && matches.len() > 1 {
             return Err(Error::invalid(format!(
-                "ambiguous --{flag} {pattern:?}. Use a full path: {}",
+                "ambiguous {flag} {pattern:?}. Use a full path: {}",
                 matches.join(", ")
             )));
         }

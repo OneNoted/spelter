@@ -262,6 +262,25 @@ pub struct Planned {
     /// the old one stops working". The plan prints each under the change.
     /// Ignored when the change turns out to do nothing.
     pub notes: Vec<String>,
+    /// What the service deletes because of this update, as
+    /// [`Provider::contents`] reports it for a deletion: the claims a
+    /// StatefulSet's scale-down deletes, and their volumes. The object
+    /// itself stays. The engine decides from it as it does for a deletion,
+    /// with the program's current word on the resource. Ignored unless
+    /// the effect is [`Effect::Update`].
+    pub takes: Contents,
+}
+
+impl Planned {
+    /// A forecast with nothing to note and nothing taken.
+    pub fn new(effect: Effect, attrs: Partial) -> Self {
+        Planned {
+            effect,
+            attrs,
+            notes: Vec::new(),
+            takes: Contents::default(),
+        }
+    }
 }
 
 /// Make a resource match its inputs.
@@ -327,9 +346,23 @@ pub struct Contents {
     /// someone could miss, such as what is in a namespace, each once.
     /// Leave out what the service made for the object by itself and nobody
     /// would miss, such as the pods of a deployment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<Inside>,
     /// What the provider could not look into. Whatever is there goes too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<Unseen>,
+    /// What the provider could not look into and leaves where it is: it
+    /// deletes the object, and each of `objects`, so that nothing it could
+    /// not see follows. The plan says so, and nothing here needs the
+    /// program's word.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spared: Vec<Unseen>,
+    /// Objects the deletion waits for: the service deletes the object only
+    /// once each of these is gone, such as a volume that a claim still
+    /// uses. A plan that does not delete one of them would wait for ever,
+    /// and is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<Inside>,
 }
 
 /// An object deleted along with another.
@@ -347,8 +380,35 @@ pub struct Inside {
     /// What deleting it destroys of its own, as [`Provider::holds`] says
     /// it. This marks the object as holding data: deleting it then needs
     /// the program's word. Keep it narrow, or the word is said by habit.
+    /// Say one loss once: a volume that goes with its claim loses the
+    /// claim's data, which the claim already says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loses: Option<String>,
+    /// It goes only if each of these goes too, by address at its own
+    /// destination: an object with several owners goes when the last one
+    /// goes. The engine decides from the plan whether they all go. Empty
+    /// for an object that goes whatever else stays, such as what is in a
+    /// namespace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
+    /// What kind of object it is, as a person reads it: `core/Secret`. A
+    /// plan counts many of one kind rather than name each in its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl Inside {
+    /// An object at `address`, at the destination of what it goes with,
+    /// that holds nothing of its own and goes whatever else stays.
+    pub fn at(address: impl Into<String>) -> Self {
+        Inside {
+            address: address.into(),
+            destination: None,
+            loses: None,
+            with: Vec::new(),
+            kind: None,
+        }
+    }
 }
 
 /// Something a provider could not look into while finding what goes with
@@ -500,9 +560,12 @@ pub trait Provider: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// What else the service deletes along with this generation: the
-    /// other objects that go with it, and what the provider could not look
-    /// into.
+    /// What else the service deletes along with this generation, deleted
+    /// for the reason the request gives: the other objects that go with
+    /// it, what the provider could not look into, and what the deletion
+    /// waits for. The reason is information only: a provider that deletes
+    /// differently by it, such as one that hands a workload over to its
+    /// replacement, says what that deletion takes.
     ///
     /// The engine asks while planning, for a generation the plan deletes
     /// and for one whose removal the plan changes, and again just before
@@ -511,7 +574,7 @@ pub trait Provider: Send + Sync + 'static {
     /// write. Report, never refuse: the engine decides what a plan may
     /// delete. A read that failed for a while, rather than one the service
     /// refuses, is an error, not something unseen.
-    fn contents<'a>(&'a self, _target: Observe<'a>) -> BoxFuture<'a, Result<Contents>> {
+    fn contents<'a>(&'a self, _request: Delete<'a>) -> BoxFuture<'a, Result<Contents>> {
         Box::pin(async { Ok(Contents::default()) })
     }
 

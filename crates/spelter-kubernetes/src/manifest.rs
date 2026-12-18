@@ -216,6 +216,7 @@ impl Manifest {
                 "PersistentVolumeClaim" | "PersistentVolume" | "Namespace"
             ) | ("apps", "StatefulSet")
                 | ("apiextensions.k8s.io", "CustomResourceDefinition")
+                | ("snapshot.storage.k8s.io", "VolumeSnapshot")
         )
     }
 

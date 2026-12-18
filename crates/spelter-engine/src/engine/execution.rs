@@ -114,6 +114,35 @@ impl Rows<'_> {
         Ok(result)
     }
 
+    /// Refuse what `doing` would now delete, as `contents` reports it at
+    /// `place`, that the plan did not show. An object that goes only with
+    /// others goes only if the plan showed each of them going, and the
+    /// object at `own` is the one deleted or updated itself.
+    fn unshown(
+        &self,
+        (doing, own): (&str, &str),
+        contents: &spelter_core::Contents,
+        place: Option<&str>,
+    ) -> Result<()> {
+        let own = Going::Object(place.map(str::to_owned), own.to_owned());
+        let unshown: Vec<String> = Going::of(contents, place)
+            .into_iter()
+            .filter(|(going, with)| {
+                *going != own
+                    && !self.shown.contains(going)
+                    && with.iter().all(|with| self.shown.contains(with))
+            })
+            .map(|(going, _)| going.to_string())
+            .collect();
+        if !unshown.is_empty() {
+            return Err(Error::conflict(format!(
+                "{doing} would now also delete {}, which the plan did not show. Plan again",
+                unshown.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     fn get(&self, id: &str) -> Option<Row> {
         self.rows.borrow().get(id).cloned()
     }

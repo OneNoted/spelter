@@ -69,6 +69,17 @@ impl Providers {
 
     /// Install a full set of resource implementations for an explicit target.
     pub fn configure(&mut self, config: ProviderConfig, providers: Providers) -> Result<()> {
+        self.configure_with(config, providers, crate::Advice::plain)
+    }
+
+    /// [`Providers::configure`], saying what to do in the words of
+    /// `advise`.
+    pub fn configure_with(
+        &mut self,
+        config: ProviderConfig,
+        providers: Providers,
+        advise: fn(&crate::Advice) -> String,
+    ) -> Result<()> {
         config.check()?;
         let entries = if !config.local && config.name.is_none() {
             &mut self.by_kind
@@ -77,7 +88,8 @@ impl Providers {
         };
         if let Some(kind) = providers.by_kind.keys().find(|k| entries.contains_key(*k)) {
             return Err(Error::invalid(format!(
-                "duplicate provider configuration for {kind} ({config:?}). Register distinct names with Stack::provide_as"
+                "duplicate provider configuration for {kind} ({config:?}). {}",
+                advise(&crate::Advice::ProviderNames)
             )));
         }
         entries.extend(providers.by_kind);

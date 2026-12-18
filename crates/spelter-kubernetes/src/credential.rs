@@ -293,7 +293,7 @@ impl Provider<RandomSecret> for Kubernetes {
 
     /// What Kubernetes deletes along with the Secret: what names it as
     /// owner, through any number of links.
-    async fn contents(&self, target: Observe<'_, RandomSecret>) -> Result<spelter::Contents> {
+    async fn contents(&self, target: Delete<'_, RandomSecret>) -> Result<spelter::Contents> {
         // Joined before anything else is awaited, so that the deletions a
         // plan asks about together share one read of the namespace.
         let read = self.namespace_read(&target.props.namespace);
@@ -310,7 +310,15 @@ impl Provider<RandomSecret> for Kubernetes {
         {
             return Ok(spelter::Contents::default());
         }
-        self.owned_contents(read, &uid).await
+        let address = crate::manifest::key(
+            "",
+            "Secret",
+            Some(&target.props.namespace),
+            &target.props.name,
+        );
+        let finalizers = meta.metadata.finalizers.clone().unwrap_or_default();
+        self.owned_contents(read, (&uid, &address, &finalizers))
+            .await
     }
 
     async fn delete(&self, req: Delete<'_, RandomSecret>) -> Result<()> {
@@ -328,16 +336,32 @@ impl Provider<RandomSecret> for Kubernetes {
         {
             return Err(Error::conflict("refusing to delete an unowned Secret"));
         }
-        let params = DeleteParams {
-            preconditions: Some(Preconditions {
-                uid: meta.uid(),
-                resource_version: meta.resource_version(),
-            }),
-            ..Default::default()
+        let delete = async |orphan: bool| {
+            let params = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: meta.uid(),
+                    resource_version: meta.resource_version(),
+                }),
+                ..if orphan {
+                    DeleteParams::orphan()
+                } else {
+                    Default::default()
+                }
+            };
+            api.delete(&req.props.name, &params)
+                .await
+                .map(|_| ())
+                .map_err(|_| Error::msg("could not delete generated Secret"))
         };
-        api.delete(&req.props.name, &params)
-            .await
-            .map_err(|_| Error::msg("could not delete generated Secret"))?;
+        let uid = meta.uid().unwrap_or_default();
+        let what = ("", "Secret", req.props.name.as_str(), uid.as_str());
+        // What could not be looked into in the namespace does not follow.
+        if !self
+            .delete_alone(&req.props.namespace, what, async || delete(true).await)
+            .await?
+        {
+            delete(false).await?;
+        }
         Ok(())
     }
 }

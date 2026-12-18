@@ -30,6 +30,10 @@ pub enum Deletion {
     /// The stage is destroyed. State's record counts here too, whether or
     /// not the program still declares the resource.
     Destroyed,
+    /// An update of the resource deletes what goes with it, such as the
+    /// claims a scale-down deletes. The program still declares the
+    /// resource, so what it says now counts, and the object itself stays.
+    Updated,
 }
 
 /// What a person can write about a refusal.
@@ -85,6 +89,41 @@ pub enum Advice {
         /// This stack and stage kept it earlier: adopting takes it back.
         kept: bool,
     },
+    /// A plan counts many objects of one kind in its text: where each one
+    /// is named.
+    EveryOne,
+    /// A plan shortens a large value in its text: where all of it is.
+    Details,
+    /// A partial deploy's pattern that selects resources to include, or to
+    /// exclude, as a noun.
+    Pattern {
+        /// The pattern excludes.
+        exclude: bool,
+    },
+    /// A pattern that selects resources was negated: exclude instead.
+    Negated,
+    /// A resource needs a local provider the program has not registered.
+    LocalProvider,
+    /// Several resources need local providers the program has not
+    /// registered: what a local plan uses, and what runs a stack locally
+    /// without them.
+    LocalProviders,
+    /// Two configurations of one provider were given the same name.
+    ProviderNames,
+    /// State holds a resource whose provider the program no longer has.
+    ProviderGone {
+        /// The package the type came from, when state recorded it.
+        origin: Option<String>,
+    },
+    /// A permission check needs resolved policies: where they come from.
+    ResolvedPolicies,
+    /// A repair from state cannot do this: a deploy that reviews every
+    /// object again can. `supply` says it supplies a secret that state
+    /// only fingerprints.
+    Force {
+        /// It supplies a secret.
+        supply: bool,
+    },
 }
 
 impl Advice {
@@ -112,6 +151,9 @@ impl Advice {
                     Deletion::Destroyed => Some(format!(
                         "Deploy {container} saying it is kept on removal first"
                     )),
+                    Deletion::Updated => {
+                        Some(format!("Change {container} so that its update keeps it"))
+                    }
                 };
                 let go = match (declared, retains) {
                     (true, false) => format!("stop declaring {contained}, so that it goes too"),
@@ -140,6 +182,9 @@ impl Advice {
                 Deletion::Destroyed => format!(
                     "Deploy {id} saying on it that it may be deleted with whatever it holds, or that it is kept, before destroying the stage: a destroy reads that choice from state"
                 ),
+                Deletion::Updated => format!(
+                    "Say on {id} that its update may delete what goes with it, or change the update so that it keeps it"
+                ),
             },
             Advice::Forget { id } => {
                 format!("To leave it and forget {id}, remove {id} from the stage's state")
@@ -147,6 +192,31 @@ impl Advice {
             Advice::Unprotect => "Deploy it without protection first".to_owned(),
             Advice::Adopt { kept: false } => "deploy allowing adoption to take it over".to_owned(),
             Advice::Adopt { kept: true } => "deploy allowing adoption to take it back".to_owned(),
+            Advice::EveryOne => "the plan as data names every one".to_owned(),
+            Advice::Details => "the plan as data has all of it".to_owned(),
+            Advice::Pattern { exclude: false } => "the pattern to include".to_owned(),
+            Advice::Pattern { exclude: true } => "the pattern to exclude".to_owned(),
+            Advice::Negated => {
+                "exclude what a negated pattern would leave out instead".to_owned()
+            }
+            Advice::LocalProvider => {
+                "Register a local provider for it in the program".to_owned()
+            }
+            Advice::LocalProviders => "A local plan and deploy use only the local providers the program registers; a local development session runs a stack locally without them when its provider has a local session".to_owned(),
+            Advice::ProviderNames => "Give each configuration a name of its own".to_owned(),
+            Advice::ProviderGone { origin: Some(origin) } => {
+                format!("give the program the provider from {origin} again")
+            }
+            Advice::ProviderGone { origin: None } => "add its provider back".to_owned(),
+            Advice::ResolvedPolicies => {
+                "Take them from the permissions of a resolved plan".to_owned()
+            }
+            Advice::Force { supply: true } => {
+                "Deploy, reviewing every object again, to supply it".to_owned()
+            }
+            Advice::Force { supply: false } => {
+                "Deploy, reviewing every object again, to review the change".to_owned()
+            }
         }
     }
 }

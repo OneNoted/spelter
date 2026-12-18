@@ -391,11 +391,24 @@ fn a_plan_says_rightly_what_a_later_removal_will_do() {
     };
     world.deploy(&boxes("retain")).unwrap();
     stray(&world, "box/inner/files", Some("the data in it"));
+    stray(&world, "box/loose", None);
     let mut outer = boxes("retain");
     outer["resources"][0]["retain"] = json!(false);
+    // The files go with Inner, which takes them most directly and says the
+    // word: the destroy names them there, and so does what foretells it.
     assert_eq!(
         said(world.plan(&outer)),
-        "Plan: 1 state change(s)\n\n• Outer (Test.Widget)\n    deleted on removal\n    target \"box\"\n    removing it then also deletes box/inner/files, not declared by this stack, and the data in it\n• Inner (Test.Widget)\n"
+        "Plan: 1 state change(s)\n\n• Outer (Test.Widget)\n    deleted on removal\n    target \"box\"\n    removing it then also deletes box/loose, not declared by this stack\n• Inner (Test.Widget)\n"
+    );
+    let mut engine = world.engine();
+    engine.options.destroying = true;
+    let destroy = block_on(engine.plan(&Document::read(&destroyed()).unwrap()));
+    let destroy = said(destroy);
+    assert!(
+        destroy.contains(
+            "- Inner (Test.Widget)\n    target \"box/inner\"\n    this also deletes box/inner/files"
+        ),
+        "{destroy}"
     );
     world.deploy(&outer).unwrap();
     // As foretold: the destroy goes through.
@@ -485,4 +498,453 @@ fn boxed_again() -> Value {
         ),
         "destroy",
     )
+}
+
+/// What a later destroy will do, foretold under a resource whose removal
+/// this plan changes, as text: the lines that start "removing it then".
+fn foretold(world: &World, document: &Value, id: &str) -> Vec<String> {
+    let plan = world.plan(document).unwrap();
+    plan.change(id)
+        .unwrap()
+        .render(false)
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("removing it then"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// An update can delete: a provider says so in its forecast, and the plan
+/// decides it as it decides a deletion, by the word the program says now.
+/// Data needs the word; with it, what goes is named under the update and
+/// goes, and the object updated stays. An object the update reports at its
+/// own address is not named.
+#[test]
+fn an_update_that_deletes_is_decided_as_a_deletion() {
+    let world = World::new();
+    let set = |size: u64, word: Option<&str>| {
+        let set = widget("Set", json!({"name": "set", "size": size}));
+        document(json!([match word {
+            Some(word) => with(set, word),
+            None => set,
+        }]))
+    };
+    world.deploy(&set(2, None)).unwrap();
+    stray(&world, "set-claim-1", Some("the data in its volume"));
+    world
+        .cloud
+        .state()
+        .takes
+        .insert("set".into(), vec!["set".into(), "set-claim-1".into()]);
+    assert_eq!(
+        said(world.plan(&set(1, None))),
+        "Set: this plan updates set, which takes with it set-claim-1 (the data in its volume), which this stack does not declare. Say on Set that its update may delete what goes with it, or change the update so that it keeps it"
+    );
+    assert!(world.cloud.get("set-claim-1").is_some());
+    let plan = said(world.plan(&set(1, Some("destroy"))));
+    assert!(
+        plan.contains("~ Set (Test.Widget)\n")
+            && plan.contains(
+                "    this also deletes set-claim-1, not declared by this stack, and the data in its volume\n"
+            )
+            && !plan.contains("this also deletes set,"),
+        "{plan}"
+    );
+    world.deploy(&set(1, Some("destroy"))).unwrap();
+    assert!(world.cloud.get("set-claim-1").is_none() && world.cloud.get("set").is_some());
+}
+
+/// What an update takes is asked again just before the update: an object
+/// that appears in between stops it, before anything is written.
+#[test]
+fn an_update_takes_only_what_the_plan_showed() {
+    let world = World::new();
+    let set = |size: u64| {
+        document(json!([with(
+            widget("Set", json!({"name": "set", "size": size})),
+            "destroy"
+        )]))
+    };
+    world.deploy(&set(3)).unwrap();
+    stray(&world, "set-claim-2", None);
+    world
+        .cloud
+        .state()
+        .takes
+        .insert("set".into(), vec!["set-claim-2".into()]);
+    let plan = world.plan(&set(1)).unwrap();
+    stray(&world, "set-claim-1", None);
+    world.cloud.state().takes.insert(
+        "set".into(),
+        vec!["set-claim-1".into(), "set-claim-2".into()],
+    );
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "updating set would now also delete set-claim-1, which the plan did not show. Plan again"
+        ),
+        "{error}"
+    );
+    assert_eq!(world.cloud.get("set").unwrap().size, 3);
+    assert!(world.cloud.get("set-claim-1").is_some() && world.cloud.get("set-claim-2").is_some());
+}
+
+/// An object that goes with two others goes only when both go: removing
+/// one names nothing and leaves it, and removing the other then names it
+/// and deletes it.
+#[test]
+fn what_goes_with_two_goes_only_with_both() {
+    let world = World::new();
+    let a = with(container("A", "a"), "destroy");
+    let b = with(container("B", "b"), "destroy");
+    world.deploy(&document(json!([a, b.clone()]))).unwrap();
+    stray(&world, "a/shared", None);
+    world
+        .cloud
+        .state()
+        .widgets
+        .get_mut("a/shared")
+        .unwrap()
+        .with = vec!["b".into()];
+    world
+        .cloud
+        .state()
+        .extra
+        .insert("b".into(), vec!["a/shared".into()]);
+    let plan = said(world.plan(&document(json!([b.clone()]))));
+    assert!(!plan.contains("a/shared"), "{plan}");
+    world.deploy(&document(json!([b]))).unwrap();
+    assert!(world.cloud.get("a/shared").is_some());
+    world
+        .cloud
+        .state()
+        .widgets
+        .get_mut("a/shared")
+        .unwrap()
+        .with = Vec::new();
+    let plan = said(destroy_plan(&world));
+    assert!(
+        plan.contains("this also deletes a/shared, not declared by this stack"),
+        "{plan}"
+    );
+    world.destroy("unit").unwrap();
+    assert!(world.cloud.names().is_empty());
+}
+
+/// A deletion that waits for an object the plan does not delete would wait
+/// for ever: refused while planning, naming it. Deleted in the same plan,
+/// it goes.
+#[test]
+fn a_deletion_that_would_wait_for_ever_is_refused() {
+    let world = World::new();
+    let disk = with(widget("Disk", json!({"name": "disk"})), "destroy");
+    let claim = with(widget("Claim", json!({"name": "claim"})), "destroy");
+    world
+        .deploy(&document(json!([disk, claim.clone()])))
+        .unwrap();
+    world
+        .cloud
+        .state()
+        .waits
+        .insert("disk".into(), vec!["claim".into()]);
+    assert_eq!(
+        said(world.plan(&document(json!([claim])))),
+        "Disk: this plan deletes disk, which goes only once claim is gone, and this plan does not delete it: the deletion would wait for ever. Delete what it waits for in the same plan, or keep Disk"
+    );
+    assert!(destroy_plan(&world).is_ok());
+    world.destroy("unit").unwrap();
+}
+
+/// A deletion whose provider leaves what it could not look into says so,
+/// and needs no word: only what is named goes.
+#[test]
+fn what_stays_unseen_is_said_and_needs_no_word() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget(
+            "Box",
+            json!({"name": "box", "container": true, "spared": "the widgets in box/locked"})
+        )])))
+        .unwrap();
+    stray(&world, "box/note", None);
+    assert_eq!(
+        said(destroy_plan(&world)),
+        "Plan: 1 to delete\n\n- Box (Test.Widget)\n    target \"box\"\n    this also deletes box/note, not declared by this stack\n    only what is named goes with it, and what could not be looked into stays: the widgets in box/locked (this identity may not list them)\n"
+    );
+    world.destroy("unit").unwrap();
+}
+
+/// A saved plan applies though it deletes less than its review showed: an
+/// object the review named is gone already. Never more.
+#[test]
+fn a_saved_plan_takes_less_than_it_showed_but_never_more() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([container("Box", "box")])))
+        .unwrap();
+    stray(&world, "box/early", None);
+    let empty = Document::read(&destroyed()).unwrap();
+    let mut engine = world.engine();
+    engine.options.destroying = true;
+    let (_, saved) = block_on(engine.save(&empty)).unwrap();
+    world.cloud.state().widgets.remove("box/early");
+    block_on(world.engine().apply_saved(&saved, saved.digest(), false)).unwrap();
+    assert!(world.cloud.names().is_empty());
+}
+
+/// A saved destroy is applied as a destroy: what a refusal then advises
+/// is what to do before destroying the stage, not before a removal.
+#[test]
+fn a_saved_destroy_is_applied_as_a_destroy() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([container("Box", "box")])))
+        .unwrap();
+    let empty = Document::read(&destroyed()).unwrap();
+    let mut engine = world.engine();
+    engine.options.destroying = true;
+    let (_, saved) = block_on(engine.save(&empty)).unwrap();
+    stray(&world, "box/files", Some("the data in it"));
+    let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.ends_with("before destroying the stage: a destroy reads that choice from state"),
+        "{error}"
+    );
+    assert!(world.cloud.get("box").is_some());
+}
+
+/// What a later destroy will do is foretold as the destroy would decide
+/// it: a protected resource is refused in the same words, inside the
+/// resource or itself, also when a partial deploy leaves it alone; a
+/// refusal is said alone, never beside what would go.
+#[test]
+fn a_later_destroy_is_foretold_in_its_own_words() {
+    let protected = "cannot delete a protected resource";
+    // The resource itself is protected.
+    let world = World::new();
+    world
+        .deploy(&document(json!([with(container("Box", "box"), "retain")])))
+        .unwrap();
+    let guarded = document(json!([with(container("Box", "box"), "protect")]));
+    assert_eq!(
+        foretold(&world, &guarded, "Box"),
+        [format!("removing it then is refused: Box: {protected}")]
+    );
+    world.deploy(&guarded).unwrap();
+    let refusal = said(destroy_plan(&world));
+    assert!(
+        refusal.starts_with(&format!("Box: {protected}")),
+        "{refusal}"
+    );
+
+    // What is in it is protected, declared now or left alone by a
+    // partial deploy.
+    for partial in [false, true] {
+        let mut world = World::new();
+        let data = with(widget("Data", json!({"name": "box/data"})), "protect");
+        let full = document(json!([with(container("Box", "box"), "retain"), data]));
+        world.deploy(&full).unwrap();
+        stray(&world, "box/loose", None);
+        let mut changed = full.clone();
+        changed["resources"][0]["retain"] = json!(false);
+        let text = if partial {
+            let mut doc = Document::read(&changed).unwrap();
+            world.options.selection =
+                spelter_engine::Selection::project(&mut doc, &["Box".to_owned()], &[]).unwrap();
+            block_on(world.engine().plan(&doc)).unwrap().to_string()
+        } else {
+            world.plan(&changed).unwrap().to_string()
+        };
+        assert!(
+            text.contains(&format!(
+                "    removing it then is refused: Data: {protected}\n"
+            )),
+            "{partial}: {text}"
+        );
+        // Refused, so what would go with it is not said beside it.
+        assert!(
+            !text.contains("removing it then also deletes"),
+            "{partial}: {text}"
+        );
+    }
+}
+
+/// What could not be looked into is covered by the word alone: foretold as
+/// a refusal without it, and as what goes with it.
+#[test]
+fn a_later_destroy_needs_the_word_for_what_could_not_be_looked_into() {
+    let world = World::new();
+    let boxed = |word: &str| {
+        document(json!([with(
+            widget(
+                "Box",
+                json!({"name": "box", "container": true, "unseen": "the widgets in box/locked"})
+            ),
+            word
+        )]))
+    };
+    world.deploy(&boxed("retain")).unwrap();
+    let mut plain = boxed("retain");
+    plain["resources"][0]["retain"] = json!(false);
+    assert_eq!(
+        foretold(&world, &plain, "Box"),
+        [
+            "removing it then is refused without the program's word: it would also delete what could not be looked into: the widgets in box/locked (this identity may not list them)"
+        ]
+    );
+    assert_eq!(
+        foretold(&world, &boxed("destroy"), "Box"),
+        [
+            "removing it then also deletes what could not be looked into: the widgets in box/locked (this identity may not list them)"
+        ]
+    );
+}
+
+/// Two resources inside each other both change their removal: what is in
+/// the inner one is foretold once, under it.
+#[test]
+fn a_later_destroy_names_each_object_once() {
+    let world = World::new();
+    let boxes = |word: &str| {
+        document(json!([
+            with(container("Outer", "box"), word),
+            with(container("Inner", "box/inner"), word)
+        ]))
+    };
+    world.deploy(&boxes("retain")).unwrap();
+    stray(&world, "box/inner/note", None);
+    let text = said(world.plan(&boxes("destroy")));
+    assert_eq!(
+        text.matches("removing it then also deletes box/inner/note")
+            .count(),
+        1,
+        "{text}"
+    );
+    let plan = world.plan(&boxes("destroy")).unwrap();
+    assert!(
+        plan.change("Inner")
+            .unwrap()
+            .render(false)
+            .contains("removing it then also deletes box/inner/note")
+    );
+}
+
+/// A replacement that also changes its removal foretells nothing: the
+/// object a later removal would delete does not exist yet.
+#[test]
+fn a_replacement_foretells_nothing() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([with(container("Box", "box"), "retain")])))
+        .unwrap();
+    stray(&world, "box/loose", None);
+    let replaced = document(json!([with(container("Box", "box2"), "destroy")]));
+    let plan = world.plan(&replaced).unwrap();
+    assert_eq!(plan.change("Box").unwrap().action, Action::Replace);
+    assert!(!plan.to_string().contains("removing it then"), "{plan}");
+}
+
+/// What could not be looked into, reported by an inner deletion without
+/// the word and an outer one with it, is said under the one that has the
+/// word.
+#[test]
+fn what_could_not_be_looked_into_is_said_under_the_word() {
+    let world = World::new();
+    let locked = json!("the widgets in box/locked");
+    let outer = with(
+        widget(
+            "Outer",
+            json!({"name": "box", "container": true, "unseen": locked}),
+        ),
+        "destroy",
+    );
+    let inner = widget(
+        "Inner",
+        json!({"name": "box/inner", "container": true, "unseen": locked}),
+    );
+    world.deploy(&document(json!([outer, inner]))).unwrap();
+    let plan = destroy_plan(&world).unwrap();
+    let under = |id: &str| plan.change(id).unwrap().render(false);
+    assert!(
+        under("Outer").contains("what could not be looked into"),
+        "{plan}"
+    );
+    assert!(
+        !under("Inner").contains("what could not be looked into"),
+        "{plan}"
+    );
+}
+
+/// An object at the destination of what it goes with is said without a
+/// destination; one elsewhere, with its own.
+#[test]
+fn a_destination_is_said_only_where_it_differs() {
+    let world = World::new();
+    world.cloud.state().destination = Some("here".into());
+    world
+        .deploy(&document(json!([container("Box", "box")])))
+        .unwrap();
+    stray(&world, "box/note", None);
+    let plan = destroy_plan(&world).unwrap();
+    let json = serde_json::to_value(&plan).unwrap();
+    assert!(!plan.to_string().contains(" at here"), "{plan}");
+    assert!(
+        !json.to_string().contains("\"destination\":\"here\"}"),
+        "{json}"
+    );
+}
+
+/// What the plan retains is never taken by a deletion it did not show
+/// taking it, though the plan names its address as kept.
+#[test]
+fn a_retained_object_is_not_taken_by_a_late_deletion() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([
+            with(container("Box", "box"), "destroy"),
+            with(widget("Data", json!({"name": "elsewhere/data"})), "retain")
+        ])))
+        .unwrap();
+    let plan = destroy_plan(&world).unwrap();
+    world
+        .cloud
+        .state()
+        .extra
+        .insert("box".into(), vec!["elsewhere/data".into()]);
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("deleting box would now also delete elsewhere/data"),
+        "{error}"
+    );
+    assert!(world.cloud.get("elsewhere/data").is_some());
+}
+
+/// Many objects of one kind are counted in the plan's text beyond a
+/// handful; the plan as data names every one.
+#[test]
+fn many_objects_of_one_kind_are_counted() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([container("Box", "box")])))
+        .unwrap();
+    for i in 0..9 {
+        let name = format!("box/s{i}");
+        stray(&world, &name, None);
+        world.cloud.state().widgets.get_mut(&name).unwrap().kind = Some("core/Secret".into());
+    }
+    let plan = destroy_plan(&world).unwrap();
+    let text = plan.to_string();
+    assert_eq!(text.matches("this also deletes box/s").count(), 5, "{text}");
+    assert!(
+        text.contains("this also deletes 4 more core/Secret, not declared by this stack; the plan as data names every one"),
+        "{text}"
+    );
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(json.to_string().matches("\"address\":\"box/s").count(), 9);
 }

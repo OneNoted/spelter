@@ -419,11 +419,7 @@ impl Provider for Sim {
                     ]))
                 }
             };
-            Ok(Planned {
-                effect,
-                attrs,
-                notes: Vec::new(),
-            })
+            Ok(Planned::new(effect, attrs))
         })
     }
 

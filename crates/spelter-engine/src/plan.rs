@@ -6,7 +6,30 @@ use std::fmt;
 use serde_json::Value;
 use spelter_core::{Difference, Given, Inputs, Seal, Sealed, Tree};
 
+use crate::Advice;
 use crate::seal::{SECRET, UNKNOWN, Veil, Veiled, show};
+
+/// How many objects of one kind a plan names in its text before it counts
+/// the rest.
+const HANDFUL: usize = 5;
+
+/// The kind of object a line names going, and whether it goes later, for a
+/// line a plan may count rather than print: one that names an object
+/// without data, here, of a kind its provider gave.
+fn countable(line: &Line) -> Option<(bool, &str)> {
+    let (later, object) = match line {
+        Line::Goes {
+            what: Gone::Object(object),
+            ..
+        } => (false, object),
+        Line::OnRemoval(Gone::Object(object)) => (true, object),
+        _ => return None,
+    };
+    if object.loses.is_some() || object.destination.is_some() {
+        return None;
+    }
+    Some((later, object.kind.as_deref()?))
+}
 
 /// The one word a plan uses for what it keeps in the cloud and forgets.
 const RETAINED: &str = "retained";
@@ -200,6 +223,9 @@ pub enum Gone {
     Object(spelter_core::Inside),
     /// What its provider could not look into, and whatever is there.
     Unseen(spelter_core::Unseen),
+    /// What its provider could not look into and leaves where it is: it
+    /// deletes the generation so that only what is named goes with it.
+    Spared(spelter_core::Unseen),
 }
 
 /// Why a later removal of a resource will be refused, as things stand.
@@ -220,6 +246,14 @@ pub enum Stop {
     /// It would delete what could not be looked into, without the
     /// program's word.
     Unseen(spelter_core::Unseen),
+    /// It would delete a protected resource, `by`, or `by` is this
+    /// resource and protected itself.
+    Protected {
+        /// The protected resource.
+        by: String,
+    },
+    /// It would wait for ever for an object that would still be there.
+    Waits(spelter_core::Inside),
 }
 
 /// One thing a plan says under a change beside its props, grants and
@@ -264,6 +298,20 @@ fn undeclared(object: &spelter_core::Inside) -> String {
     words
 }
 
+/// What could not be looked into and stays, in words.
+fn spared(what: &spelter_core::Unseen) -> String {
+    format!(
+        "what could not be looked into stays: {} ({})",
+        what.what, what.why
+    )
+}
+
+/// Why a protected resource is not deleted or replaced, in the words of
+/// the refusal and of a plan that foretells it.
+pub(crate) fn protected(action: &str) -> String {
+    format!("cannot {action} a protected resource")
+}
+
 /// What could not be looked into, in words.
 fn unseen(what: &spelter_core::Unseen) -> String {
     format!(
@@ -298,6 +346,9 @@ impl Line {
                 Gone::Loses(what) => format!("this also deletes {what}"),
                 Gone::Object(object) => format!("this also deletes {}", undeclared(object)),
                 Gone::Unseen(what) => format!("this also deletes {}", unseen(what)),
+                Gone::Spared(what) => {
+                    format!("only what is named goes with it, and {}", spared(what))
+                }
             },
             Line::OnRemoval(what) => match what {
                 Gone::Loses(what) => format!("removing it then also deletes {what}"),
@@ -305,6 +356,10 @@ impl Line {
                     format!("removing it then also deletes {}", undeclared(object))
                 }
                 Gone::Unseen(what) => format!("removing it then also deletes {}", unseen(what)),
+                Gone::Spared(what) => format!(
+                    "removing it then takes only what is named, and {}",
+                    spared(what)
+                ),
             },
             Line::Stops(stop) => match stop {
                 Stop::Kept { object, by } => {
@@ -324,6 +379,18 @@ impl Line {
                     "removing it then is refused without the program's word: it would also delete {}",
                     unseen(what)
                 ),
+                Stop::Protected { by } => {
+                    format!("removing it then is refused: {by}: {}", protected("delete"))
+                }
+                Stop::Waits(object) => {
+                    let mut address = object.address.clone();
+                    if let Some(place) = &object.destination {
+                        address.push_str(&format!(" at {place}"));
+                    }
+                    format!(
+                        "removing it then is refused: it would wait for ever for {address}, which would still be there"
+                    )
+                }
             },
             Line::Changed(name) => format!("{name} changed"),
             Line::Note(note) => note.clone(),
@@ -408,21 +475,28 @@ impl fmt::Display for Going {
 }
 
 impl Going {
-    /// What goes with a generation at `place`, from its provider's answer.
-    pub(crate) fn of(contents: &spelter_core::Contents, place: Option<&str>) -> Vec<Going> {
+    /// What goes with a generation at `place`, from its provider's answer,
+    /// each with what else must go for it to go.
+    pub(crate) fn of(
+        contents: &spelter_core::Contents,
+        place: Option<&str>,
+    ) -> Vec<(Going, Vec<Going>)> {
         let objects = contents.objects.iter().map(|inside| {
-            Going::Object(
-                inside
-                    .destination
-                    .clone()
-                    .or_else(|| place.map(str::to_owned)),
-                inside.address.clone(),
-            )
+            let at = inside
+                .destination
+                .clone()
+                .or_else(|| place.map(str::to_owned));
+            let with = inside
+                .with
+                .iter()
+                .map(|address| Going::Object(at.clone(), address.clone()))
+                .collect();
+            (Going::Object(at, inside.address.clone()), with)
         });
         let unseen = contents
             .unseen
             .iter()
-            .map(|unseen| Going::Unseen(unseen.what.clone()));
+            .map(|unseen| (Going::Unseen(unseen.what.clone()), Vec::new()));
         objects.chain(unseen).collect()
     }
 }
@@ -436,16 +510,20 @@ impl Change {
             };
             match what {
                 Gone::Object(object) => {
+                    // An update's generation is the current one, which no
+                    // removal names.
                     let place = object.destination.clone().or_else(|| {
                         self.removals
                             .iter()
                             .find(|removal| removal.instance == *generation)
-                            .and_then(|removal| removal.destination.clone())
+                            .map_or(self.destination.clone(), |removal| {
+                                removal.destination.clone()
+                            })
                     });
                     Some(Going::Object(place, object.address.clone()))
                 }
                 Gone::Unseen(what) => Some(Going::Unseen(what.what.clone())),
-                Gone::Loses(_) => None,
+                Gone::Loses(_) | Gone::Spared(_) => None,
             }
         })
     }
@@ -458,10 +536,10 @@ impl Change {
         for line in &mut change.lines {
             let unseen = match line {
                 Line::Goes {
-                    what: Gone::Unseen(unseen),
+                    what: Gone::Unseen(unseen) | Gone::Spared(unseen),
                     ..
                 }
-                | Line::OnRemoval(Gone::Unseen(unseen))
+                | Line::OnRemoval(Gone::Unseen(unseen) | Gone::Spared(unseen))
                 | Line::Stops(Stop::Unseen(unseen)) => unseen,
                 _ => continue,
             };
@@ -477,10 +555,20 @@ impl Change {
     /// The change as the lines a plan shows for it, with ANSI colors if
     /// `color` is set.
     pub fn render(&self, color: bool) -> String {
-        self.render_in(color, None)
+        self.render_with(color, Advice::plain)
     }
 
-    fn render_in(&self, color: bool, common: Option<&str>) -> String {
+    /// [`Change::render`], with what to do in the words of `advise`.
+    pub fn render_with(&self, color: bool, advise: fn(&Advice) -> String) -> String {
+        self.render_in(color, None, advise)
+    }
+
+    fn render_in(
+        &self,
+        color: bool,
+        common: Option<&str>,
+        advise: fn(&Advice) -> String,
+    ) -> String {
         let paint = Paint { color };
         let note = match (self.action, self.conditional) {
             // The same word as everywhere else the plan keeps something.
@@ -534,6 +622,7 @@ impl Change {
                 paint.dim(&format!("target {target:?}"))
             ));
         }
+        let compact = |value: &Value| compact(value, advise);
         for prop in &self.props {
             let before = prop.before.as_ref().map(compact);
             let after = prop.after.as_ref().map(compact);
@@ -573,9 +662,19 @@ impl Change {
             text.push_str(&format!("    {line}\n"));
         }
         // Each thing is said once, though several generations that go hold
-        // the same: one sentence for what goes, under the removals.
+        // the same: one sentence for what goes, under the removals. Many
+        // objects of one kind are counted beyond a handful; the plan as
+        // data still names each.
         let mut said = Vec::new();
+        let mut counted: BTreeMap<(bool, &str), usize> = BTreeMap::new();
         for line in &self.lines {
+            if let Some((later, kind)) = countable(line) {
+                let seen = counted.entry((later, kind)).or_default();
+                *seen += 1;
+                if *seen > HANDFUL {
+                    continue;
+                }
+            }
             let words = line.text(self.action);
             if said.contains(&words) {
                 continue;
@@ -585,6 +684,22 @@ impl Change {
                 _ => format!("    {}\n", paint.red(&words)),
             });
             said.push(words);
+        }
+        for ((later, kind), count) in counted {
+            if count <= HANDFUL {
+                continue;
+            }
+            let more = count - HANDFUL;
+            let words = format!(
+                "{} {more} more {kind}, not declared by this stack; {}",
+                if later {
+                    "removing it then also deletes"
+                } else {
+                    "this also deletes"
+                },
+                advise(&Advice::EveryOne)
+            );
+            text.push_str(&format!("    {}\n", paint.red(&words)));
         }
         if let Some(access) = &self.access {
             if access.requires_review && !access.unresolved {
@@ -681,6 +796,8 @@ pub(crate) struct Decided {
     /// The sealed inputs the decision was made for, if all were known. A
     /// deploy that arrives at the same inputs does what was decided.
     pub(crate) expect: Option<Inputs<Seal>>,
+    /// What an update deletes along with it, as its provider foresaw it.
+    pub(crate) takes: spelter_core::Contents,
 }
 
 /// What the engine keeps from planning so that a deploy does what was
@@ -777,7 +894,12 @@ impl Plan {
 
     /// The plan as text, with ANSI colors if `color` is set.
     pub fn render(&self, color: bool) -> String {
-        render_changes(&self.changes, color, self.is_partial())
+        self.render_with(color, Advice::plain)
+    }
+
+    /// [`Plan::render`], with what to do in the words of `advise`.
+    pub fn render_with(&self, color: bool, advise: fn(&Advice) -> String) -> String {
+        render_changes(&self.changes, color, self.is_partial(), advise)
     }
 }
 
@@ -788,7 +910,12 @@ fn count(changes: &[Change], action: Action) -> usize {
         .count()
 }
 
-pub(crate) fn render_changes(changes: &[Change], color: bool, partial: bool) -> String {
+pub(crate) fn render_changes(
+    changes: &[Change],
+    color: bool,
+    partial: bool,
+    advise: fn(&Advice) -> String,
+) -> String {
     let paint = Paint { color };
     let mut text = String::new();
     if partial {
@@ -851,7 +978,7 @@ pub(crate) fn render_changes(changes: &[Change], color: bool, partial: bool) -> 
         {
             unchanged += 1;
         } else {
-            text.push_str(&change.render_in(color, common));
+            text.push_str(&change.render_in(color, common, advise));
         }
     }
     if unchanged > 0 {
@@ -866,7 +993,7 @@ impl fmt::Display for Plan {
     }
 }
 
-fn compact(value: &Value) -> String {
+fn compact(value: &Value, advise: fn(&Advice) -> String) -> String {
     const LONGEST: usize = 80;
     let shorten = |text: &str| -> String {
         if text.chars().count() > LONGEST {
@@ -891,11 +1018,12 @@ fn compact(value: &Value) -> String {
                     .map(|k| k.escape_default().to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("{{{} …}} (plan --json for details)", shorten(&keys))
+                format!("{{{} …}} ({})", shorten(&keys), advise(&Advice::Details))
             } else {
                 format!(
-                    "[{} items] (plan --json for details)",
-                    value.as_array().unwrap().len()
+                    "[{} items] ({})",
+                    value.as_array().unwrap().len(),
+                    advise(&Advice::Details)
                 )
             }
         }
@@ -964,6 +1092,8 @@ pub(crate) struct Diff {
     pub(crate) differences: Vec<Difference>,
     /// What the provider said about the change beside the props.
     pub(crate) notes: Vec<String>,
+    /// What the provider said an update deletes along with it.
+    pub(crate) takes: spelter_core::Contents,
 }
 
 impl Diff {
@@ -1268,6 +1398,8 @@ mod tests {
             address: claim.into(),
             destination: destination.map(str::to_owned),
             loses: loses.map(str::to_owned),
+            with: Vec::new(),
+            kind: None,
         };
         let volume = Some("the data in its volume");
         let widgets = spelter_core::Unseen {

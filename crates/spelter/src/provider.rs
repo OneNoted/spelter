@@ -169,6 +169,7 @@ pub struct Forecast<R: Resource> {
     pub(crate) effect: Effect,
     pub(crate) attrs: Partial,
     pub(crate) notes: Vec<String>,
+    pub(crate) takes: spelter_core::Contents,
     resource: PhantomData<fn() -> R>,
 }
 
@@ -178,6 +179,7 @@ impl<R: Resource> Forecast<R> {
             effect,
             attrs: Tree::Leaf(Opaque::Unknown),
             notes: Vec::new(),
+            takes: spelter_core::Contents::default(),
             resource: PhantomData,
         }
     }
@@ -213,6 +215,16 @@ impl<R: Resource> Forecast<R> {
     /// change, where it cannot be missed.
     pub fn note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
+        self
+    }
+
+    /// What the service deletes because of this update, as
+    /// [`Provider::contents`] says it for a deletion: the claims that a
+    /// StatefulSet's scale-down deletes. Spelter decides from it as it
+    /// does for a deletion, by the program's current word on the resource,
+    /// and names it under the change. Only an update takes anything.
+    pub fn takes(mut self, contents: spelter_core::Contents) -> Self {
+        self.takes = contents;
         self
     }
 
@@ -401,18 +413,20 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         None
     }
 
-    /// What else the service deletes along with the object: the other
-    /// objects that go with it, such as what is in a namespace, each by
-    /// the address its own [`physical_key`](Provider::physical_key) gives,
-    /// and what could not be looked into. Read the service if that is
-    /// where the answer is, and never write. Report, never refuse: Spelter
-    /// decides from the answer what a plan may delete. It asks while
-    /// planning, for every object a plan deletes at once and for one whose
-    /// removal it changes, and again just before it deletes one. The
-    /// default is nothing.
+    /// What else the service deletes along with the object, deleted for
+    /// the request's reason: the other objects that go with it, such as
+    /// what is in a namespace, each by the address its own
+    /// [`physical_key`](Provider::physical_key) gives, what could not be
+    /// looked into, and what the deletion waits for. The reason is
+    /// information only, for a provider that deletes differently by it.
+    /// Read the service if that is where the answer is, and never write.
+    /// Report, never refuse: Spelter decides from the answer what a plan
+    /// may delete. It asks while planning, for every object a plan deletes
+    /// at once and for one whose removal it changes, and again just before
+    /// it deletes one. The default is nothing.
     fn contents(
         &self,
-        _target: Observe<'_, R>,
+        _request: Delete<'_, R>,
     ) -> impl Future<Output = Result<spelter_core::Contents>> + Send {
         async { Ok(spelter_core::Contents::default()) }
     }

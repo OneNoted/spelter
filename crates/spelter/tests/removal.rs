@@ -103,8 +103,9 @@ async fn a_type_that_holds_data_is_kept_unless_the_resource_says_otherwise() {
 /// The program's word to destroy comes only from `.destroy()` on the
 /// resource itself: a scope's policy or a type's default is not that
 /// word. A dev session is disposable by definition, so there every
-/// resource is declared with it, kept or protected or not, and the
-/// session's cleanup deletes its stage with whatever is in it.
+/// resource is declared with it, protected or kept by its type or not, and
+/// the session's cleanup deletes its stage with whatever is in it; but what
+/// the program said to keep on the resource itself stays kept.
 #[tokio::test]
 async fn the_word_is_said_on_the_resource_or_by_a_dev_session() {
     use spelter::OnRemoval;
@@ -134,9 +135,17 @@ async fn the_word_is_said_on_the_resource_or_by_a_dev_session() {
     let dev = app.dev_document("dev").await.unwrap();
     assert_eq!(dev.resources.len(), document.resources.len());
     for resource in &dev.resources {
+        let kept = resource.id == "Retained";
         assert_eq!(
             (resource.on_removal, resource.protect),
-            (OnRemoval::Destroy, false),
+            (
+                if kept {
+                    OnRemoval::Retain
+                } else {
+                    OnRemoval::Destroy
+                },
+                false
+            ),
             "{}",
             resource.id
         );

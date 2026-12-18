@@ -25,7 +25,7 @@ pub(super) fn check(
     let policy: Permissions = serde_json::from_slice(&std::fs::read(path)?)?;
     let requested = saved.permissions()?;
     let verdict = requested.compare(&policy);
-    if let Err(error) = verdict.check() {
+    if let Err(error) = verdict.check_with(crate::advice::rust) {
         if json {
             print_json(&serde_json::json!({
                 "approval": saved.digest(), "policy": true, "policy_verdict": verdict, "proof": false

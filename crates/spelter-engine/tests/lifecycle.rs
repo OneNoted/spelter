@@ -984,7 +984,7 @@ fn a_resource_in_state_whose_provider_is_gone_is_reported_not_ignored() {
         .to_string();
     assert_eq!(
         error,
-        "state holds Main, a Test.Widget, and this program no longer has a provider for that type; depend on `test-cloud` again to change or delete it"
+        "state holds Main, a Test.Widget, and this program no longer has a provider for that type; give the program the provider from test-cloud again to change or delete it"
     );
     assert_eq!(world.cloud.names().len(), 1, "nothing was deleted");
 }
@@ -1233,7 +1233,8 @@ fn mistakes_in_a_document_are_reported_while_planning() {
         ),
         "{error}"
     );
-    assert!(error.contains("`cargo spelter dev`"), "{error}");
+    // In the engine's own words: no language and no command line.
+    assert!(error.contains("a local development session"), "{error}");
     assert_eq!(error.lines().count(), 1, "{error}");
 
     let cycle = document(json!([

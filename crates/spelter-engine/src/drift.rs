@@ -94,10 +94,15 @@ fn classify(row: &Row, observed: Option<&Observed>) -> Drift {
     }
 }
 
-pub(crate) fn recover<L>(inputs: &Inputs<Seal>, id: &str) -> Result<Inputs<L>> {
+pub(crate) fn recover<L>(
+    inputs: &Inputs<Seal>,
+    id: &str,
+    advise: fn(&crate::Advice) -> String,
+) -> Result<Inputs<L>> {
     inputs.try_map(&mut |_| {
         Err(Error::invalid(format!(
-            "{id} requires a secret that state only fingerprints. Run deploy --force to supply it"
+            "{id} requires a secret that state only fingerprints. {}",
+            advise(&crate::Advice::Force { supply: true })
         )))
     })
 }
@@ -269,7 +274,8 @@ impl Engine<'_> {
                     .generates_secrets()
             {
                 return Err(Error::conflict(format!(
-                    "{id} has private attributes. Run deploy --force to review the change"
+                    "{id} has private attributes. {}",
+                    (self.options.advise)(&crate::Advice::Force { supply: false })
                 )));
             }
         }
@@ -297,11 +303,11 @@ impl Engine<'_> {
                 adopt: Some(false),
                 lookup: false,
                 former: Vec::new(),
-                inputs: recover(row.current().inputs(), id)?,
+                inputs: recover(row.current().inputs(), id, self.options.advise)?,
             };
             let observed = report.resources[id];
             let action = if observed.needs_repair() {
-                let inputs = recover(row.current().inputs(), id)?;
+                let inputs = recover(row.current().inputs(), id, self.options.advise)?;
                 self.repair_action(
                     identity(stack, stage, row),
                     row,
@@ -334,6 +340,7 @@ impl Engine<'_> {
                 lines: Vec::new(),
             });
             decided.push(Decided {
+                takes: Default::default(),
                 instance: row.current().instance().to_owned(),
                 delete_first: false,
                 expect: Some(row.current().inputs().clone()),

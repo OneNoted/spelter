@@ -367,7 +367,7 @@ impl Engine<'_> {
     /// A protected resource cannot be deleted or replaced.
     pub(crate) fn protected(&self, action: &str) -> Error {
         let advice = (self.options.advise)(&Advice::Unprotect);
-        Error::conflict(format!("cannot {action} a protected resource. {advice}"))
+        Error::conflict(format!("{}. {advice}", crate::plan::protected(action)))
     }
 
     /// An object this stack did not create is in the way.
@@ -489,7 +489,8 @@ impl<'e> Engine<'e> {
             }
             if config.local {
                 Error::invalid(format!(
-                    "no local provider for {kind}. Register it with Stack::provide_local"
+                    "no local provider for {kind}. {}",
+                    (self.options.advise)(&Advice::LocalProvider)
                 ))
             } else {
                 Error::invalid(format!("this program has no provider for {kind}"))
@@ -513,10 +514,9 @@ impl<'e> Engine<'e> {
                     "{} requires the local provider for {}", row.id(), row.kind()
                 ));
             }
-            let add = match &row.origin() {
-                Some(origin) => format!("depend on `{origin}` again"),
-                None => "add its provider back".to_string(),
-            };
+            let add = (self.options.advise)(&Advice::ProviderGone {
+                origin: row.origin().map(str::to_owned),
+            });
             Error::invalid(format!(
                 "state holds {}, a {}, and this program no longer has a provider for that type; {add} to change or delete it",
                 row.id(), row.kind()
@@ -805,6 +805,7 @@ impl<'e> Engine<'e> {
         self.check_forecast(&planned.attrs)?;
         let mut diff = diff;
         diff.notes = planned.notes;
+        diff.takes = planned.takes;
         // A missing object requires create authority. Its former attributes
         // (UID, URL, etc.) cannot be used to forecast this attempt. Still let
         // the provider request a replacement for a change of identity.
