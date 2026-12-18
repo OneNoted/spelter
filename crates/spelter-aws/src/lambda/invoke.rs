@@ -216,7 +216,7 @@ impl std::error::Error for InvokeError {
             InvokeError::Other(error) => error.kind(),
             _ => return None,
         };
-        Some(kind.as_source())
+        kind.as_source()
     }
 }
 
@@ -437,6 +437,11 @@ mod tests {
         let other = spelter::Error::from(other);
         assert_eq!(other.kind(), spelter::ErrorKind::Conflict);
         assert_eq!(other.to_string(), "calling: taken");
+        assert!(
+            InvokeError::Other(spelter::Error::msg("network down"))
+                .source()
+                .is_none()
+        );
         let timed_out = InvokeError::TimedOut {
             message: "late".into(),
         };

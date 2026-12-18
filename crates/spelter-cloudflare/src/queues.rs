@@ -237,14 +237,14 @@ where
 /// 128 KB, and a batch of at most 100 messages and 256 KB in all, where
 /// "1 KB is measured as 1000 bytes"
 /// (<https://developers.cloudflare.com/queues/platform/limits/>). A
-/// message is sent as JSON, and its size is that of its JSON. Local
-/// Wrangler refuses past these with "Unknown Internal Error (15000)"; the
-/// form in memory gives that code with words that say why.
+/// message is sent as JSON. In memory, reserve 100 bytes per message
+/// for internal metadata within the individual message limit.
 #[cfg(all(feature = "testing", not(spelter_function)))]
 mod limits {
     use serde::Serialize;
 
-    const LARGEST_MESSAGE: usize = 128_000;
+    const METADATA: usize = 100;
+    const LARGEST_MESSAGE: usize = 128_000 - METADATA;
     const LARGEST_BATCH: usize = 256_000;
     const MOST_MESSAGES: usize = 100;
 
@@ -260,7 +260,7 @@ mod limits {
         let size = size(message)?;
         if size > LARGEST_MESSAGE {
             return Err(refused(format!(
-                "the message is {size} bytes as JSON, over the {LARGEST_MESSAGE} a queue takes"
+                "reduce the {size}-byte JSON message to {LARGEST_MESSAGE} bytes. Memory reserves {METADATA} of the 128000 bytes for internal metadata"
             )));
         }
         Ok(())

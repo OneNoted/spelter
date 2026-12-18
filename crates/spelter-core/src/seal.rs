@@ -22,8 +22,14 @@ const ROUNDS: u32 = 10_000;
 
 /// A salted v1 fingerprint, or its authenticated v3 ciphertext. Only
 /// the stage runtime can compare a v3 fingerprint with a supplied value.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Seal(String);
+
+impl std::fmt::Debug for Seal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Seal(<sealed>)")
+    }
+}
 
 impl Seal {
     pub fn encoded(&self) -> &str {

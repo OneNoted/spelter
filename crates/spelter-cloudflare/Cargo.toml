@@ -25,6 +25,7 @@ worker = { version = "0.9", features = ["d1", "queue", "http"] }
 # What only a deploy needs. The build of a Worker module sets
 # `--cfg spelter_function`, and then none of this is compiled.
 [target.'cfg(not(spelter_function))'.dependencies]
+unicode-ident = "1"
 async-stream = "0.3"
 base64 = "0.22"
 blake3 = "1"
@@ -39,7 +40,7 @@ wasm-bindgen-cli-support = "=0.2.130"
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
 wiremock = { version = "0.6", optional = true }
 # D1 in memory for native tests: SQLite, the engine D1 runs.
-rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled","limits"], optional = true }
 
 [target.'cfg(all(unix, not(spelter_function)))'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }

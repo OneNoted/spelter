@@ -66,6 +66,9 @@ pub mod kv;
 pub mod queues;
 pub mod r2;
 mod refusal;
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub use refusal::message as binding_error;
 pub mod secrets_store;
 mod values;
 pub mod vectorize;

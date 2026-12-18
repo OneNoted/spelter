@@ -4085,6 +4085,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "trybuild",
+ "unicode-ident",
  "wasm-bindgen",
  "wasm-bindgen-cli-support",
  "wasm-encoder",

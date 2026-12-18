@@ -12,6 +12,7 @@ use spelter_cloudflare::{d1, kv, queues, r2};
 /// What the queue carries.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Letter {
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub body: String,
 }
 
@@ -36,9 +37,34 @@ spelter::declare! {
         .public();
 }
 
+pub struct Names(pub String);
+
+impl spelter::Bindings<Worker> for Names {
+    const CONTRACT: spelter::BindingContract = spelter::BindingContract::Label("names");
+    type Wiring = String;
+
+    fn grant(_: &Scope) -> Result<spelter::Grant<Worker, String>> {
+        let mut grant = spelter::Grant::new("Names", String::new());
+        for name in ["$KV", "東京"] {
+            grant = grant.allow(spelter_cloudflare::Allow::Binding(
+                spelter_cloudflare::Allowed {
+                    name: name.into(),
+                    binding: spelter_cloudflare::Binding::PlainText { text: name.into() },
+                },
+            ));
+        }
+        Ok(grant)
+    }
+
+    async fn connect(_: String, env: &spelter_cloudflare::worker::Env) -> Result<Self> {
+        Ok(Self(format!("{} {}", env.var("$KV")?, env.var("東京")?)))
+    }
+}
+
 /// Every capability the calls go through.
 #[derive(Bindings)]
 pub struct CallsDeps {
+    pub names: Names,
     pub store: kv::Store<Store>,
     pub files: r2::Objects<Files>,
     pub rows: d1::Sql<Rows>,
@@ -141,6 +167,8 @@ pub enum Call {
     /// A message whose body is this many `x`s.
     QueueSend(usize),
     QueueDecisions,
+    NamesRead,
+    BindingRefusal,
     QueueSendText(String),
     /// This many messages, each with a body of so many `x`s.
     QueueSendBatch(usize, usize),
@@ -272,6 +300,12 @@ pub fn the_calls() -> Vec<Call> {
         // Queues: the limit is on the message as sent.
         sql("CREATE TABLE deliveries (batch TEXT)", vec![]),
         QueueDecisions,
+        QueueSendText(String::new()),
+        QueueSendText("é".repeat(64_000)),
+        QueueSend(127_889),
+        QueueSend(127_890),
+        NamesRead,
+        BindingRefusal,
         QueueSend(10),
         QueueSendText(s("a\u{1}b \"quoted\" é \u{10000}")),
         QueueSend(128_000 - 12),
@@ -425,6 +459,18 @@ pub fn the_calls() -> Vec<Call> {
         query("SELECT * FROM u", vec![], Read::Json),
         sql("INSERT INTO u VALUES (8); SELEC 9; INSERT INTO u VALUES (10)", vec![]),
         query("SELECT * FROM u", vec![], Read::Json),
+        query("SELECT 1 AS z, 2 AS '05'", vec![], Read::Columns),
+        query("SELECT 1 AS z, 2 AS '4294967295', 3 AS '4294967294'", vec![], Read::Columns),
+        query("SELECT 'a ' AS v", vec![], Read::Text),
+        sql("SELECT ?100", vec![Param::Null; 100]),
+        sql("SELECT ?101", vec![Param::Null; 101]),
+        sql(&format!("SELECT {}1", " ".repeat(99_992)), vec![]),
+        sql(&format!("SELECT {}", vec!["1"; 100].join(",")), vec![]),
+        sql(&format!("SELECT {}1", " ".repeat(99_993)), vec![]),
+        sql("CREATE TABLE wide (x,y)", vec![]),
+        sql("INSERT INTO wide VALUES(zeroblob(1000000),zeroblob(1000000))", vec![]),
+        sql(&format!("SELECT {}", vec!["1"; 101].join(",")), vec![]),
+        sql(&format!("CREATE TABLE many ({})", (0..101).map(|i| format!("c{i}")).collect::<Vec<_>>().join(",")), vec![]),
         // A service binding: what the bound Worker answers.
         Fetch(s("GET"), s("/hello?x=1"), s("")),
         Fetch(s("POST"), s("/echo"), s("a body")),
@@ -436,6 +482,7 @@ pub fn the_calls() -> Vec<Call> {
         Fetch(s("DELETE"), s("/gone"), s("")),
         Fetch(s("OPTIONS"), s("/echo"), s("")),
         Fetch(s("HEAD"), s("/echo"), s("")),
+        Fetch(s("HEAD"), s("/echo"), s("x")),
         Fetch(s("GET"), s("/echo"), s("unexpected")),
         Fetch(s("GET"), s("/fail"), s("")),
     ]);
@@ -464,6 +511,25 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
         R2GetText(key) => Answer::of(deps.files.get_text(key).await, text),
         R2Delete(key) => Answer::of(deps.files.delete(key).await, done),
         R2List(prefix) => Answer::of(deps.files.list(prefix).await, Answer::Keys),
+        NamesRead => Answer::Text(deps.names.0.clone()),
+        BindingRefusal => {
+            #[cfg(target_arch = "wasm32")]
+            let error = {
+                use spelter_cloudflare::worker::js_sys::{Error, Reflect};
+                let error = Error::new("write failed\n    at internal.js:1");
+                Reflect::set(
+                    &error,
+                    &"cause".into(),
+                    &Error::new("quota reached\n    at private.js:2"),
+                )
+                .unwrap();
+                Reflect::set(&error, &"code".into(), &42.into()).unwrap();
+                spelter::Error::msg(spelter_cloudflare::binding_error(&error))
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let error = spelter::Error::msg("write failed: quota reached: 42");
+            Answer::of(Err(error), done)
+        }
         QueueDecisions => Answer::of(
             deps.letters
                 .send_batch(
@@ -688,7 +754,14 @@ pub async fn process(batch: &queues::Batch<Letters>) -> Result<Vec<Delivery>> {
 }
 
 async fn receive(deps: &CallsDeps, batch: queues::Batch<Letters>) -> Result<()> {
-    let deliveries = process(&batch).await?;
+    let mut deliveries = process(&batch).await?;
+    for _ in batch.messages().filter(Result::is_err) {
+        deliveries.push(Delivery {
+            id: String::new(),
+            attempt: 0,
+            body: String::new(),
+        });
+    }
     deps.rows
         .execute(
             "INSERT INTO deliveries VALUES (?1)",

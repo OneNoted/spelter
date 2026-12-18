@@ -373,9 +373,12 @@ impl Engine<'_> {
             };
             let adopting = target.observed.as_ref().is_some_and(|obj| !obj.is_ours());
             if adopting && rows.repair.is_some() {
+                let kept = target.observed.as_ref().is_some_and(|found| {
+                    matches!(found.holder, spelter_core::Holder::Generation(_))
+                });
                 return Err(Error::conflict(format!(
                     "its recorded object is gone and another is in its place, and a repair takes over nothing; {}",
-                    (self.options.advise)(&crate::Advice::Adopt { kept: false })
+                    (self.options.advise)(&crate::Advice::Adopt { kept })
                 )));
             }
             if rows.guard.is_some()

@@ -967,6 +967,26 @@ fn a_repair_takes_over_nothing_and_says_so() {
         assert_eq!(world.cloud.get(&name).unwrap().owner, None);
         assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
     }
+
+    let mut world = World::new();
+    let app = document(json!([widget("Main", json!({ "size": 3 }))]));
+    world.deploy(&app).unwrap();
+    let name = world.cloud.names()[0].clone();
+    world.cloud.replace_by_hand(&name);
+    {
+        let mut cloud = world.cloud.state();
+        let widget = cloud.widgets.get_mut(&name).unwrap();
+        widget.owner = Some("test (released)".to_owned());
+        widget.writer = Some("let-go".to_owned());
+    }
+    world.options.adopt = true;
+    let error = block_on(world.engine().repair("test", "unit"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("a repair takes over nothing; deploy allowing adoption to take it back"),
+        "{error}"
+    );
 }
 
 #[test]

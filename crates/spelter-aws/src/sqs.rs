@@ -648,6 +648,9 @@ where
     /// it repeatedly with the most recent ID first.
     pub fn subscription_renamed_from(mut self, previous: impl Into<String>) -> Self {
         self.options_mut().former.push(previous.into());
+        let former = self.options_mut().former.clone();
+        self.declaration
+            .set::<Vec<String>>("former_subscriptions", former);
         self
     }
 

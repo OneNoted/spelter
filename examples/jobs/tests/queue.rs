@@ -839,6 +839,7 @@ async fn left_behind() {
     let client = aws_sdk_lambda::Client::new(&config);
     for (stage, recorded_gone, alike) in [
         ("behind", false, false),
+        ("wrongid", false, true),
         ("behindgone", true, false),
         ("behindalike", false, true),
     ] {
@@ -857,7 +858,7 @@ async fn left_behind() {
             .send()
             .await
             .unwrap();
-        let tags = client
+        let mut tags = client
             .list_tags()
             .resource(recorded.event_source_mapping_arn().unwrap())
             .send()
@@ -866,6 +867,9 @@ async fn left_behind() {
             .tags()
             .cloned()
             .unwrap();
+        if stage == "wrongid" {
+            tags.insert("spelter:id".into(), "SomeOtherSubscription".into());
+        }
         let other = client
             .create_event_source_mapping()
             .event_source_arn(&queue)
@@ -877,6 +881,26 @@ async fn left_behind() {
             .uuid()
             .unwrap()
             .to_owned();
+        if stage == "wrongid" {
+            let plan = consumer(&state, 192)
+                .plan(&options)
+                .await
+                .unwrap()
+                .to_string();
+            assert!(
+                plan.lines()
+                    .any(|line| line.contains(&other) && line.contains("left starting $LATEST")),
+                "{plan}"
+            );
+            consumer(&state, 192).deploy(&options).await.unwrap();
+            let found = client
+                .get_event_source_mapping()
+                .uuid(&other)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(found.function_arn(), alias.strip_suffix(":live"));
+        }
         if recorded_gone {
             delete_mapping(&client, &ours).await;
         }
@@ -982,10 +1006,32 @@ async fn pointed_back() {
         .await
         .unwrap();
     assert_eq!(target().await, alias);
-    consumer_that(&state, 192, true)
-        .destroy(&options)
+    settles(&client, &uuid, "Enabled").await;
+    client
+        .update_event_source_mapping()
+        .uuid(&uuid)
+        .function_name(alias.strip_suffix(":live").unwrap())
+        .send()
         .await
         .unwrap();
+    settles(&client, &uuid, "Enabled").await;
+    let renamed = Stack::new("jobs")
+        .state(state.clone())
+        .program(|cx| async move {
+            use spelter::ResourceExt;
+            cx.add(jobs::Jobs);
+            cx.scope("inbox").add(
+                lambda::Function::new("Read")
+                    .handler(drain)
+                    .memory(256u32)
+                    .renamed_from("/Consume"),
+            );
+            Ok(())
+        });
+    named(renamed.plan(&options).await.unwrap().to_string());
+    renamed.deploy(&options).await.unwrap();
+    assert_eq!(target().await, alias);
+    renamed.destroy(&options).await.unwrap();
 }
 
 /// Delete a mapping and wait until Lambda has.
@@ -1152,4 +1198,36 @@ async fn gone() {
     assert!(app(8).plan(&options).await.unwrap().is_noop());
     app(8).destroy(&options).await.unwrap();
     assert!(on_queue().await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn planning_counts_wiring_in_the_environment_limit() {
+    with_local_bootstrap(async {
+        let options = Options::stage("size");
+        let state = MemoryState::new();
+        let app = |bytes: usize| {
+            Stack::new("jobs")
+                .state(state.clone())
+                .program(move |cx| async move {
+                    cx.add(jobs::Jobs);
+                    cx.add(
+                        lambda::Function::new("Consume")
+                            .handler(drain)
+                            .env([("PADDING", "é".repeat(bytes / 2))]),
+                    );
+                    Ok(())
+                })
+        };
+        app(3700).plan(&options).await.unwrap();
+        let error = app(4020).plan(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("4096")
+                && error.contains("https://docs.aws.amazon.com/")
+                && !error.contains("é"),
+            "{error}"
+        );
+    })
+    .await
+    .unwrap();
 }

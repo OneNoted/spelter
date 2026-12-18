@@ -163,7 +163,7 @@ impl Expr {
         }
         fn text(expr: &Expr) -> String {
             match expr {
-                Tree::Null => "null".to_owned(),
+                Tree::Null => String::new(),
                 Tree::Bool(value) => value.to_string(),
                 Tree::Number(value) => value.to_string(),
                 Tree::String(value) => crate::shown::joined(value),
@@ -175,8 +175,8 @@ impl Expr {
                     crate::shown::reference(resource, path.iter().map(String::as_str))
                 }
                 Tree::Leaf(Hole::Concat(parts)) => parts.iter().map(text).collect(),
-                Tree::Leaf(Hole::External(_) | Hole::Call(_)) => "<computed>".to_owned(),
-                Tree::List(_) | Tree::Map(_) => "<value>".to_owned(),
+                Tree::Leaf(Hole::External(_) | Hole::Call(_)) => crate::shown::COMPUTED.to_owned(),
+                Tree::List(_) | Tree::Map(_) => crate::shown::VALUE.to_owned(),
             }
         }
         fn walk(expr: &Expr, pointer: &str, into: &mut BTreeMap<String, String>) {

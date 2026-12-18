@@ -120,6 +120,12 @@ impl<A> Found<A> {
     }
 }
 
+type Grants<'a, L> = &'a std::collections::BTreeMap<String, spelter_core::Given<L>>;
+type PlannedGrants<'a> = (
+    Grants<'a, spelter_core::Veil>,
+    Option<Grants<'a, spelter_core::Seal>>,
+);
+
 /// The input of [`Provider::plan`].
 pub struct Planning<'a, R: Resource> {
     /// Let providers refuse destructive in-place changes while protected.
@@ -140,9 +146,26 @@ pub struct Planning<'a, R: Resource> {
     pub props: Option<&'a R::Props>,
     /// Which props differ from `prior`.
     pub changes: &'a Changes,
+    pub(crate) grants: PlannedGrants<'a>,
 }
 
-impl<R: Resource> Planning<'_, R> {
+impl<R: Resource> std::fmt::Debug for Planning<'_, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planning")
+            .field("protected", &self.protected)
+            .field("adopting", &self.adopting)
+            .field("identity", &self.identity)
+            .field("changes", self.changes)
+            .field("grants", &self.grants)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, R: Resource> Planning<'a, R> {
+    pub fn given(&self) -> PlannedGrants<'a> {
+        self.grants
+    }
+
     /// What spelter assumes when a provider says nothing: a known change
     /// to an immutable prop replaces the resource, anything else updates
     /// it, and no attribute is known until the deploy.

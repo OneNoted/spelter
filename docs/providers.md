@@ -81,7 +81,7 @@ saving the reply.
 | `physical_key` | Return the exact address used by every operation. Apply the same naming and normalization rules. Use a public value. Saved plans require a concrete key beyond the default instance ID. |
 | `describe` | Project access and artifact digests without I/O. Support symbolic inputs. `Description::bindings_only()` explicitly reports no additional grants. The default is unreported and fails permission policy checks. |
 | `observe` | Locate the object using identity and props, even without attributes. Answer `None` for a missing object, or `Found` with its attributes and who holds it. Use an immutable service ID or ownership marker. Say only what the object shows; Spelter decides the rest from its state. Where the service names its objects itself and the request carries recorded attributes, answer for the object they name. Once it is gone, answer with an object that carries this resource's own marks if there is one, since that is the resource's object, and otherwise `None`, even when another object has taken its place. Without attributes, answer for whatever stands where a new object would go. Spelter makes a missing object again as a create: it asks again without attributes, and takes what it finds only as a first create would, refusing while planning unless the deploy allows adoption. |
-| `plan` | Validate without durable writes. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. Say with `.takes(...)` what the service deletes because of the write, as `contents` says it for a deletion: an update, a create or an adoption that lands on an object already there, or a write that has the service act on another object. |
+| `plan` | Validate without durable writes. Compare proposed and recorded grants with `request.given()`. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. Say with `.takes(...)` what the service deletes because of the write, as `contents` says it for a deletion: an update, a create or an adoption that lands on an object already there, or a write that has the service act on another object. |
 | `apply` | Recheck the target and ownership, including on retries. Use service preconditions or atomic creation. Read private input only through `request.secrets` or private wiring. Return the confirmed attributes. |
 | `delete` | Use the recorded address and guard against another owner's replacement. An already missing object is a successful deletion. |
 | `holds` | Say what deleting the object destroys of its own, from the props alone, in words that finish "this also deletes ...": "its log history". A plan prints it wherever it deletes or replaces the object, and refuses nothing for it: it is said, never decided. A loss that must be refused without the program's word goes in `contents`. |
@@ -109,6 +109,16 @@ that can tell more names the holder:
   without. The words finish "it is held by ...". Evidence is needed to
   take an object, never to refuse one: marks that name another owner are
   enough to answer this.
+
+### Planning
+
+`let (given, previous) = request.given();` borrows the proposed grants and
+those of the last confirmed deploy. A create or replacement has no
+`previous`. Both maps use the same field paths, permissions and wiring as
+`Apply::given`. A public value is available through `.as_plain()`. A
+secret stays sealed in both maps. A proposed value that depends on a
+future output can also be unknown. Check what is known now and recheck
+the resolved values in `apply`.
 
 Every such refusal happens while planning, before anything is written.
 `Planning::adopting` says that a plan takes over an object; check then
