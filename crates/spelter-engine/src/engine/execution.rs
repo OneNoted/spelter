@@ -73,22 +73,13 @@ fn shown(changes: &[Change]) -> BTreeSet<Going> {
 fn named(changes: &[Change]) -> BTreeMap<(String, String), Vec<Going>> {
     let mut named: BTreeMap<(String, String), Vec<Going>> = BTreeMap::new();
     for change in changes {
-        for line in &change.lines {
-            let crate::plan::Line::Goes {
-                generation,
-                what: crate::plan::Gone::Object(object),
-            } = line
-            else {
-                continue;
-            };
-            let (place, _) = change.generation(generation);
-            named
-                .entry((change.id.clone(), generation.clone()))
-                .or_default()
-                .push(Going::Object(
-                    object.destination.clone().or(place),
-                    object.address.clone(),
-                ));
+        for (_, generation, loss) in change.losses() {
+            if matches!(loss, Going::Object(..)) {
+                named
+                    .entry((change.id.clone(), generation.to_owned()))
+                    .or_default()
+                    .push(loss);
+            }
         }
     }
     named
@@ -412,6 +403,7 @@ impl Engine<'_> {
                 prior,
                 decision.delete_first,
                 generations,
+                None,
             )
             .await?;
         if target.instance != decision.instance {

@@ -352,6 +352,7 @@ impl Engine<'_> {
                     row.as_ref(),
                     delete_first,
                     &generations,
+                    None,
                 )
                 .await?;
             if super::super::keeps_credentials(provider) && target.instance != instance {

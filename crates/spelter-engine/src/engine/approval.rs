@@ -687,28 +687,15 @@ impl Engine<'_> {
     /// it no longer takes, unless that object is gone already: a plan may
     /// take less than its review showed only because something went first.
     async fn gone_already(&self, saved: &[Change], candidate: &[Change]) -> Result<()> {
-        use crate::plan::{Gone, Line};
+        use crate::plan::Going;
         for old in saved {
             let Some(new) = candidate.iter().find(|change| change.id == old.id) else {
                 continue;
             };
-            let mut left: BTreeMap<String, Vec<crate::plan::Going>> = BTreeMap::new();
-            for line in &old.lines {
-                if let Line::Goes {
-                    generation,
-                    what: Gone::Object(object),
-                } = line
-                    && !new.lines.contains(line)
-                {
-                    left.entry(generation.clone())
-                        .or_default()
-                        .push(crate::plan::Going::Object(
-                            object
-                                .destination
-                                .clone()
-                                .or_else(|| old.generation(generation).0),
-                            object.address.clone(),
-                        ));
+            let mut left: BTreeMap<&str, Vec<Going>> = BTreeMap::new();
+            for (line, generation, loss) in old.losses() {
+                if matches!(loss, Going::Object(..)) && !new.lines.contains(line) {
+                    left.entry(generation).or_default().push(loss);
                 }
             }
             for (generation, addresses) in left {
@@ -718,7 +705,7 @@ impl Engine<'_> {
                     .find(|removal| removal.instance == generation)
                     .map_or(&old.provider, |removal| &removal.provider);
                 let provider = self.provider(&old.kind, config)?;
-                let place = old.generation(&generation).0;
+                let place = old.generation(generation).0;
                 let stays = self
                     .still_there(&old.id, provider, place.as_deref(), &addresses)
                     .await?;

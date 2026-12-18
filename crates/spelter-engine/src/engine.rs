@@ -968,30 +968,6 @@ impl<'e> Engine<'e> {
         row: Option<&Row>,
         delete_first: bool,
         generations: &Generations,
-    ) -> Result<Target> {
-        self.target_for_change(
-            provider,
-            candidate,
-            resource,
-            props,
-            row,
-            delete_first,
-            generations,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn target_for_change(
-        &self,
-        provider: &dyn Provider,
-        candidate: Identity<'_>,
-        resource: &Resource,
-        props: &Sealed,
-        row: Option<&Row>,
-        delete_first: bool,
-        generations: &Generations,
         forecast: Option<(&Inputs<Veil>, &[String])>,
     ) -> Result<Target> {
         let mut identity = candidate;

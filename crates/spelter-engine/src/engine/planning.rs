@@ -324,6 +324,7 @@ impl Engine<'_> {
                             Some(row),
                             false,
                             generations,
+                            None,
                         )
                         .await?;
                     if target.observed.is_some() {
@@ -397,7 +398,7 @@ impl Engine<'_> {
         let mut takes = spelter_core::Contents::default();
         let attrs = if let Some(props) = settled(&veiled.props) {
             let target = self
-                .target_for_change(
+                .target(
                     provider,
                     candidate,
                     resource,
