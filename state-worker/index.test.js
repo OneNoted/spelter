@@ -67,11 +67,31 @@ test("the SQL fences every write, hides the owner and releases by exact ID", asy
   assert.deepEqual(await run("claim", other), [])
   assert.deepEqual(await run("read_locked", other), [])
   assert.deepEqual(await run("write", other, data), [])
-  assert.deepEqual(await run("write", owner, data), [{owner}])
-  assert.deepEqual(await run("read"), [{data}])
-  assert.deepEqual(await run("read_locked", owner), [{data, owner}])
+  const keyOnly = JSON.stringify({ format: "protected-v3", stack: "site", stage: "prod", rows: {},
+    key: { source: "raw", wrapped_at: 1, payload: "wrapped" } })
+  for (const bad of [{...JSON.parse(keyOnly), format: 1}, {...JSON.parse(data), format: "protected-v3"}]) {
+    assert.equal((await request("write", [...stage, owner, JSON.stringify(bad)])).status, 400)
+  }
+  const nullKey = JSON.stringify({ ...JSON.parse(data), key: null })
+  assert.equal((await request("write", [...stage, owner, nullKey])).status, 400)
+  const duplicate = data.replace('"format":1', '"format":1,"format":1')
+  assert.equal((await request("write", [...stage, owner, duplicate])).status, 409)
+  assert.deepEqual(await run("read"), [{data: null}])
+  assert.deepEqual(await run("write", owner, keyOnly), [{owner}])
+  assert.deepEqual(await run("read"), [{data: keyOnly}])
+  const protectedData = JSON.stringify({ ...JSON.parse(keyOnly), rows: { Site: {} } })
+  const replaced = JSON.stringify({ ...JSON.parse(protectedData),
+    key: { source: "raw", wrapped_at: 1, payload: "different" } })
+  assert.deepEqual(await run("write", owner, protectedData), [{owner}])
+  assert.deepEqual(await run("read_locked", owner), [{data: protectedData, owner}])
+  for (const refused of [data, replaced, keyOnly]) {
+    assert.equal((await request("write", [...stage, owner, refused])).status, 409)
+    assert.deepEqual(await run("read"), [{data: protectedData}])
+  }
   assert.deepEqual(await run("release", other), [])
   assert.deepEqual(await run("release", owner), [{stage:"prod"}])
   assert.deepEqual(await run("claim", other), [{owner:other}])
   assert.deepEqual(await run("write", owner, data), [])
+  assert.equal((await request("write", [...stage, other, data])).status, 409)
+  assert.deepEqual(await run("release", other), [{stage:"prod"}])
 })

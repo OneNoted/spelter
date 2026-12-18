@@ -25,5 +25,6 @@ note: the trait `spelter::Resource` must be implemented
    | pub trait Resource: Sized + 'static {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = help: items from traits can only be used if the trait is implemented and in scope
-   = note: the following trait defines an item `id`, perhaps you need to implement it:
-           candidate #1: `spelter::ResourceExt`
+   = note: the following traits define an item `id`, perhaps you need to implement one of them:
+           candidate #1: `KeySource`
+           candidate #2: `spelter::ResourceExt`

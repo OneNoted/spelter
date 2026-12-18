@@ -162,3 +162,123 @@ async fn dev_checks_the_stage_under_lock_even_if_it_changed_during_collection() 
             .contains("remote resources")
     );
 }
+
+#[tokio::test]
+async fn dev_deploy_reload_and_teardown_never_read_the_configured_source() -> Result<()> {
+    use spelter::StateStore;
+    let app = Stack::new("suite")
+        .state(MemoryState::new())
+        .key_source(spelter::LocalKey::passphrase(|| {
+            panic!("read the real passphrase")
+        }))
+        .program(|cx| async move {
+            cx.add(Widget::new("Data"));
+            Ok(())
+        });
+    let local = Cloud::default();
+    let scratch = MemoryState::new();
+    let first = app.deploy_dev("dev", local.clone(), &scratch).await?;
+    assert_eq!(first.action("Data"), Some(Action::Create));
+    let key = scratch.wrapped_key("suite", "dev").await?.unwrap();
+    assert_eq!(key.source, "raw");
+    let doc = app.dev_document("dev").await?;
+    let again = app
+        .deploy_dev_document("dev", doc, local.clone(), &scratch)
+        .await?;
+    assert_eq!(again.action("Data"), Some(Action::Noop));
+    assert_eq!(scratch.wrapped_key("suite", "dev").await?, Some(key));
+    app.destroy_dev_document("dev", local.clone(), &scratch)
+        .await?;
+    assert!(local.names().is_empty());
+    assert!(app.stages().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_dev_uses_only_its_own_private_key_across_rebuilds() -> Result<()> {
+    let app = || {
+        Stack::new("suite")
+            .key_source_with(|| -> spelter::LocalKey { panic!("constructed the real source") })
+            .program(|cx| async move {
+                cx.add(Widget::new("Data"));
+                Ok(())
+            })
+    };
+    let local = Cloud::default();
+    let cache = tempfile::tempdir()?;
+    let deploy = || async {
+        app()
+            .deploy_dev_cached("dev", local.clone(), cache.path())
+            .await
+    };
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+    let path = cache.path().join("dev.key");
+    let key = std::fs::read(&path)?;
+    assert_eq!(key.len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+    }
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Noop));
+    let other = tempfile::tempdir()?;
+    app()
+        .deploy_dev_cached("dev", Cloud::default(), other.path())
+        .await?;
+    let other_key = std::fs::read(other.path().join("dev.key"))?;
+    assert_ne!(other_key, key);
+    for replacement in [Some(other_key), Some(key[..31].to_vec()), None] {
+        match replacement {
+            Some(data) => std::fs::write(&path, data)?,
+            None => std::fs::remove_file(&path)?,
+        }
+        assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+        assert_eq!(std::fs::metadata(&path)?.len(), 32);
+        assert_eq!(deploy().await?.action("Data"), Some(Action::Noop));
+    }
+    let stage = cache.path().join("state/suite/dev");
+    let wrapped = stage.join("key.json");
+    std::fs::remove_file(&wrapped)?;
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+    let mut record: spelter::serde_json::Value =
+        spelter::serde_json::from_slice(&std::fs::read(&wrapped)?)?;
+    record["source"] = "passphrase".into();
+    std::fs::write(&wrapped, spelter::serde_json::to_vec(&record)?)?;
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+    std::fs::remove_file(&wrapped)?;
+    std::fs::remove_file(stage.join("resources/$format.json"))?;
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Noop));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_scratch_recovery_respects_locks_and_remote_rows() -> Result<()> {
+    use spelter::{LocalState, StateStore};
+    let cache = tempfile::tempdir()?;
+    let state = LocalState::new(cache.path().join("state"));
+    let cloud = Cloud::default();
+    let app = Stack::new("suite")
+        .state(state.clone())
+        .provide(cloud.clone())
+        .program(|cx| async move {
+            cx.add(Widget::new("Data"));
+            Ok(())
+        });
+    let opts = Options::stage("dev");
+    app.deploy(&opts).await?;
+    let before = app.export_state(&opts).await?;
+    let dev = || app.deploy_dev_cached("dev", Cloud::default(), cache.path());
+    let held = state.lock("suite", "dev").await?;
+    let error = dev().await.unwrap_err().to_string();
+    assert!(error.contains("another deploy"), "{error}");
+    drop(held);
+    let error = dev().await.unwrap_err().to_string();
+    assert!(
+        error.contains(cache.path().join("state/suite/dev").to_str().unwrap())
+            && error.contains("unmanaged"),
+        "{error}"
+    );
+    assert_eq!(app.export_state(&opts).await?, before);
+    Ok(())
+}

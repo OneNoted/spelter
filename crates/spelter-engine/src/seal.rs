@@ -35,65 +35,111 @@ pub(crate) fn settled(veiled: &Veiled) -> Option<Sealed> {
         .ok()
 }
 
-/// Replace every secret with its fingerprint.
-///
-/// A secret that is unchanged from `prior`, the record of the last deploy,
-/// gets the same fingerprint again, so two sealed values are equal exactly
-/// when the values they came from are equal.
-pub(crate) fn seal(value: &Partial, prior: Option<&Sealed>, runtime: &Runtime) -> Result<Veiled> {
-    Ok(match value {
-        Tree::Leaf(Opaque::Unknown) => Tree::Leaf(Veil::Unknown),
-        Tree::Leaf(Opaque::Secret(hidden)) => {
-            let reused = match prior {
-                Some(Tree::Leaf(seal)) if seal.matches(hidden.expose()) => Some(seal.clone()),
-                _ => None,
-            };
-            let seal = match reused {
-                Some(seal) => seal,
-                None => Seal::of(&runtime.random_hex(16)?, hidden.expose()),
-            };
-            Tree::Leaf(Veil::Seal(seal))
-        }
-        Tree::List(items) => {
-            let prior = match prior {
-                Some(Tree::List(prior)) => Some(prior),
-                _ => None,
-            };
-            let mut sealed = Vec::with_capacity(items.len());
-            for (index, item) in items.iter().enumerate() {
-                sealed.push(seal(
-                    item,
-                    prior.and_then(|prior| prior.get(index)),
-                    runtime,
-                )?);
+/// Keep domains disjoint even if a source name equals a generation ID.
+#[derive(Clone, Copy, serde::Serialize)]
+pub(crate) enum Location<'a> {
+    Inputs(&'a str, &'a str),
+    Outputs,
+    Source(&'a str),
+}
+
+/// Use one traversal for writing, checking and rotating. JSON strings and
+/// numbers distinguish map keys (including "0" and "/") from list indices.
+pub(crate) fn at_paths<L, M>(
+    tree: &Tree<L>,
+    prior: Option<&Sealed>,
+    visit: &mut impl FnMut(&L, Option<&Seal>, &[Value]) -> Result<M>,
+) -> Result<Tree<M>> {
+    fn walk<L, M>(
+        value: &Tree<L>,
+        prior: Option<&Sealed>,
+        path: &mut Vec<Value>,
+        visit: &mut impl FnMut(&L, Option<&Seal>, &[Value]) -> Result<M>,
+    ) -> Result<Tree<M>> {
+        Ok(match value {
+            Tree::Leaf(leaf) => Tree::Leaf(visit(
+                leaf,
+                match prior {
+                    Some(Tree::Leaf(s)) => Some(s),
+                    _ => None,
+                },
+                path,
+            )?),
+            Tree::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let before = match prior {
+                        Some(Tree::List(list)) => list.get(index),
+                        _ => None,
+                    };
+                    path.push(index.into());
+                    out.push(walk(item, before, path, visit)?);
+                    path.pop();
+                }
+                Tree::List(out)
             }
-            Tree::List(sealed)
-        }
-        Tree::Map(map) => {
-            let mut sealed = std::collections::BTreeMap::new();
-            for (key, item) in map {
-                sealed.insert(
-                    key.clone(),
-                    seal(item, prior.and_then(|prior| prior.get(key)), runtime)?,
-                );
+            Tree::Map(map) => {
+                let mut out = std::collections::BTreeMap::new();
+                for (key, item) in map {
+                    path.push(Value::from(key.as_str()));
+                    out.insert(
+                        key.clone(),
+                        walk(item, prior.and_then(|t| t.get(key)), path, visit)?,
+                    );
+                    path.pop();
+                }
+                Tree::Map(out)
             }
-            Tree::Map(sealed)
+            Tree::Null => Tree::Null,
+            Tree::Bool(v) => Tree::Bool(*v),
+            Tree::Number(v) => Tree::Number(v.clone()),
+            Tree::String(v) => Tree::String(v.clone()),
+        })
+    }
+    walk(tree, prior, &mut Vec::new(), visit)
+}
+
+fn veil(
+    value: &Partial,
+    prior: Option<&Sealed>,
+    runtime: &Runtime,
+    location: Location<'_>,
+) -> Result<Veiled> {
+    at_paths(value, prior, &mut |leaf, before, path| {
+        let Opaque::Secret(hidden) = leaf else {
+            return Ok(Veil::Unknown);
+        };
+        if let Some(seal) = before
+            && runtime.matches(seal, hidden.expose(), location, path)?
+        {
+            return Ok(Veil::Seal(seal.clone()));
         }
-        Tree::Null => Tree::Null,
-        Tree::Bool(value) => Tree::Bool(*value),
-        Tree::Number(value) => Tree::Number(value.clone()),
-        Tree::String(value) => Tree::String(value.clone()),
+        Ok(Veil::Seal(runtime.fingerprint(
+            hidden.expose(),
+            location,
+            path,
+        )?))
     })
 }
 
-/// [`seal`] for a resource's whole inputs.
+pub(crate) fn seal(value: &Partial, prior: Option<&Sealed>, runtime: &Runtime) -> Result<Veiled> {
+    veil(value, prior, runtime, Location::Outputs)
+}
+
 pub(crate) fn seal_inputs(
     inputs: &Inputs<Opaque>,
     prior: Option<&Inputs<Seal>>,
     runtime: &Runtime,
+    id: &str,
+    instance: &str,
 ) -> Result<Inputs<Veil>> {
     let prior = prior.map(Inputs::to_tree);
-    Inputs::from_tree(seal(&inputs.to_tree(), prior.as_ref(), runtime)?)
+    Inputs::from_tree(veil(
+        &inputs.to_tree(),
+        prior.as_ref(),
+        runtime,
+        Location::Inputs(id, instance),
+    )?)
 }
 
 /// The sealed inputs with nothing left unknown, if that is so.
@@ -144,6 +190,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn traversal_distinguishes_list_indices_from_numeric_map_keys() {
+        let tree = Tree::List(vec![Tree::Map(BTreeMap::from([(
+            "0".into(),
+            Tree::Leaf(()),
+        )]))]);
+        let mut paths = Vec::new();
+        at_paths(&tree, None, &mut |_, _, path| {
+            paths.push(path.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(json!(paths), json!([[0, "0"]]));
+    }
 
     fn secret(value: &str) -> Partial {
         Tree::Leaf(Opaque::Secret(Hidden::new(json!(value))))

@@ -557,6 +557,7 @@ impl<'e> Engine<'e> {
             ));
         }
         let rows = Row::index(rows)?;
+        self.check_records(&rows)?;
         let kinds = self
             .options
             .selection
@@ -660,16 +661,21 @@ impl<'e> Engine<'e> {
     ) -> Result<BTreeMap<String, Sealed>> {
         let mut pins = BTreeMap::new();
         for (name, value) in values {
+            let location = crate::seal::Location::Source(name);
             let seal = match expected {
                 Some(pinned) => match pinned.get(name) {
-                    Some(Tree::Leaf(seal)) if seal.matches(value.expose()) => seal.clone(),
+                    Some(Tree::Leaf(seal))
+                        if self.runtime.matches(seal, value.expose(), location, &[])? =>
+                    {
+                        seal.clone()
+                    }
                     _ => {
                         return Err(Error::conflict(format!(
                             "secret {name} has changed since review. Plan again"
                         )));
                     }
                 },
-                None => spelter_core::Seal::of(&self.runtime.random_hex(16)?, value.expose()),
+                None => self.runtime.fingerprint(value.expose(), location, &[])?,
             };
             pins.insert(name.clone(), Tree::Leaf(seal));
         }
@@ -719,24 +725,23 @@ impl<'e> Engine<'e> {
             || row.current().secret_inputs() != &resource.secret_inputs();
         // Provider updates can expand implicit rights even with identical
         // authored inputs. Such a change must go through review and apply.
+        // An unconfirmed input needs a write even if the provider would
+        // normally ignore a difference in the private field.
+        if !diff.is_empty() && !self.runtime.unconfirmed_inputs(row)?.is_empty() {
+            interrupted = true;
+        }
         if diff.is_empty() && row.current().access().is_some() {
             let requested = crate::inspection::confirmed(provider, identity, row.current())?;
             interrupted |=
                 !crate::inspection::same_statement(requested.as_ref(), row.current().access());
         }
-        let Some(attrs) = &row.current().attrs() else {
-            // Never confirmed, so there is nothing to compare with.
-            return Ok(Settled {
-                action: Action::Update,
-                conditional: false,
-                delete_first: false,
-                attrs: Tree::Leaf(Opaque::Unknown),
-                diff,
-            });
-        };
+        let attrs = row
+            .current()
+            .attrs()
+            .ok_or_else(|| Error::invalid(format!("invalid archive row {:?}", row.id())))?;
         if provider.generates_secrets() && row.current().encrypted_attrs().is_none() {
             return Err(Error::invalid(format!(
-                "{} is missing its encrypted attributes",
+                "{} is missing its encrypted attributes. Restore the complete stage from a trusted backup",
                 row.id()
             )));
         }
@@ -1135,13 +1140,17 @@ impl<'e> Engine<'e> {
     pub async fn deploy(&self, document: &Document, approver: &dyn Approver) -> Result<Deployment> {
         let lock = self.state.lock(&document.stack, &document.stage).await?;
         lock.run(async |writer| {
-            let plan = self.plan(document).await?;
+            let runtime = self
+                .stage_runtime(&document.stack, &document.stage, None)
+                .await?;
+            let engine = self.scoped(&runtime);
+            let plan = engine.plan_pinned(document, None).await?;
             if !approver.plan(&plan).await {
                 return Err(Error::conflict(
                     "the plan was not approved; nothing was changed",
                 ));
             }
-            self.execute(writer, plan, approver, None).await
+            engine.execute(writer, plan, approver, None).await
         })
         .await
     }
@@ -1159,7 +1168,17 @@ impl<'e> Engine<'e> {
                     "state has changed since this plan was made; plan again",
                 ));
             }
-            self.execute(writer, plan, approver, None).await
+            let runtime = self
+                .stage_runtime(&plan.stack, &plan.stage, Some(&plan.work.key))
+                .await?;
+            if runtime.installing != plan.work.installing {
+                return Err(Error::conflict(
+                    "the stage key changed since planning. Plan again",
+                ));
+            }
+            self.scoped(&runtime)
+                .execute(writer, plan, approver, None)
+                .await
         })
         .await
     }

@@ -43,9 +43,13 @@ function valid({ op, params }, env) {
   if (op !== "read" && !/^[0-9a-f]{32}$/.test(owner)) return false
   if (op === "write") {
     const archive = JSON.parse(data)
-    if (archive.format !== 1 || archive.stack !== stack || archive.stage !== stage ||
+    if (archive.format !== (archive.key ? "protected-v3" : 1) || archive.stack !== stack || archive.stage !== stage ||
         !archive.rows || Array.isArray(archive.rows) ||
-        typeof archive.rows !== "object" || Object.keys(archive.rows).length === 0) return false
+        typeof archive.rows !== "object") return false
+    if (Object.hasOwn(archive, "key") && !archive.key) return false
+    if ((archive.key || Object.keys(archive.rows).length === 0) &&
+        (!archive.key || typeof archive.key.source !== "string" ||
+         !Number.isSafeInteger(archive.key.wrapped_at) || archive.key.payload == null)) return false
   }
   return true
 }
@@ -66,8 +70,18 @@ export async function handle(request, env, keySet) {
   }
   try {
     const { op, params } = body
-    const result = await env.DB.prepare(queries[op]).bind(...params).all()
+    // The stored envelope is the protection record. SQLite checks it,
+    // the owner and the last-row rule together. Only the direct D1 client
+    // has authority to rotate or rewrap. Never accept an override from CI.
+    const sql = queries[op === "write" ? "worker_write" : op]
+    const result = await env.DB.prepare(sql).bind(...params).all()
     if (!result.success) return error(500)
+    if (op === "write" && !result.results.length) {
+      // Classify a rejected write without disclosing any other lock ID.
+      const current = await env.DB.prepare(queries.read_locked).bind(...params.slice(0, 3)).all()
+      if (!current.success) return error(500)
+      if (current.results.length) return error(409)
+    }
     // Only the local administrator can discover another session's lock ID.
     const results = op === "read" ? result.results.map(({data}) => ({data})) : result.results
     return Response.json({ success: true, result: [{ success: true, results }] },

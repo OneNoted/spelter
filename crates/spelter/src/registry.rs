@@ -189,27 +189,8 @@ fn top(path: &str) -> &str {
     &path[..end]
 }
 
-fn same(sealed: &Sealed, data: &Data) -> bool {
-    match (sealed, data) {
-        (Tree::Leaf(seal), Tree::Leaf(hidden)) => seal.matches(hidden.expose()),
-        (Tree::Map(a), Tree::Map(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(key, value)| b.get(key).is_some_and(|other| same(value, other)))
-        }
-        (Tree::List(a), Tree::List(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
-        }
-        (Tree::Null, Tree::Null) => true,
-        (Tree::Bool(a), Tree::Bool(b)) => a == b,
-        (Tree::Number(a), Tree::Number(b)) => a == b,
-        (Tree::String(a), Tree::String(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// Which props of filled-in inputs differ from the recorded ones.
-fn changes_between(prior: &Inputs<Seal>, inputs: &Inputs<Hidden>) -> Changes {
+fn changes_between(prior: &Inputs<Seal>, inputs: &Inputs<Seal>) -> Changes {
     let mut changes = Changes::default();
     let empty = std::collections::BTreeMap::new();
     let before = match &prior.props {
@@ -223,7 +204,7 @@ fn changes_between(prior: &Inputs<Seal>, inputs: &Inputs<Hidden>) -> Changes {
     };
     for name in before.keys().chain(after.keys()) {
         let unchanged = match (before.get(name), after.get(name)) {
-            (Some(before), Some(after)) => same(before, after),
+            (Some(before), Some(after)) => before == after,
             _ => false,
         };
         if !unchanged {
@@ -235,8 +216,8 @@ fn changes_between(prior: &Inputs<Seal>, inputs: &Inputs<Hidden>) -> Changes {
             !inputs.given.get(field).is_some_and(|after| {
                 before.capability == after.capability
                     && before.on == after.on
-                    && same(&before.allow, &after.allow)
-                    && same(&before.wiring, &after.wiring)
+                    && before.allow == after.allow
+                    && before.wiring == after.wiring
             })
         });
     changes
@@ -459,7 +440,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 .transpose()?;
             let known = request.attrs.map(public::<R>).transpose()?;
             let changes = match request.prior {
-                Some(prior) => changes_between(prior.inputs, request.inputs),
+                Some(prior) => changes_between(prior.inputs, request.sealed),
                 None => Changes::everything(),
             };
             let reported = self

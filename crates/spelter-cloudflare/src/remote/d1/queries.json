@@ -6,5 +6,6 @@
   "claim": "INSERT INTO spelter_v1(stack,stage,owner,locked_at) VALUES(?1,?2,?3,unixepoch()) ON CONFLICT(stack,stage) DO UPDATE SET owner=excluded.owner,locked_at=excluded.locked_at WHERE spelter_v1.owner IS NULL RETURNING owner",
   "write": "UPDATE spelter_v1 SET data=NULLIF(?4,'') WHERE stack=?1 AND stage=?2 AND owner=?3 RETURNING owner",
   "release": "UPDATE spelter_v1 SET owner=NULL,locked_at=NULL WHERE stack=?1 AND stage=?2 AND owner=?3 RETURNING stage",
+  "worker_write": "UPDATE spelter_v1 SET data=?4 WHERE stack=?1 AND stage=?2 AND owner=?3 AND (json_type(data,'$.key') IS NULL OR json_extract(data,'$.key')=json_extract(?4,'$.key')) AND (EXISTS (SELECT 1 FROM json_each(?4,'$.rows')) OR NOT EXISTS (SELECT 1 FROM json_each(data,'$.rows'))) AND NOT EXISTS (SELECT 1 FROM json_each(?4) GROUP BY key HAVING count(*)>1) RETURNING owner",
   "stages": "SELECT stage FROM spelter_v1 WHERE stack=?1 AND data IS NOT NULL ORDER BY stage"
 }

@@ -139,15 +139,39 @@ impl Engine<'_> {
         } else {
             (inputs.await?, None)
         };
+        // Compare in the current generation, then bind settled inputs to
+        // the actual target once replacement and rollback are resolved.
+        let reviewed = resolver.approval.and_then(|a| a.instance(&resource.id));
+        let current = row
+            .map(|r| r.current().instance())
+            .or(reviewed)
+            .unwrap_or(&resource.id);
         let pinned = resolver
             .approval
-            .and_then(|approval| approval.inputs(&resource.id));
+            .and_then(|a| a.inputs(&resource.id))
+            .map(|inputs| {
+                self.runtime.rebind(
+                    &resource.id,
+                    inputs.clone(),
+                    reviewed.unwrap_or(current),
+                    current,
+                )
+            })
+            .transpose()?;
         let veiled = seal_inputs(
             &inputs,
-            pinned.or_else(|| row.map(|row| row.current().inputs())),
+            pinned
+                .as_ref()
+                .or_else(|| row.map(|row| row.current().inputs())),
             self.runtime,
+            &resource.id,
+            current,
         )?;
-        let expect = settled_inputs(&veiled);
+        let expect = |instance: &str| {
+            settled_inputs(&veiled)
+                .map(|inputs| self.runtime.rebind(&resource.id, inputs, current, instance))
+                .transpose()
+        };
         let identity = |instance| Identity {
             stack: &document.stack,
             stage: &document.stage,
@@ -218,9 +242,9 @@ impl Engine<'_> {
             return Ok(Planned {
                 change,
                 decided: Decided {
+                    expect: expect(&instance)?,
                     instance,
                     delete_first: false,
-                    expect,
                     takes: Default::default(),
                 },
                 attrs,
@@ -250,7 +274,7 @@ impl Engine<'_> {
                 decided: Decided {
                     instance: "lookup".into(),
                     delete_first: false,
-                    expect,
+                    expect: expect("lookup")?,
                     takes: Default::default(),
                 },
                 attrs,
@@ -319,7 +343,7 @@ impl Engine<'_> {
                         decided: Decided {
                             instance: row.current().instance().to_owned(),
                             delete_first: false,
-                            expect,
+                            expect: expect(row.current().instance())?,
                             takes: if super::contents::takes_anything(result.action) {
                                 takes
                             } else {
@@ -408,9 +432,9 @@ impl Engine<'_> {
         Ok(Planned {
             change,
             decided: Decided {
+                expect: expect(&instance)?,
                 instance,
                 delete_first,
-                expect,
                 takes,
             },
             attrs,
@@ -488,7 +512,11 @@ impl Engine<'_> {
 
     /// Work out what a deploy of `document` will do, without doing it.
     pub async fn plan(&self, document: &Document) -> Result<Plan> {
-        self.plan_pinned(document, None).await
+        document.check()?;
+        let runtime = self
+            .stage_runtime(&document.stack, &document.stage, None)
+            .await?;
+        self.scoped(&runtime).plan_pinned(document, None).await
     }
 
     pub(super) async fn plan_pinned(
@@ -520,13 +548,24 @@ impl Engine<'_> {
                 )));
             }
         }
-        let migration = crate::rename::resolve(document, &saved, self.providers)?;
+        let mut outputs = self.state.outputs(&document.stack, &document.stage).await?;
+        self.runtime.project(
+            &document.stack,
+            &document.stage,
+            &mut saved.clone(),
+            &mut outputs,
+            None,
+        )?;
+        let migration = crate::rename::resolve(document, &saved, self.providers, self.runtime)?;
         if migration.is_some() && self.options.selection.is_some() {
             return Err(Error::invalid(
                 "a rename or provider state upgrade requires a full deployment",
             ));
         }
         let rows = migration.as_ref().map_or(&saved, |m| &m.rows);
+        if self.runtime.record.is_some() {
+            self.check_missing_generators(document, rows)?;
+        }
         let generations = &super::generations(rows.values(), document);
         let secrets = self.secrets(document).await?;
         let secret_pins =
@@ -605,6 +644,13 @@ impl Engine<'_> {
             entry.0.renamed_from = migration
                 .as_ref()
                 .and_then(|m| m.sources.get(&entry.0.id).cloned());
+            if let Some(row) = rows.get(&entry.0.id) {
+                for path in self.runtime.unconfirmed_inputs(row)? {
+                    entry.0.lines.push(Line::Note(format!(
+                        "Secret at {path} was unverified before protection. Send its current value again."
+                    )));
+                }
+            }
             changes.push(entry.0);
             decided.push(entry.1);
         }
@@ -672,6 +718,7 @@ impl Engine<'_> {
                 && !resource.lookup
                 && resource.kind != spelter_core::ACTION
             {
+                change.describe_generation(self.provider(&resource.kind, &resource.provider)?);
                 change.protect = (resource.protect != prior.is_some_and(|r| r.protect()))
                     .then_some(resource.protect);
                 change.on_removal = (resource.on_removal
@@ -770,12 +817,22 @@ impl Engine<'_> {
             selection.protect(document, rows, &changes)?;
         }
         self.check_removals(document, rows, &changes).await?;
+        let reseal_outputs = match (&self.options.selection, &outputs) {
+            (None, Some(tree)) => self
+                .runtime
+                .unconfirmed(tree, crate::seal::Location::Outputs)?,
+            _ => Vec::new(),
+        };
         Ok(Plan {
+            reseal_outputs,
             stack: document.stack.clone(),
             stage: document.stage.clone(),
             selection: self.options.selection.clone(),
             changes,
             work: Work {
+                key: self.runtime.record.clone(),
+                installing: self.runtime.installing,
+                initial_outputs: self.runtime.installing.then_some(outputs).flatten(),
                 repair: false,
                 claims,
                 document: document.clone(),

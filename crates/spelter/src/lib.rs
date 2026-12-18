@@ -108,7 +108,10 @@ pub use resource::{
 };
 pub use scope::{Phase, Scope};
 pub use secret::{SecretSource, lookup as lookup_secret};
-pub use spelter_core::{cargo_environment, cargo_output_directory, tool_environment};
+pub use spelter_core::{
+    BoxFuture, DataKey, KeySource, WrappedKey, cargo_environment, cargo_output_directory,
+    tool_environment,
+};
 pub use stack::{App, FUNCTION_ENV, Options, STAGE_ENV, Stack};
 pub use value::{__Interpolate, Computation, Input, Output, Outputs, Secret, Value};
 #[doc(hidden)]
@@ -139,9 +142,9 @@ pub use registry::{Listed, Manages, Registry, listed};
 pub use spelter_engine::{
     AccessChange, AccessReport, Action, Advice, Amendment, ApproveAll, ApprovePlanned, Approver,
     AuthorizedEffect, Change, Disposition, Drift, DriftReport, Event, Explanation, Gone,
-    GrantChange, GrantKind, Graph, GraphEdge, GraphNode, ImportUse, Line, LogEntry, Permission,
-    Permissions, Plan, PolicyVerdict, PolicyViolation, PropChange, Receipt, Removal, Reporter,
-    SavedPlan, Silent, SourceLocation, Sources,
+    GrantChange, GrantKind, Graph, GraphEdge, GraphNode, ImportUse, Line, LocalKey, LogEntry,
+    Permission, Permissions, Plan, PolicyVerdict, PolicyViolation, PropChange, Receipt, Removal,
+    Reporter, SavedPlan, Silent, SourceLocation, Sources,
 };
 #[cfg(not(spelter_function))]
 pub use stack::{Deployment, TestStack};

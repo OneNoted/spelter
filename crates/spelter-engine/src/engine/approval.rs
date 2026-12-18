@@ -241,9 +241,13 @@ struct Review {
     sources: Sources,
     base: BTreeMap<String, Baseline>,
     imports: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<spelter_core::WrappedKey>,
     secrets: BTreeMap<String, Sealed>,
     resources: BTreeMap<String, Pin>,
     cleanup: Vec<AuthorizedEffect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reseal_outputs: Vec<String>,
     changes: Vec<Change>,
 }
 
@@ -319,7 +323,13 @@ impl SavedPlan {
 
     /// [`SavedPlan::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&crate::Advice) -> String) -> String {
-        crate::plan::render_changes(&self.review.changes, color, self.is_partial(), advise)
+        crate::plan::render_changes(
+            &self.review.changes,
+            &self.review.reseal_outputs,
+            color,
+            self.is_partial(),
+            advise,
+        )
     }
 
     pub fn changes(&self) -> &[Change] {
@@ -579,9 +589,11 @@ impl Engine<'_> {
             sources: Sources::new(),
             base,
             imports: fingerprint(&work.imports.iter().collect::<Vec<_>>())?,
+            key: work.key.clone(),
             secrets: work.secret_pins.clone(),
             resources,
             cleanup,
+            reseal_outputs: plan.reseal_outputs.clone(),
             changes: plan.changes.clone(),
         })
     }
@@ -629,7 +641,10 @@ impl Engine<'_> {
         }
         let lock = self.state.lock(&document.stack, &document.stage).await?;
         lock.run(async |writer| {
-            let mut engine = self.reviewing();
+            let runtime = self
+                .stage_runtime(&document.stack, &document.stage, Some(&saved.review.key))
+                .await?;
+            let mut engine = self.scoped(&runtime).reviewing();
             engine.options.selection = saved.review.selection.clone();
             engine.options.destroying = saved.review.destroy;
             let plan = engine.plan_pinned(&document, Some(saved)).await?;
@@ -738,6 +753,7 @@ impl SavedPlan {
             || candidate.selection != saved.selection
             || candidate.destroy != saved.destroy
             || candidate.executable != saved.executable
+            || candidate.key != saved.key
             || candidate.secrets != saved.secrets
         {
             return Err(Error::conflict("deployment context changed since review"));
@@ -928,5 +944,80 @@ mod permission_tests {
             private_permission(&resource, &sealed).as_deref(),
             Some("token")
         );
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::{ApproveAll, NoProgram, Providers, Runtime, Silent};
+    use spelter_core::{MemoryState, StateStore};
+
+    #[test]
+    fn saved_source_pins_only_open_for_the_named_source() {
+        use crate::seal::Location;
+        use spelter_core::{Hidden, Tree};
+        futures::executor::block_on(async {
+            let engine = Engine {
+                state: &MemoryState::new(),
+                program: &NoProgram,
+                providers: &Providers::new(),
+                reporter: &Silent,
+                runtime: &Runtime::instant().state_key([3; 32]),
+                options: Default::default(),
+            };
+            let runtime = engine.stage_runtime("shop", "prod", None).await.unwrap();
+            let value = Value::from("private");
+            let values = BTreeMap::from([("token".into(), Hidden::new(value.clone()))]);
+            let pins = engine.scoped(&runtime).pin_secrets(&values, None).unwrap();
+            let Tree::Leaf(seal) = &pins["token"] else {
+                panic!()
+            };
+            assert!(
+                runtime
+                    .matches(seal, &value, Location::Source("token"), &[])
+                    .unwrap()
+            );
+            for wrong in [
+                Location::Source("other"),
+                Location::Outputs,
+                Location::Inputs("Site", "token"),
+            ] {
+                assert!(runtime.matches(seal, &value, wrong, &[]).is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn approval_and_in_memory_apply_check_the_exact_key_transition() {
+        futures::executor::block_on(async {
+            let state = MemoryState::new();
+            let engine = Engine {
+                state: &state,
+                program: &NoProgram,
+                providers: &Providers::new(),
+                reporter: &Silent,
+                runtime: &Runtime::instant().state_key([3; 32]),
+                options: Default::default(),
+            };
+            let doc = Document::empty("shop", "prod");
+            let (plan, saved) = engine.save(&doc).await.unwrap();
+            let mut candidate = saved.review.clone();
+            candidate.key = None;
+            assert!(
+                saved
+                    .authorize(&candidate, vec![], false, crate::Advice::plain)
+                    .is_err()
+            );
+            // Only the envelope was installed while the plan waited.
+            state
+                .lock("shop", "prod")
+                .await
+                .unwrap()
+                .put_key(saved.review.key.as_ref().unwrap())
+                .await
+                .unwrap();
+            assert!(engine.apply(plan, &ApproveAll).await.is_err());
+        });
     }
 }

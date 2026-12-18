@@ -1,6 +1,7 @@
 //! Generated attributes need to be recoverable. Encrypt the typed tree as
 //! one authenticated record so its secret markings survive serialization.
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use crate::keys::{decrypt, encrypt, invalid};
+use ring::aead::{Aad, LessSafeKey};
 use serde_json::Value;
 use spelter_core::{Data, Error, Generation, Hidden, Identity, Result, Tree, Written};
 
@@ -19,50 +20,22 @@ impl Written for Leaf {
     }
 }
 
-fn invalid() -> Error {
-    Error::invalid("could not authenticate generated attributes with this state key")
-}
-
-pub(crate) fn key(bytes: [u8; 32]) -> LessSafeKey {
-    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &bytes).expect("AES-256 uses a 32-byte key"))
-}
-
-fn binding(id: Identity<'_>) -> Result<Aad<Vec<u8>>> {
-    // The logical ID can change. The generation's instance never does.
-    Ok(Aad::from(serde_json::to_vec(&(
-        "spelter-attributes-v1",
-        id.stack,
-        id.stage,
-        id.instance,
-    ))?))
+fn binding(version: u8, id: Identity<'_>) -> Result<Aad<Vec<u8>>> {
+    // RFC 5116 §3.3: an unambiguous tuple binds this record to one
+    // generation. Only the explicit 337c41f conversion reads the old tuple.
+    let domain = format!("spelter-attributes-v{version}");
+    Ok(Aad::from(if version == 1 {
+        serde_json::to_vec(&(domain, id.stack, id.stage, id.instance))?
+    } else {
+        serde_json::to_vec(&(domain, id.stack, id.stage, id.id, id.instance))?
+    }))
 }
 
 impl Runtime {
-    /// Authenticate generated outputs before installing a copied stage.
-    pub fn verify_archive(&self, archive: &spelter_core::StateArchive) -> Result<()> {
-        for row in archive
-            .rows
-            .values()
-            .filter(|r| r.current().encrypted_attrs().is_some())
-        {
-            self.restore(
-                Identity {
-                    stack: &archive.stack,
-                    stage: &archive.stage,
-                    id: row.id(),
-                    instance: row.current().instance(),
-                    naming_id: row.current().naming_id(),
-                },
-                row.current(),
-            )?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn require_key(&self) -> Result<&LessSafeKey> {
-        self.key.as_deref().ok_or_else(|| {
+        self.keys.as_ref().map(|k| &k.attrs).ok_or_else(|| {
             Error::invalid(
-                "generated secrets require an encryption key. Configure Stack::state_key",
+                "generated secrets require an encryption key. Configure Stack::state_key or Stack::key_source",
             )
         })
     }
@@ -79,20 +52,13 @@ impl Runtime {
             return Ok(None);
         }
         let key = self.require_key()?;
-        let mut nonce = [0; 12];
-        getrandom::fill(&mut nonce)
-            .map_err(|_| Error::msg("could not obtain a random state nonce"))?;
         let tree = data.map_leaves(&mut |secret| Tree::Leaf(Leaf(secret.expose().clone())));
-        let mut ciphertext = serde_json::to_vec(&tree.write())?;
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            binding(id)?,
-            &mut ciphertext,
-        )
-        .map_err(|_| invalid())?;
-        let mut record = vec![1];
-        record.extend_from_slice(&nonce);
-        record.extend(ciphertext);
+        let mut record = vec![3];
+        record.extend(encrypt(
+            key,
+            binding(3, id)?,
+            serde_json::to_vec(&tree.write())?,
+        )?);
         Ok(Some(record))
     }
 
@@ -103,20 +69,39 @@ impl Runtime {
         let Some(record) = generation.encrypted_attrs() else {
             return Ok(Data::from(public.clone()));
         };
-        let key = self.require_key()?;
-        if record.first() != Some(&1) || record.len() < 29 {
-            return Err(invalid());
-        }
-        let nonce = Nonce::try_assume_unique_for_key(&record[1..13]).map_err(|_| invalid())?;
-        let mut buffer = record[13..].to_vec();
-        let json = key
-            .open_in_place(nonce, binding(id)?, &mut buffer)
-            .map_err(|_| invalid())?;
-        let tree = Tree::<Leaf>::read(&serde_json::from_slice(json).map_err(|_| invalid())?)?;
+        let (&version, body) = record.split_first().ok_or_else(invalid)?;
+        let key = match version {
+            1 if self.record.is_none() => self.legacy.as_deref().ok_or_else(|| {
+                Error::invalid(
+                    "legacy encrypted attributes require the original raw Stack::state_key",
+                )
+            })?,
+            1 => return Err(spelter_core::StateArchive::older_writer()),
+            3 => self.require_key()?,
+            _ => return Err(invalid()),
+        };
+        let json = decrypt(key, binding(version, id)?, body)?;
+        let tree = Tree::<Leaf>::read(&serde_json::from_slice(&json).map_err(|_| invalid())?)?;
         let data = tree.map_leaves(&mut |leaf| Tree::Leaf(Hidden::new(leaf.0.clone())));
         if &data.redacted() != public {
             return Err(invalid());
         }
         Ok(data)
     }
+}
+
+#[test]
+fn attributes_authenticate_the_complete_generation_address() {
+    let identity = Identity {
+        stack: "app",
+        stage: "prod",
+        id: "Site",
+        instance: "a",
+        naming_id: None,
+    };
+    let address = binding(3, identity).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(address.as_ref()).unwrap(),
+        serde_json::json!(["spelter-attributes-v3", "app", "prod", "Site", "a"])
+    );
 }

@@ -7,7 +7,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use spelter_core::{BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore};
+use spelter_core::{
+    ArchiveFormat, BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore,
+    WrappedKey,
+};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::{Client, Socket, tls::MakeTlsConnect, types::Json};
 pub use tokio_postgres::{Config, NoTls};
@@ -39,7 +42,7 @@ fn db(error: tokio_postgres::Error) -> Error {
     Error::msg(format!("PostgreSQL state: {detail}"))
 }
 
-// An empty ID cannot be a resource ID. It holds the stage's outputs.
+// Neither '' (outputs) nor '$key' (envelope) is a valid resource ID.
 const WRITE: &str = "INSERT INTO spelter_state (stack,stage,id,payload) VALUES ($1,$2,$3,$4)
     ON CONFLICT(stack,stage,id) DO UPDATE SET payload=EXCLUDED.payload";
 
@@ -105,6 +108,7 @@ impl Guard {
         &self,
         rows: &BTreeMap<String, Row>,
         restore: Option<&StateArchive>,
+        replace: bool,
     ) -> Result<()> {
         let (stack, stage) = (&self.stack, &self.stage);
         match restore {
@@ -114,7 +118,14 @@ impl Guard {
         let mut client = self.session.lock().await;
         let tx = client.transaction().await.map_err(db)?;
         if let Some(archive) = restore {
-            if tx
+            if replace {
+                tx.execute(
+                    "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2",
+                    &[stack, stage],
+                )
+                .await
+                .map_err(db)?;
+            } else if tx
                 .query_opt(
                     "SELECT 1 FROM spelter_state WHERE stack=$1 AND stage=$2 LIMIT 1",
                     &[stack, stage],
@@ -125,6 +136,19 @@ impl Guard {
             {
                 return Err(Error::conflict("the destination stage already has state"));
             }
+            if let Some(key) = &archive.key {
+                tx.execute(
+                    WRITE,
+                    &[
+                        stack,
+                        stage,
+                        &"$key",
+                        &Json((ArchiveFormat::Protected, key)),
+                    ],
+                )
+                .await
+                .map_err(db)?;
+            }
             if let Some(outputs) = &archive.outputs {
                 tx.execute(WRITE, &[stack, stage, &"", &Json(outputs)])
                     .await
@@ -132,7 +156,7 @@ impl Guard {
             }
         } else {
             tx.execute(
-                "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id<>''",
+                "DELETE FROM spelter_state WHERE stack=$1 AND stage=$2 AND id NOT IN ('','$key')",
                 &[stack, stage],
             )
             .await
@@ -149,6 +173,32 @@ impl Guard {
 }
 
 impl StateStore for PostgresState {
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        Box::pin(async move {
+            self.reader
+                .query_opt(
+                    "SELECT payload FROM spelter_state WHERE stack=$1 AND stage=$2 AND id='$key'",
+                    &[&stack, &stage],
+                )
+                .await
+                .map_err(db)?
+                .map(|r| {
+                    // A standalone envelope must also fence older deployers
+                    // when the stage has no private values or rows yet.
+                    match r.try_get::<_, Json<(ArchiveFormat, WrappedKey)>>(0) {
+                        Ok(Json((ArchiveFormat::Protected, key))) => Ok(key),
+                        Ok(Json((ArchiveFormat::ProtectedV2, _))) => Err(StateArchive::obsolete_format()),
+                        _ => Err(Error::invalid("unsupported PostgreSQL stage key format. Use the original deployer or restore a complete backup")),
+                    }
+                })
+                .transpose()
+        })
+    }
+
     fn address(&self) -> Result<String> {
         Ok(self.address.clone())
     }
@@ -179,7 +229,7 @@ impl StateStore for PostgresState {
 
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
         Box::pin(async move {
-            self.reader.query("SELECT payload FROM spelter_state WHERE stack=$1 AND stage=$2 AND id<>'' ORDER BY id",&[&stack,&stage])
+            self.reader.query("SELECT payload FROM spelter_state WHERE stack=$1 AND stage=$2 AND id NOT IN ('','$key') ORDER BY id",&[&stack,&stage])
                 .await.map_err(db)?.into_iter().map(|r|r.try_get::<_,Json<Row>>(0).map(|j|j.0).map_err(db)).collect()
         })
     }
@@ -220,6 +270,30 @@ impl StateStore for PostgresState {
 }
 
 impl spelter_core::StateWriter for Guard {
+    fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.session
+                .lock()
+                .await
+                .execute(
+                    WRITE,
+                    &[
+                        &self.stack,
+                        &self.stage,
+                        &"$key",
+                        &Json((ArchiveFormat::Protected, key)),
+                    ],
+                )
+                .await
+                .map_err(db)?;
+            Ok(())
+        })
+    }
+
+    fn replace_stage<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.install(&archive.rows, Some(archive), true))
+    }
+
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
             let (stack, stage) = (&self.stack, &self.stage);
@@ -255,8 +329,8 @@ impl spelter_core::StateWriter for Guard {
     fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let (stack, stage) = (&self.stack, &self.stage);
-            if id.is_empty() {
-                return Err(Error::invalid("empty resource ID"));
+            if spelter_core::invalid_id(id).is_some() {
+                return Err(Error::invalid("invalid resource ID"));
             }
             self.session
                 .lock()
@@ -272,11 +346,11 @@ impl spelter_core::StateWriter for Guard {
     }
 
     fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.install(rows, None))
+        Box::pin(self.install(rows, None, false))
     }
 
     fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.install(&archive.rows, Some(archive)))
+        Box::pin(self.install(&archive.rows, Some(archive), false))
     }
 
     fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::WrappedKey;
 use crate::document::{Inputs, OnRemoval};
 use crate::error::{Error, Result, ResultExt};
 use crate::provider::BoxFuture;
@@ -256,6 +257,8 @@ pub struct Row {
     origin: Option<String>,
     /// Where it is in its lifecycle.
     status: Status,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recreating: bool,
     /// What becomes of its object when it leaves the stack, as the last
     /// deploy recorded it. Written as `retain` and `destroy`.
     #[serde(flatten, with = "removal")]
@@ -271,6 +274,31 @@ pub struct Row {
 }
 
 impl Row {
+    /// Transform only the cryptographic representation. Preserve identities,
+    /// dependencies, lifecycle and the public attributes next to a ciphertext.
+    pub fn reprotect(
+        &mut self,
+        mut inputs: impl FnMut(&str, &Inputs<Seal>) -> Result<Inputs<Seal>>,
+        attrs: impl FnOnce(&Generation) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.current.inputs = inputs(&self.current.instance, &self.current.inputs)?;
+        for old in &mut self.retired {
+            // Retirement drops bindings, but props keep their original path.
+            old.props = inputs(
+                &old.instance,
+                &Inputs {
+                    props: old.props.clone(),
+                    given: BTreeMap::new(),
+                },
+            )?
+            .props;
+        }
+        if self.current.encrypted_attrs.is_some() {
+            self.current.encrypted_attrs = Some(attrs(&self.current)?);
+        }
+        Ok(())
+    }
+
     pub fn approval(&self) -> Option<&str> {
         self.approval.as_deref()
     }
@@ -288,6 +316,9 @@ impl Row {
     }
     pub fn origin(&self) -> Option<&str> {
         self.origin.as_deref()
+    }
+    pub fn recreating(&self) -> bool {
+        self.recreating
     }
     pub fn status(&self) -> Status {
         self.status
@@ -367,6 +398,53 @@ pub struct InputLink {
 }
 
 impl Row {
+    fn valid_checkpoint(&self) -> bool {
+        let observed = self.current.attrs.is_some();
+        let recorded = self.current.encrypted_attrs.is_some() || self.current.access.is_some();
+        let mut first = self.retired.iter().filter(|old| old.delete_first);
+        let pending_delete = first.next();
+        if pending_delete.is_some_and(|old| old.attrs.is_none() || self.recreating)
+            || first.next().is_some()
+        {
+            return false;
+        }
+        match self.status {
+            Status::Live | Status::Pending(Step::Update) => {
+                observed && !self.recreating && pending_delete.is_none()
+            }
+            Status::Pending(Step::Create) => !recorded,
+            Status::Pending(Step::Replace) => !recorded && !self.recreating,
+            Status::Pending(Step::Delete) => {
+                !self.protect
+                    && !self.retain()
+                    && (!recorded || (observed && !self.recreating && pending_delete.is_none()))
+            }
+        }
+    }
+
+    fn confirmed_reference(&self, id: &str) -> bool {
+        (self.current.attrs.is_some() && self.current.upstream.iter().any(|name| name == id))
+            || self.links.iter().any(|link| link.source.resource == id)
+            || self
+                .retired
+                .iter()
+                .any(|old| old.attrs.is_some() && old.upstream.iter().any(|name| name == id))
+    }
+
+    fn in_cycle_with(&self, other: &Row, rows: &BTreeMap<String, Row>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![self];
+        while let Some(row) = pending.pop() {
+            if row.id == other.id {
+                return true;
+            }
+            if seen.insert(&row.id) {
+                pending.extend(row.current.upstream.iter().filter_map(|id| rows.get(id)));
+            }
+        }
+        false
+    }
+
     /// The provenance of the last confirmed inputs.
     pub fn recorded(&self) -> Recorded {
         Recorded {
@@ -687,6 +765,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             kind,
             origin,
             status: Pending(Step::Create),
+            recreating: false,
             on_removal,
             protect,
             current: generation.start(),
@@ -730,6 +809,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             && generation.attrs.is_none() =>
         {
             let mut next = row.start_attempt(Pending(Step::Create), generation, on_removal, false);
+            next.recreating = true;
             next.protect |= protect;
             next
         }
@@ -777,6 +857,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
         {
             Row {
                 status: Live,
+                recreating: false,
                 links: recorded.links,
                 default_provider: recorded.default_provider,
                 on_removal,
@@ -866,57 +947,153 @@ fn local_token() -> String {
     NEXT.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
+/// A string discriminator prevents even a deserialize/serialize round trip
+/// through a reader that expects a u32 and silently drops unknown fields.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    #[serde(rename = "protected-v3")]
+    Protected,
+    #[serde(rename = "protected-v2")]
+    ProtectedV2,
+    #[serde(untagged)]
+    Plain(u32),
+}
+
 /// A portable copy of a single stage. Only restore trusted snapshots, as
 /// the rows tell the next deploy which cloud resources it owns.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StateArchive {
-    pub format: u32,
+    pub format: ArchiveFormat,
     pub stack: String,
     pub stage: String,
     pub rows: BTreeMap<String, Row>,
     pub outputs: Option<Sealed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<WrappedKey>,
 }
 
 impl StateArchive {
-    const FORMAT: u32 = 1;
+    pub fn digest(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        self.check(&self.stack, &self.stage)?;
+        let mut archive = serde_json::to_value(self)?;
+        archive.sort_all_objects();
+        let hash = crate::seal::hex(&Sha256::digest(serde_json::to_vec(&archive)?));
+        Ok(format!("{}:{hash}", self.stage))
+    }
+
+    pub fn obsolete_format() -> Error {
+        Error::invalid(
+            "unsupported state format protected-v2. This unreleased format cannot be converted. Use the build that wrote it to tear down the stage and recreate it with this version, or recover from a trusted pre-v2 backup",
+        )
+    }
+
+    pub fn set_key(&mut self, key: WrappedKey) {
+        self.key = Some(key);
+        self.format = ArchiveFormat::Protected;
+    }
+
+    /// Take under the stage lock when a consistent copy is needed.
+    pub async fn read(store: &dyn StateStore, stack: &str, stage: &str) -> Result<Self> {
+        let mut archive = Self::empty(stack, stage);
+        archive.rows = Row::index(store.list(stack, stage).await?)?;
+        archive.outputs = store.outputs(stack, stage).await?;
+        if let Some(key) = store.wrapped_key(stack, stage).await? {
+            archive.set_key(key);
+        }
+        Ok(archive)
+    }
 
     pub fn empty(stack: &str, stage: &str) -> Self {
         Self {
-            format: Self::FORMAT,
+            format: ArchiveFormat::Plain(1),
             stack: stack.into(),
             stage: stage.into(),
             rows: BTreeMap::new(),
             outputs: None,
+            key: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.outputs.is_none()
+        self.rows.is_empty() && self.outputs.is_none() && self.key.is_none()
     }
 
     pub fn check(&self, stack: &str, stage: &str) -> Result<()> {
-        if self.format != Self::FORMAT || self.stack != stack || self.stage != stage {
+        match (self.format, &self.key) {
+            (ArchiveFormat::Plain(1), None) | (ArchiveFormat::Protected, Some(_)) => {}
+            (ArchiveFormat::ProtectedV2, _) => return Err(Self::obsolete_format()),
+            (ArchiveFormat::Protected, None) => return Err(Self::missing_key()),
+            (ArchiveFormat::Plain(1), Some(_)) => return Err(Self::older_writer()),
+            _ => {
+                return Err(Error::invalid(
+                    "unsupported archive format. Use the deployer that wrote this archive",
+                ));
+            }
+        }
+        if self.stack != stack || self.stage != stage {
             return Err(Error::invalid(
-                "the archive format, stack or stage does not match",
+                "the archive stack or stage does not match. Select its original stack and stage",
             ));
         }
         crate::Document::empty(stack, stage).check()?;
         Self::check_rows(&self.rows)
     }
 
-    /// Check all identities before making a replacement durable.
-    pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
-        for (id, row) in rows {
-            if id != &row.id
-                || crate::invalid_id(id).is_some()
-                || row.current.instance.is_empty()
-                || row.kind.is_empty()
-                || (row.status == Status::Live && row.current.attrs.is_none())
+    pub fn missing_key() -> Error {
+        Error::invalid("missing stage key record. Restore the complete stage from a trusted backup")
+    }
+
+    pub fn older_writer() -> Error {
+        Error::invalid(
+            "old or missing format information beside a stage key. Stop any older deployer, restore a complete protected backup and rotate any exposed secrets",
+        )
+    }
+
+    fn check_attempts(rows: &BTreeMap<String, Row>) -> Result<()> {
+        for row in rows.values() {
+            if !row.valid_checkpoint() {
+                return Err(Error::invalid(format!("invalid archive row {:?}", row.id)));
+            }
+            if row.status != Status::Pending(Step::Create)
+                || row.recreating
+                || !row.retired.is_empty()
             {
-                return Err(Error::invalid(format!("invalid archive row {id:?}")));
+                continue;
+            }
+            for other in rows.values() {
+                if other.id != row.id
+                    && other.confirmed_reference(&row.id)
+                    && !row.in_cycle_with(other, rows)
+                {
+                    return Err(Error::invalid(format!(
+                        "invalid archive row {:?}: {} refers to an unconfirmed first create",
+                        row.id, other.id
+                    )));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Check all identities before making a replacement durable.
+    pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
+        let mut instances = BTreeSet::new();
+        for (id, row) in rows {
+            for instance in std::iter::once(row.current.instance())
+                .chain(row.retired.iter().map(Retired::instance))
+            {
+                if instance.is_empty() || !instances.insert(instance) {
+                    return Err(Error::invalid(format!(
+                        "missing or repeated generation instance in resource {id}. Restore a complete stage from a trusted backup"
+                    )));
+                }
+            }
+            if id != &row.id || crate::invalid_id(id).is_some() || row.kind.is_empty() {
+                return Err(Error::invalid(format!("invalid archive row {id:?}")));
+            }
+        }
+        Self::check_attempts(rows)
     }
 }
 
@@ -962,6 +1139,13 @@ pub trait StateStore: Send + Sync + 'static {
     /// Every row of a stage.
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>>;
 
+    /// The stage's client-side key envelope, if any.
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>>;
+
     /// The outputs the program reported on the last deploy. Secrets are
     /// fingerprints.
     fn outputs<'a>(
@@ -988,6 +1172,24 @@ pub trait StateWriter: Send + Sync + 'static {
     /// awaits the future after verifying the destination.
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Err(Error::invalid("this store cannot clear a migrated stage"))
+    }
+
+    /// Atomically publish one envelope, preserving rows and outputs.
+    fn put_key<'a>(&'a self, _key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this state store does not support stage keys",
+            ))
+        })
+    }
+
+    /// Atomically install a complete stage, including its envelope.
+    fn replace_stage<'a>(&'a self, _archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this state store does not support atomic stage replacement",
+            ))
+        })
     }
 
     /// Atomically install an archive in an empty stage under its lock.
@@ -1079,6 +1281,14 @@ impl LocalGuard {
         }
         Ok(owners)
     }
+
+    fn writing(&self) -> Result<std::sync::MutexGuard<'_, LocalOwners>> {
+        let owners = self.check()?;
+        if let Some(archive) = self.store.restoring(&self.key.0, &self.key.1)? {
+            self.store.finish_restore(&archive)?;
+        }
+        Ok(owners)
+    }
 }
 
 impl Drop for LocalGuard {
@@ -1089,7 +1299,105 @@ impl Drop for LocalGuard {
     }
 }
 
+// This is deliberately not a Row. A reader predating protected state must
+// fail to list even a stage that holds only an envelope or outputs.
+const MARKER: &str = "$format.json";
+const PROTECTED: &[u8] = br#""protected-v3""#;
+
+fn decode_state<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|_| {
+        Error::invalid(format!(
+            "damaged {}. Restore a complete stage backup",
+            path.display()
+        ))
+    })
+}
+
 impl LocalState {
+    fn marker(&self, stack: &str, stage: &str) -> PathBuf {
+        self.stage_directory(stack, stage)
+            .join("resources")
+            .join(MARKER)
+    }
+
+    fn protected(&self, stack: &str, stage: &str) -> Result<bool> {
+        let path = self.marker(stack, stage);
+        let marked = match std::fs::read(&path) {
+            Ok(bytes) if bytes == PROTECTED => true,
+            Ok(bytes) if bytes == br#""protected-v2""# => {
+                return Err(StateArchive::obsolete_format());
+            }
+            Ok(_) => {
+                return Err(Error::invalid(format!(
+                    "unsupported state format in {}. Check the deployer version or restore a complete backup",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        match (
+            marked,
+            self.stage_directory(stack, stage)
+                .join("key.json")
+                .try_exists()?,
+        ) {
+            (true, false) => Err(StateArchive::missing_key().context("missing key.json")),
+            (false, true) => {
+                Err(StateArchive::older_writer().context("missing resources/$format.json"))
+            }
+            _ => Ok(marked),
+        }
+    }
+
+    fn read_wrapped_key(&self, stack: &str, stage: &str) -> Result<Option<WrappedKey>> {
+        if let Some(archive) = self.restoring(stack, stage)? {
+            return Ok(archive.key);
+        }
+        if !self.protected(stack, stage)? {
+            return Ok(None);
+        }
+        let path = self.stage_directory(stack, stage).join("key.json");
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Some(decode_state(&path, &bytes)?))
+    }
+
+    fn read_outputs(&self, stack: &str, stage: &str) -> Result<Option<Sealed>> {
+        if let Some(archive) = self.restoring(stack, stage)? {
+            return Ok(archive.outputs);
+        }
+        self.protected(stack, stage)?;
+        let path = self.stage_directory(stack, stage).join("outputs.json");
+        match std::fs::read(&path) {
+            Ok(contents) => Ok(Some(decode_state(&path, &contents)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn read_list(&self, stack: &str, stage: &str) -> Result<Vec<Row>> {
+        if let Some(archive) = self.restoring(stack, stage)? {
+            return Ok(archive.rows.into_values().collect());
+        }
+        self.protected(stack, stage)?;
+        if let Some(rows) = self.snapshot(stack, stage)? {
+            return Ok(rows.into_values().collect());
+        }
+        let directory = self.stage_directory(stack, stage).join("resources");
+        let mut rows = Vec::new();
+        for path in read_directory(&directory)? {
+            if path.file_name().is_some_and(|s| s == MARKER)
+                || path.extension().is_none_or(|extension| extension != "json")
+            {
+                continue;
+            }
+            let contents = std::fs::read(&path)?;
+            let row: Row = decode_state(&path, &contents)?;
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
     fn owners(&self) -> std::sync::MutexGuard<'_, LocalOwners> {
         self.writers
             .lock()
@@ -1113,21 +1421,64 @@ impl LocalState {
         LocalState::new(directory.join("state"))
     }
 
+    fn acquire(&self, stack: &str, stage: &str) -> Result<StageFileLock> {
+        let directory = self.stage_directory(stack, stage);
+        ensure_directory(&directory)?;
+        let path = directory.join("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening the lock file {}", path.display()))?;
+        file.sync_all()?;
+        sync_parent(&path)?;
+        lock_file(file, stack, stage)
+    }
+
+    pub async fn prepare_scratch(
+        &self,
+        stack: &str,
+        stage: &str,
+        verify: impl AsyncFnOnce(&StateArchive) -> Result<()>,
+    ) -> Result<bool> {
+        crate::Document::empty(stack, stage).check()?;
+        let _held = self.acquire(stack, stage)?;
+        let result = match StateArchive::read(self, stack, stage).await {
+            Ok(archive) => verify(&archive).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => Ok(false),
+            Err(error) if error.kind() == crate::ErrorKind::Invalid => {
+                self.write_archive(&StateArchive::empty(stack, stage))?;
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn stage_directory(&self, stack: &str, stage: &str) -> PathBuf {
         self.root.join(stack).join(stage)
     }
 
     fn restoring(&self, stack: &str, stage: &str) -> Result<Option<StateArchive>> {
         let path = self.stage_directory(stack, stage).join("restore.json");
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let archive: StateArchive = serde_json::from_slice(&bytes)?;
-                archive.check(stack, stage)?;
-                Ok(Some(archive))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::from(err).context(format!("reading {}", path.display()))),
+        };
+        let damaged = || {
+            format!(
+                "cannot recover {}. Preserve the journal and restore the complete stage from a trusted backup before deploying",
+                path.display()
+            )
+        };
+        let archive: StateArchive =
+            serde_json::from_slice(&bytes).map_err(|_| Error::invalid(damaged()))?;
+        archive.check(stack, stage).with_context(damaged)?;
+        Ok(Some(archive))
     }
 
     fn has_state(&self, stack: &str, stage: &str) -> Result<bool> {
@@ -1135,7 +1486,7 @@ impl LocalState {
             return Ok(!archive.is_empty());
         }
         let directory = self.stage_directory(stack, stage);
-        if directory.join("outputs.json").try_exists()? {
+        if self.protected(stack, stage)? || directory.join("outputs.json").try_exists()? {
             return Ok(true);
         }
         if let Some(rows) = self.snapshot(stack, stage)? {
@@ -1154,26 +1505,49 @@ impl LocalState {
         }
     }
 
+    fn write_key(&self, stack: &str, stage: &str, key: Option<&WrappedKey>) -> Result<()> {
+        let path = self.stage_directory(stack, stage).join("key.json");
+        match key {
+            Some(key) => write_atomically(&path, &serde_json::to_vec(key)?),
+            None => remove_if_present(&path),
+        }
+    }
+
     fn write_archive(&self, archive: &StateArchive) -> Result<()> {
         let path = self
             .stage_directory(&archive.stack, &archive.stage)
             .join("restore.json");
-        write_atomically(&path, &serde_json::to_vec(archive)?)?;
-        self.finish_restore(archive)
+        write_atomically(&path, &serde_json::to_vec(archive)?).with_context(|| {
+            format!(
+                "writing {}. Check disk space and permissions, then retry",
+                path.display()
+            )
+        })?;
+        // The journal is now the authoritative stage. A failed materialization
+        // is retried under the lock before the next write.
+        let _ = self.finish_restore(archive);
+        Ok(())
     }
 
     fn finish_restore(&self, archive: &StateArchive) -> Result<()> {
         let (stack, stage) = (&archive.stack, &archive.stage);
+        let marker = self.marker(stack, stage);
+        if archive.key.is_some() {
+            write_atomically(&marker, PROTECTED)?;
+        } else {
+            remove_if_present(&marker)?;
+        }
         self.install(stack, stage, &archive.rows)?;
         self.write_outputs(stack, stage, archive.outputs.as_ref())?;
+        self.write_key(stack, stage, archive.key.as_ref())?;
         remove_if_present(&self.stage_directory(stack, stage).join("restore.json"))
     }
 
     fn snapshot(&self, stack: &str, stage: &str) -> Result<Option<BTreeMap<String, Row>>> {
         let path = self.stage_directory(stack, stage).join("migration.json");
-        match std::fs::read(path) {
+        match std::fs::read(&path) {
             Ok(bytes) => {
-                let rows = serde_json::from_slice(&bytes)?;
+                let rows = decode_state(&path, &bytes)?;
                 StateArchive::check_rows(&rows)?;
                 Ok(Some(rows))
             }
@@ -1187,6 +1561,7 @@ impl LocalState {
     fn install(&self, stack: &str, stage: &str, rows: &BTreeMap<String, Row>) -> Result<()> {
         let directory = self.stage_directory(stack, stage);
         let mut keep = std::collections::BTreeSet::new();
+        keep.insert(self.marker(stack, stage));
         for (id, row) in rows {
             let path = self.row_path(stack, stage, id);
             write_atomically(&path, &serde_json::to_vec_pretty(row)?)?;
@@ -1214,7 +1589,7 @@ impl LocalState {
             if !name.ends_with(".json") || !name.contains("___") {
                 continue;
             }
-            let row: Row = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let row: Row = decode_state(&path, &std::fs::read(&path)?)?;
             let next = self.row_path(stack, stage, &row.id);
             if crate::invalid_id(&row.id).is_some()
                 || name != format!("{}.json", row.id.replace('/', "__"))
@@ -1310,6 +1685,14 @@ fn read_directory(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 impl StateStore for LocalState {
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        Box::pin(async move { self.read_wrapped_key(stack, stage) })
+    }
+
     fn address(&self) -> Result<String> {
         let path = std::path::absolute(&self.root)?;
         let mut existing = path.as_path();
@@ -1331,18 +1714,7 @@ impl StateStore for LocalState {
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
             let directory = self.stage_directory(stack, stage);
-            ensure_directory(&directory)?;
-            let path = directory.join("lock");
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .with_context(|| format!("opening the lock file {}", path.display()))?;
-            // Never rename a lock file: the OS lock belongs to the open inode.
-            file.sync_all()?;
-            sync_parent(&path)?;
-            let held = lock_file(file, stack, stage)?;
+            let held = self.acquire(stack, stage)?;
             // Only the lock holder can know these are abandoned writes.
             for dir in [&directory, &directory.join("resources")] {
                 for path in read_directory(dir)? {
@@ -1358,6 +1730,7 @@ impl StateStore for LocalState {
             if let Some(archive) = self.restoring(stack, stage)? {
                 self.finish_restore(&archive)?;
             }
+            self.protected(stack, stage)?;
             if let Some(rows) = self.snapshot(stack, stage)? {
                 self.install(stack, stage, &rows)?;
             }
@@ -1374,26 +1747,7 @@ impl StateStore for LocalState {
     }
 
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
-        Box::pin(async move {
-            if let Some(archive) = self.restoring(stack, stage)? {
-                return Ok(archive.rows.into_values().collect());
-            }
-            if let Some(rows) = self.snapshot(stack, stage)? {
-                return Ok(rows.into_values().collect());
-            }
-            let directory = self.stage_directory(stack, stage).join("resources");
-            let mut rows = Vec::new();
-            for path in read_directory(&directory)? {
-                if path.extension().is_none_or(|extension| extension != "json") {
-                    continue;
-                }
-                let contents = std::fs::read(&path)?;
-                let row: Row = serde_json::from_slice(&contents)
-                    .with_context(|| format!("reading state file {}", path.display()))?;
-                rows.push(row);
-            }
-            Ok(rows)
-        })
+        Box::pin(async move { self.read_list(stack, stage) })
     }
 
     fn outputs<'a>(
@@ -1401,17 +1755,7 @@ impl StateStore for LocalState {
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<Sealed>>> {
-        Box::pin(async move {
-            if let Some(archive) = self.restoring(stack, stage)? {
-                return Ok(archive.outputs);
-            }
-            let path = self.stage_directory(stack, stage).join("outputs.json");
-            match std::fs::read(&path) {
-                Ok(contents) => Ok(Some(serde_json::from_slice(&contents)?)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error.into()),
-            }
-        })
+        Box::pin(async move { self.read_outputs(stack, stage) })
     }
 
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
@@ -1431,9 +1775,32 @@ impl StateStore for LocalState {
 }
 
 impl StateWriter for LocalGuard {
+    fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.writing()?;
+            let (stack, stage) = &self.key;
+            if self.store.protected(stack, stage)? {
+                return self.store.write_key(stack, stage, Some(key));
+            }
+            let mut archive = StateArchive::empty(stack, stage);
+            archive.rows = Row::index(self.store.read_list(stack, stage)?)?;
+            archive.outputs = self.store.read_outputs(stack, stage)?;
+            archive.set_key(key.clone());
+            self.store.write_archive(&archive)
+        })
+    }
+
+    fn replace_stage<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.writing()?;
+            archive.check(&self.key.0, &self.key.1)?;
+            self.store.write_archive(archive)
+        })
+    }
+
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             self.store.write_archive(&StateArchive::empty(stack, stage))
         }))
@@ -1441,7 +1808,7 @@ impl StateWriter for LocalGuard {
 
     fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             archive.check(stack, stage)?;
             if self.store.has_state(stack, stage)? {
@@ -1453,9 +1820,18 @@ impl StateWriter for LocalGuard {
 
     fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             StateArchive::check_rows(rows)?;
+            // Old readers consult migration.json before listing resources.
+            // Keep protected migrations behind the archive format barrier.
+            if let Some(key) = self.store.read_wrapped_key(stack, stage)? {
+                let mut archive = StateArchive::empty(stack, stage);
+                archive.set_key(key);
+                archive.rows = rows.clone();
+                archive.outputs = self.store.read_outputs(stack, stage)?;
+                return self.store.write_archive(&archive);
+            }
             let path = self
                 .store
                 .stage_directory(stack, stage)
@@ -1467,7 +1843,7 @@ impl StateWriter for LocalGuard {
 
     fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             let path = self.store.row_path(stack, stage, &row.id);
             let contents = serde_json::to_vec_pretty(row)?;
@@ -1478,7 +1854,7 @@ impl StateWriter for LocalGuard {
 
     fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             remove_if_present(&self.store.row_path(stack, stage, id))
         })
@@ -1486,7 +1862,7 @@ impl StateWriter for LocalGuard {
 
     fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             self.store.write_outputs(stack, stage, outputs)
         })
@@ -1499,6 +1875,7 @@ type StageKey = (String, String);
 struct Memory {
     rows: BTreeMap<StageKey, BTreeMap<String, Row>>,
     outputs: BTreeMap<StageKey, Sealed>,
+    keys: BTreeMap<StageKey, WrappedKey>,
     locked: BTreeMap<StageKey, String>,
 }
 
@@ -1569,6 +1946,14 @@ fn check_owner(
 }
 
 impl StateStore for MemoryState {
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        Box::pin(async move { Ok(self.memory().keys.get(&key(stack, stage)).cloned()) })
+    }
+
     fn unlock<'a>(
         &'a self,
         stack: &'a str,
@@ -1644,11 +2029,26 @@ impl StateStore for MemoryState {
                 .filter(|(_, rows)| !rows.is_empty())
                 .map(|(key, _)| key)
                 .chain(store.outputs.keys())
+                .chain(store.keys.keys())
                 .filter(|(name, _)| name == stack)
                 .map(|(_, stage)| stage.clone())
                 .collect();
             Ok(stages.into_iter().collect())
         })
+    }
+}
+
+impl Memory {
+    fn install(&mut self, key: &StageKey, archive: &StateArchive) {
+        self.rows.insert(key.clone(), archive.rows.clone());
+        self.outputs.remove(key);
+        self.keys.remove(key);
+        if let Some(outputs) = &archive.outputs {
+            self.outputs.insert(key.clone(), outputs.clone());
+        }
+        if let Some(record) = &archive.key {
+            self.keys.insert(key.clone(), record.clone());
+        }
     }
 }
 
@@ -1659,12 +2059,29 @@ impl MemoryLock {
 }
 
 impl StateWriter for MemoryLock {
+    fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.check()?.keys.insert(self.key.clone(), key.clone());
+            Ok(())
+        })
+    }
+
+    fn replace_stage<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut store = self.check()?;
+            archive.check(&self.key.0, &self.key.1)?;
+            store.install(&self.key, archive);
+            Ok(())
+        })
+    }
+
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
             let mut store = self.check()?;
             let key = self.key.clone();
             store.rows.remove(&key);
             store.outputs.remove(&key);
+            store.keys.remove(&key);
             Ok(())
         }))
     }
@@ -1674,15 +2091,13 @@ impl StateWriter for MemoryLock {
             let mut store = self.check()?;
             archive.check(&self.key.0, &self.key.1)?;
             let key = self.key.clone();
-            if store.outputs.contains_key(&key)
+            if store.keys.contains_key(&key)
+                || store.outputs.contains_key(&key)
                 || store.rows.get(&key).is_some_and(|rows| !rows.is_empty())
             {
                 return Err(Error::conflict("the destination stage already has state"));
             }
-            store.rows.insert(key.clone(), archive.rows.clone());
-            if let Some(outputs) = &archive.outputs {
-                store.outputs.insert(key, outputs.clone());
-            }
+            store.install(&key, archive);
             Ok(())
         })
     }
@@ -1733,6 +2148,18 @@ impl StateWriter for MemoryLock {
 }
 
 impl<S: StateStore + ?Sized> StateStore for Arc<S> {
+    fn address(&self) -> Result<String> {
+        (**self).address()
+    }
+
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        (**self).wrapped_key(stack, stage)
+    }
+
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         (**self).lock(stack, stage)
     }

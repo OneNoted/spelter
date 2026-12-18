@@ -3,11 +3,14 @@
 //! Both are passed in, so a test can run thousands of deploys without
 //! waiting and get the same instance IDs every time.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use spelter_core::{Error, Result};
+use spelter_core::{Error, KeySource, Result};
+
+type Factory = Box<dyn FnOnce() -> Arc<dyn KeySource> + Send + Sync>;
+type Source = LazyLock<Arc<dyn KeySource>, Factory>;
 
 type Sleep = dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync;
 type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
@@ -15,7 +18,11 @@ type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
 /// How the engine waits and where it gets random bytes.
 #[derive(Clone)]
 pub struct Runtime {
-    pub(crate) key: Option<Arc<ring::aead::LessSafeKey>>,
+    pub(crate) source: Option<Arc<Source>>,
+    pub(crate) legacy: Option<Arc<ring::aead::LessSafeKey>>,
+    pub(crate) keys: Option<Arc<crate::keys::Keys>>,
+    pub(crate) record: Option<spelter_core::WrappedKey>,
+    pub(crate) installing: bool,
     sleep: Arc<Sleep>,
     entropy: Arc<Entropy>,
 }
@@ -24,7 +31,11 @@ impl Runtime {
     /// Wait with `sleep`, and take random bytes from the operating system.
     pub fn new(sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
         Runtime {
-            key: None,
+            source: None,
+            legacy: None,
+            keys: None,
+            record: None,
+            installing: false,
             sleep: Arc::new(sleep),
             entropy: Arc::new(|bytes| {
                 getrandom::fill(bytes)
@@ -36,8 +47,29 @@ impl Runtime {
     /// Enable authenticated storage for generated secret attributes. Use
     /// the same independent random key for every deploy of this state.
     pub fn state_key(mut self, bytes: [u8; 32]) -> Self {
-        self.key = Some(Arc::new(crate::encrypted::key(bytes)));
+        self = self.key_source(Arc::new(crate::LocalKey::raw(bytes)));
+        self.legacy = Some(Arc::new(crate::keys::aes(&bytes)));
         self
+    }
+
+    /// Use a client-side stage key service.
+    pub fn key_source(self, source: Arc<dyn KeySource>) -> Self {
+        self.key_source_with(move || source)
+    }
+
+    pub fn key_source_with(
+        mut self,
+        make: impl FnOnce() -> Arc<dyn KeySource> + Send + Sync + 'static,
+    ) -> Self {
+        self.source = Some(Arc::new(Source::new(Box::new(make))));
+        self.legacy = None;
+        self
+    }
+
+    pub(crate) fn source(&self) -> Option<&dyn KeySource> {
+        self.source
+            .as_deref()
+            .map(|source| LazyLock::force(source).as_ref())
     }
 
     /// Never wait. For tests, where a retry should happen at once.

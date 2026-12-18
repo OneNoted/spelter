@@ -98,9 +98,18 @@ fn state(root: &Path) -> LocalState {
 /// Deploy the stack against local stand-ins and return the Workers'
 /// configurations, the one Wrangler serves first.
 async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<String>> {
-    let store = state(&local_dir());
-    let live = crate::build::LOCAL
-        .scope(true, app.deploy_dev(stage, Cloudflare::local(), &store))
+    let keys = local_dir().join("dev");
+    let root = std::env::var_os(RELOAD_DIR)
+        .map_or_else(local_dir, |dir| std::path::PathBuf::from(dir).join("local"));
+    let directory = root.join("dev");
+    let live = crate::local::ROOT
+        .scope(
+            root,
+            crate::build::LOCAL.scope(
+                true,
+                app.deploy_dev_cached_in(stage, Cloudflare::local(), &directory, &keys),
+            ),
+        )
         .await?;
     let workers = live.resources_of::<Worker<()>>()?;
     if workers.is_empty() {
@@ -260,10 +269,14 @@ mod tests {
     #[tokio::test]
     async fn a_stack_without_a_worker_has_nothing_to_build() {
         let out = tempfile::tempdir().unwrap();
-        let app = Stack::new("stores").program(|cx| async move {
-            cx.add(crate::kv::Namespace::new("Notes"));
-            Ok(())
-        });
+        let app = Stack::new("stores")
+            .key_source_with(|| -> spelter::LocalKey {
+                panic!("constructed a deployment key source during build")
+            })
+            .program(|cx| async move {
+                cx.add(crate::kv::Namespace::new("Notes"));
+                Ok(())
+            });
         let error = app
             .build(&Options::stage("prod"), Some(&out.path().join("release")))
             .await

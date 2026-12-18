@@ -503,6 +503,7 @@ impl Engine<'_> {
             selection,
             changes: planned,
             work,
+            ..
         } = plan;
         if self.options.selection != selection {
             return Err(Error::conflict(
@@ -566,15 +567,27 @@ impl Engine<'_> {
                 checkpoint = true;
             }
         }
-        if checkpoint {
-            if let Some(guard) = guard {
-                for row in initial
-                    .values_mut()
-                    .filter(|row| selection.as_ref().is_none_or(|s| s.contains(row.id())))
-                {
-                    guard.checkpoint(row)?;
-                }
+        if checkpoint && let Some(guard) = guard {
+            for row in initial
+                .values_mut()
+                .filter(|row| selection.as_ref().is_none_or(|s| s.contains(row.id())))
+            {
+                guard.checkpoint(row)?;
             }
+        }
+        // A reservation or rename must commit with its reviewed key.
+        if self.runtime.installing {
+            let key = work.key.ok_or_else(crate::keys::invalid)?;
+            if checkpoint {
+                let mut archive = spelter_core::StateArchive::empty(&stack, &stage);
+                archive.set_key(key);
+                archive.rows = initial.clone();
+                archive.outputs = work.initial_outputs;
+                writer.replace_stage(&archive).await?;
+            } else {
+                writer.put_key(&key).await?;
+            }
+        } else if checkpoint {
             writer.replace_rows(&initial).await?;
         }
         let rows = Rows {

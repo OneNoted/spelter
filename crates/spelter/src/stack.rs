@@ -32,6 +32,12 @@ type Provide = Box<dyn Fn(&Scope)>;
 #[cfg(not(spelter_function))]
 type Build = Box<dyn Fn(&str, Option<&std::path::Path>) -> Result<()>>;
 
+#[cfg(not(spelter_function))]
+enum Protection {
+    Raw(crate::Secret<[u8; 32]>),
+    Source(Box<dyn FnOnce() -> Arc<dyn crate::KeySource> + Send + Sync>),
+}
+
 /// Choose the stack name, providers and state store before declaring resources.
 ///
 /// ```no_run
@@ -52,7 +58,9 @@ pub struct Stack {
     #[cfg(not(spelter_function))]
     state: Option<Arc<dyn StateStore>>,
     #[cfg(not(spelter_function))]
-    key: Option<crate::Secret<[u8; 32]>>,
+    key: Option<Protection>,
+    #[cfg(not(spelter_function))]
+    next: Option<Arc<dyn crate::KeySource>>,
 }
 
 impl Stack {
@@ -67,6 +75,8 @@ impl Stack {
             state: None,
             #[cfg(not(spelter_function))]
             key: None,
+            #[cfg(not(spelter_function))]
+            next: None,
         }
     }
 
@@ -163,17 +173,82 @@ impl Stack {
         self
     }
 
-    /// Set a separate random 32-byte key for generated private attributes.
+    /// Wrap stage keys with a random 32-byte key. Use the original key for `state protect` on legacy state.
     /// Keep it outside the state directory and supply it on each deployment.
     pub fn state_key(mut self, key: crate::Secret<[u8; 32]>) -> Self {
         #[cfg(not(spelter_function))]
         {
-            self.key = Some(key);
+            self.key = Some(Protection::Raw(key));
         }
         #[cfg(spelter_function)]
         {
             let _ = (&mut self, key);
         }
+        self
+    }
+
+    /// Protect this stack with a client-side stage key service.
+    #[cfg(not(spelter_function))]
+    pub fn key_source(self, source: impl crate::KeySource) -> Self {
+        self.key_source_with(move || source)
+    }
+
+    #[cfg(not(spelter_function))]
+    pub fn key_source_with<S: crate::KeySource>(
+        mut self,
+        make: impl FnOnce() -> S + Send + Sync + 'static,
+    ) -> Self {
+        self.key = Some(Protection::Source(Box::new(move || Arc::new(make()))));
+        self
+    }
+
+    #[cfg(spelter_function)]
+    pub fn key_source_with<S>(self, _: impl FnOnce() -> S) -> Self {
+        self
+    }
+
+    #[cfg(spelter_function)]
+    pub fn key_source<T>(self, _: T) -> Self {
+        self
+    }
+
+    /// Read the wrapping passphrase from a named secret only when needed.
+    pub fn state_passphrase<S: crate::SecretSource>(self) -> Self {
+        #[cfg(not(spelter_function))]
+        return self.key_source_with(|| {
+            crate::LocalKey::passphrase(|| S::read().map(crate::Secret::into_exposed))
+        });
+        #[cfg(spelter_function)]
+        self
+    }
+
+    /// Read the wrapping passphrase from the environment or selected .env file.
+    pub fn state_passphrase_env(self, name: impl Into<String>) -> Self {
+        #[cfg(not(spelter_function))]
+        {
+            let name = name.into();
+            self.key_source_with(move || {
+                crate::LocalKey::passphrase(move || {
+                    crate::lookup_secret(&name).map(crate::Secret::into_exposed)
+                })
+            })
+        }
+        #[cfg(spelter_function)]
+        {
+            let _ = name;
+            self
+        }
+    }
+
+    /// Destination for the explicit `state rewrap` command only.
+    #[cfg(not(spelter_function))]
+    pub fn next_key_source(mut self, source: impl crate::KeySource) -> Self {
+        self.next = Some(Arc::new(source));
+        self
+    }
+
+    #[cfg(spelter_function)]
+    pub fn next_key_source<T>(self, _: T) -> Self {
         self
     }
 
@@ -210,7 +285,7 @@ impl Stack {
             name: self.name,
             program,
             #[cfg(not(spelter_function))]
-            deploy: deploy::Deploy::new(self.provide, self.state, self.key),
+            deploy: deploy::Deploy::new(self.provide, self.state, self.key, self.next),
             #[cfg(not(spelter_function))]
             build: None,
         }

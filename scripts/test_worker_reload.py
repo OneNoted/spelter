@@ -167,6 +167,9 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                 raise SystemExit("A failed scheduled handler was reported as a success.")
             wait(lambda: "the scheduled handler failed: the 0 5 * * * tick failed" in log.read_text())
             builds = root / "target/spelter/workers"
+            dev_key = root / ".spelter/dev/dev.key"
+            key = dev_key.read_bytes()
+            assert not list(builds.rglob("dev.key")), "a reload copied the dev key"
             initial = set(builds.rglob("index_bg.wasm"))
             assert len(initial) == 1
             assert get("/infer") == b"original"
@@ -219,10 +222,13 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             handler.write_text(APP)
             transition(b"body", b"false")
             assert get("/read") == b"local page", "the local KV namespace changed on reload"
+            assert not list(builds.rglob("dev.key")), "a rebuild copied the dev key"
             server.terminate()
             if server.wait(15) or get() is not None:
                 raise SystemExit("The dev listener did not shut down cleanly.")
             assert set(builds.rglob("index_bg.wasm")) == initial, "reloading left intermediate bundles behind"
+            assert not list(builds.rglob("dev.key")), "shutdown left a dev key behind"
+            assert dev_key.read_bytes() == key
             main = Path(json.loads(prepared.read_bytes())["main"])
             assert main.is_file(), f"shutdown invalidated a prepared Worker: {main}"
             assert prepared.read_bytes() == initial_config, "a reload replaced the durable configuration"

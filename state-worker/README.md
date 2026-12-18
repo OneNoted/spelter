@@ -50,6 +50,28 @@ A maintainer able to change that workflow can use its deployment authority.
 
 Each stage is one JSON archive in a D1 row. Keep the entire row within
 [D1's row size limit](https://developers.cloudflare.com/d1/platform/limits/).
+The stored envelope records protection. Each Worker write must preserve
+that envelope exactly once present, including on an otherwise empty stage.
+The Worker can install the first envelope. It cannot remove the last
+resource or replace the key. Sign in locally with direct D1 access and
+unset `SPELTER_STATE_URL` before running any of the following operations.
+
+- `state rewrap` and `state rotate-key` each change the envelope in a
+  single update that checks lock ownership.
+- `destroy` of a stage with resources, `state delete ID` (alias `state rm ID`)
+  on the last resource, and any `deploy` or saved `apply` that removes the
+  final row even temporarily require direct access.
+- `state migrate --to BACKEND` must clear D1 after copying. The Worker
+  also refuses any write of an unkeyed archive with no resource rows,
+  including an outputs-only import or deploy.
+- `state stages` and manual `state unlock` require administrator access.
+
+A Worker refusal (HTTP 409) means the write was blocked while the caller
+still owned the lock. Unlocking cannot resolve it. A provider may already
+have deleted an object, or migration may have written the destination.
+Pause deployments, inspect drift and the stored rows with direct access,
+and finish the same operation before resuming.
+
 An active deploy holds a random lock ID. Every write and release checks
 the ID. A crash can leave a lock behind. Confirm the old process has
 stopped before unlocking. A stale ID cannot release a newer lock.

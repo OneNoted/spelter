@@ -146,8 +146,10 @@ pub enum Command {
     Plan {
         #[command(flatten)]
         selection: SelectionArgs,
-        /// Exit 2 if resources or management settings would change, 0 if unchanged, 1 on error.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Exit 2 for planned resource or state changes, including output resealing, 0 if unchanged, 1 on error"
+        )]
         check: bool,
         /// Save an approval bound to this executable, state, inputs and targets.
         #[arg(long, value_name = "FILE")]
@@ -270,12 +272,45 @@ pub enum Command {
     /// Inspect what spelter has recorded.
     State {
         #[command(subcommand)]
-        command: StateCommand,
+        command: Option<StateCommand>,
     },
 }
 
 #[derive(Subcommand)]
 pub enum StateCommand {
+    #[command(about = "Print the SHA-256 digest of a trusted archive or the entire locked stage")]
+    Digest {
+        #[arg(
+            help = "Trusted state export to hash offline. Omit to read the locked store, which cannot prove its history"
+        )]
+        file: Option<std::path::PathBuf>,
+    },
+    /// Protect a trusted stage with its first key source.
+    Protect {
+        #[arg(
+            long,
+            requires = "stage",
+            help = "Digest from state digest FILE for this stage"
+        )]
+        digest: String,
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Show which source wrapped the stage key and when.
+    Protection,
+    /// Wrap the current data key with the configured next source or a passphrase.
+    Rewrap {
+        /// Name of the environment variable containing the new passphrase.
+        #[arg(long, value_name = "NAME")]
+        passphrase_env: Option<String>,
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Replace the stage data key and re-encrypt all private records.
+    RotateKey {
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// List linked state stores without opening them.
     Backends,
     /// Transfer this stage to another backend after verifying its contents.

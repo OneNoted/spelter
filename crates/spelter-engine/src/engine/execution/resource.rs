@@ -66,7 +66,11 @@ impl Engine<'_> {
             .expect
             .as_ref()
             .or(row.as_ref().map(|row| row.current().inputs()));
-        let veiled = seal_inputs(&partial, reference, self.runtime)?;
+        let bound = match (&decided.expect, &row) {
+            (None, Some(row)) => row.current().instance(),
+            _ => &decided.instance,
+        };
+        let veiled = seal_inputs(&partial, reference, self.runtime, &resource.id, bound)?;
         let sealed = settled_inputs(&veiled).ok_or_else(|| {
             Error::msg("spelter bug: resolved inputs still hold an unknown value")
         })?;
@@ -188,12 +192,16 @@ impl Engine<'_> {
                 .await?;
             return Ok((Action::Read, Data::from(attrs)));
         }
-        let confirm = |attrs: &Data, encrypted_attrs, instance| -> Result<Transition> {
+        let confirm = |attrs: &Data,
+                       encrypted_attrs,
+                       instance,
+                       sealed: &spelter_core::Inputs<spelter_core::Seal>|
+         -> Result<Transition> {
             let recorded = rows.recorded(resource);
             let target = provider.physical_key(identity(instance), &sealed.props)?;
             let access = crate::inspection::inspect(
                 provider,
-                &sealed,
+                sealed,
                 &target,
                 recorded.destination.as_deref(),
             )
@@ -291,7 +299,7 @@ impl Engine<'_> {
                     false,
                     settled.action == Action::Replace,
                 );
-                let now = Change {
+                let mut now = Change {
                     target: (key != instance).then_some(key),
                     action: settled.action,
                     conditional: false,
@@ -306,6 +314,7 @@ impl Engine<'_> {
                     ),
                     ..planned.clone()
                 };
+                now.describe_generation(provider);
                 let amendment = Amendment { planned, now: &now };
                 if !approver.amendment(amendment).await {
                     if earlier_delete {
@@ -413,6 +422,9 @@ impl Engine<'_> {
                 )
                 .await?;
             }
+            let sealed = self
+                .runtime
+                .rebind(&resource.id, sealed, bound, &target.instance)?;
             let since = self.started(resource, action);
             let generation = Attempt {
                 secret_inputs: resource.secret_inputs(),
@@ -443,6 +455,7 @@ impl Engine<'_> {
                         delete_first,
                         &sealed,
                         Apply {
+                            sealed: &sealed,
                             adopting,
                             protected: resource.protect,
                             previous: None,
@@ -464,7 +477,7 @@ impl Engine<'_> {
             )?;
             rows.record(
                 &resource.id,
-                confirm(&reported, encrypted, &target.instance)?,
+                confirm(&reported, encrypted, &target.instance, &sealed)?,
             )
             .await?;
             self.finished(resource, action, since);
@@ -474,6 +487,9 @@ impl Engine<'_> {
         let row = row
             .as_ref()
             .ok_or_else(|| Error::msg("spelter bug: missing row for an existing resource"))?;
+        let sealed = self
+            .runtime
+            .rebind(&resource.id, sealed, bound, row.current().instance())?;
         match action {
             Action::Update => {
                 // What the update takes with it, asked again just before it
@@ -542,6 +558,7 @@ impl Engine<'_> {
                             false,
                             &sealed,
                             Apply {
+                                sealed: &sealed,
                                 adopting: false,
                                 protected: row.protect() || resource.protect,
                                 previous: previous.as_ref(),
@@ -563,7 +580,7 @@ impl Engine<'_> {
                 )?;
                 rows.record(
                     &resource.id,
-                    confirm(&reported, encrypted, row.current().instance())?,
+                    confirm(&reported, encrypted, row.current().instance(), &sealed)?,
                 )
                 .await?;
                 self.finished(resource, Action::Update, since);

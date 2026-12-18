@@ -175,7 +175,15 @@ impl Engine<'_> {
 
     /// Check only resources recorded in this stage. No provider writes.
     pub async fn drift(&self, stack: &str, stage: &str) -> Result<DriftReport> {
+        let runtime = self.existing_runtime(stack, stage).await?;
         let rows = self.rows(stack, stage).await?;
+        runtime.project(
+            stack,
+            stage,
+            &mut rows.clone(),
+            &mut self.state.outputs(stack, stage).await?,
+            None,
+        )?;
         self.inspect_rows(stack, stage, &rows).await
     }
 
@@ -209,8 +217,13 @@ impl Engine<'_> {
     /// stack outputs. Interrupted rows must be recovered by a deploy.
     pub async fn repair(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let lock = self.state.lock(stack, stage).await?;
-        lock.run(async |writer| self.repair_locked(writer, stack, stage).await)
-            .await
+        lock.run(async |writer| {
+            let runtime = self.existing_runtime(stack, stage).await?;
+            self.scoped(&runtime)
+                .repair_locked(writer, stack, stage)
+                .await
+        })
+        .await
     }
 
     async fn repair_locked(
@@ -220,6 +233,13 @@ impl Engine<'_> {
         stage: &str,
     ) -> Result<DriftReport> {
         let rows = self.rows(stack, stage).await?;
+        self.runtime.project(
+            stack,
+            stage,
+            &mut rows.clone(),
+            &mut self.state.outputs(stack, stage).await?,
+            None,
+        )?;
         let mut report = self.inspect_rows(stack, stage, &rows).await?;
         // An interrupted repair may have changed a dependency without
         // confirming its new value. Only a deploy can resume that stage.
@@ -368,11 +388,15 @@ impl Engine<'_> {
         }
         let claims = Claims::collect(self, &document, &rows, &decided).await?;
         let plan = Plan {
+            reseal_outputs: Vec::new(),
             stack: stack.into(),
             stage: stage.into(),
             selection: None,
             changes,
             work: Work {
+                key: self.runtime.record.clone(),
+                installing: self.runtime.installing,
+                initial_outputs: None,
                 repair: true,
                 rows,
                 document,

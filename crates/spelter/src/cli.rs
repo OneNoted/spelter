@@ -336,7 +336,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 | Command::Prove { .. }
                 | Command::Verify { file: Some(_), .. }
                 | Command::State {
-                    command: StateCommand::Backends
+                    command: Some(StateCommand::Backends | StateCommand::Digest { file: Some(_) })
                 }
         )
     {
@@ -729,7 +729,68 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 None => print_json(&document.write())?,
             }
         }
-        Command::State { command } => match command {
+        Command::State { command } => match command.unwrap_or(StateCommand::Protection) {
+            StateCommand::Digest { file } => {
+                let digest = if let Some(file) = file {
+                    let archive: crate::StateArchive =
+                        serde_json::from_slice(&std::fs::read(file)?)?;
+                    archive.check(app.name(), &app.stage(&options)?)?;
+                    archive.digest()?
+                } else {
+                    eprintln!(
+                        "Warning: a digest of the current store proves nothing about its history. Prefer state digest FILE on an independent, trusted export."
+                    );
+                    app.state_digest(&options).await?
+                };
+                write_stdout(|out| writeln!(out, "{digest}"))?;
+            }
+            StateCommand::Protect { digest, yes } => {
+                let stage = app.stage(&options)?;
+                if !yes
+                    && !ask(&format!(
+                        "Convert the snapshot of {stage} with digest {digest}? Continue only if the digest came from a trusted, never-protected copy. The next deploy will resend secrets."
+                    ))
+                {
+                    return Ok(ExitCode::FAILURE);
+                }
+                app.protect_state(&options, &digest).await?;
+            }
+            StateCommand::Protection => {
+                let info = app.state_protection(&options).await?;
+                let metadata = match info {
+                    Some((source, time)) => {
+                        let wrapped_at = jiff::Timestamp::from_second(time.try_into()?)?;
+                        serde_json::json!({"source":source,"wrapped_at":wrapped_at.to_string()})
+                    }
+                    None => Value::Null,
+                };
+                print_json(&metadata)?;
+            }
+            StateCommand::Rewrap {
+                passphrase_env,
+                yes,
+            } => {
+                let stage = app.stage(&options)?;
+                if !yes
+                    && !ask(&format!(
+                        "Rewrap stage {stage}? Future deploys need the new source."
+                    ))
+                {
+                    return Ok(ExitCode::FAILURE);
+                }
+                app.rewrap_configured(&options, passphrase_env).await?;
+            }
+            StateCommand::RotateKey { yes } => {
+                let stage = app.stage(&options)?;
+                if !yes
+                    && !ask(&format!(
+                        "Replace the data key and re-encrypt stage {stage}?"
+                    ))
+                {
+                    return Ok(ExitCode::FAILURE);
+                }
+                app.rotate_state_key(&options).await?;
+            }
             StateCommand::Backends => print_json(&serde_json::to_value(catalog.backends())?)?,
             StateCommand::Migrate { from, to, yes } => {
                 let stage = app.stage(&options)?;
@@ -887,6 +948,188 @@ pub(crate) async fn run(app: &mut App) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plan_check_reports_output_only_resealing_until_applied() -> Result<()> {
+        struct Token;
+        impl crate::SecretSource for Token {
+            const NAME: &'static str = "OUTPUT_TOKEN";
+            fn read() -> Result<crate::Secret> {
+                Ok(crate::Secret::new("output-only".into()))
+            }
+        }
+        let state = crate::MemoryState::new();
+        let opts = Options::stage("unit");
+        let stack = || {
+            crate::Stack::new("app")
+                .state(state.clone())
+                .provide_secret::<Token>()
+        };
+        let program = |_: crate::Scope| async {
+            Ok(crate::outputs! { private: crate::Input::<crate::Secret>::named::<Token>() })
+        };
+        let plain = stack().program(program);
+        plain.deploy(&opts).await?;
+        let mut keyed = stack()
+            .state_key(crate::Secret::new([2; 32]))
+            .program(program);
+        keyed
+            .protect_state(&opts, &plain.state_digest(&opts).await?)
+            .await?;
+        let check = || Cli::parse_from(["app", "--stage", "unit", "plan", "--check"]);
+        assert_eq!(
+            execute(&mut keyed, check(), false).await?,
+            ExitCode::from(2)
+        );
+        let (plan, saved) = keyed.save_plan(&opts).await?;
+        assert!(plan.changes.is_empty());
+        assert!(!plan.is_noop());
+        for text in [plan.render(false), saved.render(false)] {
+            assert!(
+                text.contains("1 output(s) to reseal")
+                    && text.contains("private")
+                    && !text.contains("no changes"),
+                "{text}"
+            );
+        }
+        keyed.apply_saved(&saved, saved.digest(), false).await?;
+        assert_eq!(
+            execute(&mut keyed, check(), false).await?,
+            ExitCode::SUCCESS
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn state_commands_show_only_metadata_and_rotate_passphrases() -> Result<()> {
+        const OLD: &str = "canary-original-passphrase";
+        const NEW: &str = "canary-next-passphrase";
+        const VAR: &str = "TEST_NEXT_STATE_PASSPHRASE";
+        if std::env::var_os(VAR).is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "cli::tests::state_commands_show_only_metadata_and_rotate_passphrases",
+                    "--nocapture",
+                ])
+                .env(VAR, NEW)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            for text in [&stdout, &stderr] {
+                for forbidden in [OLD, NEW, "payload", "ciphertext", "salt", "kdf"] {
+                    assert!(!text.contains(forbidden));
+                }
+            }
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout} {stderr}"
+            );
+            assert!(stdout.contains(&crate::StateArchive::empty("app", "unit").digest()?));
+            let archive: crate::StateArchive =
+                serde_json::from_str(include_str!("../tests/fixtures/raw-337c41f.json"))?;
+            assert!(stdout.contains(&archive.digest()?));
+            let warning = "a digest of the current store proves nothing about its history";
+            assert_eq!(stderr.matches(warning).count(), 1);
+            assert!(!stdout.contains(warning));
+            assert!(stdout.contains("passphrase") && stdout.contains("wrapped_at"));
+            return Ok(());
+        }
+        struct Original;
+        impl crate::SecretSource for Original {
+            const NAME: &'static str = "original";
+            fn read() -> Result<crate::Secret> {
+                Ok(crate::Secret::new(OLD.into()))
+            }
+        }
+        let state = crate::MemoryState::new();
+        let opts = Options::stage("unit");
+        let stack = || crate::Stack::new("app").state(state.clone());
+        let digest = crate::StateArchive::empty("app", "unit").digest()?;
+        let mut original = stack()
+            .state_passphrase::<Original>()
+            .program(|_| async { Ok(()) });
+        execute(
+            &mut original,
+            Cli::parse_from(["app", "--stage", "unit", "state", "digest"]),
+            false,
+        )
+        .await?;
+        let mut offline = crate::Stack::new("vault")
+            .program(|_| async { Err::<(), _>(Error::msg("ran the program")) });
+        let file = |stage| {
+            Cli::parse_from([
+                "vault",
+                "--stage",
+                stage,
+                "state",
+                "digest",
+                "tests/fixtures/raw-337c41f.json",
+            ])
+        };
+        execute(&mut offline, file("unit"), false).await?;
+        assert!(execute(&mut offline, file("wrong"), false).await.is_err());
+        let help = Cli::try_parse_from(["app", "state", "digest", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("[FILE]") && help.contains("Trusted state export"));
+        let protect = Cli::parse_from([
+            "app", "state", "protect", "--stage", "unit", "--digest", &digest, "--yes",
+        ]);
+        assert!(
+            Cli::try_parse_from(["app", "state", "protect", "--stage", "unit", "--yes"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["app", "state", "protect", "--digest", &digest, "--yes"]).is_err()
+        );
+        execute(&mut original, protect, false).await?;
+        let before = original.export_state(&opts).await?;
+        let kdf = &before.key.as_ref().unwrap().payload["kdf"];
+        assert_eq!(kdf["algorithm"], "argon2id");
+        assert_eq!(kdf["version"], 19);
+        assert_eq!(kdf["memory_kib"], 65536);
+        assert_eq!(kdf["passes"], 3);
+        assert_eq!(kdf["lanes"], 4);
+        assert_eq!(kdf["salt"].as_array().unwrap().len(), 16);
+        let command = |args: &[&str]| {
+            Cli::parse_from(
+                ["app", "--stage", "unit", "state"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        let mut metadata = stack().program(|_| async { Ok(()) });
+        execute(&mut metadata, command(&[]), false).await?;
+        let (source, wrapped) = metadata.state_protection(&opts).await?.unwrap();
+        assert_eq!(source, "passphrase");
+        assert!(wrapped > 0);
+        execute(
+            &mut original,
+            command(&["rewrap", "--yes", "--passphrase-env", VAR]),
+            false,
+        )
+        .await?;
+        assert!(original.plan(&opts).await.is_err());
+        let mut next = stack()
+            .state_passphrase_env(VAR)
+            .program(|_| async { Ok(()) });
+        let after = next.export_state(&opts).await?;
+        assert_eq!(after.rows, before.rows);
+        assert_ne!(before.key, after.key);
+        assert_ne!(
+            kdf["salt"],
+            after.key.as_ref().unwrap().payload["kdf"]["salt"]
+        );
+        execute(&mut next, command(&["rotate-key", "--yes"]), false).await?;
+        let rotated = next.export_state(&opts).await?;
+        assert_ne!(rotated.key, after.key);
+        for snapshot in [&before, &after, &rotated] {
+            let shown = format!("{snapshot:?} {}", serde_json::to_string(snapshot)?);
+            assert!(!shown.contains(OLD) && !shown.contains(NEW));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn yes_does_not_authorize_an_unplanned_replacement() {

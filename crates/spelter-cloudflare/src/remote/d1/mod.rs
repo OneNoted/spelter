@@ -10,7 +10,9 @@ use std::{
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter_core::{BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore};
+use spelter_core::{
+    BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore, WrappedKey,
+};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use super::{Cloudflare, api::Api};
@@ -96,7 +98,13 @@ impl Access {
                         api.request(Method::POST, "/v1")
                             .json(&json!({"op":op,"params":params})),
                     )
-                    .await?
+                    .await.map_err(|error| {
+                        if op == "write" && error.kind() == spelter_core::ErrorKind::Conflict {
+                            Error::conflict("the state Worker refused to remove the last resource or change the stage key. Use direct D1 access for removal, rotation or rewrap")
+                        } else {
+                            error
+                        }
+                    })?
                 }
             };
         let mut statements = statements.into_iter();
@@ -282,6 +290,14 @@ impl Drop for Guard {
 }
 
 impl StateStore for D1State {
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        Box::pin(async move { Ok(self.snapshot(stack, stage, None).await?.key) })
+    }
+
     fn address(&self) -> Result<String> {
         match &*self.access {
             Access::Account { path, .. } => path
@@ -389,6 +405,20 @@ impl StateStore for D1State {
 }
 
 impl spelter_core::StateWriter for Guard {
+    fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.edit(|dest| {
+            dest.set_key(key.clone());
+            Ok(())
+        }))
+    }
+
+    fn replace_stage<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.edit(|dest| {
+            dest.clone_from(archive);
+            Ok(())
+        }))
+    }
+
     fn release(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
         Box::pin(self.finish())
     }
@@ -546,4 +576,110 @@ async fn writes_fail_after_manual_unlock() {
         store.unlock(stack, stage, owner).await.unwrap();
     })
     .await;
+}
+
+#[cfg(all(test, feature = "testing"))]
+fn rest_rows(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    params: impl Iterator<Item = String>,
+) -> Vec<Value> {
+    use rusqlite::types::ValueRef;
+    let mut statement = connection.prepare(sql).unwrap();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
+    statement
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            let mut object = serde_json::Map::new();
+            for (index, name) in names.iter().enumerate() {
+                let value = match row.get_ref(index)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => n.into(),
+                    ValueRef::Real(n) => n.into(),
+                    ValueRef::Text(text) => String::from_utf8_lossy(text).into_owned().into(),
+                    ValueRef::Blob(bytes) => bytes.to_vec().into(),
+                };
+                object.insert(name.clone(), value);
+            }
+            Ok(Value::Object(object))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn d1_fences_envelopes_and_replaces_the_complete_stage() {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let db = std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap());
+    Mock::given(path("/query"))
+        .respond_with(move |req: &Request| {
+            let body: Value = req.body_json().unwrap();
+            let sql = body["sql"].as_str().unwrap();
+            let params = body["params"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap().to_owned());
+            let results = rest_rows(&db.lock().unwrap(), sql, params);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "success":true,"result":[{"success":true,"results":results}]
+            }))
+        })
+        .mount(&server)
+        .await;
+    let store = D1State::connect(Access::Account {
+        cloud: Cloudflare::mock(server.uri()),
+        name: "test".into(),
+        zone: None,
+        path: OnceCell::new_with(Some("/query".into())),
+    });
+    fencing::check(&store, "app", "prod", async {
+        let locked = store.access.query("read", &["app", "prod"]).await.unwrap();
+        store
+            .unlock("app", "prod", locked[0]["owner"].as_str().unwrap())
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn worker_refusal_is_distinct_from_a_lost_lock() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    for (status, expected, unexpected) in [
+        (409, "state Worker refused", "lost lock"),
+        (200, "lost lock", "refused"),
+    ] {
+        let server = MockServer::start().await;
+        let owner = "a".repeat(32);
+        Mock::given(path("/v1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success":true,"result":[{"success":true,"results":[{"data":null,"owner":owner}]}]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "success":status == 200,"result":[{"success":true,"results":[]}]
+            })))
+            .mount(&server)
+            .await;
+        let guard = Guard {
+            store: D1State::connect(Access::Github(
+                Api::new(server.uri(), "unused".into()).unwrap(),
+            )),
+            key: ("app".into(), "prod".into()),
+            owner,
+            finished: true,
+        };
+        let error = guard.edit(|_| Ok(())).await.unwrap_err().to_string();
+        assert!(
+            error.contains(expected) && !error.contains(unexpected),
+            "{error}"
+        );
+    }
 }

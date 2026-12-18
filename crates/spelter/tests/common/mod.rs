@@ -27,6 +27,7 @@ pub struct Stored {
 #[derive(Default)]
 pub struct CloudState {
     pub delete_first: bool,
+    pub ignore_token_changes: bool,
     pub refuse_delete: bool,
     pub destination: Option<String>,
     pub access: Option<spelter::serde_json::Value>,
@@ -175,6 +176,7 @@ impl Provider<Widget> for Cloud {
     fn upgrade(&self, mut record: spelter::Upgrade<'_>) -> Result<()> {
         if record.from == 0 {
             record.rename("legacy_name", "name")?;
+            record.rename("legacy_token", "token")?;
         }
         Ok(())
     }
@@ -206,6 +208,12 @@ impl Provider<Widget> for Cloud {
     /// A widget's name, ARN and size follow from its identity and props, so
     /// a plan can say what they will be before anything exists.
     async fn plan(&self, request: Planning<'_, Widget>) -> Result<Forecast<Widget>> {
+        if self.0.lock().unwrap().ignore_token_changes
+            && request.prior.is_some()
+            && request.changes.prop("token")
+        {
+            return Ok(Forecast::none());
+        }
         let forecast = if self.0.lock().unwrap().delete_first
             && request.prior.is_some()
             && request.changes.prop("region")

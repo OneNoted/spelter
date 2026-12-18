@@ -2,7 +2,7 @@
 //! the local configs and exits. Wrangler keeps serving during compilation.
 use super::{local_dir, local_server, state};
 use crate::local::worker_config;
-use spelter::{CargoWorkspace, Error, Result, Row, StateArchive, StateStore};
+use spelter::{CargoWorkspace, Error, Result, StateArchive, StateStore};
 use std::env;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -70,11 +70,7 @@ async fn fork_stage(stack: &str, stage: &str, configs: &[String], root: &Path) -
     let destination = state(root);
     let lock = source.lock(stack, stage).await?;
     lock.run(async |_| {
-        let archive = StateArchive {
-            rows: Row::index(source.list(stack, stage).await?)?,
-            outputs: source.outputs(stack, stage).await?,
-            ..StateArchive::empty(stack, stage)
-        };
+        let archive = StateArchive::read(&source, stack, stage).await?;
         for config in configs {
             std::fs::copy(config, config_at(root, config)?)?;
         }
@@ -244,7 +240,7 @@ pub(super) async fn serve(
             ])
             .args(function.as_deref())
             .env(super::RELOAD_DIR, reloads.path())
-            .env("SPELTER_DIR", &root)
+            .env("SPELTER_DIR", local_dir())
             .env_remove(crate::build::PREBUILT_WASM)
             .stderr(Stdio::inherit())
             .kill_on_drop(true);

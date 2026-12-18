@@ -86,7 +86,7 @@ fn a_shift_and_reuse_of_the_old_id_survive_a_failed_reconcile() {
 }
 
 #[test]
-fn histories_drain_stale_copies_without_deleting_the_object() {
+fn histories_refuse_repeated_instances_before_a_move() {
     let world = World::new();
     world
         .deploy(&document(json!([widget("A", json!({}))])))
@@ -103,14 +103,9 @@ fn histories_drain_stale_copies_without_deleting_the_object() {
     .unwrap();
     let last = document(json!([moved("C", &["B", "A"])]));
     world.cloud.clear_log();
-    world.deploy(&last).unwrap();
-    assert_eq!(world.cloud.log(), ["observe C"]);
-    assert_eq!(world.rows("unit").len(), 1);
-    assert_eq!(
-        world.row("C").unwrap().current().attrs(),
-        was.current().attrs()
-    );
-    assert!(world.plan(&last).unwrap().is_noop());
+    let error = world.deploy(&last).unwrap_err();
+    assert!(error.to_string().contains("repeated generation instance"));
+    assert!(world.cloud.log().is_empty());
 }
 
 #[test]

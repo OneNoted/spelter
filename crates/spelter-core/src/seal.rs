@@ -11,7 +11,7 @@ use crate::data::Hidden;
 use crate::error::{Error, Result};
 use crate::tree::{Marked, Tree, Written};
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -20,12 +20,33 @@ fn hex(bytes: &[u8]) -> String {
 /// secret costs a few milliseconds per plan.
 const ROUNDS: u32 = 10_000;
 
-/// The fingerprint of a secret: `v1:<salt>:<hash>`. It can be compared and
-/// cannot be read.
+/// A salted v1 fingerprint, or its authenticated v3 ciphertext. Only
+/// the stage runtime can compare a v3 fingerprint with a supplied value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seal(String);
 
 impl Seal {
+    pub fn encoded(&self) -> &str {
+        &self.0
+    }
+
+    pub fn protected(ciphertext: &str) -> Self {
+        Self(format!("v3:{ciphertext}"))
+    }
+
+    /// A marker for conversion. Never compare an unauthenticated old digest.
+    /// The engine authenticates this marker at the same address as a digest.
+    pub fn unconfirmed() -> Self {
+        Self("unconfirmed".into())
+    }
+
+    pub fn legacy(encoded: String) -> Result<Self> {
+        if !encoded.starts_with("v1:") {
+            return Err(Error::invalid("invalid salted fingerprint"));
+        }
+        Ok(Self(encoded))
+    }
+
     /// The fingerprint of `value` under `salt`.
     pub fn of(salt: &str, value: &Value) -> Seal {
         let mut hash = [0u8; 32];
@@ -38,7 +59,7 @@ impl Seal {
         Seal(format!("v1:{salt}:{}", hex(&hash)))
     }
 
-    /// True if this is the fingerprint of `value`.
+    /// Compare a v1 fingerprint. Protected fingerprints always return false.
     pub fn matches(&self, value: &Value) -> bool {
         let salt = self
             .0
