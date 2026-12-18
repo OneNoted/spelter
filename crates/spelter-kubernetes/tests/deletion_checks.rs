@@ -85,7 +85,7 @@ async fn a_young_definition_needs_no_wait_for_an_instance_that_owns_nothing() ->
     app.deploy(&options).await?;
     let mut widget = operator("alone", 1, "one").pop().unwrap();
     widget["metadata"]["namespace"] = json!("alone-ns");
-    kubectl_in(&widget);
+    kubectl("apply", &widget);
     tokio::time::timeout(Duration::from_secs(30), app.destroy(&options))
         .await
         .expect("an instance without dependents should not delay deletion of its definition")?;
@@ -118,9 +118,9 @@ async fn a_definition_and_its_declared_objects_can_go_after_discovery() -> Resul
     Ok(())
 }
 
-fn kubectl_in(input: &Value) {
+fn kubectl(verb: &str, input: &Value) {
     let mut child = std::process::Command::new("kubectl")
-        .args(["--context", &context(), "apply", "-f", "-"])
+        .args(["--context", &context(), verb, "-f", "-"])
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -144,20 +144,26 @@ async fn a_removal_beside_a_conversion_webhook_that_is_down() -> Result<()> {
             "names":{"plural":"widgets","singular":"widget","kind":"Widget"},
             "versions":versions,"conversion":conversion}})
     };
-    kubectl_in(&json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"conv-a"}}));
-    kubectl_in(&crd(
+    let namespace = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"conv-a"}});
+    let original = crd(
         json!([{"name":"v1","served":true,"storage":true,"schema":schema}]),
         json!({"strategy":"None"}),
-    ));
+    );
+    kubectl("apply", &namespace);
+    kubectl("apply", &original);
     std::thread::sleep(Duration::from_secs(3));
-    kubectl_in(
+    kubectl(
+        "apply",
         &json!({"apiVersion":"conv.review.example/v1","kind":"Widget","metadata":{"name":"w","namespace":"conv-a"}}),
     );
-    kubectl_in(&crd(
-        json!([{"name":"v1","served":true,"storage":true,"schema":schema},{"name":"v2","served":true,"storage":false,"schema":schema}]),
-        json!({"strategy":"Webhook","webhook":{"conversionReviewVersions":["v1"],
+    kubectl(
+        "apply",
+        &crd(
+            json!([{"name":"v1","served":true,"storage":true,"schema":schema},{"name":"v2","served":true,"storage":false,"schema":schema}]),
+            json!({"strategy":"Webhook","webhook":{"conversionReviewVersions":["v1"],
             "clientConfig":{"service":{"namespace":"conv-a","name":"missing","path":"/convert","port":443}}}}),
-    ));
+        ),
+    );
     let keep = Arc::new(AtomicUsize::new(1));
     let k = keep.clone();
     let app = Stack::new("conv")
@@ -190,5 +196,8 @@ async fn a_removal_beside_a_conversion_webhook_that_is_down() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(30), app.deploy(&options))
         .await
         .expect("a broken conversion webhook blocked removal")?;
+    kubectl("apply", &original);
+    kubectl("delete", &original);
+    kubectl("delete", &namespace);
     Ok(())
 }
