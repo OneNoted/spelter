@@ -689,31 +689,66 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         ::core::hint::black_box(&#record);
     };
 
+    // The struct's `Bindings` asks only that it implement `__Fields`, and
+    // what each field must be goes there. A field whose type does not
+    // resolve then fails once, in that implementation, and leaves the
+    // struct's `Bindings` whole: none of its signatures needs anything
+    // worked out from the broken field.
+    let mut outer = input.generics.clone();
+    outer
+        .params
+        .push(syn::parse_quote!(__Host: ::spelter::Host));
+    outer
+        .make_where_clause()
+        .predicates
+        .push(syn::parse_quote!(Self: ::spelter::__Fields<__Host>));
+    let (outer_generics, _, outer_where) = outer.split_for_impl();
+
     Ok(quote! {
         #evidence
 
-        impl #impl_generics ::spelter::Bindings<__Host> for #name #ty_generics
-        #where_clause
+        impl #outer_generics ::spelter::Bindings<__Host> for #name #ty_generics
+        #outer_where
         {
-            const CONTRACT: ::spelter::BindingContract = ::spelter::BindingContract::Fields(
-                ::core::concat!(::core::module_path!(), "::", ::core::stringify!(#name)),
-                &[#((#names, ::core::stringify!(#types), <#types as ::spelter::Bindings<__Host>>::CONTRACT),)*]
-            );
+            const CONTRACT: ::spelter::BindingContract =
+                <Self as ::spelter::__Fields<__Host>>::__CONTRACT;
             type Wiring = ::spelter::Group;
 
             fn grant(cx: &::spelter::Scope) -> ::spelter::Result<::spelter::Grant<__Host, ::spelter::Group>> {
+                <Self as ::spelter::__Fields<__Host>>::__grant(cx)
+            }
+
+            async fn connect(
+                wiring: ::spelter::Group,
+                env: &<__Host as ::spelter::Host>::Env,
+            ) -> ::spelter::Result<Self> {
+                #keep
+                <Self as ::spelter::__Fields<__Host>>::__connect(wiring, env).await
+            }
+        }
+
+        impl #impl_generics ::spelter::__Fields<__Host> for #name #ty_generics
+        #where_clause
+        {
+            const __CONTRACT: ::spelter::BindingContract = ::spelter::BindingContract::Fields(
+                ::core::concat!(::core::module_path!(), "::", ::core::stringify!(#name)),
+                &[#((#names, ::core::stringify!(#types), <#types as ::spelter::Bindings<__Host>>::CONTRACT),)*]
+            );
+
+            fn __grant(cx: &::spelter::Scope) -> ::spelter::Result<::spelter::Grant<__Host, ::spelter::Group>> {
                 ::core::result::Result::Ok(
                     ::spelter::Grant::group() #(#fields)*
                 )
             }
 
-            async fn connect(
+            fn __connect<'__env>(
                 mut wiring: ::spelter::Group,
-                env: &<__Host as ::spelter::Host>::Env,
-            ) -> ::spelter::Result<Self> {
-                #keep
-                ::core::result::Result::Ok(Self {
-                    #(#idents: <#types as ::spelter::Bindings<__Host>>::connect(wiring.take(#names)?, env).await?,)*
+                env: &'__env <__Host as ::spelter::Host>::Env,
+            ) -> ::spelter::futures::future::LocalBoxFuture<'__env, ::spelter::Result<Self>> {
+                ::std::boxed::Box::pin(async move {
+                    ::core::result::Result::Ok(Self {
+                        #(#idents: <#types as ::spelter::Bindings<__Host>>::connect(wiring.take(#names)?, env).await?,)*
+                    })
                 })
             }
         }

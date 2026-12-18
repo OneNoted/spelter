@@ -687,6 +687,25 @@ pub trait Bindings<H: Host>: Sized + 'static {
     fn connect(wiring: Self::Wiring, env: &H::Env) -> impl Future<Output = Result<Self>>;
 }
 
+/// The fields of a struct that derives [`Bindings`], as the derive writes
+/// them. Not for use by hand.
+///
+/// The derive puts what each field must be in this trait's implementation,
+/// and the struct's `Bindings` asks only for this. When a field's type does
+/// not resolve, such as one behind a feature that is off, the compiler
+/// reports that once, here, and the struct's `Bindings` stays whole: its
+/// signatures need nothing worked out from the broken field, so no second
+/// error points elsewhere.
+#[doc(hidden)]
+pub trait __Fields<H: Host>: Sized + 'static {
+    const __CONTRACT: BindingContract;
+    fn __grant(cx: &Scope) -> Result<Grant<H, Group>>;
+    fn __connect<'a>(
+        wiring: Group,
+        env: &'a H::Env,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Self>>;
+}
+
 /// Construct an application client from one or more typed bindings. The
 /// settings are consumed only when the process starts. The declaration and
 /// permission graph remain those of the original fields.

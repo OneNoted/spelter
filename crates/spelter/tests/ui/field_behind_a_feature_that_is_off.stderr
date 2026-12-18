@@ -1,0 +1,7 @@
+error[E0433]: cannot find module or crate `sqs` in this scope
+  --> tests/ui/field_behind_a_feature_that_is_off.rs:13:15
+   |
+13 |     pub jobs: sqs::Send<u32>,
+   |               ^^^ use of unresolved module or unlinked crate `sqs`
+   |
+   = help: if you wanted to use a crate named `sqs`, use `cargo add sqs` to add it to your `Cargo.toml`
