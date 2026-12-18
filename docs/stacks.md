@@ -378,25 +378,39 @@ discards source diagnostics. Override it only with sanitized messages.
 
 A new stage uses the configured source from its first write. The first
 plan prepares an envelope without installing it. A saved first plan
-carries that envelope. If an existing stage has fingerprints or private
-attributes and no envelope, stop other deployers and check its history.
+carries that envelope. Keep the key source configured in the program.
+It tells the deployer to require an envelope on **every populated stage**,
+even one holding only public data. A missing record normally means
+recovery from a complete, trusted backup. Stop other deployers first.
+If an older writer exposed fingerprints, rotate the exposed secrets too.
 
-- **Never protected.** Back up the entire stage. Check its contents against
-  a trusted copy before converting it. For state written with a raw key by
-  337c41f, configure the original `Stack::state_key`. Run the following
-  command once, then make a new plan. This operation holds the stage lock
-  and converts current and retired inputs, outputs and generated attributes
-  without deploying resources. It cannot establish the authenticity of
-  old fingerprints.
-- **Previously protected or uncertain.** Restore the complete stage,
-  including its key record, from a trusted backup. Do not initialize a
-  replacement key. If an older deployer wrote readable fingerprints beside
-  a key, stop it, restore a protected backup and rotate the exposed secrets.
-  Check the restored state against the deployed resources before resuming.
+#### Converting stages that have never had an envelope
 
-```sh
-cargo spelter state protect --stage prod
-```
+1. Stop deployments. For each stage compare the complete state, including
+   the resource inventory, with an independent trusted copy or export of
+   the last deployment. A fresh copy of the suspect store cannot establish
+   that history. If anything differs or the stage might have been protected,
+   restore the last trusted backup instead.
+2. Back up the verified stage. Temporarily add
+   `.temporarily_allow_state_protection()` alongside the source on the stack.
+   For generated attributes written by 337c41f use the original raw
+   `.state_key(...)`. The old record authenticates its instance but does
+   not authenticate its resource ID. Check that association yourself.
+3. Run `cargo spelter state protect --stage prod` once for each verified
+   stage. This requires the full stage lock. It converts generated records
+   and replaces every old input and output digest with an authenticated
+   marker, including retired inputs. It does not contact resource providers.
+4. **Remove the temporary setting once every stage is converted.** Keep
+   the source. Make a fresh full plan and review it before deploying.
+   A pending input says “Send its current value again.” Even an unchanged
+   secret is sent to the provider again and sealed from the current value.
+   A change to an immutable input can mean replacement. Private outputs
+   are resealed on the next full deploy. Unselected inputs wait until
+   selected. Retired entries are for cleanup only.
+
+The old digest is never compared or carried forward. The conversion
+setting authorizes the command across the stack. It cannot prove the
+history of an individual stage. Keep it out of ordinary deployment jobs.
 
 Declare provider-generated values as direct `Secret<T>` or
 `Option<Secret<T>>` fields of a `#[spelter::attrs]` struct. The engine
@@ -407,9 +421,9 @@ contains only public fields.
 ### Stored format
 
 An unprotected archive has numeric format `1`. A protected archive has
-format `"protected-v2"` and a `key` with public `source`, `wrapped_at`
+format `"protected-v3"` and a `key` with public `source`, `wrapped_at`
 (Unix seconds) and `payload`. D1 stores this archive. PostgreSQL reserves
-the row `$key`. Local state keeps `key.json` and a version marker
+the row `$key` for the pair of format and envelope. Local state keeps `key.json` and a version marker
 `resources/$format.json`. Back up the directory as a unit under the lock,
 or use state export. Copying individual files during a write can mix
 generations.
@@ -421,20 +435,27 @@ result. The envelope authenticates the source, stack, stage and derivation
 parameters. [HKDF-SHA256](https://www.rfc-editor.org/rfc/rfc5869#section-3.2)
 derives separate working keys for attributes and fingerprints.
 
-A generated attribute record starts with byte 2, followed by a random
+A generated attribute record starts with byte 3, followed by a random
 12-byte nonce and AES-256-GCM ciphertext with its tag. Associated data
-binds the version, stack, stage and generation instance. The OS supplies
+binds the version, stack, stage, resource ID and generation instance. The
+record covers the entire typed attribute tree. The OS supplies
 each nonce. Tests can check individual draws and repeated encryptions.
 They cannot prove future uniqueness. Track use across processes, machines,
 plans and retries. Rotate each GCM key before [2³² encryptions](https://doi.org/10.6028/NIST.SP.800-38D),
 including a raw wrapping key shared across stages. Spelter has no counter.
 
-A `v2:` seal is base64 of [AES-256-SIV](https://www.rfc-editor.org/rfc/rfc5297#section-4)
-ciphertext over the salted v1 fingerprint. Its associated data includes
-stack, stage, generation instance and the input path. Map keys and list
-indices are distinct. Stack outputs and saved source pins have separate
-domains. Rotation can re-encrypt retired fingerprints without the original
-secret. A logical rename preserves the instance.
+A `v3:` seal is base64 of [AES-256-SIV](https://www.rfc-editor.org/rfc/rfc5297#section-4)
+ciphertext over a freshly salted digest or the conversion marker. Its
+associated data includes the version, stack, stage, domain and full path.
+Resource inputs also include the resource ID and instance. Retired
+properties retain their original input address. Stack outputs have their
+own domain. Saved source pins use a third domain with the source name
+and an empty path. A list index is a number and a map key is a string.
+
+A declared rename or scope move authenticates the old address, preserves
+the instance and seals the data at the new ID. A provider schema upgrade
+can move only fingerprints authenticated in the original properties.
+Rotation can re-encrypt retired fingerprints without the original secret.
 
 ### Inspecting and rotating keys
 
@@ -445,8 +466,14 @@ cargo spelter state rotate-key --stage prod
 ```
 
 The first command prints the source and UTC wrapping time or `null` if
-no envelope is recorded. It needs no key credentials. The time is
+no envelope is required or recorded. It needs no key credentials. The time is
 descriptive metadata. Key changes ask for confirmation unless given `--yes`.
+
+For D1, run both key changes locally with direct D1 access.
+The state Worker lets CI install an initial envelope and requires each
+subsequent write to keep it. It also refuses to clear the last resource.
+An HTTP 409 from that write calls for direct D1 maintenance access.
+Do not unlock a running deploy.
 
 Run `rewrap` with the old source configured. Specify the **name** of an
 environment variable or configure `.next_key_source(new_source)`. Switch
@@ -467,16 +494,20 @@ can leave a mixture of two stages. Keep the sources needed for backups.
 
 | Guarantee | Test |
 | --- | --- |
-| The protected wire format rejects a missing key and blocks the old numeric archive parser and local row reader, even without resources. | `protected_format_blocks_old_readers_even_without_rows`, `copied_envelopes_and_attributes_fail_authentication` |
-| The tested unkeyed fingerprints permit offline comparisons. Conversion requires an explicit full-stage operation and keeps unchanged inputs unchanged in the plan. | `only_unkeyed_state_and_approvals_accept_a_guess` |
+| The local marker and archive must agree with the envelope, including during row replacement. The old numeric reader rejects the protected format. PostgreSQL also versions a key-only stage. | `protected_format_blocks_old_readers_even_without_rows`, `protected_row_replacement_keeps_the_archive_barrier_during_recovery`, `postgres_requires_a_versioned_key_even_without_resources` |
+| Unkeyed fingerprints permit offline comparisons. Conversion requires an explicit full-stage operation and a temporary stack setting. A configured source is never invoked by a normal plan or deploy on populated state missing its key. | `only_unkeyed_state_and_approvals_accept_a_guess`, `nonempty_unkeyed_stages_stop_before_source_contact` |
+| Conversion discards matching and differing digests. Both tests of the same input produce the same plan and provider calls, even if the provider would ignore a token change. | `conversion_discards_matching_and_different_digests_before_planning` |
 | Only explicit protection with the original raw key converts the 337c41f fixture. Migration preserves the result. | `raw_337c41f_requires_explicit_protection_and_survives_migration` |
 | Lost key records, old fingerprints and legacy ciphertext stop the tested operations. A committed conversion survives interrupted installation. | `lost_keys_and_old_writes_stop_before_provider_calls` |
-| Drift, repair and export authenticate output seals even on an empty resource list. | `drift_and_export_authenticate_outputs_even_without_rows` |
+| Drift, repair, export and rewrap authenticate output seals even with no resources. Rewrap checks before contacting the destination. | `drift_and_export_authenticate_outputs_even_without_rows` |
 | Saved first deploys install the reviewed envelope. Changing the reviewed key or installation state fails the corresponding approval check. | `a_saved_unkeyed_first_deploy_cannot_install_a_source`, `approval_and_in_memory_apply_check_the_exact_key_transition` |
-| Replacement and retirement preserve readable fingerprints. Substitution across rows or output paths fails. | `seals_follow_replacements_and_refuse_other_rows_or_paths` |
-| A provider schema upgrade can rename a secret property without resending the secret. | `provider_upgrades_reseal_renamed_secret_properties` |
-| Reusing a data key in a different stack or stage changes both working keys. Fingerprint domains and typed paths are authenticated. | `working_keys_and_fingerprint_addresses_separate_domains` |
-| Local sources generate distinct test keys. Copied envelopes and changed attribute instances fail authentication. A rename retains the private value. | `local_sources_bind_the_stage_and_keep_the_two_keys_separate`, `copied_envelopes_and_attributes_fail_authentication`, `a_copied_state_restores_generated_secrets_and_authenticates_the_record` |
+| A different resource ID fails authentication for both records and fingerprints even when the instance travels with the data. Duplicate instances across rows or within a row are refused. | `relabelled_records_fail_even_when_the_original_row_is_gone`, `histories_refuse_repeated_instances_before_a_move` |
+| A remaining dependency on a missing state-only generator blocks its recreation, including under a declared new ID. | `missing_referenced_generator_stops_before_regeneration` |
+| Replacement and retirement preserve readable fingerprints. Substitution at a different instance or path fails. | `seals_follow_replacements_and_refuse_other_rows_or_paths`, `working_keys_and_fingerprint_addresses_separate_domains` |
+| Declared moves and provider property renames authenticate the old address before resealing. | `a_copied_state_restores_generated_secrets_and_authenticates_the_record`, `declared_scope_moves_reseal_inputs_at_the_new_address`, `moves_and_schema_upgrades_require_the_original_authenticated_path`, `provider_upgrades_reseal_renamed_secret_properties` |
+| Reusing a data key across stacks or stages changes both working keys. Typed paths, output and named source domains are distinct. | `working_keys_and_fingerprint_addresses_separate_domains`, `traversal_distinguishes_list_indices_from_numeric_map_keys`, `saved_source_pins_only_open_for_the_named_source` |
+| Local sources generate distinct test keys. Copied envelopes and edits to the bound attribute address fail authentication. | `local_sources_bind_the_stage_and_keep_the_two_keys_separate`, `attributes_authenticate_the_complete_generation_address`, `copied_envelopes_and_attributes_fail_authentication` |
+| The Worker checks the owner, stored envelope and last row in the write. A policy refusal is distinct from a stale owner. | [the SQL fences every write, hides the owner and releases by exact ID](../state-worker/index.test.js), `worker_refusal_is_distinct_from_a_lost_lock` |
 | Empty passphrases and unrecognized profiles are refused. Local wrapping authenticates the complete profile and source. | `only_the_published_profile_and_nonempty_passphrases_are_accepted`, `envelope_authenticates_the_source_and_the_complete_profile` |
 | Two encryptions of the same bytes use distinct nonces from the OS random source. | `repeated_gcm_writes_use_fresh_os_nonces` |
 | A source that cannot reopen its generated or rewrapped key, a repeated rotation key and a failed final verification prevent publication. | `every_install_checks_the_source_before_publishing` |
@@ -496,8 +527,24 @@ can leave a mixture of two stages. Keep the sources needed for backups.
 - Trust the store and import only trusted archives. There is no signature
   over the entire stage or freshness check. A writer can delete data,
   alter public records, restore an entire snapshot or replay an earlier
-  version of the same record under the same data key. A writer who replaces
-  all evidence of protection can make state look new or unprotected.
+  version at the same authenticated address under the same data key.
+  The address does not attest to the provider type, public links, physical
+  target, current or retired status, or chronological order. Replaying a
+  whole generation with its original ID and instance can still succeed.
+  Public routing and dependencies can change which consumer receives a
+  value. Check the program, deployment targets and state together.
+- A writer can make a stage look new by removing **all** its state.
+  A state-only generator with no surviving dependency, input link or
+  retired reference is indistinguishable from a new declaration if its
+  row disappears. Deploy can then create a new secret. A stack output
+  alone does not record where its value came from. A writer can also
+  erase the references. Keep independent backups and review creates.
+- The Worker checks the envelope stored in D1. It cannot verify ciphertext
+  or prevent a direct database administrator from replacing or clearing
+  state. Its last-row rule does not protect individual rows while others
+  remain. The local and PostgreSQL stores likewise depend on access
+  controls. A program that drops the configured source loses the external
+  requirement for a key when all signs of protection are gone.
 - Old backups and saved plans retain their original exposure. An attacker
   can guess weak passphrases offline. Losing every usable envelope or
   wrapping credential loses access. Rewrapping cannot revoke old copies.
