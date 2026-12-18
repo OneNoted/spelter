@@ -282,16 +282,19 @@ async fn last_lines(pods: &Api<Pod>, pod: &str, status: &ContainerStatus, curren
         limit_bytes: Some(4096),
         ..Default::default()
     };
-    let mut output = pods.logs(pod, &read(!current)).await.unwrap_or_default();
-    if current {
+    let output = if current {
+        // Give containerd a moment to flush the terminated container's final
+        // stderr lines, and check whether kubelet has already restarted it.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let restarted = pods.get(pod).await.ok().and_then(|pod| {
             let statuses = pod.status?.container_statuses?;
             statuses.into_iter().find(|now| now.name == status.name)
         });
-        if restarted.is_some_and(|now| now.restart_count > status.restart_count) {
-            output = pods.logs(pod, &read(true)).await.unwrap_or_default();
-        }
-    }
+        let previous = restarted.is_some_and(|now| now.restart_count > status.restart_count);
+        pods.logs(pod, &read(previous)).await.unwrap_or_default()
+    } else {
+        pods.logs(pod, &read(true)).await.unwrap_or_default()
+    };
     let output: String = output.lines().map(|line| format!("\n  | {line}")).collect();
     if output.is_empty() {
         " none".into()
