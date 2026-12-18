@@ -272,7 +272,7 @@ impl Edit {
             if row.status() != Status::Live
                 || !row.retired().is_empty()
                 || row.protect() != r.protect
-                || row.retain() != r.retain
+                || row.on_removal() != r.on_removal
                 || row
                     .links()
                     .iter()

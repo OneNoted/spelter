@@ -317,7 +317,7 @@ async fn a_new_or_a_legacy_dependency_blocks_a_selected_replacement() {
             recorded: row.recorded(),
             inputs: row.current().inputs().clone(),
             upstream: Vec::new(),
-            retain: row.retain(),
+            on_removal: row.on_removal(),
             protect: row.protect(),
         },
     )

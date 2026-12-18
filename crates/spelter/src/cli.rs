@@ -784,7 +784,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                     print_json(&Value::Array(rows.into_iter().map(|row| serde_json::json!({
                         "id": row.id(), "kind": row.kind(), "status": row.status(),
                         "provider": row.current().provider(), "destination": row.current().destination(),
-                        "protect": row.protect(), "retain": row.retain(), "retired": row.retired().len()
+                        "protect": row.protect(), "on_removal": row.on_removal(), "retired": row.retired().len()
                     })).collect()))?;
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -905,7 +905,7 @@ mod tests {
             conditional: true,
             renamed_from: None,
             protect: None,
-            retain: None,
+            on_removal: None,
             leftovers: 0,
             removals: vec![],
             props: vec![],

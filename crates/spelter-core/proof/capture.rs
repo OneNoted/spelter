@@ -64,7 +64,7 @@ fn project(r: &Row) -> Value {
     json!({
         "approval": r.approval, "defaultProvider": r.default_provider, "links": links(&r.links),
         "id": r.id, "kind": r.kind, "origin": r.origin, "status": status,
-        "retain": r.retain, "protect": r.protect, "retired": old,
+        "retain": r.on_removal.retains(), "protect": r.protect, "retired": old,
         "current": {"data":data, "encrypted": c.encrypted_attrs.as_ref().map(opaque),
                     "access": c.access.as_ref().map(opaque)}
     })
@@ -72,11 +72,15 @@ fn project(r: &Row) -> Value {
 
 fn change(t: &Transition) -> Value {
     use Transition::*;
-    let data = |r: &Recorded, i: &Inputs<Seal>, us: &[String], retain: bool, protect: bool| {
+    let data = |r: &Recorded,
+                i: &Inputs<Seal>,
+                us: &[String],
+                removal: OnRemoval,
+                protect: bool| {
         json!({
             "defaultProvider":r.default_provider, "links": links(&r.links),
             "destination": r.destination, "secrets": opaque(&r.secret_inputs),
-            "props": opaque(&i.props), "given": given(i), "upstream":us, "retain":retain, "protect":protect
+            "props": opaque(&i.props), "given": given(i), "upstream":us, "retain":removal.retains(), "protect":protect
         })
     };
     match t {
@@ -101,31 +105,33 @@ fn change(t: &Transition) -> Value {
             id,
             kind,
             origin,
-            retain,
+            on_removal,
             protect,
             generation,
         } => json!({"create":{
-            "defaultProvider":default_provider,"id":id,"kind":kind,"origin":origin,"retain":retain,
+            "defaultProvider":default_provider,"id":id,"kind":kind,"origin":origin,"retain":on_removal.retains(),
             "protect":protect,"generation":attempt(generation)}}),
         Resume {
             generation,
-            retain,
-            protect,
-        } => json!({"resume":{"generation":attempt(generation),"retain":retain,"protect":protect}}),
-        Recreate {
-            generation,
-            retain,
+            on_removal,
             protect,
         } => {
-            json!({"recreate":{"generation":attempt(generation),"retain":retain,"protect":protect}})
+            json!({"resume":{"generation":attempt(generation),"retain":on_removal.retains(),"protect":protect}})
+        }
+        Recreate {
+            generation,
+            on_removal,
+            protect,
+        } => {
+            json!({"recreate":{"generation":attempt(generation),"retain":on_removal.retains(),"protect":protect}})
         }
         Update { upstream, protect } => json!({"update":{"upstream":upstream,"protect":protect}}),
         Replace {
             generation,
             delete_first,
-            retain,
+            on_removal,
         } => {
-            json!({"replace":{"generation":attempt(generation),"first":delete_first,"retain":retain}})
+            json!({"replace":{"generation":attempt(generation),"first":delete_first,"retain":on_removal.retains()}})
         }
         Confirm {
             recorded,
@@ -134,18 +140,18 @@ fn change(t: &Transition) -> Value {
             encrypted_attrs,
             attrs,
             upstream,
-            retain,
+            on_removal,
             protect,
         } => json!({"confirm":{
-            "recorded":data(recorded,inputs,upstream,*retain,*protect),
+            "recorded":data(recorded,inputs,upstream,*on_removal,*protect),
             "encrypted":encrypted_attrs.as_ref().map(opaque),"access":access.as_ref().map(opaque),"attrs":opaque(attrs)}}),
         Record {
             recorded,
             inputs,
             upstream,
-            retain,
+            on_removal,
             protect,
-        } => json!({"record":{"recorded":data(recorded,inputs,upstream,*retain,*protect)}}),
+        } => json!({"record":{"recorded":data(recorded,inputs,upstream,*on_removal,*protect)}}),
         Drop { instance } => json!({"drop":{"key":instance}}),
         Delete => json!("delete"),
         Forget => json!("forget"),

@@ -560,7 +560,7 @@ fn schema(row: &spelter::Row, kind: &str, version: u32, legacy_name: bool) -> sp
             id: row.id().to_owned(),
             kind: kind.to_owned(),
             origin: row.origin().map(str::to_owned),
-            retain: row.retain(),
+            on_removal: row.on_removal(),
             protect: row.protect(),
             generation: spelter_core::Attempt {
                 instance: current.instance().to_owned(),
@@ -586,7 +586,7 @@ fn schema(row: &spelter::Row, kind: &str, version: u32, legacy_name: bool) -> sp
             access: current.access().cloned(),
             encrypted_attrs: current.encrypted_attrs().map(ToOwned::to_owned),
             attrs: current.attrs().unwrap().clone(),
-            retain: row.retain(),
+            on_removal: row.on_removal(),
             protect: row.protect(),
         },
     )

@@ -98,6 +98,7 @@ struct Parent {
     /// The IDs it had before, from the root of the stack.
     former: Vec<String>,
     removal: Option<RemovalPolicy>,
+    destroys: bool,
     adopt: Option<bool>,
     local: bool,
     /// Its kind of provider and the configuration it selected, which a
@@ -118,6 +119,7 @@ impl Parent {
                 .map(|old| former_id(id, old))
                 .collect(),
             removal: declaration.removal,
+            destroys: declaration.destroys,
             adopt: declaration.adopt,
             local: declaration.local.unwrap_or_default(),
             #[cfg(not(spelter_function))]
@@ -172,6 +174,7 @@ impl Parent {
                 chosen.push("removal policy");
             }
             declaration.removal = self.removal;
+            declaration.destroys = self.destroys;
             if declaration.adopt.is_some() && declaration.adopt != self.adopt {
                 chosen.push("adoption");
             }
@@ -616,6 +619,7 @@ impl Scope {
                         self.providers.get(&TypeId::of::<R::Provider>()).cloned();
                 }
                 if !declaration.lookup {
+                    declaration.destroys = declaration.removal == Some(RemovalPolicy::Destroy);
                     declaration.removal = declaration.removal.or(stronger(self.removal, default));
                     declaration.adopt = declaration.adopt.or(self.adopt);
                 }

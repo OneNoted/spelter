@@ -104,7 +104,9 @@ impl Engine<'_> {
                 lines.extend(said(contained, When::Now, &removal.instance, place, claims));
             }
             // Opting out of keeping it says what its removal will take.
-            if change.retain == Some(false)
+            if change
+                .on_removal
+                .is_some_and(|on_removal| !on_removal.retains())
                 && let Some(resource) = document.resources.get(index)
                 && let Some(inputs) = decided.get(index).and_then(|d| d.expect.as_ref())
             {

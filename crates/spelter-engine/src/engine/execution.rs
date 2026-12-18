@@ -213,7 +213,7 @@ impl Engine<'_> {
         generation: Attempt,
         delete_first: bool,
     ) -> Transition {
-        let retain = resource.retain;
+        let on_removal = resource.on_removal;
         let protect = resource.protect;
         match previous {
             None => Transition::Create {
@@ -224,13 +224,13 @@ impl Engine<'_> {
                     .providers
                     .origin(&resource.kind, &resource.provider)
                     .map(str::to_owned),
-                retain,
+                on_removal,
                 protect,
                 generation,
             },
             Some(row) if interrupted(row) => Transition::Resume {
                 generation,
-                retain,
+                on_removal,
                 protect,
             },
             Some(_) if action == Action::Run => Transition::Update {
@@ -239,13 +239,13 @@ impl Engine<'_> {
             },
             Some(row) if row.current().instance() == generation.instance => Transition::Recreate {
                 generation,
-                retain,
+                on_removal,
                 protect,
             },
             Some(_) => Transition::Replace {
                 generation,
                 delete_first,
-                retain,
+                on_removal,
             },
         }
     }

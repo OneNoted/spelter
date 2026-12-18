@@ -212,7 +212,7 @@ pub struct GraphNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     pub lookup: bool,
-    pub retain: bool,
+    pub on_removal: spelter_core::OnRemoval,
     pub protect: bool,
     pub adopt: Option<bool>,
     pub sources: BTreeSet<SourceLocation>,
@@ -351,7 +351,7 @@ impl Graph {
                     target: info.target,
                     destination: info.destination,
                     lookup: resource.lookup,
-                    retain: resource.retain,
+                    on_removal: resource.on_removal,
                     protect: resource.protect,
                     adopt: resource.adopt,
                     sources: sources.get(&resource.id).cloned().unwrap_or_default(),

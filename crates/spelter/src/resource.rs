@@ -40,6 +40,11 @@ pub enum RemovalPolicy {
 pub struct Declaration {
     pub(crate) id: String,
     pub(crate) removal: Option<RemovalPolicy>,
+    /// The program said [`Destroy`](RemovalPolicy::Destroy) on this
+    /// resource itself, or on the resource it goes with: it may be deleted
+    /// with whatever it holds. A scope's policy or a type's default is not
+    /// that word, and a declaration keeps this once those are applied.
+    pub(crate) destroys: bool,
     pub(crate) adopt: Option<bool>,
     pub(crate) former: Vec<String>,
     pub(crate) lookup: bool,

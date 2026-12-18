@@ -70,7 +70,7 @@ impl Policy {
             || !change.removals.is_empty()
             || change.renamed_from.is_some()
             || change.protect.is_some()
-            || change.retain.is_some()
+            || change.on_removal.is_some()
             || !matches!(
                 change.action,
                 Action::Create | Action::Update | Action::Noop

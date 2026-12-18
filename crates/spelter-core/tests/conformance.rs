@@ -1,7 +1,7 @@
 //! Run by scripts/check proof. Feed the native model the actual Rust
 //! requests. Compare the entire projected result, including illegal steps.
 use serde_json::{Value, json};
-use spelter_core::{Attempt, Inputs, Recorded, Row, Transition, Tree, step};
+use spelter_core::{Attempt, Inputs, OnRemoval, Recorded, Row, Transition, Tree, step};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -70,13 +70,13 @@ fn changes() -> Vec<Transition> {
             upstream: upstream.clone(),
             protect,
         });
-        for retain in [false, true] {
+        for on_removal in [OnRemoval::Delete, OnRemoval::Retain, OnRemoval::Destroy] {
             ts.push(Create {
                 default_provider: true,
                 id: "R".into(),
                 kind: "K".into(),
                 origin: None,
-                retain,
+                on_removal,
                 protect,
                 generation: attempts("a"),
             });
@@ -87,31 +87,31 @@ fn changes() -> Vec<Transition> {
                 encrypted_attrs: Some(vec![1]),
                 attrs: Value::Null,
                 upstream: upstream.clone(),
-                retain,
+                on_removal,
                 protect,
             });
             ts.push(Record {
                 recorded: Recorded::default(),
                 inputs: Inputs::default(),
                 upstream: upstream.clone(),
-                retain,
+                on_removal,
                 protect,
             });
             for key in ["a", "b", "c"] {
                 ts.push(Resume {
                     generation: attempts(key),
-                    retain,
+                    on_removal,
                     protect,
                 });
                 ts.push(Recreate {
                     generation: attempts(key),
-                    retain,
+                    on_removal,
                     protect,
                 });
                 ts.push(Replace {
                     generation: attempts(key),
                     delete_first: protect,
-                    retain,
+                    on_removal,
                 });
             }
             let a = attempts("a");
@@ -134,7 +134,7 @@ fn changes() -> Vec<Transition> {
             ] {
                 ts.push(Recreate {
                     generation,
-                    retain,
+                    on_removal,
                     protect,
                 });
             }
@@ -162,7 +162,12 @@ fn enumerate() -> usize {
         json!({"pending":"replace"}),
         json!({"pending":"delete"}),
     ] {
-        for bits in 0..4 {
+        // Retain, protect, and the program's own word to destroy, which
+        // the model sees as not retaining.
+        for bits in 0..8 {
+            if bits & 1 != 0 && bits & 4 != 0 {
+                continue;
+            }
             for len in 0..=2 {
                 for flags in 0..(1 << len) {
                     let retired = (0..len)
@@ -175,7 +180,7 @@ fn enumerate() -> usize {
                         .collect::<Vec<_>>();
                     let row: Row = serde_json::from_value(json!({
                         "id":"R","type":"K","approval":"old","status":status,
-                        "retain":bits & 1 != 0,"protect":bits & 2 != 0,
+                        "retain":bits & 1 != 0,"protect":bits & 2 != 0,"destroy":bits & 4 != 0,
                         "current":{"instance":"a","version":1,"inputs":{"props":{}},
                           "attrs":{"id":1},"upstream":["B"],"access":true,"encrypted_attrs":[5]},
                         "retired":retired

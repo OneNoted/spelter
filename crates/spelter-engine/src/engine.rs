@@ -953,7 +953,7 @@ impl<'e> Engine<'e> {
                         // Resuming is held to the rule a fresh replacement
                         // meets below. Retention may have been turned on
                         // since the crash, and the old object is still there.
-                        if row.retain() || resource.retain {
+                        if row.retain() || resource.on_removal.retains() {
                             return Err(overwrites_what_it_replaces());
                         }
                         retiring = Some(Observe {
@@ -969,7 +969,7 @@ impl<'e> Engine<'e> {
                 }
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
-                    if !delete_first || row.retain() || resource.retain {
+                    if !delete_first || row.retain() || resource.on_removal.retains() {
                         return Err(overwrites_what_it_replaces());
                     }
                     retiring = Some(Observe {

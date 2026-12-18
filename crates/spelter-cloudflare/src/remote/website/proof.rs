@@ -155,7 +155,7 @@ impl UpdateSite {
                     "id": c.id, "kind": c.kind, "target": c.target, "action": c.action,
                     "conditional": c.conditional, "renamed": c.renamed_from.is_some(),
                     "leftovers": c.leftovers, "removals": c.removals.len(),
-                    "lifecycle": c.protect.is_some() || c.retain.is_some(),
+                    "lifecycle": c.protect.is_some() || c.on_removal.is_some(),
                     "grants": c.grants.len(), "properties": properties,
                 })
             })

@@ -881,7 +881,7 @@ async fn conflicting_retention_is_rejected_in_either_order() {
         });
         let error = app.deploy(&options()).await.unwrap_err().to_string();
         assert!(
-            error.contains("Data") && error.contains("retain"),
+            error.contains("Data") && error.contains("different removal policies"),
             "{error}"
         );
         assert!(cloud.names().is_empty());

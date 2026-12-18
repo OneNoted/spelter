@@ -28,8 +28,8 @@ mod tree;
 pub use build::{cargo_environment, cargo_output_directory, tool_environment};
 pub use data::{Data, Hidden, SECRET_MARKER};
 pub use document::{
-    ACTION, Document, FORMAT, Given, Inputs, ProviderConfig, Resource, check_binding_paths,
-    invalid_id,
+    ACTION, Document, FORMAT, Given, Inputs, OnRemoval, ProviderConfig, Resource,
+    check_binding_paths, invalid_id,
 };
 pub use error::{Error, ErrorKind, Result, ResultExt};
 pub use expr::{Call, Expr, External, Hole, Ref, SecretRef, SecretUse, Source};

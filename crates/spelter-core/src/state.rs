@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::document::Inputs;
+use crate::document::{Inputs, OnRemoval};
 use crate::error::{Error, Result, ResultExt};
 use crate::provider::BoxFuture;
 use crate::seal::{Seal, Sealed};
@@ -256,9 +256,10 @@ pub struct Row {
     origin: Option<String>,
     /// Where it is in its lifecycle.
     status: Status,
-    /// Keep the cloud object when the resource leaves the stack.
-    #[serde(default)]
-    retain: bool,
+    /// What becomes of its object when it leaves the stack, as the last
+    /// deploy recorded it. Written as `retain` and `destroy`.
+    #[serde(flatten, with = "removal")]
+    on_removal: OnRemoval,
     /// A protected resource cannot be replaced or removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     protect: bool,
@@ -291,8 +292,13 @@ impl Row {
     pub fn status(&self) -> Status {
         self.status
     }
+    /// Whether its object is kept in the cloud when it leaves the stack.
     pub fn retain(&self) -> bool {
-        self.retain
+        self.on_removal.retains()
+    }
+    /// What becomes of its object when it leaves the stack.
+    pub fn on_removal(&self) -> OnRemoval {
+        self.on_removal
     }
     pub fn protect(&self) -> bool {
         self.protect
@@ -302,6 +308,49 @@ impl Row {
     }
     pub fn retired(&self) -> &[Retired] {
         &self.retired
+    }
+}
+
+/// A row's [`OnRemoval`] in its written form: `retain`, always written,
+/// as rows have had it from the start, and `destroy` when the program said
+/// so on the resource.
+mod removal {
+    use super::OnRemoval;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Flags {
+        #[serde(default)]
+        retain: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        destroy: bool,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        on_removal: &OnRemoval,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Flags {
+            retain: *on_removal == OnRemoval::Retain,
+            destroy: *on_removal == OnRemoval::Destroy,
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OnRemoval, D::Error> {
+        match Flags::deserialize(deserializer)? {
+            Flags {
+                retain: true,
+                destroy: true,
+            } => Err(serde::de::Error::custom(
+                "a row cannot both retain and destroy its object",
+            )),
+            Flags { retain: true, .. } => Ok(OnRemoval::Retain),
+            Flags { destroy: true, .. } => Ok(OnRemoval::Destroy),
+            _ => Ok(OnRemoval::Delete),
+        }
     }
 }
 
@@ -350,12 +399,12 @@ impl Row {
         &self,
         status: Status,
         generation: Attempt,
-        retain: bool,
+        on_removal: OnRemoval,
         delete_first: bool,
     ) -> Row {
         let mut next = self.clone();
         next.status = status;
-        next.retain = retain;
+        next.on_removal = on_removal;
         next.retired
             .retain(|old| old.instance != generation.instance);
         let previous = std::mem::replace(&mut next.current, generation.start());
@@ -407,8 +456,8 @@ pub enum Transition {
         kind: String,
         /// The package that provides the type.
         origin: Option<String>,
-        /// Keep the cloud object when the resource leaves the stack.
-        retain: bool,
+        /// What becomes of its object when it leaves the stack.
+        on_removal: OnRemoval,
         /// Whether the resource is protected against deletion and replacement.
         protect: bool,
         /// The generation being created.
@@ -418,8 +467,8 @@ pub enum Transition {
     Resume {
         /// The attempt to make current, including its physical identity.
         generation: Attempt,
-        /// Keep the cloud object when the resource leaves the stack.
-        retain: bool,
+        /// What becomes of its object when it leaves the stack.
+        on_removal: OnRemoval,
         /// Protection requested by the retry.
         protect: bool,
     },
@@ -428,8 +477,8 @@ pub enum Transition {
     Recreate {
         /// The attempt at the same physical address.
         generation: Attempt,
-        /// Keep the cloud object when the resource leaves the stack.
-        retain: bool,
+        /// What becomes of its object when it leaves the stack.
+        on_removal: OnRemoval,
         /// Protection requested for the recreated object.
         protect: bool,
     },
@@ -446,8 +495,8 @@ pub enum Transition {
         generation: Attempt,
         /// Delete the retired generation before creating this one.
         delete_first: bool,
-        /// Keep the cloud object when the resource leaves the stack.
-        retain: bool,
+        /// What becomes of its object when it leaves the stack.
+        on_removal: OnRemoval,
     },
     /// The step in progress finished.
     Confirm {
@@ -461,8 +510,8 @@ pub enum Transition {
         attrs: Value,
         /// What the inputs depend on.
         upstream: Vec<String>,
-        /// Keep the cloud object when the resource leaves the stack.
-        retain: bool,
+        /// What becomes of its object when it leaves the stack.
+        on_removal: OnRemoval,
         /// Whether the resource is protected against deletion and replacement.
         protect: bool,
     },
@@ -473,8 +522,8 @@ pub enum Transition {
         inputs: Inputs<Seal>,
         /// What they depend on.
         upstream: Vec<String>,
-        /// Keep the cloud object when the resource leaves the stack.
-        retain: bool,
+        /// What becomes of its object when it leaves the stack.
+        on_removal: OnRemoval,
         /// Whether the resource is protected against deletion and replacement.
         protect: bool,
     },
@@ -629,7 +678,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
                 id,
                 kind,
                 origin,
-                retain,
+                on_removal,
                 protect,
                 generation,
             },
@@ -638,7 +687,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             kind,
             origin,
             status: Pending(Step::Create),
-            retain,
+            on_removal,
             protect,
             current: generation.start(),
             links: Vec::new(),
@@ -650,7 +699,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             Some(row),
             Transition::Resume {
                 generation,
-                retain,
+                on_removal,
                 protect,
             },
         ) if (!row.protect || row.current.instance == generation.instance)
@@ -663,7 +712,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
                 Pending(Step::Replace) => Pending(Step::Replace),
                 _ => Pending(Step::Create),
             };
-            let mut next = row.start_attempt(status, generation, retain, false);
+            let mut next = row.start_attempt(status, generation, on_removal, false);
             next.protect |= protect;
             next
         }
@@ -671,7 +720,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             Some(row),
             Transition::Recreate {
                 generation,
-                retain,
+                on_removal,
                 protect,
             },
         ) if matches!(row.status, Live | Pending(Step::Update))
@@ -680,7 +729,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             && generation.naming_id == row.current.naming_id
             && generation.attrs.is_none() =>
         {
-            let mut next = row.start_attempt(Pending(Step::Create), generation, retain, false);
+            let mut next = row.start_attempt(Pending(Step::Create), generation, on_removal, false);
             next.protect |= protect;
             next
         }
@@ -704,10 +753,10 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             Transition::Replace {
                 generation,
                 delete_first,
-                retain,
+                on_removal,
             },
         ) if !row.protect && matches!(row.status, Live | Pending(Step::Update)) => {
-            row.start_attempt(Pending(Step::Replace), generation, retain, delete_first)
+            row.start_attempt(Pending(Step::Replace), generation, on_removal, delete_first)
         }
         (
             Some(row),
@@ -718,7 +767,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
                 encrypted_attrs,
                 attrs,
                 upstream,
-                retain,
+                on_removal,
                 protect,
             },
         ) if matches!(
@@ -730,7 +779,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
                 status: Live,
                 links: recorded.links,
                 default_provider: recorded.default_provider,
-                retain,
+                on_removal,
                 protect,
                 current: Generation {
                     instance: row.current.instance.clone(),
@@ -754,13 +803,13 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
                 recorded,
                 inputs,
                 upstream,
-                retain,
+                on_removal,
                 protect,
             },
         ) if row.status == Live => Row {
             links: recorded.links,
             default_provider: recorded.default_provider,
-            retain,
+            on_removal,
             protect,
             current: Generation {
                 destination: recorded.destination,
@@ -1742,7 +1791,7 @@ mod tests {
                 id: "Main".to_string(),
                 kind: "Test.Thing".to_string(),
                 origin: None,
-                retain: false,
+                on_removal: OnRemoval::Delete,
                 protect: false,
                 generation: generation("one"),
             },
@@ -1759,7 +1808,7 @@ mod tests {
             inputs: Inputs::default(),
             attrs: json!({ "name": "main" }),
             upstream: vec!["Base".to_string()],
-            retain: false,
+            on_removal: OnRemoval::Delete,
             protect: false,
         }
     }
@@ -1803,7 +1852,7 @@ mod tests {
             Transition::Replace {
                 generation: generation("two"),
                 delete_first: false,
-                retain: false,
+                on_removal: OnRemoval::Delete,
             },
         )
         .unwrap()
@@ -1843,7 +1892,7 @@ mod tests {
         let replace = Transition::Replace {
             generation: generation("two"),
             delete_first: false,
-            retain: false,
+            on_removal: OnRemoval::Delete,
         };
         assert!(step(Some(&pending), replace).is_err());
         // A row cannot be created twice, and a missing row cannot move.
@@ -1852,7 +1901,7 @@ mod tests {
             id: "Main".to_string(),
             kind: "Test.Thing".to_string(),
             origin: None,
-            retain: false,
+            on_removal: OnRemoval::Delete,
             protect: false,
             generation: generation("three"),
         };
@@ -1891,9 +1940,32 @@ mod tests {
                 },
             })
         );
-        assert_eq!(serde_json::from_value::<Row>(written).unwrap(), row);
+        assert_eq!(serde_json::from_value::<Row>(written.clone()).unwrap(), row);
         let pending = serde_json::to_value(created()).unwrap();
         assert_eq!(pending["status"], json!({ "pending": "create" }));
+
+        // The program's own word to destroy it is written beside `retain`,
+        // and a row written before it existed reads as it was.
+        let mut destroying = confirm();
+        if let Transition::Confirm { on_removal, .. } = &mut destroying {
+            *on_removal = OnRemoval::Destroy;
+        }
+        let row = step(Some(&created()), destroying).unwrap().unwrap();
+        let written = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            (&written["retain"], &written["destroy"]),
+            (&json!(false), &json!(true))
+        );
+        assert_eq!(serde_json::from_value::<Row>(written).unwrap(), row);
+        assert!(!row.retain());
+        let mut old = serde_json::to_value(created()).unwrap();
+        old["retain"] = json!(true);
+        let old: Row = serde_json::from_value(old).unwrap();
+        assert_eq!(old.on_removal(), OnRemoval::Retain);
+        assert!(old.retain());
+        let mut both = serde_json::to_value(&row).unwrap();
+        both["retain"] = json!(true);
+        assert!(serde_json::from_value::<Row>(both).is_err());
     }
 
     /// These stores answer at once, so one poll is enough.

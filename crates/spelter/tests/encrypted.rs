@@ -163,7 +163,7 @@ async fn a_copied_state_restores_generated_secrets_and_authenticates_the_record(
                 access: current.access().cloned(),
                 encrypted_attrs,
                 attrs: current.attrs().unwrap().clone(),
-                retain: row.retain(),
+                on_removal: row.on_removal(),
                 protect: row.protect(),
             },
         )

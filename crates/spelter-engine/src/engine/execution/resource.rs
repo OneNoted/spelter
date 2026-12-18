@@ -112,7 +112,7 @@ impl Engine<'_> {
                             recorded: rows.recorded(resource),
                             inputs: sealed,
                             upstream,
-                            retain: true,
+                            on_removal: spelter_core::OnRemoval::Retain,
                             protect: false,
                         },
                     )
@@ -166,7 +166,7 @@ impl Engine<'_> {
                     encrypted_attrs: None,
                     attrs: serde_json::json!({"result":result}),
                     upstream,
-                    retain: true,
+                    on_removal: spelter_core::OnRemoval::Retain,
                     protect: false,
                 },
             )
@@ -206,7 +206,7 @@ impl Engine<'_> {
                 inputs: sealed.clone(),
                 attrs: attrs.redacted(),
                 upstream: upstream.clone(),
-                retain: resource.retain,
+                on_removal: resource.on_removal,
                 protect: resource.protect,
             })
         };
@@ -302,7 +302,7 @@ impl Engine<'_> {
                     removals: rows.claims.borrow().removals(
                         row,
                         Some(&instance),
-                        resource.retain,
+                        resource.on_removal.retains(),
                         settled.delete_first,
                     ),
                     ..planned.clone()
@@ -510,7 +510,7 @@ impl Engine<'_> {
                     .restore(identity(row.current().instance()), row.current())?;
                 let recorded = row.current().inputs() == &sealed
                     && row.current().upstream() == upstream
-                    && row.retain() == resource.retain
+                    && row.on_removal() == resource.on_removal
                     && row.protect() == resource.protect
                     && row.current().destination() == planned.destination.as_deref()
                     && row.links() == rows.links[&resource.id];
@@ -521,7 +521,7 @@ impl Engine<'_> {
                             recorded: rows.recorded(resource),
                             inputs: sealed,
                             upstream,
-                            retain: resource.retain,
+                            on_removal: resource.on_removal,
                             protect: resource.protect,
                         },
                     )

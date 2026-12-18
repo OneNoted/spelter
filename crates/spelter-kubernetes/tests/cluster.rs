@@ -363,7 +363,7 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
     let plan = app.plan(&opts).await?;
     let delivery = plan.change("kubernetes-fixture-image").unwrap();
     assert_eq!(delivery.action, Action::Create);
-    assert_eq!(delivery.retain, Some(true));
+    assert_eq!(delivery.on_removal, Some(spelter::OnRemoval::Retain));
     app.deploy(&opts).await?;
     assert!(
         kubectl(&[
@@ -2039,7 +2039,11 @@ async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
     let opted = app("data", Some(RemovalPolicy::Destroy));
     let plan = opted.plan(&options).await?;
     let shown = plan.render(false);
-    assert_eq!(plan.change("data").unwrap().retain, Some(false), "{shown}");
+    assert_eq!(
+        plan.change("data").unwrap().on_removal,
+        Some(spelter::OnRemoval::Destroy),
+        "{shown}"
+    );
     let line = shown.find("deleted on removal").expect(&shown);
     assert!(
         shown[line..].contains("deletes the data in its volume"),

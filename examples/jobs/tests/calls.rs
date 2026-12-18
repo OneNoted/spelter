@@ -204,7 +204,7 @@ async fn a_consumers_mapping_follows_the_consumer() {
     let doc = app.document(&Options::stage("test")).await.unwrap();
     let mapping = doc.resource("DrainSubscription").unwrap();
     assert_eq!(mapping.provider.name.as_deref(), Some("west"));
-    assert!(mapping.retain);
+    assert!(mapping.on_removal.retains());
     assert_eq!(mapping.former, ["SinkSubscription"]);
     // The queue is not the consumer's companion: it keeps the default.
     assert_eq!(doc.resource("Jobs").unwrap().provider.name, None);

@@ -1146,7 +1146,11 @@ mod tests {
                     recorded: row.recorded(),
                     inputs: row.current().inputs().clone(),
                     upstream: row.current().upstream().to_vec(),
-                    retain: row.id() == "Site",
+                    on_removal: if row.id() == "Site" {
+                        spelter_core::OnRemoval::Retain
+                    } else {
+                        spelter_core::OnRemoval::Delete
+                    },
                     protect: row.id() == "Apex",
                 },
             )

@@ -184,7 +184,7 @@ impl Engine<'_> {
             grants: diff.grants,
             access: None,
             protect: None,
-            retain: None,
+            on_removal: None,
             leftovers,
             removals: Vec::new(),
             lines: notes(action, diff.notes),
@@ -267,7 +267,7 @@ impl Engine<'_> {
                 if row.protect() || resource.protect {
                     return Err(protected("replace"));
                 }
-                if !resource.retain {
+                if !resource.on_removal.retains() {
                     self.provider_of(row, row.current().provider())?;
                 }
                 fresh(Action::Replace)
@@ -604,7 +604,7 @@ impl Engine<'_> {
                 grants: Vec::new(),
                 access: None,
                 protect: None,
-                retain: None,
+                on_removal: None,
                 leftovers: 0,
                 removals: Vec::new(),
                 lines: Vec::new(),
@@ -628,15 +628,16 @@ impl Engine<'_> {
             {
                 change.protect = (resource.protect != prior.is_some_and(|r| r.protect()))
                     .then_some(resource.protect);
-                change.retain = (resource.retain != prior.is_some_and(|r| r.retain()))
-                    .then_some(resource.retain);
+                change.on_removal = (resource.on_removal
+                    != prior.map_or(spelter_core::OnRemoval::Delete, |r| r.on_removal()))
+                .then_some(resource.on_removal);
             }
             if let Some(row) = prior {
                 let successor = decided.get(index).map(|d| d.instance.as_str());
                 let retain = document
                     .resources
                     .get(index)
-                    .map_or(row.retain(), |r| r.retain);
+                    .map_or(row.retain(), |r| r.on_removal.retains());
                 let first = decided.get(index).is_some_and(|d| d.delete_first);
                 change.removals = claims.removals(row, successor, retain, first);
                 change.leftovers = row

@@ -89,7 +89,7 @@ async fn a_type_that_holds_data_is_kept_unless_the_resource_says_otherwise() {
     let document = app.document(&Options::stage("test")).await.unwrap();
     let policy = |id: &str| {
         let resource = document.resource(id).unwrap();
-        (resource.retain, resource.protect)
+        (resource.on_removal.retains(), resource.protect)
     };
     assert_eq!(policy("Kept"), (true, false));
     // A scope that destroys does not destroy what the type keeps.

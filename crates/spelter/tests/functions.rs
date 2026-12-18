@@ -866,7 +866,11 @@ async fn scoped_policies_cover_what_the_scope_adds_and_allow_explicit_overrides(
     let doc = app.document(&options()).await.unwrap();
     let policy = |id| {
         let resource = doc.resource(id).unwrap();
-        (resource.protect, resource.retain, resource.adopt)
+        (
+            resource.protect,
+            resource.on_removal.retains(),
+            resource.adopt,
+        )
     };
     assert_eq!(policy("local/Inventory"), (true, false, Some(false)));
     assert_eq!(policy("local/Api"), (false, true, Some(false)));
@@ -889,7 +893,10 @@ async fn a_type_no_scope_adds_lives_at_the_root_with_the_roots_policies() {
     let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, ["Inventory", "local/Api"]);
     let inventory = doc.resource("Inventory").unwrap();
-    assert_eq!((inventory.protect, inventory.retain), (false, false));
+    assert_eq!(
+        (inventory.protect, inventory.on_removal.retains()),
+        (false, false)
+    );
     assert_eq!(
         doc.resource("local/Api").unwrap().inputs.given["inventory"].on,
         ["Inventory"]
@@ -1309,7 +1316,7 @@ async fn a_resource_declares_its_companions_in_the_scope_it_is_added_to() {
     assert_eq!(ids, ["team/Inventory", "team/Clock", "team/ClockTimer"]);
     let timer = doc.resource("team/ClockTimer").unwrap();
     assert!(
-        timer.retain,
+        timer.on_removal.retains(),
         "the companion has the policies its function took from the scope"
     );
     assert_eq!(
@@ -1412,13 +1419,16 @@ async fn a_companion_follows_the_resource_it_goes_with() {
     });
     let doc = app.document(&options()).await.unwrap();
     let timer = |id: &str| doc.resource(&format!("{id}Timer")).unwrap();
-    assert!(timer("Kept").retain);
+    assert!(timer("Kept").on_removal.retains());
     assert!(timer("Guarded").protect);
     assert_eq!(timer("Taken").adopt, Some(true));
     assert!(timer("Nearby").provider.local);
     assert!(!timer("dev/Remote").provider.local);
     let clock = timer("team/Clock");
-    assert_eq!((clock.retain, clock.adopt), (true, Some(false)));
+    assert_eq!(
+        (clock.on_removal.retains(), clock.adopt),
+        (true, Some(false))
+    );
     assert_eq!(clock.former, ["legacy/ClockTimer", "team/WatchTimer"]);
     for id in [
         "Kept",
@@ -1431,8 +1441,12 @@ async fn a_companion_follows_the_resource_it_goes_with() {
         let function = doc.resource(id).unwrap();
         let timer = timer(id);
         assert_eq!(
-            (function.retain, function.protect, function.adopt),
-            (timer.retain, timer.protect, timer.adopt),
+            (
+                function.on_removal.retains(),
+                function.protect,
+                function.adopt
+            ),
+            (timer.on_removal.retains(), timer.protect, timer.adopt),
             "{id}"
         );
         assert_eq!(function.provider, timer.provider, "{id}");

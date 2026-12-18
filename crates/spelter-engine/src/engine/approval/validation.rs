@@ -2,6 +2,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use spelter_core::OnRemoval;
 
 impl SavedPlan {
     /// Reject a changed, non-canonical or incomplete authorization at the file boundary.
@@ -79,9 +80,10 @@ impl SavedPlan {
             let protect = (!resource.lookup
                 && resource.protect != prior.is_some_and(|p| p.protect))
             .then_some(resource.protect);
-            let retain = (!resource.lookup && resource.retain != prior.is_some_and(|p| p.retain))
-                .then_some(resource.retain);
-            if change.protect != protect || change.retain != retain {
+            let on_removal = (!resource.lookup
+                && resource.on_removal != prior.map_or(OnRemoval::Delete, |p| p.on_removal))
+            .then_some(resource.on_removal);
+            if change.protect != protect || change.on_removal != on_removal {
                 return Err(Error::invalid(format!(
                     "inconsistent lifecycle policy for {}",
                     resource.id
@@ -146,10 +148,10 @@ impl SavedPlan {
                     .get(&change.id)
                     .ok_or_else(|| Error::invalid("removal without a previous row"))?;
                 if prior.protect
-                    || prior.retain != (change.action == Action::Forget)
+                    || prior.on_removal.retains() != (change.action == Action::Forget)
                     || change.renamed_from.is_some()
                     || change.protect.is_some()
-                    || change.retain.is_some()
+                    || change.on_removal.is_some()
                     || change.leftovers + 1 != change.removals.len()
                     || current.target != change.target
                     || current.destination != change.destination
@@ -162,7 +164,7 @@ impl SavedPlan {
             let retain = document
                 .resources
                 .get(i)
-                .map_or(change.action == Action::Forget, |r| r.retain);
+                .map_or(change.action == Action::Forget, |r| r.on_removal.retains());
             for removal in &change.removals {
                 if (removal.disposition == Disposition::Retain) != retain {
                     return Err(Error::invalid("inconsistent retention policy"));
@@ -217,7 +219,7 @@ impl Review {
                 && new.id == old.id
                 && new.renamed_from == old.renamed_from
                 && new.protect == old.protect
-                && new.retain == old.retain
+                && new.on_removal == old.on_removal
                 && new.removals == old.removals;
             if new != old && !repaired {
                 return Err(Error::conflict(format!(

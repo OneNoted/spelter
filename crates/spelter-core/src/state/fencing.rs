@@ -14,7 +14,7 @@ pub async fn check(
             id: "Owned".into(),
             kind: "Test.Thing".into(),
             origin: None,
-            retain: false,
+            on_removal: spelter_core::OnRemoval::Delete,
             protect: false,
             generation: Attempt {
                 version: 1,

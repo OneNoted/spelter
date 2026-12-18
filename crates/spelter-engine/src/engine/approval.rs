@@ -159,7 +159,7 @@ pub struct SavedPlan {
 struct Baseline {
     digest: String,
     protect: bool,
-    retain: bool,
+    on_removal: spelter_core::OnRemoval,
 }
 
 impl Baseline {
@@ -167,7 +167,7 @@ impl Baseline {
         Ok(Self {
             digest: fingerprint(row)?,
             protect: row.protect(),
-            retain: row.retain(),
+            on_removal: row.on_removal(),
         })
     }
 }

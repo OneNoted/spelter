@@ -336,9 +336,10 @@ pub struct Change {
     /// New deletion protection, only when changing the stored policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protect: Option<bool>,
-    /// New retention policy, only when changing the stored policy.
+    /// What becomes of its object when it leaves the stack, only when
+    /// this deploy changes what state records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retain: Option<bool>,
+    pub on_removal: Option<spelter_core::OnRemoval>,
     /// Number of already displaced generations awaiting cleanup.
     pub leftovers: usize,
     /// Displaced generations first, followed by the current one if removed.
@@ -353,7 +354,7 @@ pub struct Change {
 
 impl Change {
     fn changes_management(&self) -> bool {
-        self.protect.is_some() || self.retain.is_some() || self.renamed_from.is_some()
+        self.protect.is_some() || self.on_removal.is_some() || self.renamed_from.is_some()
     }
 
     /// The change as the lines a plan shows for it, with ANSI colors if
@@ -399,9 +400,14 @@ impl Change {
             let verb = if protect { "enable" } else { "disable" };
             text.push_str(&format!("    {verb} deletion protection\n"));
         }
-        if let Some(retain) = self.retain {
-            let verb = if retain { RETAINED } else { "deleted" };
-            text.push_str(&format!("    {verb} on removal\n"));
+        if let Some(on_removal) = self.on_removal {
+            text.push_str(match on_removal {
+                spelter_core::OnRemoval::Retain => "    retained on removal\n",
+                spelter_core::OnRemoval::Delete => "    deleted on removal\n",
+                spelter_core::OnRemoval::Destroy => {
+                    "    deleted on removal, with whatever it holds\n"
+                }
+            });
         }
         if (self.action != Action::Noop || self.changes_management())
             && let Some(target) = &self.target

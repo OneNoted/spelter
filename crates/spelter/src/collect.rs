@@ -455,7 +455,11 @@ impl Declared {
             .iter()
             .map(|old| crate::resource::former_id(&id, old))
             .collect::<Vec<_>>();
-        let retain = declaration.removal == Some(RemovalPolicy::Retain);
+        let on_removal = match declaration.removal {
+            Some(RemovalPolicy::Retain) => spelter_core::OnRemoval::Retain,
+            _ if declaration.destroys => spelter_core::OnRemoval::Destroy,
+            _ => spelter_core::OnRemoval::Delete,
+        };
         let protect = declaration.removal == Some(RemovalPolicy::Protect);
         if let Some(&existing) = self.index.get(&id) {
             let existing = &self.resources[existing];
@@ -472,8 +476,8 @@ impl Declared {
                 format!("{id:?} cannot be both managed and read-only")
             } else if existing.former != former {
                 format!("{kind} {id:?} has conflicting rename histories")
-            } else if existing.retain != retain {
-                format!("{kind} {id:?} is declared twice with different retain policies")
+            } else if existing.on_removal != on_removal {
+                format!("{kind} {id:?} is declared twice with different removal policies")
             } else if existing.protect != protect {
                 format!("{kind} {id:?} is declared twice with different protect policies")
             } else if existing.adopt != declaration.adopt {
@@ -491,7 +495,7 @@ impl Declared {
         self.resources.push(spelter_core::Resource {
             id,
             kind: kind.to_string(),
-            retain,
+            on_removal,
             protect,
             adopt: declaration.adopt,
             lookup: declaration.lookup,

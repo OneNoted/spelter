@@ -79,6 +79,33 @@ impl ProviderConfig {
     }
 }
 
+/// What becomes of a resource's object when the resource leaves the
+/// stack, or its stage is destroyed.
+///
+/// A program that says nothing gets [`Delete`](Self::Delete). Only the
+/// program's own word on the resource is [`Destroy`](Self::Destroy): a
+/// policy it inherits from a scope, or the default of its type, is not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnRemoval {
+    /// Delete the object. What the service would delete along with it
+    /// and the stack does not declare stops the deletion.
+    #[default]
+    Delete,
+    /// Forget the object and leave it in the cloud.
+    Retain,
+    /// Delete the object together with whatever it holds, including what
+    /// the stack never declared. The program said so on the resource.
+    Destroy,
+}
+
+impl OnRemoval {
+    /// Whether the object is left in the cloud.
+    pub fn retains(self) -> bool {
+        self == OnRemoval::Retain
+    }
+}
+
 /// One declared resource.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resource {
@@ -86,8 +113,9 @@ pub struct Resource {
     pub id: String,
     /// Its type, for example `AWS.S3.Bucket`. Written as `type`.
     pub kind: String,
-    /// Keep the cloud object when the resource leaves the stack.
-    pub retain: bool,
+    /// What becomes of its object when it leaves the stack. Written as
+    /// `retain: true` or `destroy: true`, and left out for the default.
+    pub on_removal: OnRemoval,
     /// Refuse replacement or deletion until a deploy lifts protection.
     pub protect: bool,
     /// Whether to take over an unowned object. None inherits the deploy flag.
@@ -478,7 +506,7 @@ impl Document {
                 problems.push(format!("{}: {error}", resource.id));
             }
             if resource.kind == ACTION
-                && (!resource.retain
+                && (resource.on_removal != OnRemoval::Retain
                     || resource.provider.name.is_some()
                     || resource.protect
                     || resource.lookup
@@ -494,7 +522,7 @@ impl Document {
             if resource.lookup
                 && (resource.adopt.is_some()
                     || resource.protect
-                    || resource.retain
+                    || resource.on_removal != OnRemoval::Delete
                     || !resource.former.is_empty()
                     || !resource.inputs.given.is_empty())
             {
@@ -511,11 +539,16 @@ impl Document {
                     ));
                 }
             }
-            if resource.protect && resource.retain {
-                problems.push(format!(
+            match (resource.protect, resource.on_removal) {
+                (true, OnRemoval::Retain) => problems.push(format!(
                     "{:?} cannot select both retain and protect",
                     resource.id
-                ));
+                )),
+                (true, OnRemoval::Destroy) => problems.push(format!(
+                    "{:?} cannot select both destroy and protect",
+                    resource.id
+                )),
+                _ => {}
             }
             if resource.kind.is_empty() {
                 problems.push(format!("{:?} has no type", resource.id));
@@ -647,8 +680,14 @@ impl Document {
                 object.insert("id".to_string(), json!(resource.id));
                 object.insert("type".to_string(), json!(resource.kind));
                 resource.inputs.write_into(&mut object);
-                if resource.retain {
-                    object.insert("retain".to_string(), json!(true));
+                match resource.on_removal {
+                    OnRemoval::Delete => {}
+                    OnRemoval::Retain => {
+                        object.insert("retain".to_string(), json!(true));
+                    }
+                    OnRemoval::Destroy => {
+                        object.insert("destroy".to_string(), json!(true));
+                    }
                 }
                 if resource.protect {
                     object.insert("protect".to_string(), json!(true));
@@ -731,10 +770,23 @@ impl Document {
                             "{at}: `{name}` must be true or false"
                         ))),
                     };
+                    let on_removal = match (
+                        flag("retain")?.unwrap_or_default(),
+                        flag("destroy")?.unwrap_or_default(),
+                    ) {
+                        (true, true) => {
+                            return Err(Error::invalid(format!(
+                                "{at}: `retain` and `destroy` cannot both be true"
+                            )));
+                        }
+                        (true, false) => OnRemoval::Retain,
+                        (false, true) => OnRemoval::Destroy,
+                        (false, false) => OnRemoval::Delete,
+                    };
                     resources.push(Resource {
                         id: id.to_string(),
                         kind: kind.to_string(),
-                        retain: flag("retain")?.unwrap_or_default(),
+                        on_removal,
                         protect: flag("protect")?.unwrap_or_default(),
                         adopt: flag("adopt")?,
                         lookup: flag("lookup")?.unwrap_or_default(),
@@ -800,6 +852,7 @@ mod tests {
             "resources": [
                 { "id": "Notes", "type": "AWS.S3.Bucket", "props": { "force_destroy": true }, "retain": true },
                 { "id": "Api", "type": "AWS.Lambda.Function", "props": { "url": true },
+                  "destroy": true,
                   "given": {
                     "read": {
                         "capability": "AWS.S3.GetObject", "may": "read", "on": ["Notes"],
@@ -823,6 +876,11 @@ mod tests {
         let document = Document::read(&notes()).unwrap();
         assert_eq!(document.write(), notes());
         let api = document.resource("Api").unwrap();
+        assert_eq!(api.on_removal, OnRemoval::Destroy);
+        assert_eq!(
+            document.resource("Notes").unwrap().on_removal,
+            OnRemoval::Retain
+        );
         assert_eq!(api.upstream().into_iter().collect::<Vec<_>>(), ["Notes"]);
         assert_eq!(api.inputs.given["read"].may.as_deref(), Some("read"));
         assert_eq!(Inputs::from_tree(api.inputs.to_tree()).unwrap(), api.inputs);
@@ -847,6 +905,14 @@ mod tests {
         assert_eq!(
             refused(|json| json["resources"][0]["protect"] = json!(true)),
             "\"Notes\" cannot select both retain and protect"
+        );
+        assert_eq!(
+            refused(|json| json["resources"][1]["protect"] = json!(true)),
+            "\"Api\" cannot select both destroy and protect"
+        );
+        assert_eq!(
+            refused(|json| json["resources"][0]["destroy"] = json!(true)),
+            "resource \"Notes\": `retain` and `destroy` cannot both be true"
         );
         assert_eq!(
             refused(|json| json["spelter"] = json!(2)),

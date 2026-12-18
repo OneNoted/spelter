@@ -110,7 +110,7 @@ pub use value::{__Interpolate, Computation, Input, Output, Outputs, Secret, Valu
 pub use spelter_core::{
     Contained, Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden,
     Holder, Identity, Inside, Inspection, LocalState, LogLine, LogQuery, LogStream, MemoryState,
-    NameOptions, Observation, ProviderConfig, Result, ResultExt, Row, SecretUse,
+    NameOptions, Observation, OnRemoval, ProviderConfig, Result, ResultExt, Row, SecretUse,
     Source as ImportSource, StateArchive, StateStore, StateWriter, Status, Step, Upgrade, bail,
     physical_name,
 };

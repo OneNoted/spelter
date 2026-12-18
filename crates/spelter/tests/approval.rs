@@ -207,7 +207,7 @@ async fn stale_targets_backends_state_and_late_conflicts_stop_before_writes() {
             recorded: row.recorded(),
             inputs: row.current().inputs().clone(),
             upstream: row.current().upstream().to_vec(),
-            retain: row.retain(),
+            on_removal: row.on_removal(),
             protect: true,
         },
     )
@@ -1123,11 +1123,14 @@ async fn management_changes_cannot_hide_behind_a_provider_noop() -> Result<()> {
     assert!(review.effects().is_empty());
     assert!(review.render(false).contains("disable deletion protection"));
     assert!(review.render(false).contains("deleted on removal"));
-    for (index, field) in ["protect", "retain"].into_iter().enumerate() {
+    for (index, (field, value)) in [("protect", json!(false)), ("on_removal", json!("delete"))]
+        .into_iter()
+        .enumerate()
+    {
         let mut file = to_value(&review)?;
         let data = &mut file["review"];
         let change = data["changes"][index].as_object_mut().unwrap();
-        assert_eq!(change.remove(field), Some(json!(false)));
+        assert_eq!(change.remove(field), Some(value));
         data.sort_all_objects();
         file["sha256"] = json!(spelter::Artifact::content_digest(
             spelter::serde_json::to_vec(data)?

@@ -343,10 +343,10 @@ async fn inspecting_a_rust_application_never_invokes_the_image_build() -> Result
     let opts = Options::stage("preview");
     let graph = app.graph(&opts).await?;
     assert_eq!(graph.nodes["unbuilt-image"].unpinned, ["image"]);
-    assert!(graph.nodes["unbuilt-image"].retain);
+    assert!(graph.nodes["unbuilt-image"].on_removal.retains());
     assert!(!graph.nodes["unbuilt-image"].protect);
     assert!(graph.nodes["guarded-image"].protect);
-    assert!(!graph.nodes["guarded-image"].retain);
+    assert!(!graph.nodes["guarded-image"].on_removal.retains());
     for id in ["api", "migration", "cleanup"] {
         let node = &graph.nodes[id];
         assert_eq!(node.unpinned, ["containers[0].image"]);
@@ -879,7 +879,7 @@ async fn what_cannot_be_recreated_is_retained_unless_the_program_says_otherwise(
             .iter()
             .find(|r| r.id == name || r.id.contains(&format!("-{name}-")))
             .unwrap_or_else(|| panic!("{name}"));
-        (resource.retain, resource.protect)
+        (resource.on_removal.retains(), resource.protect)
     };
     let kept = (true, false);
     assert_eq!(policy("Namespace"), kept);
@@ -896,7 +896,7 @@ async fn what_cannot_be_recreated_is_retained_unless_the_program_says_otherwise(
 
     let disposable = app(true).document(&Options::stage("dev")).await?;
     let namespace = disposable.resource("Namespace").unwrap();
-    assert!(!namespace.retain && !namespace.protect);
+    assert!(!namespace.on_removal.retains() && !namespace.protect);
     Ok(())
 }
 
@@ -921,7 +921,7 @@ async fn what_holds_data_follows_a_namespace_that_may_go() -> Result<()> {
     let document = app.document(&Options::stage("dev")).await?;
     for id in ["Namespace", "data"] {
         let resource = document.resource(id).unwrap();
-        assert!(!resource.retain && !resource.protect, "{id}");
+        assert!(!resource.on_removal.retains() && !resource.protect, "{id}");
     }
 
     // Saying so after something is in it would leave that retained.
@@ -1044,7 +1044,7 @@ async fn a_namespace_is_kept_only_when_something_kept_is_declared_in_it() -> Res
             .await?;
         let namespace = document.resource("Namespace").unwrap();
         assert_eq!(
-            (namespace.retain, namespace.protect),
+            (namespace.on_removal.retains(), namespace.protect),
             (kept, false),
             "{content:?}"
         );
@@ -1060,7 +1060,7 @@ async fn a_namespace_is_kept_only_when_something_kept_is_declared_in_it() -> Res
             .await?;
         let namespace = document.resource("Namespace").unwrap();
         assert_eq!(
-            (namespace.retain, namespace.protect),
+            (namespace.on_removal.retains(), namespace.protect),
             expected,
             "{policy:?}"
         );
@@ -1116,7 +1116,7 @@ async fn nothing_kept_is_declared_inside_a_namespace_that_goes() -> Result<()> {
                 };
                 accepted += 1;
                 let namespace = document.resource("Namespace").unwrap();
-                if namespace.retain || namespace.protect {
+                if namespace.on_removal.retains() || namespace.protect {
                     continue;
                 }
                 for resource in &document.resources {
@@ -1124,7 +1124,7 @@ async fn nothing_kept_is_declared_inside_a_namespace_that_goes() -> Result<()> {
                         props["manifest"]["metadata"]["namespace"] == "data-dev"
                     });
                     assert!(
-                        !inside || !(resource.retain || resource.protect),
+                        !inside || !(resource.on_removal.retains() || resource.protect),
                         "{} is kept in a namespace that goes: {choice:?} {scope:?} {content:?}",
                         resource.id
                     );

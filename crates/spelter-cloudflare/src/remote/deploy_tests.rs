@@ -803,7 +803,7 @@ mod consumers {
         .unwrap();
         let domain = plan.change("WebDomain").unwrap();
         assert_eq!(domain.renamed_from.as_deref(), Some("SiteDomain"));
-        assert_eq!(domain.retain, Some(true));
+        assert_eq!(domain.on_removal, Some(spelter_core::OnRemoval::Retain));
         prebuilt(
             app(&server, &state, |cx| {
                 cx.with_removal_policy(spelter::RemovalPolicy::Retain).add(
