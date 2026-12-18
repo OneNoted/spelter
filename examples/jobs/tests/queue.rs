@@ -1264,3 +1264,64 @@ async fn planning_counts_wiring_in_the_environment_limit() {
     .await
     .unwrap();
 }
+
+async fn point_back(client: &aws_sdk_lambda::Client, uuid: &str, alias: &str) {
+    settles(client, uuid, "Enabled").await;
+    client
+        .update_event_source_mapping()
+        .uuid(uuid)
+        .function_name(alias.strip_suffix(":live").unwrap())
+        .send()
+        .await
+        .unwrap();
+    settles(client, uuid, "Enabled").await;
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_subscription_names_the_move_when_only_batch_size_changes() {
+    with_local_bootstrap(async {
+        let config = spelter_aws::emulator::config().await.unwrap();
+        let client = aws_sdk_lambda::Client::new(&config);
+        let state = MemoryState::new();
+        let options = Options::stage("batchmove");
+        let app = |size: u32| {
+            Stack::new("jobs")
+                .state(state.clone())
+                .program(move |cx| async move {
+                    cx.add(
+                        lambda::Function::new("Consume")
+                            .handler(drain)
+                            .batch_size(size),
+                    );
+                    Ok(())
+                })
+        };
+        let deployed = app(5).deploy(&options).await.unwrap();
+        let uuid = deployed.resources["ConsumeSubscription"]["uuid"]
+            .as_str()
+            .unwrap();
+        let alias = deployed.resources["Consume"]["arn"].as_str().unwrap();
+        point_back(&client, uuid, alias).await;
+        let bare = alias.strip_suffix(":live").unwrap();
+        let plan = app(6).plan(&options).await.unwrap().to_string();
+        assert!(
+            plan.contains(&format!(
+                "the event source mapping {uuid} starts {bare}, so this deploy points it at {alias}"
+            )),
+            "{plan}"
+        );
+        app(6).deploy(&options).await.unwrap();
+        let mapping = client
+            .get_event_source_mapping()
+            .uuid(uuid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mapping.function_arn(), Some(alias));
+        assert_eq!(mapping.batch_size(), Some(6));
+        app(6).destroy(&options).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
