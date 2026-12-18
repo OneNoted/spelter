@@ -235,6 +235,9 @@ pub(crate) struct Declared {
     pub(crate) implicit: Vec<String>,
     /// Work at the settle step failed.
     pub(crate) settle_failed: bool,
+    /// A dev session's declarations, which go with the session whatever
+    /// they hold.
+    pub(crate) disposable: bool,
 }
 
 /// Everything a program declared, once it is done.
@@ -361,6 +364,14 @@ impl Kept {
 }
 
 impl Declared {
+    /// Nothing declared yet. A dev session's declarations are disposable.
+    pub(crate) fn new(disposable: bool) -> Self {
+        Declared {
+            disposable,
+            ..Declared::default()
+        }
+    }
+
     /// The prop `name` of the resource `id` as the program declared it,
     /// when it is plain data.
     pub(crate) fn prop(&self, id: &str, name: &str) -> Option<serde_json::Value> {
@@ -465,12 +476,23 @@ impl Declared {
             .iter()
             .map(|old| crate::resource::former_id(&id, old))
             .collect::<Vec<_>>();
-        let on_removal = match declaration.removal {
-            Some(RemovalPolicy::Retain) => spelter_core::OnRemoval::Retain,
-            _ if declaration.destroys => spelter_core::OnRemoval::Destroy,
-            _ => spelter_core::OnRemoval::Delete,
-        };
-        let protect = declaration.removal == Some(RemovalPolicy::Protect);
+        let (on_removal, protect) =
+            if self.disposable && !declaration.lookup && kind != spelter_core::ACTION {
+                // A dev session is disposable by definition: everything it
+                // declares goes with it, with whatever it holds, on every
+                // host. This is the one place that decides it.
+                (spelter_core::OnRemoval::Destroy, false)
+            } else {
+                let on_removal = match declaration.removal {
+                    Some(RemovalPolicy::Retain) => spelter_core::OnRemoval::Retain,
+                    _ if declaration.destroys => spelter_core::OnRemoval::Destroy,
+                    _ => spelter_core::OnRemoval::Delete,
+                };
+                (
+                    on_removal,
+                    declaration.removal == Some(RemovalPolicy::Protect),
+                )
+            };
         if let Some(&existing) = self.index.get(&id) {
             let existing = &self.resources[existing];
             let problem = if existing.kind != kind {

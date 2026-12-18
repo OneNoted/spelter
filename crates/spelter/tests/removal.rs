@@ -99,3 +99,46 @@ async fn a_type_that_holds_data_is_kept_unless_the_resource_says_otherwise() {
     assert_eq!(policy("Chosen"), (false, false));
     assert_eq!(policy("ChosenUnderProtect"), (false, false));
 }
+
+/// The program's word to destroy comes only from `.destroy()` on the
+/// resource itself: a scope's policy or a type's default is not that
+/// word. A dev session is disposable by definition, so there every
+/// resource is declared with it, kept or protected or not, and the
+/// session's cleanup deletes its stage with whatever is in it.
+#[tokio::test]
+async fn the_word_is_said_on_the_resource_or_by_a_dev_session() {
+    use spelter::OnRemoval;
+    let app = Stack::new("test").program(|cx| async move {
+        cx.add(Volume::new("Kept"));
+        cx.add(Volume::new("Chosen").destroy());
+        cx.with_removal_policy(RemovalPolicy::Destroy)
+            .add(Volume::new("UnderDestroy").destroy());
+        cx.add(Volume::new("Retained").retain());
+        cx.add(Volume::new("Protected").protect());
+        cx.with_removal_policy(RemovalPolicy::Protect)
+            .add(Volume::new("UnderProtect"));
+        Ok(())
+    });
+    let document = app.document(&Options::stage("test")).await.unwrap();
+    let word = |document: &spelter::Document, id: &str| {
+        let resource = document.resource(id).unwrap();
+        (resource.on_removal, resource.protect)
+    };
+    assert_eq!(word(&document, "Kept"), (OnRemoval::Retain, false));
+    assert_eq!(word(&document, "Chosen"), (OnRemoval::Destroy, false));
+    assert_eq!(word(&document, "UnderDestroy"), (OnRemoval::Destroy, false));
+    assert_eq!(word(&document, "Retained"), (OnRemoval::Retain, false));
+    assert_eq!(word(&document, "Protected"), (OnRemoval::Delete, true));
+    assert_eq!(word(&document, "UnderProtect"), (OnRemoval::Delete, true));
+
+    let dev = app.dev_document("dev").await.unwrap();
+    assert_eq!(dev.resources.len(), document.resources.len());
+    for resource in &dev.resources {
+        assert_eq!(
+            (resource.on_removal, resource.protect),
+            (OnRemoval::Destroy, false),
+            "{}",
+            resource.id
+        );
+    }
+}

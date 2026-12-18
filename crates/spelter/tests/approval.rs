@@ -1110,12 +1110,14 @@ async fn management_changes_cannot_hide_behind_a_provider_noop() -> Result<()> {
     let guarded = app(&cloud, &state, |cx| async move {
         cx.add(Widget::new("Site").protect());
         cx.add(Widget::new("Archive").retain());
+        cx.add(Widget::new("Records"));
         Ok(())
     });
     guarded.deploy(&options()).await?;
     let release = app(&cloud, &state, |cx| async move {
         cx.add(Widget::new("Site"));
         cx.add(Widget::new("Archive"));
+        cx.add(Widget::new("Records").destroy());
         Ok(())
     });
     let before = release.resources(&options()).await?;
@@ -1123,9 +1125,20 @@ async fn management_changes_cannot_hide_behind_a_provider_noop() -> Result<()> {
     assert!(review.effects().is_empty());
     assert!(review.render(false).contains("disable deletion protection"));
     assert!(review.render(false).contains("deleted on removal"));
-    for (index, (field, value)) in [("protect", json!(false)), ("on_removal", json!("delete"))]
-        .into_iter()
-        .enumerate()
+    // The program's word to destroy is a change of its own, though it
+    // deletes on removal as before.
+    assert!(
+        review
+            .render(false)
+            .contains("deleted on removal, with whatever it holds")
+    );
+    for (index, (field, value)) in [
+        ("protect", json!(false)),
+        ("on_removal", json!("delete")),
+        ("on_removal", json!("destroy")),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let mut file = to_value(&review)?;
         let data = &mut file["review"];

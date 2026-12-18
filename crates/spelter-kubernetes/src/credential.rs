@@ -291,6 +291,28 @@ impl Provider<RandomSecret> for Kubernetes {
         })
     }
 
+    /// What Kubernetes deletes along with the Secret: what names it as
+    /// owner, through any number of links.
+    async fn contents(&self, target: Observe<'_, RandomSecret>) -> Result<spelter::Contents> {
+        // Joined before anything else is awaited, so that the deletions a
+        // plan asks about together share one read of the namespace.
+        let read = self.namespace_read(&target.props.namespace);
+        let api = self.secret_api(target.props).await?;
+        let Some(meta) = api.get_metadata_opt(&target.props.name).await? else {
+            return Ok(spelter::Contents::default());
+        };
+        let uid = meta.metadata.uid.clone().unwrap_or_default();
+        if meta
+            .annotations()
+            .get(OWNER)
+            .is_none_or(|value| value != target.identity.instance)
+            || target.attrs.is_some_and(|attrs| attrs.uid != uid)
+        {
+            return Ok(spelter::Contents::default());
+        }
+        self.owned_contents(read, &uid).await
+    }
+
     async fn delete(&self, req: Delete<'_, RandomSecret>) -> Result<()> {
         let api = self.secret_api(req.props).await?;
         let Some(meta) = api.get_metadata_opt(&req.props.name).await? else {

@@ -2,7 +2,7 @@
 
 use super::{
     Claims, Engine, Generations, Planned, action_result, can_settle, interrupted, known_inputs,
-    naming_id, plain, protected, walk,
+    naming_id, plain, walk,
 };
 use crate::graph::{Graph, Reservation, Reservations};
 use crate::plan::{Action, Change, Decided, Diff, Line, Plan, Work, diff};
@@ -258,7 +258,7 @@ impl Engine<'_> {
             None => fresh(Action::Create),
             Some(row) if row.current().provider() != &resource.provider => {
                 if row.protect() || resource.protect {
-                    return Err(protected("replace"));
+                    return Err(self.protected("replace"));
                 }
                 if !resource.on_removal.retains() {
                     self.provider_of(row, row.current().provider())?;
@@ -300,7 +300,7 @@ impl Engine<'_> {
                     });
                 }
                 if row.protect() || resource.protect {
-                    return Err(protected("replace"));
+                    return Err(self.protected("replace"));
                 }
                 delete_first = result.delete_first;
                 change(Action::Replace, result.conditional, result.diff, 0)
@@ -576,7 +576,7 @@ impl Engine<'_> {
                 continue;
             }
             if row.protect() {
-                problems.push(protected("delete").context(id.clone()));
+                problems.push(self.protected("delete").context(id.clone()));
                 continue;
             }
             if !row.retain()

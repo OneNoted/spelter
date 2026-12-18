@@ -900,46 +900,36 @@ async fn what_cannot_be_recreated_is_retained_unless_the_program_says_otherwise(
     Ok(())
 }
 
-/// A namespace that may go takes everything in it, so what holds data in
-/// it goes too, and a plan says so for each claim rather than retain one
-/// that the namespace's deletion takes anyway.
+/// A namespace's word to go with whatever it holds is its own: what is
+/// declared in it keeps the removal policy it has without that word, and
+/// the word may be said at any point. A plan that would delete the
+/// namespace with something kept in it is refused while planning.
 #[tokio::test]
-async fn what_holds_data_follows_a_namespace_that_may_go() -> Result<()> {
+async fn a_namespaces_word_is_its_own() -> Result<()> {
+    use spelter::OnRemoval;
     let claim = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"data"},
         "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}});
-    let app = {
+    for late in [false, true] {
         let claim = claim.clone();
-        Stack::new("data").program(move |cx| {
+        let app = Stack::new("data").program(move |cx| {
             let claim = claim.clone();
             async move {
-                let ns = Namespace::stage(&cx)?.destroy();
+                let ns = Namespace::stage(&cx)?;
+                let ns = if late { ns } else { ns.destroy() };
                 ns.apply("data", claim)?;
+                ns.config_map("settings", [("mode", "demo")])?;
+                if late {
+                    let _ = ns.destroy();
+                }
                 Ok(())
             }
-        })
-    };
-    let document = app.document(&Options::stage("dev")).await?;
-    for id in ["Namespace", "data"] {
-        let resource = document.resource(id).unwrap();
-        assert!(!resource.on_removal.retains() && !resource.protect, "{id}");
+        });
+        let document = app.document(&Options::stage("dev")).await?;
+        let word = |id: &str| document.resource(id).unwrap().on_removal;
+        assert_eq!(word("Namespace"), OnRemoval::Destroy, "{late}");
+        assert_eq!(word("data"), OnRemoval::Retain, "{late}");
+        assert_eq!(word("settings"), OnRemoval::Delete, "{late}");
     }
-
-    // Saying so after something is in it would leave that retained.
-    let late = Stack::new("data").program(move |cx| {
-        let claim = claim.clone();
-        async move {
-            let ns = Namespace::stage(&cx)?;
-            ns.apply("data", claim)?;
-            let _ = ns.destroy();
-            Ok(())
-        }
-    });
-    let error = late
-        .document(&Options::stage("dev"))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("before"), "{error}");
     Ok(())
 }
 
@@ -1068,71 +1058,46 @@ async fn a_namespace_is_kept_only_when_something_kept_is_declared_in_it() -> Res
     Ok(())
 }
 
-/// A namespace declared to go refuses to hold what is kept, by its own
-/// choice or its scope's, and names both.
+/// Nothing in a namespace inherits its word. Whatever the namespace
+/// chooses, its scope says and it holds, the program is accepted, and an
+/// object in it is declared with the word only where the program said it
+/// on that object.
 #[tokio::test]
-async fn a_namespace_declared_to_go_refuses_to_hold_what_is_kept() {
-    use spelter::RemovalPolicy;
-    for (scope, content, id) in [
-        (None, Content::KeptSettings, "settings"),
-        (None, Content::KeptWorkload, "web"),
-        (Some(RemovalPolicy::Retain), Content::Settings, "settings"),
-        (Some(RemovalPolicy::Protect), Content::Workload, "web"),
-    ] {
-        let error = stage(Some(RemovalPolicy::Destroy), scope, content)
-            .document(&Options::stage("dev"))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("namespace data-dev") && error.contains(&format!("{id} (")),
-            "{content:?} {scope:?}: {error}"
-        );
-    }
-}
-
-/// The invariant: a plan never calls retained an object inside a namespace
-/// that the same plan deletes. Whatever the namespace chooses, its scope
-/// says and it holds, the program is either refused or every object in a
-/// namespace that goes goes too.
-#[tokio::test]
-async fn nothing_kept_is_declared_inside_a_namespace_that_goes() -> Result<()> {
-    use spelter::RemovalPolicy;
+async fn nothing_in_a_namespace_inherits_its_word() -> Result<()> {
+    use spelter::{OnRemoval, RemovalPolicy};
     let policies = [
         None,
         Some(RemovalPolicy::Destroy),
         Some(RemovalPolicy::Retain),
         Some(RemovalPolicy::Protect),
     ];
-    let mut accepted = 0;
     for choice in policies {
         for scope in policies {
             for content in CONTENTS {
-                let Ok(document) = stage(choice, scope, content)
+                let document = stage(choice, scope, content)
                     .document(&Options::stage("dev"))
-                    .await
-                else {
-                    continue;
-                };
-                accepted += 1;
-                let namespace = document.resource("Namespace").unwrap();
-                if namespace.on_removal.retains() || namespace.protect {
-                    continue;
-                }
-                for resource in &document.resources {
-                    let inside = resource.inputs.props.as_plain().is_some_and(|props| {
-                        props["manifest"]["metadata"]["namespace"] == "data-dev"
-                    });
-                    assert!(
-                        !inside || !(resource.on_removal.retains() || resource.protect),
-                        "{} is kept in a namespace that goes: {choice:?} {scope:?} {content:?}",
+                    .await?;
+                let alone = stage(None, scope, content)
+                    .document(&Options::stage("dev"))
+                    .await?;
+                for resource in document.resources.iter().filter(|r| r.id != "Namespace") {
+                    let without = alone.resource(&resource.id).unwrap();
+                    assert_eq!(
+                        (resource.on_removal, resource.protect),
+                        (without.on_removal, without.protect),
+                        "{}: {choice:?} {scope:?} {content:?}",
+                        resource.id
+                    );
+                    assert_eq!(
+                        resource.on_removal == OnRemoval::Destroy,
+                        matches!(content, Content::ClaimLetGo) && resource.id == "data",
+                        "{}: {choice:?} {scope:?} {content:?}",
                         resource.id
                     );
                 }
             }
         }
     }
-    assert!(accepted > 64, "{accepted}");
     Ok(())
 }
 

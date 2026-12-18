@@ -305,23 +305,6 @@ pub struct Delete<'a, R: Resource> {
     pub attrs: Option<&'a PublicAttrs<R>>,
 }
 
-/// What [`Provider::contents`] answers: what the service deletes along
-/// with an object, besides what [`holds`](Provider::holds) says it holds of
-/// its own.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Contents {
-    /// Every other object the service deletes along with it and that
-    /// someone could miss, each by the address its own
-    /// [`physical_key`](Provider::physical_key) gives. Leave out what the
-    /// service made by itself and what merely follows from an object
-    /// listed here.
-    pub objects: Vec<spelter_core::Inside>,
-    /// What could not be looked into, each in words that finish "it could
-    /// not read ...", such as the kinds whose list was forbidden. Whatever
-    /// is there goes too.
-    pub unseen: Vec<String>,
-}
-
 /// The lifecycle of one kind of resource.
 ///
 /// Every method must be safe to call again after it failed or its answer
@@ -419,14 +402,19 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     }
 
     /// What else the service deletes along with the object: the other
-    /// objects that go with it, such as what is in a namespace, and what
-    /// could not be looked into. Read the service if that is where the
-    /// answer is, and never write. Report, never refuse: Spelter decides
-    /// from the answer what a plan may delete. It asks while planning, for
-    /// an object the plan deletes or whose removal it changes, and again
-    /// just before it deletes one. The default is nothing.
-    fn contents(&self, _target: Observe<'_, R>) -> impl Future<Output = Result<Contents>> + Send {
-        async { Ok(Contents::default()) }
+    /// objects that go with it, such as what is in a namespace, each by
+    /// the address its own [`physical_key`](Provider::physical_key) gives,
+    /// and what could not be looked into. Read the service if that is
+    /// where the answer is, and never write. Report, never refuse: Spelter
+    /// decides from the answer what a plan may delete. It asks while
+    /// planning, for every object a plan deletes at once and for one whose
+    /// removal it changes, and again just before it deletes one. The
+    /// default is nothing.
+    fn contents(
+        &self,
+        _target: Observe<'_, R>,
+    ) -> impl Future<Output = Result<spelter_core::Contents>> + Send {
+        async { Ok(spelter_core::Contents::default()) }
     }
 
     /// Find a resource from its identity and props. The engine checks

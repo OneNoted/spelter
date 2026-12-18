@@ -1826,6 +1826,50 @@ mod tests {
         assert_eq!(step(Some(&row), Transition::Forget).unwrap(), None);
     }
 
+    /// Every step that starts an attempt records the removal choice it is
+    /// given, the program's own word to destroy included: a deploy that
+    /// stops part way and is resumed, recreated or replaced must leave
+    /// state saying what the program said, since a removal reads it there.
+    #[test]
+    fn every_attempt_records_the_removal_choice_it_is_given() {
+        let live = step(Some(&created()), confirm()).unwrap().unwrap();
+        for on_removal in [OnRemoval::Delete, OnRemoval::Retain, OnRemoval::Destroy] {
+            let resumed = step(
+                Some(&created()),
+                Transition::Resume {
+                    generation: generation("one"),
+                    on_removal,
+                    protect: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(resumed.on_removal(), on_removal, "resume");
+            let recreated = step(
+                Some(&live),
+                Transition::Recreate {
+                    generation: generation("one"),
+                    on_removal,
+                    protect: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(recreated.on_removal(), on_removal, "recreate");
+            let replaced = step(
+                Some(&live),
+                Transition::Replace {
+                    generation: generation("two"),
+                    delete_first: false,
+                    on_removal,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(replaced.on_removal(), on_removal, "replace");
+        }
+    }
+
     #[test]
     fn an_update_keeps_the_last_confirmed_record_and_adds_what_it_will_depend_on() {
         let row = step(Some(&created()), confirm()).unwrap().unwrap();

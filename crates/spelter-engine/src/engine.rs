@@ -155,6 +155,9 @@ pub struct Options {
     /// How a refusal says what to write, in the language of the program.
     /// The default says it in words alone ([`Advice::plain`]).
     pub advise: fn(&Advice) -> String,
+    /// The plan destroys the stage, rather than deploy a program that
+    /// declares nothing. Only what a refusal advises differs.
+    pub destroying: bool,
 }
 
 impl Default for Options {
@@ -167,6 +170,7 @@ impl Default for Options {
             concurrency: 16,
             patience: Duration::from_secs(180),
             advise: Advice::plain,
+            destroying: false,
         }
     }
 }
@@ -351,12 +355,6 @@ fn can_settle(row: &Row, resource: &Resource) -> bool {
     !interrupted(row) && row.current().provider() == &resource.provider
 }
 
-fn protected(action: &str) -> Error {
-    Error::conflict(format!(
-        "cannot {action} a protected resource. Deploy it without .protect() first"
-    ))
-}
-
 /// A replacement at the address of the object it replaces must delete that
 /// object first. That cannot be done for an object that is to be kept.
 fn overwrites_what_it_replaces() -> Error {
@@ -365,19 +363,29 @@ fn overwrites_what_it_replaces() -> Error {
     )
 }
 
-fn already_exists() -> Error {
-    Error::conflict(
-        "it already exists and was not created by this stack; deploy with --adopt to take it over",
-    )
-}
-
-fn kept_earlier() -> Error {
-    Error::conflict(
-        "it already exists: it was kept by an earlier deploy or destroy of this stack and stage; deploy with --adopt to take it back",
-    )
-}
-
 impl Engine<'_> {
+    /// A protected resource cannot be deleted or replaced.
+    pub(crate) fn protected(&self, action: &str) -> Error {
+        let advice = (self.options.advise)(&Advice::Unprotect);
+        Error::conflict(format!("cannot {action} a protected resource. {advice}"))
+    }
+
+    /// An object this stack did not create is in the way.
+    fn already_exists(&self) -> Error {
+        let advice = (self.options.advise)(&Advice::Adopt { kept: false });
+        Error::conflict(format!(
+            "it already exists and was not created by this stack; {advice}"
+        ))
+    }
+
+    /// An object this stack and stage let go earlier is in the way.
+    fn kept_earlier(&self) -> Error {
+        let advice = (self.options.advise)(&Advice::Adopt { kept: true });
+        Error::conflict(format!(
+            "it already exists: it was kept by an earlier deploy or destroy of this stack and stage; {advice}"
+        ))
+    }
+
     /// A generation of `row` that the deploy was to delete is no longer
     /// its resource's: something else holds the object now. `removed`
     /// says the deploy removes the resource, not one generation of it for
@@ -974,7 +982,7 @@ impl<'e> Engine<'e> {
                 }
             } else {
                 if row.protect() || resource.protect {
-                    return Err(protected("replace"));
+                    return Err(self.protected("replace"));
                 }
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
@@ -1079,13 +1087,13 @@ impl<'e> Engine<'e> {
                 // with adoption, even where the resource disables adoption
                 // of what this stack did not write.
                 None if self.options.adopt || resource.adopt == Some(true) => Ok(()),
-                None => Err(kept_earlier()),
+                None => Err(self.kept_earlier()),
             },
             Holder::Foreign if adopt => Ok(()),
             Holder::Foreign if resource.adopt == Some(false) => Err(Error::conflict(
                 "it already exists and adoption is disabled on this resource",
             )),
-            Holder::Foreign => Err(already_exists()),
+            Holder::Foreign => Err(self.already_exists()),
             Holder::Claimed(by) => Err(Error::conflict(format!(
                 "it already exists and is held by {by}, and Spelter takes nothing from that holder, even when asked to adopt"
             ))),
@@ -1155,7 +1163,16 @@ impl<'e> Engine<'e> {
         stage: &str,
         approver: &dyn Approver,
     ) -> Result<Deployment> {
-        self.deploy(&Document::empty(stack, stage), approver).await
+        let destroying = Engine {
+            options: Options {
+                destroying: true,
+                ..self.options.clone()
+            },
+            ..*self
+        };
+        destroying
+            .deploy(&Document::empty(stack, stage), approver)
+            .await
     }
 }
 

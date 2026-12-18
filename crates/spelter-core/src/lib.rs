@@ -35,9 +35,9 @@ pub use error::{Error, ErrorKind, Result, ResultExt};
 pub use expr::{Call, Expr, External, Hole, Ref, SecretRef, SecretUse, Source};
 pub use naming::{NameOptions, physical_name};
 pub use provider::{
-    Apply, BoxFuture, Contained, Delete, DeleteReason, Description, Difference, Effect, Holder,
+    Apply, BoxFuture, Contents, Delete, DeleteReason, Description, Difference, Effect, Holder,
     Identity, Inside, Inspection, LogLine, LogQuery, LogStream, Observation, Observe, Observed,
-    PlanRequest, Planned, Prior, Program, Provider, Upgrade,
+    PlanRequest, Planned, Prior, Program, Provider, Unseen, Upgrade,
 };
 pub use seal::{Opaque, Partial, Seal, Sealed, Veil};
 pub use state::{

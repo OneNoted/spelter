@@ -432,9 +432,21 @@ impl App {
         options.require_full("destroy")?;
         let stage = self.stage(options)?;
         let collected = self.collect(&stage, options).await?;
-        self.engine(&collected, options, &Silent)
-            .plan(&Document::empty(&self.name, &stage))
-            .await
+        let mut engine = self.engine(&collected, options, &Silent);
+        engine.options.destroying = true;
+        engine.plan(&Document::empty(&self.name, &stage)).await
+    }
+
+    /// Review a destroy of the stage and save it for a later apply.
+    pub async fn review_destroy(&self, options: &Options) -> Result<(Plan, crate::SavedPlan)> {
+        options.require_full("destroy")?;
+        let stage = self.stage(options)?;
+        let collected = self
+            .closed(Document::empty(&self.name, &stage), options)
+            .await?;
+        let mut engine = self.engine(&collected, options, &Silent);
+        engine.options.destroying = true;
+        engine.save(&collected.document).await
     }
 
     /// Delete every resource of the stage, dependents first. Resources

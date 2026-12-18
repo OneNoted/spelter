@@ -686,7 +686,7 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
     let error = world.plan(&app).unwrap_err().to_string();
     assert_eq!(
         error,
-        "Legacy: it already exists and was not created by this stack; deploy with --adopt to take it over"
+        "Legacy: it already exists and was not created by this stack; deploy allowing adoption to take it over"
     );
     assert!(world.deploy(&app).is_err());
     assert_eq!(world.cloud.get("legacy-widget").unwrap().size, 1);
@@ -723,7 +723,7 @@ fn an_object_this_stack_kept_is_taken_back_only_with_adopt_and_the_refusal_says_
         let error = world.plan(&declared(adopt)).unwrap_err().to_string();
         assert_eq!(
             error,
-            "Kept: it already exists: it was kept by an earlier deploy or destroy of this stack and stage; deploy with --adopt to take it back"
+            "Kept: it already exists: it was kept by an earlier deploy or destroy of this stack and stage; deploy allowing adoption to take it back"
         );
     }
     world.options.adopt = true;
@@ -1309,7 +1309,7 @@ fn replacing_a_named_object_requires_adoption_before_either_object_changes() {
         world.cloud.clear_log();
 
         let error = world.deploy(&named("target")).unwrap_err().to_string();
-        assert!(error.contains("--adopt"), "{error}");
+        assert!(error.contains("allowing adoption"), "{error}");
         assert!(world.cloud.log().is_empty());
         assert_eq!(world.row("Data"), before);
         assert!(world.cloud.get("original").is_some());
@@ -1363,7 +1363,7 @@ fn a_replacement_checks_ownership_after_its_name_resolves() {
         ]));
         let error = world.deploy(&app).unwrap_err().to_string();
         assert!(
-            error.contains("Data") && error.contains("--adopt"),
+            error.contains("Data") && error.contains("allowing adoption"),
             "{error}"
         );
         assert!(world.cloud.get("original").is_some());
@@ -1517,7 +1517,7 @@ fn a_replacement_rechecks_a_name_taken_after_planning() {
     world.cloud.insert_foreign("target");
     world.cloud.clear_log();
     let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
-    assert!(error.to_string().contains("--adopt"));
+    assert!(error.to_string().contains("allowing adoption"));
     assert!(world.cloud.log().is_empty());
     assert_eq!(world.row("Data").unwrap().status(), Status::Live);
 }
@@ -1563,7 +1563,7 @@ fn a_failed_attempt_does_not_claim_a_later_unowned_object() {
     world.cloud.insert_foreign("target");
 
     let error = world.deploy(&named("target")).unwrap_err();
-    assert!(error.to_string().contains("--adopt"));
+    assert!(error.to_string().contains("allowing adoption"));
     world.deploy(&named("original")).unwrap();
     assert_eq!(world.cloud.names(), ["original", "target"]);
     assert_eq!(world.cloud.get("target").unwrap().owner, None);
@@ -2024,245 +2024,6 @@ fn a_plan_says_each_thing_under_a_change_once_from_one_list() {
     );
 }
 
-/// A plan never keeps what it deletes: an object that the plan retains,
-/// forgets or declares, inside a generation that it deletes, refuses the
-/// plan, naming both, before anything is written.
-#[test]
-fn a_plan_refuses_to_keep_what_it_deletes_with_something_else() {
-    let world = World::new();
-    let container = widget("Box", json!({"name": "box", "container": true}));
-    let mut data = widget("Data", json!({"name": "box/data"}));
-    data["retain"] = json!(true);
-    world
-        .deploy(&document(json!([container.clone(), data.clone()])))
-        .unwrap();
-    let cloud = world.cloud.names();
-    world.cloud.clear_log();
-
-    // Destroying the stage would forget Data and delete Box.
-    let error = world.plan(&document(json!([]))).unwrap_err().to_string();
-    assert_eq!(
-        error,
-        "Box: this plan deletes box, which takes box/data with it, and the plan keeps that object as Data: it would call kept what it deletes. Keep Box when it is removed, or say on Data that it is deleted with it"
-    );
-    assert!(world.destroy("unit").is_err());
-    // Data stays declared and Box goes.
-    let error = world
-        .plan(&document(json!([data.clone()])))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("the plan declares that object as Data"),
-        "{error}"
-    );
-    assert_eq!(world.cloud.names(), cloud);
-    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
-
-    // Let go, Data goes with Box. It has a change of its own, and the
-    // plan does not repeat it under Box.
-    data["retain"] = json!(false);
-    world.deploy(&document(json!([container, data]))).unwrap();
-    let text = world.plan(&document(json!([]))).unwrap().to_string();
-    assert_eq!(
-        text,
-        "Plan: 2 to delete\n\n- Box (Test.Widget)\n    target \"box\"\n- Data (Test.Widget)\n    target \"box/data\"\n"
-    );
-    world.destroy("unit").unwrap();
-    assert!(world.cloud.names().is_empty());
-}
-
-/// What a container holds that the stack never declared goes with it only
-/// when the program said on the container that it may go with whatever it
-/// holds. A plan that changes that choice says what the container's later
-/// removal will do, or that it will be refused, and refuses nothing.
-#[test]
-fn a_container_takes_what_the_stack_does_not_declare_only_when_the_program_says_it_may() {
-    let world = World::new();
-    let container = |removal: Option<&str>| {
-        let mut container = widget(
-            "Box",
-            json!({"name": "box", "container": true, "holds": "everything in it"}),
-        );
-        if let Some(removal) = removal {
-            container[removal] = json!(true);
-        }
-        document(json!([container]))
-    };
-    world.deploy(&container(Some("retain"))).unwrap();
-    world.cloud.insert_foreign("box/stray");
-
-    // Retention off, and no word to take what is in it: its removal will
-    // be refused, and the plan says so instead of what would go.
-    let text = world.plan(&container(None)).unwrap().to_string();
-    assert_eq!(
-        text,
-        "Plan: 1 state change(s)\n\n• Box (Test.Widget)\n    deleted on removal\n    target \"box\"\n    removing it then is refused: it would also delete box/stray, which this stack does not declare\n"
-    );
-    world.deploy(&container(None)).unwrap();
-    let error = world.plan(&document(json!([]))).unwrap_err().to_string();
-    assert_eq!(
-        error,
-        "Box: this plan deletes box, which takes with it box/stray, which this stack does not declare. Declare Box again, saying on it that it may be deleted with whatever it holds or that it is kept, and deploy that first: a removal reads that choice from state"
-    );
-    assert!(world.destroy("unit").is_err());
-    assert!(world.cloud.get("box/stray").is_some());
-
-    // The program's word on the container: what its removal will take.
-    let text = world.plan(&container(Some("destroy"))).unwrap().to_string();
-    assert_eq!(
-        text,
-        "Plan: 1 state change(s)\n\n• Box (Test.Widget)\n    deleted on removal, with whatever it holds\n    target \"box\"\n    removing it then also deletes everything in it\n    removing it then also deletes box/stray, not declared by this stack\n"
-    );
-    world.deploy(&container(Some("destroy"))).unwrap();
-    let text = world.plan(&document(json!([]))).unwrap().to_string();
-    assert_eq!(
-        text,
-        "Plan: 1 to delete\n\n- Box (Test.Widget)\n    target \"box\"\n    this also deletes everything in it\n    this also deletes box/stray, not declared by this stack\n"
-    );
-    world.destroy("unit").unwrap();
-    assert!(world.cloud.names().is_empty());
-}
-
-/// What a provider could not look into is taken only with the program's
-/// word, and a plan says it could not see it: refused without that word,
-/// named with it, and said of a later removal either way.
-#[test]
-fn what_a_container_could_not_read_goes_only_with_the_programs_word() {
-    let world = World::new();
-    let container = |removal: Option<&str>| {
-        let mut container = widget(
-            "Box",
-            json!({"name": "box", "container": true, "unseen": "the widgets in box/locked"}),
-        );
-        if let Some(removal) = removal {
-            container[removal] = json!(true);
-        }
-        document(json!([container]))
-    };
-    world.deploy(&container(Some("retain"))).unwrap();
-    let text = world.plan(&container(None)).unwrap().to_string();
-    assert!(
-        text.ends_with(
-            "    removing it then is refused: it would also delete what could not be read: the widgets in box/locked\n"
-        ),
-        "{text}"
-    );
-    let text = world.plan(&container(Some("destroy"))).unwrap().to_string();
-    assert!(
-        text.ends_with(
-            "    removing it then also deletes whatever is in what could not be read: the widgets in box/locked\n"
-        ),
-        "{text}"
-    );
-
-    world.deploy(&container(None)).unwrap();
-    let error = world.plan(&document(json!([]))).unwrap_err().to_string();
-    assert!(
-        error.starts_with(
-            "Box: this plan deletes box, which takes with it whatever is in what could not be read: the widgets in box/locked. "
-        ),
-        "{error}"
-    );
-    world.deploy(&container(Some("destroy"))).unwrap();
-    let text = world.plan(&document(json!([]))).unwrap().to_string();
-    assert!(
-        text.ends_with(
-            "    this also deletes whatever is in what could not be read: the widgets in box/locked\n"
-        ),
-        "{text}"
-    );
-    world.destroy("unit").unwrap();
-}
-
-/// Objects are matched with what the stack keeps by exact address at the
-/// destination, whatever their kind: a kept object of another kind at an
-/// address the container lists refuses its deletion, even with the
-/// program's word to take what it holds, and an address that only looks
-/// like one inside it is nothing to it.
-#[test]
-fn what_goes_with_a_container_is_matched_by_exact_address_across_kinds() {
-    let mut world = World::new();
-    world.providers.insert(
-        "Test.Gadget",
-        Some("test-cloud"),
-        Arc::new(world.cloud.clone()),
-    );
-    let mut container = widget("Box", json!({"name": "box", "container": true}));
-    container["destroy"] = json!(true);
-    let gadget = |id: &str, name: &str| {
-        let mut gadget = json!({"id": id, "type": "Test.Gadget", "props": {"name": name}});
-        gadget["retain"] = json!(true);
-        gadget
-    };
-    world
-        .deploy(&document(json!([
-            container.clone(),
-            gadget("Data", "box/data"),
-            gadget("Lookalike", "shop/box/data"),
-        ])))
-        .unwrap();
-    let error = world
-        .plan(&document(json!([gadget("Data", "box/data")])))
-        .unwrap_err()
-        .to_string();
-    assert_eq!(
-        error,
-        "Box: this plan deletes box, which takes box/data with it, and the plan declares that object as Data: it would call kept what it deletes. Keep Box when it is removed, or say on Data that it is deleted with it"
-    );
-    // Once the stack forgets Data, its object is one the stack does not
-    // declare, and the box, which may take what it holds, names it. An
-    // object elsewhere whose address merely contains the box's name is
-    // nothing to the box.
-    world
-        .deploy(&document(json!([
-            container,
-            gadget("Lookalike", "shop/box/data")
-        ])))
-        .unwrap();
-    let text = world
-        .plan(&document(json!([gadget("Lookalike", "shop/box/data")])))
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        text,
-        "Plan: 1 to delete\n\n• Lookalike (Test.Gadget)\n- Box (Test.Widget)\n    target \"box\"\n    this also deletes box/data, not declared by this stack\n",
-    );
-}
-
-/// A deletion takes only what the plan showed going with it. What appears
-/// in a container after the review is refused by a saved plan's apply and
-/// by an in-memory plan's deletion, and nothing goes.
-#[test]
-fn a_deletion_takes_only_what_the_plan_showed_going_with_it() {
-    let world = World::new();
-    let mut container = widget("Box", json!({"name": "box", "container": true}));
-    container["destroy"] = json!(true);
-    world.deploy(&document(json!([container]))).unwrap();
-    let empty = Document::read(&document(json!([]))).unwrap();
-    let (_, saved) = block_on(world.engine().save(&empty)).unwrap();
-    let plan = world.plan(&document(json!([]))).unwrap();
-    world.cloud.insert_foreign("box/late");
-
-    let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
-        .unwrap_err()
-        .to_string();
-    assert_eq!(
-        error,
-        "Box would now also delete box/late, which the review did not show. Plan again"
-    );
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains(
-            "deleting box would now also delete box/late, which the plan did not show. Plan again"
-        ),
-        "{error}"
-    );
-    assert!(world.cloud.get("box").is_some() && world.cloud.get("box/late").is_some());
-    assert_eq!(world.rows("unit").len(), 1);
-}
-
 /// The one way an object can be held by another generation of the same
 /// resource: the resource moves to another provider configuration that
 /// reaches the same object. A replacement cannot be what it replaces, so
@@ -2393,35 +2154,4 @@ fn a_deploy_rechecks_who_holds_an_address_with_the_rows_it_has_then() {
         "{error}"
     );
     assert_eq!(world.cloud.get("copy").unwrap().label, "made by hand");
-}
-
-/// The program's word on any deletion that takes an object is enough for
-/// that object: a box inside a box, which may take what it holds, takes an
-/// object the outer one would take too, and the outer one needs no word
-/// of its own for it. Without that word both refuse.
-#[test]
-fn an_object_another_deletion_may_take_needs_no_second_word() {
-    let world = World::new();
-    let boxes = |inner_destroys: bool| {
-        let outer = widget("Outer", json!({"name": "box", "container": true}));
-        let mut inner = widget("Inner", json!({"name": "box/inner", "container": true}));
-        inner["destroy"] = json!(inner_destroys);
-        document(json!([outer, inner]))
-    };
-    world.deploy(&boxes(false)).unwrap();
-    world.cloud.insert_foreign("box/inner/stray");
-    let error = world.plan(&document(json!([]))).unwrap_err().to_string();
-    assert!(
-        error.contains("Inner: this plan deletes box/inner, which takes with it box/inner/stray")
-            && error.contains("Outer: this plan deletes box, which takes with it box/inner/stray"),
-        "{error}"
-    );
-    world.deploy(&boxes(true)).unwrap();
-    let text = world.plan(&document(json!([]))).unwrap().to_string();
-    assert_eq!(
-        text,
-        "Plan: 2 to delete\n\n- Inner (Test.Widget)\n    target \"box/inner\"\n    this also deletes box/inner/stray, not declared by this stack\n- Outer (Test.Widget)\n    target \"box\"\n    this also deletes box/inner/stray, not declared by this stack\n"
-    );
-    world.destroy("unit").unwrap();
-    assert!(world.cloud.names().is_empty());
 }

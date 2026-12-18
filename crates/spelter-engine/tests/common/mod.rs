@@ -57,6 +57,11 @@ pub struct CloudState {
     pub updates_with_prior: Vec<String>,
     pub in_flight: usize,
     pub most_in_flight: usize,
+    /// Why a container could not look into what it names as unseen, if
+    /// not that it may not list it.
+    pub why: Option<String>,
+    /// How many times a provider was asked what goes with a deletion.
+    pub asked: usize,
 }
 
 /// The pretend cloud, and the provider of everything in it.
@@ -195,35 +200,51 @@ impl Provider for Cloud {
         ))
     }
 
-    /// A widget says what it holds with `holds`. One with `container` is
-    /// like a namespace: every widget named `{name}/...` is in it and goes
-    /// with it, and `unseen` names what it could not read. It only reports.
+    /// A widget says what it holds with `holds`.
+    fn holds(&self, _: Identity<'_>, props: &spelter_core::Sealed) -> Result<Option<String>> {
+        Ok(text(props.get("holds")))
+    }
+
+    /// A widget with `container` is like a namespace: every widget named
+    /// `{name}/...` is in it and goes with it, and `unseen` names what it
+    /// could not look into, for the reason the cloud gives. One with `far`
+    /// says that what is in it is at the destination `far`. It only
+    /// reports.
     fn contents<'a>(
         &'a self,
         target: Observe<'a>,
-    ) -> BoxFuture<'a, Result<spelter_core::Contained>> {
+    ) -> BoxFuture<'a, Result<spelter_core::Contents>> {
         Box::pin(async move {
             let props = target.props;
-            let mut contained = spelter_core::Contained {
-                loses: text(props.get("holds")),
-                ..Default::default()
-            };
+            let mut contents = spelter_core::Contents::default();
+            self.state().asked += 1;
             if props.get("container") != Some(&Tree::Bool(true)) {
-                return Ok(contained);
+                return Ok(contents);
             }
+            let far = props.get("far") == Some(&Tree::Bool(true));
             let prefix = format!("{}/", name_of(props, &target.identity));
             let cloud = self.state();
-            contained.objects = cloud
+            contents.objects = cloud
                 .widgets
                 .iter()
                 .filter(|(name, _)| name.starts_with(&prefix))
                 .map(|(name, widget)| spelter_core::Inside {
                     address: format!("{}{name}", cloud.namespace),
+                    destination: far.then(|| "far".to_owned()),
                     loses: widget.holds.clone(),
                 })
                 .collect();
-            contained.unseen = text(props.get("unseen")).into_iter().collect();
-            Ok(contained)
+            contents.unseen = text(props.get("unseen"))
+                .map(|what| spelter_core::Unseen {
+                    what,
+                    why: cloud
+                        .why
+                        .clone()
+                        .unwrap_or_else(|| "this identity may not list them".to_owned()),
+                })
+                .into_iter()
+                .collect();
+            Ok(contents)
         })
     }
 
@@ -394,6 +415,35 @@ impl Provider for Cloud {
             }
             Ok(())
         })
+    }
+}
+
+/// The pretend cloud reached as another destination, `far`.
+pub struct Far(pub Cloud);
+
+impl Provider for Far {
+    fn destination(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async { Ok(Some("far".to_owned())) })
+    }
+
+    fn physical_key(&self, identity: Identity<'_>, props: &spelter_core::Sealed) -> Result<String> {
+        self.0.physical_key(identity, props)
+    }
+
+    fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
+        self.0.observe(request)
+    }
+
+    fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
+        self.0.plan(request)
+    }
+
+    fn apply<'a>(&'a self, request: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
+        self.0.apply(request)
+    }
+
+    fn delete<'a>(&'a self, request: Delete<'a>) -> BoxFuture<'a, Result<()>> {
+        self.0.delete(request)
     }
 }
 

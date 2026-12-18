@@ -45,6 +45,10 @@ impl Engine<'_> {
             .borrow()
             .address(row, old.instance())
             .unwrap_or_else(|| old.instance().to_owned());
+        let place = old
+            .destination()
+            .map(str::to_owned)
+            .or_else(|| rows.claims.borrow().destination(row.kind(), old.provider()));
         let target = Observe {
             identity: Identity {
                 stack: rows.stack,
@@ -56,15 +60,12 @@ impl Engine<'_> {
             props: old.props(),
             attrs: old.attrs(),
         };
-        let contained = self
+        let contents = self
             .patiently(row.id(), || provider.contents(target))
             .await?;
-        let shown = rows
-            .shown
-            .get(&(row.id().to_owned(), old.instance().to_owned()));
-        let unshown: Vec<String> = Going::of(&contained, &own)
+        let unshown: Vec<String> = Going::of(&contents, place.as_deref())
             .into_iter()
-            .filter(|going| shown.is_none_or(|shown| !shown.contains(going)))
+            .filter(|going| !rows.shown.contains(going))
             .map(|going| going.to_string())
             .collect();
         if !unshown.is_empty() {

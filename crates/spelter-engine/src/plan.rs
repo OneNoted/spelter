@@ -186,36 +186,46 @@ pub struct Removal {
     pub target: Option<String>,
 }
 
-/// What goes along with a generation that is deleted, as a [`Line`] says
-/// it.
+/// What goes along with a generation that is deleted, or would go with a
+/// later removal, as a [`Line`] says it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gone {
     /// What deleting the generation destroys of its own, as its provider
     /// says it: "the data in its volume".
     Loses(String),
-    /// Another object the service deletes along with it, by physical
-    /// address, such as one in a namespace.
-    Object {
-        /// Its physical address.
-        address: String,
-        /// What deleting it destroys of its own.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        loses: Option<String>,
-        /// The resource of this stack whose object it is, if one is: under
-        /// a deletion, one the plan deletes too; under a later removal, one
-        /// the program declares; where it stops a removal, one it keeps.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stack: Option<String>,
+    /// An object this stack does not declare, which the service deletes
+    /// along with it. Its `destination` is set when it is not the
+    /// generation's.
+    Object(spelter_core::Inside),
+    /// What its provider could not look into, and whatever is there.
+    Unseen(spelter_core::Unseen),
+}
+
+/// Why a later removal of a resource will be refused, as things stand.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+    /// It would delete an object that the stack keeps, as `by`.
+    Kept {
+        /// The object.
+        #[serde(flatten)]
+        object: spelter_core::Inside,
+        /// The resource of this stack that keeps it.
+        by: String,
     },
-    /// What its provider could not look into, in the provider's words.
-    Unseen(String),
+    /// It would delete an object that holds data, and no deletion that
+    /// takes it carries the program's word.
+    Data(spelter_core::Inside),
+    /// It would delete what could not be looked into, without the
+    /// program's word.
+    Unseen(spelter_core::Unseen),
 }
 
 /// One thing a plan says under a change beside its props, grants and
 /// removals. A change holds them in one list, in the order a plan prints
 /// them: what goes now, what a later removal will do, content that
-/// changes, and what the provider says.
+/// changes, and what the provider says. Every line is printed.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Line {
@@ -231,13 +241,35 @@ pub enum Line {
     /// as things stand: this deploy changes what that removal does.
     OnRemoval(Gone),
     /// Will stop that later removal, as things stand.
-    Stops(Gone),
+    Stops(Stop),
     /// Content that the provider names by digest, such as a container
     /// image, that this change replaces with other content.
     Changed(String),
     /// What the provider says a reviewer must know about this change that
     /// the differing props do not show.
     Note(String),
+}
+
+/// An object that goes with another, in words: its address, where it is
+/// when that is elsewhere, and that this stack does not declare it.
+fn undeclared(object: &spelter_core::Inside) -> String {
+    let mut words = object.address.clone();
+    if let Some(place) = &object.destination {
+        words.push_str(&format!(" at {place}"));
+    }
+    words.push_str(", not declared by this stack");
+    if let Some(what) = &object.loses {
+        words.push_str(&format!(", and {what}"));
+    }
+    words
+}
+
+/// What could not be looked into, in words.
+fn unseen(what: &spelter_core::Unseen) -> String {
+    format!(
+        "what could not be looked into: {} ({})",
+        what.what, what.why
+    )
 }
 
 impl Line {
@@ -253,15 +285,9 @@ impl Line {
     }
 
     /// The line as a plan prints it under a change whose action is
-    /// `action`, without color, or `None` for a line only the JSON plan
-    /// carries: an object of this stack that goes with another has a
-    /// change of its own, and the text does not repeat it.
-    pub fn text(&self, action: Action) -> Option<String> {
-        let object = |address: &str, loses: &Option<String>| match loses {
-            Some(what) => format!("{address}, not declared by this stack, and {what}"),
-            None => format!("{address}, not declared by this stack"),
-        };
-        Some(match self {
+    /// `action`, without color.
+    pub fn text(&self, action: Action) -> String {
+        match self {
             Line::Goes { what, .. } => match what {
                 // The engine never carries anything from one generation to
                 // the next, whatever the provider: say so, so a reviewer
@@ -270,43 +296,38 @@ impl Line {
                     format!("this also deletes {what}; none of it is copied to the replacement")
                 }
                 Gone::Loses(what) => format!("this also deletes {what}"),
-                Gone::Object { stack: Some(_), .. } => return None,
-                Gone::Object { address, loses, .. } => {
-                    format!("this also deletes {}", object(address, loses))
-                }
-                Gone::Unseen(what) => {
-                    format!("this also deletes whatever is in what could not be read: {what}")
-                }
+                Gone::Object(object) => format!("this also deletes {}", undeclared(object)),
+                Gone::Unseen(what) => format!("this also deletes {}", unseen(what)),
             },
             Line::OnRemoval(what) => match what {
                 Gone::Loses(what) => format!("removing it then also deletes {what}"),
-                Gone::Object { stack: Some(_), .. } => return None,
-                Gone::Object { address, loses, .. } => {
-                    format!("removing it then also deletes {}", object(address, loses))
+                Gone::Object(object) => {
+                    format!("removing it then also deletes {}", undeclared(object))
                 }
-                Gone::Unseen(what) => format!(
-                    "removing it then also deletes whatever is in what could not be read: {what}"
-                ),
+                Gone::Unseen(what) => format!("removing it then also deletes {}", unseen(what)),
             },
-            Line::Stops(what) => match what {
-                Gone::Object {
-                    address,
-                    stack: Some(id),
-                    ..
-                } => format!(
-                    "removing it then is refused: it would also delete {address}, which this stack keeps as {id}"
+            Line::Stops(stop) => match stop {
+                Stop::Kept { object, by } => {
+                    let mut address = object.address.clone();
+                    if let Some(place) = &object.destination {
+                        address.push_str(&format!(" at {place}"));
+                    }
+                    format!(
+                        "removing it then is refused: it would also delete {address}, which this stack keeps as {by}"
+                    )
+                }
+                Stop::Data(object) => format!(
+                    "removing it then is refused without the program's word: it would also delete {}",
+                    undeclared(object)
                 ),
-                Gone::Object { address, .. } => format!(
-                    "removing it then is refused: it would also delete {address}, which this stack does not declare"
+                Stop::Unseen(what) => format!(
+                    "removing it then is refused without the program's word: it would also delete {}",
+                    unseen(what)
                 ),
-                Gone::Unseen(what) => format!(
-                    "removing it then is refused: it would also delete what could not be read: {what}"
-                ),
-                Gone::Loses(_) => return None,
             },
             Line::Changed(name) => format!("{name} changed"),
             Line::Note(note) => note.clone(),
-        })
+        }
     }
 }
 
@@ -364,54 +385,89 @@ pub struct Change {
     pub lines: Vec<Line>,
 }
 
-/// Something a change shows going with a generation it deletes, besides
-/// what the generation holds of its own: the next deletion of it may take
-/// only what the review showed.
+/// Something a plan shows going with what it deletes, besides what each
+/// generation holds of its own: a deletion may take only what the review
+/// showed.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Going {
-    /// Another object, by address.
-    Object(String),
-    /// What its provider could not read, in its words.
+    /// Another object, by its destination and address.
+    Object(Option<String>, String),
+    /// What a provider could not look into, by its identity alone: a read
+    /// that gives other reasons for the same thing is the same thing.
     Unseen(String),
 }
 
 impl fmt::Display for Going {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Going::Object(address) => f.write_str(address),
-            Going::Unseen(what) => write!(f, "what could not be read: {what}"),
+            Going::Object(None, address) => f.write_str(address),
+            Going::Object(Some(place), address) => write!(f, "{address} at {place}"),
+            Going::Unseen(what) => write!(f, "what could not be looked into: {what}"),
         }
     }
 }
 
 impl Going {
-    /// What goes with a generation, from its provider's answer.
-    pub(crate) fn of(contained: &spelter_core::Contained, own: &str) -> Vec<Going> {
-        let objects = contained
-            .objects
+    /// What goes with a generation at `place`, from its provider's answer.
+    pub(crate) fn of(contents: &spelter_core::Contents, place: Option<&str>) -> Vec<Going> {
+        let objects = contents.objects.iter().map(|inside| {
+            Going::Object(
+                inside
+                    .destination
+                    .clone()
+                    .or_else(|| place.map(str::to_owned)),
+                inside.address.clone(),
+            )
+        });
+        let unseen = contents
+            .unseen
             .iter()
-            .filter(|inside| inside.address != own)
-            .map(|inside| Going::Object(inside.address.clone()));
-        let unseen = contained.unseen.iter().cloned().map(Going::Unseen);
+            .map(|unseen| Going::Unseen(unseen.what.clone()));
         objects.chain(unseen).collect()
     }
 }
 
 impl Change {
-    /// What the change shows going with each generation it deletes, by
-    /// generation.
-    pub(crate) fn going(&self) -> impl Iterator<Item = (&str, Going)> {
-        self.lines.iter().filter_map(|line| match line {
-            Line::Goes {
-                generation,
-                what: Gone::Object { address, .. },
-            } => Some((generation.as_str(), Going::Object(address.clone()))),
-            Line::Goes {
-                generation,
-                what: Gone::Unseen(what),
-            } => Some((generation.as_str(), Going::Unseen(what.clone()))),
-            _ => None,
+    /// What the change shows going with the generations it deletes.
+    pub(crate) fn going(&self) -> impl Iterator<Item = Going> {
+        self.lines.iter().filter_map(|line| {
+            let Line::Goes { generation, what } = line else {
+                return None;
+            };
+            match what {
+                Gone::Object(object) => {
+                    let place = object.destination.clone().or_else(|| {
+                        self.removals
+                            .iter()
+                            .find(|removal| removal.instance == *generation)
+                            .and_then(|removal| removal.destination.clone())
+                    });
+                    Some(Going::Object(place, object.address.clone()))
+                }
+                Gone::Unseen(what) => Some(Going::Unseen(what.what.clone())),
+                Gone::Loses(_) => None,
+            }
         })
+    }
+
+    /// The change as a review compares it with what applying it plans:
+    /// what could not be looked into by what it is, not by the reason a
+    /// read gave, which can differ from one read to the next.
+    pub(crate) fn compared(&self) -> Change {
+        let mut change = self.clone();
+        for line in &mut change.lines {
+            let unseen = match line {
+                Line::Goes {
+                    what: Gone::Unseen(unseen),
+                    ..
+                }
+                | Line::OnRemoval(Gone::Unseen(unseen))
+                | Line::Stops(Stop::Unseen(unseen)) => unseen,
+                _ => continue,
+            };
+            unseen.why.clear();
+        }
+        change
     }
 
     fn changes_management(&self) -> bool {
@@ -520,9 +576,7 @@ impl Change {
         // the same: one sentence for what goes, under the removals.
         let mut said = Vec::new();
         for line in &self.lines {
-            let Some(words) = line.text(self.action) else {
-                continue;
-            };
+            let words = line.text(self.action);
             if said.contains(&words) {
                 continue;
             }
@@ -1201,7 +1255,8 @@ mod tests {
 
     /// Every kind of line, as the JSON plan writes it, reads back as it was
     /// written, which a saved plan's exact round trip needs, and reads as a
-    /// plan prints it.
+    /// plan prints it. Each is printed: a line no plan prints cannot be
+    /// built.
     #[test]
     fn lines_read_back_as_written_and_print_as_sentences() {
         let goes = |what| Line::Goes {
@@ -1209,28 +1264,35 @@ mod tests {
             what,
         };
         let claim = "core/PersistentVolumeClaim/ns/files-db-0";
-        let object = |stack: Option<&str>, loses: Option<&str>| Gone::Object {
+        let object = |loses: Option<&str>, destination: Option<&str>| spelter_core::Inside {
             address: claim.into(),
+            destination: destination.map(str::to_owned),
             loses: loses.map(str::to_owned),
-            stack: stack.map(str::to_owned),
         };
         let volume = Some("the data in its volume");
+        let widgets = spelter_core::Unseen {
+            what: "the Widget objects (widgets.probe.example) in namespace ns".into(),
+            why: "this identity may not list them".into(),
+        };
         let lines = vec![
             goes(Gone::Loses("its log history".into())),
-            goes(object(None, volume)),
-            goes(object(Some("files"), volume)),
-            goes(Gone::Unseen("the Widgets in namespace ns".into())),
+            goes(Gone::Object(object(volume, None))),
+            goes(Gone::Object(object(None, Some("kubernetes://elsewhere")))),
+            goes(Gone::Unseen(widgets.clone())),
             Line::OnRemoval(Gone::Loses("its log history".into())),
-            Line::OnRemoval(object(None, None)),
-            Line::OnRemoval(object(Some("files"), volume)),
-            Line::OnRemoval(Gone::Unseen("the Widgets in namespace ns".into())),
-            Line::Stops(object(Some("files"), volume)),
-            Line::Stops(object(None, volume)),
-            Line::Stops(Gone::Unseen("the Widgets in namespace ns".into())),
+            Line::OnRemoval(Gone::Object(object(None, None))),
+            Line::OnRemoval(Gone::Unseen(widgets.clone())),
+            Line::Stops(Stop::Kept {
+                object: object(volume, None),
+                by: "files".into(),
+            }),
+            Line::Stops(Stop::Data(object(volume, None))),
+            Line::Stops(Stop::Unseen(widgets.clone())),
             Line::Changed("image".into()),
             Line::Note("its URL changes".into()),
         ];
         let json = serde_json::to_value(&lines).unwrap();
+        let unseen = json!({"what": widgets.what, "why": widgets.why});
         assert_eq!(
             json,
             json!([
@@ -1238,15 +1300,14 @@ mod tests {
                 {"goes": {"generation": "abc",
                     "object": {"address": claim, "loses": "the data in its volume"}}},
                 {"goes": {"generation": "abc",
-                    "object": {"address": claim, "loses": "the data in its volume", "stack": "files"}}},
-                {"goes": {"generation": "abc", "unseen": "the Widgets in namespace ns"}},
+                    "object": {"address": claim, "destination": "kubernetes://elsewhere"}}},
+                {"goes": {"generation": "abc", "unseen": unseen}},
                 {"on_removal": {"loses": "its log history"}},
                 {"on_removal": {"object": {"address": claim}}},
-                {"on_removal": {"object": {"address": claim, "loses": "the data in its volume", "stack": "files"}}},
-                {"on_removal": {"unseen": "the Widgets in namespace ns"}},
-                {"stops": {"object": {"address": claim, "loses": "the data in its volume", "stack": "files"}}},
-                {"stops": {"object": {"address": claim, "loses": "the data in its volume"}}},
-                {"stops": {"unseen": "the Widgets in namespace ns"}},
+                {"on_removal": {"unseen": unseen}},
+                {"stops": {"kept": {"address": claim, "loses": "the data in its volume", "by": "files"}}},
+                {"stops": {"data": {"address": claim, "loses": "the data in its volume"}}},
+                {"stops": {"unseen": unseen}},
                 {"changed": "image"},
                 {"note": "its URL changes"},
             ])
@@ -1254,10 +1315,8 @@ mod tests {
         let read: Vec<Line> = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(read, lines);
         assert_eq!(serde_json::to_value(&read).unwrap(), json);
-        let shown: Vec<String> = lines
-            .iter()
-            .filter_map(|line| line.text(Action::Delete))
-            .collect();
+        let shown: Vec<String> = lines.iter().map(|line| line.text(Action::Delete)).collect();
+        let unseen = "what could not be looked into: the Widget objects (widgets.probe.example) in namespace ns (this identity may not list them)";
         assert_eq!(
             shown,
             [
@@ -1265,26 +1324,28 @@ mod tests {
                 format!(
                     "this also deletes {claim}, not declared by this stack, and the data in its volume"
                 ),
-                "this also deletes whatever is in what could not be read: the Widgets in namespace ns"
-                    .to_owned(),
+                format!(
+                    "this also deletes {claim} at kubernetes://elsewhere, not declared by this stack"
+                ),
+                format!("this also deletes {unseen}"),
                 "removing it then also deletes its log history".to_owned(),
                 format!("removing it then also deletes {claim}, not declared by this stack"),
-                "removing it then also deletes whatever is in what could not be read: the Widgets in namespace ns"
-                    .to_owned(),
+                format!("removing it then also deletes {unseen}"),
                 format!(
                     "removing it then is refused: it would also delete {claim}, which this stack keeps as files"
                 ),
                 format!(
-                    "removing it then is refused: it would also delete {claim}, which this stack does not declare"
+                    "removing it then is refused without the program's word: it would also delete {claim}, not declared by this stack, and the data in its volume"
                 ),
-                "removing it then is refused: it would also delete what could not be read: the Widgets in namespace ns"
-                    .to_owned(),
+                format!(
+                    "removing it then is refused without the program's word: it would also delete {unseen}"
+                ),
                 "image changed".to_owned(),
                 "its URL changes".to_owned(),
             ]
         );
         assert_eq!(
-            lines[0].text(Action::Replace).unwrap(),
+            lines[0].text(Action::Replace),
             "this also deletes its log history; none of it is copied to the replacement"
         );
         // The list is in the order a plan prints it.

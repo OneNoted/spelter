@@ -1,8 +1,7 @@
 //! Resolve late inputs and reconcile one declared resource.
 
 use super::super::{
-    Amendment, Approver, Engine, Event, action_result, can_settle, naming_id, plain_attrs,
-    protected, wording,
+    Amendment, Approver, Engine, Event, action_result, can_settle, naming_id, plain_attrs, wording,
 };
 use super::Rows;
 use crate::graph::Reservation;
@@ -255,7 +254,7 @@ impl Engine<'_> {
                 .settle(current, provider, row, &veiled, resource, None)
                 .await?;
             if settled.action == Action::Replace && (row.protect() || resource.protect) {
-                return Err(protected("replace"));
+                return Err(self.protected("replace"));
             }
             if settled.action == Action::Replace
                 && planned.action != Action::Replace

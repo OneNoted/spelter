@@ -221,7 +221,7 @@ impl Review {
                 && new.protect == old.protect
                 && new.on_removal == old.on_removal
                 && new.removals == old.removals;
-            if new != old && !repaired {
+            if new.compared() != old.compared() && !repaired {
                 return Err(Error::conflict(format!(
                     "{} differs from the displayed review. Plan again",
                     new.id

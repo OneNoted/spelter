@@ -607,9 +607,159 @@ fn differing_field(before: &Value, after: &Value) -> String {
     String::new()
 }
 
-fn check_admission(manifest: &Manifest, live: &Value) -> Result<()> {
+/// The declared manifest with what the API server fills in by default,
+/// such as a claim template's volume mode: a dry run that creates the
+/// object records, under the request's own field manager, every field the
+/// request set once defaulting is done and before admission runs, and the
+/// values the server gave them. What admission changed is not recorded
+/// under any manager, and a field the program declared keeps its declared
+/// value: neither is taken for a default. A mutation of a field that the
+/// server defaults and the program does not declare is not told from the
+/// default.
+async fn defaulted(api: &Api<DynamicObject>, manifest: &Manifest, instance: &str) -> Result<Value> {
+    let manager = format!("spelter-{instance}");
+    let mut desired = manifest.as_json().clone();
+    let metadata = desired["metadata"].as_object_mut().unwrap();
+    metadata.remove("name");
+    metadata.insert(
+        "generateName".into(),
+        json!(format!("{}-", manifest.name())),
+    );
+    let params = PostParams {
+        dry_run: true,
+        field_manager: Some(manager.clone()),
+    };
+    let object = api
+        .create(&params, &serde_json::from_value(desired)?)
+        .await
+        .map_err(classify)?;
+    let created = serde_json::to_value(&object)?;
+    let set = created["metadata"]["managedFields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["manager"] == manager.as_str() && entry["operation"] == "Update")
+        .map(|entry| keep(&created, &entry["fieldsV1"]));
+    let mut declared = manifest.as_json().clone();
+    if let Some(mut set) = set {
+        if let Some(set) = set.as_object_mut() {
+            set.remove("metadata");
+        }
+        fill(&mut declared, &set);
+    }
+    Ok(declared)
+}
+
+/// Add to `declared` what `server` has where `declared` has nothing.
+fn fill(declared: &mut Value, server: &Value) {
+    match (declared, server) {
+        (Value::Object(declared), Value::Object(server)) => {
+            for (key, value) in server {
+                match declared.get_mut(key) {
+                    Some(mine) => fill(mine, value),
+                    None => {
+                        declared.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        // The server keeps the items of a list in the order sent.
+        (Value::Array(declared), Value::Array(server)) if declared.len() == server.len() => {
+            for (mine, theirs) in declared.iter_mut().zip(server) {
+                fill(mine, theirs);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `value` with only the fields that `fields`, a merged `fieldsV1` record,
+/// names. A field named with nothing beneath it is kept whole.
+fn keep(value: &Value, fields: &Value) -> Value {
+    let Some(names) = fields.as_object() else {
+        return value.clone();
+    };
+    if names.is_empty() {
+        return value.clone();
+    }
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter_map(|(key, value)| {
+                    let below = names.get(&format!("f:{key}"))?;
+                    Some((key.clone(), keep(value, below)))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let (_, below) = names
+                        .iter()
+                        .find(|(name, _)| names_item(name, item, index))?;
+                    Some(keep(item, below))
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Whether a `fieldsV1` key names this item of a list: by its key fields,
+/// its value or its index.
+fn names_item(name: &str, item: &Value, index: usize) -> bool {
+    if let Some(keys) = name.strip_prefix("k:") {
+        let Ok(Value::Object(keys)) = serde_json::from_str::<Value>(keys) else {
+            return false;
+        };
+        keys.iter()
+            .all(|(field, value)| item.get(field) == Some(value))
+    } else if let Some(value) = name.strip_prefix("v:") {
+        serde_json::from_str::<Value>(value).is_ok_and(|value| value == *item)
+    } else if let Some(at) = name.strip_prefix("i:") {
+        at.parse() == Ok(index)
+    } else {
+        false
+    }
+}
+
+/// Whether admission left what the program declares as declared: refused
+/// with the first field it changed. What the API server fills in by
+/// default is asked of the server only where the declared fields alone
+/// differ.
+async fn admitted(
+    api: &Api<DynamicObject>,
+    manifest: &Manifest,
+    instance: &str,
+    live: &Value,
+) -> Result<()> {
+    if check_admission(manifest, manifest.as_json(), live).is_ok() {
+        return Ok(());
+    }
+    let declared = defaulted(api, manifest, instance).await?;
+    check_admission(manifest, &declared, live)
+}
+
+/// [`admitted`], as a yes or a no. A refusal is a no; a failed read is an
+/// error.
+async fn admission_holds(
+    api: &Api<DynamicObject>,
+    manifest: &Manifest,
+    instance: &str,
+    live: &DynamicObject,
+) -> Result<bool> {
+    match admitted(api, manifest, instance, &serde_json::to_value(live)?).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == spelter::ErrorKind::Conflict => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_admission(manifest: &Manifest, declared: &Value, live: &Value) -> Result<()> {
     use crate::inspect::admission_fields;
-    let declared = admission_fields(manifest.as_json());
+    let declared = admission_fields(declared);
     let admitted = admission_fields(live);
     if declared != admitted {
         let field = match (&declared, &admitted) {
@@ -628,13 +778,14 @@ fn attributes(
     manifest: &Manifest,
     object: &DynamicObject,
     secrets: Option<&str>,
+    admitted: bool,
 ) -> Result<ObjectAttrs> {
     let live = serde_json::to_value(object)?;
     let data = project(&manifest.0, &live);
     let rolled = live["spec"]["template"]["metadata"]["annotations"][SECRETS].as_str();
     // Keep ownership observable so an operator can still remove the object.
     // A changed control must participate even if all declared fields match.
-    let digest = if check_admission(manifest, &live).is_err() {
+    let digest = if !admitted {
         crate::sha(&serde_json::to_vec(&(
             "admission changed",
             data,
@@ -727,7 +878,13 @@ async fn submit(
         let resource = serde_json::from_value(desired)?;
         api.create(&params, &resource).await.map_err(classify)
     }?;
-    check_admission(manifest, &serde_json::to_value(&object)?)?;
+    admitted(
+        api,
+        manifest,
+        owner.instance,
+        &serde_json::to_value(&object)?,
+    )
+    .await?;
     Ok(Ok(object))
 }
 
@@ -760,7 +917,13 @@ async fn validate_fresh(
     let object = try_create(api, owner.instance, desired)
         .await?
         .map_err(classify)?;
-    check_admission(manifest, &serde_json::to_value(&object)?)
+    admitted(
+        api,
+        manifest,
+        owner.instance,
+        &serde_json::to_value(&object)?,
+    )
+    .await
 }
 
 // Kubernetes considers POST (Update) and SSA (Apply) separate managers,
@@ -879,7 +1042,8 @@ async fn status_only(
 }
 
 /// Delete exactly this revision. Orphaning leaves a Deployment's
-/// ReplicaSets and pods running for its successor to retire.
+/// ReplicaSets and pods running for its successor to retire, and leaves
+/// what names a cluster-scoped object as owner where it is.
 async fn delete_revision(
     api: &Api<DynamicObject>,
     object: &DynamicObject,
@@ -1004,8 +1168,8 @@ impl Kubernetes {
                 self.check_containers(manifest, &object, restarts).await?;
             }
             if ready? {
-                check_admission(manifest, &serde_json::to_value(&object)?)?;
-                return attributes(manifest, &object, secrets);
+                admitted(api, manifest, owner, &serde_json::to_value(&object)?).await?;
+                return attributes(manifest, &object, secrets, true);
             }
             if start.elapsed() >= self.timeout {
                 bail!(
@@ -1073,7 +1237,8 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             return Ok(None);
         };
         let secrets = self.secret_versions(manifest).await?;
-        let attrs = attributes(manifest, &object, secrets.as_deref())?;
+        let holds = admission_holds(&api, manifest, req.identity.instance, &object).await?;
+        let attrs = attributes(manifest, &object, secrets.as_deref(), holds)?;
         Ok(Some(Found {
             attrs,
             holder: holder(manifest, &object, req.identity.into(), req.attrs),
@@ -1296,6 +1461,11 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         // takes the pods with it.
         let handover =
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
+        // What names a cluster-scoped object as owner can be in any
+        // namespace, and a plan does not read them all: nothing follows
+        // it. A namespace takes what is in it whatever the policy.
+        let alone = manifest.namespace().is_none()
+            && !(manifest.kind() == "Namespace" && manifest.group_version().0.is_empty());
         if let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? {
             if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
                 return Err(Error::conflict(format!(
@@ -1304,7 +1474,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 )));
             }
             if object.metadata.deletion_timestamp.is_none() {
-                delete_revision(&api, &object, handover).await?;
+                delete_revision(&api, &object, handover || alone).await?;
             }
             let (api, uid) = (&api, &object.metadata.uid);
             self.until("its deletion. Check finalizers", manifest, || async move {
@@ -1573,13 +1743,13 @@ mod admission {
             let mut actual = pod.clone();
             actual["spec"][field][0]["terminationMessagePath"] = json!("/dev/termination-log");
             actual["spec"]["serviceAccountName"] = json!("default");
-            check_admission(&manifest, &actual)?;
+            check_admission(&manifest, manifest.as_json(), &actual)?;
             for path in ["image", "command/0", "args/0", "env/0/value"] {
                 let mut changed = actual.clone();
                 *changed
                     .pointer_mut(&format!("/spec/{field}/0/{path}"))
                     .unwrap() = json!("unexpected-value");
-                let err = check_admission(&manifest, &changed)
+                let err = check_admission(&manifest, manifest.as_json(), &changed)
                     .unwrap_err()
                     .to_string();
                 assert!(err.contains(&format!("{field}.web.")), "{err}");
@@ -1589,7 +1759,9 @@ mod admission {
                 {"name":"MODE","value":"dev"},
                 {"name":"OTHER","valueFrom":{"secretKeyRef":{"name":"unexpected-value","key":"pass"}}}
             ]);
-            let err = check_admission(&manifest, &actual).unwrap_err().to_string();
+            let err = check_admission(&manifest, manifest.as_json(), &actual)
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("env[1]") && !err.contains("unexpected-value"),
                 "{err}"
@@ -1607,14 +1779,14 @@ mod admission {
         actual["spec"]["policyTypes"] = json!(["Ingress"]);
         actual["spec"]["podSelector"] = json!({});
         actual["spec"]["ingress"][0]["ports"][0]["protocol"] = json!("TCP");
-        check_admission(&manifest, &actual)?;
+        check_admission(&manifest, manifest.as_json(), &actual)?;
         actual["spec"]["ingress"][0]["ports"][0]["port"] = json!(81);
-        assert!(check_admission(&manifest, &actual).is_err());
+        assert!(check_admission(&manifest, manifest.as_json(), &actual).is_err());
         let mut route = json!({"apiVersion":"networking.k8s.io/v1","kind":"Ingress",
             "metadata":{"name":"traffic"},"spec":{"rules":[{"host":"web.test"}]}});
         let manifest = Manifest::new(&route)?;
         route["spec"]["rules"][0]["host"] = json!("public.test");
-        assert!(check_admission(&manifest, &route).is_err());
+        assert!(check_admission(&manifest, manifest.as_json(), &route).is_err());
         Ok(())
     }
 }

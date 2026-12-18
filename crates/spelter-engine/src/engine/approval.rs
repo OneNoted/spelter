@@ -619,20 +619,12 @@ impl SavedPlan {
         // A deletion may take with it only what the review showed: what is
         // in a namespace can change between review and apply, and the base
         // that the display check compares changes after a partial apply.
-        let shown: std::collections::BTreeSet<(&str, crate::plan::Going)> = saved
-            .changes
-            .iter()
-            .flat_map(|change| {
-                change
-                    .going()
-                    .map(move |(_, going)| (change.id.as_str(), going))
-            })
-            .collect();
+        // What could not be looked into is compared by what it is, not by
+        // the reason a read gave.
+        let shown: std::collections::BTreeSet<crate::plan::Going> =
+            saved.changes.iter().flat_map(Change::going).collect();
         for change in &candidate.changes {
-            if let Some((_, going)) = change
-                .going()
-                .find(|(_, going)| !shown.contains(&(change.id.as_str(), going.clone())))
-            {
+            if let Some(going) = change.going().find(|going| !shown.contains(going)) {
                 return Err(Error::conflict(format!(
                     "{} would now also delete {going}, which the review did not show. Plan again",
                     change.id

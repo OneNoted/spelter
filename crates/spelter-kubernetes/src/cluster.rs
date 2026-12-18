@@ -42,6 +42,8 @@ type Discovery = BTreeMap<(String, String), (ApiResource, bool)>;
 pub(crate) struct Session {
     pub destination: String,
     pub(crate) client: Client,
+    /// How many requests the client has sent.
+    requests: Arc<std::sync::atomic::AtomicU64>,
     discovery: RwLock<Discovery>,
     kind_cluster: OnceCell<(Kind, String)>,
     kind_nodes: OnceCell<Vec<String>>,
@@ -58,6 +60,10 @@ pub struct Kubernetes {
     path: Option<PathBuf>,
     #[cfg(not(spelter_function))]
     session: Arc<OnceCell<Session>>,
+    /// Reads of a namespace in flight, which every deletion in it asked
+    /// about at the same time shares.
+    #[cfg(not(spelter_function))]
+    pub(crate) reads: crate::contents::Reads,
     pub(crate) timeout: Duration,
     #[cfg(not(spelter_function))]
     pub(crate) dev_kind: Option<Kind>,
@@ -70,6 +76,8 @@ impl Default for Kubernetes {
             path: None,
             #[cfg(not(spelter_function))]
             session: Arc::default(),
+            #[cfg(not(spelter_function))]
+            reads: Arc::default(),
             timeout: Duration::from_secs(180),
             #[cfg(not(spelter_function))]
             dev_kind: None,
@@ -148,9 +156,14 @@ impl Kubernetes {
                     .await
                     .with_context(|| format!("opening Kubernetes context {context}"))?;
                 let destination = Self::endpoint(&config)?;
+                let requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let client = kube::client::ClientBuilder::try_from(config)?
+                    .with_layer(&Counted(requests.clone()))
+                    .build();
                 Ok(Session {
                     destination,
-                    client: Client::try_from(config)?,
+                    client,
+                    requests,
                     discovery: RwLock::default(),
                     kind_cluster: OnceCell::new(),
                     kind_nodes: OnceCell::new(),
@@ -158,6 +171,17 @@ impl Kubernetes {
                 })
             })
             .await
+    }
+
+    /// How many requests this provider's client has sent to the API
+    /// server, to measure what a plan costs.
+    #[doc(hidden)]
+    pub async fn requests(&self) -> Result<u64> {
+        Ok(self
+            .session()
+            .await?
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn endpoint(config: &Config) -> Result<String> {
@@ -320,5 +344,41 @@ impl Kubernetes {
         let api =
             Api::<k8s_openapi::api::core::v1::Namespace>::all(self.session().await?.client.clone());
         Ok(api.get_opt(name).await?.is_some())
+    }
+}
+
+/// Counts the requests a client sends.
+#[cfg(not(spelter_function))]
+struct Counted(Arc<std::sync::atomic::AtomicU64>);
+
+#[cfg(not(spelter_function))]
+impl<S> tower::Layer<S> for Counted {
+    type Service = Counting<S>;
+
+    fn layer(&self, inner: S) -> Counting<S> {
+        Counting(inner, self.0.clone())
+    }
+}
+
+#[cfg(not(spelter_function))]
+#[derive(Clone)]
+struct Counting<S>(S, Arc<std::sync::atomic::AtomicU64>);
+
+#[cfg(not(spelter_function))]
+impl<S: tower::Service<R>, R> tower::Service<R> for Counting<S> {
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::result::Result<(), S::Error>> {
+        self.0.poll_ready(context)
+    }
+
+    fn call(&mut self, request: R) -> S::Future {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.call(request)
     }
 }

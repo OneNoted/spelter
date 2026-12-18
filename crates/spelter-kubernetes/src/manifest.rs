@@ -349,11 +349,6 @@ impl IntoManifest for Input<Manifest> {
 }
 
 impl Object {
-    /// Whether deleting it loses what cannot be recreated.
-    pub(crate) fn holds_data(&self) -> bool {
-        self.holds_data
-    }
-
     /// Whether it is kept on removal where neither it nor its scope says,
     /// for a namespace that knows what is declared in it.
     pub(crate) fn kept_by_default(mut self, kept: bool) -> Self {

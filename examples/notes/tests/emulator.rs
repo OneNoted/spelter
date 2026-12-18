@@ -2514,7 +2514,7 @@ async fn notes_under(app: &spelter::App) -> Result<Vec<String>> {
             change
                 .lines
                 .iter()
-                .filter_map(|line| line.text(change.action))
+                .map(|line| line.text(change.action))
                 .collect()
         })
         .unwrap_or_default())

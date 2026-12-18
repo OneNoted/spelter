@@ -315,38 +315,56 @@ pub struct Delete<'a> {
     pub attrs: Option<&'a Value>,
 }
 
-/// What the service deletes along with a generation, as its provider
-/// found it.
+/// What the service deletes along with a generation, besides the object
+/// itself, as its provider found it: [`Provider::contents`] answers it.
 ///
 /// A report, never a verdict: the engine decides from it, and from what
 /// the plan keeps, whether a plan may delete the generation and what the
 /// plan says under it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Contained {
-    /// What deleting it destroys of its own, in a few words that finish
-    /// "this also deletes ...": "the data in its volume". `None` for an
-    /// object that holds nothing of its own.
-    pub loses: Option<String>,
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Contents {
     /// Every other object that the service deletes along with it and that
-    /// someone could miss, such as what is in a namespace. Leave out what
-    /// the service made by itself and what merely follows from an object
-    /// listed here.
+    /// someone could miss, such as what is in a namespace, each once.
+    /// Leave out what the service made for the object by itself and nobody
+    /// would miss, such as the pods of a deployment.
     pub objects: Vec<Inside>,
-    /// What the provider could not look into, each in words that finish
-    /// "it could not read ...": "the Widgets in namespace shop, which this
-    /// identity may not list". Whatever is there goes too.
-    pub unseen: Vec<String>,
+    /// What the provider could not look into. Whatever is there goes too.
+    pub unseen: Vec<Unseen>,
 }
 
 /// An object deleted along with another.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Inside {
     /// Its physical address, exactly as its own provider's `physical_key`
-    /// gives it. The engine matches it, at the same destination, with what
-    /// the stack declares and keeps.
+    /// gives it. The engine matches it with what the stack declares and
+    /// keeps.
     pub address: String,
-    /// What deleting it destroys of its own, as [`Contained::loses`].
+    /// The destination of that address, as its own provider's
+    /// `destination` gives it, when it is not the destination of the
+    /// object deleted. `None` for the same destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// What deleting it destroys of its own, as [`Provider::holds`] says
+    /// it. This marks the object as holding data: deleting it then needs
+    /// the program's word. Keep it narrow, or the word is said by habit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loses: Option<String>,
+}
+
+/// Something a provider could not look into while finding what goes with
+/// a deletion.
+///
+/// `what` is its identity: the same words on every read for the same
+/// thing, never an error message, so that a saved plan and the check just
+/// before a deletion compare it. `why` may change from read to read.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Unseen {
+    /// What could not be looked into, as a noun: "the Secrets in namespace
+    /// shop", "the API group metrics.example/v1".
+    pub what: String,
+    /// Why, in a few words: "this identity may not list them", "its API
+    /// service is not available".
+    pub why: String,
 }
 
 /// A schema upgrade sees only the recorded properties. Identity, ownership,
@@ -474,16 +492,27 @@ pub trait Provider: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
-    /// What the service deletes along with this generation: what it holds
-    /// of its own, the other objects that go with it, and what the
-    /// provider could not look into.
+    /// What deleting this generation destroys of its own, in a few words
+    /// that finish "this also deletes ...": "the data in its volume".
+    /// `None` for an object that holds nothing of its own. Answer from the
+    /// props alone.
+    fn holds(&self, _identity: Identity<'_>, _props: &Sealed) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// What else the service deletes along with this generation: the
+    /// other objects that go with it, and what the provider could not look
+    /// into.
     ///
     /// The engine asks while planning, for a generation the plan deletes
     /// and for one whose removal the plan changes, and again just before
-    /// it deletes one. Read the service; never write. Report, never refuse:
-    /// the engine decides what a plan may delete.
-    fn contents<'a>(&'a self, _target: Observe<'a>) -> BoxFuture<'a, Result<Contained>> {
-        Box::pin(async { Ok(Contained::default()) })
+    /// it deletes one. It asks for every deletion of a plan at once, so a
+    /// provider can serve several from one read. Read the service; never
+    /// write. Report, never refuse: the engine decides what a plan may
+    /// delete. A read that failed for a while, rather than one the service
+    /// refuses, is an error, not something unseen.
+    fn contents<'a>(&'a self, _target: Observe<'a>) -> BoxFuture<'a, Result<Contents>> {
+        Box::pin(async { Ok(Contents::default()) })
     }
 
     /// Look for the resource in the cloud, from its identity and props.

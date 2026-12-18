@@ -412,8 +412,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             options.adopt = adopt;
             let (plan, saved) = if let Some(path) = out {
                 let (plan, saved) = if destroy {
-                    let doc = crate::Document::empty(app.name(), app.stage(&options)?);
-                    app.review_document(doc, &options).await?
+                    app.review_destroy(&options).await?
                 } else {
                     app.save_plan(&options).await?
                 };

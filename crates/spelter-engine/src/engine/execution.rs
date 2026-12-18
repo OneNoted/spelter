@@ -5,7 +5,7 @@ use super::{
     naming_id, walk,
 };
 use crate::graph::{Graph, Reservations};
-use crate::plan::{Action, Change, Decided, Going, Plan};
+use crate::plan::{Action, Change, Decided, Disposition, Going, Plan};
 use crate::resolve::{Attrs, Resolver};
 use crate::seal::{known, seal, settled};
 use futures_util::future::LocalBoxFuture;
@@ -39,23 +39,28 @@ struct Rows<'a> {
     stage: &'a str,
     rows: RefCell<BTreeMap<String, Row>>,
     claims: RefCell<Claims>,
-    /// What the plan showed going with each generation it deletes, by
-    /// resource and instance.
-    shown: BTreeMap<(String, String), BTreeSet<Going>>,
+    /// What the plan showed going: every object it deletes, and every
+    /// object and unseen thing it named going with one.
+    shown: BTreeSet<Going>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
     secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
 }
 
-/// What a plan showed going with each generation it deletes.
-fn shown(changes: &[Change]) -> BTreeMap<(String, String), BTreeSet<Going>> {
-    let mut shown = BTreeMap::<_, BTreeSet<Going>>::new();
+/// What a plan showed going: each generation it deletes, at its address,
+/// and what it named going with any of them. A deletion may take an object
+/// that another deletion of the plan names, or that the plan deletes
+/// itself, since it is said once, under the deletion that takes it most
+/// directly.
+fn shown(changes: &[Change]) -> BTreeSet<Going> {
+    let mut shown = BTreeSet::new();
     for change in changes {
-        for (generation, going) in change.going() {
-            shown
-                .entry((change.id.clone(), generation.to_owned()))
-                .or_default()
-                .insert(going);
+        for removal in &change.removals {
+            if removal.disposition != Disposition::Retain {
+                let own = removal.target.clone().unwrap_or(removal.instance.clone());
+                shown.insert(Going::Object(removal.destination.clone(), own));
+            }
         }
+        shown.extend(change.going());
     }
     shown
 }

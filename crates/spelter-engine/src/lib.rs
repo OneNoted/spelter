@@ -41,7 +41,7 @@ mod runtime;
 mod seal;
 mod selection;
 
-pub use advice::Advice;
+pub use advice::{Advice, Deletion};
 pub use drift::{Drift, DriftReport};
 pub use engine::approval::{AuthorizedEffect, Receipt, SavedPlan};
 pub use engine::{
@@ -54,15 +54,15 @@ pub use inspection::{
 };
 pub use plan::{
     Action, Change, Disposition, Gone, GrantChange, GrantKind, Line, Paint, Plan, PropChange,
-    Removal,
+    Removal, Stop,
 };
 pub use provider::{NoProgram, Providers};
 pub use runtime::Runtime;
 pub use seal::{SECRET, UNKNOWN};
 pub use selection::Selection;
 pub use spelter_core::{
-    Apply, Delete, Difference, Effect, Generation, Holder, Identity, LocalState, Lock, MemoryState,
-    NameOptions, Observe, Observed, Opaque, Partial, PlanRequest, Planned, Prior, Program,
-    Provider, Retired, Row, Seal, Sealed, StateStore, StateWriter, Status, Step, Transition, Veil,
-    physical_name, step,
+    Apply, Contents, Delete, Difference, Effect, Generation, Holder, Identity, Inside, LocalState,
+    Lock, MemoryState, NameOptions, Observe, Observed, Opaque, Partial, PlanRequest, Planned,
+    Prior, Program, Provider, Retired, Row, Seal, Sealed, StateStore, StateWriter, Status, Step,
+    Transition, Unseen, Veil, physical_name, step,
 };

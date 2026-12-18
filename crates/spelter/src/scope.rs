@@ -248,11 +248,10 @@ impl Scope {
                     name: stack.to_string(),
                     stage: stage.to_string(),
                 },
-                phase,
                 default_local,
                 run: Mutex::new(None),
                 #[cfg(not(spelter_function))]
-                declared: Mutex::new(Declared::default()),
+                declared: Mutex::new(Declared::new(phase == Phase::Dev)),
                 targets: Mutex::new(Targets::default()),
                 settling: Mutex::new(Vec::new()),
                 failed: Mutex::new(None),
@@ -262,6 +261,7 @@ impl Scope {
                 required: Mutex::new(Vec::new()),
                 #[cfg(not(spelter_function))]
                 registry: Mutex::new(Registry::default()),
+                phase,
             }),
             path: Arc::new(Vec::new()),
             bindings: Arc::default(),
