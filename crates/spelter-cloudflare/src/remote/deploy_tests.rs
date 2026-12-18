@@ -575,15 +575,16 @@ mod consumers {
         assert_eq!(error, refusal);
         let account = account.lock().unwrap();
         let queue = &account.queues.values().next().unwrap().name;
+        let consumer = account.consumers.values().next().unwrap();
+        assert_eq!(consumer.id, "replacement");
         assert!(
-            error.contains("replacement")
+            error.contains(&consumer.id)
                 && error.contains(queue)
                 && error.contains("Api")
-                && error.contains("wait for ever"),
+                && error.contains(&consumer.script),
             "{error}"
         );
         assert_eq!(account.writes.len(), before);
-        assert_eq!(account.consumers.values().next().unwrap().id, "replacement");
     }
 
     /// How a queue is delivered is its consumer's: changing it updates
