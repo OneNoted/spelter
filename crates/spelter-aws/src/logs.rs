@@ -37,9 +37,9 @@ pub struct GroupAttrs {
 /// - Its function's deploy made it a moment before, and tagged it as made
 ///   for that function. Its resource then creates it, as its plan said, by
 ///   taking it over.
-/// - It has no tags at all and is under the name of a function that this
-///   stack and stage deployed: the group Lambda made for that function
-///   before the group was a resource.
+/// - It has no tags at all and is under the name of a function that
+///   spelter deployed: the group Lambda made for that function before the
+///   group was a resource.
 ///
 /// Any other group of the same name is someone else's: one tagged by
 /// another instance, even under the name of this stack's function, one

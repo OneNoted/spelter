@@ -391,8 +391,8 @@ without it they are kept for ever.
 A group is the stack's by evidence, never by its name alone: its
 `spelter:instance` tag, or its record in state, or, for the untagged group
 Lambda made for a function deployed before the group was a resource, the
-tags of that function, which must be this stack's and stage's. That group
-is taken over on the next deploy. A group tagged by another instance is
+instance tag of that function. That group is taken over on the next
+deploy. A group tagged by another instance is
 someone else's, even under the function's name: drift reports it as
 `unowned`, and a deploy or destroy refuses to touch it. The refusal says
 how to go on: give the group back by removing that tag, or have the stack

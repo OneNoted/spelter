@@ -157,19 +157,20 @@ fn evidence(
     }
 }
 
-/// Whether `function` is a Lambda function that the stack and stage of
-/// `identity` deployed: it carries their tags. Its name ends in a suffix
-/// only that function's instance has, so the untagged group under its name
-/// is the one Lambda made for it.
+/// Whether `function` is a Lambda function spelter deployed: it carries
+/// an instance tag, the only tag a function has. Its name ends in a suffix
+/// only that instance has, so the untagged group under its name is the one
+/// Lambda made for it.
+///
+/// The tag does not say which stack deployed the function. A group
+/// declared by hand for another stack's function is therefore taken as
+/// this stack's if it has no tags at all; a function's own group never is
+/// another stack's.
 ///
 /// Lambda leaves a function's tags out when the caller may not list them
 /// (<https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html>).
 /// That is not an answer, and is refused as one.
-async fn deployed_here(
-    config: &aws_config::SdkConfig,
-    identity: Identity<'_>,
-    function: &str,
-) -> Result<bool> {
+async fn deployed_by_spelter(config: &aws_config::SdkConfig, function: &str) -> Result<bool> {
     let lambda = aws_sdk_lambda::Client::new(config);
     match lambda.get_function().function_name(function).send().await {
         Ok(found) => {
@@ -179,9 +180,9 @@ async fn deployed_here(
                     error.message()
                 )));
             }
-            Ok(found.tags().is_some_and(|tags| {
-                ownership::of_stage(identity, |key| tags.get(key).map(String::as_str))
-            }))
+            Ok(found
+                .tags()
+                .is_some_and(|tags| tags.contains_key(ownership::INSTANCE)))
         }
         Err(error) if is_missing(&error) => Ok(false),
         Err(error) => Err(describe(&error).context(format!("looking up function {function}"))),
@@ -202,7 +203,7 @@ async fn owner(
         Evidence::Is(owner) => owner,
         Evidence::MadeByLambda => {
             let function = function.unwrap_or_default();
-            if deployed_here(aws.config().await, identity, function).await? {
+            if deployed_by_spelter(aws.config().await, function).await? {
                 Owner::This
             } else {
                 Owner::Other

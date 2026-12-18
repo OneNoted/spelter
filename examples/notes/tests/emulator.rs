@@ -2207,45 +2207,22 @@ async fn group_of_another_instance() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn an_untagged_group_is_taken_only_under_a_function_this_stage_deployed() -> Result<()> {
+async fn an_untagged_group_is_taken_only_under_a_function_spelter_deployed() -> Result<()> {
     with_local_bootstrap(untagged_group()).await?
 }
 
 /// Lambda tags nothing it makes, so an untagged group under a function's
-/// name says nothing of whose it is. Its function does: the group is this
-/// stack's only if this stack and stage deployed that function. Under the
-/// name of no function, or of another stack's, it is someone else's.
+/// name says nothing of whose it is. Its function does: under the name of
+/// a function spelter deployed, the group is the one Lambda made for it,
+/// and is taken as the stack's. Under the name of no function it is
+/// someone else's.
 async fn untagged_group() -> Result<()> {
     use spelter_aws::logs;
     let config = spelter_aws::emulator::config().await?;
     let client = aws_sdk_cloudwatchlogs::Client::new(&config);
     let options = Options::stage("test");
-    // A stack that declares the log group of a function by its name.
-    let claiming = |stack: &str, state: &MemoryState, function: &str| {
-        let function = function.to_owned();
-        Stack::new(stack)
-            .state(state.clone())
-            .provide(spelter_aws::Aws::from_config(config.clone()))
-            .program(move |cx| {
-                let function = function.clone();
-                async move {
-                    cx.add(
-                        logs::Group::new("Taken", format!("/aws/lambda/{function}"))
-                            .function(function),
-                    );
-                    Ok(outputs! {})
-                }
-            })
-    };
-    let refused = |error: spelter::Error| {
-        let error = error.to_string();
-        assert!(
-            error.contains("already exists") && error.contains("--adopt"),
-            "{error}"
-        );
-    };
 
-    // No such function.
+    // No such function: a stack that declares the group by hand is refused.
     let stack = unique("notes-untagged");
     let nobody = format!("{stack}-nobody");
     let group = format!("/aws/lambda/{nobody}");
@@ -2254,13 +2231,25 @@ async fn untagged_group() -> Result<()> {
         .log_group_name(&group)
         .send()
         .await?;
-    let state = MemoryState::new();
-    refused(
-        claiming(&stack, &state, &nobody)
-            .deploy(&options)
-            .await
-            .map(drop)
-            .unwrap_err(),
+    let claimed = group.clone();
+    let refused = Stack::new(stack.as_str())
+        .state(MemoryState::new())
+        .provide(spelter_aws::Aws::from_config(config.clone()))
+        .program(move |cx| {
+            let (group, function) = (claimed.clone(), nobody.clone());
+            async move {
+                cx.add(logs::Group::new("Taken", group).function(function));
+                Ok(outputs! {})
+            }
+        })
+        .deploy(&options)
+        .await
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("already exists") && refused.contains("--adopt"),
+        "{refused}"
     );
     client
         .delete_log_group()
@@ -2268,53 +2257,63 @@ async fn untagged_group() -> Result<()> {
         .send()
         .await?;
 
-    // A function another stack deployed, whose group lost every tag.
-    let other = unique("notes-untagged-other");
-    let other_state = MemoryState::new();
-    let deployed = logged(&other, &other_state, config.clone(), true)
-        .deploy(&options)
-        .await?;
+    // A function this stack deployed, whose group has no tags and no
+    // record, as one Lambda made before the group was a resource: the
+    // deploy takes it without being asked to adopt, and tags it.
+    let stack = unique("notes-untagged-own");
+    let state = MemoryState::new();
+    let app = || logged(&stack, &state, config.clone(), true);
+    let deployed = app().deploy(&options).await?;
     let function: String = deployed.output("function")?;
     let group = format!("/aws/lambda/{function}");
-    let found = client
-        .describe_log_groups()
-        .log_group_name_prefix(&group)
-        .send()
-        .await?;
-    let arn = found.log_groups()[0].log_group_arn().unwrap().to_owned();
-    let tags = client
-        .list_tags_for_resource()
-        .resource_arn(&arn)
-        .send()
-        .await?;
-    let keys: Vec<String> = tags
-        .tags()
-        .into_iter()
-        .flatten()
-        .map(|t| t.0.clone())
-        .collect();
+    let tags_of = async || -> Result<Vec<String>> {
+        let found = client
+            .describe_log_groups()
+            .log_group_name_prefix(&group)
+            .send()
+            .await?;
+        let arn = found.log_groups()[0].log_group_arn().unwrap().to_owned();
+        let tags = client
+            .list_tags_for_resource()
+            .resource_arn(&arn)
+            .send()
+            .await?;
+        let mut keys: Vec<String> = tags
+            .tags()
+            .into_iter()
+            .flatten()
+            .map(|t| t.0.clone())
+            .collect();
+        keys.sort();
+        // The ARN travels with the keys, for the untag below.
+        keys.push(arn);
+        Ok(keys)
+    };
+    let mut keys = tags_of().await?;
+    let arn = keys.pop().unwrap();
     client
         .untag_resource()
         .resource_arn(&arn)
         .set_tag_keys(Some(keys))
         .send()
         .await?;
-    refused(
-        claiming(&stack, &state, &function)
-            .deploy(&options)
-            .await
-            .map(drop)
-            .unwrap_err(),
-    );
+    app().forget_state(&options, "ApiLogs").await?;
+    // It exists already and is this stack's, so the plan takes it, and
+    // the deploy does without `--adopt`.
+    let plan = app().plan(&options).await?;
     assert_eq!(
-        groups_named(&client, &group).await?,
-        std::slice::from_ref(&group)
+        plan.change("ApiLogs").map(|c| c.action),
+        Some(Action::Adopt),
+        "{plan}"
     );
-
-    // The stack that deployed the function has the group by its record.
-    logged(&other, &other_state, config.clone(), true)
-        .destroy(&options)
-        .await?;
+    app().deploy(&options).await?;
+    let mut keys = tags_of().await?;
+    keys.pop();
+    assert!(
+        keys.iter().any(|key| key == "spelter:instance"),
+        "the group was not tagged as this stack's: {keys:?}"
+    );
+    app().destroy(&options).await?;
     assert!(groups_named(&client, &group).await?.is_empty());
     Ok(())
 }
