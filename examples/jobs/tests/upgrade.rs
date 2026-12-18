@@ -38,10 +38,36 @@ fn deploy_earlier(stage: &str) {
     );
 }
 
+spelter::vars! {
+    /// What the consumer is given now and was not before.
+    pub Retries: u32 = 2;
+}
+
+/// The consumer as today's program has it: given a variable the earlier
+/// consumer was not, so that its code cannot start with the earlier
+/// configuration.
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct ConsumeDeps {
+    archive: spelter_aws::s3::PutObject<jobs::Archive>,
+    retries: Var<Retries>,
+}
+
+async fn consume(_: &ConsumeDeps, batch: spelter_aws::sqs::Batch<jobs::Jobs>) -> Result<()> {
+    batch.process(|_| async { Ok(()) }).await
+}
+
+/// Today's Jobs, its consumer given one variable more, deploying with
+/// `config`. Submit, which nothing here needs, goes.
 fn now(config: aws_config::SdkConfig) -> spelter::App {
     Stack::new("jobs")
         .provide(spelter_aws::Aws::from_config(config))
-        .program(jobs::stack)
+        .program(|cx| async move {
+            cx.add(jobs::Jobs);
+            cx.add(jobs::Publish);
+            cx.add(lambda::Function::new("Consume").handler(consume));
+            Ok(spelter::Outputs::default())
+        })
 }
 
 /// What a function runs: its code and its environment.
@@ -72,12 +98,11 @@ async fn serving(
 
 /// The calls after which the upgrade is killed: each that changes a
 /// function's code, configuration, versions or alias, or a mapping.
-const KILLED_AFTER: [&str; 5] = [
+const KILLED_AFTER: [&str; 4] = [
     "UpdateFunctionCode",
     "UpdateFunctionConfiguration",
     "PublishVersion",
     "CreateAlias",
-    "UpdateEventSourceMapping",
 ];
 
 #[tokio::test]
@@ -137,7 +162,11 @@ async fn upgrade() -> Result<()> {
             points = seen
                 .iter()
                 .enumerate()
-                .filter(|(_, op)| KILLED_AFTER.contains(&op.as_str()))
+                .filter(|(_, op)| {
+                    // The harness names an operation without a name of its
+                    // own by its request, as the mapping's update.
+                    KILLED_AFTER.contains(&op.as_str()) || op.contains("/event-source-mappings/")
+                })
                 .map(|(index, _)| index + 1)
                 .collect();
             println!("the upgrade's calls: {seen:?}");
@@ -164,25 +193,24 @@ async fn upgrade() -> Result<()> {
             }
             _ => serving(&lambda_client, &consumer, None).await?,
         };
-        // The earlier code with the earlier configuration, or today's with
-        // today's: never one with the other.
-        let earlier_code = reached.0 == earlier.0;
-        let earlier_configuration = reached.1 == earlier.1;
-        assert_eq!(
-            earlier_code,
-            earlier_configuration,
-            "{when}: the mapping starts {target}, which runs {} code with {} configuration",
-            if earlier_code {
-                "the earlier"
-            } else {
-                "today's"
-            },
-            if earlier_configuration {
-                "the earlier"
-            } else {
-                "today's"
-            },
-        );
+        // The earlier code with the configuration it was deployed with, or
+        // today's code with a configuration it starts with: never today's
+        // code with the earlier configuration.
+        if reached.0 == earlier.0 {
+            assert_eq!(
+                reached.1, earlier.1,
+                "{when}: the mapping starts {target}, the earlier code with another configuration"
+            );
+        } else {
+            let environment = reached.1.clone().unwrap_or_default();
+            lambda::testing::cold_start::<ConsumeDeps>(&config, &environment)
+                .await
+                .map_err(|error| {
+                    error.context(format!(
+                        "{when}: the mapping starts {target}, today's code, which cannot start"
+                    ))
+                })?;
+        }
 
         if !finished {
             now(config.clone()).deploy(&options).await?;
