@@ -27,6 +27,7 @@ pub struct Obj {
     pub kind: String,
     /// The plural resource name, for kubectl.
     pub resource: String,
+    pub version: String,
     pub ns: Option<String>,
     pub name: String,
     pub owners: Vec<Owner>,
@@ -55,6 +56,51 @@ impl Obj {
             self.ns.as_deref().unwrap_or("-"),
             self.name
         )
+    }
+
+    pub async fn record_adoption(&mut self, client: Client) {
+        use futures_util::{TryStreamExt, pin_mut};
+        use kube::api::{WatchEvent, WatchParams};
+        let resource = match (self.group.as_str(), self.kind.as_str()) {
+            ("", "Pod") => ApiResource::erase::<k8s_openapi::api::core::v1::Pod>(&()),
+            ("apps", "ReplicaSet") => {
+                ApiResource::erase::<k8s_openapi::api::apps::v1::ReplicaSet>(&())
+            }
+            _ => return,
+        };
+        let Some(ns) = &self.ns else { return };
+        let api = Api::<DynamicObject>::namespaced_with(client, ns, &resource);
+        let params = WatchParams::default()
+            .fields(&format!("metadata.name={}", self.name))
+            .timeout(5);
+        let Ok(stream) = api.watch(&params, &self.version).await else {
+            return;
+        };
+        pin_mut!(stream);
+        while let Ok(Some(event)) = stream.try_next().await {
+            let item = match event {
+                WatchEvent::Modified(item) | WatchEvent::Deleted(item) => item,
+                _ => continue,
+            };
+            if item.metadata.uid.as_deref() != Some(&self.uid) {
+                break;
+            }
+            if let Some(owner) = item
+                .metadata
+                .owner_references
+                .into_iter()
+                .flatten()
+                .find(|r| r.controller == Some(true))
+            {
+                self.owners.push(Owner {
+                    uid: owner.uid,
+                    name: owner.name,
+                    kind: owner.kind,
+                    controller: true,
+                });
+                break;
+            }
+        }
     }
 
     pub fn label(&self, key: &str) -> Option<&str> {
@@ -151,7 +197,11 @@ async fn kinds(client: &Client) -> Vec<ApiResource> {
         // Events come and go by themselves, expiring after the API
         // server's --event-ttl, an hour by default; nobody keeps them:
         // https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
-        .filter(|r| r.kind != "Event")
+        // https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/
+        .filter(|r| {
+            !(r.kind == "Event" && matches!(r.group.as_str(), "" | "events.k8s.io"))
+                && r.group != "metrics.k8s.io"
+        })
         .collect()
 }
 
@@ -212,6 +262,7 @@ pub async fn take(client: &Client) -> Snapshot {
                 uid.clone(),
                 Obj {
                     uid: uid.clone(),
+                    version: meta.resource_version.clone().unwrap_or_default(),
                     group: resource.group.clone(),
                     kind: resource.kind.clone(),
                     resource: if resource.group.is_empty() {

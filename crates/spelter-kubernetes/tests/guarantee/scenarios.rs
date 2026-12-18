@@ -12,6 +12,11 @@ fn labels(tag: &str) -> Value {
     json!({ "review-scenario": tag })
 }
 
+fn release_fields(api: &str) -> Value {
+    json!({"metadata":{"managedFields":[{"manager":"fixture","operation":"Update","apiVersion":api,
+        "fieldsType":"FieldsV1","fieldsV1":{"f:metadata":{"f:labels":{"f:review-scenario":{}}}}}]}})
+}
+
 fn meta(tag: &str, name: &str, ns: Option<&str>, owners: Value) -> Value {
     let mut m = json!({"name": name, "labels": labels(tag)});
     if let Some(ns) = ns {
@@ -96,11 +101,15 @@ fn deployment(tag: &str, name: &str, ephemeral: bool, selector: &str) -> Value {
 
 fn stateful_set(tag: &str, name: &str, replicas: u32, deleted: &str, scaled: &str) -> Value {
     let l = json!({"app": name});
+    let mut files = container(&["files"]);
+    files["image"] = json!(
+        "docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+    );
     json!({"apiVersion":"apps/v1","kind":"StatefulSet","metadata": meta(tag, name, None, Value::Null),
         "spec":{"replicas":replicas,"serviceName":name,"selector":{"matchLabels":l},
             "persistentVolumeClaimRetentionPolicy":{"whenDeleted":deleted,"whenScaled":scaled},
             "template":{"metadata":{"labels":l},"spec":{"terminationGracePeriodSeconds":0,
-                "containers":[container(&["files"])]}},
+                "containers":[files]}},
             "volumeClaimTemplates":[{"metadata":{"name":"files"},"spec":{
                 "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}]}})
 }
@@ -170,8 +179,36 @@ impl Book {
     fn add(&mut self, name: impl Into<String>, setup: Vec<Step>, op: Op, expect: &'static str) {
         let tag = self.tag();
         self.all.push(Scenario {
-            name: name.into(),
+            name: format!(
+                "[{}] {}",
+                match self.all.len() + 1 {
+                    35..=37
+                    | 87
+                    | 90..=92
+                    | 94
+                    | 117..=119
+                    | 121
+                    | 134
+                    | 139
+                    | 143
+                    | 144
+                    | 152
+                    | 165..=170
+                    | 173..=177
+                    | 187
+                    | 193
+                    | 194
+                    | 197..=202 => "claims and volumes on writes",
+                    114 | 153 | 161..=164 => "Job lifetime",
+                    93 | 115 | 116 | 149..=151 | 154..=160 | 171 | 172 => "controller replacement",
+                    85 | 97 | 140..=142 => "finalizers",
+                    _ => "deletion and cascade",
+                },
+                name.into()
+            ),
             tag,
+            bound: None,
+            check_files: false,
             setup,
             op,
             expect,
@@ -183,6 +220,8 @@ impl Book {
 
 #[path = "review.rs"]
 mod review;
+#[path = "review6.rs"]
+mod review6;
 #[path = "scope.rs"]
 mod scope;
 
@@ -237,7 +276,11 @@ pub fn all() -> Vec<Scenario> {
                 Step::Bind(a.clone(), "files".into()),
             ],
             Op::Destroy,
-            if ns_pol.is_some() { "go" } else { "refuse" },
+            if ns_pol.is_some() {
+                "go"
+            } else {
+                "(the data in it)"
+            },
         );
         // 1c. a Deployment with a generic ephemeral volume.
         let t = book.tag();
@@ -435,7 +478,11 @@ pub fn all() -> Vec<Scenario> {
                 Step::Bind(a.clone(), "deep".into()),
             ],
             Op::Deploy(vec![]),
-            if pol.is_some() { "go" } else { "refuse" },
+            if pol.is_some() {
+                "go"
+            } else {
+                "(the data in it)"
+            },
         );
     }
     {
@@ -569,7 +616,7 @@ pub fn all() -> Vec<Scenario> {
                     json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false)]}})),
             ],
             Op::Deploy(vec![]),
-            "refuse",
+            "(the data in it)",
         );
         // 2j. a bare Pod with a generic ephemeral volume.
         let t = book.tag();
@@ -598,7 +645,7 @@ pub fn all() -> Vec<Scenario> {
                     json!({"metadata":{"ownerReferences":[owner("v1","ConfigMap","configmaps",&a,"a",false)]}})),
             ],
             Op::Deploy(vec![obj("b", Some(&a), cm(&t, "b", None, vec![]), None)]),
-            "refuse",
+            "the plan declares that object",
         );
         // 2l. the same, as a partial deploy that replaces A.
         let t = book.tag();
@@ -621,7 +668,7 @@ pub fn all() -> Vec<Scenario> {
                 ],
                 vec!["a".into()],
             ),
-            "refuse",
+            "that object as",
         );
         // 2m. a Service declared, a selectorless one's hand-made slice.
         let t = book.tag();
@@ -673,7 +720,7 @@ pub fn all() -> Vec<Scenario> {
         );
     }
     for (scaled, pol, expect) in [
-        ("Delete", None, "refuse"),
+        ("Delete", None, "(the data in it)"),
         ("Delete", Some(Pol::Destroy), "go"),
         ("Retain", None, "go"),
     ] {
@@ -735,7 +782,7 @@ pub fn all() -> Vec<Scenario> {
                 ),
             ])],
             Op::Destroy,
-            "refuse",
+            "the plan keeps that object",
         );
     }
 
@@ -947,7 +994,7 @@ pub fn all() -> Vec<Scenario> {
                 cr(&t, "Widget", "w", None, vec![]),
                 None,
             )]),
-            "refuse",
+            "the plan declares that object",
         );
     }
 
@@ -1020,7 +1067,7 @@ pub fn all() -> Vec<Scenario> {
             Op::Deploy(vec![]),
             // Kubernetes keeps a volume while a claim is bound to it, and
             // the plan keeps the claim: it would wait for ever.
-            "refuse",
+            "cannot be deleted while",
         );
 
         let t = book.tag();
@@ -1321,7 +1368,7 @@ pub fn all() -> Vec<Scenario> {
                     vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
                 ))],
             ),
-            "refuse",
+            "which the review did not show",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -1335,7 +1382,7 @@ pub fn all() -> Vec<Scenario> {
                 Step::Create(pvc(&t, "late", Some(&a), vec![])),
                 Step::Bind(a.clone(), "late".into()),
             ]),
-            "refuse",
+            "which the review did not show",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -1346,7 +1393,7 @@ pub fn all() -> Vec<Scenario> {
                 obj("page", Some(&a), cm(&t, "page", None, vec![]), None),
             ])],
             Op::SavedDestroy(vec![Step::Create(secret(&t, "late", &a, vec![]))]),
-            "refuse",
+            "which the review did not show",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -1651,7 +1698,7 @@ pub fn all() -> Vec<Scenario> {
                 stateful_set(&t, "db", 0, "Retain", "Delete"),
                 None,
             )]),
-            "refuse",
+            "(the data in it)",
         );
         // Change only the retention policy of a StatefulSet: Retain to Delete.
         let t = book.tag();
@@ -1692,7 +1739,7 @@ pub fn all() -> Vec<Scenario> {
                     json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false)]}})),
             ],
             Op::Deploy(vec![]),
-            "refuse",
+            "(the data in it)",
         );
     }
 
@@ -1748,7 +1795,7 @@ pub fn all() -> Vec<Scenario> {
                 stateful_set(&t, "db", 1, "Retain", "Delete"),
                 Some(Pol::Destroy),
             )]),
-            "",
+            "go",
         );
         // A claim template removed.
         let t = book.tag();
@@ -1774,7 +1821,7 @@ pub fn all() -> Vec<Scenario> {
                 )]),
             ],
             Op::Deploy(vec![obj("db", Some(&a), bare, Some(Pol::Destroy))]),
-            "",
+            "cannot change volumeClaimTemplates in place",
         );
         // A Deployment that drops its generic ephemeral volume: the old
         // pods' scratch goes with them, as a rollout's always does.
@@ -1836,7 +1883,7 @@ pub fn all() -> Vec<Scenario> {
                 ]),
             ],
             Op::Deploy(vec![obj("web", Some(&a), mounted, None)]),
-            "refuse",
+            "cannot be deleted while",
         );
         // A Service without a selector, and its Endpoints made by hand:
         // the endpoints controller deletes them by name with it.
@@ -1913,7 +1960,11 @@ pub fn all() -> Vec<Scenario> {
                 ),
                 setup,
                 Op::Destroy,
-                if pol.is_some() { "go" } else { "refuse" },
+                if pol.is_some() {
+                    "go"
+                } else {
+                    "VolumeSnapshotContent"
+                },
             );
         }
         // A bare Pod with the default service account's token mounted.
@@ -2035,6 +2086,8 @@ pub fn all() -> Vec<Scenario> {
     // what other controllers delete on a change to their own object, and
     // what the guide puts outside the guarantee.
     scope::more(&mut book);
+
+    review6::more(&mut book);
 
     book.all
 }

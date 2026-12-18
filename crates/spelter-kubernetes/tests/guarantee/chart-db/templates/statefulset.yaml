@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  labels:
+    review-scenario: {{ .Values.tag | quote }}
+spec:
+  replicas: {{ .Values.replicas }}
+  serviceName: db
+  selector:
+    matchLabels:
+      app: db
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Delete
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: c
+          image: docker.io/library/alpine:3.23
+          command: ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done"]
+          volumeMounts:
+            - name: files
+              mountPath: /files
+  volumeClaimTemplates:
+    - metadata:
+        name: files
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Mi

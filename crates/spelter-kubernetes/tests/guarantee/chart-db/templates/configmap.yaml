@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: page
+  labels:
+    review-scenario: {{ .Values.tag | quote }}
+data:
+  a: b

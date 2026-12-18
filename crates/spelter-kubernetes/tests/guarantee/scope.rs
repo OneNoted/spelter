@@ -253,25 +253,34 @@ pub(super) fn more(book: &mut Book) {
                 ]),
             ],
             Op::Deploy(vec![obj("run", Some(&a), ttl, None)]),
-            "refuse",
+            "ttl 3600",
         );
     }
 
-    // What names a pod as owner goes with the pod, whenever the pod goes:
-    // outside the guarantee, and recorded as such.
     {
         let t = book.tag();
         let a = format!("{t}-a");
         book.add(
-            "update a Deployment's template: a Secret owned by its pod (outside the guarantee)",
+            "roll out a Deployment while deleting a ConfigMap: contrast the Secret each owns",
             vec![
                 Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "web",
-                    Some(&a),
-                    deployment(&t, "web", false, "x"),
-                    None,
-                )]),
+                Step::Deploy(vec![
+                    obj("web", Some(&a), deployment(&t, "web", false, "x"), None),
+                    obj("parent", Some(&a), cm(&t, "parent", None, vec![]), None),
+                ]),
+                Step::Create(secret(
+                    &t,
+                    "declared-route",
+                    &a,
+                    vec![super::owner(
+                        "v1",
+                        "ConfigMap",
+                        "configmaps",
+                        &a,
+                        "parent",
+                        false,
+                    )],
+                )),
                 Step::OwnedByFirst(
                     a.clone(),
                     "pods".into(),
