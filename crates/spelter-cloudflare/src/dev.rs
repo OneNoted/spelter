@@ -98,11 +98,17 @@ fn state(root: &Path) -> LocalState {
 /// Deploy the stack against local stand-ins and return the Workers'
 /// configurations, the one Wrangler serves first.
 async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<String>> {
-    let directory = local_dir().join("dev");
-    let live = crate::build::LOCAL
+    let keys = local_dir().join("dev");
+    let root = std::env::var_os(RELOAD_DIR)
+        .map_or_else(local_dir, |dir| std::path::PathBuf::from(dir).join("local"));
+    let directory = root.join("dev");
+    let live = crate::local::ROOT
         .scope(
-            true,
-            app.deploy_dev_cached(stage, Cloudflare::local(), &directory),
+            root,
+            crate::build::LOCAL.scope(
+                true,
+                app.deploy_dev_cached_in(stage, Cloudflare::local(), &directory, &keys),
+            ),
         )
         .await?;
     let workers = live.resources_of::<Worker<()>>()?;

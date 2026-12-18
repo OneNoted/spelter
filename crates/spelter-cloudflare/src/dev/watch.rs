@@ -75,7 +75,6 @@ async fn fork_stage(stack: &str, stage: &str, configs: &[String], root: &Path) -
             std::fs::copy(config, config_at(root, config)?)?;
         }
         let lock = destination.lock(stack, stage).await?;
-        std::fs::copy(local_dir().join("dev/dev.key"), root.join("dev/dev.key"))?;
         lock.run(async |writer| writer.restore(&archive).await)
             .await
     })
@@ -241,7 +240,7 @@ pub(super) async fn serve(
             ])
             .args(function.as_deref())
             .env(super::RELOAD_DIR, reloads.path())
-            .env("SPELTER_DIR", &root)
+            .env("SPELTER_DIR", local_dir())
             .env_remove(crate::build::PREBUILT_WASM)
             .stderr(Stdio::inherit())
             .kill_on_drop(true);

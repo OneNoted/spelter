@@ -1421,6 +1421,43 @@ impl LocalState {
         LocalState::new(directory.join("state"))
     }
 
+    fn acquire(&self, stack: &str, stage: &str) -> Result<StageFileLock> {
+        let directory = self.stage_directory(stack, stage);
+        ensure_directory(&directory)?;
+        let path = directory.join("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening the lock file {}", path.display()))?;
+        file.sync_all()?;
+        sync_parent(&path)?;
+        lock_file(file, stack, stage)
+    }
+
+    pub async fn prepare_scratch(
+        &self,
+        stack: &str,
+        stage: &str,
+        verify: impl AsyncFnOnce(&StateArchive) -> Result<()>,
+    ) -> Result<bool> {
+        crate::Document::empty(stack, stage).check()?;
+        let _held = self.acquire(stack, stage)?;
+        let result = match StateArchive::read(self, stack, stage).await {
+            Ok(archive) => verify(&archive).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => Ok(false),
+            Err(error) if error.kind() == crate::ErrorKind::Invalid => {
+                self.write_archive(&StateArchive::empty(stack, stage))?;
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn stage_directory(&self, stack: &str, stage: &str) -> PathBuf {
         self.root.join(stack).join(stage)
     }
@@ -1677,18 +1714,7 @@ impl StateStore for LocalState {
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         Box::pin(async move {
             let directory = self.stage_directory(stack, stage);
-            ensure_directory(&directory)?;
-            let path = directory.join("lock");
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .with_context(|| format!("opening the lock file {}", path.display()))?;
-            // Never rename a lock file: the OS lock belongs to the open inode.
-            file.sync_all()?;
-            sync_parent(&path)?;
-            let held = lock_file(file, stack, stage)?;
+            let held = self.acquire(stack, stage)?;
             // Only the lock holder can know these are abandoned writes.
             for dir in [&directory, &directory.join("resources")] {
                 for path in read_directory(dir)? {

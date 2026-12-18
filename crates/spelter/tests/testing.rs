@@ -227,15 +227,57 @@ async fn cached_dev_uses_only_its_own_private_key_across_rebuilds() -> Result<()
         .await?;
     let other_key = std::fs::read(other.path().join("dev.key"))?;
     assert_ne!(other_key, key);
-    std::fs::write(&path, other_key)?;
-    assert!(deploy().await.is_err());
-    std::fs::write(&path, &key[..31])?;
+    for replacement in [Some(other_key), Some(key[..31].to_vec()), None] {
+        match replacement {
+            Some(data) => std::fs::write(&path, data)?,
+            None => std::fs::remove_file(&path)?,
+        }
+        assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+        assert_eq!(std::fs::metadata(&path)?.len(), 32);
+        assert_eq!(deploy().await?.action("Data"), Some(Action::Noop));
+    }
+    let stage = cache.path().join("state/suite/dev");
+    let wrapped = stage.join("key.json");
+    std::fs::remove_file(&wrapped)?;
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+    let mut record: spelter::serde_json::Value =
+        spelter::serde_json::from_slice(&std::fs::read(&wrapped)?)?;
+    record["source"] = "passphrase".into();
+    std::fs::write(&wrapped, spelter::serde_json::to_vec(&record)?)?;
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+    std::fs::remove_file(&wrapped)?;
+    std::fs::remove_file(stage.join("resources/$format.json"))?;
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Noop));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_scratch_recovery_respects_locks_and_remote_rows() -> Result<()> {
+    use spelter::{LocalState, StateStore};
+    let cache = tempfile::tempdir()?;
+    let state = LocalState::new(cache.path().join("state"));
+    let cloud = Cloud::default();
+    let app = Stack::new("suite")
+        .state(state.clone())
+        .provide(cloud.clone())
+        .program(|cx| async move {
+            cx.add(Widget::new("Data"));
+            Ok(())
+        });
+    let opts = Options::stage("dev");
+    app.deploy(&opts).await?;
+    let before = app.export_state(&opts).await?;
+    let dev = || app.deploy_dev_cached("dev", Cloud::default(), cache.path());
+    let held = state.lock("suite", "dev").await?;
+    assert!(dev().await.is_err());
+    drop(held);
+    let error = dev().await.unwrap_err().to_string();
     assert!(
-        deploy()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("damaged dev key")
+        error.contains(cache.path().join("state/suite/dev").to_str().unwrap())
+            && error.contains("unmanaged"),
+        "{error}"
     );
+    assert_eq!(app.export_state(&opts).await?, before);
     Ok(())
 }

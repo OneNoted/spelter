@@ -73,11 +73,14 @@ fn scratch_runtime() -> Result<&'static Runtime> {
 
 fn cached_runtime(directory: &Path) -> Result<Runtime> {
     let path = directory.join("dev.key");
-    if !path.try_exists()? {
+    let missing = !path.try_exists()?;
+    if missing || std::fs::metadata(&path)?.len() != 32 {
         std::fs::create_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         file.write_all(&scratch_key()?)?;
-        if let Err(error) = file.persist_noclobber(&path)
+        if !missing {
+            file.persist(&path).map_err(|error| error.error)?;
+        } else if let Err(error) = file.persist_noclobber(&path)
             && error.error.kind() != std::io::ErrorKind::AlreadyExists
         {
             return Err(error.error.into());
@@ -213,8 +216,45 @@ impl App {
         provider: P,
         directory: &Path,
     ) -> Result<Deployment> {
-        let state = LocalState::new(directory.join("state"));
-        self.deploy_dev_with(stage, provider, &state, &cached_runtime(directory)?)
+        self.deploy_dev_cached_in(stage, provider, directory, directory)
+            .await
+    }
+
+    pub async fn deploy_dev_cached_in<P: crate::Manages>(
+        &self,
+        stage: &str,
+        provider: P,
+        directory: &Path,
+        keys: &Path,
+    ) -> Result<Deployment> {
+        let root = directory.join("state");
+        let state = LocalState::new(&root);
+        let runtime = cached_runtime(keys)
+            .with_context(|| format!("opening the dev key in {}", keys.display()))?;
+        let path = root.join(&self.name).join(stage);
+        let discarded = state
+            .prepare_scratch(&self.name, stage, async |archive| {
+                let remote = archive.rows.values().any(|row| {
+                    row.kind() != spelter_core::ACTION
+                        && (!row.current().provider().local
+                            || row.retired().iter().any(|old| !old.provider().local))
+                });
+                if remote {
+                    return Err(Error::conflict(
+                        "dev state names remote resources. Deleting it leaves those objects unmanaged",
+                    ));
+                }
+                runtime.verify_archive(archive).await
+            })
+            .await
+            .with_context(|| format!("checking dev cache {}", path.display()))?;
+        if discarded {
+            eprintln!(
+                "Discarded incompatible dev cache at {}. Rebuilding local state.",
+                path.display()
+            );
+        }
+        self.deploy_dev_with(stage, provider, &state, &runtime)
             .await
     }
 
