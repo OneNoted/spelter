@@ -214,10 +214,16 @@ impl Provider<RandomSecret> for Kubernetes {
             name: req.props.name.clone(),
             uid,
         };
+        // A generated Secret's value is known only to the generation that
+        // made it, so no other one is ever taken over, even when adopting.
         Ok(Some(if owned {
             Found::Owned(attrs)
         } else {
-            Found::Unowned(attrs)
+            let holder = format!(
+                "whoever wrote Secret {}: Spelter never takes over a generated Secret",
+                req.props.name
+            );
+            Found::Held(attrs, spelter::Holder::Claimed(holder))
         }))
     }
 
@@ -233,7 +239,9 @@ impl Provider<RandomSecret> for Kubernetes {
         {
             return match found {
                 Found::Owned(attrs) => Ok(attrs),
-                Found::Unowned(_) => Err(Error::conflict("will not take over a Secret")),
+                Found::Unowned(_) | Found::Held(..) => {
+                    Err(Error::conflict("will not take over a Secret"))
+                }
             };
         }
         if req.prior.is_some() || req.attrs.is_some() {

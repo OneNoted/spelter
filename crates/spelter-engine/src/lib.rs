@@ -24,6 +24,7 @@
 //! - **Secret inputs are fingerprinted.** Generated secrets require encrypted storage.
 //! - **One deploy per stage at a time**, and a bound on concurrent calls.
 
+mod advice;
 mod drift;
 mod encrypted;
 mod engine;
@@ -40,6 +41,7 @@ mod runtime;
 mod seal;
 mod selection;
 
+pub use advice::Advice;
 pub use drift::{Drift, DriftReport};
 pub use engine::approval::{AuthorizedEffect, Receipt, SavedPlan};
 pub use engine::{
@@ -58,7 +60,7 @@ pub use runtime::Runtime;
 pub use seal::{SECRET, UNKNOWN};
 pub use selection::Selection;
 pub use spelter_core::{
-    Apply, Delete, Difference, Effect, Generation, Identity, LocalState, Lock, MemoryState,
+    Apply, Delete, Difference, Effect, Generation, Holder, Identity, LocalState, Lock, MemoryState,
     NameOptions, Observe, Observed, Opaque, Partial, PlanRequest, Planned, Prior, Program,
     Provider, Retired, Row, Seal, Sealed, StateStore, StateWriter, Status, Step, Transition, Veil,
     physical_name, step,

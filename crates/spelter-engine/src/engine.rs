@@ -6,21 +6,21 @@ mod claims;
 mod execution;
 mod planning;
 
-use crate::Drift;
 use crate::graph::{Graph, Reservations};
 use crate::plan::{Action, Change, Decided, Diff, Plan, diff};
 use crate::provider::Providers;
 use crate::resolve::{Attrs, agree, secret_key, secrets_of};
 use crate::runtime::Runtime;
 use crate::seal::{Veil, known};
+use crate::{Advice, Drift};
 pub(crate) use claims::Claims;
 use futures_util::future::{BoxFuture, LocalBoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use spelter_core::{
-    Data, Document, Effect, Error, ErrorKind, Hidden, Identity, Inputs, Observe, Observed, Opaque,
-    Partial, PlanRequest, Prior, Program, Provider, Resource, Result, ResultExt, Row, Sealed,
-    StateStore, Status, Step, Tree,
+    Data, Document, Effect, Error, ErrorKind, Hidden, Holder, Identity, Inputs, Observe, Observed,
+    Opaque, Partial, PlanRequest, Prior, Program, Provider, Resource, Result, ResultExt, Row,
+    Sealed, StateStore, Status, Step, Tree,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -151,6 +151,9 @@ pub struct Options {
     pub concurrency: usize,
     /// How long to keep retrying a provider that says it is not ready.
     pub patience: Duration,
+    /// How a refusal says what to write, in the language of the program.
+    /// The default speaks for the Rust SDK ([`Advice::rust`]).
+    pub advise: fn(&Advice) -> String,
 }
 
 impl Default for Options {
@@ -162,6 +165,7 @@ impl Default for Options {
             force: false,
             concurrency: 16,
             patience: Duration::from_secs(180),
+            advise: Advice::rust,
         }
     }
 }
@@ -370,6 +374,28 @@ fn kept_earlier() -> Error {
     Error::conflict(
         "it already exists: it was kept by an earlier deploy or destroy of this stack and stage; deploy with --adopt to take it back",
     )
+}
+
+/// The generations of a stage, by instance: which resource each belongs
+/// to, and which resources the program declares.
+pub(crate) struct Generations {
+    owners: BTreeMap<String, String>,
+    declared: std::collections::BTreeSet<String>,
+}
+
+pub(crate) fn generations<'a>(
+    rows: impl IntoIterator<Item = &'a Row>,
+    document: &Document,
+) -> Generations {
+    let mut owners = BTreeMap::new();
+    for row in rows {
+        let current = std::iter::once(row.current().instance());
+        for instance in current.chain(row.retired().iter().map(|old| old.instance())) {
+            owners.insert(instance.to_owned(), row.id().to_owned());
+        }
+    }
+    let declared = document.resources.iter().map(|r| r.id.clone()).collect();
+    Generations { owners, declared }
 }
 
 // A unit action returns JSON null. Wrap results so the serialized row
@@ -843,6 +869,9 @@ impl<'e> Engine<'e> {
     /// Select the physical generation *before* recording intent or deleting
     /// anything. The requested address can belong to a retired generation
     /// when a previous replacement failed, even after its create succeeded.
+    /// `generations` are the stage's, by instance, to tell who holds an
+    /// object that another generation wrote.
+    #[allow(clippy::too_many_arguments)]
     async fn target(
         &self,
         provider: &dyn Provider,
@@ -851,6 +880,7 @@ impl<'e> Engine<'e> {
         props: &Sealed,
         row: Option<&Row>,
         delete_first: bool,
+        generations: &Generations,
     ) -> Result<Target> {
         let mut identity = candidate;
         // The retiring generation can own the very address we are about
@@ -951,29 +981,13 @@ impl<'e> Engine<'e> {
         if recreating && observed.is_some() {
             return Err(Error::conflict("the missing object reappeared. Plan again"));
         }
-        if let Some(found) = observed.as_ref().filter(|found| !found.owned) {
+        if let Some(found) = observed.as_ref().filter(|found| !found.is_ours()) {
             if retiring.is_some() {
                 return Err(Error::conflict(
                     "the generation to delete no longer owns its target",
                 ));
             }
-            // Adoption disabled on a resource refuses what this stack did
-            // not create. What it created and let go is taken back like
-            // anything else, with --adopt.
-            let allowed = match resource.adopt {
-                Some(true) => true,
-                Some(false) => found.released && self.options.adopt,
-                None => self.options.adopt,
-            };
-            if !allowed {
-                return Err(if found.released {
-                    kept_earlier()
-                } else if resource.adopt == Some(false) {
-                    Error::conflict("it already exists and adoption is disabled on this resource")
-                } else {
-                    already_exists()
-                });
-            }
+            self.may_take(resource, &found.holder, generations)?;
         }
         Ok(Target {
             instance: identity.instance.to_owned(),
@@ -981,6 +995,56 @@ impl<'e> Engine<'e> {
             // different replacement address can still require adoption.
             observed: observed.filter(|_| retiring.is_none()),
         })
+    }
+
+    /// Whether a plan may take an object that `holder` holds for
+    /// `resource`, decided from the stage's generations. Every refusal
+    /// happens while planning, before anything is written, and again
+    /// before a create or a replacement.
+    fn may_take(
+        &self,
+        resource: &Resource,
+        holder: &Holder,
+        generations: &Generations,
+    ) -> Result<()> {
+        let adopt = resource.adopt.unwrap_or(self.options.adopt);
+        match holder {
+            Holder::Ours => Ok(()),
+            // Another resource of this stage holds it: taking it would
+            // leave that resource managing an object it no longer has.
+            Holder::Generation(instance) => match generations.owners.get(instance) {
+                Some(old) if *old == resource.id => Err(Error::conflict(
+                    "another generation of this resource holds the object. Deploy again to finish what an earlier deploy left in progress",
+                )),
+                Some(old) if generations.declared.contains(old) => Err(Error::conflict(format!(
+                    "it is held by {old}, which the program declares too: {old} and {} claim the same physical object",
+                    resource.id
+                ))),
+                Some(old) => {
+                    let advice = (self.options.advise)(&Advice::Rename {
+                        id: resource.id.clone(),
+                        old: old.clone(),
+                    });
+                    Err(Error::conflict(format!(
+                        "it is held by {old}, another resource of this stack and stage, and one object cannot belong to two. {advice}"
+                    )))
+                }
+                // No generation of the stage has it: an earlier deploy or
+                // destroy let it go. It is taken back as anything else is,
+                // with adoption, even where the resource disables adoption
+                // of what this stack did not write.
+                None if self.options.adopt || resource.adopt == Some(true) => Ok(()),
+                None => Err(kept_earlier()),
+            },
+            Holder::Foreign if adopt => Ok(()),
+            Holder::Foreign if resource.adopt == Some(false) => Err(Error::conflict(
+                "it already exists and adoption is disabled on this resource",
+            )),
+            Holder::Foreign => Err(already_exists()),
+            Holder::Claimed(by) => Err(Error::conflict(format!(
+                "it already exists and is held by {by}, and Spelter takes nothing from that holder, even when asked to adopt"
+            ))),
+        }
     }
 
     async fn lookup(

@@ -93,6 +93,11 @@ pub enum Found<A> {
     /// The resource exists but something else created it. The engine
     /// refuses to take it over unless adoption was asked for.
     Unowned(A),
+    /// The resource exists, and the provider can say more about who holds
+    /// it than "mine or not": another generation of this stack and stage,
+    /// or a holder that must not be displaced. The engine decides from
+    /// its state what that means and words the refusal.
+    Held(A, spelter_core::Holder),
 }
 
 /// The input of [`Provider::plan`].
@@ -369,18 +374,6 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     /// props alone.
     fn holds(&self, _props: &R::Props) -> Option<String> {
         None
-    }
-
-    /// Whether an object that [`observe`](Self::observe) found, and this
-    /// stack does not own, was written by this stack and stage and let go:
-    /// an earlier deploy or destroy kept it when it left the stack. The
-    /// engine then says so when it refuses to take the object back without
-    /// adoption. Answer only from what the object itself records about who
-    /// wrote it. Called only for an object found unowned. The default says
-    /// it was not.
-    fn released(&self, request: Observe<'_, R>) -> impl Future<Output = Result<bool>> + Send {
-        let _ = request;
-        async { Ok(false) }
     }
 
     /// Find a resource from its identity and props. The engine checks

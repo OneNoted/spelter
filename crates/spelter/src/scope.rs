@@ -463,6 +463,33 @@ impl Scope {
         Handle::new(&id, &self.shared.owner)
     }
 
+    /// Give a resource this program already added a former ID, as
+    /// [`ResourceExt::renamed_from`](crate::ResourceExt::renamed_from) does
+    /// before it is added: relative to the resource's scope, or from the
+    /// root after a leading slash. For a declaration that adds what it
+    /// builds at once and hands back the handle, such as `Namespace::apply`
+    /// in `spelter-kubernetes`.
+    #[track_caller]
+    pub fn renamed_from<R: Resource>(&self, handle: &Handle<R>, previous: impl Into<String>) {
+        let previous = previous.into();
+        #[cfg(not(spelter_function))]
+        if !self.is_runtime() {
+            let caller = std::panic::Location::caller();
+            let mut declared = locked(&self.shared.declared);
+            if !Arc::ptr_eq(&handle.owner, self.owner()) {
+                declared.errors.push(format!(
+                    "{} {:?}: renamed_from names a resource of another program, at {caller}",
+                    R::TYPE,
+                    handle.id()
+                ));
+                return;
+            }
+            declared.rename(handle.id(), R::TYPE, &previous, caller);
+        }
+        #[cfg(spelter_function)]
+        let _ = (handle, previous);
+    }
+
     fn qualify(&self, name: &str) -> String {
         self.path
             .iter()

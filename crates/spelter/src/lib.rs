@@ -107,10 +107,10 @@ pub use stack::{App, FUNCTION_ENV, Options, STAGE_ENV, Stack};
 pub use value::{__Interpolate, Computation, Input, Output, Outputs, Secret, Value};
 
 pub use spelter_core::{
-    Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden, Identity,
-    Inspection, LocalState, LogLine, LogQuery, LogStream, MemoryState, NameOptions, Observation,
-    ProviderConfig, Result, ResultExt, Row, SecretUse, Source as ImportSource, StateArchive,
-    StateStore, StateWriter, Status, Step, Upgrade, bail, physical_name,
+    Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden, Holder,
+    Identity, Inspection, LocalState, LogLine, LogQuery, LogStream, MemoryState, NameOptions,
+    Observation, ProviderConfig, Result, ResultExt, Row, SecretUse, Source as ImportSource,
+    StateArchive, StateStore, StateWriter, Status, Step, Upgrade, bail, physical_name,
 };
 
 // What only a deploy needs. A program built to run as a function is

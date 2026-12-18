@@ -289,9 +289,14 @@ impl Namespace {
     /// Apply a typed API object, or raw JSON. The namespace is filled here.
     /// Use Object::new directly for cluster-wide resources. An object whose
     /// deletion loses data is retained when it is removed; see [`Object`].
+    ///
+    /// The object is added at once. To move one that a resource of the
+    /// stack already holds to this ID, name its former ID on what this
+    /// returns: `ns.apply("files", claim)?.renamed_from("data")`.
     #[track_caller]
-    pub fn apply(&self, id: &str, object: impl Serialize) -> Result<Handle<Object>> {
-        self.object(&self.cx, id, serde_json::to_value(object)?, vec![])
+    pub fn apply(&self, id: &str, object: impl Serialize) -> Result<Applied> {
+        let handle = self.object(&self.cx, id, serde_json::to_value(object)?, vec![])?;
+        Ok(self.applied(handle))
     }
 
     /// [`apply`](Self::apply), with the object's removal policy chosen
@@ -303,10 +308,18 @@ impl Namespace {
         id: &str,
         object: impl Serialize,
         removal: RemovalPolicy,
-    ) -> Result<Handle<Object>> {
+    ) -> Result<Applied> {
         let manifest = self.manifest(id, serde_json::to_value(object)?)?;
         let object = Object::new(id, manifest).after(self.parent.iter().map(|p| &p.name));
-        Ok(self.cx.add(self.follow(removal_policy(object, removal))))
+        let handle = self.cx.add(self.follow(removal_policy(object, removal)));
+        Ok(self.applied(handle))
+    }
+
+    fn applied(&self, handle: Handle<Object>) -> Applied {
+        Applied {
+            handle,
+            cx: self.cx.clone(),
+        }
     }
 
     #[track_caller]
@@ -323,10 +336,10 @@ impl Namespace {
             }
         }
         let name = named("ConfigMap", id)?;
-        let handle = self.apply(
+        let handle = Handle::from(self.apply(
             id,
             json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name},"data":data}),
-        )?;
+        )?);
         let digest = crate::sha(&serde_json::to_vec(&data)?);
         let mut catalog = self.catalog.lock().unwrap();
         if catalog.borrowed_configs.contains(&name) {
@@ -372,6 +385,39 @@ impl Namespace {
         }
         object["metadata"]["namespace"] = json!(self.name);
         Manifest::new(object)
+    }
+}
+
+/// An object that [`Namespace::apply`] added, and its handle.
+#[derive(Clone)]
+pub struct Applied {
+    handle: Handle<Object>,
+    cx: Scope,
+}
+
+impl Applied {
+    /// The object a resource of this stack had under a previous ID, as
+    /// [`ResourceExt::renamed_from`](spelter::ResourceExt::renamed_from)
+    /// names it: relative to the namespace's scope, or from the stack root
+    /// after a leading slash. The object moves to this ID and is not
+    /// replaced. Call it again for an older ID.
+    #[track_caller]
+    pub fn renamed_from(self, previous: impl Into<String>) -> Self {
+        self.cx.renamed_from(&self.handle, previous);
+        self
+    }
+}
+
+impl std::ops::Deref for Applied {
+    type Target = Handle<Object>;
+    fn deref(&self) -> &Handle<Object> {
+        &self.handle
+    }
+}
+
+impl From<Applied> for Handle<Object> {
+    fn from(applied: Applied) -> Self {
+        applied.handle
     }
 }
 

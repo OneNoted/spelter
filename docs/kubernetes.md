@@ -369,11 +369,22 @@ replacement: a Job whose name follows its template, a renamed ConfigMap or
 a Deployment that becomes a Job.
 
 What a deploy or destroy kept stays in the cluster with this stack and
-stage written on it. Declaring it again is refused with that reason until
-the deploy says `--adopt`, which takes it back as it is, a namespace
-included. An object that another stack, or nobody, wrote is refused
-without `--adopt` as before, and a namespace or chart's cluster object
-that this stack did not write is never taken over.
+stage, and the generation that wrote it, written on it. Declaring it again
+is refused with that reason until the deploy says `--adopt`, which takes
+it back as it is, a namespace included. Spelter believes those annotations
+only where the API server's record of who set each field says Spelter's
+field manager for that generation set them. Annotations copied onto
+another object by hand are set under the tool that copied them, and that
+object is foreign.
+
+An object that another resource of the stack and stage still holds is
+refused, naming that resource. To move it to a new ID, say so with
+`renamed_from`, which `ns.apply` takes too:
+`ns.apply("files", claim)?.renamed_from("data")`. An object that another
+stack wrote is refused while planning, with `--adopt` or without, and so is
+a namespace that this stack did not write, a generated Secret it did not
+make and a chart's cluster object it did not write. An object that nobody
+wrote is refused without `--adopt` as before.
 
 ## Reconciliation
 

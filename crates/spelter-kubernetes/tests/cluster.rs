@@ -2059,6 +2059,152 @@ async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
     Ok(())
 }
 
+/// Finding B: another stack's live object is refused while planning, with
+/// `--adopt` and without, before anything is written.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn another_stacks_object_is_refused_while_planning_even_with_adopt() -> Result<()> {
+    let ns = format!("theirs-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("test")
+    };
+    let options = Options::stage("test");
+    let stack = |name: &'static str, side: bool| {
+        let namespace = ns.clone();
+        Stack::new(name)
+            .provide(Kubernetes::context(context()))
+            .state(MemoryState::new())
+            .program(move |cx| {
+                let namespace = namespace.clone();
+                async move {
+                    let ns = Namespace::existing(&cx, namespace);
+                    if side {
+                        ns.config_map("side", [("a", "b")])?;
+                    }
+                    ns.apply("data", claim("data"))?;
+                    Ok(())
+                }
+            })
+    };
+    let owner = stack("adopt", false);
+    owner.deploy(&options).await?;
+    let data = uid(&ns, "pvc/data");
+    let other = stack("other", true);
+    for options in [&options, &adopting] {
+        let error = other.plan(options).await.unwrap_err().to_string();
+        assert!(error.contains("stack adopt, stage test"), "{error}");
+        assert!(other.deploy(options).await.is_err());
+    }
+    assert!(!present(&ns, "cm/side"));
+    assert_eq!(uid(&ns, "pvc/data"), data);
+    assert!(owner.plan(&options).await?.is_noop());
+    owner.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// Finding C: an object that another resource of the stage still holds is
+/// not called kept by an earlier deploy. A rename that forgot
+/// `renamed_from` is told so, and an object with annotations copied by
+/// hand is foreign.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn what_this_stage_still_holds_is_not_called_kept_earlier() -> Result<()> {
+    let ns = format!("holds-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("test")
+    };
+    let declared = |id: &'static str, copied: bool, former: Option<&'static str>| {
+        let namespace = ns.clone();
+        Stack::new("holds")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let namespace = namespace.clone();
+                async move {
+                    let ns = Namespace::existing(&cx, namespace);
+                    let claim = ns.apply(id, claim("data"))?;
+                    if let Some(former) = former {
+                        claim.renamed_from(former);
+                    }
+                    if copied {
+                        ns.config_map("copied", [("a", "b")])?;
+                    }
+                    Ok(())
+                }
+            })
+    };
+    let app = |id, copied| declared(id, copied, None);
+    let first = app("data", false);
+    first.deploy(&options).await?;
+    let data = uid(&ns, "pvc/data");
+    for options in [&options, &adopting] {
+        let error = app("moved", false)
+            .plan(options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("data") && error.contains("renamed_from(\"data\")"),
+            "{error}"
+        );
+        assert!(!error.contains("kept by an earlier"), "{error}");
+    }
+    assert_eq!(uid(&ns, "pvc/data"), data);
+
+    // Annotations copied from the claim onto a ConfigMap made by hand.
+    let annotation = |key: &str| {
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "pvc",
+            "data",
+            "-o",
+            &format!("jsonpath={{.metadata.annotations.spelter\\.run/{key}}}"),
+        ])
+    };
+    let (owner, stack) = (annotation("owner"), annotation("stack"));
+    kubectl(&["-n", &ns, "create", "cm", "copied", "--from-literal=a=b"]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "annotate",
+        "cm",
+        "copied",
+        &format!("spelter.run/owner={owner}"),
+        &format!("spelter.run/stack={stack}"),
+    ]);
+    let error = app("data", true)
+        .plan(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not created by this stack"), "{error}");
+    assert!(!error.contains("kept by an earlier"), "{error}");
+
+    // Said with renamed_from, the move keeps the object as it is.
+    let moved = declared("moved", false, Some("data"));
+    let plan = moved.plan(&options).await?;
+    let shown = plan.render(false);
+    let change = plan.change("moved").unwrap();
+    assert_eq!(change.renamed_from.as_deref(), Some("data"), "{shown}");
+    assert_ne!(change.action, Action::Replace, "{shown}");
+    assert!(plan.change("data").is_none(), "{shown}");
+    moved.deploy(&options).await?;
+    assert_eq!(uid(&ns, "pvc/data"), data);
+    assert!(moved.plan(&options).await?.is_noop());
+    moved.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes() -> Result<()> {

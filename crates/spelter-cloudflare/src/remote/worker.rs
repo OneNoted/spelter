@@ -178,8 +178,9 @@ impl Cloudflare {
         let mut found = match found {
             Found::Owned(script) => Found::Owned(attrs(script)?),
             Found::Unowned(script) => Found::Unowned(attrs(script)?),
+            Found::Held(script, holder) => Found::Held(attrs(script)?, holder),
         };
-        if let Found::Owned(attrs) | Found::Unowned(attrs) = &mut found
+        if let Found::Owned(attrs) | Found::Unowned(attrs) | Found::Held(attrs, _) = &mut found
             && attrs.public
         {
             attrs.url = self.worker_url(&attrs.name, true).await?;

@@ -131,13 +131,65 @@ pub struct Observe<'a> {
 pub struct Observed {
     /// The resource's attributes as they are now.
     pub attrs: Value,
-    /// True if this stack created it. The engine refuses to take over
-    /// anything else unless adoption was asked for.
-    pub owned: bool,
-    /// True if it is not owned because this stack and stage let it go: an
-    /// earlier deploy or destroy kept it when it left the stack. Taking it
-    /// back needs adoption too, and the engine says why it is there.
-    pub released: bool,
+    /// Who holds it, as far as the object itself says.
+    pub holder: Holder,
+}
+
+impl Observed {
+    /// An object the requested generation holds.
+    pub fn ours(attrs: Value) -> Self {
+        Self {
+            attrs,
+            holder: Holder::Ours,
+        }
+    }
+
+    /// An object nobody Spelter knows of holds.
+    pub fn foreign(attrs: Value) -> Self {
+        Self {
+            attrs,
+            holder: Holder::Foreign,
+        }
+    }
+
+    /// For a provider that can only say whether the requested generation
+    /// holds the object: [`Holder::Ours`] or [`Holder::Foreign`].
+    pub fn mine(attrs: Value, mine: bool) -> Self {
+        if mine {
+            Self::ours(attrs)
+        } else {
+            Self::foreign(attrs)
+        }
+    }
+
+    /// Whether the requested generation holds it.
+    pub fn is_ours(&self) -> bool {
+        self.holder == Holder::Ours
+    }
+}
+
+/// Who holds an object that a provider found, as far as the object says.
+///
+/// A provider reports what it can read from the object. The engine, which
+/// has the state rows, decides the rest: whether another generation belongs
+/// to another resource of the stage, or to none, so that this stack let the
+/// object go. A provider that can only tell "mine or not" answers
+/// [`Holder::Ours`] or [`Holder::Foreign`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// The generation the request named.
+    Ours,
+    /// Another generation of this stack and stage, by its instance, with
+    /// evidence the provider trusts that Spelter wrote it: a mark that a
+    /// person can copy onto another object is not enough.
+    Generation(String),
+    /// Nobody Spelter knows of: made by hand, by another tool, or carrying
+    /// marks the provider cannot verify. Adoption takes it over.
+    Foreign,
+    /// Someone who must not be displaced, with adoption or without, such
+    /// as another stack's live object. The words finish "it is held by
+    /// ...": "stack shop, stage prod".
+    Claimed(String),
 }
 
 /// A request for recent application logs or an ongoing stream. History

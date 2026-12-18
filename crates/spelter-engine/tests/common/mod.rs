@@ -17,9 +17,9 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use spelter_core::{Data, Document, Error, Result, SecretRef, Tree};
 use spelter_engine::{
-    Apply, ApproveAll, Approver, Delete, Deployment, Effect, Engine, Event, Identity, MemoryState,
-    Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest, Planned, Program, Provider,
-    Providers, Reporter, Row, Runtime, StateStore,
+    Apply, ApproveAll, Approver, Delete, Deployment, Effect, Engine, Event, Holder, Identity,
+    MemoryState, Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest, Planned, Program,
+    Provider, Providers, Reporter, Row, Runtime, StateStore,
 };
 
 /// One widget as the pretend cloud stores it.
@@ -32,6 +32,8 @@ pub struct Stored {
     pub token: Option<String>,
     /// The stack that created it. `None` for a widget made by hand.
     pub owner: Option<String>,
+    /// The generation that last wrote it, by instance.
+    pub writer: Option<String>,
 }
 
 #[derive(Default)]
@@ -94,6 +96,7 @@ impl Cloud {
                 label: "made by hand".to_string(),
                 token: None,
                 owner: None,
+                writer: None,
             },
         );
     }
@@ -102,7 +105,37 @@ impl Cloud {
     /// it go: it still says who wrote it.
     pub fn insert_released(&self, name: &str, stack: &str) {
         self.insert_foreign(name);
-        self.state().widgets.get_mut(name).unwrap().owner = Some(format!("{stack} (released)"));
+        let mut state = self.state();
+        let widget = state.widgets.get_mut(name).unwrap();
+        widget.owner = Some(format!("{stack} (released)"));
+        widget.writer = Some("let-go".to_owned());
+    }
+
+    /// An object the stack `stack` holds now, written by its generation
+    /// `writer`.
+    pub fn insert_held(&self, name: &str, stack: &str, writer: &str) {
+        self.insert_foreign(name);
+        let mut state = self.state();
+        let widget = state.widgets.get_mut(name).unwrap();
+        widget.owner = Some(stack.to_owned());
+        widget.writer = Some(writer.to_owned());
+    }
+}
+
+/// Who holds a widget, for the generation `identity`, as a provider reads
+/// it from what the widget says: its stack, and the generation that wrote
+/// it. Another stack's kept widget says nothing more than a foreign one.
+fn holder(live: &Stored, identity: &Identity<'_>) -> Holder {
+    let stack = identity.stack;
+    let writer = live.writer.clone().unwrap_or_default();
+    match live.owner.as_deref() {
+        None => Holder::Foreign,
+        Some(owner) if owner == stack && writer == identity.instance => Holder::Ours,
+        Some(owner) if owner == stack || *owner == format!("{stack} (released)") => {
+            Holder::Generation(writer)
+        }
+        Some(owner) if owner.ends_with(" (released)") => Holder::Foreign,
+        Some(owner) => Holder::Claimed(format!("stack {owner}")),
     }
 }
 
@@ -169,8 +202,7 @@ impl Provider for Cloud {
             let cloud = self.state();
             Ok(cloud.widgets.get(&name).map(|live| Observed {
                 attrs: attrs(&name, live.size),
-                owned: live.owner.as_deref() == Some(request.identity.stack),
-                released: live.owner == Some(format!("{} (released)", request.identity.stack)),
+                holder: holder(live, &request.identity),
             }))
         })
     }
@@ -296,6 +328,7 @@ impl Provider for Cloud {
                 label: text(props.get("label")).unwrap_or_default(),
                 token,
                 owner: Some(request.identity.stack.to_string()),
+                writer: Some(request.identity.instance.to_string()),
             };
             match cloud.widgets.get(&name) {
                 None => cloud.log.push(format!("create {id}")),
@@ -336,11 +369,7 @@ impl Provider for Functions {
                 .unwrap()
                 .get(&req.identity.physical_name())
                 .cloned()
-                .map(|attrs| Observed {
-                    attrs,
-                    owned: true,
-                    released: false,
-                }))
+                .map(Observed::ours))
         })
     }
 

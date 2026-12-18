@@ -35,8 +35,8 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use spelter_core::{Data, Document, Error, Result, SecretRef, Tree};
 use spelter_engine::{
-    Action, Amendment, Apply, Approver, Change, Delete, Deployment, Effect, Engine, Identity, Lock,
-    Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest, Planned, Program, Provider,
+    Action, Amendment, Apply, Approver, Change, Delete, Deployment, Effect, Engine, Holder, Identity,
+    Lock, Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest, Planned, Program, Provider,
     Providers, Row, Runtime, Sealed, Silent, StateStore, Status,
 };
 
@@ -232,31 +232,18 @@ impl Sim {
     }
 }
 
-/// Whose an object is, as the pretend cloud tells the engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Whose {
-    /// The instance asking made it.
-    This,
-    /// The same resource made it under another instance, and the stack let
-    /// it go: retained when it left, or replaced and kept.
-    Released,
-    /// Anything else: made outside the stack, or by another resource.
-    Other,
-}
-
-/// The one place the pretend cloud decides whose `object` is for the
-/// resource `identity` asks about. A resource keeps its instance through
-/// a move, and its object keeps the ID it was made under, which the moved
-/// resource has as its naming ID.
-fn whose(object: &Object, identity: &Identity<'_>) -> Whose {
+/// The one place the pretend cloud says who holds `object`, from what the
+/// object itself carries: nobody Spelter knows of, the instance asking, or
+/// another instance of the stack. Whether that other instance still
+/// belongs to a resource, or the stack let the object go, is the engine's
+/// to decide from its rows.
+fn holder(object: &Object, identity: &Identity<'_>) -> Holder {
     if object.owner.is_empty() {
-        Whose::Other
+        Holder::Foreign
     } else if object.instance == identity.instance {
-        Whose::This
-    } else if object.owner == identity.id || identity.naming_id == Some(object.owner.as_str()) {
-        Whose::Released
+        Holder::Ours
     } else {
-        Whose::Other
+        Holder::Generation(object.instance.clone())
     }
 }
 
@@ -322,7 +309,6 @@ impl Provider for Sim {
                 )
                 .map(|key| {
                     let object = &world.durable.cloud[&key];
-                    let whose = whose(object, &request.identity);
                     Observed {
                         attrs: {
                             let mut result = attrs(&key, object.size);
@@ -331,8 +317,7 @@ impl Provider for Sim {
                             }
                             result
                         },
-                        owned: whose == Whose::This,
-                        released: whose == Whose::Released,
+                        holder: holder(object, &request.identity),
                     }
                 }))
         })

@@ -375,7 +375,7 @@ impl Service {
 
     async fn managed(&self, api: &Api) -> Result<Option<ScriptAttrs>> {
         match self.observe(api).await? {
-            Some(Found::Unowned(_)) => Err(self.conflict()),
+            Some(Found::Unowned(_) | Found::Held(..)) => Err(self.conflict()),
             Some(Found::Owned(attrs)) => Ok(Some(attrs)),
             None => Ok(None),
         }

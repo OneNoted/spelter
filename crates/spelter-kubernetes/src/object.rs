@@ -10,7 +10,8 @@ use kube::{
 };
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Identity, Observe, Planning, Provider, Result, bail,
+    Apply, Delete, Error, Forecast, Found, Holder, Identity, Observe, Planning, Provider, Result,
+    bail,
 };
 use tokio::time::{Instant, sleep};
 
@@ -410,16 +411,84 @@ fn owned(object: &DynamicObject, owner: &str, attrs: Option<&ObjectAttrs>) -> bo
         && attrs.is_none_or(|a| object.metadata.uid.as_deref() == Some(&a.uid))
 }
 
-/// Whether an earlier generation of this stack and stage wrote the object
-/// and let it go: a deploy that removed it, or a destroy of the stage,
-/// kept it. It carries that generation's owner and this stack's stack
-/// annotation, which Spelter writes on everything it applies.
-fn released(object: &DynamicObject, owner: Owner<'_>) -> bool {
+/// Whether Spelter's field manager for the generation `instance` set the
+/// owner annotation on this object.
+///
+/// This is the evidence that a generation other than the requested one
+/// wrote the object, and so that the stack may take it back. The
+/// annotations alone are not: anyone can copy them onto another object.
+/// The API server records who set each field, and a person who copies
+/// the annotations, with `kubectl annotate`, `edit`, `apply` or `create`
+/// from a saved manifest, sets them under that tool's manager. Even a
+/// manifest saved with its managed fields does not carry them over: a
+/// create or an update gives every field it sets to the manager that sent
+/// it. Only a request that names `spelter-{instance}` as its manager, or
+/// rewrites the managed fields themselves, can make a copy pass, and
+/// either is a deliberate act by someone who may already write the object.
+fn written_by(object: &DynamicObject, instance: &str) -> bool {
+    let manager = format!("spelter-{instance}");
+    let field = format!("f:{OWNER}");
+    object
+        .metadata
+        .managed_fields
+        .iter()
+        .flatten()
+        .any(|entry| {
+            entry.manager.as_deref() == Some(&manager)
+                && entry.fields_v1.as_ref().is_some_and(|fields| {
+                    fields.0["f:metadata"]["f:annotations"]
+                        .get(&field)
+                        .is_some()
+                })
+        })
+}
+
+/// Who holds a live object, for the generation `owner`, as far as the
+/// object says.
+///
+/// Spelter writes its generation's instance and its stack and stage on
+/// everything it applies. An object of another stack or stage is that
+/// stack's, whether it is live there or was kept, which only its state
+/// knows: it must not be displaced. An object of this stack and stage that
+/// another generation wrote is that generation's, and the engine decides
+/// from its rows whether a resource still holds it or it was let go. A
+/// namespace takes everything in it with it, so one that Spelter did not
+/// write is never taken over.
+fn holder(
+    manifest: &Manifest,
+    object: &DynamicObject,
+    owner: Owner<'_>,
+    attrs: Option<&ObjectAttrs>,
+) -> Holder {
+    if owned(object, owner.instance, attrs) {
+        return Holder::Ours;
+    }
     let annotations = object.annotations();
-    annotations
+    let written = annotations
         .get(OWNER)
-        .is_some_and(|earlier| earlier != owner.instance)
-        && annotations.get(STACK) == Some(&owner.stack())
+        .filter(|instance| written_by(object, instance));
+    match (written, annotations.get(STACK)) {
+        (Some(instance), Some(stack)) if *stack == owner.stack() => {
+            if instance == owner.instance {
+                // Written for this generation, with another UID.
+                Holder::Foreign
+            } else {
+                Holder::Generation(instance.clone())
+            }
+        }
+        (Some(_), Some(stack)) => Holder::Claimed(match stack.rsplit_once('/') {
+            Some((stack, stage)) => format!("stack {stack}, stage {stage}"),
+            None => format!("stack {stack}"),
+        }),
+        _ if manifest.kind() == "Namespace" && manifest.group_version().0.is_empty() => {
+            Holder::Claimed(format!(
+                "whoever made namespace {}: a namespace takes everything in it with it, so \
+                 Spelter takes over only one it wrote",
+                manifest.name()
+            ))
+        }
+        _ => Holder::Foreign,
+    }
 }
 
 /// Take back an object that this stack released: its earlier generation's
@@ -936,18 +1005,12 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         };
         let secrets = self.secret_versions(manifest).await?;
         let attrs = attributes(manifest, &object, secrets.as_deref())?;
-        Ok(Some(if owned(&object, req.identity.instance, req.attrs) {
-            Found::Owned(attrs)
-        } else {
-            Found::Unowned(attrs)
-        }))
-    }
-
-    async fn released(&self, req: Observe<'_, R>) -> Result<bool> {
-        let manifest = &req.props.manifest;
-        let api = self.api(manifest).await?;
-        let object = api.get_opt(manifest.name()).await.map_err(classify)?;
-        Ok(object.is_some_and(|object| released(&object, req.identity.into())))
+        Ok(Some(
+            match holder(manifest, &object, req.identity.into(), req.attrs) {
+                Holder::Ours => Found::Owned(attrs),
+                held => Found::Held(attrs, held),
+            },
+        ))
     }
 
     async fn plan(&self, req: Planning<'_, R>) -> Result<Forecast<R>> {
@@ -970,7 +1033,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let api = self.api(manifest).await?;
         let current = api.get_opt(&name).await.map_err(classify)?;
         if let (Some(prior), Some(current)) = (req.prior, &current)
-            && !owned(current, req.identity.instance, Some(prior.attrs))
+            && holder(manifest, current, req.identity.into(), Some(prior.attrs)) != Holder::Ours
         {
             return Err(Error::conflict(format!(
                 "{} changed ownership or UID",
@@ -1035,18 +1098,17 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             )));
         }
         if let Some(object) = &current {
-            // Adoption takes the object that planning observed, and only one
-            // that no Spelter stack wrote, or that this one let go. A
-            // namespace takes everything in it with it, so only this stack's
-            // own is taken.
+            // Adoption takes the object that planning observed, held by the
+            // same holder it found: one that no Spelter stack wrote, or one
+            // that another generation of this stack and stage wrote and the
+            // engine found no resource holding.
             let unchanged = req
                 .attrs
                 .is_some_and(|attrs| object.metadata.uid.as_deref() == Some(&attrs.uid));
-            let foreign =
-                manifest.kind() != "Namespace" && !object.annotations().contains_key(OWNER);
-            let taking_back = released(object, req.identity.into());
-            let adopting = req.adopting && unchanged && (foreign || taking_back);
-            if !adopting && !owned(object, req.identity.instance, req.attrs) {
+            let holder = holder(manifest, object, req.identity.into(), req.attrs);
+            let taking_back = matches!(holder, Holder::Generation(_));
+            let adopting = req.adopting && unchanged && (holder == Holder::Foreign || taking_back);
+            if !adopting && holder != Holder::Ours {
                 return Err(Error::conflict(format!(
                     "{} changed ownership or UID",
                     manifest.key()
@@ -1131,7 +1193,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let handover =
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
         if let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? {
-            if !owned(&object, req.identity.instance, req.attrs) {
+            if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
                 return Err(Error::conflict(format!(
                     "refusing to delete {} after an ownership or UID change",
                     manifest.key()

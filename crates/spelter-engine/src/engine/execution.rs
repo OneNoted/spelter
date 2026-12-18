@@ -68,7 +68,7 @@ impl Rows<'_> {
                     attrs: Some(previous.attrs),
                 })
                 .await?;
-            if !current.is_some_and(|object| object.owned) {
+            if !current.is_some_and(|object| object.is_ours()) {
                 return Err(Error::conflict(
                     "the update lost its target or ownership. Plan again",
                 ));
@@ -238,6 +238,7 @@ impl Engine<'_> {
         decision: &Decided,
         action: Action,
         prior: Option<&Row>,
+        generations: &super::Generations,
     ) -> Result<Option<Row>> {
         if !matches!(action, Action::Create | Action::Adopt | Action::Replace) {
             return Ok(None);
@@ -264,6 +265,7 @@ impl Engine<'_> {
                 &inputs.props,
                 prior,
                 decision.delete_first,
+                generations,
             )
             .await?;
         if target.instance != decision.instance {
@@ -322,6 +324,7 @@ impl Engine<'_> {
                         resolver,
                         &known,
                         plan.reserved.get(&resource.id),
+                        &super::generations(snapshot.values(), plan.document),
                     )
                     .await
                     .with_context(|| resource.id.clone())?;
@@ -339,7 +342,14 @@ impl Engine<'_> {
                 (&settled.decided, settled.change.action)
             };
             if let Some(row) = self
-                .reserve_peer(plan.document, resource, decision, action, prior)
+                .reserve_peer(
+                    plan.document,
+                    resource,
+                    decision,
+                    action,
+                    prior,
+                    &super::generations(snapshot.values(), plan.document),
+                )
                 .await?
             {
                 snapshot.insert(resource.id.clone(), row);
@@ -421,6 +431,7 @@ impl Engine<'_> {
                     &work.decided[i],
                     planned[i].action,
                     initial.get(&resource.id),
+                    &super::generations(initial.values(), document),
                 )
                 .await?
             {

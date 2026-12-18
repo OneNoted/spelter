@@ -38,7 +38,7 @@ pub use cluster::Kubernetes;
 mod manifest;
 pub use manifest::{IntoManifest, Manifest, Object, ObjectAttrs, ObjectProps};
 mod namespace;
-pub use namespace::Namespace;
+pub use namespace::{Applied, Namespace};
 mod workload;
 pub use workload::{CronJob, Deployed, Deployment, Image, Job, NoHandler, Returns, Runs, Workload};
 mod bundle;

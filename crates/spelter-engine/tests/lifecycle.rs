@@ -726,6 +726,88 @@ fn an_object_this_stack_kept_is_taken_back_only_with_adopt_and_the_refusal_says_
     );
 }
 
+/// The provider says who holds an object as far as the object tells, and
+/// the engine decides the rest from the rows of the stage. Each answer has
+/// its own refusal, made while planning, with or without adoption, and
+/// before anything is written.
+#[test]
+fn who_holds_an_object_decides_what_a_plan_may_do_with_it() {
+    let mut world = World::new();
+    let fixed = |id: &str| widget(id, json!({ "name": "fixed", "size": 2 }));
+    world.deploy(&document(json!([fixed("Data")]))).unwrap();
+    let cloud = world.cloud.names();
+    let rows = world.rows("unit");
+    for adopt in [false, true] {
+        world.options.adopt = adopt;
+
+        // Another resource of the stage holds it, and the program no
+        // longer declares that one: a rename that forgot renamed_from.
+        let error = world
+            .plan(&document(json!([fixed("Moved")])))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "Moved: it is held by Data, another resource of this stack and stage, and one object cannot belong to two. If Moved is Data under a new ID, declare it with .renamed_from(\"Data\")"
+        );
+
+        // The program still declares the one that holds it.
+        let error = world
+            .plan(&document(json!([fixed("Data"), fixed("Copy")])))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "Copy: it is held by Data, which the program declares too: Data and Copy claim the same physical object"
+        );
+    }
+    assert_eq!(world.cloud.names(), cloud);
+    assert_eq!(world.rows("unit"), rows);
+
+    // Something that must not be displaced, such as another stack's live
+    // object, is refused whatever the deploy asks.
+    world.cloud.insert_held("theirs", "other", "their-instance");
+    let theirs = document(json!([widget("Theirs", json!({ "name": "theirs" }))]));
+    for adopt in [false, true] {
+        world.options.adopt = adopt;
+        let error = world.plan(&theirs).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "Theirs: it already exists and is held by stack other, and Spelter takes nothing from that holder, even when asked to adopt"
+        );
+        assert!(world.deploy(&theirs).is_err());
+    }
+    assert_eq!(world.cloud.get("theirs").unwrap().label, "made by hand");
+
+    // A rename that says so moves the object, which stays as it is.
+    let mut moved = fixed("Moved");
+    moved["renamedFrom"] = json!(["Data"]);
+    world.options.adopt = false;
+    world.cloud.clear_log();
+    world.deploy(&document(json!([moved]))).unwrap();
+    assert_eq!(world.cloud.log(), ["observe Moved"]);
+    assert_eq!(world.cloud.get("fixed").unwrap().size, 2);
+}
+
+/// The advice in a refusal is data, and the program's language words it.
+#[test]
+fn a_refusal_says_what_to_write_in_the_words_it_is_given() {
+    let mut world = World::new();
+    let fixed = |id: &str| widget(id, json!({ "name": "fixed" }));
+    world.deploy(&document(json!([fixed("Data")]))).unwrap();
+    world.options.advise = |advice| format!("in another language: {advice:?}");
+    let error = world
+        .plan(&document(json!([fixed("Moved")])))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.ends_with(
+            "one object cannot belong to two. in another language: Rename { id: \"Moved\", old: \"Data\" }"
+        ),
+        "{error}"
+    );
+}
+
 #[test]
 fn opting_out_of_keeping_an_object_says_what_its_removal_then_deletes() {
     let world = World::new();

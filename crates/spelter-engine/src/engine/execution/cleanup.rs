@@ -70,7 +70,7 @@ impl Engine<'_> {
                 })
             })
             .await?;
-        if observed.is_some_and(|found| !found.owned) {
+        if observed.is_some_and(|found| !found.is_ours()) {
             if old.attrs().is_some() || rows.guard.is_some() {
                 return Err(Error::conflict(format!(
                     "{} no longer owns its target. Resolve it before deletion",

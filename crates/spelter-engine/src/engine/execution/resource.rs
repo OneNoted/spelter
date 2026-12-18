@@ -333,6 +333,8 @@ impl Engine<'_> {
         if matches!(action, Action::Create | Action::Adopt | Action::Replace) {
             // A name can resolve late, or be taken after plan approval.
             // Recheck before writing the row or running a delete-first step.
+            // Taken before the call: the rows change while it waits.
+            let generations = super::super::generations(rows.rows.borrow().values(), document);
             let target = self
                 .target(
                     provider,
@@ -341,6 +343,7 @@ impl Engine<'_> {
                     &sealed.props,
                     row.as_ref(),
                     delete_first,
+                    &generations,
                 )
                 .await?;
             let key = provider.physical_key(identity(&target.instance), &sealed.props)?;
@@ -355,7 +358,7 @@ impl Engine<'_> {
                 (None, None) => Action::Create,
                 _ => action,
             };
-            let adopting = target.observed.as_ref().is_some_and(|obj| !obj.owned);
+            let adopting = target.observed.as_ref().is_some_and(|obj| !obj.is_ours());
             if rows.guard.is_some()
                 && (action != planned.action
                     || target.instance != decided.instance
@@ -392,7 +395,7 @@ impl Engine<'_> {
                 attrs: target
                     .observed
                     .as_ref()
-                    .filter(|found| found.owned)
+                    .filter(|found| found.is_ours())
                     .map(|found| found.attrs.clone()),
                 upstream: upstream.clone(),
             };

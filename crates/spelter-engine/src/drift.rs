@@ -88,7 +88,7 @@ pub(crate) fn identity<'a>(stack: &'a str, stage: &'a str, row: &'a Row) -> Iden
 fn classify(row: &Row, observed: Option<&Observed>) -> Drift {
     match observed {
         None => Drift::Missing,
-        Some(found) if !found.owned => Drift::Unowned,
+        Some(found) if !found.is_ours() => Drift::Unowned,
         Some(found) if Some(&found.attrs) != row.current().attrs() => Drift::Changed,
         _ => Drift::Unchanged,
     }

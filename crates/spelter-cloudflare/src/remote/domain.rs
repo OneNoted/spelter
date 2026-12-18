@@ -185,7 +185,7 @@ impl Provider<CustomDomain> for Cloudflare {
         let p = req.props;
         let attrs = match p.observe(api, req.attrs).await? {
             None => return Ok(()),
-            Some(Found::Unowned(_)) => return Err(p.conflict()),
+            Some(Found::Unowned(_) | Found::Held(..)) => return Err(p.conflict()),
             Some(Found::Owned(attrs)) => attrs,
         };
         let _: Value = api

@@ -416,6 +416,27 @@ impl Declared {
         self.record(id, spelter_core::ACTION, &declaration, &Given::default());
     }
 
+    /// Add a former ID to a resource already recorded.
+    pub(crate) fn rename(
+        &mut self,
+        id: &str,
+        kind: &str,
+        previous: &str,
+        caller: &std::panic::Location<'_>,
+    ) {
+        let former = crate::resource::former_id(id, previous);
+        match self.index.get(id).map(|&at| &mut self.resources[at]) {
+            Some(resource) if resource.kind == kind => {
+                if !resource.former.contains(&former) {
+                    resource.former.push(former);
+                }
+            }
+            _ => self.errors.push(format!(
+                "{kind} {id:?}: renamed_from names a resource the program has not added, at {caller}"
+            )),
+        }
+    }
+
     /// Record one resource. Declaring the same one twice is the same as
     /// declaring it once; declaring it differently is a mistake.
     pub(crate) fn record(

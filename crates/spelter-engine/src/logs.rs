@@ -81,7 +81,7 @@ impl Providers {
                 || !provider
                     .observe(target)
                     .await?
-                    .is_some_and(|live| live.owned)
+                    .is_some_and(|live| live.is_ours())
             {
                 return Err(Error::conflict(format!(
                     "cannot confirm ownership and destination of {} for logs",

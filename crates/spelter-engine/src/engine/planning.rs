@@ -1,8 +1,8 @@
 //! Resolve a declaration against a snapshot. Leave the live stage untouched.
 
 use super::{
-    Claims, Engine, Planned, action_result, can_settle, interrupted, known_inputs, naming_id,
-    plain, protected, walk,
+    Claims, Engine, Generations, Planned, action_result, can_settle, interrupted, known_inputs,
+    naming_id, plain, protected, walk,
 };
 use crate::graph::{Graph, Reservation, Reservations};
 use crate::plan::{Action, Change, Decided, Diff, Plan, Work, diff};
@@ -86,7 +86,7 @@ impl Engine<'_> {
                 })
             })
             .await?;
-        if live.is_some_and(|object| !object.owned) {
+        if live.is_some_and(|object| !object.is_ours()) {
             return Err(Error::conflict(format!(
                 "{} no longer owns the target scheduled for deletion",
                 row.id()
@@ -108,6 +108,7 @@ impl Engine<'_> {
             && !provider.generates_secrets())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn plan_resource(
         &self,
         document: &Document,
@@ -116,6 +117,7 @@ impl Engine<'_> {
         resolver: &Resolver<'_>,
         attrs: &Attrs,
         reservation: Option<&Reservation>,
+        generations: &Generations,
     ) -> Result<Planned> {
         if let Some(row) = row
             && row.kind() != resource.kind
@@ -322,9 +324,17 @@ impl Engine<'_> {
         let candidate = identity(&instance);
         let attrs = if let Some(props) = settled(&veiled.props) {
             let target = self
-                .target(provider, candidate, resource, &props, row, delete_first)
+                .target(
+                    provider,
+                    candidate,
+                    resource,
+                    &props,
+                    row,
+                    delete_first,
+                    generations,
+                )
                 .await?;
-            change.adopting = target.observed.as_ref().is_some_and(|o| !o.owned);
+            change.adopting = target.observed.as_ref().is_some_and(|o| !o.is_ours());
             if row.is_none() && target.observed.is_some() {
                 change.action = Action::Adopt;
             }
@@ -353,6 +363,7 @@ impl Engine<'_> {
     /// Replan a binding component until every peer sees the generation
     /// that will actually be created. A change to a peer's wiring can itself
     /// require replacement. Ordinary resources take just one pass.
+    #[allow(clippy::too_many_arguments)]
     async fn plan_group(
         &self,
         document: &Document,
@@ -361,6 +372,7 @@ impl Engine<'_> {
         resolver: &Resolver<'_>,
         attrs: &RefCell<Attrs>,
         reserved: &mut Reservations,
+        generations: &Generations,
     ) -> Result<Vec<Planned>> {
         for _ in 0..=group.len() {
             let mut plans = Vec::with_capacity(group.len());
@@ -377,6 +389,7 @@ impl Engine<'_> {
                         resolver,
                         &known,
                         reserved.get(&resource.id),
+                        generations,
                     )
                     .await
                     .with_context(|| resource.id.clone())?;
@@ -457,6 +470,7 @@ impl Engine<'_> {
             ));
         }
         let rows = migration.as_ref().map_or(&saved, |m| &m.rows);
+        let generations = &super::generations(rows.values(), document);
         let secrets = self.secrets(document).await?;
         let secret_pins =
             self.pin_secrets(&secrets, approval.map(crate::SavedPlan::secret_pins))?;
@@ -493,7 +507,15 @@ impl Engine<'_> {
                     }
                 }
                 match self
-                    .plan_group(document, group, rows, resolver, attrs, &mut slots)
+                    .plan_group(
+                        document,
+                        group,
+                        rows,
+                        resolver,
+                        attrs,
+                        &mut slots,
+                        generations,
+                    )
                     .await
                 {
                     Ok(results) => {

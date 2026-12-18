@@ -325,17 +325,15 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 props: &props,
                 attrs: known.as_ref(),
             };
-            let (attrs, owned, released) = match self.provider.observe(observe()).await? {
+            let (attrs, holder) = match self.provider.observe(observe()).await? {
                 None => return Ok(None),
-                Some(Found::Owned(attrs)) => (attrs, true, false),
-                Some(Found::Unowned(attrs)) => {
-                    (attrs, false, self.provider.released(observe()).await?)
-                }
+                Some(Found::Owned(attrs)) => (attrs, spelter_core::Holder::Ours),
+                Some(Found::Unowned(attrs)) => (attrs, spelter_core::Holder::Foreign),
+                Some(Found::Held(attrs, holder)) => (attrs, holder),
             };
             Ok(Some(spelter_core::Observed {
                 attrs: observed::<R>(attrs, request.attrs)?,
-                owned,
-                released,
+                holder,
             }))
         })
     }
