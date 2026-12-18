@@ -680,6 +680,7 @@ impl Engine<'_> {
                 && !resource.lookup
                 && resource.kind != spelter_core::ACTION
             {
+                change.describe_generation(self.provider(&resource.kind, &resource.provider)?);
                 change.protect = (resource.protect != prior.is_some_and(|r| r.protect()))
                     .then_some(resource.protect);
                 change.on_removal = (resource.on_removal

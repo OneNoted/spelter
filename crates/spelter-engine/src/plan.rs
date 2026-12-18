@@ -263,6 +263,7 @@ pub enum Stop {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Line {
+    NewSecret,
     /// Goes with a generation that this deploy deletes.
     Goes {
         /// The generation, by instance.
@@ -328,7 +329,7 @@ impl Line {
             Line::OnRemoval(_) => 1,
             Line::Stops(_) => 2,
             Line::Changed(_) => 3,
-            Line::Note(_) => 4,
+            Line::NewSecret | Line::Note(_) => 4,
         }
     }
 
@@ -393,6 +394,7 @@ impl Line {
                 }
             },
             Line::Changed(name) => format!("{name} changed"),
+            Line::NewSecret => "Generate a new secret.".into(),
             Line::Note(note) => note.clone(),
         }
     }
@@ -502,6 +504,17 @@ impl Going {
 }
 
 impl Change {
+    pub(crate) fn describe_generation(&mut self, provider: &dyn spelter_core::Provider) {
+        if matches!(
+            self.action,
+            Action::Create | Action::Adopt | Action::Replace
+        ) && provider.generates_secrets()
+            && !self.lines.contains(&Line::NewSecret)
+        {
+            self.lines.push(Line::NewSecret);
+        }
+    }
+
     /// What the change shows going with the generations it deletes.
     pub(crate) fn going(&self) -> impl Iterator<Item = Going> {
         self.lines.iter().filter_map(|line| {

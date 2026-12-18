@@ -1817,3 +1817,109 @@ async fn obsolete_protection_names_the_incompatible_format_and_recovery() -> Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn generator_attempts_require_history_or_disclose_the_new_secret() -> Result<()> {
+    use spelter::serde_json::{Value, from_slice, json, to_vec};
+    let opts = options();
+    let dir = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let issuer = Issuer::default();
+    let stack = || {
+        Stack::new("vault")
+            .state(LocalState::new(dir.path()))
+            .provide(cloud.clone())
+            .provide(issuer.clone())
+            .state_key(Secret::new([2; 32]))
+    };
+    let app = stack().program(|cx| async move {
+        let local = cx.add(Password::new("Gen").label("local"));
+        let remote = cx.add(Access::new("Key", "database"));
+        cx.add(Widget::new("User").name("local").token(&local.password));
+        cx.add(
+            Widget::new("Client")
+                .name("remote")
+                .token(&remote.credential),
+        );
+        Ok(())
+    });
+    let notice = "Generate a new secret.";
+    let plan = app.plan(&opts).await?;
+    assert_eq!(plan.to_string().matches(notice).count(), 2);
+    app.deploy(&opts).await?;
+    cloud.clear_log();
+    for id in ["Key", "Gen"] {
+        let path = dir.path().join(format!("vault/unit/resources/{id}.json"));
+        let original = fs::read(&path)?;
+        let mut row: Value = from_slice(&original)?;
+        let old = row["current"].clone();
+        row["current"]
+            .as_object_mut()
+            .unwrap()
+            .remove("encrypted_attrs");
+        for status in [
+            json!("live"),
+            json!({"pending":"update"}),
+            json!({"pending":"create"}),
+        ] {
+            row["status"] = status;
+            for attrs in [Value::Null, old["attrs"].clone()] {
+                row["current"]["attrs"] = attrs;
+                fs::write(&path, to_vec(&row)?)?;
+                for error in [
+                    app.plan(&opts).await.unwrap_err(),
+                    app.deploy(&opts).await.unwrap_err(),
+                ] {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("invalid archive row")
+                            || message.contains("missing its encrypted attributes"),
+                        "{message}"
+                    );
+                }
+            }
+        }
+        fs::write(path, original)?;
+    }
+    assert!(cloud.log().is_empty());
+    assert!(!app.plan(&opts).await?.to_string().contains(notice));
+    let path = dir.path().join("vault/unit/resources/Gen.json");
+    let mut row: Value = from_slice(&fs::read(&path)?)?;
+    let prior = &row["current"];
+    row["retired"] = json!([{"instance":prior["instance"],"props":prior["inputs"]["props"],"attrs":prior["attrs"]}]);
+    row["current"]["instance"] = json!("next");
+    row["current"]["attrs"] = Value::Null;
+    row["current"]
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_attrs");
+    row["status"] = json!({"pending":"replace"});
+    fs::write(&path, to_vec(&row)?)?;
+    let change = app.plan(&opts).await?.change("Gen").unwrap().clone();
+    assert_eq!(change.action, spelter::Action::Replace);
+    assert!(change.render(false).contains(notice));
+    app.deploy(&opts).await?;
+    assert!(app.plan(&opts).await?.is_noop());
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopting_a_generator_discloses_the_new_secret() -> Result<()> {
+    let issuer = Issuer::default();
+    *issuer.0.lock().unwrap() = Some(PublicIssued {
+        owner: "foreign".into(),
+        label: "database".into(),
+    });
+    let app = Stack::new("remote")
+        .state(spelter::MemoryState::new())
+        .provide(issuer)
+        .state_key(Secret::new([2; 32]))
+        .program(|cx| async move {
+            cx.add(Access::new("Key", "database").adopt());
+            Ok(())
+        });
+    let plan = app.plan(&options()).await?;
+    assert_eq!(plan.change("Key").unwrap().action, spelter::Action::Adopt);
+    assert!(plan.to_string().contains("Generate a new secret."));
+    Ok(())
+}

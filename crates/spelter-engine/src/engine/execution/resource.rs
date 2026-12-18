@@ -299,7 +299,7 @@ impl Engine<'_> {
                     false,
                     settled.action == Action::Replace,
                 );
-                let now = Change {
+                let mut now = Change {
                     target: (key != instance).then_some(key),
                     action: settled.action,
                     conditional: false,
@@ -314,6 +314,7 @@ impl Engine<'_> {
                     ),
                     ..planned.clone()
                 };
+                now.describe_generation(provider);
                 let amendment = Amendment { planned, now: &now };
                 if !approver.amendment(amendment).await {
                     if earlier_delete {
