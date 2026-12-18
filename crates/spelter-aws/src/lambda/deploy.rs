@@ -155,10 +155,10 @@ fn function_environment(
 
 // https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html
 fn check_size(env: &HashMap<String, String>) -> Result<()> {
-    let size: usize = env.iter().map(|(key, value)| key.len() + value.len()).sum();
+    let size = serde_json::to_vec(env)?.len();
     if size > 4096 {
         return Err(Error::invalid(format!(
-            "Lambda environment needs {size} bytes including binding wiring. Reduce it to 4096 bytes (4 KB) or less (https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)"
+            "The function’s environment variables take {size} bytes as JSON. Reduce the total to 4096 bytes (4 KB) or less (https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)"
         )));
     }
     Ok(())
@@ -1024,7 +1024,7 @@ where
             let mut plain = BTreeMap::new();
             let mut allowed = Vec::new();
             let mut has_secrets = false;
-            for (field, grant) in request.given().0 {
+            for (field, grant) in request.given() {
                 if let Some(value) = grant.wiring.as_plain() {
                     plain.insert(field.clone(), value);
                 } else if grant.capability == "AWS.Lambda.Secret" {
@@ -1085,21 +1085,13 @@ where
                     forecast = forecast.note(note);
                 }
             }
-            let mut subscriptions = release::Subscriptions::new(
-                request.identity,
-                request.props.into_iter().chain([prior.props]),
-            );
-            let (given, previous) = request.given();
-            for grant in given.values() {
-                subscriptions.add(grant.may.as_deref(), grant.wiring.as_str());
-            }
-            for grant in previous.into_iter().flat_map(|grants| grants.values()) {
-                subscriptions.add(grant.may.as_deref(), grant.wiring.as_str());
-            }
+            let queues = release::consumed_queues(spelter::Given::wiring_for(
+                super::QUEUE_EVENT_SOURCE,
+                request.given(),
+                Some(prior.given),
+            )?);
             let lambda = aws_sdk_lambda::Client::new(self.config().await);
-            for mapping in
-                release::on_latest(&lambda, request.identity, &name, &subscriptions).await?
-            {
+            for mapping in release::on_latest(&lambda, request.identity, &name, &queues).await? {
                 forecast = forecast.note(if mapping.ours {
                     release::moved_to_alias(&mapping, &arn)
                 } else {
@@ -1291,31 +1283,15 @@ where
             latest.function_arn().unwrap_or_default(),
             release::ALIAS
         );
-        let mut subscriptions = release::Subscriptions::new(
-            request.identity,
-            std::iter::once(props).chain(request.prior.map(|prior| prior.props)),
-        );
-        for grant in request.given.values() {
-            subscriptions.add(grant.may.as_deref(), grant.wiring.as_str());
-        }
-        if let Some(prior) = request.prior
-            && let Some(previous) = latest.environment().and_then(|env| env.variables())
-            && environment_hash(previous)? == prior.attrs.environment_sha256
-            && let Some(text) = previous.get(WIRING_ENV)
-            && let Ok(wiring) = serde_json::from_str::<serde_json::Value>(text)
-        {
-            subscriptions.add(Some("consume"), wiring["@event"].as_str());
-        }
+        let queues = release::consumed_queues(spelter::Given::wiring_for(
+            super::QUEUE_EVENT_SOURCE,
+            request.given,
+            request.prior.map(|prior| prior.given),
+        )?);
         let moved = release::alias(&lambda, &name).await?.is_some();
         if moved {
-            release::mappings_to_alias(
-                &lambda,
-                request.identity,
-                &name,
-                &alias_arn,
-                &subscriptions,
-            )
-            .await?;
+            release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn, &queues)
+                .await?;
         }
 
         if !same_code {
@@ -1404,14 +1380,8 @@ where
 
         // There was no alias to point them at before.
         if !moved {
-            release::mappings_to_alias(
-                &lambda,
-                request.identity,
-                &name,
-                &alias_arn,
-                &subscriptions,
-            )
-            .await?;
+            release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn, &queues)
+                .await?;
         }
 
         // 8.

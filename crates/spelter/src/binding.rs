@@ -198,6 +198,34 @@ fn flatten(node: Node, path: String, into: &mut Given) -> Result<()> {
 }
 
 impl Given {
+    #[doc = "Read this capability's known public wiring across proposed and recorded grants, skipping unknowns and secrets."]
+    pub fn wiring_for<W: DeserializeOwned, L>(
+        capability: &str,
+        proposed: &BTreeMap<String, spelter_core::Given<L>>,
+        recorded: Option<&BTreeMap<String, spelter_core::Given<spelter_core::Seal>>>,
+    ) -> Result<Vec<W>> {
+        fn public<L>(
+            grants: &BTreeMap<String, spelter_core::Given<L>>,
+            capability: &str,
+        ) -> impl Iterator<Item = serde_json::Value> {
+            grants
+                .values()
+                .filter(move |grant| grant.capability == capability)
+                .filter_map(|grant| grant.wiring.as_plain())
+        }
+        public(proposed, capability)
+            .chain(
+                recorded
+                    .into_iter()
+                    .flat_map(|grants| public(grants, capability)),
+            )
+            .map(|value| {
+                serde_json::from_value(value)
+                    .map_err(|_| Error::invalid(format!("invalid wiring for {capability}")))
+            })
+            .collect()
+    }
+
     pub(crate) fn check_owner(&self, owner: &Arc<()>) -> Result<()> {
         if self.owner.as_ref().is_some_and(|o| !Arc::ptr_eq(o, owner)) {
             return Err(Error::invalid(

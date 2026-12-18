@@ -268,8 +268,8 @@ def check(base):
     # resolves the names.
     assert bindings == {
         "ai": [{"name": "AI", "type": "ai"}],
-        "docs": [{"name": "DOCS", "type": "vectorize", "index_name": {"$ref": ["Docs", "name"]}}],
-        "help": [{"name": "HELP", "type": "ai_search", "instance_name": {"$ref": ["Help", "name"]}}],
+        "docs": [{"name": "DOCS", "type": "vectorize", "index_name": "<Docs.name>"}],
+        "help": [{"name": "HELP", "type": "ai_search", "instance_name": "<Help.name>"}],
     }, bindings
     assert graph["resources"]["Help"]["lookup"] is True
     serve("models")

@@ -260,7 +260,7 @@ mod limits {
         let size = size(message)?;
         if size > LARGEST_MESSAGE {
             return Err(refused(format!(
-                "reduce the {size}-byte JSON message to {LARGEST_MESSAGE} bytes. Memory reserves {METADATA} of the 128000 bytes for internal metadata"
+                "reduce the {size}-byte JSON message to {LARGEST_MESSAGE} bytes. The in-memory queue reserves {METADATA} of the 128000 bytes for internal metadata"
             )));
         }
         Ok(())

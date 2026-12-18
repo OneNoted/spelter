@@ -422,10 +422,7 @@ mod tests {
             error.to_string(),
             "the handler failed (NotFound): publish failed (Unhandled): no such job"
         );
-        assert_eq!(
-            not_found().source().unwrap().downcast_ref(),
-            Some(&spelter::ErrorKind::NotFound)
-        );
+        assert_eq!(not_found().source().unwrap().to_string(), "not found");
         let throttled = InvokeError::Throttled {
             message: "slow down".into(),
         };

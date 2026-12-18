@@ -53,7 +53,7 @@ struct D1Record {
 }
 
 /// Every page of a list: `page` and `per_page` until a short page.
-async fn pages<T: serde::de::DeserializeOwned>(
+pub(super) async fn pages<T: serde::de::DeserializeOwned>(
     api: &Api,
     path: &str,
     query: &[(&str, &str)],

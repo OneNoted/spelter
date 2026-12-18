@@ -312,7 +312,7 @@ impl Provider<Consumer> for Cloudflare {
         if self.is_local() {
             return local_plan(request).await;
         }
-        self.consumer_plan(request)
+        self.consumer_plan(request).await
     }
 
     async fn observe(
@@ -334,6 +334,13 @@ impl Provider<Consumer> for Cloudflare {
             return Ok(attrs);
         }
         self.consumer_apply(request).await
+    }
+
+    async fn contents(&self, request: Delete<'_, Consumer>) -> Result<spelter::Contents> {
+        if self.is_local() {
+            return Ok(Default::default());
+        }
+        self.consumer_contents(request).await
     }
 
     async fn delete(&self, request: Delete<'_, Consumer>) -> Result<()> {
@@ -426,6 +433,14 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 .know(|w| &w.service, &crate::remote::service_name(&name, props));
         }
         Ok(forecast)
+    }
+
+    async fn contents(&self, request: Delete<'_, Worker<B>>) -> Result<spelter::Contents> {
+        if self.is_local() {
+            return Ok(Default::default());
+        }
+        self.worker_contents(&crate::remote::script_name(request.identity))
+            .await
     }
 
     async fn observe(&self, request: Observe<'_, Worker<B>>) -> Result<Option<Found<WorkerAttrs>>> {

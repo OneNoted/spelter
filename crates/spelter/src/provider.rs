@@ -27,6 +27,8 @@ pub struct Prior<'a, R: Resource, A = <R as Resource>::Attrs> {
     pub props: &'a R::Props,
     /// The attributes it reported.
     pub attrs: &'a A,
+    #[doc = "The last confirmed grants expose public values but keep secrets sealed, even during apply."]
+    pub given: Grants<'a, spelter_core::Seal>,
 }
 
 impl<R: Resource, A> Clone for Prior<'_, R, A> {
@@ -121,10 +123,6 @@ impl<A> Found<A> {
 }
 
 type Grants<'a, L> = &'a std::collections::BTreeMap<String, spelter_core::Given<L>>;
-type PlannedGrants<'a> = (
-    Grants<'a, spelter_core::Veil>,
-    Option<Grants<'a, spelter_core::Seal>>,
-);
 
 /// The input of [`Provider::plan`].
 pub struct Planning<'a, R: Resource> {
@@ -138,15 +136,14 @@ pub struct Planning<'a, R: Resource> {
     /// Which instance of which resource. For a create or a replacement,
     /// the instance that does not exist yet.
     pub identity: Identity<'a>,
-    /// The last confirmed deploy. `None` when the resource is being
-    /// created or replaced.
+    #[doc = "The last confirmed deploy, including when deciding whether to replace it, absent when planning a new instance."]
     pub prior: Option<Prior<'a, R, PublicAttrs<R>>>,
     /// The props it should have. `None` while one of them depends on
     /// something that is not deployed yet.
     pub props: Option<&'a R::Props>,
     /// Which props differ from `prior`.
     pub changes: &'a Changes,
-    pub(crate) grants: PlannedGrants<'a>,
+    pub(crate) grants: Grants<'a, spelter_core::Veil>,
 }
 
 impl<R: Resource> std::fmt::Debug for Planning<'_, R> {
@@ -162,7 +159,8 @@ impl<R: Resource> std::fmt::Debug for Planning<'_, R> {
 }
 
 impl<'a, R: Resource> Planning<'a, R> {
-    pub fn given(&self) -> PlannedGrants<'a> {
+    #[doc = "The proposed grants expose known public values, while secrets stay sealed and future outputs may be unknown."]
+    pub fn given(&self) -> Grants<'a, spelter_core::Veil> {
         self.grants
     }
 

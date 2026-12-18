@@ -67,18 +67,21 @@ field; a secret is declared once with `spelter::secret!` and read through a
   [Lambda reserves](https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime),
   such as `AWS_REGION` or `_HANDLER` (the names, not their prefixes:
   AWS lets a function set `AWS_XRAY_CONTEXT_MISSING`), a name that starts
-  with `SPELTER_`, and one Lambda does not take, which starts with a
-  letter and holds letters, digits and underscores. A declared variable
+  with `SPELTER_`, and names outside Lambda’s rules. Use at least two ASCII
+  characters. Start with a letter and use only letters, digits and
+  underscores. A declared variable
   cannot take a [runtime setting](../crates/spelter-aws/src/lambda/function.rs)
   such as `RUST_LOG`, `LD_PRELOAD`, `AWS_PROFILE` or `HTTPS_PROXY`.
   Use `Function::env` to configure the runtime intentionally. Other names
-  such as `AWS_REGION_HINT` are available to the program. Planning counts
-  UTF-8 bytes of keys and values, including public binding wiring, the
-  function ID, stage and any secret parameter name and version, against
-  [Lambda's 4 KB total](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html).
-  Unknown values and extra digits in the parameter version are checked at
-  deploy once they are known. A variable grants
-  the function nothing, and the Lean policy reads it that way.
+  such as `AWS_REGION_HINT` are available to the program.
+  [Lambda’s 4 KB limit](https://docs.aws.amazon.com/lambda/latest/dg/troubleshooting-deployment.html)
+  applies to the variables as a JSON object, including quotes, escapes and
+  punctuation. Planning counts the bytes of that object, including the
+  function ID, stage, binding values and any secret parameter name. It
+  allows one digit for the parameter version. Deploy checks again with
+  the actual version number and any values the plan could not predict.
+  A variable grants the function nothing, and the Lean policy reads it
+  that way.
 - A secret is read from the deployer's environment or `.env` when the stack
   is deployed. It goes into an encrypted Parameter Store parameter, which
   the role may read and the function reads once per cold start; see
@@ -497,22 +500,21 @@ earlier code with its earlier configuration until the alias moves to the
 new version. It does the same on every later deploy that changes the
 function in any way, for a mapping of this stage that someone has pointed
 back at the unqualified function since, before it changes `$LATEST`. The
-plan names each mapping it will move: "the event source mapping UUID from
-ARN starts $LATEST and carries this stage's tags, so this deploy points
-it at ALIAS". Only a function whose alias someone deleted has none to
-point a mapping at until the deploy has made it again.
+plan names each mapping it will move. If someone deleted the alias,
+the deploy moves the mapping as soon as it has recreated the alias.
 
-The function checks the source queue against its proposed and previous
-consume grants. At apply it can recognize earlier queue wiring in the
-recorded environment by its hash. For a matching queue the mapping must
-carry this stack and stage, a nonempty instance tag and the subscription
-ID. That ID is the full function ID followed by `Subscription`. A move
-keeps the original naming ID in the tags, so the function accepts both
-IDs and any explicit `subscription_renamed_from` names. The function
-cannot check the subscription's instance. Someone who copies all those
-tags onto another mapping of the same queue can still make it look like
-the subscription. The plan names each mapping it leaves on `$LATEST`
-and gives the alias to point it at.
+The plan and deploy check the queues the function consumes now and those
+it consumed at the last confirmed deploy. A mapping of one of those queues
+must carry this stack, this stage and a nonempty instance tag. A
+subscription keeps the ID it had when it was created, even if the
+function changed names before or since. The function cannot verify that ID
+or the subscription's instance. A second mapping of the same queue with
+matching tags will also move. The plan names each mapping left on
+`$LATEST` and gives the alias to point it at.
+
+A subscription update also checks the mapping itself. If it starts a
+different function or version, the plan names both the current target
+and the declared one, even for a change to batch size alone.
 
 A function URL belongs to a qualifier, so the URL moves to the alias and
 changes, and the old URL stops working at step 8. The plan says so under

@@ -1237,7 +1237,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("two secrets from different sources are given under the name HELD"),
+            error.contains("two different secrets are given under the name HELD"),
             "{error}"
         );
         assert!(
@@ -1245,6 +1245,22 @@ mod tests {
             "a refused program wrote a resource"
         );
         assert!(!error.contains("canary"));
+    }
+
+    #[test]
+    fn local_secrets_need_names_wrangler_reads() {
+        for name in ["$KV", "東京", "A$"] {
+            let error = crate::binding::check_names([(
+                name.to_owned(),
+                serde_json::json!({"type":"secret_text"}),
+            )])
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(name) && error.contains(".dev.vars"),
+                "{error}"
+            );
+        }
     }
 
     /// A binding is a JavaScript identifier, which does not start with a

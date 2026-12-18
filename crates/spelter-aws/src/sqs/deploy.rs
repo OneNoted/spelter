@@ -518,10 +518,27 @@ impl Provider<Subscription> for Aws {
     }
 
     async fn plan(&self, request: Planning<'_, Subscription>) -> Result<Forecast<Subscription>> {
+        let mut forecast = request.forecast();
         if let Some(props) = request.props {
             check(props)?;
+            if let Some(prior) = request.prior
+                && prior.props.queue_arn == props.queue_arn
+            {
+                let client = aws_sdk_lambda::Client::new(self.config().await);
+                if let Some(live) =
+                    mapping(&client, request.identity, props, Some(prior.attrs)).await?
+                {
+                    let current = subscription_attrs(&live)?;
+                    if current.function_arn != props.function_arn {
+                        forecast = forecast.note(format!(
+                            "the event source mapping {} starts {}, so this deploy points it at {}",
+                            current.uuid, current.function_arn, props.function_arn
+                        ));
+                    }
+                }
+            }
         }
-        Ok(request.forecast())
+        Ok(forecast)
     }
 
     async fn observe(

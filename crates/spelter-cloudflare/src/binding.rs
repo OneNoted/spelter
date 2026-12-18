@@ -156,7 +156,12 @@ pub(crate) fn check_names(
             })
         {
             return Err(spelter::Error::invalid(format!(
-                "invalid Worker binding name {name:?}. Choose a JavaScript identifier such as $KV or DATA_1 (https://developers.cloudflare.com/kv/concepts/kv-bindings/)"
+                "invalid Worker binding name {name:?}. A binding must be a JavaScript identifier. Start with a letter or underscore and use letters, digits or underscores, as in DATA_1 (https://developers.cloudflare.com/kv/concepts/kv-bindings/)"
+            )));
+        }
+        if secret(&what) && !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err(spelter::Error::invalid(format!(
+                "local Wrangler skips the secret {name} in .dev.vars. Use only ASCII letters, digits and underscores in its binding name"
             )));
         }
         if name.starts_with("SPELTER_") {
@@ -175,7 +180,7 @@ pub(crate) fn check_names(
         {
             let message = if secret(previous) && secret(&what) {
                 format!(
-                    "two secrets from different sources are given under the name {name}; rename one of the declarations"
+                    "two different secrets are given under the name {name}; rename one of the declarations"
                 )
             } else if secret(previous) || secret(&what) {
                 let other = if secret(previous) {

@@ -80,8 +80,8 @@ saving the reply.
 | `destination` | Return a stable public account, region or cluster identity. Return `None` only when the physical key already identifies the destination. |
 | `physical_key` | Return the exact address used by every operation. Apply the same naming and normalization rules. Use a public value. Saved plans require a concrete key beyond the default instance ID. |
 | `describe` | Project access and artifact digests without I/O. Support symbolic inputs. `Description::bindings_only()` explicitly reports no additional grants. The default is unreported and fails permission policy checks. |
-| `observe` | Locate the object using identity and props, even without attributes. Answer `None` for a missing object, or `Found` with its attributes and who holds it. Use an immutable service ID or ownership marker. Say only what the object shows; Spelter decides the rest from its state. Where the service names its objects itself and the request carries recorded attributes, answer for the object they name. Once it is gone, answer with an object that carries this resource's own marks if there is one, since that is the resource's object, and otherwise `None`, even when another object has taken its place. Without attributes, answer for whatever stands where a new object would go. Spelter makes a missing object again as a create: it asks again without attributes, and takes what it finds only as a first create would, refusing while planning unless the deploy allows adoption. |
-| `plan` | Validate without durable writes. Compare proposed and recorded grants with `request.given()`. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. Say with `.takes(...)` what the service deletes because of the write, as `contents` says it for a deletion: an update, a create or an adoption that lands on an object already there, or a write that has the service act on another object. |
+| `observe` | [Find the object](#find-the-object) from its identity and props and report who holds it, even without recorded attributes. |
+| `plan` | Validate without durable writes. Compare `request.given()` with the grants on `request.prior`. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. Say with `.takes(...)` what the service deletes because of the write, as `contents` says it for a deletion: an update, a create or an adoption that lands on an object already there, or a write that has the service act on another object. |
 | `apply` | Recheck the target and ownership, including on retries. Use service preconditions or atomic creation. Read private input only through `request.secrets` or private wiring. Return the confirmed attributes. |
 | `delete` | Use the recorded address and guard against another owner's replacement. An already missing object is a successful deletion. |
 | `holds` | Say what deleting the object destroys of its own, from the props alone, in words that finish "this also deletes ...": "its log history". A plan prints it wherever it deletes or replaces the object, and refuses nothing for it: it is said, never decided. A loss that must be refused without the program's word goes in `contents`. |
@@ -92,6 +92,19 @@ saving the reply.
 `Error::not_ready` requests a retry. Return a conflict for a failed
 ownership check. Only `request.adopting` authorizes taking ownership of
 an unowned object. Verify its immutable identity before transfer.
+
+### Find the object
+
+Return `None` if the object is missing. Identify it by an immutable
+service ID or ownership marker. If the service chooses the ID, look up
+the one in the recorded attributes first. If that object is gone, return
+an object bearing this resource's own marks if one exists. Otherwise
+return `None`, even if another object has taken its place.
+
+Without recorded attributes, report whatever stands where a new object
+would go. When the recorded object is missing, Spelter asks again this
+way before recreating it. A different object requires adoption, just as
+on the first deploy. Report what you can see and let Spelter check state.
 
 `observe` answers a `Found`: the object's attributes and its
 [`Holder`](../crates/spelter-core/src/provider.rs). A provider that can
@@ -112,12 +125,15 @@ that can tell more names the holder:
 
 ### Planning
 
-`let (given, previous) = request.given();` borrows the proposed grants and
-those of the last confirmed deploy. A create or replacement has no
-`previous`. Both maps use the same field paths, permissions and wiring as
-`Apply::given`. A public value is available through `.as_plain()`. A
-secret stays sealed in both maps. A proposed value that depends on a
-future output can also be unknown. Check what is known now and recheck
+`request.given()` in `plan` and `request.given` in `apply` hold the proposed
+grants. Both calls can compare them with `prior.given` on `request.prior`.
+The call that decides whether to replace an instance sees its record.
+Planning or applying the new instance starts without one.
+
+Use `.as_plain()` for public values. Secrets stay sealed in the record and
+during planning. Proposed values that depend on future outputs may still
+be unknown. `Given::wiring_for` reads the known public values for a
+capability across both sets of grants. Check what is known now and recheck
 the resolved values in `apply`.
 
 Every such refusal happens while planning, before anything is written.

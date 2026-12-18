@@ -341,7 +341,7 @@ async fn left_alone() -> Result<()> {
         assert!(
             plan.contains(&format!(
                 "the event source mapping {uuid} from arn:aws:sqs:"
-            )) && plan.contains("is not this stack's, so it is left starting $LATEST"),
+            )) && plan.contains("stays on $LATEST because its queue or tags do not match"),
             "the plan does not name the mapping {uuid} it leaves:\n{plan}"
         );
     }
