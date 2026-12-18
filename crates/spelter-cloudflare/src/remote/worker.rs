@@ -139,11 +139,13 @@ pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
 }
 
 /// The metadata of the upload itself: each secret binding with its text,
-/// as `wrangler deploy --secrets-file` sends it. Without `keep_bindings`,
-/// Cloudflare drops the secrets this upload does not name, so a secret
-/// the program no longer declares is gone from the Worker. See
-/// <https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/>.
-/// The result holds secrets: send it, and never print or store it.
+/// as `wrangler deploy --secrets-file` sends it and the upload reference
+/// lists it, <https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/>.
+/// There, `keep_bindings` lists the kinds of binding kept from the previous
+/// upload, and Wrangler sends it for secrets so that a deploy never removes
+/// one. Spelter sends none, so a secret the program no longer declares
+/// should be gone from the Worker; that is not yet checked on a live
+/// account. The result holds secrets: send it, and never print or store it.
 fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
     if let Some(bindings) = metadata["bindings"].as_array_mut() {
         for binding in bindings {
