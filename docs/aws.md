@@ -391,9 +391,9 @@ The deployer needs, for a function:
   `DeleteEventSourceMapping`. Without `ListTags`, Lambda leaves a
   function's tags out of its answer, and a deploy stops because it cannot
   confirm whose the function or its log group is. Every plan and deploy
-  that changes a function lists what starts it unqualified and reads each
-  such mapping's tags, and stops if it cannot, whether or not the stack
-  gives the function a queue. That takes `ListEventSourceMappings`,
+  that changes a function lists what starts it unqualified. It reads
+  the tags of mappings from the queues the function consumes and stops
+  if it cannot read them. That takes `ListEventSourceMappings`,
   `ListTags` on the account's event source mapping ARNs
   (`arn:aws:lambda:REGION:ACCOUNT:event-source-mapping:*`), and
   `UpdateEventSourceMapping` to point one of the stage's at the alias.
@@ -502,18 +502,19 @@ ARN starts $LATEST and carries this stage's tags, so this deploy points
 it at ALIAS". Only a function whose alias someone deleted has none to
 point a mapping at until the deploy has made it again.
 
-A mapping is this stage's by its tags, `spelter:stack` and
-`spelter:stage` of this stage beside a `spelter:instance`, which every
-mapping Spelter makes carries; never because it starts the function. The
-tags are all the function can go by: it cannot check the instance against
-its subscriptions, so a mapping someone tagged by hand with this stack's
-and stage's names and an instance is taken for the stage's, and the plan
-shows it before it is moved. A
-mapping someone made by hand or with another tool, of a queue, a stream or
-a table, is left as it is, and the plan names it under the function: "the
-event source mapping UUID from ARN is not this stack's, so it is left
-starting $LATEST", with what that means and the alias to point it at. A
-function URL belongs to a qualifier, so the URL moves to the alias and
+The function checks the source queue against its proposed and previous
+consume grants. At apply it can recognize earlier queue wiring in the
+recorded environment by its hash. For a matching queue the mapping must
+carry this stack and stage, a nonempty instance tag and the subscription
+ID. That ID is the full function ID followed by `Subscription`. A move
+keeps the original naming ID in the tags, so the function accepts both
+IDs and any explicit `subscription_renamed_from` names. The function
+cannot check the subscription's instance. Someone who copies all those
+tags onto another mapping of the same queue can still make it look like
+the subscription. The plan names each mapping it leaves on `$LATEST`
+and gives the alias to point it at.
+
+A function URL belongs to a qualifier, so the URL moves to the alias and
 changes, and the old URL stops working at step 8. The plan says so under
 the function. When a URL is removed, the plan says it is removed.
 

@@ -1084,17 +1084,27 @@ where
                 {
                     forecast = forecast.note(note);
                 }
-                // Named on every plan that changes the function, as the
-                // deploy moves them on every pass: what `$LATEST` is by
-                // then is not known here.
-                let lambda = aws_sdk_lambda::Client::new(self.config().await);
-                for mapping in release::on_latest(&lambda, request.identity, &name).await? {
-                    forecast = forecast.note(if mapping.ours {
-                        release::moved_to_alias(&mapping, &arn)
-                    } else {
-                        release::left_on_latest(&mapping, &arn)
-                    });
-                }
+            }
+            let mut subscriptions = release::Subscriptions::new(
+                request.identity,
+                request.props.into_iter().chain([prior.props]),
+            );
+            let (given, previous) = request.given();
+            for grant in given.values() {
+                subscriptions.add(grant.may.as_deref(), grant.wiring.as_str());
+            }
+            for grant in previous.into_iter().flat_map(|grants| grants.values()) {
+                subscriptions.add(grant.may.as_deref(), grant.wiring.as_str());
+            }
+            let lambda = aws_sdk_lambda::Client::new(self.config().await);
+            for mapping in
+                release::on_latest(&lambda, request.identity, &name, &subscriptions).await?
+            {
+                forecast = forecast.note(if mapping.ours {
+                    release::moved_to_alias(&mapping, &arn)
+                } else {
+                    release::left_on_latest(&mapping, &arn)
+                });
             }
         }
         forecast = forecast
@@ -1281,9 +1291,31 @@ where
             latest.function_arn().unwrap_or_default(),
             release::ALIAS
         );
+        let mut subscriptions = release::Subscriptions::new(
+            request.identity,
+            std::iter::once(props).chain(request.prior.map(|prior| prior.props)),
+        );
+        for grant in request.given.values() {
+            subscriptions.add(grant.may.as_deref(), grant.wiring.as_str());
+        }
+        if let Some(prior) = request.prior
+            && let Some(previous) = latest.environment().and_then(|env| env.variables())
+            && environment_hash(previous)? == prior.attrs.environment_sha256
+            && let Some(text) = previous.get(WIRING_ENV)
+            && let Ok(wiring) = serde_json::from_str::<serde_json::Value>(text)
+        {
+            subscriptions.add(Some("consume"), wiring["@event"].as_str());
+        }
         let moved = release::alias(&lambda, &name).await?.is_some();
         if moved {
-            release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn).await?;
+            release::mappings_to_alias(
+                &lambda,
+                request.identity,
+                &name,
+                &alias_arn,
+                &subscriptions,
+            )
+            .await?;
         }
 
         if !same_code {
@@ -1372,7 +1404,14 @@ where
 
         // There was no alias to point them at before.
         if !moved {
-            release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn).await?;
+            release::mappings_to_alias(
+                &lambda,
+                request.identity,
+                &name,
+                &alias_arn,
+                &subscriptions,
+            )
+            .await?;
         }
 
         // 8.

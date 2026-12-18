@@ -171,6 +171,8 @@ pub struct FunctionProps {
     /// Environment variables set by the program.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) former_subscriptions: Vec<String>,
     /// The function's built code.
     pub code: CodeArtifact,
     /// Whether a deploy that removes something the old version needs
@@ -271,7 +273,7 @@ pub struct Function<B = NoHandler, E = NoHandler, R = NoReply>
 where
     E: Trigger<R>,
 {
-    declaration: Declaration,
+    pub(crate) declaration: Declaration,
     build: Build,
     architecture: Architecture,
     serve: Option<ServeFn<B>>,

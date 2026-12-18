@@ -121,6 +121,8 @@
 //! [`lambda::Invoke`]: crate::lambda::Invoke
 //! [`let_old_invocations_finish`]: crate::lambda::Function::let_old_invocations_finish
 
+use spelter::futures::{StreamExt, TryStreamExt, stream};
+use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_lambda::types::FunctionConfiguration;
@@ -296,18 +298,54 @@ pub(super) struct OnLatest {
     pub ours: bool,
 }
 
-/// Every mapping that starts `name` at `$LATEST`.
-///
-/// One is this stack's by evidence only: the `spelter:stack` and
-/// `spelter:stage` tags of this stage, beside an instance tag, which every
-/// mapping a subscription of this provider makes carries. The function
-/// cannot know its subscription's instance; that subscription checks its
-/// own when it next updates the mapping. A mapping someone made by hand or
-/// with another tool, of a queue or a stream, is not this stack's.
+pub(super) struct Subscriptions {
+    names: BTreeSet<String>,
+    queues: BTreeSet<String>,
+}
+
+impl Subscriptions {
+    pub(super) fn new<'a>(
+        identity: spelter::Identity<'_>,
+        props: impl IntoIterator<Item = &'a super::FunctionProps>,
+    ) -> Self {
+        let mut names = BTreeSet::new();
+        let former = props
+            .into_iter()
+            .flat_map(|p| &p.former_subscriptions)
+            .collect::<Vec<_>>();
+        for id in std::iter::once(identity.id).chain(identity.naming_id) {
+            names.insert(format!("{id}Subscription"));
+            for old in &former {
+                names.insert(if let Some(absolute) = old.strip_prefix('/') {
+                    absolute.to_owned()
+                } else if let Some((parent, _)) = id.rsplit_once('/') {
+                    format!("{parent}/{old}")
+                } else {
+                    old.to_string()
+                });
+            }
+        }
+        Self {
+            names,
+            queues: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn add(&mut self, may: Option<&str>, arn: Option<&str>) {
+        if may == Some("consume")
+            && let Some(arn) = arn
+            && arn.split(':').nth(2) == Some("sqs")
+        {
+            self.queues.insert(arn.to_owned());
+        }
+    }
+}
+
 pub(super) async fn on_latest(
     lambda: &aws_sdk_lambda::Client,
     identity: spelter::Identity<'_>,
     name: &str,
+    subscriptions: &Subscriptions,
 ) -> Result<Vec<OnLatest>> {
     let unqualified = format!(":function:{name}");
     let mut pages = lambda
@@ -332,31 +370,43 @@ pub(super) async fn on_latest(
             if !arn.ends_with(&unqualified) {
                 continue;
             }
-            let ours = match mapping.event_source_mapping_arn() {
-                Some(mapping_arn) => {
-                    let tags = lambda
-                        .list_tags()
-                        .resource(mapping_arn)
-                        .send()
-                        .await
-                        .map_err(|error| {
-                            describe(&error)
-                                .context(format!("reading the tags of the mapping {uuid}"))
-                        })?;
-                    crate::ownership::made_by_stage(identity, |key| {
-                        tags.tags()?.get(key).map(String::as_str)
-                    })
-                }
-                None => false,
-            };
-            found.push(OnLatest {
-                uuid: uuid.to_owned(),
-                source: mapping.event_source_arn().unwrap_or_default().to_owned(),
-                ours,
-            });
+            let source = mapping.event_source_arn().unwrap_or_default();
+            let candidate = mapping
+                .event_source_mapping_arn()
+                .filter(|_| subscriptions.queues.contains(source))
+                .map(str::to_owned);
+            found.push((
+                OnLatest {
+                    uuid: uuid.to_owned(),
+                    source: source.to_owned(),
+                    ours: false,
+                },
+                candidate,
+            ));
         }
     }
-    Ok(found)
+    stream::iter(found)
+        .map(|(mut mapping, arn)| async move {
+            if let Some(arn) = arn {
+                let tags = lambda
+                    .list_tags()
+                    .resource(arn)
+                    .send()
+                    .await
+                    .map_err(|error| {
+                        describe(&error)
+                            .context(format!("reading the tags of the mapping {}", mapping.uuid))
+                    })?;
+                mapping.ours =
+                    crate::ownership::subscription(identity, &subscriptions.names, |key| {
+                        tags.tags()?.get(key).map(String::as_str)
+                    });
+            }
+            Ok(mapping)
+        })
+        .buffered(16)
+        .try_collect()
+        .await
 }
 
 pub(super) fn moved_to_alias(mapping: &OnLatest, alias_arn: &str) -> String {
@@ -386,8 +436,9 @@ pub(super) async fn mappings_to_alias(
     identity: spelter::Identity<'_>,
     name: &str,
     alias_arn: &str,
+    subscriptions: &Subscriptions,
 ) -> Result<()> {
-    for mapping in on_latest(lambda, identity, name).await? {
+    for mapping in on_latest(lambda, identity, name, subscriptions).await? {
         if !mapping.ours {
             continue;
         }
