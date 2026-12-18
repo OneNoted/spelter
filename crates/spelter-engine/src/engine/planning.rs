@@ -688,6 +688,12 @@ fn summarize(problems: Vec<Error>) -> String {
             None => lines.push((rest, id.into_iter().collect())),
         }
     }
+    // Resources are planned side by side, so the problems arrive in whatever
+    // order they finished. The same mistakes must read the same every time.
+    for (_, ids) in &mut lines {
+        ids.sort();
+    }
+    lines.sort_by(|(a_text, a_ids), (b_text, b_ids)| (a_ids, a_text).cmp(&(b_ids, b_text)));
     lines
         .into_iter()
         .map(|(text, ids)| match ids.as_slice() {
