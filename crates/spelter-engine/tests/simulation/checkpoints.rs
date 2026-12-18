@@ -170,6 +170,14 @@ fn variants(row: &Row) -> Vec<Row> {
             variants.push(serde_json::from_value(changed).unwrap());
         }
     }
+    for (field, value) in [("protect", !row.protect()), ("retain", !row.retain())] {
+        let mut changed = original.clone();
+        if field == "retain" && row.on_removal() == OnRemoval::Destroy {
+            continue;
+        }
+        changed[field] = json!(value);
+        variants.push(serde_json::from_value(changed).unwrap());
+    }
     for (field, value) in [
         ("attrs", json!({})),
         ("access", json!({})),
@@ -181,6 +189,9 @@ fn variants(row: &Row) -> Vec<Row> {
         variants.push(serde_json::from_value(changed).unwrap());
     }
     for (index, old) in row.retired().iter().enumerate() {
+        let mut changed = original.clone();
+        changed["retired"][index]["delete_first"] = json!(!old.delete_first());
+        variants.push(serde_json::from_value(changed).unwrap());
         let mut changed = original.clone();
         changed["retired"][index]["attrs"] = if old.attrs().is_some() {
             Value::Null
@@ -204,10 +215,16 @@ fn every_status_and_record_edit_is_rejected_or_has_a_lifecycle_witness() {
         assert!(check(row.clone()).is_empty(), "{class:?}");
         for changed in variants(row) {
             let next = Checkpoint::from(&changed);
+            let multiple = changed
+                .retired()
+                .iter()
+                .filter(|old| old.delete_first())
+                .count()
+                > 1;
             let valid = check(changed).is_empty();
             assert_eq!(
                 valid,
-                WITNESSES.contains_key(&next),
+                !multiple && WITNESSES.contains_key(&next),
                 "{class:?} -> {next:?}"
             );
             if valid { accepted += 1 } else { refused += 1 }
@@ -415,4 +432,162 @@ fn two_deletions_before_replacement_have_no_witness() {
         Providers::default().refusals(&archive.rows, "sim")[row.id()]
             .contains("more than one generation")
     );
+}
+
+fn with_records(row: &Row, live: &Durable, private: bool) -> Durable {
+    let mut stage = live.clone();
+    let mut value = json!(row);
+    let current = &live.rows["Item"];
+    let mut record = json!(current)["current"].take();
+    if row.current().attrs().is_none() {
+        record["attrs"] = Value::Null;
+        stage.cloud.clear();
+    }
+    if row.current().encrypted_attrs().is_none() {
+        record["encrypted_attrs"] = Value::Null;
+    }
+    record["access"] = json!(row.current().access());
+    value["current"] = record;
+    if private {
+        value["type"] = json!("Sim.Db");
+    }
+    for (i, old) in row.retired().iter().enumerate() {
+        let instance = format!("{i:02x}{}", "00".repeat(15));
+        value["retired"][i]["instance"] = json!(instance);
+        value["retired"][i]["props"] = json!({"region":1,"size":1});
+        if old.attrs().is_some() {
+            let name = Identity {
+                stack: "sim",
+                stage: "sim",
+                id: "Item",
+                instance: &instance,
+                naming_id: None,
+            }
+            .physical_name();
+            value["retired"][i]["attrs"] = attrs(&name, 1);
+            let mut object = live.cloud.values().next().unwrap().clone();
+            object.instance = instance;
+            stage.cloud.insert(name, object);
+        }
+    }
+    stage
+        .rows
+        .insert("Item".into(), serde_json::from_value(value).unwrap());
+    stage
+}
+
+#[test]
+fn single_field_edits_disclose_provider_work_or_leave_a_readable_refusal() -> Result<()> {
+    use spelter_engine::{ApproveAll, Line};
+    let mut machine = Machine::new(
+        192,
+        Shape {
+            naming: Naming::Engine,
+            forecast: Forecast::Exact,
+            faults: false,
+            delete_first: false,
+        },
+    );
+    machine.runtime = machine.runtime.clone().state_key([7; 32]);
+    machine.providers.insert(
+        "Sim.Db",
+        None,
+        Arc::new(Sim {
+            private: true,
+            ..machine.sim.clone()
+        }),
+    );
+    let engine = machine.engine();
+    let mut accepted = 0;
+    let mut refused = 0;
+    for private in [false, true] {
+        let kind = if private { "Sim.Db" } else { "Sim.Thing" };
+        let doc = Document::read(&json!({"spelter":1,"stack":"sim","stage":"sim",
+            "resources":[{"type":kind,"id":"Item","props":{"size":1,"region":1}}]}))?;
+        machine.restore(&Durable::default(), None);
+        block_on(engine.deploy(&doc, &ApproveAll))?;
+        let live = machine.snapshot();
+        for row in WITNESSES.values() {
+            for edited in variants(row) {
+                if !private && edited.current().encrypted_attrs().is_some() {
+                    continue;
+                }
+                let state = with_records(&edited, &live, private);
+                let before = block_on(inspect(&state));
+                machine.restore(&state, None);
+                let planned = block_on(engine.plan(&doc));
+                if let Some(reason) = machine.providers.refusals(&before.rows, "sim").get("Item") {
+                    for failure in [
+                        planned.map(drop),
+                        block_on(engine.deploy(&doc, &ApproveAll)).map(drop),
+                        block_on(engine.destroy("sim", "sim", &ApproveAll)).map(drop),
+                        block_on(engine.repair("sim", "sim")).map(drop),
+                        block_on(engine.drift("sim", "sim")).map(drop),
+                    ] {
+                        let error = failure.unwrap_err().to_string();
+                        assert!(
+                            error.contains(reason)
+                                && error.contains("state delete Item --stage sim"),
+                            "{error}"
+                        );
+                    }
+                    assert!(machine.snapshot() == state);
+                    refused += 1;
+                    continue;
+                }
+                let planned = if private
+                    && edited.protect()
+                    && edited.current().attrs().is_some()
+                    && matches!(
+                        edited.status(),
+                        Status::Pending(Step::Create | Step::Replace)
+                    ) {
+                    let msg = planned.unwrap_err().to_string();
+                    assert!(
+                        msg.contains("revoke it at the provider")
+                            && msg.contains("cargo spelter deploy --stage sim"),
+                        "{msg}"
+                    );
+                    assert!(before.forget_question("Item", false, true).is_err());
+                    let mut revoked = state.clone();
+                    revoked
+                        .cloud
+                        .retain(|_, o| o.instance != state.rows["Item"].current().instance());
+                    machine.restore(&revoked, None);
+                    block_on(engine.plan(&doc))
+                } else {
+                    planned
+                };
+                let plan = planned.unwrap_or_else(|e| panic!("{e}: {:?}", &state.rows));
+                let change = plan.change("Item").unwrap();
+                let state = machine.snapshot();
+                let result = block_on(engine.deploy(&doc, &spelter_engine::ApprovePlanned))
+                    .unwrap_or_else(|e| panic!("{e}: {:?}, {plan}", &state.rows));
+                assert!(kept(change, result.action("Item"), false));
+                let done = machine.snapshot();
+                let issued = private
+                    && !state
+                        .cloud
+                        .values()
+                        .any(|o| o.instance == done.rows["Item"].current().instance());
+                assert_eq!(change.lines.contains(&Line::NewSecret), issued, "{plan}");
+                for (key, object) in &state.cloud {
+                    if !done.cloud.contains_key(key) || done.released.contains(key) {
+                        assert!(
+                            change
+                                .removals
+                                .iter()
+                                .any(|r| r.instance == object.instance),
+                            "{plan}"
+                        );
+                    }
+                }
+                assert!(block_on(engine.plan(&doc))?.is_noop());
+                accepted += 1;
+            }
+        }
+    }
+    println!("{accepted} edits matched deployment, {refused} refusals remained inspectable");
+    assert!(accepted > 1000 && refused > 1000);
+    Ok(())
 }
