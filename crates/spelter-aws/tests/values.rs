@@ -203,7 +203,7 @@ async fn a_variable_named_like_one_the_runtime_reads_is_refused() {
     .unwrap_err()
     .to_string();
     assert!(
-        error.contains("the variable Path is the environment variable PATH, and the function's process reads PATH itself, so it would change how the function runs. Set it with Function::env if that is meant"),
+        error.contains("the variable Path is the environment variable PATH, and PATH configures the runtime. Use Function::env to set it intentionally"),
         "{error}"
     );
     let error = document(|cx| {
@@ -299,7 +299,7 @@ async fn a_variable_the_process_reads_is_refused_and_function_env_is_named() {
         let error = document(function).await.unwrap_err().to_string();
         assert!(
             error.contains(&format!(
-                "is the environment variable {name}, and the function's process reads {name} itself, so it would change how the function runs. Set it with Function::env if that is meant"
+                "is the environment variable {name}, and {name} configures the runtime. Use Function::env to set it intentionally"
             )),
             "{error}"
         );

@@ -69,13 +69,15 @@ field; a secret is declared once with `spelter::secret!` and read through a
   AWS lets a function set `AWS_XRAY_CONTEXT_MISSING`), a name that starts
   with `SPELTER_`, and one Lambda does not take, which starts with a
   letter and holds letters, digits and underscores. A declared variable
-  also may not take a name the function's process reads, because it would
-  change how the function runs without saying so: Lambda's unreserved
-  runtime names (`PATH`, `LANG`, `TZ`, ...), anything starting `AWS_`,
-  which the AWS SDK and X-Ray read, `LD_`, `RUST_` (`RUST_LOG`,
-  `RUST_BACKTRACE`), `SSL_CERT_FILE` and `SSL_CERT_DIR`, the proxy
-  variables, `TOKIO_WORKER_THREADS` and `HOME`. The refusal names
-  `Function::env` as the place for one that is meant. A variable grants
+  cannot take a [runtime setting](../crates/spelter-aws/src/lambda/function.rs)
+  such as `RUST_LOG`, `LD_PRELOAD`, `AWS_PROFILE` or `HTTPS_PROXY`.
+  Use `Function::env` to configure the runtime intentionally. Other names
+  such as `AWS_REGION_HINT` are available to the program. Planning counts
+  UTF-8 bytes of keys and values, including public binding wiring, the
+  function ID, stage and any secret parameter name and version, against
+  [Lambda's 4 KB total](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html).
+  Unknown values and extra digits in the parameter version are checked at
+  deploy once they are known. A variable grants
   the function nothing, and the Lean policy reads it that way.
 - A secret is read from the deployer's environment or `.env` when the stack
   is deployed. It goes into an encrypted Parameter Store parameter, which

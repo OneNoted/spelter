@@ -1153,3 +1153,35 @@ async fn gone() {
     app(8).destroy(&options).await.unwrap();
     assert!(on_queue().await.is_empty());
 }
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn planning_counts_wiring_in_the_environment_limit() {
+    with_local_bootstrap(async {
+        let options = Options::stage("size");
+        let state = MemoryState::new();
+        let app = |bytes: usize| {
+            Stack::new("jobs")
+                .state(state.clone())
+                .program(move |cx| async move {
+                    cx.add(jobs::Jobs);
+                    cx.add(
+                        lambda::Function::new("Consume")
+                            .handler(drain)
+                            .env([("PADDING", "é".repeat(bytes / 2))]),
+                    );
+                    Ok(())
+                })
+        };
+        app(3700).plan(&options).await.unwrap();
+        let error = app(4020).plan(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("4096")
+                && error.contains("https://docs.aws.amazon.com/")
+                && !error.contains("é"),
+            "{error}"
+        );
+    })
+    .await
+    .unwrap();
+}

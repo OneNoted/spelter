@@ -131,6 +131,39 @@ fn environment(
     Ok(env)
 }
 
+fn function_environment(
+    identity: Identity<'_>,
+    set: &BTreeMap<String, String>,
+    variables: BTreeMap<String, String>,
+    plain: &BTreeMap<String, serde_json::Value>,
+    has_secrets: bool,
+) -> Result<HashMap<String, String>> {
+    let mut env = environment(set, variables)?;
+    env.insert(WIRING_ENV.into(), serde_json::to_string(plain)?);
+    env.insert(FUNCTION_ENV.into(), identity.id.into());
+    env.insert(STAGE_ENV.into(), identity.stage.into());
+    if has_secrets {
+        env.insert(
+            SECRETS_ENV.into(),
+            secrets_parameter(&function_name(&identity)),
+        );
+        env.insert(SECRETS_VERSION_ENV.into(), "1".into());
+    }
+    check_size(&env)?;
+    Ok(env)
+}
+
+// https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html
+fn check_size(env: &HashMap<String, String>) -> Result<()> {
+    let size: usize = env.iter().map(|(key, value)| key.len() + value.len()).sum();
+    if size > 4096 {
+        return Err(Error::invalid(format!(
+            "Lambda environment needs {size} bytes including binding wiring. Reduce it to 4096 bytes (4 KB) or less (https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)"
+        )));
+    }
+    Ok(())
+}
+
 fn logging_policy(partition: &str, region: &str, account: &str, function: &str) -> Statement {
     Statement {
         effect: crate::iam::Effect::Allow,
@@ -988,6 +1021,25 @@ where
         let name = function_name(&request.identity);
         if let Some(props) = request.props {
             validate(props)?;
+            let mut plain = BTreeMap::new();
+            let mut allowed = Vec::new();
+            let mut has_secrets = false;
+            for (field, grant) in request.given().0 {
+                if let Some(value) = grant.wiring.as_plain() {
+                    plain.insert(field.clone(), value);
+                } else if grant.capability == "AWS.Lambda.Secret" {
+                    has_secrets = true;
+                }
+                if let Some(serde_json::Value::Array(items)) = grant.allow.as_plain() {
+                    for item in items {
+                        if item.get("variable").is_some() {
+                            allowed.push(serde_json::from_value(item)?);
+                        }
+                    }
+                }
+            }
+            let (_, variables) = split_allowed(allowed)?;
+            function_environment(request.identity, &props.env, variables, &plain, has_secrets)?;
             props.code.read().await?;
         }
         let (arn, role_arn) = self.function_arns(&name).await?;
@@ -1095,11 +1147,13 @@ where
                 }
             }
         }
-        let mut env = environment(&props.env, variables)?;
-        env.insert(WIRING_ENV.to_string(), serde_json::to_string(&plain)?);
-        // These tell the program, started by Lambda, which function it is.
-        env.insert(FUNCTION_ENV.to_string(), request.identity.id.to_string());
-        env.insert(STAGE_ENV.to_string(), request.identity.stage.to_string());
+        let mut env = function_environment(
+            request.identity,
+            &props.env,
+            variables,
+            &plain,
+            !secrets.is_empty(),
+        )?;
 
         let artifact = &props.code;
         let zip = artifact.read().await?;
@@ -1150,8 +1204,8 @@ where
         )
         .await?
         {
-            env.insert(SECRETS_ENV.to_string(), parameter.clone());
             env.insert(SECRETS_VERSION_ENV.to_string(), version.to_string());
+            check_size(&env)?;
         }
 
         // 2. The role comes first: the function cannot be created without

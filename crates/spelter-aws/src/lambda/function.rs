@@ -630,14 +630,8 @@ const LAMBDA_RESERVED: [&str; 21] = [
     "AWS_LAMBDA_METADATA_TOKEN",
 ];
 
-/// Names the process reads that change how it runs, which a function may
-/// set on purpose with [`Function::env`] but a declared variable must not
-/// take by accident: Lambda's "Unreserved environment variables" on the
-/// same page, and what a Rust binary itself reads: the standard library's
-/// backtraces and stack size, the usual logging filter, where TLS finds
-/// its trusted certificates, the proxy every HTTP client honours, and
-/// Tokio's worker threads.
-const RUNTIME: [&str; 15] = [
+const RUNTIME: &[&str] = &[
+    // https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime
     "LANG",
     "PATH",
     "NODE_PATH",
@@ -645,21 +639,89 @@ const RUNTIME: [&str; 15] = [
     "PYTHONPATH",
     "GEM_PATH",
     "TZ",
+    "AWS_XRAY_CONTEXT_MISSING",
+    "AWS_XRAY_DAEMON_ADDRESS",
+    "AWS_LAMBDA_DOTNET_PREJIT",
+    // https://docs.aws.amazon.com/sdkref/latest/guide/settings-reference.html
+    "AWS_ACCOUNT_ID",
+    "AWS_ACCOUNT_ID_ENDPOINT_MODE",
+    "AWS_AUTH_SCHEME_PREFERENCE",
+    "AWS_CA_BUNDLE",
+    "AWS_CONFIG_FILE",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_DEFAULTS_MODE",
+    "AWS_DISABLE_CLOCK_SKEW_CORRECTION",
+    "AWS_DISABLE_REQUEST_COMPRESSION",
+    "AWS_EC2_METADATA_DISABLED",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+    "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
+    "AWS_LOGIN_CACHE_DIRECTORY",
+    "AWS_MAX_ATTEMPTS",
+    "AWS_PROFILE",
+    "AWS_REQUEST_CHECKSUM_CALCULATION",
+    "AWS_REQUEST_MIN_COMPRESSION_SIZE_BYTES",
+    "AWS_RESPONSE_CHECKSUM_VALIDATION",
+    "AWS_RETRY_MODE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_S3_DISABLE_EXPRESS_SESSION_AUTH",
+    "AWS_SDK_UA_APP_ID",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_SIGV4A_SIGNING_REGION_SET",
+    "AWS_USE_DUALSTACK_ENDPOINT",
+    "AWS_USE_FIPS_ENDPOINT",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    // https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_ENDPOINT_URL_SQS",
+    "AWS_ENDPOINT_URL_LAMBDA",
+    "AWS_ENDPOINT_URL_SSM",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_ENDPOINT_URL_SSO",
+    "AWS_ENDPOINT_URL_SSO_OIDC",
+    // https://man7.org/linux/man-pages/man8/ld.so.8.html
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_BIND_NOW",
+    "LD_BIND_NOT",
+    "LD_DEBUG",
+    "LD_DEBUG_OUTPUT",
+    "LD_DYNAMIC_WEAK",
+    "LD_HWCAP_MASK",
+    "LD_ORIGIN_PATH",
+    "LD_PROFILE",
+    "LD_PROFILE_OUTPUT",
+    "LD_SHOW_AUXV",
+    "LD_TRACE_LOADED_OBJECTS",
+    "LD_VERBOSE",
+    "LD_WARN",
+    // https://doc.rust-lang.org/std/backtrace/index.html
+    "RUST_BACKTRACE",
+    "RUST_LIB_BACKTRACE",
+    // https://doc.rust-lang.org/std/thread/index.html#stack-size
+    "RUST_MIN_STACK",
+    // https://docs.rs/env_logger/latest/env_logger/
+    "RUST_LOG",
+    "RUST_LOG_STYLE",
+    // https://docs.openssl.org/master/man7/openssl-env/
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    // https://docs.rs/reqwest/latest/reqwest/#proxies
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
+    // https://docs.rs/tokio/latest/tokio/runtime/struct.Builder.html#method.worker_threads
     "TOKIO_WORKER_THREADS",
+    // https://doc.rust-lang.org/std/env/fn.home_dir.html
     "HOME",
 ];
-
-/// Prefixes of names something in the process reads: the AWS SDK and
-/// Lambda's runtime read `AWS_` (an endpoint, a profile, a certificate
-/// bundle, X-Ray), the dynamic loader `LD_` (`ld.so(8)`), and the standard
-/// library and logging crates `RUST_`.
-const RUNTIME_PREFIXES: [&str; 3] = ["AWS_", "LD_", "RUST_"];
 
 /// Why no environment variable of a function can have this name: Spelter
 /// keeps it, Lambda reserves it, or Lambda does not take it as a name,
@@ -691,11 +753,8 @@ fn not_for_a_variable(name: &str) -> Option<String> {
     if let Some(why) = not_for_a_function(name) {
         return Some(why);
     }
-    let prefix = RUNTIME_PREFIXES.iter().find(|p| name.starts_with(*p));
-    (RUNTIME.contains(&name) || prefix.is_some()).then(|| {
-        format!(
-            "the function's process reads {name} itself, so it would change how the function runs. Set it with Function::env if that is meant"
-        )
+    RUNTIME.contains(&name).then(|| {
+        format!("{name} configures the runtime. Use Function::env to set it intentionally")
     })
 }
 
@@ -792,5 +851,59 @@ impl<S: SecretSource> Bindings<Function> for SecretValue<S> {
 
     async fn connect(value: Secret<String>, _: &Env) -> Result<Self> {
         Ok(SecretValue::from_secret(value))
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn lambda_reserves_each_of_its_runtime_names() {
+        for name in [
+            "_HANDLER",
+            "_X_AMZN_TRACE_ID",
+            "AWS_DEFAULT_REGION",
+            "AWS_REGION",
+            "AWS_EXECUTION_ENV",
+            "AWS_LAMBDA_FUNCTION_NAME",
+            "AWS_LAMBDA_FUNCTION_MEMORY_SIZE",
+            "AWS_LAMBDA_FUNCTION_VERSION",
+            "AWS_LAMBDA_INITIALIZATION_TYPE",
+            "AWS_LAMBDA_LOG_GROUP_NAME",
+            "AWS_LAMBDA_LOG_STREAM_NAME",
+            "AWS_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_LAMBDA_RUNTIME_API",
+            "LAMBDA_TASK_ROOT",
+            "LAMBDA_RUNTIME_DIR",
+            "AWS_LAMBDA_MAX_CONCURRENCY",
+            "AWS_LAMBDA_METADATA_API",
+            "AWS_LAMBDA_METADATA_TOKEN",
+        ] {
+            assert!(
+                not_for_a_function(name)
+                    .unwrap()
+                    .contains("Lambda reserves"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_prefixes_do_not_claim_every_name_is_read() {
+        for name in ["AWS_REGION_HINT", "RUST_COLOUR", "LD_LABEL"] {
+            assert_eq!(not_for_a_variable(name), None);
+        }
+        for name in [
+            "AWS_ENDPOINT_URL_S3",
+            "LD_LIBRARY_PATH",
+            "RUST_MIN_STACK",
+            "RUST_LIB_BACKTRACE",
+        ] {
+            assert!(not_for_a_variable(name).unwrap().contains("Function::env"));
+        }
     }
 }
