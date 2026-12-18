@@ -957,6 +957,15 @@ impl Scope {
     /// A capability uses this for what its type cannot say, such as a
     /// service binding that needs a Worker with an HTTP handler, so that
     /// its grant can name the resource's attributes as they are.
+    ///
+    /// It is a check of the program, made when the program runs: by
+    /// `plan`, `deploy` and `save_plan`, and by `dev` before it builds the
+    /// document it hands its session. It is not a check of a document. A
+    /// deploy from a closed document runs no program, so a document edited
+    /// by hand and deployed with `deploy_dev_document`, for example, is not
+    /// checked; a saved plan cannot be edited without its approval failing.
+    /// What must hold for every document, whoever wrote it, the provider
+    /// refuses while planning or applying.
     // A program built to run as a function checks nothing.
     #[cfg_attr(spelter_function, allow(unused_variables))]
     pub fn require<R: Resource, S>(

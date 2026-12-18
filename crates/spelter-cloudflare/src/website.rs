@@ -26,7 +26,7 @@ impl Website {
     pub fn new<D, B>(stack: &str, _domain: &str, worker: D) -> Self
     where
         D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,
-        B: Bindings<Worker>,
+        B: Bindings<Worker> + spelter::Keeps<crate::CarriedByARelease>,
     {
         Self::private(stack, worker)
     }
@@ -34,7 +34,7 @@ impl Website {
     pub fn private<D, B>(stack: &str, worker: D) -> Self
     where
         D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,
-        B: Bindings<Worker>,
+        B: Bindings<Worker> + spelter::Keeps<crate::CarriedByARelease>,
     {
         Website {
             stack: stack.into(),

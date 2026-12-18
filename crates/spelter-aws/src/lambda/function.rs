@@ -693,7 +693,7 @@ impl<V: Variable> Bindings<Function> for Var<V> {
         }
         let allow = Input::fields([
             ("variable", Input::from(name.clone()).erase()),
-            ("value", Input::from(Var::<V>::text(cx.info())).erase()),
+            ("value", Input::from(Var::<V>::text(cx.info())?).erase()),
         ]);
         Ok(Grant::new("AWS.Lambda.Variable", name).allow(allow))
     }

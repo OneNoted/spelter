@@ -719,8 +719,23 @@ pub trait Bindings<H: Host>: Sized + 'static {
     fn connect(wiring: Self::Wiring, env: &H::Env) -> impl Future<Output = Result<Self>>;
 }
 
-/// The fields of a struct that derives [`Bindings`], as the derive writes
-/// them. Not for use by hand.
+/// A rule a host puts on what its code may be given, beyond being a
+/// binding: for a Cloudflare `Website`, that a release can carry it. The
+/// host names the rule with a type, `Rule`, and implements `Keeps<Rule>`
+/// for each binding that keeps it; `#[derive(Bindings)]` implements it for
+/// a struct whose every field does. A bound `B: Keeps<Rule>` then refuses,
+/// at compile time, a struct with a field that breaks the rule, and the
+/// compiler names that field.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not keep the rule `{Rule}`",
+    label = "a field that breaks the rule `{Rule}`",
+    note = "a struct of bindings keeps a rule when each of its fields does; the rule's documentation says what keeps it"
+)]
+pub trait Keeps<Rule>: 'static {}
+
+/// That every field of a struct that derives [`Bindings`] is a binding, as
+/// the derive writes it. Not for use by hand; a compiler message names it
+/// only in the chain that leads to the field that is not one.
 ///
 /// The derive puts what each field must be in this trait's implementation,
 /// and the struct's `Bindings` asks only for this. When a field's type does
@@ -729,7 +744,7 @@ pub trait Bindings<H: Host>: Sized + 'static {
 /// signatures need nothing worked out from the broken field, so no second
 /// error points elsewhere.
 #[doc(hidden)]
-pub trait __Fields<H: Host>: Sized + 'static {
+pub trait BindingFields<H: Host>: Sized + 'static {
     const __CONTRACT: BindingContract;
     fn __grant(cx: &Scope) -> Result<Grant<H, Group>>;
     fn __connect<'a>(

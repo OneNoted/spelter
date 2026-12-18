@@ -307,3 +307,91 @@ async fn a_variable_function_env_also_sets_is_refused_before_anything_is_written
         "{error}"
     );
 }
+
+/// Written as `level-3`, read back only as `3`.
+#[derive(Clone, Copy)]
+pub struct Level(u32);
+
+impl std::fmt::Display for Level {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "level-{}", self.0)
+    }
+}
+
+impl std::str::FromStr for Level {
+    type Err = std::num::ParseIntError;
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        text.parse().map(Level)
+    }
+}
+
+/// Read back in lower case: `ABC` comes back as another value.
+pub struct Code(String);
+
+impl std::fmt::Display for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for Code {
+    type Err = std::convert::Infallible;
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        Ok(Code(text.to_lowercase()))
+    }
+}
+
+vars! {
+    pub StartLevel: Level = Level(3);
+    pub Shout: Code = Code("ABC".into());
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct LevelDeps {
+    level: Var<StartLevel>,
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct ShoutDeps {
+    shout: Var<Shout>,
+}
+
+async fn level(_: &LevelDeps, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+async fn shout(_: &ShoutDeps, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+/// The running code reads a variable back from its text. A value whose
+/// text its type cannot read back, or reads back as another value, is
+/// refused when the program runs at the deployer, not at a cold start.
+#[tokio::test]
+async fn a_variable_whose_text_does_not_read_back_is_refused_at_the_deployer() {
+    let error = document(|cx| {
+        cx.add(lambda::Function::new("Level").handler(level));
+        Ok(())
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("the variable StartLevel is \"level-3\" for this stage, and a Level cannot read that text back"),
+        "{error}"
+    );
+    let error = document(|cx| {
+        cx.add(lambda::Function::new("Shout").handler(shout));
+        Ok(())
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error
+            .contains("the variable Shout is \"ABC\" for this stage, and it reads back as \"abc\""),
+        "{error}"
+    );
+}

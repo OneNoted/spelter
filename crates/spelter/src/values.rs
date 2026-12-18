@@ -186,8 +186,30 @@ impl<V: Variable> Var<V> {
     }
 
     /// The value for this stack, as the text a host carries.
-    pub fn text(stack: &StackInfo) -> String {
-        V::value(stack).to_string()
+    ///
+    /// The running code reads that text back with `FromStr`, so a value
+    /// whose text its type cannot read back, or reads back as another
+    /// value, is refused here, when the program runs at the deployer,
+    /// rather than at the function's start. Whether the value read back is
+    /// the same is judged by its text: written again, it must be the text
+    /// the host carries.
+    pub fn text(stack: &StackInfo) -> Result<String> {
+        let text = V::value(stack).to_string();
+        let refused = |why: &str| {
+            Error::invalid(format!(
+                "the variable {} is {text:?} for this stage, and {why}; a host carries it as that text, and the running code reads it back as a {}",
+                V::NAME,
+                V::KIND
+            ))
+        };
+        match text.parse::<V::Value>() {
+            Ok(back) if back.to_string() == text => Ok(text),
+            Ok(back) => Err(refused(&format!("it reads back as {:?}", back.to_string()))),
+            Err(_) => Err(refused(&format!(
+                "a {} cannot read that text back",
+                V::KIND
+            ))),
+        }
     }
 
     /// Read the value back from the text a host delivered.
@@ -371,9 +393,9 @@ mod tests {
             stage: "prod".into(),
         };
         assert_eq!(Var::<Limit>::name(), "LIMIT");
-        assert_eq!(Var::<Size>::text(&stack), "4096");
-        assert_eq!(Var::<Greeting>::text(&stack), "hello");
-        assert_eq!(Var::<Title>::text(&stack), "notes prod");
+        assert_eq!(Var::<Size>::text(&stack).unwrap(), "4096");
+        assert_eq!(Var::<Greeting>::text(&stack).unwrap(), "hello");
+        assert_eq!(Var::<Title>::text(&stack).unwrap(), "notes prod");
         assert_eq!(*Var::<Limit>::parse("7").unwrap(), 7);
         assert_eq!(
             Var::<Limit>::parse("seven").unwrap_err().to_string(),

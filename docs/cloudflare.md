@@ -230,8 +230,9 @@ named after its declaration: `MaxNoteBytes` is `MAX_NOTE_BYTES` and
   own: a secret, a variable and a binding may not share a name, and none
   may start with `SPELTER_`. The check runs while the program runs, so a
   clash is refused before anything is written.
-- A `Website` refuses a Worker given a secret: its releases carry plain
-  variables only.
+- A `Website` given a secret does not compile: its releases carry plain
+  variables and Workers AI only, which `spelter_cloudflare::CarriedByARelease`
+  names, and the compiler names the field that breaks it.
 
 A Secrets Store secret is something else: one someone else keeps in the
 account's store, which Spelter only looks up. Declare it as a

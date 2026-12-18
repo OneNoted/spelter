@@ -637,14 +637,15 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
 
     // Each field call carries the source span of the user's field. A
     // provider can then explain a grant down to its declaration in Rust.
-    let fields = idents
+    let fields: Vec<TokenStream2> = idents
         .iter()
         .zip(&names)
         .zip(&types)
         .map(|((field, name), ty)| {
             let origin = quote::quote_spanned!(field.span()=> ::core::panic::Location::caller());
             quote!(.field_at(#name, <#ty as ::spelter::Bindings<__Host>>::grant(cx)?, #origin))
-        });
+        })
+        .collect();
 
     // The struct's own parameters come first, so a function can be generic
     // over a service: `struct Api<S> { stock: S }`.
@@ -689,7 +690,7 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         ::core::hint::black_box(&#record);
     };
 
-    // The struct's `Bindings` asks only that it implement `__Fields`, and
+    // The struct's `Bindings` asks only that it implement `BindingFields`, and
     // what each field must be goes there. A field whose type does not
     // resolve then fails once, in that implementation, and leaves the
     // struct's `Bindings` whole: none of its signatures needs anything
@@ -701,21 +702,30 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
     outer
         .make_where_clause()
         .predicates
-        .push(syn::parse_quote!(Self: ::spelter::__Fields<__Host>));
+        .push(syn::parse_quote!(Self: ::spelter::BindingFields<__Host>));
     let (outer_generics, _, outer_where) = outer.split_for_impl();
+    let fields_impl = fields_impl(
+        name,
+        &impl_generics,
+        &ty_generics,
+        where_clause,
+        &names,
+        &types,
+        &fields,
+        &idents,
+    );
 
-    Ok(quote! {
-        #evidence
-
+    // Spanned at the struct's name for the reason `fields_impl` gives.
+    let bindings_impl = quote::quote_spanned! {name.span()=>
         impl #outer_generics ::spelter::Bindings<__Host> for #name #ty_generics
         #outer_where
         {
             const CONTRACT: ::spelter::BindingContract =
-                <Self as ::spelter::__Fields<__Host>>::__CONTRACT;
+                <Self as ::spelter::BindingFields<__Host>>::__CONTRACT;
             type Wiring = ::spelter::Group;
 
             fn grant(cx: &::spelter::Scope) -> ::spelter::Result<::spelter::Grant<__Host, ::spelter::Group>> {
-                <Self as ::spelter::__Fields<__Host>>::__grant(cx)
+                <Self as ::spelter::BindingFields<__Host>>::__grant(cx)
             }
 
             async fn connect(
@@ -723,11 +733,51 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
                 env: &<__Host as ::spelter::Host>::Env,
             ) -> ::spelter::Result<Self> {
                 #keep
-                <Self as ::spelter::__Fields<__Host>>::__connect(wiring, env).await
+                <Self as ::spelter::BindingFields<__Host>>::__connect(wiring, env).await
             }
         }
+    };
 
-        impl #impl_generics ::spelter::__Fields<__Host> for #name #ty_generics
+    // A rule a host puts on what its code is given, such as a Website's
+    // that a release can carry it, is kept by the struct when every field
+    // keeps it. See `spelter::Keeps`.
+    let mut kept = input.generics.clone();
+    kept.params.push(syn::parse_quote!(__Rule));
+    let kept_predicates = &mut kept.make_where_clause().predicates;
+    for ty in &types {
+        kept_predicates.push(syn::parse_quote!(#ty: ::spelter::Keeps<__Rule>));
+    }
+    let (kept_generics, _, kept_where) = kept.split_for_impl();
+    let keeps_impl = quote::quote_spanned! {name.span()=>
+        impl #kept_generics ::spelter::Keeps<__Rule> for #name #ty_generics #kept_where {}
+    };
+
+    Ok(quote! {
+        #evidence
+        #bindings_impl
+        #fields_impl
+        #keeps_impl
+    })
+}
+
+/// The `BindingFields` implementation, spanned at the struct's name rather
+/// than at the derive: rustc offers to implement by hand a trait whose
+/// failing implementation a derive wrote, and this one is the derive's
+/// alone. The message then names the field that is not a binding, and the
+/// chain of requirements says only that the struct's fields must be.
+#[allow(clippy::too_many_arguments)]
+fn fields_impl(
+    name: &Ident,
+    impl_generics: &syn::ImplGenerics<'_>,
+    ty_generics: &syn::TypeGenerics<'_>,
+    where_clause: Option<&syn::WhereClause>,
+    names: &[String],
+    types: &[&syn::Type],
+    fields: &[TokenStream2],
+    idents: &[&Ident],
+) -> TokenStream2 {
+    quote::quote_spanned! {name.span()=>
+        impl #impl_generics ::spelter::BindingFields<__Host> for #name #ty_generics
         #where_clause
         {
             const __CONTRACT: ::spelter::BindingContract = ::spelter::BindingContract::Fields(
@@ -752,7 +802,7 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
                 })
             }
         }
-    })
+    }
 }
 
 /// The key `declare!` gives a declared type: the 64-bit FNV-1a hash of its

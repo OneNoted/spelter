@@ -92,10 +92,10 @@ mod value;
 mod values;
 
 #[doc(hidden)]
-pub use binding::{__Fields, __contract_bytes};
+pub use binding::{__contract_bytes, BindingFields};
 pub use binding::{
-    BindingContract, Bindings, Connected, Connector, Given, Grant, Group, Host, StaticGrant, Wired,
-    Wiring, allowed, connect,
+    BindingContract, Bindings, Connected, Connector, Given, Grant, Group, Host, Keeps, StaticGrant,
+    Wired, Wiring, allowed, connect,
 };
 pub use command::{Artifact, Command};
 pub use provider::{

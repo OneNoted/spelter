@@ -73,7 +73,7 @@ impl<V: Variable> Bindings<Worker> for Var<V> {
             Grant::new("Cloudflare.Var", name.clone()).allow(Allow::binding(
                 &name,
                 "plain_text",
-                [("text", Input::from(Var::<V>::text(cx.info())).erase())],
+                [("text", Input::from(Var::<V>::text(cx.info())?).erase())],
             )),
         )
     }

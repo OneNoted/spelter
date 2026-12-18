@@ -67,6 +67,9 @@ enum Backend {
     Fixtures(Arc<Fixtures>),
 }
 
+/// A release of a `Website` carries the Workers AI binding.
+impl spelter::Keeps<crate::CarriedByARelease> for Run {}
+
 impl Bindings<Worker> for Run {
     type Wiring = String;
 
