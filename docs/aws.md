@@ -455,7 +455,11 @@ plan says so under the function. When a URL is removed, the plan says it
 is removed. A queue's mapping is replaced by one on the alias.
 `$LATEST`, which callers reached until then, drains like a version. During
 that one deploy, callers that still use the old URL or the old mapping
-reach `$LATEST` while it changes, as before.
+reach `$LATEST` while it changes, as before. Lambda changes its code and
+its configuration in two calls, so if the same deploy also changes what
+the handler is given, such as a new variable, a caller can meet the new
+code with the old wiring between them, and that invocation fails to start.
+Upgrade with the bindings unchanged, then change them in the next deploy.
 
 ## Lambda logs
 
