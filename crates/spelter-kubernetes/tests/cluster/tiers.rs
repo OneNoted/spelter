@@ -279,6 +279,7 @@ async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
     notes["metadata"]["namespace"] = json!(ns);
     notes["metadata"]["ownerReferences"] = owned_by(&ns, "v1", "Pod", &pod);
     create(&notes);
+    let volume = super::bind(&ns, "notes");
     create(
         &json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"pinned","namespace":ns,
         "ownerReferences":owned_by(&ns, "v1", "PersistentVolumeClaim", "notes")},
@@ -295,7 +296,7 @@ async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
     assert_eq!(
         error,
         format!(
-            "web: this plan deletes apps/Deployment/{ns}/web, which takes with it core/PersistentVolumeClaim/{ns}/notes (the data in its volume), which this stack does not declare. Declare web again with .destroy() to delete it with whatever it holds, or with .retain() to keep it, and deploy that first: a removal reads that choice from state"
+            "web: this plan deletes apps/Deployment/{ns}/web, which takes with it core/PersistentVolume/-/{volume} (the data in it), which this stack does not declare. Declare web again with .destroy() to delete it with whatever it holds, or with .retain() to keep it, and deploy that first: a removal reads that choice from state"
         )
     );
     let after: Vec<String> = chain.iter().map(|object| uid(&ns, object)).collect();
@@ -314,9 +315,12 @@ async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
         [
             format!("this also deletes core/ConfigMap/{ns}/copied, not declared by this stack"),
             format!(
-                "this also deletes core/PersistentVolumeClaim/{ns}/notes, not declared by this stack, and the data in its volume"
+                "this also deletes core/PersistentVolumeClaim/{ns}/notes, not declared by this stack"
             ),
             format!("this also deletes core/Secret/{ns}/pinned, not declared by this stack"),
+            format!(
+                "this also deletes core/PersistentVolume/-/{volume}, not declared by this stack, and the data in it"
+            ),
         ],
         "{}",
         plan.render(false)
@@ -398,11 +402,19 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     // Now it is the stack's no longer, and the namespace's word takes it,
     // named, with the claim the StatefulSet owns and its volume.
     let shown = app(false).plan_destroy(&options).await?.render(false);
+    let volume = kubectl(&[
+        "-n",
+        &ns,
+        "get",
+        "pvc",
+        "files-db-0",
+        "-o",
+        "jsonpath={.spec.volumeName}",
+    ]);
     for address in [
         format!("apps/StatefulSet/{ns}/db, not declared by this stack"),
-        format!(
-            "core/PersistentVolumeClaim/{ns}/files-db-0, not declared by this stack, and the data in its volume"
-        ),
+        format!("core/PersistentVolumeClaim/{ns}/files-db-0, not declared by this stack\n"),
+        format!("core/PersistentVolume/-/{volume}, not declared by this stack, and the data in it"),
     ] {
         assert!(
             shown.contains(&format!("this also deletes {address}")),

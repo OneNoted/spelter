@@ -191,7 +191,7 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
     let shown = plan.render(false);
     assert!(
         shown.contains(&format!(
-            "this also deletes {address}, not declared by this stack, and the data in its volume"
+            "this also deletes {address}, not declared by this stack\n"
         )),
         "{shown}"
     );
@@ -204,15 +204,15 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
         "-o",
         "jsonpath={.spec.volumeName}",
     ]);
+    // One disk is one loss, said where the data is: on the volume's line,
+    // and not on the claim's.
     assert!(
         shown.contains(&format!(
-            "this also deletes core/PersistentVolume/-/{volume}, not declared by this stack\n"
+            "this also deletes core/PersistentVolume/-/{volume}, not declared by this stack, and the data in it\n"
         )),
         "{shown}"
     );
-    // One disk is one loss: the claim says what goes, its volume does not
-    // say it again.
-    assert!(!shown.contains("the storage behind it"), "{shown}");
+    assert!(!shown.contains("the data in its volume"), "{shown}");
     app(false).destroy(&options).await?;
     wait_for("the claim to go with its StatefulSet", || {
         gone(&ns, "pvc/files-db-0")
@@ -266,12 +266,16 @@ async fn a_claim_an_object_owns_goes_with_it_only_with_the_programs_word() -> Re
         "kind":"Widget","name":"database","uid":owner,"controller":true}]);
     create(&data);
     let address = format!("core/PersistentVolumeClaim/{ns}/database-data");
+    let volume = format!(
+        "core/PersistentVolume/-/{}",
+        super::bind(&ns, "database-data")
+    );
 
     let error = app(None).plan(&options).await.unwrap_err().to_string();
     assert!(app(None).deploy(&options).await.is_err());
     for words in [
         format!("{group}/Widget/{ns}/database"),
-        format!("{address} (the data in its volume), which this stack does not declare"),
+        format!("{volume} (the data in it), which this stack does not declare"),
         "Declare database again with .destroy()".to_owned(),
     ] {
         assert!(error.contains(&words), "{words}: {error}");
@@ -281,12 +285,12 @@ async fn a_claim_an_object_owns_goes_with_it_only_with_the_programs_word() -> Re
     app(Some(true)).deploy(&options).await?;
     let plan = app(None).plan(&options).await?;
     let shown = plan.render(false);
-    assert!(
-        shown.contains(&format!(
-            "this also deletes {address}, not declared by this stack, and the data in its volume"
-        )),
-        "{shown}"
-    );
+    for line in [
+        format!("this also deletes {address}, not declared by this stack\n"),
+        format!("this also deletes {volume}, not declared by this stack, and the data in it\n"),
+    ] {
+        assert!(shown.contains(&line), "{line}: {shown}");
+    }
     app(None).deploy(&options).await?;
     wait_for("the owned claim to be collected", || {
         gone(&ns, "pvc/database-data")
@@ -534,7 +538,30 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     let mut set = stateful_set(None);
     set["metadata"]["namespace"] = json!(ns);
     create(&set);
-    wait_for("the StatefulSet's claim", || present(&ns, "pvc/files-db-0"));
+    wait_for("the StatefulSet's claim to be bound", || {
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "pvc",
+            "files-db-0",
+            "--ignore-not-found",
+            "-o",
+            "jsonpath={.status.phase}",
+        ]) == "Bound"
+    });
+    let volume = format!(
+        "core/PersistentVolume/-/{}",
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "pvc",
+            "files-db-0",
+            "-o",
+            "jsonpath={.spec.volumeName}",
+        ])
+    );
     let named = [
         format!("core/Secret/{ns}/token"),
         format!("apps/StatefulSet/{ns}/db"),
@@ -555,7 +582,7 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     let shown = app(None).plan(&options).await?.render(false);
     assert!(
         shown.contains(&format!(
-            "removing it then is refused without the program's word: it would also delete {data}, not declared by this stack, and the data in its volume"
+            "removing it then is refused without the program's word: it would also delete {volume}, not declared by this stack, and the data in it"
         )),
         "{shown}"
     );
@@ -574,7 +601,7 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     .await;
     assert!(
         error.starts_with(&format!(
-            "Namespace: this plan deletes core/Namespace/-/{ns}, which takes with it {data} (the data in its volume)"
+            "Namespace: this plan deletes core/Namespace/-/{ns}, which takes with it {volume} (the data in it)"
         )),
         "{error}"
     );
@@ -719,15 +746,14 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     ]);
     let plan = app(true, false).plan(&options).await?;
     let shown = plan.render(false);
+    // The volume holds the data, and says it; the claim does not.
     assert!(
         shown.contains(&format!(
-            "this also deletes core/PersistentVolume/-/{made}, not declared by this stack\n"
+            "this also deletes core/PersistentVolume/-/{made}, not declared by this stack, and the data in it\n"
         )),
         "{shown}"
     );
-    // One disk is one loss: the claim says what goes, its volume does not
-    // say it again.
-    assert!(!shown.contains("the storage behind it"), "{shown}");
+    assert!(!shown.contains("the data in its volume"), "{shown}");
     app(true, false).deploy(&options).await?;
     wait_for("the volume to go with its claim", || {
         kubectl(&["get", "pv", &made, "--ignore-not-found"]).is_empty()

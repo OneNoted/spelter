@@ -1482,6 +1482,7 @@ async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> R
         "{error}"
     );
     app(true).deploy(&options).await?;
+    let volume = bind(&ns, "data");
     let plan = app(true).plan_destroy(&options).await?;
     for id in ["Namespace", "data"] {
         let change = plan.change(id).unwrap();
@@ -1489,7 +1490,9 @@ async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> R
     }
     let shown = plan.render(false);
     assert!(
-        shown.contains("this also deletes the data in its volume"),
+        shown.contains(&format!(
+            "this also deletes core/PersistentVolume/-/{volume}, not declared by this stack, and the data in it"
+        )),
         "{shown}"
     );
     app(true).destroy(&options).await?;
@@ -1500,6 +1503,47 @@ async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> R
 fn claim(name: &str) -> serde_json::Value {
     json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name},
         "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}})
+}
+
+/// Bind the claim `name` in `ns` to a volume, as a pod that uses it does,
+/// and return the volume's name: a claim nobody has used yet holds no
+/// data, and the volume it is bound to does.
+fn bind(ns: &str, name: &str) -> String {
+    let pod = format!("binder-{name}");
+    let overrides = json!({"spec":{"containers":[{"name":"binder","image":ALPINE,
+        "command":["true"],"volumeMounts":[{"name":"d","mountPath":"/d"}]}],
+        "volumes":[{"name":"d","persistentVolumeClaim":{"claimName":name}}]}});
+    kubectl(&[
+        "-n",
+        ns,
+        "run",
+        &pod,
+        "--image",
+        ALPINE,
+        "--restart=Never",
+        &format!("--overrides={overrides}"),
+    ]);
+    wait_for("the claim to be bound", || {
+        kubectl(&[
+            "-n",
+            ns,
+            "get",
+            "pvc",
+            name,
+            "-o",
+            "jsonpath={.status.phase}",
+        ]) == "Bound"
+    });
+    kubectl(&["-n", ns, "delete", "pod", &pod, "--wait=true"]);
+    kubectl(&[
+        "-n",
+        ns,
+        "get",
+        "pvc",
+        name,
+        "-o",
+        "jsonpath={.spec.volumeName}",
+    ])
 }
 
 fn uid(ns: &str, object: &str) -> String {
@@ -2030,9 +2074,9 @@ async fn a_claim_renamed_and_renamed_back_is_taken_back_with_adopt() -> Result<(
     Ok(())
 }
 
-/// A claim the program lets go says, wherever a plan shows it, that its
-/// data goes with it: when the program opts out of keeping it, and when it
-/// is removed.
+/// A claim the program lets go says, wherever a plan shows it, that the
+/// data in its volume goes with it, on the volume's line: when the program
+/// opts out of keeping it, and when it is removed.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
@@ -2059,6 +2103,10 @@ async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
             })
     };
     app("data", None).deploy(&options).await?;
+    let volume = bind(&ns, "data");
+    let lost = format!(
+        "deletes core/PersistentVolume/-/{volume}, not declared by this stack, and the data in it"
+    );
     let opted = app("data", Some(RemovalPolicy::Destroy));
     let plan = opted.plan(&options).await?;
     let shown = plan.render(false);
@@ -2069,7 +2117,7 @@ async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
     );
     let line = shown.find("deleted on removal").expect(&shown);
     assert!(
-        shown[line..].contains("deletes the data in its volume"),
+        shown[line..].contains(&format!("removing it then also {lost}")),
         "{shown}"
     );
     opted.deploy(&options).await?;
@@ -2082,10 +2130,7 @@ async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
         Action::Delete,
         "{shown}"
     );
-    assert!(
-        shown.contains("this also deletes the data in its volume"),
-        "{shown}"
-    );
+    assert!(shown.contains(&format!("this also {lost}")), "{shown}");
     moved.deploy(&options).await?;
     assert!(!present(&ns, "pvc/data") && present(&ns, "pvc/moved"));
     moved.destroy(&options).await?;
