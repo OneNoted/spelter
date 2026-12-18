@@ -3,11 +3,12 @@
 use crate::{
     Engine, Runtime,
     keys::{Keys, invalid},
+    seal::{Location, at_paths},
 };
 use serde_json::Value;
 use spelter_core::{
-    DataKey, Error, Identity, KeySource, Result, Row, Seal, Sealed, StateArchive, StateWriter,
-    Tree, WrappedKey,
+    DataKey, Error, Identity, Inputs, KeySource, Result, Row, Seal, Sealed, StateArchive,
+    StateWriter, WrappedKey,
 };
 use std::{
     collections::BTreeMap,
@@ -94,22 +95,56 @@ impl Runtime {
         self.scoped(stack, stage, key, record(source, payload)?, true)
     }
 
-    pub(crate) fn fingerprint(&self, value: &Value) -> Result<Seal> {
+    pub(crate) fn fingerprint(
+        &self,
+        value: &Value,
+        location: Location<'_>,
+        path: &[Value],
+    ) -> Result<Seal> {
         let seal = Seal::of(&self.random_hex(16)?, value);
         match &self.keys {
-            Some(keys) => keys.protect(&seal),
+            Some(keys) => keys.protect(&seal, location, path),
             None => Ok(seal),
         }
     }
 
-    pub(crate) fn matches(&self, seal: &Seal, value: &Value) -> Result<bool> {
+    pub(crate) fn matches(
+        &self,
+        seal: &Seal,
+        value: &Value,
+        location: Location<'_>,
+        path: &[Value],
+    ) -> Result<bool> {
         match &self.keys {
-            Some(keys) => Ok(keys.open(seal)?.matches(value)),
+            Some(keys) => Ok(keys.open(seal, location, path)?.matches(value)),
             None => Ok(seal.matches(value)),
         }
     }
 
-    fn transform(&self, seal: &Seal, target: Option<&Keys>) -> Result<Sealed> {
+    /// Once the provider chooses the physical generation (possibly a retired
+    /// instance), preserve the salt but bind the digest to its final address.
+    pub(crate) fn rebind(
+        &self,
+        inputs: Inputs<Seal>,
+        from: &str,
+        to: &str,
+    ) -> Result<Inputs<Seal>> {
+        let Some(keys) = self.keys.as_ref().filter(|_| from != to) else {
+            return Ok(inputs);
+        };
+        Inputs::from_tree(at_paths(&inputs.to_tree(), None, &mut |seal, _, path| {
+            let digest = keys.open(seal, Location::Inputs(from), path)?;
+            keys.protect(&digest, Location::Inputs(to), path)
+        })?)
+    }
+
+    fn transform(
+        &self,
+        seal: &Seal,
+        target: Option<&Keys>,
+        location: Location<'_>,
+        path: &[Value],
+    ) -> Result<Seal> {
         let digest = if self.installing || self.record.is_none() {
             if (self.source.is_some() && target.is_none()) || !seal.encoded().starts_with("v1:") {
                 return Err(StateArchive::missing_key());
@@ -119,12 +154,15 @@ impl Runtime {
             if seal.encoded().starts_with("v1:") {
                 return Err(StateArchive::older_writer());
             }
-            self.keys.as_ref().ok_or_else(invalid)?.open(seal)?
+            self.keys
+                .as_ref()
+                .ok_or_else(invalid)?
+                .open(seal, location, path)?
         };
-        Ok(Tree::Leaf(match target {
-            Some(keys) => keys.protect(&digest)?,
-            None => seal.clone(),
-        }))
+        match target {
+            Some(keys) => keys.protect(&digest, location, path),
+            None => Ok(seal.clone()),
+        }
     }
 
     /// Authenticate every record, including those outside a partial selection.
@@ -137,32 +175,43 @@ impl Runtime {
         outputs: &mut Option<Sealed>,
         target: Option<&Runtime>,
     ) -> Result<()> {
-        let mut seal = |s: &Seal| self.transform(s, target.and_then(|t| t.keys.as_deref()));
+        let keys = target.and_then(|t| t.keys.as_deref());
         for row in rows.values_mut() {
             let id = row.id().to_owned();
-            row.reprotect(&mut seal, |generation| {
-                let identity = Identity {
-                    stack,
-                    stage,
-                    id: &id,
-                    instance: generation.instance(),
-                    naming_id: generation.naming_id(),
-                };
-                if (self.installing || self.record.is_none())
-                    && (target.is_none()
-                        || generation.encrypted_attrs().and_then(|b| b.first()) != Some(&1))
-                {
-                    return Err(StateArchive::missing_key());
-                }
-                let data = self.restore(identity, generation)?;
-                match target {
-                    Some(runtime) => runtime.encrypt(identity, &data, true)?.ok_or_else(invalid),
-                    None => Ok(generation.encrypted_attrs().unwrap().to_vec()),
-                }
-            })?;
+            row.reprotect(
+                |instance, inputs| {
+                    Inputs::from_tree(at_paths(&inputs.to_tree(), None, &mut |seal, _, path| {
+                        self.transform(seal, keys, Location::Inputs(instance), path)
+                    })?)
+                },
+                |generation| {
+                    let identity = Identity {
+                        stack,
+                        stage,
+                        id: &id,
+                        instance: generation.instance(),
+                        naming_id: generation.naming_id(),
+                    };
+                    if (self.installing || self.record.is_none())
+                        && (target.is_none()
+                            || generation.encrypted_attrs().and_then(|b| b.first()) != Some(&1))
+                    {
+                        return Err(StateArchive::missing_key());
+                    }
+                    let data = self.restore(identity, generation)?;
+                    match target {
+                        Some(runtime) => {
+                            runtime.encrypt(identity, &data, true)?.ok_or_else(invalid)
+                        }
+                        None => Ok(generation.encrypted_attrs().unwrap().to_vec()),
+                    }
+                },
+            )?;
         }
         if let Some(tree) = outputs {
-            *tree = tree.try_map(&mut seal)?;
+            *tree = at_paths(tree, None, &mut |seal, _, path| {
+                self.transform(seal, keys, Location::Outputs, path)
+            })?;
         }
         Ok(())
     }

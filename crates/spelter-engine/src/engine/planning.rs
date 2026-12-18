@@ -139,15 +139,34 @@ impl Engine<'_> {
         } else {
             (inputs.await?, None)
         };
+        // Compare in the current generation, then bind settled inputs to
+        // the actual target once replacement and rollback are resolved.
+        let reviewed = resolver.approval.and_then(|a| a.instance(&resource.id));
+        let current = row
+            .map(|r| r.current().instance())
+            .or(reviewed)
+            .unwrap_or(&resource.id);
         let pinned = resolver
             .approval
-            .and_then(|approval| approval.inputs(&resource.id));
+            .and_then(|a| a.inputs(&resource.id))
+            .map(|inputs| {
+                self.runtime
+                    .rebind(inputs.clone(), reviewed.unwrap_or(current), current)
+            })
+            .transpose()?;
         let veiled = seal_inputs(
             &inputs,
-            pinned.or_else(|| row.map(|row| row.current().inputs())),
+            pinned
+                .as_ref()
+                .or_else(|| row.map(|row| row.current().inputs())),
             self.runtime,
+            current,
         )?;
-        let expect = settled_inputs(&veiled);
+        let expect = |instance: &str| {
+            settled_inputs(&veiled)
+                .map(|inputs| self.runtime.rebind(inputs, current, instance))
+                .transpose()
+        };
         let identity = |instance| Identity {
             stack: &document.stack,
             stage: &document.stage,
@@ -217,9 +236,9 @@ impl Engine<'_> {
             return Ok(Planned {
                 change,
                 decided: Decided {
+                    expect: expect(&instance)?,
                     instance,
                     delete_first: false,
-                    expect,
                     takes: Default::default(),
                 },
                 attrs,
@@ -249,7 +268,7 @@ impl Engine<'_> {
                 decided: Decided {
                     instance: "lookup".into(),
                     delete_first: false,
-                    expect,
+                    expect: expect("lookup")?,
                     takes: Default::default(),
                 },
                 attrs,
@@ -292,7 +311,7 @@ impl Engine<'_> {
                         decided: Decided {
                             instance: row.current().instance().to_owned(),
                             delete_first: false,
-                            expect,
+                            expect: expect(row.current().instance())?,
                             takes: if result.action == Action::Update {
                                 takes
                             } else {
@@ -371,9 +390,9 @@ impl Engine<'_> {
         Ok(Planned {
             change,
             decided: Decided {
+                expect: expect(&instance)?,
                 instance,
                 delete_first,
-                expect,
                 takes: Default::default(),
             },
             attrs,

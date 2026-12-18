@@ -1114,3 +1114,81 @@ async fn a_saved_unkeyed_first_deploy_cannot_install_a_source() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn seals_follow_replacements_and_refuse_other_rows_or_paths() -> Result<()> {
+    use spelter::serde_json::{from_value, to_value};
+    let store = spelter::MemoryState::new();
+    let cloud = Cloud::default();
+    let app = |region: &'static str| {
+        Stack::new("app")
+        .state(store.clone()).state_key(Secret::new([2; 32]))
+        .provide(cloud.clone()).provide_secret::<Token>()
+        .program(move |cx| async move {
+            cx.add(Widget::new("A").name(format!("a-{region}")).region(region).token(Token));
+            cx.add(Widget::new("B").name("b").token(Token));
+            Ok(outputs! { one: spelter::Input::<Secret>::named::<Token>(), two: spelter::Input::<Secret>::named::<Token>() })
+        })
+    };
+    let opts = options();
+    let first = app("eu");
+    let (_, saved) = first.save_plan(&opts).await?;
+    first.apply_saved(&saved, saved.digest(), false).await?;
+    let old = first.export_state(&opts).await?;
+    let next = app("us");
+    let (plan, saved) = next.save_plan(&opts).await?;
+    assert_eq!(plan.change("A").unwrap().action, spelter::Action::Replace);
+    next.apply_saved(&saved, saved.digest(), false).await?;
+    let snapshot = next.export_state(&opts).await?;
+    assert_ne!(
+        snapshot.rows["A"].current().instance(),
+        old.rows["A"].current().instance()
+    );
+    assert!(next.plan(&opts).await?.is_noop());
+    let a = "/rows/A/current/inputs/props/token";
+    let b = "/rows/B/current/inputs/props/token";
+    let json = to_value(&snapshot)?;
+    assert_ne!(
+        json.pointer(a).unwrap(),
+        to_value(&old)?.pointer(a).unwrap()
+    );
+    for (from, to) in [
+        (a, b),
+        (b, "/outputs/one"),
+        ("/outputs/one", "/outputs/two"),
+    ] {
+        let mut bad = json.clone();
+        *bad.pointer_mut(to).unwrap() = json.pointer(from).unwrap().clone();
+        store
+            .lock("app", "unit")
+            .await?
+            .replace_stage(&from_value(bad)?)
+            .await?;
+        assert!(
+            next.plan(&opts)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("authenticate")
+        );
+    }
+    store
+        .lock("app", "unit")
+        .await?
+        .replace_stage(&snapshot)
+        .await?;
+    cloud.0.lock().unwrap().refuse_delete = true;
+    assert!(first.deploy(&opts).await.is_err());
+    let pending = first.export_state(&opts).await?;
+    assert_eq!(pending.rows["A"].retired().len(), 1);
+    first.rotate_state_key(&opts).await?;
+    let rotated = first.export_state(&opts).await?;
+    assert_ne!(
+        rotated.rows["A"].retired()[0].props(),
+        pending.rows["A"].retired()[0].props()
+    );
+    cloud.0.lock().unwrap().refuse_delete = false;
+    first.deploy(&opts).await?;
+    assert!(first.plan(&opts).await?.is_noop());
+    Ok(())
+}

@@ -276,12 +276,20 @@ impl Row {
     /// dependencies, lifecycle and the public attributes next to a ciphertext.
     pub fn reprotect(
         &mut self,
-        seal: &mut impl FnMut(&Seal) -> Result<crate::Tree<Seal>>,
+        mut inputs: impl FnMut(&str, &Inputs<Seal>) -> Result<Inputs<Seal>>,
         attrs: impl FnOnce(&Generation) -> Result<Vec<u8>>,
     ) -> Result<()> {
-        self.current.inputs = self.current.inputs.try_map(seal)?;
+        self.current.inputs = inputs(&self.current.instance, &self.current.inputs)?;
         for old in &mut self.retired {
-            old.props = old.props.try_map(seal)?;
+            // Retirement drops bindings, but props keep their original path.
+            old.props = inputs(
+                &old.instance,
+                &Inputs {
+                    props: old.props.clone(),
+                    given: BTreeMap::new(),
+                },
+            )?
+            .props;
         }
         if self.current.encrypted_attrs.is_some() {
             self.current.encrypted_attrs = Some(attrs(&self.current)?);

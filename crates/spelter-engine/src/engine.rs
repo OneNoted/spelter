@@ -660,9 +660,12 @@ impl<'e> Engine<'e> {
     ) -> Result<BTreeMap<String, Sealed>> {
         let mut pins = BTreeMap::new();
         for (name, value) in values {
+            let location = crate::seal::Location::Source(name);
             let seal = match expected {
                 Some(pinned) => match pinned.get(name) {
-                    Some(Tree::Leaf(seal)) if self.runtime.matches(seal, value.expose())? => {
+                    Some(Tree::Leaf(seal))
+                        if self.runtime.matches(seal, value.expose(), location, &[])? =>
+                    {
                         seal.clone()
                     }
                     _ => {
@@ -671,7 +674,7 @@ impl<'e> Engine<'e> {
                         )));
                     }
                 },
-                None => self.runtime.fingerprint(value.expose())?,
+                None => self.runtime.fingerprint(value.expose(), location, &[])?,
             };
             pins.insert(name.clone(), Tree::Leaf(seal));
         }

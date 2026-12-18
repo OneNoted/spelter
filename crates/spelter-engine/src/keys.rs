@@ -1,4 +1,5 @@
 //! Local envelope sources and independent per-stage working keys.
+use crate::seal::Location;
 use aes_siv::{KeyInit, siv::Aes256Siv};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -213,6 +214,8 @@ impl KeySource for LocalKey {
 }
 
 pub(crate) struct Keys {
+    stack: String,
+    stage: String,
     pub attrs: LessSafeKey,
     fingerprint: [u8; 64],
     pub data: DataKey,
@@ -242,28 +245,38 @@ impl Keys {
         derive("attributes", &mut attrs)?;
         derive("fingerprints", &mut fingerprint)?;
         Ok(Self {
+            stack: stack.into(),
+            stage: stage.into(),
             attrs: aes(&attrs),
             fingerprint,
             data,
         })
     }
 
-    // RFC 5297 §4: deterministic authenticated encryption needs no nonce.
-    // The input is a randomly salted fingerprint, never the secret. Keeping
-    // this reversible lets rotation rekey even retired rows, and makes a
-    // projected v1 upgrade identical when replaying a saved approval.
-    pub fn protect(&self, seal: &Seal) -> Result<Seal> {
+    // RFC 5297 §§2.6, 4 and RFC 5116 §3.3: deterministic SIV over a
+    // randomly salted digest, with an unambiguous tuple as associated data.
+    fn binding(&self, location: Location<'_>, path: &[Value]) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "fingerprint-v2",
+            &self.stack,
+            &self.stage,
+            location,
+            path,
+        ))?)
+    }
+
+    pub fn protect(&self, seal: &Seal, location: Location<'_>, path: &[Value]) -> Result<Seal> {
         let bytes = Aes256Siv::new(&self.fingerprint.into())
-            .encrypt([b"fingerprint-v2"], seal.encoded().as_bytes())
+            .encrypt([self.binding(location, path)?], seal.encoded().as_bytes())
             .map_err(|_| invalid())?;
         Ok(Seal::protected(&STANDARD.encode(bytes)))
     }
 
-    pub fn open(&self, seal: &Seal) -> Result<Seal> {
+    pub fn open(&self, seal: &Seal, location: Location<'_>, path: &[Value]) -> Result<Seal> {
         let text = seal.encoded().strip_prefix("v2:").ok_or_else(invalid)?;
         let bytes = STANDARD.decode(text).map_err(|_| invalid())?;
         let plain = Aes256Siv::new(&self.fingerprint.into())
-            .decrypt([b"fingerprint-v2"], &bytes)
+            .decrypt([self.binding(location, path)?], &bytes)
             .map_err(|_| invalid())?;
         Seal::legacy(String::from_utf8(plain).map_err(|_| invalid())?)
     }
@@ -296,10 +309,14 @@ mod tests {
                 let wrong = Keys::derive(other, "one", "prod").unwrap();
                 let value = json!("local-canary-value");
                 let digest = Seal::of("random-salt", &value);
-                let seal = keys.protect(&digest).unwrap();
+                let seal = keys.protect(&digest, Location::Outputs, &[]).unwrap();
                 assert!(!seal.matches(&value));
-                assert!(keys.open(&seal).unwrap().matches(&value));
-                assert!(wrong.open(&seal).is_err());
+                assert!(
+                    keys.open(&seal, Location::Outputs, &[])
+                        .unwrap()
+                        .matches(&value)
+                );
+                assert!(wrong.open(&seal, Location::Outputs, &[]).is_err());
                 let encrypted = encrypt(&keys.attrs, Aad::from(vec![]), vec![1]).unwrap();
                 let prefix: &[u8; 32] = keys.fingerprint[..32].try_into().unwrap();
                 assert!(decrypt(&aes(prefix), Aad::from(vec![]), &encrypted).is_err());
@@ -311,5 +328,96 @@ mod tests {
             let error = broken.generate("one", "prod").await.unwrap_err();
             assert!(!format!("{error} {error:?}").contains("local-canary-password"));
         });
+    }
+
+    #[test]
+    fn only_the_published_profile_and_nonempty_passphrases_are_accepted() {
+        let profile = Derivation::new().unwrap();
+        assert!(profile.key("").is_err());
+        for (field, other) in [
+            ("algorithm", json!("argon2i")),
+            ("version", json!(16)),
+            ("memory_kib", json!(8192)),
+            ("passes", json!(1)),
+            ("lanes", json!(1)),
+        ] {
+            // Each alternative is individually valid for the underlying KDF.
+            let mut altered = json!(profile);
+            altered[field] = other;
+            assert!(
+                serde_json::from_value::<Derivation>(altered)
+                    .unwrap()
+                    .key("pass")
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let source = LocalKey::passphrase(|| Ok(String::new()));
+        assert!(block_on(source.generate("shop", "prod")).is_err());
+    }
+
+    #[test]
+    fn envelope_authenticates_the_source_and_the_complete_profile() {
+        // Check the wire AAD independently. A round trip alone would miss
+        // dropping the same field on both sides.
+        let source = LocalKey::passphrase(|| Ok("pass".into()));
+        let kdf = Derivation::new().unwrap();
+        let aad = source.binding("shop", "prod", Some(&kdf)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(aad.as_ref()).unwrap(),
+            json!(["stage-key-v1", "passphrase", "shop", "prod", kdf])
+        );
+    }
+
+    #[test]
+    fn repeated_gcm_writes_use_fresh_os_nonces() {
+        let key = aes(&[3; 32]);
+        let write = || encrypt(&key, Aad::from(vec![]), vec![4; 32]).unwrap();
+        let a = write();
+        let b = write();
+        assert_ne!(&a[..12], &b[..12]);
+        assert_ne!(&a[12..], &b[12..]);
+        assert_eq!(decrypt(&key, Aad::from(vec![]), &a).unwrap(), [4; 32]);
+    }
+
+    #[test]
+    fn working_keys_and_fingerprint_addresses_separate_domains() {
+        let derive = |stack, stage| Keys::derive(DataKey::new([1; 32]), stack, stage).unwrap();
+        let keys = derive("app", "prod");
+        let attrs = encrypt(&keys.attrs, Aad::from(vec![]), vec![3]).unwrap();
+        for other in [derive("web", "prod"), derive("app", "test")] {
+            assert_ne!(keys.fingerprint, other.fingerprint);
+            assert!(decrypt(&other.attrs, Aad::from(vec![]), &attrs).is_err());
+        }
+        let loc = Location::Inputs("a");
+        let path = [json!("props"), json!("a/b"), json!(0)];
+        let aad = keys.binding(loc, &path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&aad).unwrap(),
+            json!(["fingerprint-v2","app","prod",{"Inputs":"a"},path])
+        );
+        let digest = Seal::of("salt", &json!("value"));
+        let seal = keys.protect(&digest, loc, &path).unwrap();
+        for other in [
+            Location::Inputs("b"),
+            Location::Outputs,
+            Location::Source("a"),
+        ] {
+            assert!(keys.open(&seal, other, &path).is_err());
+        }
+        assert!(
+            keys.open(&seal, loc, &[json!("props"), json!("a/b"), json!("0")])
+                .is_err()
+        );
+        assert!(
+            keys.open(
+                &seal,
+                loc,
+                &[json!("props"), json!("a"), json!("b"), json!(0)]
+            )
+            .is_err()
+        );
+        let nested = keys.protect(&seal, loc, &path).unwrap();
+        assert!(keys.open(&nested, loc, &path).is_err());
     }
 }
