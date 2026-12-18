@@ -185,10 +185,12 @@ pub(super) async fn serve(
             *path = canon.join(name);
         }
     }
-    // Track the most recently prepared module directory so fixture-only edits
-    // can regenerate local entry shims without recompiling Rust.
+    // Track the most recently prepared module directory and source snapshot so
+    // fixture-only edits skip Rust entirely and handler-only edits skip the
+    // native deployer rebuild while still verifying every binding contract.
     let mut last_module = module_dir_from_configs(&configs);
     let mut last_exe = env::current_exe().ok();
+    let mut snapshot = super::edits::Snapshot::capture(workspace.package_roots());
     let prepare_exe = |exe: &Path, module: Option<&Path>| {
         let mut command = Command::from(tool(exe.as_os_str()));
         command
@@ -246,6 +248,25 @@ pub(super) async fn serve(
                     {
                         let mut cmd = prepare_exe(exe, Some(module));
                         prepare(&mut cmd).await
+                    } else if snapshot.is_handler_only(&changed)
+                        && let Some(exe) = last_exe.clone()
+                    {
+                        // Only Worker handler bodies or #[cfg(test)] changed:
+                        // compile and package Wasm, then re-run the existing
+                        // native stack binary against the new module so binding
+                        // contracts are still verified and configs updated.
+                        match crate::build::build_local_module(&workspace, reloads.path()).await {
+                            Ok(module) => {
+                                let mut cmd = prepare_exe(&exe, Some(&module.path));
+                                let prepared = prepare(&mut cmd).await;
+                                if prepared.is_ok() {
+                                    last_module = Some(module.path);
+                                    snapshot.refresh(workspace.package_roots());
+                                }
+                                prepared
+                            }
+                            Err(error) => Err(error),
+                        }
                     } else {
                         // Compile the native stack binary and the Wasm Worker
                         // module in parallel, then run the new stack binary
@@ -270,6 +291,7 @@ pub(super) async fn serve(
                                 if prepared.is_ok() {
                                     last_exe = Some(exe);
                                     last_module = Some(module.path);
+                                    snapshot.refresh(workspace.package_roots());
                                 }
                                 prepared
                             }
