@@ -300,11 +300,15 @@ async fn binding_lifecycle() {
     );
     let planned_bucket = plan.change("Notes").unwrap().target.as_ref().unwrap();
     let object = format!("arn:aws:s3:::{planned_bucket}/*");
-    assert_eq!(grants[0].allow[0]["actions"], json!(["s3:GetObject"]));
-    assert_eq!(grants[0].allow[0]["resources"], json!([object]));
-    assert_eq!(grants[0].allow[1]["actions"], json!(["s3:ListBucket"]));
-    assert_eq!(grants[2].allow[0]["actions"], json!(["s3:PutObject"]));
-    assert_eq!(grants[2].allow[0]["resources"], json!([object]));
+    assert_eq!(
+        grants[0].allow[0],
+        json!({"variable": "MAX_NOTE_BYTES", "value": "4096"})
+    );
+    assert_eq!(grants[1].allow[0]["actions"], json!(["s3:GetObject"]));
+    assert_eq!(grants[1].allow[0]["resources"], json!([object]));
+    assert_eq!(grants[1].allow[1]["actions"], json!(["s3:ListBucket"]));
+    assert_eq!(grants[3].allow[0]["actions"], json!(["s3:PutObject"]));
+    assert_eq!(grants[3].allow[0]["resources"], json!([object]));
     assert!(
         !spelter::serde_json::to_string(&plan)
             .unwrap()

@@ -1,6 +1,13 @@
 //! A function deployed before callers reached it through an alias, by the
-//! program as it was then, moved behind its alias by the program as it is
-//! now, with the deploy killed after each call that changes something.
+//! program as it was then, moved behind its alias by Spelter as it is now,
+//! with the deploy killed after each call that changes something.
+//!
+//! What moves is the program as it was: the Notes API with the bindings it
+//! had then. Until the function is behind its alias, callers reach
+//! `$LATEST`, and Lambda changes its code and its configuration in two
+//! calls, so a program that changes its bindings in the same deploy cannot
+//! be started from every point between them. That is the one deploy in
+//! which callers reach a function while it changes, as `docs/aws.md` says.
 //!
 //! Run by `scripts/verify-aws --emulator`, which builds the earlier
 //! program and says where with `SPELTER_PRE_ALIAS`.
@@ -12,7 +19,7 @@ use std::process::Command;
 use spelter::prelude::*;
 use spelter::serde_json::Value;
 use spelter::{Action, Options};
-use spelter_aws::lambda;
+use spelter_aws::{lambda, s3};
 
 mod kill;
 
@@ -38,11 +45,29 @@ fn deploy_earlier(stage: &str) {
     );
 }
 
-/// The program as it is now, deploying with `config`.
+/// What the Notes API was given before aliases.
+#[derive(Bindings)]
+pub struct ApiDeps {
+    read: s3::GetObject<notes::Notes>,
+    write: s3::PutObject<notes::Notes>,
+    token: SecretValue<notes::WriteToken>,
+}
+
+async fn serve(deps: &ApiDeps, _: lambda::Request) -> Result<String> {
+    let _ = (&deps.read, &deps.write, deps.token.expose());
+    Ok(String::new())
+}
+
+/// The program as it was, declared with Spelter as it is now, deploying
+/// with `config`.
 fn now(config: aws_config::SdkConfig) -> spelter::App {
     Stack::new("notes")
         .provide(spelter_aws::Aws::from_config(config))
-        .program(notes::stack)
+        .program(|cx| async move {
+            let api = cx.add(lambda::Function::new("Api").handler(serve).url(true));
+            let bucket = cx.add(notes::Notes);
+            Ok(outputs! { url: api.url, bucket: bucket.name })
+        })
 }
 
 /// What the notes API needs from its role.
@@ -104,7 +129,7 @@ async fn callers_can_start(config: &aws_config::SdkConfig, function: &str) -> Re
         let environment = environment
             .and_then(|e| e.variables().cloned())
             .unwrap_or_default();
-        lambda::testing::cold_start::<notes::ApiDeps>(config, &environment)
+        lambda::testing::cold_start::<ApiDeps>(config, &environment)
             .await
             .map_err(|error| error.context(format!("a cold start of what {caller} reaches")))?;
         let account = arn.unwrap().split(':').nth(4).unwrap();
