@@ -14,7 +14,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-/// Snapshot of workspace `.rs` files from the most recent successful build.
+/// The workspace's `.rs` files as they were at one moment: when the last
+/// build that succeeded began, or when the one now starting begins.
+#[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     files: BTreeMap<PathBuf, String>,
 }
@@ -31,33 +33,38 @@ impl Snapshot {
         Self { files }
     }
 
-    /// True if every changed path is a `.rs` file present in the snapshot and
-    /// every edit lies strictly inside an uncalled Worker handler body or a
-    /// `#[cfg(test)]` block.
-    pub(super) fn is_handler_only(&self, changed: &[PathBuf]) -> bool {
+    /// True if, between this snapshot and `next`, every difference in the
+    /// source lies strictly inside an uncalled Worker handler body or a
+    /// `#[cfg(test)]` block, and a `.rs` file that was already there is
+    /// all that `changed` names.
+    ///
+    /// Both sides are snapshots, never the disk: the files can change
+    /// again while a build runs, and a comparison with whatever is there
+    /// afterwards would call the next edit no edit at all.
+    pub(super) fn is_handler_only_to(&self, next: &Snapshot, changed: &[PathBuf]) -> bool {
         if changed.is_empty() {
+            return false;
+        }
+        if self.files.len() != next.files.len() {
             return false;
         }
         for path in changed {
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 return false;
             }
-            let Some(old) = self.find(path) else {
+            let (Some(old), Some(new)) = (self.find(path), next.find(path)) else {
                 return false;
             };
-            let Ok(new) = std::fs::read_to_string(path) else {
-                return false;
-            };
-            if !handler_only_diff(old, &new) {
+            if !handler_only_diff(old, new) {
                 return false;
             }
         }
-        true
-    }
-
-    /// Update the snapshot after a successful build.
-    pub(super) fn refresh<'a>(&mut self, roots: impl IntoIterator<Item = &'a Path>) {
-        *self = Self::capture(roots);
+        // What the watcher named is not trusted to be all that changed.
+        self.files.iter().all(|(path, old)| {
+            next.files
+                .get(path)
+                .is_some_and(|new| old == new || handler_only_diff(old, new))
+        })
     }
 
     fn find(&self, path: &Path) -> Option<&str> {
@@ -667,5 +674,55 @@ mod tests {
         assert!(!handler_only_diff(one, two));
         assert!(!handler_only_diff(two, one));
         assert!(!handler_only_diff(one, renamed));
+    }
+
+    /// The comparison is between two snapshots. A file that changed again
+    /// after the second was taken must not make the first edit look like
+    /// no edit, which is what reading the disk afterwards did.
+    #[test]
+    fn an_edit_is_judged_between_two_snapshots_and_never_against_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let file = src.join("lib.rs");
+        let program = |enabled: bool, answer: &str| {
+            format!(
+                "vars! {{ pub Enabled: bool = {enabled}; }}\nasync fn fetch(_: &(), _: Request) -> R {{ {answer} }}\n"
+            )
+        };
+        std::fs::write(&file, program(true, "one()")).unwrap();
+        let built = Snapshot::capture([dir.path()]);
+        let changed = [file.canonicalize().unwrap()];
+
+        // A handler's body alone.
+        std::fs::write(&file, program(true, "two()")).unwrap();
+        let handler = Snapshot::capture([dir.path()]);
+        assert!(built.is_handler_only_to(&handler, &changed));
+
+        // The program and the handler together, as one edit.
+        std::fs::write(&file, program(false, "three()")).unwrap();
+        let both = Snapshot::capture([dir.path()]);
+        assert!(!built.is_handler_only_to(&both, &changed));
+        // The file moving on afterwards changes neither answer.
+        std::fs::write(&file, program(true, "one()")).unwrap();
+        assert!(built.is_handler_only_to(&handler, &changed));
+        assert!(!built.is_handler_only_to(&both, &changed));
+
+        // A change the watcher did not name still counts.
+        let other = src.join("other.rs");
+        std::fs::write(&other, "pub fn declared() {}\n").unwrap();
+        let before = Snapshot::capture([dir.path()]);
+        std::fs::write(&other, "pub fn declared_more() {}\n").unwrap();
+        std::fs::write(&file, program(true, "two()")).unwrap();
+        let after = Snapshot::capture([dir.path()]);
+        assert!(!before.is_handler_only_to(&after, &changed));
+        // A file added or removed is never an edit to a handler's body.
+        std::fs::remove_file(&other).unwrap();
+        let fewer = Snapshot::capture([dir.path()]);
+        assert!(!after.is_handler_only_to(&fewer, &changed));
+        // Two snapshots of an unchanged tree are equal, and of a changed
+        // one are not.
+        assert!(fewer == Snapshot::capture([dir.path()]));
+        assert!(after != fewer);
     }
 }

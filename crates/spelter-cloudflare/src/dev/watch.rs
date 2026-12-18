@@ -312,7 +312,18 @@ pub(super) async fn serve(
                         // the program as last built accepts it: every
                         // binding the new handlers ask for is then one that
                         // program declares.
-                        let handlers_only = snapshot.is_handler_only(&changed);
+                        //
+                        // The source is read once, here, before either
+                        // build starts. The guess compares it with the
+                        // source of the last build that succeeded, and if
+                        // the files have moved on by the time a build
+                        // ends, nothing of this round is served: the edit
+                        // that moved them is already waiting its turn.
+                        let source = super::edits::Snapshot::capture(workspace.package_roots());
+                        let unmoved = || {
+                            super::edits::Snapshot::capture(workspace.package_roots()) == source
+                        };
+                        let handlers_only = snapshot.is_handler_only_to(&source, &changed);
                         // Set once the native build has failed: nothing of
                         // the edit is served after that.
                         let native_failed = std::cell::Cell::new(false);
@@ -334,6 +345,7 @@ pub(super) async fn serve(
                                     if let Ok(configs) = prepare(&mut cmd).await
                                         && session.same_workers(&configs)
                                         && !native_failed.get()
+                                        && unmoved()
                                     {
                                         let served = session.served()?;
                                         session.reload(&configs)?;
@@ -387,6 +399,12 @@ pub(super) async fn serve(
                         // what this says replaces what was served wherever
                         // the two differ.
                         let prepared = match built {
+                            // The two builds may have read different
+                            // source. Serve neither; the next round has
+                            // the edit that came in between.
+                            Ok(_) if !unmoved() => Err(Error::msg(
+                                "the source changed while it was being built; building it again",
+                            )),
                             Ok((exe, module)) => {
                                 let exe = keep(&exe);
                                 let mut cmd = prepare_exe(&exe, Some(&module.path));
@@ -398,7 +416,7 @@ pub(super) async fn serve(
                                         let _ = std::fs::remove_file(old);
                                     }
                                     last_module = Some(module.path);
-                                    snapshot.refresh(workspace.package_roots());
+                                    snapshot = source;
                                 }
                                 prepared
                             }
