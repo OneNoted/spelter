@@ -360,15 +360,20 @@ fn can_settle(row: &Row, resource: &Resource) -> bool {
     !interrupted(row) && row.current().provider() == &resource.provider
 }
 
-/// A replacement at the address of the object it replaces must delete that
-/// object first. That cannot be done for an object that is to be kept.
-fn overwrites_what_it_replaces() -> Error {
-    Error::conflict(
-        "the replacement would overwrite its current physical object; choose a different name",
-    )
-}
-
 impl Engine<'_> {
+    fn kept_replacement(&self, id: &str, notes: &[String]) -> Error {
+        let advice = (self.options.advise)(&Advice::AllowReplacement { id: id.into() });
+        let mut reason = format!(
+            "Replacing {id} at the same address would delete it first. The program keeps it on removal, so it cannot be replaced."
+        );
+        for note in notes {
+            reason.push(' ');
+            reason.push_str(note.trim_end_matches('.'));
+            reason.push('.');
+        }
+        Error::conflict(format!("{reason} {advice}"))
+    }
+
     /// A protected resource cannot be deleted or replaced.
     pub(crate) fn protected(&self, action: &str) -> Error {
         let advice = (self.options.advise)(&Advice::Unprotect);
@@ -961,6 +966,31 @@ impl<'e> Engine<'e> {
         delete_first: bool,
         generations: &Generations,
     ) -> Result<Target> {
+        self.target_for_change(
+            provider,
+            candidate,
+            resource,
+            props,
+            row,
+            delete_first,
+            generations,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn target_for_change(
+        &self,
+        provider: &dyn Provider,
+        candidate: Identity<'_>,
+        resource: &Resource,
+        props: &Sealed,
+        row: Option<&Row>,
+        delete_first: bool,
+        generations: &Generations,
+        forecast: Option<(&Inputs<Veil>, &[String])>,
+    ) -> Result<Target> {
         let mut identity = candidate;
         // The retiring generation can own the very address we are about
         // to use. Its credentials of ownership are not the candidate's.
@@ -1041,7 +1071,33 @@ impl<'e> Engine<'e> {
                         // meets below. Retention may have been turned on
                         // since the crash, and the old object is still there.
                         if row.retain() || resource.on_removal.retains() {
-                            return Err(overwrites_what_it_replaces());
+                            let mut notes = Vec::new();
+                            if let Some((inputs, _)) = forecast
+                                && let Some(attrs) = old.attrs()
+                            {
+                                let prior = Inputs {
+                                    props: old.props().clone(),
+                                    ..Default::default()
+                                };
+                                let changes = diff(&prior, inputs);
+                                if let Ok(planned) = provider
+                                    .plan(PlanRequest {
+                                        identity: previous,
+                                        adopting: false,
+                                        protected: row.protect() || resource.protect,
+                                        prior: Some(Prior {
+                                            inputs: &prior,
+                                            attrs,
+                                        }),
+                                        inputs,
+                                        differences: &changes.differences,
+                                    })
+                                    .await
+                                {
+                                    notes = planned.notes;
+                                }
+                            }
+                            return Err(self.kept_replacement(candidate.id, &notes));
                         }
                         retiring = Some(Observe {
                             identity: previous,
@@ -1056,8 +1112,16 @@ impl<'e> Engine<'e> {
                 }
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
-                    if !delete_first || row.retain() || resource.on_removal.retains() {
-                        return Err(overwrites_what_it_replaces());
+                    if !delete_first {
+                        return Err(Error::conflict(
+                            "the replacement would overwrite its current physical object; choose a different name",
+                        ));
+                    }
+                    if row.retain() || resource.on_removal.retains() {
+                        return Err(self.kept_replacement(
+                            candidate.id,
+                            forecast.map_or(&[], |(_, notes)| notes),
+                        ));
                     }
                     retiring = Some(Observe {
                         identity: current,

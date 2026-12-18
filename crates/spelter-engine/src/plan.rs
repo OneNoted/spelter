@@ -1508,6 +1508,11 @@ mod tests {
             held: None,
             acts: Vec::new(),
         };
+        assert_eq!(
+            Line::Stops(Stop::Waits(object(None, Some("kubernetes://elsewhere"))))
+                .text(Action::Update),
+            format!("it cannot be deleted while {claim} at kubernetes://elsewhere is still there")
+        );
         let volume = Some("the data in its volume");
         let widgets = spelter_core::Unseen {
             what: "the Widget objects (widgets.probe.example) in namespace ns".into(),

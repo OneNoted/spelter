@@ -57,6 +57,7 @@ pub struct CloudState {
     pub foresees_nothing: bool,
     pub forecasts_secret: bool,
     pub delete_first: bool,
+    pub refuse_delete: bool,
     pub applied_with_attrs: Vec<String>,
     pub updates_with_prior: Vec<String>,
     pub in_flight: usize,
@@ -566,6 +567,9 @@ impl Provider for Cloud {
         Box::pin(async move {
             let name = name_of(request.props, &request.identity);
             let mut cloud = self.state();
+            if cloud.refuse_delete {
+                return Err(spelter_core::Error::conflict("deletion interrupted"));
+            }
             cloud.log.push(format!("delete {}", request.identity.id));
             cloud.widgets.remove(&name);
             if request.props.get("container") == Some(&Tree::Bool(true)) {

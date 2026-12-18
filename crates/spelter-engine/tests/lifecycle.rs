@@ -1902,7 +1902,11 @@ fn a_replacement_at_the_same_address_needs_delete_first_and_cannot_retain() {
                 .plan(&changed)
                 .unwrap_err()
                 .to_string()
-                .contains("overwrite")
+                .contains(if delete_first {
+                    "keeps it on removal"
+                } else {
+                    "overwrite"
+                })
         );
         changed["resources"][0]["retain"] = json!(false);
         if delete_first {
@@ -2442,4 +2446,35 @@ fn a_deploy_rechecks_who_holds_an_address_with_the_rows_it_has_then() {
         "{error}"
     );
     assert_eq!(world.cloud.get("copy").unwrap().label, "made by hand");
+}
+
+#[test]
+fn a_retained_replacement_explains_the_provider_consequence_even_on_resume() {
+    for resume in [false, true] {
+        let world = World::new();
+        world.cloud.state().delete_first = true;
+        world.deploy(&named("fixed")).unwrap();
+        let mut changed = named("fixed");
+        changed["resources"][0]["props"]["region"] = json!("us");
+        changed["resources"][0]["props"]["note"] = json!("Its cache will be cleared.");
+        if resume {
+            world.cloud.state().refuse_delete = true;
+            assert!(
+                world
+                    .deploy(&changed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("deletion interrupted")
+            );
+            assert_eq!(
+                world.row("Data").unwrap().status(),
+                Status::Pending(Step::Replace)
+            );
+            world.cloud.state().refuse_delete = false;
+        }
+        changed["resources"][0]["retain"] = json!(true);
+        let refused = world.plan(&changed).unwrap_err().to_string();
+        assert!(refused.contains("Replacing Data at the same address would delete it first. The program keeps it on removal, so it cannot be replaced. Its cache will be cleared. First allow deletion on removal for Data and deploy that change alone. Then make the change that replaces it"),"{refused}");
+        assert!(world.cloud.get("fixed").is_some());
+    }
 }

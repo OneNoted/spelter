@@ -281,6 +281,7 @@ impl Engine<'_> {
             });
         }
         let mut delete_first = false;
+        let mut replacement_notes = Vec::new();
         let mut change = match row {
             None => fresh(Action::Create),
             Some(row) if row.current().provider() != &resource.provider => {
@@ -366,6 +367,7 @@ impl Engine<'_> {
                     return Err(self.protected("replace"));
                 }
                 delete_first = result.delete_first;
+                replacement_notes = result.diff.notes.clone();
                 change(Action::Replace, result.conditional, result.diff, 0)
             }
         };
@@ -395,7 +397,7 @@ impl Engine<'_> {
         let mut takes = spelter_core::Contents::default();
         let attrs = if let Some(props) = settled(&veiled.props) {
             let target = self
-                .target(
+                .target_for_change(
                     provider,
                     candidate,
                     resource,
@@ -403,6 +405,7 @@ impl Engine<'_> {
                     row,
                     delete_first,
                     generations,
+                    Some((&veiled, &replacement_notes)),
                 )
                 .await?;
             change.adopting = target.observed.as_ref().is_some_and(|o| !o.is_ours());
