@@ -805,7 +805,7 @@ pub(crate) struct Decided {
 pub(crate) struct Work {
     pub(crate) key: Option<spelter_core::WrappedKey>,
     pub(crate) installing: bool,
-    pub(crate) upgraded_outputs: Option<Sealed>,
+    pub(crate) initial_outputs: Option<Sealed>,
     /// A repair replays only the recorded subgraph and preserves stack outputs.
     pub(crate) repair: bool,
     pub(crate) document: spelter_core::Document,

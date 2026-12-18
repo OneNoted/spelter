@@ -487,26 +487,19 @@ impl Engine<'_> {
                 )));
             }
         }
-        let mut projected = saved.clone();
         let mut outputs = self.state.outputs(&document.stack, &document.stage).await?;
         self.runtime.project(
             &document.stack,
             &document.stage,
-            &mut projected,
+            &mut saved.clone(),
             &mut outputs,
-            self.runtime.installing.then_some(self.runtime),
+            None,
         )?;
-        let mut migration = crate::rename::resolve(document, &projected, self.providers)?;
+        let migration = crate::rename::resolve(document, &saved, self.providers)?;
         if migration.is_some() && self.options.selection.is_some() {
             return Err(Error::invalid(
                 "a rename or provider state upgrade requires a full deployment",
             ));
-        }
-        if migration.is_none() && projected != saved {
-            migration = Some(crate::rename::Migration {
-                rows: projected,
-                sources: BTreeMap::new(),
-            });
         }
         let rows = migration.as_ref().map_or(&saved, |m| &m.rows);
         let generations = &super::generations(rows.values(), document);
@@ -759,7 +752,7 @@ impl Engine<'_> {
             work: Work {
                 key: self.runtime.record.clone(),
                 installing: self.runtime.installing,
-                upgraded_outputs: self.runtime.installing.then_some(outputs).flatten(),
+                initial_outputs: self.runtime.installing.then_some(outputs).flatten(),
                 repair: false,
                 claims,
                 document: document.clone(),

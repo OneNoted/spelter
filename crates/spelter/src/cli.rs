@@ -729,6 +729,17 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             }
         }
         Command::State { command } => match command.unwrap_or(StateCommand::Protection) {
+            StateCommand::Protect { yes } => {
+                let stage = app.stage(&options)?;
+                if !yes
+                    && !ask(&format!(
+                        "Protect stage {stage}? Continue only if this is trusted state that has never had a wrapped key."
+                    ))
+                {
+                    return Ok(ExitCode::FAILURE);
+                }
+                app.protect_state(&options).await?;
+            }
             StateCommand::Protection => {
                 let info = app.state_protection(&options).await?;
                 let metadata = match info {
@@ -964,7 +975,8 @@ mod tests {
         let mut original = stack()
             .state_passphrase::<Original>()
             .program(|_| async { Ok(()) });
-        original.deploy(&opts).await?;
+        let protect = Cli::parse_from(["app", "--stage", "unit", "state", "protect", "--yes"]);
+        execute(&mut original, protect, false).await?;
         let before = original.export_state(&opts).await?;
         let kdf = &before.key.as_ref().unwrap().payload["kdf"];
         assert_eq!(kdf["algorithm"], "argon2id");

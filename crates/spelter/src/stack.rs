@@ -173,7 +173,7 @@ impl Stack {
         self
     }
 
-    /// Wrap stage keys with a random 32-byte key. Also reads legacy state.
+    /// Wrap stage keys with a random 32-byte key. Use the original key for `state protect` on legacy state.
     /// Keep it outside the state directory and supply it on each deployment.
     pub fn state_key(mut self, key: crate::Secret<[u8; 32]>) -> Self {
         #[cfg(not(spelter_function))]

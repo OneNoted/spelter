@@ -26,13 +26,6 @@ fn record(source: &dyn KeySource, payload: Value) -> Result<WrappedKey> {
     })
 }
 
-fn failure(source: &dyn KeySource) -> Error {
-    Error::invalid(format!(
-        "could not authenticate the stage key with {}. Check the key, passphrase or service permissions",
-        source.id()
-    ))
-}
-
 fn missing(source: &str) -> Error {
     Error::invalid(format!(
         "this stage needs {source}. Configure Stack::key_source or restore the original Stack::state_key"
@@ -76,7 +69,7 @@ impl Runtime {
         let key = source
             .unwrap(stack, stage, &envelope.payload)
             .await
-            .map_err(|_| failure(source))?;
+            .map_err(|error| source.public_error(error))?;
         self.scoped(stack, stage, key, envelope.clone(), installing)
     }
 
@@ -88,7 +81,16 @@ impl Runtime {
         let (key, payload) = source
             .generate(stack, stage)
             .await
-            .map_err(|_| failure(source))?;
+            .map_err(|error| source.public_error(error))?;
+        let check = source
+            .unwrap(stack, stage, &payload)
+            .await
+            .map_err(|error| source.public_error(error))?;
+        if key.expose() != check.expose() {
+            return Err(Error::invalid(
+                "the key source could not recover the data key it generated",
+            ));
+        }
         self.scoped(stack, stage, key, record(source, payload)?, true)
     }
 
@@ -109,11 +111,14 @@ impl Runtime {
 
     fn transform(&self, seal: &Seal, target: Option<&Keys>) -> Result<Sealed> {
         let digest = if self.installing || self.record.is_none() {
-            if !seal.encoded().starts_with("v1:") {
-                return Err(missing("the missing wrapped key record and its source"));
+            if (self.source.is_some() && target.is_none()) || !seal.encoded().starts_with("v1:") {
+                return Err(StateArchive::missing_key());
             }
             seal.clone()
         } else {
+            if seal.encoded().starts_with("v1:") {
+                return Err(StateArchive::older_writer());
+            }
             self.keys.as_ref().ok_or_else(invalid)?.open(seal)?
         };
         Ok(Tree::Leaf(match target {
@@ -143,10 +148,11 @@ impl Runtime {
                     instance: generation.instance(),
                     naming_id: generation.naming_id(),
                 };
-                if generation.encrypted_attrs().and_then(|b| b.first()) == Some(&2)
-                    && (self.installing || self.record.is_none())
+                if (self.installing || self.record.is_none())
+                    && (target.is_none()
+                        || generation.encrypted_attrs().and_then(|b| b.first()) != Some(&1))
                 {
-                    return Err(missing("the original wrapped key record and its source"));
+                    return Err(StateArchive::missing_key());
                 }
                 let data = self.restore(identity, generation)?;
                 match target {
@@ -170,6 +176,7 @@ impl Runtime {
 
     /// Authenticate a copied stage without touching it.
     pub async fn verify_archive(&self, archive: &StateArchive) -> Result<()> {
+        archive.check(&archive.stack, &archive.stage)?;
         let runtime = self.archive_runtime(archive).await?;
         runtime.project(
             &archive.stack,
@@ -178,6 +185,26 @@ impl Runtime {
             &mut archive.outputs.clone(),
             None,
         )
+    }
+
+    /// Only this explicit, locked operation may consume legacy material.
+    pub async fn protect(&self, writer: &dyn StateWriter, mut archive: StateArchive) -> Result<()> {
+        archive.check(&archive.stack, &archive.stage)?;
+        if archive.key.is_some() {
+            return Err(Error::conflict("this stage is already protected"));
+        }
+        let (stack, stage) = (&archive.stack, &archive.stage);
+        let new = self.generate(stack, stage).await?;
+        self.project(
+            stack,
+            stage,
+            &mut archive.rows,
+            &mut archive.outputs,
+            Some(&new),
+        )?;
+        archive.set_key(new.record.ok_or_else(invalid)?);
+        self.verify_archive(&archive).await?;
+        writer.replace_stage(&archive).await
     }
 
     /// The caller holds the lock from the snapshot through the single
@@ -192,7 +219,7 @@ impl Runtime {
         let data = &old
             .keys
             .as_ref()
-            .ok_or_else(|| Error::invalid("no stage key. Deploy with a key source first"))?
+            .ok_or_else(|| StateArchive::missing_key())?
             .data;
         let (stack, stage) = (&archive.stack, &archive.stage);
         if let Some(source) = destination {
@@ -200,11 +227,11 @@ impl Runtime {
             let payload = source
                 .wrap(stack, stage, data)
                 .await
-                .map_err(|_| failure(source))?;
+                .map_err(|error| source.public_error(error))?;
             let check = source
                 .unwrap(stack, stage, &payload)
                 .await
-                .map_err(|_| failure(source))?;
+                .map_err(|error| source.public_error(error))?;
             if data.expose() != check.expose() {
                 return Err(invalid());
             }
@@ -258,6 +285,18 @@ impl Engine<'_> {
             return Err(Error::conflict(
                 "the stage key changed since planning. Plan again",
             ));
+        }
+        // Reject unprotected private state before invoking a new source, even
+        // for a saved first deploy or a plan that waited outside the lock.
+        if stored.is_none() && self.runtime.source.is_some() {
+            let mut rows = Row::index(self.state.list(stack, stage).await?)?;
+            self.runtime.project(
+                stack,
+                stage,
+                &mut rows,
+                &mut self.state.outputs(stack, stage).await?,
+                None,
+            )?;
         }
         let pending = reviewed.and_then(Option::as_ref);
         match stored.as_ref().or(pending) {

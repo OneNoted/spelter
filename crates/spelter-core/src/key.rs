@@ -46,6 +46,14 @@ impl std::fmt::Debug for WrappedKey {
 pub trait KeySource: Send + Sync + 'static {
     fn id(&self) -> &str;
 
+    /// Only a source that sanitizes every error may expose more detail.
+    fn public_error(&self, _error: crate::Error) -> crate::Error {
+        crate::Error::invalid(format!(
+            "could not authenticate the stage key with {}. Check the key, passphrase or service permissions",
+            self.id()
+        ))
+    }
+
     /// Generate a fresh random key and its envelope in one operation.
     fn generate<'a>(
         &'a self,

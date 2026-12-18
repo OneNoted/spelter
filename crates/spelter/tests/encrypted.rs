@@ -510,10 +510,20 @@ async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
 
     let protected = supplied(stack().state_key(Secret::new([9; 32])), &cloud);
     cloud.clear_log();
-    assert!(protected.plan(&opts).await?.is_noop());
+    let error = protected.plan(&opts).await.unwrap_err().to_string();
+    assert!(error.contains("state protect") && error.contains("backup"));
+    assert!(protected.deploy(&opts).await.is_err());
+    assert!(protected.save_plan(&opts).await.is_err());
+    assert!(protected.drift(&opts).await.is_err());
+    assert!(protected.export_state(&opts).await.is_err());
+    assert_eq!(plain.export_state(&opts).await?, old);
+    let held = state.lock("app", "unit").await?;
+    assert!(protected.protect_state(&opts).await.is_err());
+    drop(held);
+    protected.protect_state(&opts).await?;
+    assert!(protected.protect_state(&opts).await.is_err());
     let (plan, saved) = protected.save_plan(&opts).await?;
     assert!(plan.is_noop(), "{plan}");
-    assert_eq!(plain.export_state(&opts).await?, old);
     assert!(check_seals(&to_value(&saved)?, true) >= 2);
     let saved = spelter::SavedPlan::read(to_value(&saved)?)?;
     let (deployment, receipt) = protected.apply_saved(&saved, saved.digest(), false).await?;
@@ -549,7 +559,7 @@ async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
 }
 
 #[tokio::test]
-async fn raw_337c41f_upgrades_on_deploy_and_survives_migration() -> Result<()> {
+async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Result<()> {
     // Produced by 337c41f with the Password provider above and key [7;32].
     let archive: spelter::StateArchive =
         spelter::serde_json::from_str(include_str!("fixtures/raw-337c41f.json"))?;
@@ -571,9 +581,18 @@ async fn raw_337c41f_upgrades_on_deploy_and_survives_migration() -> Result<()> {
             .is_err()
     );
     let first = app(state.clone(), 7);
-    first.import_state(&opts, &archive).await?;
+    assert!(first.import_state(&opts, &archive).await.is_err());
+    state.lock("vault", "unit").await?.restore(&archive).await?;
+    assert!(first.plan(&opts).await.is_err());
+    assert!(first.deploy(&opts).await.is_err());
+    assert!(first.export_state(&opts).await.is_err());
+    assert!(app(state.clone(), 8).protect_state(&opts).await.is_err());
+    assert_eq!(
+        spelter::StateArchive::read(&state, "vault", "unit").await?,
+        archive
+    );
+    first.protect_state(&opts).await?;
     assert!(first.plan(&opts).await?.is_noop());
-    assert_eq!(first.export_state(&opts).await?, archive);
     assert_eq!(
         first
             .deploy(&opts)
@@ -856,5 +875,242 @@ async fn a_damaged_restore_journal_names_the_file_and_recovery() -> Result<()> {
         }
         assert_eq!(fs::read_to_string(&path)?, broken);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
+    use spelter::serde_json::{Value, from_slice, to_vec};
+    let root = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let stack = || Stack::new("app").state(LocalState::new(root.path()));
+    let keyed = supplied(stack().state_key(Secret::new([2; 32])), &cloud);
+    let plain = supplied(stack(), &cloud);
+    let opts = options();
+    plain.deploy(&opts).await?;
+    let dir = root.path().join("app/unit");
+    let row = dir.join("resources/Site.json");
+    let old = fs::read(&row)?;
+    cloud.clear_log();
+    // Interrupted before commit, then after publication but before any row.
+    fs::create_dir(dir.join("restore.json.tmp"))?;
+    assert!(keyed.protect_state(&opts).await.is_err());
+    fs::remove_dir(dir.join("restore.json.tmp"))?;
+    assert_eq!(fs::read(&row)?, old);
+    let stop = dir.join("resources/$format.json.tmp");
+    fs::create_dir(&stop)?;
+    keyed.protect_state(&opts).await?;
+    assert!(dir.join("restore.json").exists());
+    assert!(keyed.plan(&opts).await?.is_noop());
+    fs::remove_dir(stop)?;
+    keyed.export_state(&opts).await?;
+    let new = fs::read(&row)?;
+    fs::write(&row, &old)?;
+    let err = keyed.plan(&opts).await.unwrap_err().to_string();
+    assert!(
+        err.contains("older deployer") && err.contains("backup"),
+        "{err}"
+    );
+    fs::remove_file(dir.join("key.json"))?;
+    assert!(plain.deploy(&opts).await.is_err());
+    assert!(keyed.deploy(&opts).await.is_err());
+    fs::remove_file(dir.join("resources/$format.json"))?;
+    assert!(
+        keyed
+            .deploy(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("state protect")
+    );
+    fs::write(&row, &new)?;
+    for app in [&plain, &keyed] {
+        assert!(app.deploy(&opts).await.is_err());
+    }
+    assert!(keyed.protect_state(&opts).await.is_err());
+    assert_eq!(fs::read(&row)?, new);
+    assert!(!dir.join("key.json").exists());
+    assert!(cloud.log().is_empty());
+
+    // A surviving v2 attribute is sufficient even with no seals left.
+    let generated = program(root.path(), &cloud, Some(7), "First");
+    generated.deploy(&opts).await?;
+    let mut snapshot = generated.export_state(&opts).await?;
+    snapshot.outputs = None;
+    snapshot.rows.remove("Consumer");
+    let mut only = spelter::StateArchive::empty("vault", "unit");
+    only.rows = snapshot.rows.clone();
+    let store = spelter::MemoryState::new();
+    store.lock("vault", "unit").await?.restore(&only).await?;
+    let unkeyed = Stack::new("vault")
+        .state(store.clone())
+        .program(|_| async { Ok(()) });
+    assert!(
+        unkeyed
+            .export_state(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("key record")
+    );
+    let restored = Stack::new("vault")
+        .state(store)
+        .state_key(Secret::new([7; 32]))
+        .program(|_| async { Ok(()) });
+    assert!(
+        restored
+            .protect_state(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("key record")
+    );
+
+    // The bytes are well-formed old ciphertext under this exact raw key.
+    let legacy: Value = from_slice(include_bytes!("fixtures/raw-337c41f.json"))?;
+    let mut hybrid: Value = from_slice(&to_vec(&snapshot)?)?;
+    hybrid["rows"] = legacy["rows"].clone();
+    let bad = spelter::MemoryState::new();
+    bad.lock("vault", "unit")
+        .await?
+        .restore(&spelter::serde_json::from_value(hybrid)?)
+        .await?;
+    let app = Stack::new("vault")
+        .state(bad)
+        .state_key(Secret::new([7; 32]))
+        .program(|_| async { Ok(()) });
+    assert!(app.export_state(&opts).await.is_err());
+    assert!(app.drift(&opts).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn drift_and_export_authenticate_outputs_even_without_rows() -> Result<()> {
+    let store = spelter::MemoryState::new();
+    let app = Stack::new("app")
+        .state(store.clone())
+        .state_key(Secret::new([1; 32]))
+        .program(|_| async { Ok(outputs! { private:Secret::new(SUPPLIED.to_owned()) }) });
+    let opts = options();
+    app.deploy(&opts).await?;
+    let bad = spelter_core::Tree::Leaf(spelter_core::Seal::protected("AAAA"));
+    store
+        .lock("app", "unit")
+        .await?
+        .put_outputs(Some(&bad))
+        .await?;
+    assert!(app.drift(&opts).await.is_err());
+    assert!(app.repair(&opts).await.is_err());
+    assert!(app.export_state(&opts).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_install_checks_the_source_before_publishing() -> Result<()> {
+    use spelter::{BoxFuture, DataKey, KeySource, serde_json::Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Each generate returns the chosen test key. The envelope is an opaque
+    // slot number. Unwrap can disagree, repeat a key or fail on verification.
+    struct Slot {
+        next: u8,
+        opens: AtomicUsize,
+        fail_at: usize,
+        mismatch: bool,
+    }
+    impl KeySource for Slot {
+        fn id(&self) -> &str {
+            "slot"
+        }
+        fn generate<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<(DataKey, Value)>> {
+            Box::pin(async move { Ok((DataKey::new([self.next; 32]), Value::from(self.next))) })
+        }
+        fn wrap<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a DataKey,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(Value::from(1)) })
+        }
+        fn unwrap<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            slot: &'a Value,
+        ) -> BoxFuture<'a, Result<DataKey>> {
+            Box::pin(async move {
+                if self.opens.fetch_add(1, Ordering::SeqCst) + 1 == self.fail_at {
+                    return Err(spelter::Error::msg(SUPPLIED));
+                }
+                let byte = if self.mismatch {
+                    9
+                } else {
+                    slot.as_u64().unwrap() as u8
+                };
+                Ok(DataKey::new([byte; 32]))
+            })
+        }
+    }
+    let slot = |next, fail_at, mismatch| Slot {
+        next,
+        opens: AtomicUsize::new(0),
+        fail_at,
+        mismatch,
+    };
+    let state = spelter::MemoryState::new();
+    let app = |source| {
+        Stack::new("app")
+            .state(state.clone())
+            .key_source(source)
+            .program(|_| async { Ok(()) })
+    };
+    let opts = options();
+    let good = app(slot(1, 0, false));
+    assert!(app(slot(1, 0, true)).deploy(&opts).await.is_err());
+    assert!(good.state_protection(&opts).await?.is_none());
+    good.deploy(&opts).await?;
+    let before = good.export_state(&opts).await?;
+    assert!(good.rewrap_state(&opts, &slot(1, 0, true)).await.is_err());
+    assert!(good.rotate_state_key(&opts).await.is_err());
+    // Opening the old key and checking generate succeed. Reopening the
+    // projected replacement for final verification fails.
+    let error = app(slot(2, 3, false))
+        .rotate_state_key(&opts)
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains(SUPPLIED));
+    assert_eq!(good.export_state(&opts).await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_unkeyed_first_deploy_cannot_install_a_source() -> Result<()> {
+    let store = spelter::MemoryState::new();
+    let stack = || Stack::new("app").state(store.clone());
+    let plain = stack().program(|_| async { Ok(()) });
+    let protected = stack()
+        .state_key(Secret::new([1; 32]))
+        .program(|_| async { Ok(()) });
+    let opts = options();
+    let (_, saved) = plain.save_plan(&opts).await?;
+    assert!(
+        protected
+            .apply_saved(&saved, saved.digest(), false)
+            .await
+            .is_err()
+    );
+    assert!(protected.state_protection(&opts).await?.is_none());
+    let (_, saved) = protected.save_plan(&opts).await?;
+    assert!(protected.state_protection(&opts).await?.is_none());
+    protected.apply_saved(&saved, saved.digest(), false).await?;
+    let archive = protected.export_state(&opts).await?;
+    assert_eq!(
+        spelter::serde_json::to_value(&saved)?["review"]["key"],
+        spelter::serde_json::to_value(archive.key)?
+    );
     Ok(())
 }

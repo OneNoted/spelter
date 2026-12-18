@@ -875,3 +875,39 @@ mod permission_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::{ApproveAll, NoProgram, Providers, Runtime, Silent};
+    use spelter_core::{MemoryState, StateStore};
+
+    #[test]
+    fn approval_and_in_memory_apply_check_the_exact_key_transition() {
+        futures::executor::block_on(async {
+            let state = MemoryState::new();
+            let engine = Engine {
+                state: &state,
+                program: &NoProgram,
+                providers: &Providers::new(),
+                reporter: &Silent,
+                runtime: &Runtime::instant().state_key([3; 32]),
+                options: Default::default(),
+            };
+            let doc = Document::empty("shop", "prod");
+            let (plan, saved) = engine.save(&doc).await.unwrap();
+            let mut candidate = saved.review.clone();
+            candidate.key = None;
+            assert!(saved.authorize(&candidate, vec![], false).is_err());
+            // Only the envelope was installed while the plan waited.
+            state
+                .lock("shop", "prod")
+                .await
+                .unwrap()
+                .put_key(saved.review.key.as_ref().unwrap())
+                .await
+                .unwrap();
+            assert!(engine.apply(plan, &ApproveAll).await.is_err());
+        });
+    }
+}

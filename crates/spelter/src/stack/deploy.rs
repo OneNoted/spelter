@@ -533,6 +533,21 @@ impl App {
             .map(|k| (k.source, k.wrapped_at)))
     }
 
+    /// Bring a trusted, existing stage under its first wrapping source.
+    pub async fn protect_state(&self, options: &Options) -> Result<()> {
+        options.require_full("state protect")?;
+        let stage = self.stage(options)?;
+        let state = self.deploy.state.as_ref();
+        state
+            .lock(&self.name, &stage)
+            .await?
+            .run(async |writer| {
+                let archive = self.snapshot(state, &stage).await?;
+                self.deploy.runtime.protect(writer, archive).await
+            })
+            .await
+    }
+
     async fn rotate(
         &self,
         options: &Options,

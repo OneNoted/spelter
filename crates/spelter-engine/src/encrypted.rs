@@ -71,13 +71,11 @@ impl Runtime {
         };
         let (&version, body) = record.split_first().ok_or_else(invalid)?;
         let key = match version {
-            1 if self.installing || self.record.is_none() => {
-                self.legacy.as_deref().ok_or_else(|| {
-                    Error::invalid(
-                        "legacy encrypted attributes require the original raw Stack::state_key",
-                    )
-                })?
-            }
+            1 if self.record.is_none() => self.legacy.as_deref().ok_or_else(|| {
+                Error::invalid(
+                    "legacy encrypted attributes require the original raw Stack::state_key",
+                )
+            })?,
             2 => self.require_key()?,
             _ => return Err(invalid()),
         };

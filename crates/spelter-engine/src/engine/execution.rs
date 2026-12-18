@@ -491,26 +491,22 @@ impl Engine<'_> {
             }
         }
         if checkpoint && let Some(guard) = guard {
-            for row in initial.values_mut().filter(|row| {
-                self.runtime.installing || selection.as_ref().is_none_or(|s| s.contains(row.id()))
-            }) {
+            for row in initial
+                .values_mut()
+                .filter(|row| selection.as_ref().is_none_or(|s| s.contains(row.id())))
+            {
                 guard.checkpoint(row)?;
             }
         }
-        // Never install a key beside legacy ciphertext or readable v1
-        // fingerprints, even if the deploy is interrupted before its first call.
-        if self.runtime.installing && !work.repair {
+        // A reservation or rename must commit with its reviewed key.
+        if self.runtime.installing {
             let key = work.key.ok_or_else(crate::keys::invalid)?;
-            let mut archive = spelter_core::StateArchive::empty(&stack, &stage);
-            archive.set_key(key.clone());
-            if checkpoint || work.upgraded_outputs.is_some() {
-                writer
-                    .replace_stage(&spelter_core::StateArchive {
-                        rows: initial.clone(),
-                        outputs: work.upgraded_outputs,
-                        ..archive
-                    })
-                    .await?;
+            if checkpoint {
+                let mut archive = spelter_core::StateArchive::empty(&stack, &stage);
+                archive.set_key(key);
+                archive.rows = initial.clone();
+                archive.outputs = work.initial_outputs;
+                writer.replace_stage(&archive).await?;
             } else {
                 writer.put_key(&key).await?;
             }
