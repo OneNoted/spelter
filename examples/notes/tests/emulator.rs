@@ -1609,6 +1609,87 @@ async fn a_deploy_stopped_while_it_waits_is_finished_by_the_next_without_waiting
     Ok(())
 }
 
+/// The version the alias names as draining, and until when.
+async fn draining(lambda: &aws_sdk_lambda::Client, function: &str) -> Result<(String, u64)> {
+    let alias = lambda
+        .get_alias()
+        .function_name(function)
+        .name("live")
+        .send()
+        .await?;
+    let description = alias.description().unwrap_or_default();
+    description
+        .split_once(" Version ")
+        .and_then(|(_, rest)| rest.split_once(" may run until "))
+        .and_then(|(version, rest)| {
+            let until = rest.split(' ').next()?.parse().ok()?;
+            Some((version.to_owned(), until))
+        })
+        .ok_or_else(|| spelter::Error::msg(format!("the alias does not say: {description:?}")))
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_version_still_draining_stays_until_its_time_is_up_when_the_next_deploy_comes_at_once()
+-> Result<()> {
+    // A 20 second timeout: the version callers leave drains for 20 seconds.
+    let _alone = KILL_SECRET.lock().await;
+    let mut rewired = Rewired::new("notes-early", 20).await?;
+    rewired.deploy(READS).await?;
+    let lambda = aws_sdk_lambda::Client::new(&rewired.config);
+    let function = kill::function_named(&lambda, &format!("{}-Api-", rewired.stack))
+        .await?
+        .unwrap();
+
+    // Code that needs more, with a shorter timeout: the alias moves,
+    // nothing is removed, and the deploy ends at once with the reader's
+    // version draining for its own timeout, not the new one's.
+    rewired.timeout = 5;
+    let before = release_now();
+    rewired.deploy(WRITES).await?;
+    let (old, until) = draining(&lambda, &function).await?;
+    assert!(
+        (before + 20..=release_now() + 20).contains(&until),
+        "{old} drains until {until}, not 20 seconds after {before}"
+    );
+
+    // New code at once. Until the old version's time is up it is there,
+    // whatever the deploy is doing, and after the deploy it is gone.
+    let deploy = rewired.deploy(READS);
+    let watch = async {
+        loop {
+            let versions = kill::published(&lambda, &function).await?;
+            // Read after the list, so a version missing from it went
+            // before this moment.
+            let now = release_now();
+            if now >= until {
+                return Ok::<_, spelter::Error>(());
+            }
+            assert!(
+                versions.contains(&old),
+                "version {old} was deleted {} seconds before its drain was up: {versions:?}",
+                until - now
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let (deployed, watched) = tokio::join!(deploy, watch);
+    deployed?;
+    watched?;
+    assert!(release_now() >= until, "the deploy did not wait for {old}");
+    let versions = kill::published(&lambda, &function).await?;
+    assert!(
+        !versions.contains(&old),
+        "{old} outlived its drain: {versions:?}"
+    );
+    rewired.settled(READS, "after the second move").await?;
+    rewired
+        .app(READS, rewired.config.clone())
+        .destroy(&Options::stage("test"))
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
 async fn a_deploy_waits_at_most_a_minute_for_old_invocations_unless_asked_to_let_them_finish()
