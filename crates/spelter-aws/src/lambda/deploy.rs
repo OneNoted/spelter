@@ -1275,8 +1275,41 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{FunctionConfiguration, LastUpdateStatus, State, ready};
+    use super::{FunctionConfiguration, LastUpdateStatus, ROLE_POLICY_LIMIT, State, fits, ready};
+    use crate::iam::{Effect, Statement};
     use spelter::ErrorKind;
+
+    fn reads(buckets: std::ops::Range<usize>) -> Vec<Statement> {
+        buckets
+            .map(|n| Statement {
+                effect: Effect::Allow,
+                actions: vec!["s3:GetObject".into()],
+                resources: vec![format!("arn:aws:s3:::a-bucket-with-a-long-name-{n:04}/*")],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_deploy_whose_role_would_need_more_than_iam_allows_while_the_alias_moves_changes_nothing() {
+        // Each version alone fits; both at once, as while the alias moves,
+        // do not.
+        let (old, new) = (reads(0..60), reads(60..120));
+        assert!(super::policy_size(&old) < ROLE_POLICY_LIMIT);
+        assert!(super::policy_size(&new) < ROLE_POLICY_LIMIT);
+        let refused = fits("api", &new, &[old.as_slice(), &new].concat()).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Invalid);
+        assert!(
+            refused.to_string().contains("Nothing was changed"),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("two steps"), "{refused}");
+        // What is already allowed and needed again counts once.
+        assert!(fits("api", &new, &[new.as_slice(), &new].concat()).is_ok());
+        // One version too big for any role says so instead.
+        let huge = reads(0..150);
+        let refused = fits("api", &huge, &huge).unwrap_err();
+        assert!(refused.to_string().contains("split it"), "{refused}");
+    }
 
     fn function(state: State, update: LastUpdateStatus) -> FunctionConfiguration {
         FunctionConfiguration::builder()
