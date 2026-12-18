@@ -260,7 +260,7 @@ fn outside_consumer(row: &Row, rows: &BTreeMap<String, Row>) -> bool {
     })
 }
 
-async fn inspect(d: &Durable) -> StateArchive {
+async fn inspect(d: &Durable, lock_probe: bool) -> StateArchive {
     let store = spelter_core::MemoryState::new();
     let mut snapshot = StateArchive::empty("sim", "sim");
     let mut runtime = Runtime::instant();
@@ -274,7 +274,9 @@ async fn inspect(d: &Durable) -> StateArchive {
     writer.restore(&snapshot).await.unwrap();
     let archive = StateArchive::read(&store, "sim", "sim").await.unwrap();
     assert_eq!(snapshot, archive);
-    runtime.verify_archive(&archive).await.unwrap();
+    if !lock_probe {
+        runtime.verify_archive(&archive).await.unwrap();
+    }
     let bytes = serde_json::to_vec(&archive).unwrap();
     assert_eq!(
         serde_json::from_slice::<StateArchive>(&bytes).unwrap(),
@@ -300,16 +302,18 @@ async fn inspect(d: &Durable) -> StateArchive {
             writer.remove(id).await.unwrap();
             let after = StateArchive::read(&store, "sim", "sim").await.unwrap();
             assert!(!after.rows.contains_key(id));
-            runtime.verify_archive(&after).await.unwrap();
+            if !lock_probe {
+                runtime.verify_archive(&after).await.unwrap();
+            }
             writer.put(row).await.unwrap();
         }
     }
     archive
 }
 
-pub(super) fn check(d: &Durable) {
+pub(super) fn check(d: &Durable, lock_probe: bool) {
     use futures::FutureExt;
-    let archive = inspect(d).now_or_never().unwrap();
+    let archive = inspect(d, lock_probe).now_or_never().unwrap();
     let rows = &archive.rows;
     let problems = StateArchive::refusals(rows, |r| r.kind() == "Sim.Db");
     assert!(problems.is_empty(), "{problems:?}");
@@ -373,7 +377,7 @@ fn older_writers_leave_readable_stages_including_referenced_creates() {
             keys: 1000,
             ..Default::default()
         };
-        let archive = block_on(inspect(&d));
+        let archive = block_on(inspect(&d, false));
         assert!(machine.providers.refusals(&archive.rows, "sim").is_empty());
         if !archive.rows.values().any(|r| {
             r.status() == Status::Pending(Step::Create)
@@ -427,7 +431,7 @@ fn two_deletions_before_replacement_have_no_witness() {
     state
         .rows
         .insert(row.id().into(), serde_json::from_value(v).unwrap());
-    let archive = block_on(inspect(&state));
+    let archive = block_on(inspect(&state, false));
     assert!(
         Providers::default().refusals(&archive.rows, "sim")[row.id()]
             .contains("more than one generation")
@@ -513,7 +517,7 @@ fn single_field_edits_disclose_provider_work_or_leave_a_readable_refusal() -> Re
                     continue;
                 }
                 let state = with_records(&edited, &live, private);
-                let before = block_on(inspect(&state));
+                let before = block_on(inspect(&state, false));
                 machine.restore(&state, None);
                 let planned = block_on(engine.plan(&doc));
                 if let Some(reason) = machine.providers.refusals(&before.rows, "sim").get("Item") {
