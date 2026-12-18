@@ -2,6 +2,7 @@
 // with reservable names, and a saved deployment needs a closed document.
 use super::*;
 use spelter_engine::{ApproveAll, SavedPlan, Selection};
+use std::collections::BTreeSet;
 
 #[derive(Default, Debug)]
 struct Coverage {
@@ -14,6 +15,11 @@ struct Coverage {
     retains: usize,
     protects: usize,
     saved: usize,
+    /// Objects let go at an address: retained when their thing moved.
+    releases: usize,
+    /// Edits back to a released address: refused without adoption, then
+    /// deployed with it.
+    returns: usize,
 }
 
 fn change_policy(t: &mut ThingSpec, retain: bool, coverage: &mut Coverage) {
@@ -34,6 +40,7 @@ fn change(
     rng: &mut Rng,
     spec: &mut Spec,
     next: &mut usize,
+    regional: bool,
     coverage: &mut Coverage,
 ) -> Vec<String> {
     for thing in spec.iter_mut() {
@@ -56,14 +63,18 @@ fn change(
         spec[i].region += 1;
         coverage.replacements += 1;
     }
-    if rng.below(3) == 0 {
+    // The pretend cloud's regional address follows the logical ID, where a
+    // real one keeps the naming ID through a move, so moves stay with the
+    // names the engine makes.
+    if rng.below(3) == 0 && !regional {
         let j = rng.below(spec.len());
         let target = &mut spec[j];
         target.lifecycle.former = Some(std::mem::replace(&mut target.id, format!("T{next}")));
         *next += 1;
         coverage.renames += 1;
     }
-    if rng.below(3) == 0 {
+    // Binding cycles need names the engine can reserve.
+    if rng.below(3) == 0 && !regional {
         // Form, rewire or break a cycle. Labels can add other members.
         if let Some(j) = spec[i].lifecycle.peer.take() {
             spec[j].lifecycle.peer = None;
@@ -79,12 +90,110 @@ fn change(
     Vec::new()
 }
 
-fn walk(seed: u64, coverage: &mut Coverage) {
+/// Where a thing's object is under regional names.
+fn address(thing: &ThingSpec) -> String {
+    format!("{}-{}", thing.id, thing.region)
+}
+
+/// Let a thing's object go by retaining it while the thing moves to
+/// another region, or move a thing back to an address where an object of
+/// it was let go, retaining or not what it has now.
+fn release_or_return(
+    rng: &mut Rng,
+    spec: &mut Spec,
+    released: &BTreeSet<String>,
+    coverage: &mut Coverage,
+) {
+    for thing in spec.iter_mut() {
+        thing.lifecycle.former = None;
+    }
+    // The regions each thing was let go in, other than where it is.
+    let back = |thing: &ThingSpec| -> Vec<u64> {
+        released
+            .iter()
+            .filter_map(|name| {
+                let (id, region) = name.rsplit_once('-')?;
+                (id == thing.id).then(|| region.parse().ok()).flatten()
+            })
+            .filter(|region| *region != thing.region)
+            .collect()
+    };
+    let returnable: Vec<usize> = (0..spec.len())
+        .filter(|i| !spec[*i].lifecycle.protect && !back(&spec[*i]).is_empty())
+        .collect();
+    if !returnable.is_empty() && rng.below(3) != 0 {
+        let i = returnable[rng.below(returnable.len())];
+        let regions = back(&spec[i]);
+        spec[i].region = regions[rng.below(regions.len())];
+        spec[i].lifecycle.retain = rng.below(2) == 0;
+        return;
+    }
+    let i = rng.below(spec.len());
+    let thing = &mut spec[i];
+    if !thing.lifecycle.protect {
+        thing.lifecycle.retain = true;
+        thing.region += 1 + rng.below(2) as u64;
+        coverage.releases += 1;
+    }
+}
+
+/// Addresses a deploy from `from` to `to` may let go: where a thing was,
+/// when it moves and the document retains it.
+fn releasable(from: &Spec, to: &Spec) -> impl Iterator<Item = String> {
+    from.iter()
+        .zip(to)
+        .filter(|(old, new)| new.lifecycle.retain && address(old) != address(new))
+        .map(|(old, _)| address(old))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// Whether deploying `spec` onto `durable` takes back an object the stack
+/// let go, or starts where an earlier deploy began to: a thing, or a
+/// generation a row holds, is at an address where the object is one no
+/// row holds.
+fn takes_back(durable: &Durable, spec: &Spec) -> bool {
+    let held: BTreeSet<&str> = durable
+        .rows
+        .values()
+        .flat_map(|row| {
+            std::iter::once(row.current().instance())
+                .chain(row.retired().iter().map(|old| old.instance()))
+        })
+        .collect();
+    let regional =
+        |id: &str, props: &Sealed| format!("{id}-{}", number(props.get("region")).unwrap());
+    let named = durable.rows.values().flat_map(|row| {
+        std::iter::once(regional(row.id(), &row.current().inputs().props)).chain(
+            row.retired()
+                .iter()
+                .map(|old| regional(row.id(), old.props())),
+        )
+    });
+    spec.iter().map(address).chain(named).any(|name| {
+        durable
+            .cloud
+            .get(&name)
+            .is_some_and(|object| !held.contains(object.instance.as_str()))
+    })
+}
+
+/// Leave a deploy that takes back a released object out of the capture
+/// the proof replays: the formal model has no adoption of a released
+/// address, and refuses it.
+fn capture_unless_taking_back(machine: &Machine, durable: &Durable, spec: &Spec) {
+    machine.sim.world().uncaptured = takes_back(durable, spec);
+}
+
+/// A seeded walk. With regional names a thing's address follows its
+/// region, so objects are also let go and returned to.
+fn walk(seed: u64, naming: Naming, coverage: &mut Coverage) {
+    let regional = naming == Naming::Region;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let machine = Machine::new(
         seed,
         Shape {
-            naming: Naming::Engine,
+            naming,
             forecast: Forecast::Exact,
             faults: false,
             delete_first: false,
@@ -92,6 +201,9 @@ fn walk(seed: u64, coverage: &mut Coverage) {
     );
     let mut spec = Spec::new();
     let mut next = 0;
+    // Every address the walk let go of so far, or may have, when a deploy
+    // was stopped part way.
+    let mut released = BTreeSet::new();
     for step in 0..8 {
         let mut before = spec.clone();
         let include = if spec.is_empty() {
@@ -108,7 +220,12 @@ fn walk(seed: u64, coverage: &mut Coverage) {
             }
             Vec::new()
         } else {
-            let include = change(&mut rng, &mut spec, &mut next, coverage);
+            let include = if regional && rng.below(3) == 0 {
+                release_or_return(&mut rng, &mut spec, &released, coverage);
+                Vec::new()
+            } else {
+                change(&mut rng, &mut spec, &mut next, regional, coverage)
+            };
             for (old, new) in before.iter_mut().zip(&spec) {
                 // Undo a move at either side of the migration checkpoint.
                 old.lifecycle.former = (old.id != new.id).then(|| new.id.clone());
@@ -116,17 +233,45 @@ fn walk(seed: u64, coverage: &mut Coverage) {
             include
         };
         let base = machine.snapshot();
+        // Moving to an address where an object was let go takes it back,
+        // which needs adoption.
+        let returning = regional
+            && before.iter().zip(&spec).any(|(old, new)| {
+                address(old) != address(new) && base.cloud.contains_key(&address(new))
+            });
+        released.extend(releasable(&before, &spec));
+        released.extend(releasable(&spec, &before));
         let mut doc = document(&spec);
         let mut engine = machine.engine();
         engine.options.selection = Selection::project(&mut doc, &include, &[]).unwrap();
-        let save = rng.below(10) == 0;
+        let wants_save = rng.below(10) == 0;
+        // A saved plan cannot take anything over.
+        let save = wants_save && !returning;
         let case = |point| {
             format!(
-                "seed {seed}, step {step}, stop {point}, saved={save}, selection={include:?}, before={:?}, after={:?}",
+                "{naming:?} seed {seed}, step {step}, stop {point}, saved={save}, returning={returning}, selection={include:?}, before={:?}, after={:?}",
                 document(&before).write(),
                 document(&spec).write()
             )
         };
+        if returning {
+            machine.restore(&base, None);
+            let refused = block_on(engine.deploy(&doc, &ApproveAll));
+            assert!(refused.is_err(), "{} without adoption", case(0));
+            assert_eq!(machine.sim.world().effects, 0, "{}", case(0));
+            assert!(machine.snapshot() == base, "{} refused, yet wrote", case(0));
+            coverage.returns += 1;
+        }
+        engine.options.adopt = regional;
+        if returning && wants_save {
+            let refused = block_on(engine.save(&doc)).map(drop).unwrap_err();
+            assert!(
+                refused.to_string().contains("ownership transfer"),
+                "{}: {refused}",
+                case(0)
+            );
+            machine.restore(&base, None);
+        }
         let saved = save.then(|| {
             coverage.saved += 1;
             let (_, review) =
@@ -146,7 +291,7 @@ fn walk(seed: u64, coverage: &mut Coverage) {
         };
         let check = |point| {
             machine
-                .check_converged(&spec)
+                .check_converged_releasing(&spec, &released)
                 .unwrap_or_else(|e| panic!("{}: {e}", case(point)));
             let state = machine.snapshot();
             if !include.is_empty() {
@@ -177,6 +322,9 @@ fn walk(seed: u64, coverage: &mut Coverage) {
             assert!(plan.is_noop(), "{}: {plan}", case(point));
         };
         machine.restore(&base, None);
+        if regional {
+            capture_unless_taking_back(&machine, &base, &spec);
+        }
         let plan = block_on(engine.plan(&doc)).unwrap_or_else(|e| panic!("{} plan: {e}", case(0)));
         let deployment = apply().unwrap_or_else(|e| panic!("{} clean: {e}", case(0)));
         for change in &plan.changes {
@@ -194,6 +342,9 @@ fn walk(seed: u64, coverage: &mut Coverage) {
         coverage.edits += 1;
         for point in 0..effects {
             machine.restore(&base, Some(point));
+            if regional {
+                capture_unless_taking_back(&machine, &base, &spec);
+            }
             assert!(
                 apply().is_err() && machine.sim.world().dead,
                 "{}",
@@ -201,14 +352,22 @@ fn walk(seed: u64, coverage: &mut Coverage) {
             );
             let interrupted = machine.snapshot();
             machine.revive();
+            if regional {
+                capture_unless_taking_back(&machine, &interrupted, &spec);
+            }
             apply().unwrap_or_else(|e| panic!("{} retry: {e}", case(point)));
             check(point);
             machine.restore(&interrupted, None);
-            machine
-                .deploy(&before, &ApproveAll)
+            // A rollback may return to an address it let go.
+            if regional {
+                capture_unless_taking_back(&machine, &interrupted, &before);
+            }
+            let mut back = machine.engine();
+            back.options.adopt = regional;
+            block_on(back.deploy(&document(&before), &ApproveAll))
                 .unwrap_or_else(|e| panic!("{} rollback: {e}", case(point)));
             machine
-                .check_converged(&before)
+                .check_converged_releasing(&before, &released)
                 .unwrap_or_else(|e| panic!("{} rollback: {e}", case(point)));
             coverage.crashes += 1;
         }
@@ -217,29 +376,30 @@ fn walk(seed: u64, coverage: &mut Coverage) {
 }
 
 #[test]
-fn random_edits_combine_lifecycle_changes_cycles_selection_and_saved_plans() {
-    let mut coverage = Coverage::default();
-    if let Ok(seed) = std::env::var("SIM_SEED") {
-        walk(seed.parse().unwrap(), &mut coverage);
-    } else {
-        for seed in 1..=24 {
-            walk(seed, &mut coverage);
-        }
-        assert!(
-            [
+fn random_edits_combine_lifecycle_changes_cycles_selection_saved_plans_and_released_addresses() {
+    for naming in [Naming::Engine, Naming::Region] {
+        let mut coverage = Coverage::default();
+        if let Ok(seed) = std::env::var("SIM_SEED") {
+            walk(seed.parse().unwrap(), naming, &mut coverage);
+        } else {
+            for seed in 1..=24 {
+                walk(seed, naming, &mut coverage);
+            }
+            let mut counts = vec![
                 coverage.replacements,
-                coverage.renames,
-                coverage.cycles,
                 coverage.selections,
                 coverage.retains,
                 coverage.protects,
-                coverage.saved
-            ]
-            .into_iter()
-            .all(|count| count > 0)
-        );
+                coverage.saved,
+            ];
+            counts.extend(match naming {
+                Naming::Region => [coverage.releases, coverage.returns],
+                _ => [coverage.renames, coverage.cycles],
+            });
+            assert!(counts.into_iter().all(|count| count > 0), "{coverage:?}");
+        }
+        println!("Mixed {naming:?} {coverage:?}");
     }
-    println!("Mixed {coverage:?}");
 }
 
 fn data(region: u64) -> Spec {
@@ -253,7 +413,6 @@ fn data(region: u64) -> Spec {
 }
 
 #[test]
-#[ignore = "engine bug: a retry can silently reclaim a released physical address"]
 fn returning_to_a_released_address_should_require_adoption() {
     let machine = Machine::new(
         72,

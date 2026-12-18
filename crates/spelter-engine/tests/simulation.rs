@@ -26,7 +26,7 @@
 //! A failure prints the seed, the step and the crash point. Run one case
 //! again with `SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -120,6 +120,10 @@ struct World {
     resume: Option<futures::future::Shared<futures::channel::oneshot::Receiver<()>>>,
     refused: bool,
     capture: Option<protocol::Capture>,
+    /// Leave the next deploys out of the capture the proof replays. The
+    /// formal model refuses any target that holds a released object, even
+    /// with adoption, which the engine allows; see `takes_back`.
+    uncaptured: bool,
     trace: Vec<&'static str>,
     durable: Durable,
     /// Durable effects performed so far in this run.
@@ -228,6 +232,34 @@ impl Sim {
     }
 }
 
+/// Whose an object is, as the pretend cloud tells the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whose {
+    /// The instance asking made it.
+    This,
+    /// The same resource made it under another instance, and the stack let
+    /// it go: retained when it left, or replaced and kept.
+    Released,
+    /// Anything else: made outside the stack, or by another resource.
+    Other,
+}
+
+/// The one place the pretend cloud decides whose `object` is for the
+/// resource `identity` asks about. A resource keeps its instance through
+/// a move, and its object keeps the ID it was made under, which the moved
+/// resource has as its naming ID.
+fn whose(object: &Object, identity: &Identity<'_>) -> Whose {
+    if object.owner.is_empty() {
+        Whose::Other
+    } else if object.instance == identity.instance {
+        Whose::This
+    } else if object.owner == identity.id || identity.naming_id == Some(object.owner.as_str()) {
+        Whose::Released
+    } else {
+        Whose::Other
+    }
+}
+
 fn attrs(name: &str, size: u64) -> Value {
     json!({ "name": name, "size": size })
 }
@@ -288,16 +320,20 @@ impl Provider for Sim {
                     &request.identity,
                     number(request.props.get("region")).unwrap(),
                 )
-                .map(|key| Observed {
-                    attrs: {
-                        let mut result = attrs(&key, world.durable.cloud[&key].size);
-                        if self.private {
-                            result["password"] = json!("<secret>");
-                        }
-                        result
-                    },
-                    owned: !world.durable.cloud[&key].owner.is_empty(),
-                    released: false,
+                .map(|key| {
+                    let object = &world.durable.cloud[&key];
+                    let whose = whose(object, &request.identity);
+                    Observed {
+                        attrs: {
+                            let mut result = attrs(&key, object.size);
+                            if self.private {
+                                result["password"] = json!("<secret>");
+                            }
+                            result
+                        },
+                        owned: whose == Whose::This,
+                        released: whose == Whose::Released,
+                    }
                 }))
         })
     }
@@ -475,11 +511,24 @@ impl Provider for Sim {
             ) else {
                 return Err(Error::not_found("there is no such object"));
             };
+            // Only what the stack still holds counts: an object it let go
+            // is no longer its to keep working.
+            let held: BTreeSet<&str> = world
+                .durable
+                .rows
+                .values()
+                .flat_map(|row| {
+                    std::iter::once(row.current().instance())
+                        .chain(row.retired().iter().map(|old| old.instance()))
+                })
+                .collect();
             let pointing: Vec<String> = world
                 .durable
                 .cloud
                 .iter()
-                .filter(|(other, object)| **other != key && object.label == key)
+                .filter(|(other, object)| {
+                    **other != key && object.label == key && held.contains(object.instance.as_str())
+                })
                 .map(|(other, _)| other.clone())
                 .collect();
             if !pointing.is_empty() {
@@ -554,7 +603,11 @@ impl StateStore for Sim {
             }
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let token = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
-            world.capture = protocol::begin(self.shape.naming);
+            world.capture = if world.uncaptured {
+                None
+            } else {
+                protocol::begin(self.shape.naming)
+            };
             world.owner = Some(token.clone());
             Ok(Box::new(StageLock {
                 sim: self.clone(),
@@ -976,16 +1029,38 @@ impl Machine {
 
     /// What must hold after any successful deploy of `spec`.
     fn check_converged(&self, spec: &Spec) -> Result<(), String> {
+        self.check_converged_releasing(spec, &BTreeSet::new())
+    }
+
+    /// [`Machine::check_converged`], where an object at an address in
+    /// `released` may remain without a row: the stack let it go there.
+    fn check_converged_releasing(
+        &self,
+        spec: &Spec,
+        released: &BTreeSet<String>,
+    ) -> Result<(), String> {
         let world = self.sim.world();
         if !world.violations.is_empty() {
             return Err(world.violations.join("; "));
         }
         let cloud = &world.durable.cloud;
+        let current = |thing: &ThingSpec| {
+            world
+                .durable
+                .rows
+                .get(&thing.id)
+                .map(|row| row.current().instance().to_owned())
+        };
         let mut names: Vec<Option<String>> = Vec::new();
         for thing in spec {
+            let current = current(thing);
             let owned: Vec<&String> = cloud
                 .iter()
-                .filter(|(_, object)| object.owner == thing.id)
+                .filter(|(name, object)| {
+                    object.owner == thing.id
+                        && (!released.contains(*name)
+                            || current.as_deref() == Some(object.instance.as_str()))
+                })
                 .map(|(name, _)| name)
                 .collect();
             let [name] = owned.as_slice() else {
@@ -1030,11 +1105,11 @@ impl Machine {
                 ));
             }
         }
-        if cloud.len() != spec.len() {
-            let extra: Vec<&String> = cloud
-                .keys()
-                .filter(|name| !names.contains(&Some((*name).clone())))
-                .collect();
+        let extra: Vec<&String> = cloud
+            .keys()
+            .filter(|name| !names.contains(&Some((*name).clone())) && !released.contains(*name))
+            .collect();
+        if !extra.is_empty() {
             return Err(format!("left over in the cloud: {extra:?}"));
         }
         let mut declared: Vec<&str> = spec.iter().map(|thing| thing.id.as_str()).collect();
