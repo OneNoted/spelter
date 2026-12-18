@@ -1130,6 +1130,92 @@ mod tests {
         assert!(diff.props.is_empty());
     }
 
+    /// Every kind of line, as the JSON plan writes it, reads back as it was
+    /// written, which a saved plan's exact round trip needs, and reads as a
+    /// plan prints it.
+    #[test]
+    fn lines_read_back_as_written_and_print_as_sentences() {
+        let line = |when, generation: Option<&str>, fact| Line {
+            when,
+            generation: generation.map(str::to_owned),
+            fact,
+        };
+        let claim = "core/PersistentVolumeClaim/ns/files-db-0";
+        let lines = vec![
+            line(
+                When::Now,
+                Some("abc"),
+                Fact::Loses("everything in it".into()),
+            ),
+            line(
+                When::Now,
+                Some("abc"),
+                Fact::Contains {
+                    address: claim.into(),
+                    declared: None,
+                    loses: Some("the data in its volume".into()),
+                },
+            ),
+            line(
+                When::Now,
+                Some("abc"),
+                Fact::Contains {
+                    address: "core/ConfigMap/ns/page".into(),
+                    declared: Some("page".into()),
+                    loses: None,
+                },
+            ),
+            line(
+                When::OnRemoval,
+                None,
+                Fact::Contains {
+                    address: claim.into(),
+                    declared: Some("data".into()),
+                    loses: Some("the data in its volume".into()),
+                },
+            ),
+            line(When::Info, None, Fact::Changed("image".into())),
+            line(When::Now, None, Fact::Note("its URL changes".into())),
+        ];
+        let json = serde_json::to_value(&lines).unwrap();
+        assert_eq!(
+            json,
+            json!([
+                {"when": "now", "generation": "abc", "loses": "everything in it"},
+                {"when": "now", "generation": "abc",
+                    "contains": {"address": claim, "loses": "the data in its volume"}},
+                {"when": "now", "generation": "abc",
+                    "contains": {"address": "core/ConfigMap/ns/page", "declared": "page"}},
+                {"when": "on_removal",
+                    "contains": {"address": claim, "declared": "data", "loses": "the data in its volume"}},
+                {"when": "info", "changed": "image"},
+                {"when": "now", "note": "its URL changes"},
+            ])
+        );
+        let read: Vec<Line> = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read, lines);
+        assert_eq!(serde_json::to_value(&read).unwrap(), json);
+        let shown: Vec<String> = lines
+            .iter()
+            .filter(|line| line.shown())
+            .map(|line| line.text(Action::Delete))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "this also deletes everything in it".to_owned(),
+                format!(
+                    "this also deletes {claim}, not declared by this stack, and the data in its volume"
+                ),
+                format!(
+                    "removing it then also deletes {claim}, declared as data, and the data in its volume"
+                ),
+                "image changed".to_owned(),
+                "its URL changes".to_owned(),
+            ]
+        );
+    }
+
     #[test]
     fn equal_inputs_have_no_differences() {
         let inputs = Inputs {
