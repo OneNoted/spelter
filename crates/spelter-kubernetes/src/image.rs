@@ -1217,7 +1217,19 @@ impl Provider<Delivery> for Kubernetes {
                 .context("publish OCI image with skopeo")?
                 .success()
         };
-        if !delivered || !self.loaded(props).await? {
+        let mut verified = delivered && self.loaded(props).await?;
+        if delivered && props.kind && !verified {
+            // containerd's CRI image cache updates asynchronously from its
+            // content/image events right after `ctr images import` exits.
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if self.loaded(props).await? {
+                    verified = true;
+                    break;
+                }
+            }
+        }
+        if !verified {
             bail!("image delivery failed for {}", props.reference);
         }
         Ok(DeliveryAttrs {
