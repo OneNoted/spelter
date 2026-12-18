@@ -538,17 +538,15 @@ async fn prepare(
         let mut native =
             std::pin::pin!(sources.compile_stack(|tool| std::process::Command::new(tool)));
         let mut musl = std::pin::pin!(crate::image::prebuild_dev_binary(sources, bin));
-        loop {
-            tokio::select! {
-                res = &mut native => {
-                    let exe = res.map_err(|_| Error::msg("build failed. Keeping the last successful deployment"))?;
-                    let prebuilt = musl.await;
-                    break (exe, prebuilt);
-                }
-                prebuilt = &mut musl => {
-                    let exe = native.await.map_err(|_| Error::msg("build failed. Keeping the last successful deployment"))?;
-                    break (exe, prebuilt);
-                }
+        tokio::select! {
+            res = &mut native => {
+                let exe = res.map_err(|_| Error::msg("build failed. Keeping the last successful deployment"))?;
+                let prebuilt = musl.await;
+                (exe, prebuilt)
+            }
+            prebuilt = &mut musl => {
+                let exe = native.await.map_err(|_| Error::msg("build failed. Keeping the last successful deployment"))?;
+                (exe, prebuilt)
             }
         }
     } else {

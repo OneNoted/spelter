@@ -134,8 +134,11 @@ struct ArchiveKey {
 }
 
 #[cfg(not(spelter_function))]
-fn archive_cache() -> &'static Mutex<Option<(ArchiveKey, Arc<Archive>)>> {
-    static CACHE: OnceLock<Mutex<Option<(ArchiveKey, Arc<Archive>)>>> = OnceLock::new();
+type CachedArchive = Option<(ArchiveKey, Arc<Archive>)>;
+
+#[cfg(not(spelter_function))]
+fn archive_cache() -> &'static Mutex<CachedArchive> {
+    static CACHE: OnceLock<Mutex<CachedArchive>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 

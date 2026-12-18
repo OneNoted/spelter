@@ -596,17 +596,19 @@ fn build_worker_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBu
             module
         })
     });
-    let native = build(project);
-    if native.is_err() {
-        if let Some(child) = wasm_child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+    let exe = match build(project) {
+        Ok(exe) => exe,
+        Err(err) => {
+            if let Some(child) = wasm_child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(handle) = reader {
+                let _ = handle.join();
+            }
+            return Err(err);
         }
-        if let Some(handle) = reader {
-            let _ = handle.join();
-        }
-        return Err(native.unwrap_err());
-    }
+    };
     let wasm = match (wasm_child, reader) {
         (Some(mut child), Some(handle)) => {
             let ok = child.wait().is_ok_and(|status| status.success());
@@ -615,7 +617,7 @@ fn build_worker_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBu
         }
         _ => None,
     };
-    Ok((native?, wasm))
+    Ok((exe, wasm))
 }
 
 /// Compile the native stack binary and its Linux musl pod binary in parallel on
@@ -654,17 +656,19 @@ fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<Pa
             executable
         })
     });
-    let native = build(project);
-    if native.is_err() {
-        if let Some(child) = kube_child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+    let exe = match build(project) {
+        Ok(exe) => exe,
+        Err(err) => {
+            if let Some(child) = kube_child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(handle) = reader {
+                let _ = handle.join();
+            }
+            return Err(err);
         }
-        if let Some(handle) = reader {
-            let _ = handle.join();
-        }
-        return Err(native.unwrap_err());
-    }
+    };
     let kube = match (kube_child, reader) {
         (Some(mut child), Some(handle)) => {
             let ok = child.wait().is_ok_and(|status| status.success());
@@ -673,7 +677,7 @@ fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<Pa
         }
         _ => None,
     };
-    Ok((native?, kube))
+    Ok((exe, kube))
 }
 
 fn main() -> ExitCode {
