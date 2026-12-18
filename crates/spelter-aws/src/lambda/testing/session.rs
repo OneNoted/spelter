@@ -24,8 +24,11 @@ use super::LocalLambda;
 mod reload;
 use crate::{
     Aws,
-    lambda::{Error, Function, FunctionAttrs, compile::LOCAL_BOOTSTRAP},
+    lambda::{Function, FunctionAttrs, compile::LOCAL_BOOTSTRAP},
 };
+
+/// What the session's own steps fail with.
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 type Runtimes = BTreeMap<String, Arc<LocalLambda>>;
 type Tasks = JoinSet<Result<(), Error>>;
@@ -446,7 +449,7 @@ mod tests {
     use super::{LocalLambda, Runtimes, answer, invoke, refusal};
     use crate::lambda::{Function, Invoke, InvokeError};
 
-    async fn echo(_: &(), text: String) -> Result<String, crate::lambda::Error> {
+    async fn echo(_: &(), text: String) -> spelter::Result<String> {
         Ok(text)
     }
 

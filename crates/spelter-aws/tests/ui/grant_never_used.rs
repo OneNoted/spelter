@@ -17,7 +17,7 @@ struct Api {
     uploads: s3::PutObject<Photos>,
 }
 
-async fn serve(api: &Api, _request: lambda::Request) -> Result<String, lambda::Error> {
+async fn serve(api: &Api, _request: lambda::Request) -> spelter::Result<String> {
     Ok(api.photos.get_string("cat.txt").await?.unwrap_or_default())
 }
 

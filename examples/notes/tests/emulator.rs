@@ -591,10 +591,10 @@ impl SecretSource for Rotating {
 #[derive(Bindings)]
 struct VaultDeps {
     #[allow(dead_code)]
-    secret: lambda::SecretValue<Rotating>,
+    secret: spelter::SecretValue<Rotating>,
 }
 
-async fn open(_: &VaultDeps, _: Value) -> Result<Value, lambda::Error> {
+async fn open(_: &VaultDeps, _: Value) -> spelter::Result<Value> {
     Ok(Value::Null)
 }
 
@@ -1077,7 +1077,7 @@ struct Writer {
     #[allow(dead_code)]
     write: s3::PutObject<notes::Notes>,
     #[allow(dead_code)]
-    token: lambda::SecretValue<KillToken>,
+    token: spelter::SecretValue<KillToken>,
 }
 
 static KILL_TOKEN: Mutex<String> = Mutex::new(String::new());
@@ -1097,11 +1097,11 @@ impl SecretSource for KillToken {
     }
 }
 
-async fn page<B>(_: &B, _: lambda::Request) -> Result<String, lambda::Error> {
+async fn page<B>(_: &B, _: lambda::Request) -> spelter::Result<String> {
     Ok(String::new())
 }
 
-async fn ignore<B>(_: &B, _: Value) -> Result<Value, lambda::Error> {
+async fn ignore<B>(_: &B, _: Value) -> spelter::Result<Value> {
     Ok(Value::Null)
 }
 

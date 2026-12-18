@@ -8,7 +8,7 @@ struct Settings {
     greeting: String,
 }
 
-async fn serve(settings: &Settings, _request: lambda::Request) -> Result<String, lambda::Error> {
+async fn serve(settings: &Settings, _request: lambda::Request) -> spelter::Result<String> {
     Ok(settings.greeting.clone())
 }
 

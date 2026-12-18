@@ -57,7 +57,11 @@ where
 {
     let wiring = super::function::wiring(config, |name| environment.get(name).cloned()).await?;
     let wiring = super::function::handler_wiring(wiring);
-    spelter::connect::<super::Function, B>(wiring, &super::Env::new(config.clone())).await
+    spelter::connect::<super::Function, B>(
+        wiring,
+        &super::Env::new(config.clone(), environment.clone()),
+    )
+    .await
 }
 
 /// Run deployment tests with the private emulator's placeholder instead of

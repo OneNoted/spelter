@@ -146,7 +146,7 @@ impl Aws {
         id: &str,
     ) -> Result<C> {
         let attrs = deployment.resource::<C::Target>(id)?;
-        let env = crate::lambda::Env::new(self.config().await.clone());
+        let env = crate::lambda::Env::new(self.config().await.clone(), Default::default());
         C::connect(C::wiring(attrs), &env).await
     }
 

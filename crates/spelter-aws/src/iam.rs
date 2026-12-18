@@ -28,12 +28,13 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// Allow `actions` on `resources`. A resource is an ARN, or an output
-    /// that will be one, such as `bucket.arn`.
+    /// Allow `actions` on `resources`, as what a capability asks a Lambda
+    /// function's role for. A resource is an ARN, or an output that will be
+    /// one, such as `bucket.arn`.
     pub fn allow<A, R>(
         actions: impl IntoIterator<Item = A>,
         resources: impl IntoIterator<Item = R>,
-    ) -> Input<Statement>
+    ) -> Input<crate::lambda::Allow>
     where
         A: Into<String>,
         R: Into<Input<String>>,

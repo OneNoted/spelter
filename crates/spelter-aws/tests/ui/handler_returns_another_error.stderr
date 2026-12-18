@@ -1,0 +1,38 @@
+error[E0277]: a handler of `String` cannot return `Result<String, std::io::Error>`
+ --> tests/ui/handler_returns_another_error.rs:9:82
+  |
+9 |     let _: lambda::Function<(), String, String> = lambda::Function::new("Shout").handler(shout);
+  |                                                                                  ^^^^^^^ not an answer to this event
+  |
+  = help: the trait `Answer<String, _>` is not implemented for `Result<String, std::io::Error>`
+  = note: a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<T>` where `T` is a response or a string, and a queue consumer `spelter::Result<()>`
+  = note: a function invoked with JSON returns `spelter::Result<R>`, and `R` is the third parameter of `lambda::Function`
+help: the following other types implement trait `Answer<E, R>`
+ --> src/lambda/trigger.rs
+  |
+  | / impl<T> Answer<Request> for spelter::Result<T>
+  | | where
+  | |     T: lambda_http::IntoResponse + Send,
+  | |________________________________________^ `Result<T, spelter_core::error::Error>` implements `Answer<spelter_aws::lambda::lambda_http::http::Request<spelter_aws::lambda::Body>>`
+...
+  | / impl<E, R> Answer<E, R> for spelter::Result<R>
+  | | where
+  | |     E: Trigger<R, Out = R>,
+  | |     R: Serialize + Send,
+  | |________________________^ `Result<R, spelter_core::error::Error>` implements `Answer<E, R>`
+  |
+ ::: src/sqs.rs
+  |
+  | / impl<Q, T> Answer<Batch<Q>> for Result<()>
+  | | where
+  | |     Q: Declare<Resource = Queue<T>> + Default + 'static,
+  | |     T: 'static,
+  | |_______________^ `Result<(), spelter_core::error::Error>` implements `Answer<Batch<Q>>`
+note: required by a bound in `Function::handler`
+ --> src/lambda/function.rs
+  |
+  |     pub fn handler<B, E, R, F, O>(self, handler: F) -> Function<B, E, R>
+  |            ------- required by a bound in this associated function
+...
+  |         O: Answer<E, R>,
+  |            ^^^^^^^^^^^^ required by this bound in `Function::handler`

@@ -15,10 +15,32 @@ use crate::iam::Statement;
 /// `lambda::Function<PublishDeps, Job, String>`, [`invoke`](Invoke::invoke)
 /// takes a `&Job` and returns a `String`. Enable the `invoke` feature on
 /// `spelter-aws` in the calling application.
+///
+/// With the `testing` feature, [`Invoke::answering`] gives one that hands
+/// each event to a function, such as the target's own handler with what
+/// it is given, so a handler can be called in a native test.
 pub struct Invoke<F> {
-    client: Client,
-    arn: String,
+    target: Target,
     function: PhantomData<fn() -> F>,
+}
+
+/// A function's reply to one event as JSON, from a stand-in in memory.
+#[cfg(all(feature = "testing", not(spelter_function)))]
+type Answer = std::sync::Arc<
+    dyn Fn(
+            serde_json::Value,
+        ) -> spelter::futures::future::BoxFuture<'static, Result<serde_json::Value>>
+        + Send
+        + Sync,
+>;
+
+enum Target {
+    Live {
+        client: Client,
+        arn: String,
+    },
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Answering(Answer),
 }
 
 /// Only a function invoked with JSON can be called: its event serializes,
@@ -41,8 +63,10 @@ where
 
     async fn connect(arn: String, env: &Env) -> Result<Self> {
         Ok(Self {
-            client: Client::new(env.config()),
-            arn,
+            target: Target::Live {
+                client: Client::new(env.config()),
+                arn,
+            },
             function: PhantomData,
         })
     }
@@ -53,8 +77,42 @@ impl<F> Invoke<F> {
     /// A caller of `arn` through this client, for tests of what it is told.
     pub(crate) fn through(client: Client, arn: &str) -> Self {
         Self {
-            client,
-            arn: arn.to_owned(),
+            target: Target::Live {
+                client,
+                arn: arn.to_owned(),
+            },
+            function: PhantomData,
+        }
+    }
+}
+
+#[cfg(all(feature = "testing", not(spelter_function)))]
+impl<F, B, E, R> Invoke<F>
+where
+    F: Declare<Resource = Function<B, E, R>>,
+    E: Trigger<R> + Serialize + DeserializeOwned,
+    R: Serialize + DeserializeOwned,
+{
+    /// A caller that answers each event with `answer`, for a native test:
+    /// `Invoke::answering(move |job| publish(&deps, job))` calls the target
+    /// function's own handler. The event and the reply go through JSON as
+    /// they would through Lambda, and an error reaches the caller as an
+    /// [`InvokeError::Handler`], with the type and message Lambda would
+    /// report.
+    pub fn answering<A, Fut>(answer: A) -> Self
+    where
+        A: Fn(E) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<R>> + Send + 'static,
+    {
+        let answer = std::sync::Arc::new(answer);
+        Invoke {
+            target: Target::Answering(std::sync::Arc::new(move |event| {
+                let answer = answer.clone();
+                Box::pin(async move {
+                    let event: E = serde_json::from_value(event)?;
+                    Ok(serde_json::to_value(answer(event).await?)?)
+                })
+            })),
             function: PhantomData,
         }
     }
@@ -86,7 +144,7 @@ struct Failure {
 /// Match on it to decide what to do: only a throttled call is worth
 /// repeating as it was.
 ///
-/// It converts into a `spelter::Error` or a `lambda::Error` with `?`.
+/// It converts into a `spelter::Error` with `?`.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InvokeError {
@@ -197,19 +255,36 @@ where
     /// Invoke the function with `event` and wait for its reply. A failure
     /// says why, as an [`InvokeError`].
     pub async fn invoke(&self, event: &E) -> Result<R, InvokeError> {
+        let (client, arn) = match &self.target {
+            Target::Live { client, arn } => (client, arn),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Target::Answering(answer) => {
+                let event =
+                    serde_json::to_value(event).map_err(|e| InvokeError::Other(e.into()))?;
+                return match answer(event).await {
+                    Ok(reply) => serde_json::from_value(reply)
+                        .context("reading the Lambda response")
+                        .map_err(InvokeError::Other),
+                    Err(error) => {
+                        let body = serde_json::to_vec(&super::diagnose(error))
+                            .map_err(|e| InvokeError::Other(e.into()))?;
+                        Err(failed(super::declared_name::<F>(), "Unhandled", &body))
+                    }
+                };
+            }
+        };
         let payload =
             Blob::new(serde_json::to_vec(event).map_err(|e| InvokeError::Other(e.into()))?);
-        let response = self
-            .client
+        let response = client
             .invoke()
-            .function_name(&self.arn)
+            .function_name(arn)
             .payload(payload)
             .send()
             .await
             .map_err(|error| refused(&error))?;
         let body = response.payload().map(Blob::as_ref).unwrap_or_default();
         if let Some(kind) = response.function_error() {
-            return Err(failed(&self.arn, kind, body));
+            return Err(failed(arn, kind, body));
         }
         if response.payload().is_none() {
             return Err(InvokeError::Other(Error::msg(
@@ -256,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_handler_error_reaches_the_caller_with_its_type_and_message() {
-        let body = serde_json::to_vec(&crate::lambda::diagnose(crate::lambda::Error::from(
+        let body = serde_json::to_vec(&crate::lambda::diagnose(spelter::Error::msg(
             "the queue is full",
         )))
         .unwrap();

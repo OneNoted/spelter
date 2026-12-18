@@ -13,7 +13,7 @@ struct Api {
     photos: s3::GetObject<Photos>,
 }
 
-async fn serve(api: &Api, _request: lambda::Request) -> Result<String, lambda::Error> {
+async fn serve(api: &Api, _request: lambda::Request) -> spelter::Result<String> {
     let bytes = api
         .photos
         .request("cat.jpg")

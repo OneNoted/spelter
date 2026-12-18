@@ -32,11 +32,11 @@ pub struct ConsumeDeps {
     archive: s3::PutObject<Archive>,
 }
 
-async fn publish(deps: &PublishDeps, job: Job) -> Result<String, lambda::Error> {
-    Ok(deps.jobs.send(&job).await?)
+async fn publish(deps: &PublishDeps, job: Job) -> Result<String> {
+    deps.jobs.send(&job).await
 }
 
-async fn submit(deps: &SubmitDeps, request: Request) -> Result<Response<String>, lambda::Error> {
+async fn submit(deps: &SubmitDeps, request: Request) -> Result<Response<String>> {
     accept(&deps.publish, request).await
 }
 
@@ -59,10 +59,7 @@ impl Outbox for sqs::Send<Jobs> {
 }
 
 /// Turn a `POST` into a job and hand it to `outbox`.
-pub async fn accept(
-    outbox: &impl Outbox,
-    request: Request,
-) -> Result<Response<String>, lambda::Error> {
+pub async fn accept(outbox: &impl Outbox, request: Request) -> Result<Response<String>> {
     if request.method() != "POST" {
         return Ok(Response::builder().status(405).body("use POST".into())?);
     }
@@ -73,13 +70,13 @@ pub async fn accept(
     Ok(Response::builder().status(202).body(id)?)
 }
 
-async fn consume(deps: &ConsumeDeps, batch: sqs::Batch<Jobs>) -> sqs::BatchResponse {
+async fn consume(deps: &ConsumeDeps, batch: sqs::Batch<Jobs>) -> Result<()> {
     batch
         .process(|message| async move {
-            let attempt = message.receive_count();
+            let attempt = message.attempts;
             if message.body.body == "retry-once" && attempt == 1 {
                 println!("retry {}", message.id);
-                return Err(spelter::Error::msg("asked to be retried once"));
+                bail!("asked to be retried once");
             }
             deps.archive.put(&message.id, message.body.body).await?;
             println!("processed {} attempt {attempt}", message.id);
@@ -101,4 +98,82 @@ pub async fn stack(cx: Scope) -> Result<spelter::Outputs> {
         consume: consumer.name,
         role: consumer.role_name,
     })
+}
+
+/// The handlers, called natively with what each is given in memory: no
+/// Lambda, no queue, no account.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn post(body: &str) -> Request {
+        lambda::lambda_http::http::Request::builder()
+            .method("POST")
+            .uri("/")
+            .body(lambda::Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_submitted_job_is_published_through_the_publisher() {
+        let publisher = Arc::new(PublishDeps {
+            jobs: sqs::Send::memory(),
+        });
+        let deps = SubmitDeps {
+            publish: lambda::Invoke::answering({
+                let publisher = publisher.clone();
+                move |job| {
+                    let publisher = publisher.clone();
+                    async move { publish(&publisher, job).await }
+                }
+            }),
+        };
+        let accepted = submit(&deps, post("first")).await.unwrap();
+        assert_eq!(accepted.status(), 202);
+        assert_eq!(accepted.body(), "0");
+        let sent: Vec<String> = publisher
+            .jobs
+            .sent()
+            .into_iter()
+            .map(|job| job.body)
+            .collect();
+        assert_eq!(sent, ["first"]);
+        let refused = submit(&deps, lambda::lambda_http::http::Request::default()).await;
+        assert_eq!(refused.unwrap().status(), 405);
+    }
+
+    #[tokio::test]
+    async fn a_publisher_error_reaches_the_caller_as_lambda_reports_it() {
+        let deps = SubmitDeps {
+            publish: lambda::Invoke::answering(|_: Job| async { bail!("the queue is full") }),
+        };
+        let error = submit(&deps, post("first")).await.unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "the handler failed (HandlerError): Publish failed (Unhandled): the queue is full"
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_asking_to_be_retried_is_retried_alone() {
+        let archive = s3::Memory::new();
+        let deps = ConsumeDeps {
+            archive: s3::PutObject::memory(&archive),
+        };
+        let batch = sqs::Batch::new([
+            Job {
+                body: "first".into(),
+            },
+            Job {
+                body: "retry-once".into(),
+            },
+        ]);
+        consume(&deps, batch.clone()).await.unwrap();
+        assert_eq!(batch.retried(), ["1"]);
+        assert_eq!(archive.get("0").as_deref(), Some(&b"first"[..]));
+        assert_eq!(archive.get("1"), None);
+    }
 }

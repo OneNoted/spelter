@@ -83,13 +83,13 @@ pub type Respond<B, E, O> = Arc<
 ///     }
 /// }
 ///
-/// impl Answer<Tick> for Result<(), lambda::Error> {
+/// impl Answer<Tick> for spelter::Result<()> {
 ///     async fn answer(self) -> Result<(), Diagnostic> {
 ///         self.map_err(lambda::diagnose)
 ///     }
 /// }
 ///
-/// async fn tick(_: &(), tick: Tick) -> Result<(), lambda::Error> {
+/// async fn tick(_deps: &(), tick: Tick) -> spelter::Result<()> {
 ///     println!("ticked at {}", tick.time);
 ///     Ok(())
 /// }
@@ -166,19 +166,19 @@ pub trait Trigger<R = NoReply>: Sized + Send + 'static {
     ) -> LocalBoxFuture<'static, Result<()>>;
 }
 
-/// What a handler of the event `E` may return.
+/// What a handler of the event `E` returns: [`spelter::Result`], as on
+/// every host. An error reaches a caller as [`diagnose`] names it.
 ///
-/// - HTTP: `Result<T, lambda::Error>`, where `T` is a response, a string,
-///   or anything else `lambda_http` turns into one.
-/// - A batch from a queue: [`sqs::BatchResponse`](crate::sqs::BatchResponse),
-///   or a `Result` of one to fail the whole batch.
-/// - JSON: `Result<R, lambda::Error>`, where `R` is the function's reply.
+/// - HTTP: `spelter::Result<T>`, where `T` is a response, a string, or
+///   anything else `lambda_http` turns into one.
+/// - A batch from a queue: `spelter::Result<()>`. See
+///   [`sqs::Batch`](crate::sqs::Batch) for which messages are retried.
+/// - JSON: `spelter::Result<R>`, where `R` is the function's reply.
 #[diagnostic::on_unimplemented(
     message = "a handler of `{E}` cannot return `{Self}`",
     label = "not an answer to this event",
-    note = "an HTTP handler returns `Result<T, lambda::Error>` where `T` is a response or a string",
-    note = "a queue consumer returns `sqs::BatchResponse`",
-    note = "a function invoked with JSON returns `Result<R, lambda::Error>`, and `R` is the third parameter of `lambda::Function`"
+    note = "a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<T>` where `T` is a response or a string, and a queue consumer `spelter::Result<()>`",
+    note = "a function invoked with JSON returns `spelter::Result<R>`, and `R` is the third parameter of `lambda::Function`"
 )]
 pub trait Answer<E: Trigger<R>, R = NoReply>: Send + Sized {
     /// What Lambda sends back. Turn an error into what a caller is told
@@ -196,7 +196,7 @@ tokio::task_local! {
 ///
 /// ```no_run
 /// # use spelter_aws::lambda;
-/// async fn handle(_: &(), job: String) -> Result<String, lambda::Error> {
+/// async fn handle(_deps: &(), job: String) -> spelter::Result<String> {
 ///     let context = lambda::context().expect("inside a handler");
 ///     Ok(format!("{job} in {}", context.request_id))
 /// }
@@ -248,10 +248,9 @@ impl Trigger for Request {
     }
 }
 
-impl<T, Err> Answer<Request> for std::result::Result<T, Err>
+impl<T> Answer<Request> for spelter::Result<T>
 where
     T: lambda_http::IntoResponse + Send,
-    Err: Into<Diagnostic> + Send,
 {
     async fn answer(self) -> std::result::Result<Response<Body>, Diagnostic> {
         match self {
@@ -277,11 +276,10 @@ where
     }
 }
 
-impl<E, R, Err> Answer<E, R> for std::result::Result<R, Err>
+impl<E, R> Answer<E, R> for spelter::Result<R>
 where
     E: Trigger<R, Out = R>,
     R: Serialize + Send,
-    Err: Into<Diagnostic> + Send,
 {
     async fn answer(self) -> std::result::Result<R, Diagnostic> {
         self.map_err(diagnose)
@@ -292,21 +290,14 @@ where
 /// not choose one.
 pub const HANDLER_ERROR: &str = "HandlerError";
 
-/// What Lambda tells a caller about a handler's error.
-///
-/// Lambda's runtime names an error after the Rust type it was converted
-/// from, which for a handler's [`lambda::Error`](crate::lambda::Error) is
-/// `&alloc::boxed::Box<dyn core::error::Error + Send + Sync>`: nothing a
-/// caller can use. Such an error is named [`HANDLER_ERROR`] instead, and
-/// keeps its message. A handler that returns a [`Diagnostic`] it built
-/// chooses the type itself.
-pub fn diagnose(error: impl Into<Diagnostic>) -> Diagnostic {
-    let mut diagnostic = error.into();
-    // The runtime's own conversions name the borrowed value's type.
-    if diagnostic.error_type.starts_with('&') {
-        diagnostic.error_type = HANDLER_ERROR.to_string();
+/// What Lambda tells a caller about a handler's error: its type is
+/// [`HANDLER_ERROR`], and its message is the error's, with its context.
+/// [`lambda::InvokeError`](crate::lambda) reads both back.
+pub fn diagnose(error: spelter::Error) -> Diagnostic {
+    Diagnostic {
+        error_type: HANDLER_ERROR.to_string(),
+        error_message: error.to_string(),
     }
-    diagnostic
 }
 
 /// Serve events that arrive as JSON of the type `A`, which `decode` turns
@@ -348,18 +339,13 @@ mod tests {
 
     #[test]
     fn a_handler_error_is_named_for_callers() {
-        let error: crate::lambda::Error = "the queue is full".into();
+        let error = spelter::Error::msg("the queue is full").context("publishing");
         assert_eq!(
             diagnose(error),
             Diagnostic {
                 error_type: HANDLER_ERROR.into(),
-                error_message: "the queue is full".into(),
+                error_message: "publishing: the queue is full".into(),
             }
         );
-        let chosen = Diagnostic {
-            error_type: "QueueFull".into(),
-            error_message: "try later".into(),
-        };
-        assert_eq!(diagnose(chosen.clone()), chosen);
     }
 }

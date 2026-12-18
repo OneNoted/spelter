@@ -20,6 +20,7 @@ help: the trait `Bindings<Function>` is not implemented for `Settings`
              ListObjects<B>
              PutObject<B>
              SecretValue<S>
+             Var<V>
              spelter_aws::sqs::Send<Q>
    = note: required for `Function<Settings, spelter_aws::lambda::lambda_http::http::Request<spelter_aws::lambda::Body>>` to implement `spelter::Resource`
 note: required by a bound in `spelter::Handle`

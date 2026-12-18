@@ -12,7 +12,7 @@ struct Api {
     photos: s3::GetObject<Photos>,
 }
 
-async fn serve(api: &Api, _request: lambda::Request) -> Result<String, lambda::Error> {
+async fn serve(api: &Api, _request: lambda::Request) -> spelter::Result<String> {
     api.photos.put("cat.jpg", "not allowed").await?;
     Ok("saved".to_string())
 }

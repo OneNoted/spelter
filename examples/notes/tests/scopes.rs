@@ -25,7 +25,7 @@ async fn a_version_reader_needs_only_the_version_action_on_its_bucket() {
     struct ArchiveDeps {
         history: s3::GetObjectVersion<notes::Notes>,
     }
-    async fn lookup(deps: &ArchiveDeps, version: String) -> Result<Vec<u8>, lambda::Error> {
+    async fn lookup(deps: &ArchiveDeps, version: String) -> spelter::Result<Vec<u8>> {
         Ok(deps.history.get("entry", &version).await?)
     }
 

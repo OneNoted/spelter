@@ -434,14 +434,12 @@ impl spelter::Bindings<lambda::Function> for PollJobs {
     }
 }
 
-async fn poll(_: &PollJobs, _: String) -> Result<String, lambda::Error> {
+async fn poll(_: &PollJobs, _: String) -> spelter::Result<String> {
     Ok(String::new())
 }
 
-async fn drain(_: &(), batch: sqs::Batch<jobs::Jobs>) -> sqs::BatchResponse {
-    batch
-        .process(|_| async { Ok::<_, lambda::Error>(()) })
-        .await
+async fn drain(_: &(), batch: sqs::Batch<jobs::Jobs>) -> spelter::Result<()> {
+    batch.process(|_| async { Ok(()) }).await
 }
 
 #[tokio::test]
@@ -572,10 +570,8 @@ spelter::declare! {
     Brief: sqs::Queue<jobs::Job> = sqs::Queue::new("Brief").visibility_timeout(30u32);
 }
 
-async fn brief(_: &(), batch: sqs::Batch<Brief>) -> sqs::BatchResponse {
-    batch
-        .process(|_| async { Ok::<_, lambda::Error>(()) })
-        .await
+async fn brief(_: &(), batch: sqs::Batch<Brief>) -> spelter::Result<()> {
+    batch.process(|_| async { Ok(()) }).await
 }
 
 #[tokio::test]

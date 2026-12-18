@@ -1,9 +1,8 @@
 //! The function resource, its provider and its runtime entry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::marker::PhantomData;
-use std::ops::Deref;
 use std::sync::Arc;
 
 use aws_config::{BehaviorVersion, SdkConfig};
@@ -12,7 +11,9 @@ use lambda_runtime::Diagnostic;
 use serde::{Deserialize, Serialize};
 use spelter::futures::future::{BoxFuture, LocalBoxFuture};
 use spelter::prelude::*;
-use spelter::{Data, Declaration, Error, Given, Grant, Host, Run, SecretSource};
+use spelter::{
+    Data, Declaration, Error, Given, Grant, Host, Run, SecretSource, SecretValue, Var, Variable,
+};
 
 use super::build::{Build, CodeArtifact};
 use super::trigger::{Answer, Respond, Trigger};
@@ -70,14 +71,16 @@ pub(crate) const SECRETS_ENV: &str = "SPELTER_SECRETS";
 /// A cold start must fetch the version deployed with this function.
 pub(crate) const SECRETS_VERSION_ENV: &str = "SPELTER_SECRETS_VERSION";
 
-/// What Lambda hands a running function.
+/// What Lambda hands a running function: its role's credentials and its
+/// environment.
 pub struct Env {
     config: SdkConfig,
+    variables: HashMap<String, String>,
 }
 
 impl Env {
-    pub(crate) fn new(config: SdkConfig) -> Self {
-        Self { config }
+    pub(crate) fn new(config: SdkConfig, variables: HashMap<String, String>) -> Self {
+        Self { config, variables }
     }
 
     /// The SDK configuration of the running function: its role's
@@ -85,6 +88,28 @@ impl Env {
     pub fn config(&self) -> &SdkConfig {
         &self.config
     }
+
+    /// An environment variable the function was started with.
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.variables.get(name).map(String::as_str)
+    }
+}
+
+/// What a capability asks a Lambda function to be given: a statement in
+/// its role, or an environment variable it starts with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Allow {
+    /// An environment variable: what a [`spelter::Var`] field reads. It is
+    /// public, and lets the function do nothing.
+    Variable {
+        /// Its name.
+        variable: String,
+        /// Its text.
+        value: String,
+    },
+    /// A statement in the function's role.
+    Statement(Statement),
 }
 
 /// What the deploy wired for the running function, by field: the plain
@@ -223,12 +248,12 @@ const HANDLER_FIELD: &str = "@handler";
 ///     notes: s3::GetObject<Notes>,
 /// }
 ///
-/// async fn read(deps: &ReadDeps, name: String) -> Result<Option<String>, lambda::Error> {
+/// async fn read(deps: &ReadDeps, name: String) -> spelter::Result<Option<String>> {
 ///     Ok(deps.notes.get_string(&name).await?)
 /// }
 ///
 /// // Two functions can be given the same things.
-/// async fn serve(deps: &ReadDeps, request: lambda::Request) -> Result<String, lambda::Error> {
+/// async fn serve(deps: &ReadDeps, request: lambda::Request) -> spelter::Result<String> {
 ///     let name = request.uri().path().trim_start_matches('/');
 ///     Ok(deps.notes.get_string(name).await?.unwrap_or_default())
 /// }
@@ -316,9 +341,10 @@ where
     respond
 }
 
-/// A capability asks a Lambda function's role to allow an IAM statement.
+/// A capability asks a Lambda function's role to allow an IAM statement,
+/// or the function to start with an environment variable.
 impl Host for Function {
-    type Allow = Statement;
+    type Allow = Allow;
     type Env = Env;
 }
 
@@ -404,10 +430,15 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
         self.with_code()
     }
 
-    /// Set environment variables. Use a binding for anything a resource
-    /// provides, and a [`SecretValue`] for anything sensitive: a secret
-    /// cannot be an environment variable.
-    pub fn env<K: Into<String>, V: Variable>(
+    /// Start the function with these environment variables, for a library
+    /// that reads its own, such as `RUST_LOG`.
+    ///
+    /// A value the program's own code reads is declared with
+    /// [`spelter::vars!`] and read through a [`spelter::Var`] field instead:
+    /// it then reaches the handler through its struct, on every host, and
+    /// the compiler says when nothing reads it. A secret cannot be an
+    /// environment variable; give the code a [`spelter::SecretValue`].
+    pub fn env<K: Into<String>, V: EnvValue>(
         mut self,
         variables: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
@@ -435,16 +466,16 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
     message = "`{Self}` cannot be an environment variable",
     label = "not text that an environment variable can hold",
     note = "anyone who can read the function's configuration can read its environment, so a secret, or text built from one, cannot be in it",
-    note = "give a secret to the code with a `lambda::SecretValue<S>` field in its bindings"
+    note = "give a secret to the code with a `spelter::SecretValue<S>` field in its bindings"
 )]
-pub trait Variable {
+pub trait EnvValue {
     #[doc(hidden)]
     fn into_input(self) -> Input<String>;
 }
 
 macro_rules! variables {
     ($($text:ty),*) => {$(
-        impl Variable for $text {
+        impl EnvValue for $text {
             fn into_input(self) -> Input<String> {
                 self.into()
             }
@@ -532,7 +563,10 @@ where
         let serve = self.serve?;
         Some(Box::new(move || {
             Box::pin(async move {
-                let env = Env::new(aws_config::load_defaults(BehaviorVersion::latest()).await);
+                let env = Env::new(
+                    aws_config::load_defaults(BehaviorVersion::latest()).await,
+                    std::env::vars().collect(),
+                );
                 let wiring =
                     handler_wiring(wiring(&env.config, |name| std::env::var(name).ok()).await?);
                 let given: B = spelter::connect::<Function, B>(wiring, &env).await?;
@@ -552,55 +586,49 @@ pub(crate) fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<Str
     wiring
 }
 
+/// Names a Lambda function's environment keeps for itself: AWS's own,
+/// Lambda's, and Spelter's. See
+/// <https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime>.
+const RESERVED: [&str; 4] = ["AWS_", "LAMBDA_", "_", "SPELTER_"];
+
+/// A variable is an environment variable named after its declaration,
+/// which the plan shows with its text.
+impl<V: Variable> Bindings<Function> for Var<V> {
+    /// The name of the environment variable.
+    type Wiring = String;
+
+    fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
+        let name = Var::<V>::name();
+        if let Some(prefix) = RESERVED.iter().find(|prefix| name.starts_with(*prefix)) {
+            return Err(Error::invalid(format!(
+                "the variable {} is the environment variable {name}, and names that start with {prefix} are Lambda's or Spelter's; rename the variable",
+                V::NAME
+            )));
+        }
+        let allow = Input::fields([
+            ("variable", Input::from(name.clone()).erase()),
+            ("value", Input::from(Var::<V>::text(cx.info())).erase()),
+        ]);
+        Ok(Grant::new("AWS.Lambda.Variable", name).allow(allow))
+    }
+
+    async fn connect(name: String, env: &Env) -> Result<Self> {
+        let text = env.var(&name).ok_or_else(|| {
+            Error::invalid(format!(
+                "the environment variable {name} is not set; was this function deployed by the program that is running?"
+            ))
+        })?;
+        Var::parse(text)
+    }
+}
+
 /// A secret the function reads at start.
-///
-/// `S` names the secret, declared with [`spelter::secret!`]. Its value is
-/// read from the deployer's environment when the stack is deployed, and
-/// the deploy fails before changing anything if it is missing.
 ///
 /// The value never goes into the function's environment variables, which
 /// anyone who can read the function's configuration can see, and never
 /// into spelter's state. It is stored in an encrypted Parameter Store
 /// parameter. The role grants read access to that parameter. At each cold
 /// start the function reads the version pinned in its configuration.
-///
-/// ```
-/// use spelter::Bindings;
-/// use spelter_aws::lambda;
-///
-/// spelter::secret! {
-///     /// The Stripe API key.
-///     pub StripeKey = "STRIPE_API_KEY";
-/// }
-///
-/// #[derive(Bindings)]
-/// struct ApiDeps {
-///     stripe: lambda::SecretValue<StripeKey>,
-/// }
-///
-/// fn key(deps: &ApiDeps) -> &str {
-///     deps.stripe.expose()
-/// }
-/// ```
-pub struct SecretValue<S> {
-    value: Secret<String>,
-    source: PhantomData<fn() -> S>,
-}
-
-impl<S> Deref for SecretValue<S> {
-    type Target = Secret<String>;
-
-    fn deref(&self) -> &Secret<String> {
-        &self.value
-    }
-}
-
-impl<S> std::fmt::Debug for SecretValue<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SecretValue(<redacted>)")
-    }
-}
-
 impl<S: SecretSource> Bindings<Function> for SecretValue<S> {
     /// What is wired is the secret itself. The function's provider keeps
     /// wiring that is secret out of the function's configuration.
@@ -614,9 +642,6 @@ impl<S: SecretSource> Bindings<Function> for SecretValue<S> {
     }
 
     async fn connect(value: Secret<String>, _: &Env) -> Result<Self> {
-        Ok(SecretValue {
-            value,
-            source: PhantomData,
-        })
+        Ok(SecretValue::from_secret(value))
     }
 }

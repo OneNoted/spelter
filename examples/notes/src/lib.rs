@@ -1,7 +1,9 @@
-//! A tiny notes service: one bucket, one function, one secret.
+//! A tiny notes service: one bucket, one function, one secret, one
+//! variable.
 //!
 //! `GET /name` returns a note. `PUT /name` stores the request body as a
-//! note, if the request carries the write token.
+//! note, if the request carries the write token and the note is at most
+//! [`MaxNoteBytes`] long.
 //!
 //! Nothing here names a role, a policy or an environment variable.
 //! [`ApiDeps`] lists the handler's dependencies. The provider also sets up
@@ -24,13 +26,19 @@ spelter::secret! {
     pub WriteToken = "NOTES_WRITE_TOKEN";
 }
 
+vars! {
+    /// The longest note the API keeps, in bytes.
+    pub MaxNoteBytes: usize = 4096;
+}
+
 /// What the API's handler is given: it reads and writes current notes,
 /// and has no history binding.
 #[derive(Bindings)]
 pub struct ApiDeps {
     read: s3::GetObject<Notes>,
     write: s3::PutObject<Notes>,
-    token: lambda::SecretValue<WriteToken>,
+    max_note_bytes: Var<MaxNoteBytes>,
+    token: SecretValue<WriteToken>,
 }
 
 spelter::declare! {
@@ -44,7 +52,7 @@ pub fn api() -> lambda::Function<ApiDeps, Request> {
     lambda::Function::new("Api").handler(serve).url(true)
 }
 
-fn respond(status: u16, body: impl Into<Body>) -> Result<Response<Body>, lambda::Error> {
+fn respond(status: u16, body: impl Into<Body>) -> Result<Response<Body>> {
     let body = body.into();
     let content_type = match &body {
         Body::Binary(bytes) if std::str::from_utf8(bytes).is_err() => "application/octet-stream",
@@ -73,7 +81,7 @@ fn may_write(deps: &ApiDeps, request: &Request) -> bool {
 }
 
 /// Runs once per request, inside Lambda.
-async fn serve(deps: &ApiDeps, request: Request) -> Result<Response<Body>, lambda::Error> {
+async fn serve(deps: &ApiDeps, request: Request) -> Result<Response<Body>> {
     let name = request.uri().path().trim_start_matches('/').to_string();
     if name.is_empty() {
         return respond(400, "name a note in the path, for example /shopping-list\n");
@@ -84,6 +92,10 @@ async fn serve(deps: &ApiDeps, request: Request) -> Result<Response<Body>, lambd
             None => respond(404, format!("there is no note called {name}\n")),
         },
         "PUT" if !may_write(deps, &request) => respond(401, "writing needs the write token\n"),
+        "PUT" if request.body().len() > *deps.max_note_bytes => respond(
+            413,
+            format!("a note is at most {} bytes\n", *deps.max_note_bytes),
+        ),
         "PUT" => {
             deps.write.put(&name, request.body().to_vec()).await?;
             respond(200, format!("saved {name}\n"))
@@ -97,4 +109,71 @@ pub async fn stack(cx: Scope) -> Result<spelter::Outputs> {
     let api = cx.add(Api);
     let bucket = cx.add(Notes);
     Ok(outputs! { url: api.url, bucket: bucket.name })
+}
+
+/// The handler, called natively with what it is given in memory: no
+/// Lambda, no bucket, no account.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deps(notes: &s3::Memory) -> ApiDeps {
+        ApiDeps {
+            read: s3::GetObject::memory(notes),
+            write: s3::PutObject::memory(notes),
+            max_note_bytes: Var::new(8),
+            token: SecretValue::new("test-token"),
+        }
+    }
+
+    fn request(method: &str, path: &str, token: Option<&str>, body: &str) -> Request {
+        let mut request = lambda::lambda_http::http::Request::builder()
+            .method(method)
+            .uri(path);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.body(Body::from(body)).unwrap()
+    }
+
+    async fn answer(deps: &ApiDeps, request: Request) -> (u16, String) {
+        let response = serve(deps, request).await.unwrap();
+        let body = match response.body() {
+            Body::Text(text) => text.clone(),
+            Body::Binary(bytes) => String::from_utf8(bytes.clone()).unwrap(),
+            Body::Empty => String::new(),
+            other => panic!("unexpected body {other:?}"),
+        };
+        (response.status().as_u16(), body)
+    }
+
+    #[tokio::test]
+    async fn a_note_written_with_the_token_is_read_back() {
+        let notes = s3::Memory::new();
+        let deps = deps(&notes);
+        let saved = answer(
+            &deps,
+            request("PUT", "/shopping", Some("test-token"), "milk"),
+        )
+        .await;
+        assert_eq!(saved, (200, "saved shopping\n".into()));
+        assert_eq!(notes.get("shopping").as_deref(), Some(&b"milk"[..]));
+        let read = answer(&deps, request("GET", "/shopping", None, "")).await;
+        assert_eq!(read, (200, "milk".into()));
+        let missing = answer(&deps, request("GET", "/other", None, "")).await;
+        assert_eq!(missing.0, 404);
+    }
+
+    #[tokio::test]
+    async fn writing_needs_the_token_and_a_short_enough_note() {
+        let notes = s3::Memory::new();
+        let deps = deps(&notes);
+        let guessed = answer(&deps, request("PUT", "/shopping", Some("guess"), "milk")).await;
+        assert_eq!(guessed.0, 401);
+        let unsigned = answer(&deps, request("PUT", "/shopping", None, "milk")).await;
+        assert_eq!(unsigned.0, 401);
+        let long = request("PUT", "/shopping", Some("test-token"), "milk and eggs");
+        assert_eq!(answer(&deps, long).await.0, 413);
+        assert_eq!(notes.get("shopping"), None, "a refused note was stored");
+    }
 }

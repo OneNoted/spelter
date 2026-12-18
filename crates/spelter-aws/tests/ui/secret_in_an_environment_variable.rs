@@ -9,7 +9,7 @@ spelter::secret! {
     pub Token = "API_TOKEN";
 }
 
-async fn serve(_: &(), _: lambda::Request) -> Result<String, lambda::Error> {
+async fn serve(_: &(), _: lambda::Request) -> spelter::Result<String> {
     Ok(String::new())
 }
 

@@ -28,7 +28,7 @@ use spelter::{
 };
 
 use super::function::{
-    Architecture, Function, FunctionAttrs, FunctionProps, SECRETS_ENV, SECRETS_VERSION_ENV,
+    Allow, Architecture, Function, FunctionAttrs, FunctionProps, SECRETS_ENV, SECRETS_VERSION_ENV,
     WIRING_ENV,
 };
 use super::trigger::Trigger;
@@ -86,6 +86,31 @@ fn basic_execution_role(partition: &str) -> String {
 /// create one: the group is a resource of its own, which a plan shows and
 /// drift finds missing, not something Lambda makes again unseen. See
 /// <https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs.html>.
+/// What a function's bindings ask for, split: the statements its role
+/// needs, and the environment variables it starts with, by name. Two
+/// fields may name one variable only with one value.
+fn split_allowed(allowed: Vec<Allow>) -> Result<(Vec<Statement>, BTreeMap<String, String>)> {
+    let mut statements = Vec::new();
+    let mut variables = BTreeMap::new();
+    for allow in allowed {
+        match allow {
+            Allow::Statement(statement) => statements.push(statement),
+            Allow::Variable { variable, value } => {
+                if variables
+                    .get(&variable)
+                    .is_some_and(|known: &String| *known != value)
+                {
+                    return Err(Error::invalid(format!(
+                        "two fields set the environment variable {variable} to different values; rename one of the declarations"
+                    )));
+                }
+                variables.insert(variable, value);
+            }
+        }
+    }
+    Ok((statements, variables))
+}
+
 fn logging_policy(partition: &str, region: &str, account: &str, function: &str) -> Statement {
     Statement {
         effect: crate::iam::Effect::Allow,
@@ -1023,7 +1048,8 @@ where
         // The whole of bindings, for this provider: allow what was asked,
         // and hand the code what was wired. Wiring that is secret goes
         // into one encrypted parameter; the rest into the environment.
-        let (mut statements, wired) = spelter::allowed::<Function>(request.given)?;
+        let (allowed, wired) = spelter::allowed::<Function>(request.given)?;
+        let (mut statements, variables) = split_allowed(allowed)?;
         let mut plain = BTreeMap::new();
         let mut secrets = BTreeMap::new();
         for (field, data) in wired {
@@ -1037,6 +1063,14 @@ where
             }
         }
         let mut env: HashMap<String, String> = props.env.clone().into_iter().collect();
+        for (variable, value) in variables {
+            if env.contains_key(&variable) {
+                return Err(Error::invalid(format!(
+                    "the environment variable {variable} is set by `.env` and is a declared variable; keep one"
+                )));
+            }
+            env.insert(variable, value);
+        }
         env.insert(WIRING_ENV.to_string(), serde_json::to_string(&plain)?);
         // These tell the program, started by Lambda, which function it is.
         env.insert(FUNCTION_ENV.to_string(), request.identity.id.to_string());

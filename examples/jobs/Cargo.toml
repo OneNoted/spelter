@@ -15,6 +15,7 @@ spelter.workspace = true
 spelter-aws = { workspace = true, features = ["invoke", "sqs"] }
 
 [dev-dependencies]
+spelter-aws = { workspace = true, features = ["invoke", "sqs", "testing"] }
 aws-config = "1.14.0"
 aws-sdk-iam = "1.144.0"
 aws-sdk-lambda = "1.165.0"

@@ -109,6 +109,16 @@ def statement (resolved : Bool) (j : Json) : Read Statement := do
   requireShape (!allowed.isEmpty && !targets.isEmpty) "empty IAM statement"
   return .allow allowed targets
 
+/-- What one field of a Lambda function asks for: an IAM statement, or an
+    environment variable, which is public text and lets it do nothing. -/
+def binding (resolved : Bool) (j : Json) : Read (List Statement) := do
+  if (optional j "variable").isSome then
+    fields j ["variable", "value"]
+    discard <| string j "variable"
+    discard <| string j "value"
+    return []
+  return [← statement resolved j]
+
 private def endpoint (s : Subject) (kind : String) (j : Json) : Read String := do
   if s.target.isSome then
     let arn ← j.getStr?
@@ -291,7 +301,7 @@ def decode : Decoder := fun s b => do
   if let some b := b then
     let js := (← (← Json.parse b.statement).getArr?).toList
     match s.kind with
-    | "AWS.Lambda.Function" => js.mapM (AWS.statement s.target.isSome)
+    | "AWS.Lambda.Function" => return (← js.mapM (AWS.binding s.target.isSome)).flatten
     | "Kubernetes.Object" => return (← js.mapM Kubernetes.binding).flatten
     | _ => throw s!"unsupported binding host {repr s.kind}"
   else

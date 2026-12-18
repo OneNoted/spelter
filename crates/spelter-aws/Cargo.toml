@@ -8,6 +8,8 @@ rust-version.workspace = true
 [features]
 invoke = ["dep:aws-sdk-lambda"]
 sqs = ["dep:aws-sdk-sqs"]
+# Every capability in memory, for native tests of a handler.
+testing = []
 
 [dependencies]
 aws-credential-types = "1.3.2"
@@ -48,7 +50,7 @@ aws-config = { version = "1.14.0", default-features = false, features = ["defaul
 
 [dev-dependencies]
 # rustc lists the enabled bindings in compile-fail diagnostics.
-spelter-aws = { workspace = true, features = ["invoke", "sqs"] }
+spelter-aws = { workspace = true, features = ["invoke", "sqs", "testing"] }
 trybuild = "1.0.127"
 
 [lints.rust]

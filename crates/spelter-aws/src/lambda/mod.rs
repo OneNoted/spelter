@@ -17,7 +17,7 @@
 //!     photos: s3::GetObject<Photos>,
 //! }
 //!
-//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<lambda::Response<lambda::Body>, lambda::Error> {
+//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> spelter::Result<lambda::Response<lambda::Body>> {
 //!     let key = request.uri().path().trim_start_matches('/');
 //!     Ok(match deps.photos.get(key).await? {
 //!         Some(bytes) => lambda::Response::new(bytes.into()),
@@ -69,13 +69,22 @@ mod trigger;
 
 pub use build::{Build, CodeArtifact, Tool};
 pub use function::{
-    Architecture, Env, Function, FunctionAttrs, FunctionAttrsOutputs, FunctionProps, Handler,
-    NoHandler, NoReply, SecretValue, Variable,
+    Allow, Architecture, Env, EnvValue, Function, FunctionAttrs, FunctionAttrsOutputs,
+    FunctionProps, Handler, NoHandler, NoReply,
 };
 pub use lambda_http::{self, Body, Request, RequestExt, Response};
 pub use lambda_runtime::{self, Context, Diagnostic};
 pub use trigger::{Answer, HANDLER_ERROR, Respond, Trigger, context, diagnose, serve_events};
 
-/// The error type handlers return: any boxed error. spelter errors and AWS
-/// SDK errors both convert into it with `?`.
-pub type Error = lambda_runtime::Error;
+/// The name a declaration type was given: `Publish` for
+/// `declare! { pub Publish: ... }`, or the last segment of its Rust path.
+#[cfg(all(feature = "invoke", feature = "testing", not(spelter_function)))]
+pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
+    if D::NAME.is_empty() {
+        let full = std::any::type_name::<D>();
+        let base = full.split('<').next().unwrap_or(full);
+        base.rsplit("::").next().unwrap_or(base)
+    } else {
+        D::NAME
+    }
+}

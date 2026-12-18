@@ -16,6 +16,7 @@ error[E0277]: `NoHandler` is not something a `Function` can be given
             ListObjects<B>
             PutObject<B>
             SecretValue<S>
+            Var<V>
             spelter_aws::sqs::Send<Q>
   = note: required for `Function` to implement `spelter::Resource`
 note: required by a bound in `spelter::Handle`

@@ -94,6 +94,17 @@ def objects := iam r#"[{"actions":["*"],"effect":"Allow","resources":[{"$concat"
 #guard !(objects.mayDo "App" .putObject (.objects "Other"))
 #guard !(objects.mayDo "App" .listBucket (.resource "Data"))
 
+-- A variable is public text in the function's environment: it grants
+-- nothing, and anything else beside its two fields is not understood.
+def known (s : Stack) : Bool :=
+  s.grants.all fun g => match g.statement with | .unknown .. => false | _ => true
+def variable := iam r#"[{"variable":"MAX_NOTE_BYTES","value":"4096"},{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$ref":["Data","arn"]}]}]"#
+#guard known variable
+#guard variable.grants.length == 1
+#guard variable.mayDo "App" .getObject (.resource "Data")
+#guard !(known (iam r#"[{"variable":"X","value":"1","effect":"Allow"}]"#))
+#guard !(known (iam r#"[{"variable":"X"}]"#))
+
 def global := iam r#"[{"actions":["sqs:*Message"],"effect":"Allow","resources":["*"]}]"#
 #guard global.mayDo "App" .deleteMessage (.resource "Any")
 #guard !(global.mayDo "App" .getQueueAttributes (.resource "Any"))

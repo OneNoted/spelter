@@ -8,10 +8,10 @@ use std::{
 use aws_sdk_sqs::{Client, types::MessageSystemAttributeName};
 
 use super::LocalLambda;
-use crate::{
-    lambda::Error,
-    sqs::{BatchResponse, QueueAttrs, Record, Records, SubscriptionAttrs},
-};
+use crate::sqs::{BatchResponse, QueueAttrs, Record, Records, SubscriptionAttrs};
+
+/// What delivering a batch fails with.
+type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub(super) struct Source {
     queue: QueueAttrs,

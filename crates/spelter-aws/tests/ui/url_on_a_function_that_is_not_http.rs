@@ -2,7 +2,7 @@
 
 use spelter_aws::lambda;
 
-async fn shout(_: &(), text: String) -> Result<String, lambda::Error> {
+async fn shout(_: &(), text: String) -> spelter::Result<String> {
     Ok(text.to_uppercase())
 }
 

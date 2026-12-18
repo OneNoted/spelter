@@ -21,8 +21,10 @@ struct Receipt {
 
 /// The handler is given nothing: `()` is the empty set of bindings. It is
 /// invoked with an `Order` and answers with a `Receipt`.
-async fn checkout(_: &(), order: Order) -> Result<Receipt, lambda::Error> {
-    let context = lambda::context().ok_or("a handler runs within an invocation")?;
+async fn checkout(_: &(), order: Order) -> spelter::Result<Receipt> {
+    let Some(context) = lambda::context() else {
+        spelter::bail!("a handler runs within an invocation");
+    };
     Ok(Receipt {
         total: order.quantity * order.price,
         request: context.request_id,
@@ -82,7 +84,7 @@ async fn checkout_survives_bad_input() {
     }
 }
 
-async fn echo(_: &(), text: String) -> Result<String, lambda::Error> {
+async fn echo(_: &(), text: String) -> spelter::Result<String> {
     Ok(format!("echo {text}"))
 }
 
@@ -95,7 +97,7 @@ struct Caller {
     echo: lambda::Invoke<Echo>,
 }
 
-async fn call(caller: &Caller, text: String) -> Result<String, lambda::Error> {
+async fn call(caller: &Caller, text: String) -> spelter::Result<String> {
     Ok(caller.echo.invoke(&text).await?)
 }
 
@@ -143,8 +145,8 @@ async fn a_function_the_program_only_names_answers() {
     handler.kill().await.unwrap();
 }
 
-async fn refuse(_: &(), order: String) -> Result<String, lambda::Error> {
-    Err(format!("{order} is out of stock").into())
+async fn refuse(_: &(), order: String) -> spelter::Result<String> {
+    spelter::bail!("{order} is out of stock")
 }
 
 /// A handler's error reaches its caller with a type the caller can match
@@ -212,14 +214,16 @@ impl lambda::Trigger for Tick {
     }
 }
 
-impl lambda::Answer<Tick> for Result<String, lambda::Error> {
+impl lambda::Answer<Tick> for spelter::Result<String> {
     async fn answer(self) -> Result<String, lambda::Diagnostic> {
         self.map_err(lambda::diagnose)
     }
 }
 
-async fn tock(_: &(), tick: Tick) -> Result<String, lambda::Error> {
-    let context = lambda::context().ok_or("a handler runs within an invocation")?;
+async fn tock(_: &(), tick: Tick) -> spelter::Result<String> {
+    let Some(context) = lambda::context() else {
+        spelter::bail!("a handler runs within an invocation");
+    };
     Ok(format!("{} {}", tick.time, context.request_id))
 }
 
@@ -407,7 +411,7 @@ async fn send(url: &str, method: &str, path: &str, headers: &[(&str, &str)], bod
 async fn inspect(
     _: &(),
     request: lambda::Request,
-) -> Result<lambda::Response<lambda::Body>, lambda::Error> {
+) -> spelter::Result<lambda::Response<lambda::Body>> {
     use lambda::{Body, Response};
     let response = Response::builder();
     Ok(match request.uri().path() {

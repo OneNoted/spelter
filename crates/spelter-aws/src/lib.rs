@@ -37,7 +37,7 @@
 //!     notes: s3::GetObject<Notes>,
 //! }
 //!
-//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<String, lambda::Error> {
+//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> spelter::Result<String> {
 //!     let key = request.uri().path().trim_start_matches('/');
 //!     Ok(deps.notes.get_string(key).await?.unwrap_or_else(|| "no such note".to_string()))
 //! }

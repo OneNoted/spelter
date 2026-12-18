@@ -37,7 +37,7 @@ async fn the_same_handler_can_send_directly_with_only_the_queue_grant() {
     async fn submit(
         deps: &SubmitDeps,
         request: lambda::Request,
-    ) -> Result<lambda::Response<String>, lambda::Error> {
+    ) -> spelter::Result<lambda::Response<String>> {
         jobs::accept(&deps.jobs, request).await
     }
 
@@ -118,7 +118,7 @@ async fn a_consumer_given_one_capability_keeps_it_beside_its_queue() {
     async fn forward(
         next: &sqs::Send<Forwarded>,
         batch: sqs::Batch<jobs::Jobs>,
-    ) -> sqs::BatchResponse {
+    ) -> spelter::Result<()> {
         batch
             .process(|message| async move { next.send(&message.body).await.map(drop) })
             .await
@@ -153,7 +153,7 @@ async fn a_batch_retries_only_the_messages_it_could_not_process() {
     .unwrap();
     assert_eq!(batch.len(), 4);
     let mut processed = Vec::new();
-    let reply = batch
+    batch
         .process(|message| {
             let busy = message.body.body == "busy";
             if !busy {
@@ -161,25 +161,19 @@ async fn a_batch_retries_only_the_messages_it_could_not_process() {
             }
             async move {
                 match busy {
-                    true => Err("unavailable"),
+                    true => spelter::bail!("unavailable"),
                     false => Ok(()),
                 }
             }
         })
-        .await;
+        .await
+        .unwrap();
     assert_eq!(processed, ["first", "last"]);
-    assert_eq!(
-        serde_json::to_value(reply).unwrap(),
-        json!({"batchItemFailures":[
-            {"itemIdentifier":"b"}, {"itemIdentifier":"c"}
-        ]})
-    );
+    assert_eq!(batch.retried(), ["b", "c"]);
 }
 
-async fn drain(_: &(), batch: sqs::Batch<jobs::Jobs>) -> sqs::BatchResponse {
-    batch
-        .process(|_| async { Ok::<_, lambda::Error>(()) })
-        .await
+async fn drain(_: &(), batch: sqs::Batch<jobs::Jobs>) -> spelter::Result<()> {
+    batch.process(|_| async { Ok(()) }).await
 }
 
 /// A consumer's mapping is declared as the consumer is: with the same

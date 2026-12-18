@@ -8,7 +8,7 @@ spelter::declare! {
     Echo: lambda::Function<(), String, String> = lambda::Function::new("Echo").handler(echo);
 }
 
-async fn echo(_: &(), text: String) -> Result<String, lambda::Error> {
+async fn echo(_: &(), text: String) -> spelter::Result<String> {
     Ok(text)
 }
 

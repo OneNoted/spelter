@@ -58,10 +58,7 @@ struct Api<S> {
 }
 
 /// Written once, against the contract.
-async fn serve<S: NoteStore>(
-    api: &Api<S>,
-    request: Request,
-) -> Result<Response<Body>, lambda::Error> {
+async fn serve<S: NoteStore>(api: &Api<S>, request: Request) -> spelter::Result<Response<Body>> {
     let name = request.uri().path().trim_start_matches('/').to_string();
     let (status, body) = match api.notes.find(&name).await? {
         Some(note) => (200, note),

@@ -5,39 +5,29 @@ error[E0277]: a handler of `Batch<Jobs>` cannot return `std::string::String`
    |                                              ^^^^^^^ not an answer to this event
    |
    = help: the trait `Answer<Batch<Jobs>>` is not implemented for `std::string::String`
-   = note: an HTTP handler returns `Result<T, lambda::Error>` where `T` is a response or a string
-   = note: a queue consumer returns `sqs::BatchResponse`
-   = note: a function invoked with JSON returns `Result<R, lambda::Error>`, and `R` is the third parameter of `lambda::Function`
+   = note: a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<T>` where `T` is a response or a string, and a queue consumer `spelter::Result<()>`
+   = note: a function invoked with JSON returns `spelter::Result<R>`, and `R` is the third parameter of `lambda::Function`
 help: the following other types implement trait `Answer<E, R>`
   --> src/sqs.rs
    |
-   | / impl<Q, T> Answer<Batch<Q>> for BatchResponse
+   | / impl<Q, T> Answer<Batch<Q>> for Result<()>
    | | where
    | |     Q: Declare<Resource = Queue<T>> + Default + 'static,
    | |     T: 'static,
-   | |_______________^ `BatchResponse` implements `Answer<Batch<Q>>`
-...
-   | / impl<Q, T, Err> Answer<Batch<Q>> for std::result::Result<BatchResponse, Err>
-   | | where
-   | |     Q: Declare<Resource = Queue<T>> + Default + 'static,
-   | |     T: 'static,
-   | |     Err: Into<Diagnostic> + core::marker::Send,
-   | |_______________________________________________^ `Result<BatchResponse, Err>` implements `Answer<Batch<Q>>`
+   | |_______________^ `Result<(), spelter::Error>` implements `Answer<Batch<Q>>`
    |
   ::: src/lambda/trigger.rs
    |
-   | / impl<T, Err> Answer<Request> for std::result::Result<T, Err>
+   | / impl<T> Answer<Request> for spelter::Result<T>
    | | where
    | |     T: lambda_http::IntoResponse + Send,
-   | |     Err: Into<Diagnostic> + Send,
-   | |_________________________________^ `Result<T, Err>` implements `Answer<spelter_aws::lambda::lambda_http::http::Request<spelter_aws::lambda::Body>>`
+   | |________________________________________^ `Result<T, spelter::Error>` implements `Answer<spelter_aws::lambda::lambda_http::http::Request<spelter_aws::lambda::Body>>`
 ...
-   | / impl<E, R, Err> Answer<E, R> for std::result::Result<R, Err>
+   | / impl<E, R> Answer<E, R> for spelter::Result<R>
    | | where
    | |     E: Trigger<R, Out = R>,
    | |     R: Serialize + Send,
-   | |     Err: Into<Diagnostic> + Send,
-   | |_________________________________^ `Result<R, Err>` implements `Answer<E, R>`
+   | |________________________^ `Result<R, spelter::Error>` implements `Answer<E, R>`
 note: required by a bound in `Function::handler`
   --> src/lambda/function.rs
    |
