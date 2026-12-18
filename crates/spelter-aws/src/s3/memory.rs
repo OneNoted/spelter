@@ -35,10 +35,14 @@ use spelter::{Error, Result};
 #[derive(Clone, Default)]
 pub struct Memory(Arc<Mutex<Objects>>);
 
+/// One version of a key: its ID, and its bytes, or `None` for a delete
+/// marker.
+type Version = (String, Option<Vec<u8>>);
+
 #[derive(Default)]
 struct Objects {
-    /// Each key's versions, oldest first. `None` is a delete marker.
-    keys: BTreeMap<String, Vec<(String, Option<Vec<u8>>)>>,
+    /// Each key's versions, oldest first.
+    keys: BTreeMap<String, Vec<Version>>,
     next: u64,
 }
 

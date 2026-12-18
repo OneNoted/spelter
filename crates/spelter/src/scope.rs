@@ -207,13 +207,18 @@ struct Alone {
     refusal: fn(&str, &str, &str) -> String,
 }
 
+/// A check of the prop a capability requires of the resource it settles
+/// on, given that resource's ID: a refusal, or `None`.
+#[cfg(not(spelter_function))]
+type Check = Box<dyn Fn(&str, Option<&serde_json::Value>) -> Option<String> + Send>;
+
 /// What a capability requires of the resource it settles on; see
 /// [`Scope::require`].
 #[cfg(not(spelter_function))]
 struct Requirement {
     target: String,
     prop: &'static str,
-    check: Box<dyn Fn(&str, Option<&serde_json::Value>) -> Option<String> + Send>,
+    check: Check,
 }
 
 /// The removal policy a resource gets from its scope and its type's
@@ -708,7 +713,7 @@ impl Scope {
         }
         if let Some(prop) = plain_prop_with_secret(resource) {
             locked(&self.shared.declared).errors.push(format!(
-                "{kind} {id:?}: the prop `{prop}` is built from a secret, and it holds plain text that plans show and state keeps. Give the secret to the code through a binding, such as `lambda::SecretValue`, or to a prop the resource declares as a secret"
+                "{kind} {id:?}: the prop `{prop}` is built from a secret, and it holds plain text that plans show and state keeps. Give the secret to the code through a binding, such as `spelter::SecretValue`, or to a prop the resource declares as a secret"
             ));
             return;
         }

@@ -446,7 +446,7 @@ async fn a_secret_exposed_into_a_plain_prop_is_refused_by_name() {
     let error = app.plan(&options()).await.unwrap_err().to_string();
     assert_eq!(
         error,
-        "Test.Widget \"Main\": the prop `label` is built from a secret, and it holds plain text that plans show and state keeps. Give the secret to the code through a binding, such as `lambda::SecretValue`, or to a prop the resource declares as a secret"
+        "Test.Widget \"Main\": the prop `label` is built from a secret, and it holds plain text that plans show and state keeps. Give the secret to the code through a binding, such as `spelter::SecretValue`, or to a prop the resource declares as a secret"
     );
     assert!(!error.contains("hunter2"));
 }

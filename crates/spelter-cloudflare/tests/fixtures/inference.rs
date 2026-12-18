@@ -5,7 +5,7 @@
 use spelter::prelude::*;
 use spelter_cloudflare::ai::{self, Message::System, Message::User};
 use spelter_cloudflare::vectorize::{self, Vector};
-use spelter_cloudflare::worker::{self, Request, Response, Worker};
+use spelter_cloudflare::worker::{Request, Response, Worker};
 
 spelter::declare! {
     pub Docs: vectorize::Index =
@@ -14,13 +14,13 @@ spelter::declare! {
 }
 
 #[derive(Bindings)]
-pub struct Inbox {
+pub struct InboxDeps {
     pub ai: ai::Run,
     pub docs: vectorize::Vectors<Docs>,
     pub help: ai::Search<Help>,
 }
 
-pub async fn route(deps: &Inbox, request: Request) -> worker::Result<Response> {
+pub async fn route(deps: &InboxDeps, request: Request) -> Result<Response> {
     let text = request.text().await?;
     assert_eq!(text, "test");
     let models = deps

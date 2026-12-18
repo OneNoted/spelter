@@ -119,13 +119,13 @@ theorem right_stage : stack.report.stage = "demo" := by decide
     for client, url, expected in [
         ("s3::DeleteObject<Notes>", "", ["nobody_deletes_notes"]),
         ("()", ".url(true)", ["only_the_api_is_public"]),
-        ("lambda::SecretValue<WriteToken>", "", ["the_write_token_reaches_only_the_api"]),
+        ("SecretValue<WriteToken>", "", ["the_write_token_reaches_only_the_api"]),
         ("Unknown", "", ["nobody_deletes_notes", "nobody_reads_old_versions",
                          "may do anything", "s3:RestoreObject"]),
     ]:
         other = f'cx.add(lambda::Function::new("Other").handler(other){url});'
         handler = f"""
-async fn other(_: &{client}, _: Request) -> Result<Response<Body>, lambda::Error> {{
+async fn other(_deps: &{client}, _: Request) -> Result<Response<Body>> {{
     respond(200, "ok")
 }}
 """

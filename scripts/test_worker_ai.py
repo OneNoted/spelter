@@ -117,14 +117,14 @@ spelter::declare! {
 }
 
 #[derive(Bindings)]
-pub struct Filing {
+pub struct FilingDeps {
     pub tickets: spelter_cloudflare::queues::Send<Tickets>,
 }
 
 pub async fn file(
-    deps: &Filing,
+    deps: &FilingDeps,
     batch: spelter_cloudflare::queues::Batch<Tickets>,
-) -> worker::Result<()> {
+) -> Result<()> {
     for message in batch.messages() {
         deps.tickets.send(&message?.body).await?;
     }
@@ -137,7 +137,7 @@ mod queue {
 
     #[tokio::test]
     async fn queue_consumer_runs_natively() {
-        let deps = Filing { tickets: spelter_cloudflare::queues::Send::memory() };
+        let deps = FilingDeps { tickets: spelter_cloudflare::queues::Send::memory() };
         let batch = spelter_cloudflare::queues::Batch::new([Ticket { text: "hi".into() }]);
         file(&deps, batch).await.unwrap();
         assert_eq!(deps.tickets.sent().len(), 1);
