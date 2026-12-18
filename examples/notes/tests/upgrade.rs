@@ -188,6 +188,22 @@ async fn upgrade() -> Result<()> {
         callers_can_start(&config, &function)
             .await
             .map_err(|error| error.context(when.clone()))?;
+        // Until the removals after the wait, the alias says that `$LATEST`,
+        // which callers reached before, drains.
+        let seen = kill.seen.lock().unwrap().clone();
+        if seen.iter().any(|op| op == "CreateAlias") && !seen.iter().any(|op| op == "UpdateAlias") {
+            let alias = lambda_client
+                .get_alias()
+                .function_name(&function)
+                .name("live")
+                .send()
+                .await?;
+            let description = alias.description().unwrap_or_default();
+            assert!(
+                description.contains("Version $LATEST may run until"),
+                "{when}: {description:?}"
+            );
+        }
         if !finished {
             kills += 1;
             now(config.clone()).deploy(&options).await?;

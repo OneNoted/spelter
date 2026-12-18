@@ -1791,6 +1791,122 @@ async fn move_off_managed_logging() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_log_group_changed_or_deleted_by_hand_is_drift_and_one_made_by_someone_else_is_not_taken()
+-> Result<()> {
+    with_local_bootstrap(log_group_drift()).await?
+}
+
+/// The function's log group is a resource: a retention changed by hand or
+/// the group deleted by hand is drift, which a plan shows and a deploy
+/// repairs. A group of a name nothing generated, made by someone else, is
+/// taken over only when asked.
+async fn log_group_drift() -> Result<()> {
+    use spelter_aws::logs;
+    let config = spelter_aws::emulator::config().await?;
+    let client = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let stack = unique("notes-groups");
+    let audit = format!("/audit/{stack}");
+    let options = Options::stage("test");
+    let state = MemoryState::new();
+    let app = |adopt: bool| {
+        let audit = audit.clone();
+        Stack::new(stack.as_str())
+            .state(state.clone())
+            .provide(spelter_aws::Aws::from_config(config.clone()))
+            .program(move |cx| {
+                let audit = audit.clone();
+                async move {
+                    let api = cx.add(
+                        Function::new("Api")
+                            .handler(ignore::<()>)
+                            .log_retention(7u32),
+                    );
+                    if adopt {
+                        cx.add(logs::Group::new("Audit", audit).retention(30u32));
+                    }
+                    Ok(outputs! { function: api.name })
+                }
+            })
+    };
+    let deployed = app(false).deploy(&options).await?;
+    let function: String = deployed.output("function")?;
+    let group = format!("/aws/lambda/{function}");
+    let retention = async || -> Result<Option<i32>> {
+        Ok(kill::log_group(&client, &function).await?.flatten())
+    };
+    assert_eq!(retention().await?, Some(7));
+
+    // Retention changed by hand.
+    client
+        .put_retention_policy()
+        .log_group_name(&group)
+        .retention_in_days(30)
+        .send()
+        .await?;
+    let report = app(false).drift(&options).await?;
+    assert_eq!(report.resources["ApiLogs"], spelter::Drift::Changed);
+    let plan = app(false).plan(&options).await?;
+    assert_eq!(
+        plan.change("ApiLogs").unwrap().action,
+        Action::Update,
+        "{plan}"
+    );
+    app(false).deploy(&options).await?;
+    assert_eq!(retention().await?, Some(7));
+
+    // Deleted by hand.
+    client
+        .delete_log_group()
+        .log_group_name(&group)
+        .send()
+        .await?;
+    let report = app(false).drift(&options).await?;
+    assert_eq!(report.resources["ApiLogs"], spelter::Drift::Missing);
+    let plan = app(false).plan(&options).await?;
+    assert_eq!(
+        plan.change("ApiLogs").unwrap().action,
+        Action::Create,
+        "{plan}"
+    );
+    app(false).deploy(&options).await?;
+    assert_eq!(retention().await?, Some(7));
+    assert!(app(false).plan(&options).await?.is_noop());
+
+    // A group someone else made, under a name nothing generated.
+    client
+        .create_log_group()
+        .log_group_name(&audit)
+        .send()
+        .await?;
+    let refused = app(true).deploy(&options).await.unwrap_err();
+    assert!(refused.to_string().contains("--adopt"), "{refused}");
+    app(true)
+        .deploy(&Options {
+            adopt: true,
+            ..Options::stage("test")
+        })
+        .await?;
+    let found = async |name: &str| -> Result<Option<Option<i32>>> {
+        let groups = client
+            .describe_log_groups()
+            .log_group_name_prefix(name)
+            .send()
+            .await?;
+        Ok(groups
+            .log_groups()
+            .iter()
+            .find(|g| g.log_group_name() == Some(name))
+            .map(|g| g.retention_in_days()))
+    };
+    assert_eq!(found(&audit).await?, Some(Some(30)));
+    app(true).destroy(&options).await?;
+    assert_eq!(found(&group).await?, None);
+    assert_eq!(found(&audit).await?, None);
+    Ok(())
+}
+
 /// The `arn:PARTITION:logs:REGION:ACCOUNT` prefix of the account a role is
 /// in, for the emulator's region.
 async fn deployed_role_arn_prefix(iam: &aws_sdk_iam::Client, role: &str) -> Result<String> {
