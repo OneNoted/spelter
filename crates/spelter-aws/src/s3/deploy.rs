@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use aws_sdk_s3::types::{
     BucketLocationConstraint, BucketVersioningStatus, CreateBucketConfiguration,
-    Delete as DeleteObjects, ObjectIdentifier, Tag, Tagging, VersioningConfiguration,
+    Delete as DeleteObjects, EncodingType, ObjectIdentifier, Tag, Tagging, VersioningConfiguration,
 };
 use spelter::prelude::*;
 use spelter::{
@@ -71,12 +71,29 @@ async fn versioning(aws: &Aws, name: &str) -> Result<bool> {
     Ok(result.status() == Some(&BucketVersioningStatus::Enabled))
 }
 
+/// Whether a key can be written in an XML 1.0 document, which takes no
+/// control character below a space but tab, line feed and carriage return,
+/// and neither U+FFFE nor U+FFFF, even as a character reference
+/// (<https://www.w3.org/TR/xml/#charsets>).
+fn xml_carries(key: &str) -> bool {
+    key.chars().all(|c| {
+        matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}')
+            || c >= '\u{10000}'
+    })
+}
+
 async fn empty(aws: &Aws, name: &str) -> Result<()> {
     let client = client(aws).await;
     // Deleting just the current keys would insert delete markers, leaving
     // both the markers and all historical versions in the bucket.
     loop {
-        let page = match client.list_object_versions().bucket(name).send().await {
+        let page = match client
+            .list_object_versions()
+            .bucket(name)
+            .encoding_type(EncodingType::Url)
+            .send()
+            .await
+        {
             Ok(page) => page,
             Err(error) if is_missing(&error) => return Ok(()),
             Err(error) => return Err(describe(&error).context(format!("listing bucket {name}"))),
@@ -87,17 +104,39 @@ async fn empty(aws: &Aws, name: &str) -> Result<()> {
             .delete_markers()
             .iter()
             .map(|m| (m.key(), m.version_id()));
+        let mut alone = Vec::new();
         for (key, version) in versions.chain(markers) {
-            let key = key.ok_or_else(|| Error::invalid("S3 omitted an object key"))?;
-            objects.push(
-                ObjectIdentifier::builder()
-                    .key(key)
-                    .set_version_id(version.map(str::to_owned))
-                    .build()?,
-            );
+            let key = super::listed_key(key)?;
+            if xml_carries(&key) {
+                objects.push(
+                    ObjectIdentifier::builder()
+                        .key(key)
+                        .set_version_id(version.map(str::to_owned))
+                        .build()?,
+                );
+            } else {
+                alone.push((key, version.map(str::to_owned)));
+            }
+        }
+        if objects.is_empty() && alone.is_empty() {
+            return Ok(());
+        }
+        // A key XML cannot carry cannot be named in a `DeleteObjects`
+        // request's body. `DeleteObject` names it in the URL.
+        for (key, version) in alone {
+            client
+                .delete_object()
+                .bucket(name)
+                .key(&key)
+                .set_version_id(version)
+                .send()
+                .await
+                .map_err(|error| {
+                    describe(&error).context(format!("emptying bucket {name} of {key:?}"))
+                })?;
         }
         if objects.is_empty() {
-            return Ok(());
+            continue;
         }
         let deleted = client
             .delete_objects()
@@ -353,5 +392,38 @@ impl Provider<Bucket> for Aws {
             ))),
             Err(error) => Err(describe(&error).context(format!("deleting bucket {name}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xml_carries;
+
+    #[test]
+    fn a_key_xml_cannot_carry_is_deleted_by_itself() {
+        for key in [
+            "plain",
+            "a b",
+            "a&b<c>",
+            "tab\there",
+            "line\nbreak",
+            "\r",
+            "é中\u{10000}",
+        ] {
+            assert!(xml_carries(key), "{key:?}");
+        }
+        for key in ["a\u{1}b", "\u{1f}", "\u{0}", "a\u{FFFE}", "\u{FFFF}"] {
+            assert!(!xml_carries(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_listed_key_is_decoded_as_s3_encodes_it() {
+        let decode = |key| super::super::listed_key(Some(key)).unwrap();
+        assert_eq!(decode("a%01b"), "a\u{1}b");
+        assert_eq!(decode("a+b%2Bc"), "a b+c");
+        assert_eq!(decode("%C3%A9"), "é");
+        assert!(super::super::listed_key(Some("%FF")).is_err());
+        assert!(super::super::listed_key(None).is_err());
     }
 }

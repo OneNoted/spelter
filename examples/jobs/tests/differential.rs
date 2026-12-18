@@ -183,6 +183,13 @@ fn s3_cases() -> Vec<Case> {
         both(put("a/1", "one")),
         both(put("a/2", "two")),
         both(put("b/1", "three")),
+        // Beside `a/`: a list of `a/` must leave it out.
+        both(put("ab", "beside")),
+        // Keys a listing must encode to carry in XML, and decode.
+        both(put("a\u{1}b", "control")),
+        both(put("a b", "space")),
+        both(put("a+b", "plus")),
+        both(put("a%2Bb", "percent")),
         both(put("", "x")),
         both(Put("k".repeat(1024), "longest")),
         both(Put(long.clone(), "x")),
@@ -275,6 +282,9 @@ fn s3_cases() -> Vec<Case> {
         // Lists: only keys with a current object, in byte order.
         both(List("")),
         both(List("a/")),
+        both(List("a")),
+        both(List("a\u{1}")),
+        both(List("a+")),
         both(List("zzz")),
     ]
 }
@@ -296,6 +306,15 @@ enum Store {
     Memory(s3::Memory),
 }
 
+/// A key from a listing made with `encoding-type=url`.
+fn decoded(key: Option<&str>) -> String {
+    let key = key.unwrap_or_default().replace('+', " ");
+    percent_encoding::percent_decode_str(&key)
+        .decode_utf8()
+        .unwrap()
+        .into_owned()
+}
+
 impl Store {
     /// The current version ID of `key`, a delete marker's included.
     async fn latest(&self, key: &str) -> Option<String> {
@@ -305,6 +324,7 @@ impl Store {
                     .list_object_versions()
                     .bucket(bucket)
                     .prefix(key)
+                    .encoding_type(aws_sdk_s3::types::EncodingType::Url)
                     .send()
                     .await
                     .unwrap();
@@ -318,7 +338,7 @@ impl Store {
                     .map(|m| (m.key(), m.is_latest(), m.version_id()));
                 versions
                     .chain(markers)
-                    .find(|(k, latest, _)| *k == Some(key) && *latest == Some(true))
+                    .find(|(k, latest, _)| decoded(*k) == key && *latest == Some(true))
                     .and_then(|(_, _, id)| id.map(str::to_owned))
             }
             Store::Memory(memory) => memory.versions(key).pop(),
@@ -332,17 +352,18 @@ impl Store {
                     .list_object_versions()
                     .bucket(bucket)
                     .prefix(key)
+                    .encoding_type(aws_sdk_s3::types::EncodingType::Url)
                     .send()
                     .await
                     .unwrap();
                 page.versions()
                     .iter()
-                    .filter(|v| v.key() == Some(key))
+                    .filter(|v| decoded(v.key()) == key)
                     .count()
                     + page
                         .delete_markers()
                         .iter()
-                        .filter(|m| m.key() == Some(key))
+                        .filter(|m| decoded(m.key()) == key)
                         .count()
             }
             Store::Memory(memory) => memory.versions(key).len(),
@@ -660,6 +681,49 @@ async fn buckets_and_queues_in_memory_answer_as_the_emulator_does() {
         differences.is_empty(),
         "the forms in memory answer otherwise:\n{}",
         differences.join("\n")
+    );
+}
+
+/// A bucket destroyed with `force_destroy` is emptied of every version and
+/// delete marker, also of keys a listing cannot carry in XML unencoded and
+/// a `DeleteObjects` request cannot name.
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_bucket_holding_keys_xml_cannot_carry_is_destroyed() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let app = Stack::new(unique("controlkeys").as_str())
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            cx.add(Versioned);
+            Ok(spelter::Outputs::default())
+        });
+    let options = Options::stage("test");
+    let deployment = app.deploy(&options).await.unwrap();
+    let aws = Aws::from_config(config.clone());
+    let put: s3::PutObject<Versioned> = aws.client(&deployment, "Versioned").await.unwrap();
+    let delete: s3::DeleteObject<Versioned> = aws.client(&deployment, "Versioned").await.unwrap();
+    let list: s3::ListObjects<Versioned> = aws.client(&deployment, "Versioned").await.unwrap();
+    for key in ["a\u{1}b", "\u{1f}", "a&b<c>", "plain", "a b+c"] {
+        put.put(key, "first").await.unwrap();
+        put.put(key, "second").await.unwrap();
+    }
+    delete.delete("a\u{1}b").await.unwrap();
+    assert_eq!(
+        list.keys("").await.unwrap(),
+        ["\u{1f}", "a b+c", "a&b<c>", "plain"]
+    );
+    let bucket = put.bucket().to_owned();
+    app.destroy(&options)
+        .await
+        .expect("a bucket holding a key XML cannot carry is destroyed");
+    assert!(
+        S3::new(&config)
+            .head_bucket()
+            .bucket(&bucket)
+            .send()
+            .await
+            .is_err(),
+        "the bucket is still there"
     );
 }
 

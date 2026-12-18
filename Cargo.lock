@@ -2218,6 +2218,7 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "base64 0.22.1",
+ "percent-encoding",
  "serde",
  "spelter",
  "spelter-aws",

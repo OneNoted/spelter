@@ -11,6 +11,7 @@ pub use memory::Memory;
 use aws_sdk_s3::operation::get_object::builders::GetObjectFluentBuilder;
 use aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder;
 use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::EncodingType;
 use spelter::prelude::*;
 use spelter::{Error, Grant};
 
@@ -517,6 +518,21 @@ impl<B> DeleteObject<B> {
     }
 }
 
+/// A key as a listing asked for with `encoding-type=url` gives it.
+///
+/// XML 1.0 cannot carry most control characters, so a listing that holds a
+/// key such as `a\u{1}b` cannot be parsed unless S3 encodes its keys, as
+/// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html>
+/// advises. S3 encodes them as a form does: a space is `+`, and `+` itself
+/// is `%2B`.
+pub(crate) fn listed_key(key: Option<&str>) -> Result<String> {
+    let key = key.ok_or_else(|| Error::invalid("S3 omitted an object key"))?;
+    percent_encoding::percent_decode_str(&key.replace('+', " "))
+        .decode_utf8()
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|_| Error::invalid(format!("S3 listed a key that is not UTF-8: {key}")))
+}
+
 bucket_capability! {
     /// The capability to list the keys of the bucket `B`: `s3:ListBucket`
     /// on the bucket.
@@ -538,17 +554,16 @@ impl<B> ListObjects<B> {
                 .list_objects_v2()
                 .bucket(&self.bucket)
                 .prefix(prefix)
+                .encoding_type(EncodingType::Url)
                 .set_continuation_token(continuation.take())
                 .send()
                 .await
                 .map_err(|error| {
                     describe(&error).context(format!("listing s3://{}/{prefix}", self.bucket))
                 })?;
-            keys.extend(
-                page.contents()
-                    .iter()
-                    .filter_map(|object| object.key().map(str::to_string)),
-            );
+            for object in page.contents() {
+                keys.push(listed_key(object.key())?);
+            }
             match page.next_continuation_token() {
                 Some(token) => continuation = Some(token.to_string()),
                 None => return Ok(keys),
