@@ -589,11 +589,61 @@ of that function.
 `--tail` polls every five seconds and deduplicates event IDs in a 30-second
 overlap. Late arrivals outside the overlap can be missed.
 
+## Stage keys in AWS KMS
+
+Use an existing symmetric encryption key in the client's region. Supply its
+stable key ARN to the deployer. The Lambda execution role needs no permission
+on this key.
+
+```rust
+let aws = spelter_aws::Aws::from_env();
+let stack = spelter::Stack::new("shop")
+    .key_source(aws.kms("arn:aws:kms:us-east-1:123456789012:key/KEY-ID"));
+```
+
+| Operation | Required KMS actions |
+| --- | --- |
+| First plan or deploy of a stage without an envelope | [`kms:GenerateDataKey`](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) with `AES_256` |
+| Open an existing stage, including ordinary reads and writes, or apply a saved first plan | [`kms:Decrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html) |
+| `state rotate-key` | `kms:Decrypt` and `kms:GenerateDataKey` |
+| `state rewrap` | `kms:Decrypt` on an old KMS key. [`kms:Encrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html) and `kms:Decrypt` on a new KMS key to wrap and check the same data key |
+
+The [client](../crates/spelter-aws/src/kms.rs) pins the configured ARN on
+decrypt. It sends both public names as the [encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html)
+on all three calls. Keep secrets out of those names. This IAM statement
+covers deployment and data-key rotation for one stage, assuming the key
+policy allows IAM access. Use both conditions in a key policy too, with
+the deployer's role as principal and `"*"` as the resource of that key
+policy. Remove broader grants that would independently allow access.
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+  "Resource": "arn:aws:kms:us-east-1:123456789012:key/KEY-ID",
+  "Condition": {
+    "StringEquals": {
+      "kms:EncryptionContext:stack": "shop",
+      "kms:EncryptionContext:stage": "prod"
+    }
+  }
+}
+```
+
+`scripts/check aws` runs [the KMS tests](../crates/spelter-aws/tests/kms.rs)
+against AWS Emulator on loopback. The fixture creates a disposable KMS key.
+Spelter itself never calls `CreateKey` or `DescribeKey`.
+
 ## Not yet verified on AWS
 
 The emulator and the tests here do not show these. Each needs a check
 against a live account.
 
+- **KMS policy enforcement.** In a disposable account, grant a role only
+  the two context conditions above. Create a stage, reopen and rotate it.
+  Confirm the same calls are denied when either context value changes.
+  Grant `Encrypt` and `Decrypt` on a second key, rewrap to it, then confirm
+  that reopening succeeds with access to that key alone.
 - **In-flight invocations finish on the old version after the alias
   moves.** Invoke, through the alias, a function that sleeps 20 seconds
   and returns `AWS_LAMBDA_FUNCTION_VERSION`; move the alias during the

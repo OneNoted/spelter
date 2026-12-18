@@ -65,6 +65,8 @@ mod aws;
 #[cfg(not(spelter_function))]
 pub mod emulator;
 pub mod iam;
+mod kms;
+pub use kms::Kms;
 pub mod lambda;
 pub mod logs;
 #[cfg(not(spelter_function))]
