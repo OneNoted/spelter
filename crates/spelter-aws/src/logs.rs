@@ -48,6 +48,15 @@ pub struct Group {
     pub function: Option<String>,
 }
 
+/// The tag a Lambda function's deploy puts on the log group it makes for
+/// the function, naming the function. A companion is applied after the
+/// resource it goes with, and the group's name comes from the function's,
+/// so the function's deploy makes the group before any version can run.
+/// The group resource then creates it, as its plan said, by taking it
+/// over. It goes once the SDK can order a companion before its parent.
+#[cfg(not(spelter_function))]
+pub(crate) const MADE_FOR: &str = "spelter:made-for-function";
+
 /// The retention periods CloudWatch Logs accepts, in days, from
 /// <https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutRetentionPolicy.html>.
 pub const RETENTION_DAYS: [u32; 22] = [

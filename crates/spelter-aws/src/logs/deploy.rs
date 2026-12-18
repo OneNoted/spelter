@@ -8,7 +8,7 @@ use spelter::{
     Result,
 };
 
-use super::{Group, GroupAttrs, GroupProps, RETENTION_DAYS};
+use super::{Group, GroupAttrs, GroupProps, MADE_FOR, RETENTION_DAYS};
 use crate::aws::{Aws, code, describe, is_missing};
 use crate::ownership;
 
@@ -88,23 +88,45 @@ async fn tags(logs: &aws_sdk_cloudwatchlogs::Client, arn: &str) -> Result<HashMa
     Ok(tags.tags().cloned().unwrap_or_default())
 }
 
-/// Whether this instance owns the group: it created it, or the group is
-/// named after a function whose name spelter generated, which ends in a
-/// suffix of that function's instance and so is no other's.
-async fn owns(
+/// Whose a group is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// This instance's: it made the group, or the group is named after a
+    /// function whose name spelter generated, which ends in a suffix of
+    /// that function's instance and so is no other's.
+    This,
+    /// Made by its function's deploy, which could not wait for this
+    /// instance (see [`MADE_FOR`]), and not yet applied as this
+    /// instance's. It becomes this instance's when it is.
+    Made,
+    /// Someone else's.
+    Other,
+}
+
+async fn owner(
     logs: &aws_sdk_cloudwatchlogs::Client,
     identity: Identity<'_>,
     props: &GroupProps,
     recorded: bool,
     group: &LogGroup,
-) -> Result<bool> {
-    if props.function.is_some() {
-        return Ok(true);
-    }
+) -> Result<Owner> {
     let tags = tags(logs, &arn(group)?).await?;
-    Ok(ownership::owns(identity, recorded, |key| {
-        tags.get(key).map(String::as_str)
-    }))
+    let tag = |key: &str| tags.get(key).map(String::as_str);
+    if tag(ownership::INSTANCE) == Some(identity.instance) {
+        return Ok(Owner::This);
+    }
+    if let Some(function) = &props.function {
+        return Ok(if !recorded && tag(MADE_FOR) == Some(function) {
+            Owner::Made
+        } else {
+            Owner::This
+        });
+    }
+    Ok(if ownership::owns(identity, recorded, tag) {
+        Owner::This
+    } else {
+        Owner::Other
+    })
 }
 
 impl Provider<Group> for Aws {
@@ -144,7 +166,7 @@ impl Provider<Group> for Aws {
         let Some(group) = find(&logs, &request.props.name).await? else {
             return Ok(None);
         };
-        let ours = owns(
+        let owner = owner(
             &logs,
             request.identity,
             request.props,
@@ -153,11 +175,13 @@ impl Provider<Group> for Aws {
         )
         .await?;
         let attrs = attrs(&group)?;
-        Ok(Some(if ours {
-            Found::Owned(attrs)
-        } else {
-            Found::Unowned(attrs)
-        }))
+        Ok(match owner {
+            Owner::This => Some(Found::Owned(attrs)),
+            // As the plan said, the deploy creates it: it did, a moment
+            // early, so that the function never ran without it.
+            Owner::Made => None,
+            Owner::Other => Some(Found::Unowned(attrs)),
+        })
     }
 
     /// A group's name, ARN and retention follow from its props.
@@ -186,7 +210,7 @@ impl Provider<Group> for Aws {
         let tags: HashMap<String, String> = ownership::tags(request.identity).collect();
         let group = match find(&logs, name).await? {
             Some(group) => {
-                let ours = owns(
+                let owner = owner(
                     &logs,
                     request.identity,
                     props,
@@ -194,7 +218,7 @@ impl Provider<Group> for Aws {
                     &group,
                 )
                 .await?;
-                if !request.adopting && !ours {
+                if !request.adopting && owner == Owner::Other {
                     return Err(Error::conflict(format!(
                         "log group {name} belongs to something else; deploy with --adopt to take it over"
                     )));
@@ -269,7 +293,7 @@ impl Provider<Group> for Aws {
         let Some(group) = find(&logs, name).await? else {
             return Ok(());
         };
-        if !owns(
+        if owner(
             &logs,
             request.identity,
             request.props,
@@ -277,6 +301,7 @@ impl Provider<Group> for Aws {
             &group,
         )
         .await?
+            == Owner::Other
         {
             return Err(Error::conflict(format!("no longer own log group {name}")));
         }

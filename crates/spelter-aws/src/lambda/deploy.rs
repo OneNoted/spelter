@@ -105,19 +105,26 @@ fn logging_policy(partition: &str, region: &str, account: &str, function: &str) 
 /// write to.
 ///
 /// The group is a resource of its own, [`logs::Group`](crate::logs::Group),
-/// which the function declares as a companion and which owns the group by
-/// its name. A companion is ordered after the resource it goes with, and
-/// the group's name is made from the function's, so on a first deploy, or
-/// on the first after upgrading, the group would come only after callers
-/// could reach the function. This makes it first; the companion then
-/// manages it like any group of its own. It goes once the SDK can order a
-/// companion before its parent.
+/// which the function declares as a companion. A companion is ordered
+/// after the resource it goes with, and the group's name is made from the
+/// function's, so on a first deploy, or on the first after upgrading, the
+/// group would come only after callers could reach the function. This
+/// makes it first, tagged with the function it is for, and the companion
+/// then creates it as its plan said by taking it over (see
+/// `logs::MADE_FOR`). It goes once the SDK can order a companion before
+/// its parent.
 async fn ensure_log_group(logs: &aws_sdk_cloudwatchlogs::Client, function: &str) -> Result<()> {
     let group = log_group_name(function);
     if crate::logs::find(logs, &group).await?.is_some() {
         return Ok(());
     }
-    match logs.create_log_group().log_group_name(&group).send().await {
+    match logs
+        .create_log_group()
+        .log_group_name(&group)
+        .tags(crate::logs::MADE_FOR, function)
+        .send()
+        .await
+    {
         Ok(_) => Ok(()),
         Err(error) if code(&error) == Some("ResourceAlreadyExistsException") => Ok(()),
         Err(error) => Err(describe(&error).context(format!("creating log group {group}"))),
