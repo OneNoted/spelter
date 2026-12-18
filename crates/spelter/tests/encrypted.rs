@@ -1657,6 +1657,16 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
     use spelter::serde_json::{from_value, json, to_value};
     let archive: spelter::StateArchive =
         spelter::serde_json::from_str(include_str!("fixtures/raw-337c41f.json"))?;
+    let mut empty = to_value(&archive)?;
+    empty["rows"]["First"]["current"]["instance"] = json!("");
+    let empty: spelter::StateArchive = from_value(empty)?;
+    assert!(
+        empty
+            .check("vault", "unit")
+            .unwrap_err()
+            .to_string()
+            .contains("generation instance")
+    );
     let digest = archive.digest()?;
     assert_eq!(
         digest,

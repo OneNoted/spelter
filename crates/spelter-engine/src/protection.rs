@@ -567,6 +567,77 @@ mod tests {
     use spelter_core::Tree;
 
     #[test]
+    fn rotation_checks_the_format_before_opening_a_key() {
+        use spelter_core::{MemoryState, StateStore};
+        futures::executor::block_on(async {
+            let runtime = Runtime::instant().state_key([7; 32]);
+            let mut archive = StateArchive::empty("app", "prod");
+            archive.key = runtime.generate("app", "prod").await.unwrap().record;
+            let store = MemoryState::new();
+            let writer = store.lock("app", "prod").await.unwrap();
+            let err = runtime.rotate(&*writer, archive, None).await.unwrap_err();
+            assert!(err.to_string().contains("older deployer"));
+            assert!(store.wrapped_key("app", "prod").await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_retired_property_must_authenticate_before_a_provider_rename() -> Result<()> {
+        use spelter_core::{
+            Apply, BoxFuture, Data, Delete, Document, Observe, Observed, PlanRequest, Planned,
+            Provider, Upgrade,
+        };
+        struct Rename;
+        impl Provider for Rename {
+            fn version(&self) -> u32 {
+                1
+            }
+            fn upgrade(&self, mut record: Upgrade<'_>) -> Result<()> {
+                record.rename("legacy_token", "token")
+            }
+            fn observe<'a>(&'a self, _: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
+                unreachable!()
+            }
+            fn plan<'a>(&'a self, _: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
+                unreachable!()
+            }
+            fn apply<'a>(&'a self, _: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
+                unreachable!()
+            }
+            fn delete<'a>(&'a self, _: Delete<'a>) -> BoxFuture<'a, Result<()>> {
+                unreachable!()
+            }
+        }
+        let mut providers = crate::Providers::new();
+        providers.insert("Test", None, Arc::new(Rename));
+        let doc = Document::empty("app", "prod");
+        let runtime = futures::executor::block_on(
+            Runtime::instant()
+                .state_key([3; 32])
+                .generate("app", "prod"),
+        )?;
+        let location = Location::Inputs("Site", "retired");
+        let value = json!("value");
+        let migrate = |name| -> Result<_> {
+            let seal = runtime.fingerprint(&value, location, &[json!("props"), json!(name)])?;
+            let row = serde_json::from_value(json!({
+                "id":"Site","type":"Test","status":"live","retain":false,
+                "current":{"instance":"live","version":1,"attrs":{},"inputs":{"props":{}}},
+                "retired":[{"instance":"retired","props":{"legacy_token":{"$sealed":seal.encoded()}}}]
+            }))?;
+            crate::rename::resolve(&doc, &Row::index(vec![row])?, &providers, &runtime)
+        };
+        assert!(migrate("wrong").is_err());
+        let next = migrate("legacy_token")?.unwrap();
+        let props = next.rows["Site"].retired()[0].props();
+        let Tree::Leaf(seal) = props.get("token").unwrap() else {
+            panic!()
+        };
+        assert!(runtime.matches(seal, &value, location, &[json!("props"), json!("token")])?);
+        Ok(())
+    }
+
+    #[test]
     fn only_conversion_can_transform_an_unprotected_digest() {
         let runtime = Runtime::instant().state_key([7; 32]);
         let old = Seal::legacy("v1:untrusted".into()).unwrap();

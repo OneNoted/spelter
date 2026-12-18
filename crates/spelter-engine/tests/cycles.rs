@@ -53,6 +53,61 @@ fn every_peer_is_reserved_before_apply_and_reused_after_interruption() {
 }
 
 #[test]
+fn the_first_protected_deploy_commits_both_reservations_with_the_key() {
+    use futures::FutureExt;
+    use spelter_core::{Document, MemoryState, StateArchive};
+    use spelter_engine::{Event, Reporter};
+    struct FirstCall<'a> {
+        store: &'a MemoryState,
+        snapshot: std::sync::OnceLock<StateArchive>,
+    }
+    impl Reporter for FirstCall<'_> {
+        fn event(&self, event: Event<'_>) {
+            if matches!(event, Event::Started { .. }) {
+                self.snapshot.get_or_init(|| {
+                    StateArchive::read(self.store, "test", "unit")
+                        .now_or_never()
+                        .unwrap()
+                        .unwrap()
+                });
+            }
+        }
+    }
+    let mut world = World::new();
+    world.runtime = world.runtime.state_key([3; 32]);
+    world.options.concurrency = 1;
+    let cycle = |fail| {
+        document(json!([
+            peer("A", "B", "name", fail),
+            peer("B", "A", "name", false)
+        ]))
+    };
+    let first = FirstCall {
+        store: &world.state,
+        snapshot: Default::default(),
+    };
+    let mut engine = world.engine();
+    engine.reporter = &first;
+    let err =
+        block_on(engine.deploy(&Document::read(&cycle(true)).unwrap(), &ApproveAll)).unwrap_err();
+    assert!(err.to_string().contains("interrupted function"));
+    let pending = first.snapshot.get().unwrap();
+    assert!(pending.key.is_some());
+    assert_eq!(pending.rows.len(), 2);
+    world.deploy(&cycle(false)).unwrap();
+    let live = block_on(StateArchive::read(&world.state, "test", "unit")).unwrap();
+    assert_eq!(pending.key, live.key);
+    for id in ["A", "B"] {
+        assert_eq!(pending.rows[id].status(), Status::Pending(Step::Create));
+        assert_eq!(
+            pending.rows[id].current().instance(),
+            live.rows[id].current().instance()
+        );
+    }
+    assert!(world.plan(&cycle(false)).unwrap().is_noop());
+}
+
+#[test]
 fn circular_use_of_a_late_attribute_fails_before_writes() {
     let world = World::new();
     let doc = document(json!([

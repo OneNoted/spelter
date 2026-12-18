@@ -416,6 +416,11 @@ mod tests {
             serde_json::from_slice::<Value>(&aad).unwrap(),
             json!(["fingerprint-v3","app","prod",{"Inputs":["Site","a"]},path])
         );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&keys.binding(Location::Source("token"), &[]).unwrap())
+                .unwrap(),
+            json!(["fingerprint-v3","app","prod",{"Source":"token"},[]])
+        );
         let digest = Seal::of("salt", &json!("value"));
         let seal = keys.protect(&digest, loc, &path).unwrap();
         for other in [

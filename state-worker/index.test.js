@@ -72,6 +72,11 @@ test("the SQL fences every write, hides the owner and releases by exact ID", asy
   for (const bad of [{...JSON.parse(keyOnly), format: 1}, {...JSON.parse(data), format: "protected-v3"}]) {
     assert.equal((await request("write", [...stage, owner, JSON.stringify(bad)])).status, 400)
   }
+  const nullKey = JSON.stringify({ ...JSON.parse(data), key: null })
+  assert.equal((await request("write", [...stage, owner, nullKey])).status, 400)
+  const duplicate = data.replace('"format":1', '"format":1,"format":1')
+  assert.equal((await request("write", [...stage, owner, duplicate])).status, 409)
+  assert.deepEqual(await run("read"), [{data: null}])
   assert.deepEqual(await run("write", owner, keyOnly), [{owner}])
   assert.deepEqual(await run("read"), [{data: keyOnly}])
   const protectedData = JSON.stringify({ ...JSON.parse(keyOnly), rows: { Site: {} } })
