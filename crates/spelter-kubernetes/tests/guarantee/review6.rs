@@ -979,7 +979,7 @@ pub(super) fn more(book: &mut Book) {
                 vec![obj("db", Some(&a), stateful_set(&t, "db", 1, "Retain", "Delete"), Some(Pol::Destroy))],
                 vec![kubectl(&["-n", &a, "delete", "pvc", "files-db-1", "--wait=false"])],
             ),
-            "which the review showed going with it",
+            "would now leave core/PersistentVolume/-/",
         );
         linger(book, 15);
     }

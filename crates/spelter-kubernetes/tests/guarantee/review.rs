@@ -876,7 +876,7 @@ pub(super) fn more(book: &mut Book) {
                     ]),
                 ],
             ),
-            "which the review did not show",
+            "would now also delete core/PersistentVolumeClaim/",
         );
         let t = book.tag();
         let a = format!("{t}-a");

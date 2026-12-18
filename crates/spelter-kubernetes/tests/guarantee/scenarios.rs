@@ -677,7 +677,7 @@ pub fn all() -> Vec<Scenario> {
                 ],
                 vec!["a".into()],
             ),
-            "that object as",
+            "the plan keeps that object as b",
         );
         // 2m. a Service declared, a selectorless one's hand-made slice.
         let t = book.tag();
@@ -1972,7 +1972,7 @@ pub fn all() -> Vec<Scenario> {
                 if pol.is_some() {
                     "go"
                 } else {
-                    "VolumeSnapshotContent"
+                    "(the snapshot it holds)"
                 },
             );
         }
