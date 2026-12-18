@@ -89,11 +89,11 @@ async fn tags(logs: &aws_sdk_cloudwatchlogs::Client, arn: &str) -> Result<HashMa
 }
 
 /// Whose a group is.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    /// This instance's: it made the group, or the group is named after a
-    /// function whose name spelter generated, which ends in a suffix of
-    /// that function's instance and so is no other's.
+    /// This instance's: it carries this instance's tag, or it was applied
+    /// as this instance's before, or it is the group Lambda made for this
+    /// stack's function before the group was a resource.
     This,
     /// Made by its function's deploy, which could not wait for this
     /// instance (see [`MADE_FOR`]), and not yet applied as this
@@ -103,7 +103,65 @@ enum Owner {
     Other,
 }
 
+/// What a group's tags say about whose it is.
+#[derive(Debug, PartialEq, Eq)]
+enum Evidence {
+    Is(Owner),
+    /// No tags at all, under the name of a function: the group Lambda
+    /// makes when a function first logs, if that function is one spelter
+    /// deployed. Lambda tags nothing it makes.
+    MadeByLambda,
+}
+
+/// Whose a group is, from its tags: `identity` is this group's,
+/// `function` the function it is declared for, and `recorded` whether it
+/// was applied as this instance's before. A tag of another instance
+/// always means someone else's.
+fn evidence(
+    identity: Identity<'_>,
+    function: Option<&str>,
+    recorded: bool,
+    tags: &HashMap<String, String>,
+) -> Evidence {
+    let tag = |key: &str| tags.get(key).map(String::as_str);
+    match tag(ownership::INSTANCE) {
+        Some(tagged) if tagged == identity.instance => return Evidence::Is(Owner::This),
+        Some(_) => return Evidence::Is(Owner::Other),
+        None => {}
+    }
+    let Some(function) = function else {
+        return Evidence::Is(if ownership::owns(identity, recorded, tag) {
+            Owner::This
+        } else {
+            Owner::Other
+        });
+    };
+    match tag(MADE_FOR) {
+        Some(made_for) if made_for == function => {
+            Evidence::Is(if recorded { Owner::This } else { Owner::Made })
+        }
+        Some(_) => Evidence::Is(Owner::Other),
+        None if recorded => Evidence::Is(Owner::This),
+        None if tags.is_empty() => Evidence::MadeByLambda,
+        None => Evidence::Is(Owner::Other),
+    }
+}
+
+/// Whether `function` is a Lambda function spelter deployed: it carries
+/// an instance tag. Its name ends in a suffix only that instance has.
+async fn deployed_by_spelter(config: &aws_config::SdkConfig, function: &str) -> Result<bool> {
+    let lambda = aws_sdk_lambda::Client::new(config);
+    match lambda.get_function().function_name(function).send().await {
+        Ok(found) => Ok(found
+            .tags()
+            .is_some_and(|tags| tags.contains_key(ownership::INSTANCE))),
+        Err(error) if is_missing(&error) => Ok(false),
+        Err(error) => Err(describe(&error).context(format!("looking up function {function}"))),
+    }
+}
+
 async fn owner(
+    aws: &Aws,
     logs: &aws_sdk_cloudwatchlogs::Client,
     identity: Identity<'_>,
     props: &GroupProps,
@@ -111,22 +169,55 @@ async fn owner(
     group: &LogGroup,
 ) -> Result<Owner> {
     let tags = tags(logs, &arn(group)?).await?;
-    let tag = |key: &str| tags.get(key).map(String::as_str);
-    if tag(ownership::INSTANCE) == Some(identity.instance) {
-        return Ok(Owner::This);
-    }
-    if let Some(function) = &props.function {
-        return Ok(if !recorded && tag(MADE_FOR) == Some(function) {
-            Owner::Made
-        } else {
-            Owner::This
-        });
-    }
-    Ok(if ownership::owns(identity, recorded, tag) {
-        Owner::This
-    } else {
-        Owner::Other
+    let function = props.function.as_deref();
+    Ok(match evidence(identity, function, recorded, &tags) {
+        Evidence::Is(owner) => owner,
+        Evidence::MadeByLambda => {
+            let function = function.unwrap_or_default();
+            if deployed_by_spelter(aws.config().await, function).await? {
+                Owner::This
+            } else {
+                Owner::Other
+            }
+        }
     })
+}
+
+/// Delete the log group of `function` if the function still answers for
+/// it: its deploy made the group and the group's own resource has not
+/// applied it yet, or Lambda made it before the group was a resource.
+/// Either way no resource in state holds it, and the group goes with its
+/// function. A group carrying an instance tag is its resource's to delete.
+pub(crate) async fn delete_unclaimed(
+    logs: &aws_sdk_cloudwatchlogs::Client,
+    function: &str,
+) -> Result<()> {
+    let name = crate::lambda::log_group_name(function);
+    let Some(group) = find(logs, &name).await? else {
+        return Ok(());
+    };
+    let tags = tags(logs, &arn(&group)?).await?;
+    // Without an instance tag, the identity passed is never compared.
+    let nobody = Identity {
+        stack: "",
+        stage: "",
+        id: "",
+        instance: "",
+        naming_id: None,
+    };
+    let unclaimed = !tags.contains_key(ownership::INSTANCE)
+        && matches!(
+            evidence(nobody, Some(function), false, &tags),
+            Evidence::Is(Owner::Made) | Evidence::MadeByLambda
+        );
+    if !unclaimed {
+        return Ok(());
+    }
+    match logs.delete_log_group().log_group_name(&name).send().await {
+        Ok(_) => Ok(()),
+        Err(error) if is_missing(&error) => Ok(()),
+        Err(error) => Err(describe(&error).context(format!("deleting log group {name}"))),
+    }
 }
 
 impl Provider<Group> for Aws {
@@ -171,6 +262,7 @@ impl Provider<Group> for Aws {
             return Ok(None);
         };
         let owner = owner(
+            self,
             &logs,
             request.identity,
             request.props,
@@ -215,6 +307,7 @@ impl Provider<Group> for Aws {
         let group = match find(&logs, name).await? {
             Some(group) => {
                 let owner = owner(
+                    self,
                     &logs,
                     request.identity,
                     props,
@@ -298,6 +391,7 @@ impl Provider<Group> for Aws {
             return Ok(());
         };
         if owner(
+            self,
             &logs,
             request.identity,
             request.props,
@@ -319,7 +413,65 @@ impl Provider<Group> for Aws {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupProps, check};
+    use super::{Evidence, GroupProps, MADE_FOR, Owner, check, evidence};
+    use crate::ownership::INSTANCE;
+    use spelter::Identity;
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_group_is_this_stacks_only_by_evidence_and_another_instances_tag_says_otherwise() {
+        let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let is = Evidence::Is;
+        let i1 = Identity {
+            stack: "notes",
+            stage: "test",
+            id: "ApiLogs",
+            instance: "i1",
+            naming_id: None,
+        };
+        let function = Some("api-abc");
+        let ours = tags(&[(INSTANCE, "i1")]);
+        let theirs = tags(&[(INSTANCE, "i2")]);
+        let made = tags(&[(MADE_FOR, "api-abc")]);
+        let made_for_other = tags(&[(MADE_FOR, "api-xyz")]);
+        let none = tags(&[]);
+        let foreign = tags(&[("team", "audit")]);
+        for recorded in [false, true] {
+            assert_eq!(evidence(i1, function, recorded, &ours), is(Owner::This));
+            assert_eq!(evidence(i1, None, recorded, &ours), is(Owner::This));
+            // Another instance's tag wins over the name and over state.
+            assert_eq!(evidence(i1, function, recorded, &theirs), is(Owner::Other));
+            assert_eq!(evidence(i1, None, recorded, &theirs), is(Owner::Other));
+            assert_eq!(
+                evidence(i1, function, recorded, &made_for_other),
+                is(Owner::Other)
+            );
+        }
+        // Made by the function's deploy: created by the resource's plan,
+        // then this stack's.
+        assert_eq!(evidence(i1, function, false, &made), is(Owner::Made));
+        assert_eq!(evidence(i1, function, true, &made), is(Owner::This));
+        // Untagged under a function's name: Lambda's own, if spelter
+        // deployed the function.
+        assert_eq!(evidence(i1, function, false, &none), Evidence::MadeByLambda);
+        assert_eq!(evidence(i1, function, true, &none), is(Owner::This));
+        // Someone else's tags and no instance: theirs until recorded.
+        assert_eq!(evidence(i1, function, false, &foreign), is(Owner::Other));
+        // A group of no function goes by the tags every resource has.
+        assert_eq!(evidence(i1, None, true, &none), is(Owner::Other));
+        let labelled = tags(&[
+            ("spelter:stack", "notes"),
+            ("spelter:stage", "test"),
+            ("spelter:id", "ApiLogs"),
+        ]);
+        assert_eq!(evidence(i1, None, true, &labelled), is(Owner::This));
+        assert_eq!(evidence(i1, None, false, &labelled), is(Owner::Other));
+    }
 
     fn props(name: &str, retention: Option<u32>, function: Option<&str>) -> GroupProps {
         GroupProps {

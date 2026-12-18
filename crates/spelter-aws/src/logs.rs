@@ -4,7 +4,7 @@
 mod deploy;
 
 #[cfg(not(spelter_function))]
-pub(crate) use deploy::find;
+pub(crate) use deploy::{delete_unclaimed, find};
 
 use crate::aws::Aws;
 
@@ -28,12 +28,13 @@ pub struct GroupAttrs {
 /// destroyed or replaced takes its log history with it. Set its retention
 /// with the function's `log_retention`.
 ///
-/// A group spelter created is its own. So is a group named after a Lambda
-/// function whose name spelter generated, tagged or not, as Lambda made for
-/// functions deployed before the group was a resource: that name ends in a
-/// suffix only this instance of the function has. Any other group of the
-/// same name is someone else's and is taken over only when adoption is
-/// asked for.
+/// A group is this stack's by evidence: it carries this instance's tag,
+/// it was applied as this instance's before, or it is the untagged group
+/// Lambda made for a function spelter deployed, before the group was a
+/// resource. A group tagged by another instance is someone else's, even
+/// under the name of this stack's function, and so is any other group of
+/// the same name. Someone else's group is taken over only when adoption
+/// is asked for.
 #[spelter::resource("AWS.Logs.LogGroup", attrs = GroupAttrs, provider = Aws)]
 pub struct Group {
     /// The group's name. Changing it replaces the group.
@@ -53,7 +54,9 @@ pub struct Group {
 /// resource it goes with, and the group's name comes from the function's,
 /// so the function's deploy makes the group before any version can run.
 /// The group resource then creates it, as its plan said, by taking it
-/// over. It goes once the SDK can order a companion before its parent.
+/// over, which adds its instance tag. Until then the function answers for
+/// the group: deleting the function deletes it. It goes once the SDK can
+/// order a companion before its parent.
 #[cfg(not(spelter_function))]
 pub(crate) const MADE_FOR: &str = "spelter:made-for-function";
 

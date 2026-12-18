@@ -111,8 +111,8 @@ fn logging_policy(partition: &str, region: &str, account: &str, function: &str) 
 /// group would come only after callers could reach the function. This
 /// makes it first, tagged with the function it is for, and the companion
 /// then creates it as its plan said by taking it over (see
-/// `logs::MADE_FOR`). It goes once the SDK can order a companion before
-/// its parent.
+/// `logs::MADE_FOR`). Until it does, the function's delete deletes the
+/// group. It goes once the SDK can order a companion before its parent.
 async fn ensure_log_group(logs: &aws_sdk_cloudwatchlogs::Client, function: &str) -> Result<()> {
     let group = log_group_name(function);
     if crate::logs::find(logs, &group).await?.is_some() {
@@ -1232,6 +1232,7 @@ where
         let iam = aws_sdk_iam::Client::new(config);
         let lambda = aws_sdk_lambda::Client::new(config);
         let ssm = aws_sdk_ssm::Client::new(config);
+        let logs = aws_sdk_cloudwatchlogs::Client::new(config);
         let name = &function_name(&request.identity);
         let role = name;
 
@@ -1250,7 +1251,11 @@ where
         if parts.parameter {
             delete_secrets(&ssm, name).await?;
         }
-        // The log group is a resource of its own, deleted as one.
+        // The log group is a resource of its own, deleted as one, except
+        // one no resource has applied yet: this deploy made it, or Lambda
+        // did before the group was a resource. Until its resource applies
+        // it, the function answers for it.
+        crate::logs::delete_unclaimed(&logs, name).await?;
         if parts.role.is_none() {
             return Ok(());
         }

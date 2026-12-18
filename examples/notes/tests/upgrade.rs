@@ -167,8 +167,18 @@ async fn upgrade() -> Result<()> {
         );
         assert!(callers_can_start(&config, &function).await?);
         assert!(kill::managed_logging(&iam, &function).await?);
+        // Lambda makes a function's group, untagged, the first time it
+        // logs. The emulator runs no Rust function, so every other upgrade
+        // starts with the group made here as Lambda would have.
+        let lambda_made = calls % 2 == 1;
+        if lambda_made {
+            logs.create_log_group()
+                .log_group_name(format!("/aws/lambda/{function}"))
+                .send()
+                .await?;
+        }
 
-        if calls == 0 {
+        if calls <= 1 {
             let plan = now(config.clone()).plan(&options).await?;
             println!("The plan of the first deploy after upgrading:\n{plan}");
             assert_eq!(plan.change("Api").map(|c| c.action), Some(Action::Update));
@@ -228,6 +238,23 @@ async fn upgrade() -> Result<()> {
             "{when}"
         );
         assert!(kill::log_group(&logs, &function).await?.is_some(), "{when}");
+        // The group, Lambda's or the deploy's, is this stack's now.
+        let groups = logs
+            .describe_log_groups()
+            .log_group_name_prefix(format!("/aws/lambda/{function}"))
+            .send()
+            .await?;
+        let arn = groups.log_groups()[0].log_group_arn().unwrap().to_owned();
+        let tags = logs
+            .list_tags_for_resource()
+            .resource_arn(&arn)
+            .send()
+            .await?;
+        assert!(
+            tags.tags()
+                .is_some_and(|t| t.contains_key("spelter:instance")),
+            "{when}, lambda made the group: {lambda_made}: {tags:?}"
+        );
         assert!(
             lambda_client
                 .get_function_url_config()

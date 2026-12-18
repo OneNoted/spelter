@@ -2016,3 +2016,157 @@ async fn granted_or_none(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, 
         Err(_) => Vec::new(),
     }
 }
+
+/// A stack of one function, `Api`, with its log group.
+fn logged(
+    stack: &str,
+    state: &MemoryState,
+    config: aws_config::SdkConfig,
+    with_function: bool,
+) -> spelter::App {
+    Stack::new(stack)
+        .state(state.clone())
+        .provide(spelter_aws::Aws::from_config(config))
+        .program(move |cx| async move {
+            if !with_function {
+                return Ok(outputs! {});
+            }
+            let api = cx.add(
+                Function::new("Api")
+                    .handler(ignore::<()>)
+                    .log_retention(7u32),
+            );
+            Ok(outputs! { function: api.name })
+        })
+}
+
+/// Every log group whose name starts with `prefix`.
+async fn groups_named(logs: &aws_sdk_cloudwatchlogs::Client, prefix: &str) -> Result<Vec<String>> {
+    let found = logs
+        .describe_log_groups()
+        .log_group_name_prefix(prefix)
+        .send()
+        .await?;
+    Ok(found
+        .log_groups()
+        .iter()
+        .filter_map(|g| g.log_group_name().map(str::to_owned))
+        .collect())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_log_group_made_before_its_resource_applied_goes_with_the_function() -> Result<()> {
+    with_local_bootstrap(group_made_early()).await?
+}
+
+/// The function's deploy makes its log group before any version can run,
+/// and the group's own resource takes it over after. A deploy killed in
+/// between leaves a group that no resource in state has applied yet. The
+/// function answers for it until then: removing the function removes it,
+/// whether the function leaves the program or the stage is destroyed.
+async fn group_made_early() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let options = Options::stage("test");
+    for removal in ["leaving the program", "destroying the stage"] {
+        let stack = unique("notes-early-group");
+        let state = MemoryState::new();
+        let prefix = format!("/aws/lambda/{stack}-Api-");
+        let kill = kill::after_operation("CreateLogGroup", &config);
+        let app = logged(&stack, &state, kill.config.clone(), true);
+        tokio::select! {
+            result = app.deploy(&options) => panic!("the deploy was not killed: {:?}", result.map(drop)),
+            () = kill.hung.notified() => {}
+        }
+        let made = groups_named(&logs, &prefix).await?;
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert!(
+            kill::function_named(&lambda, &format!("{stack}-Api-"))
+                .await?
+                .is_some()
+        );
+        match removal {
+            "leaving the program" => {
+                logged(&stack, &state, config.clone(), false)
+                    .deploy(&options)
+                    .await?;
+            }
+            _ => {
+                logged(&stack, &state, config.clone(), true)
+                    .destroy(&options)
+                    .await?;
+            }
+        }
+        assert!(
+            kill::function_named(&lambda, &format!("{stack}-Api-"))
+                .await?
+                .is_none()
+        );
+        let left = groups_named(&logs, &prefix).await?;
+        assert!(left.is_empty(), "after {removal}, {left:?} is left");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_function_log_group_tagged_by_another_instance_is_not_touched() -> Result<()> {
+    with_local_bootstrap(group_of_another_instance()).await?
+}
+
+/// A group is this stack's by evidence: its tag, its record, or Lambda's
+/// own untagged group of a function this stack deployed. One tagged by
+/// another instance is someone else's even under the name of this stack's
+/// function: drift says so, and a deploy and a destroy refuse to touch it.
+async fn group_of_another_instance() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let iam = aws_sdk_iam::Client::new(&config);
+    let options = Options::stage("test");
+    let stack = unique("notes-other-group");
+    let state = MemoryState::new();
+    let app = || logged(&stack, &state, config.clone(), true);
+    let deployed = app().deploy(&options).await?;
+    let function: String = deployed.output("function")?;
+    let group = format!("/aws/lambda/{function}");
+    let arn = format!(
+        "{}:log-group:{group}",
+        deployed_role_arn_prefix(&iam, &function).await?
+    );
+    logs.tag_resource()
+        .resource_arn(&arn)
+        .tags("spelter:instance", "someone-else")
+        .send()
+        .await?;
+
+    let report = app().drift(&options).await?;
+    assert_eq!(report.resources["ApiLogs"], spelter::Drift::Unowned);
+    let refused = app().deploy(&options).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("owned by another party"),
+        "{refused}"
+    );
+    let refused = app().destroy(&options).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("ApiLogs no longer owns"),
+        "{refused}"
+    );
+    assert_eq!(
+        groups_named(&logs, &group).await?,
+        std::slice::from_ref(&group)
+    );
+
+    // Given back, without another instance's tag, it is this stack's by
+    // its record, and goes with the stage.
+    logs.untag_resource()
+        .resource_arn(&arn)
+        .tag_keys("spelter:instance")
+        .send()
+        .await?;
+    assert!(app().plan(&options).await?.is_noop());
+    app().destroy(&options).await?;
+    assert!(groups_named(&logs, &group).await?.is_empty());
+    Ok(())
+}
