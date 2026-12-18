@@ -194,8 +194,10 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             # the native build fails. An edit is taken whole or not at all:
             # the session ends up on the last version that built.
             said = len(log.read_text())
+            answer = "Ok(Response::ok(deps.enabled.to_string()))"
+            assert answer in APP, "the program this test edits no longer has the line it replaces"
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true")
-                               .replace("Ok(Response::ok(site.enabled.to_string()))",
+                               .replace(answer,
                                         'let pages = core::arch::wasm32::memory_size(0);\n'
                                         '    Ok(Response::ok(format!("pages {pages}")))'))
             wait(lambda: "Local build failed" in log.read_text()[said:])
