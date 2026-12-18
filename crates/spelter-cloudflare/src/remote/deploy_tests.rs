@@ -493,6 +493,56 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn applying_does_not_take_a_replacement_at_the_same_script() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let deployed = prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+            })
+            .deploy(&Options::stage("prod")),
+        )
+        .await
+        .unwrap();
+        let attrs: queues::ConsumerAttrs =
+            serde_json::from_value(deployed.resources["ApiJobsConsumer"].clone()).unwrap();
+        let props: queues::ConsumerProps = serde_json::from_value(serde_json::json!({
+            "queue": attrs.queue, "script":attrs.script, "max_retries":5
+        }))
+        .unwrap();
+        let before = {
+            let mut account = account.lock().unwrap();
+            account.consumers.values_mut().next().unwrap().id = "replacement".into();
+            account.writes.len()
+        };
+        let provider = Cloudflare::mock(server.uri()).account(ACCOUNT);
+        let given = Default::default();
+        let error = provider
+            .consumer_apply(spelter::Apply {
+                adopting: false,
+                protected: false,
+                identity: spelter::Identity {
+                    stack: "web",
+                    stage: "prod",
+                    id: "ApiJobsConsumer",
+                    instance: "original",
+                    naming_id: None,
+                },
+                props: &props,
+                secrets: &(),
+                given: &given,
+                prior: None,
+                attrs: Some(&attrs),
+                changes: &spelter::Changes::default(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), spelter::ErrorKind::Conflict);
+        assert!(error.to_string().contains("--adopt"));
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+    }
+
+    #[tokio::test]
     async fn a_destroy_leaves_the_replacement_consumer_alone() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();
@@ -514,15 +564,25 @@ mod consumers {
             .unwrap()
             .id = "replacement".into();
         let before = account.lock().unwrap().writes.len();
-        let _ = prebuilt(app(&server, &state, |_| {}).destroy(&options)).await;
+        let refusal = prebuilt(app(&server, &state, |_| {}).plan_destroy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        let error = prebuilt(app(&server, &state, |_| {}).destroy(&options))
+            .await
+            .expect_err("destroy should be refused")
+            .to_string();
+        assert_eq!(error, refusal);
         let account = account.lock().unwrap();
+        let queue = &account.queues.values().next().unwrap().name;
         assert!(
-            !account.writes[before..]
-                .iter()
-                .any(|w| w.contains("/consumers/")),
-            "{:?}",
-            account.writes
+            error.contains("replacement")
+                && error.contains(queue)
+                && error.contains("Api")
+                && error.contains("wait for ever"),
+            "{error}"
         );
+        assert_eq!(account.writes.len(), before);
         assert_eq!(account.consumers.values().next().unwrap().id, "replacement");
     }
 

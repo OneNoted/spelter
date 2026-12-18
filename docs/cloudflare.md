@@ -415,7 +415,11 @@ than left behind.
 A queue consumer is identified by its recorded consumer ID. If someone
 replaces it, even with one that delivers to the same script, the plan
 requires `--adopt` to take it over. Deleting the old consumer leaves the
-replacement in place.
+replacement in place. Before deleting a Worker, the plan checks the
+[account’s queues](https://developers.cloudflare.com/api/queues/methods/list/)
+for consumers still delivering to it. If the plan leaves one in place,
+it names the queue and consumer and refuses before the first deletion.
+Move or remove that consumer first, or keep the Worker.
 
 The upload metadata matches what `wrangler deploy --dry-run` sends for every
 binding kind; [the comparison](../crates/spelter-cloudflare/src/remote/deploy_tests.rs)

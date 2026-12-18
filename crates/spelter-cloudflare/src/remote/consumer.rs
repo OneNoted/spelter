@@ -5,7 +5,8 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Delete, Error, ErrorKind, Forecast, Found, Identity, Observe, Planning, Result,
+    Apply, Contents, Delete, Error, ErrorKind, Forecast, Found, Identity, Inside, Observe,
+    Planning, Result,
 };
 
 use super::Cloudflare;
@@ -164,8 +165,70 @@ fn body(props: &ConsumerProps) -> Value {
     body
 }
 
+fn delivery(account: &str, queue: &str, id: &str, script: &str) -> Inside {
+    Inside::at(format!(
+        "delivery from queue {queue} to Worker {script} by consumer {id} in account {account}"
+    ))
+}
+
+fn ends_delivery(attrs: &ConsumerAttrs) -> Contents {
+    let mut contents = Contents::default();
+    if let (Some(account), Some(id)) = (&attrs.account_id, &attrs.consumer_id) {
+        contents
+            .objects
+            .push(delivery(account, &attrs.queue, id, &attrs.script));
+    }
+    contents
+}
+
 impl Cloudflare {
-    pub(crate) fn consumer_plan(
+    pub(crate) async fn worker_contents(&self, script: &str) -> Result<Contents> {
+        #[derive(Deserialize)]
+        struct Queue {
+            queue_name: String,
+            consumers: Vec<ConsumerRecord>,
+        }
+        let account = self.account_id()?;
+        let api = self.api().await?;
+        let queues: Vec<Queue> =
+            super::resources::pages(api, &format!("/accounts/{account}/queues"), &[]).await?;
+        let mut contents = Contents::default();
+        for queue in queues {
+            for consumer in queue.consumers {
+                if consumer.script_name.as_deref() == Some(script) {
+                    contents.waits.push(delivery(
+                        &account,
+                        &queue.queue_name,
+                        &consumer.consumer_id,
+                        script,
+                    ));
+                }
+            }
+        }
+        contents.waits.sort_by(|a, b| a.address.cmp(&b.address));
+        Ok(contents)
+    }
+
+    pub(crate) async fn consumer_contents(
+        &self,
+        request: Delete<'_, Consumer>,
+    ) -> Result<Contents> {
+        if request.attrs.is_none() {
+            return Ok(Contents::default());
+        }
+        let current = self
+            .consumer_observe(Observe {
+                identity: request.identity,
+                props: request.props,
+                attrs: request.attrs,
+            })
+            .await?;
+        Ok(current
+            .map(|found| ends_delivery(&found.attrs))
+            .unwrap_or_default())
+    }
+
+    pub(crate) async fn consumer_plan(
         &self,
         request: Planning<'_, Consumer>,
     ) -> Result<Forecast<Consumer>> {
@@ -177,11 +240,20 @@ impl Cloudflare {
                 .know(|c| &c.queue, &props.queue)
                 .know(|c| &c.script, &props.script);
         }
-        if let Some(prior) = request.prior
-            && request
-                .props
-                .is_some_and(|props| props.queue == prior.props.queue)
+        if let (Some(prior), Some(props)) = (request.prior, request.props)
+            && props.queue == prior.props.queue
         {
+            if let Some(current) = self
+                .consumer_observe(Observe {
+                    identity: request.identity,
+                    props: prior.props,
+                    attrs: Some(prior.attrs),
+                })
+                .await?
+                && current.attrs.script != props.script
+            {
+                forecast = forecast.takes(ends_delivery(&current.attrs));
+            }
             forecast = forecast
                 .know(|c| &c.consumer_id, &prior.attrs.consumer_id)
                 .know(|c| &c.queue_id, &prior.attrs.queue_id);
