@@ -336,7 +336,10 @@ impl Given {
     pub fn known_allow(&self) -> BTreeMap<String, Vec<serde_json::Value>> {
         use crate::value::{Later, Pending};
         use serde_json::json;
-        fn declared(pending: &Pending) -> serde_json::Value {
+        fn declared(
+            pending: &Pending,
+            values: &mut Vec<Arc<spelter_core::Hidden>>,
+        ) -> serde_json::Value {
             let address = |pointer: *const ()| pointer as usize;
             pending
                 .map_leaves(&mut |leaf| {
@@ -350,18 +353,22 @@ impl Given {
                             json!({"$external": serde_json::to_value(external).unwrap_or_default()})
                         }
                         Later::Concat(parts) => {
-                            json!({"$concat": parts.iter().map(declared).collect::<Vec<_>>()})
+                            json!({"$concat": parts.iter().map(|part|declared(part,values)).collect::<Vec<_>>()})
                         }
                         Later::Call(function, arguments) => json!({"$call": {
                             "function": address(Arc::as_ptr(function).cast()),
-                            "args": arguments.iter().map(declared).collect::<Vec<_>>(),
+                            "args": arguments.iter().map(|part|declared(part,values)).collect::<Vec<_>>(),
                         }}),
                         Later::Shared(shared) => {
                             json!({"$shared": address(Arc::as_ptr(shared).cast())})
                         }
                         Later::Named(reader) => json!({"$secret": reader.name}),
                         Later::Held(held) => {
-                            json!({"$secret": {"held": address(Arc::as_ptr(held).cast())}})
+                            let number = values.iter().position(|known|known==held).unwrap_or_else(|| {
+                                values.push(held.clone());
+                                values.len()-1
+                            });
+                            json!({"$secret": {"held": number}})
                         }
                         Later::Failed(_) => serde_json::Value::Null,
                     })
@@ -369,9 +376,19 @@ impl Given {
                 .as_plain()
                 .unwrap_or_default()
         }
+        let mut values = Vec::new();
         self.by_field
             .iter()
-            .map(|(field, grant)| (field.clone(), grant.allow.iter().map(declared).collect()))
+            .map(|(field, grant)| {
+                (
+                    field.clone(),
+                    grant
+                        .allow
+                        .iter()
+                        .map(|part| declared(part, &mut values))
+                        .collect(),
+                )
+            })
             .collect()
     }
 

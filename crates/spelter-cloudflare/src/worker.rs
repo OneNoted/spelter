@@ -57,6 +57,9 @@ mod service;
 pub use self::http::{Body, Request, Response};
 pub use ::http::{Method, StatusCode, header};
 pub use ::worker::Env;
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub use ::worker::js_sys;
 pub use service::{SERVICE_ORIGIN, Service};
 
 use crate::binding::Allow;
@@ -685,6 +688,7 @@ where
         let handler = Given::of::<Worker, B>(cx)?;
         // Every name the Worker is given, checked before anything is
         // written. The deploy checks again with what it resolved.
+        #[cfg(not(spelter_function))]
         crate::binding::check_known(&handler.known_allow())?;
         let mut deliveries = Given::default();
         for (index, consumption) in self.consumes.iter().enumerate() {

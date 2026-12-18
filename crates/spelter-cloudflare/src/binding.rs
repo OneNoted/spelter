@@ -116,6 +116,7 @@ impl Allow {
 
 /// The names Spelter gives every Worker itself: which declaration it is,
 /// its stage, and which handler each queue's batches go to.
+#[cfg(not(spelter_function))]
 pub(crate) const PROVIDER_NAMES: [&str; 3] = ["SPELTER_FUNCTION", "SPELTER_STAGE", QUEUES_VAR];
 
 /// Check every name a Worker is given, in one place: its bindings, its
@@ -127,6 +128,7 @@ pub(crate) const PROVIDER_NAMES: [&str; 3] = ["SPELTER_FUNCTION", "SPELTER_STAGE
 ///
 /// The program's run calls it with what it knows of each binding, before
 /// anything is written, and the deploy again with what was resolved.
+#[cfg(not(spelter_function))]
 pub(crate) fn check_names(
     given: impl IntoIterator<Item = (String, serde_json::Value)>,
 ) -> spelter::Result<()> {
@@ -143,18 +145,18 @@ pub(crate) fn check_names(
         }
     };
     for (name, what) in given {
-        // Cloudflare: "the binding should be a valid JavaScript identifier"
-        // (<https://developers.cloudflare.com/kv/concepts/kv-bindings/>), so
-        // it does not start with a digit. Spelter takes letters, digits and
-        // underscores only, which every name it makes is.
-        if !name
-            .bytes()
+        // https://www.unicode.org/reports/tr31/ XID omits some ID characters whose normalization breaks identifier syntax.
+        let mut chars = name.chars();
+        if !chars
             .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            .is_some_and(|c| matches!(c, '$' | '_') || unicode_ident::is_xid_start(c))
+            || !chars.all(|c| {
+                matches!(c, '$' | '_' | '\u{200c}' | '\u{200d}')
+                    || unicode_ident::is_xid_continue(c)
+            })
         {
             return Err(spelter::Error::invalid(format!(
-                "invalid Worker binding name {name:?}: a binding is a JavaScript identifier, which starts with a letter or an underscore and holds only letters, digits and underscores here (https://developers.cloudflare.com/kv/concepts/kv-bindings/)"
+                "invalid Worker binding name {name:?}. Choose a JavaScript identifier such as $KV or DATA_1 (https://developers.cloudflare.com/kv/concepts/kv-bindings/)"
             )));
         }
         if name.starts_with("SPELTER_") {
@@ -219,6 +221,7 @@ pub(crate) fn check_given(allow: &[Allow], secrets: &Secrets) -> spelter::Result
 /// [`check_names`] for what a program declares for a Worker, as far as it
 /// knows each binding while it runs: a secret by its source, and a value a
 /// deploy supplies as `null`.
+#[cfg(not(spelter_function))]
 pub(crate) fn check_known(
     allow: &std::collections::BTreeMap<String, Vec<serde_json::Value>>,
 ) -> spelter::Result<()> {

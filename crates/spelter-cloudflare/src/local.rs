@@ -1133,15 +1133,13 @@ mod tests {
         type Wiring = String;
 
         fn grant(_: &spelter::Scope) -> spelter::Result<spelter::Grant<Worker, String>> {
-            // The same text each time: two held secrets are two, whatever
-            // they hold.
             Ok(spelter::Grant::new("Test.Held", "HELD".to_owned()).allow(
                 crate::binding::Allow::binding(
                     "HELD",
                     crate::values::SECRET_TEXT,
                     [(
                         "text",
-                        spelter::Input::from(spelter::Secret::new("held-canary".to_owned()))
+                        spelter::Input::from(spelter::Secret::new(format!("held-canary-{N}")))
                             .erase(),
                     )],
                 ),
@@ -1165,6 +1163,36 @@ mod tests {
         _: crate::worker::Request,
     ) -> spelter::Result<crate::worker::Response> {
         Ok(crate::worker::Response::ok(""))
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct SameHeld {
+        first: Held<1>,
+        second: Held<1>,
+    }
+
+    async fn same_held(
+        _: &SameHeld,
+        _: crate::worker::Request,
+    ) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(""))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn equal_held_values_share_a_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = module_for(
+            dir.path(),
+            "same",
+            &<SameHeld as spelter::Bindings<Worker>>::CONTRACT,
+        );
+        deploy_local(dir.path(), &module, |cx| {
+            cx.add(Worker::new("Api").handler(same_held));
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     /// Two namespaces, or two secrets the program holds, under one binding
@@ -1223,7 +1251,7 @@ mod tests {
     /// digit.
     #[test]
     fn a_binding_name_that_starts_with_a_digit_is_refused() {
-        for name in ["1ST", "", "A-B", "A$"] {
+        for name in ["1ST", "", "A-B", "🪵", "a b", "\u{301}A"] {
             let error = crate::binding::check_names([(
                 name.to_owned(),
                 serde_json::json!({"type": "plain_text", "text": "x"}),
@@ -1231,6 +1259,13 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(error.contains("invalid Worker binding name"), "{error}");
+        }
+        for name in ["$KV", "A$", "東京", "Å1", "a\u{301}", "a\u{200c}", "℘"] {
+            crate::binding::check_names([(
+                name.to_owned(),
+                serde_json::json!({"type":"plain_text","text":"x"}),
+            )])
+            .unwrap();
         }
         crate::binding::check_names([
             (
