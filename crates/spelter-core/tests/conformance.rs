@@ -162,8 +162,7 @@ fn enumerate() -> usize {
         json!({"pending":"replace"}),
         json!({"pending":"delete"}),
     ] {
-        // Retain, protect, and the program's own word to destroy, which
-        // the model sees as not retaining.
+        // The wire flags encode three policies. Retain and destroy are exclusive.
         for bits in 0..8 {
             if bits & 1 != 0 && bits & 4 != 0 {
                 continue;

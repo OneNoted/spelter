@@ -15,6 +15,12 @@ inductive Status where
   | live | create | replace | update | delete
   deriving BEq, DecidableEq, FromJson, ToJson
 
+inductive OnRemoval where
+  | delete | retain | destroy
+  deriving DecidableEq, FromJson, ToJson
+
+def OnRemoval.retains (r : OnRemoval) := r == .retain
+
 structure Link where
   resource : String
   rest : Payload
@@ -59,7 +65,7 @@ structure Row where
   kind : String
   origin : Option String
   status : Status
-  retain : Bool
+  removal : OnRemoval
   protect : Bool
   current : Generation
   retired : List Retired
@@ -73,7 +79,7 @@ structure RecordData where
   props : Payload
   given : Payload
   upstream : List String
-  retain : Bool
+  removal : OnRemoval
   protect : Bool
   deriving FromJson, ToJson
 
@@ -84,11 +90,11 @@ inductive Transition where
   | redirect (ids : List (String × String))
   | checkpoint (approval : Option String)
   | create (defaultProvider : Bool) (id kind : String) (origin : Option String)
-      (retain protect : Bool) (generation : Attempt)
-  | resume (generation : Attempt) (retain protect : Bool)
-  | recreate (generation : Attempt) (retain protect : Bool)
+      (removal : OnRemoval) (protect : Bool) (generation : Attempt)
+  | resume (generation : Attempt) (removal : OnRemoval) (protect : Bool)
+  | recreate (generation : Attempt) (removal : OnRemoval) (protect : Bool)
   | update (upstream : List String) (protect : Bool)
-  | replace (generation : Attempt) (first retain : Bool)
+  | replace (generation : Attempt) (first : Bool) (removal : OnRemoval)
   | confirm (recorded : RecordData) (encrypted access : Option Payload) (attrs : Payload)
   | record (recorded : RecordData)
   | drop (key : String)
@@ -110,9 +116,9 @@ def reconcile (s : Status) := if s == .live then Status.update else s
 def Attempt.retire (a : Attempt) (first : Bool) : Retired :=
   ⟨a.key, a.version, a.naming, a.provider, a.destination, a.props, a.attrs, a.upstream, first⟩
 
-def start (r : Row) (s : Status) (g : Attempt) (retain protect first : Bool) : Row :=
+def start (r : Row) (s : Status) (g : Attempt) (removal : OnRemoval) (protect first : Bool) : Row :=
   let old := r.current.data
-  { r with status := s, retain, protect := r.protect || protect, current := ⟨g, none, none⟩
+  { r with status := s, removal, protect := r.protect || protect, current := ⟨g, none, none⟩
            retired := r.retired.filter (·.key != g.key) ++
              (if old.key == g.key then [] else [old.retire first]) }
 
@@ -120,7 +126,7 @@ def record (r : Row) (d : RecordData) : Row :=
   let a := { r.current.data with
     destination := d.destination, secrets := d.secrets,
     props := d.props, given := d.given, upstream := d.upstream }
-  { r with links := d.links, defaultProvider := d.defaultProvider, retain := d.retain
+  { r with links := d.links, defaultProvider := d.defaultProvider, removal := d.removal
            protect := d.protect, current := { r.current with data := a } }
 
 def upgradeOld (key : String) (v : Nat) (p : Payload) : List Retired → Option (List Retired)
@@ -137,8 +143,8 @@ inductive Result where
 def save (r : Row) := Result.saved { r with approval := none }
 
 def step : Option Row → Transition → Result
-  | none, .create dp id kind origin retain protect a =>
-    save ⟨none, dp, [], id, kind, origin, .create, retain, protect, ⟨a, none, none⟩, []⟩
+  | none, .create dp id kind origin removal protect a =>
+    save ⟨none, dp, [], id, kind, origin, .create, removal, protect, ⟨a, none, none⟩, []⟩
   | none, _ | some _, .create .. => .error
   | some r, .checkpoint approval => .saved { r with approval }
   | some r, .rename id =>
@@ -167,16 +173,16 @@ def step : Option Row → Transition → Result
     if links == r.links && a.upstream == r.current.data.upstream &&
         old.map Retired.upstream == r.retired.map Retired.upstream then .saved r
     else save { r with links, current := { r.current with data := a }, retired := old }
-  | some r, .resume a retain protect =>
+  | some r, .resume a removal protect =>
     if (!r.protect || r.current.data.key == a.key) &&
         [.create, .replace, .delete].contains r.status then
-      save (start r (if r.status == .replace then .replace else .create) a retain protect false)
+      save (start r (if r.status == .replace then .replace else .create) a removal protect false)
     else .error
-  | some r, .recreate a retain protect =>
+  | some r, .recreate a removal protect =>
     let c := r.current.data
     if [.live, .update].contains r.status && a.key == c.key && a.provider == c.provider &&
         a.naming == c.naming && a.attrs.isNone then
-      save (start r .create a retain protect false)
+      save (start r .create a removal protect false)
     else .error
   | some r, .update upstream protect =>
     if [.live, .update].contains r.status then
@@ -184,9 +190,9 @@ def step : Option Row → Transition → Result
       let a := { r.current.data with upstream := us }
       save { r with status := .update, protect := r.protect || protect, current := { r.current with data := a } }
     else .error
-  | some r, .replace a first retain =>
+  | some r, .replace a first removal =>
     if !r.protect && [.live, .update].contains r.status then
-      save (start r .replace a retain false first)
+      save (start r .replace a removal false first)
     else .error
   | some r, .confirm d encrypted access attrs =>
     if [.create, .replace, .update].contains r.status then
@@ -199,6 +205,31 @@ def step : Option Row → Transition → Result
     else .error
   | some r, .delete => if !r.protect then save { r with status := .delete } else .error
   | some r, .forget => if !r.protect && r.retired.isEmpty then .absent else .error
+
+-- The row machine stores the policy verbatim. It never branches on it.
+-- In particular, substituting Destroy for Delete commutes with every step,
+-- including rejected transitions and changes to a different policy.
+def Row.mapRemoval (f : OnRemoval → OnRemoval) (r : Row) : Row :=
+  { r with removal := f r.removal }
+
+def Transition.mapRemoval (f : OnRemoval → OnRemoval) : Transition → Transition
+  | .create dp id k o r p a => .create dp id k o (f r) p a
+  | .resume a r p => .resume a (f r) p
+  | .recreate a r p => .recreate a (f r) p
+  | .replace a first r => .replace a first (f r)
+  | .confirm d e c a => .confirm { d with removal := f d.removal } e c a
+  | .record d => .record { d with removal := f d.removal }
+  | t => t
+
+def Result.mapRemoval (f : OnRemoval → OnRemoval) : Result → Result
+  | .saved r => .saved (r.mapRemoval f)
+  | other => other
+
+theorem stepPolicy (f : OnRemoval → OnRemoval) (r : Option Row) (t : Transition) :
+    step (r.map (Row.mapRemoval f)) (t.mapRemoval f) = (step r t).mapRemoval f := by
+  cases r <;> cases t <;>
+    simp only [Option.map, Transition.mapRemoval, Row.mapRemoval, step] <;>
+    first | rfl | split <;> rfl
 
 def WellFormed (r : Row) : Prop :=
   (r.current.data.key :: r.retired.map Retired.key).Nodup

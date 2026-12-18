@@ -64,7 +64,7 @@ fn project(r: &Row) -> Value {
     json!({
         "approval": r.approval, "defaultProvider": r.default_provider, "links": links(&r.links),
         "id": r.id, "kind": r.kind, "origin": r.origin, "status": status,
-        "retain": r.on_removal.retains(), "protect": r.protect, "retired": old,
+        "removal": r.on_removal, "protect": r.protect, "retired": old,
         "current": {"data":data, "encrypted": c.encrypted_attrs.as_ref().map(opaque),
                     "access": c.access.as_ref().map(opaque)}
     })
@@ -80,7 +80,7 @@ fn change(t: &Transition) -> Value {
         json!({
             "defaultProvider":r.default_provider, "links": links(&r.links),
             "destination": r.destination, "secrets": opaque(&r.secret_inputs),
-            "props": opaque(&i.props), "given": given(i), "upstream":us, "retain":removal.retains(), "protect":protect
+            "props": opaque(&i.props), "given": given(i), "upstream":us, "removal":removal, "protect":protect
         })
     };
     match t {
@@ -109,21 +109,21 @@ fn change(t: &Transition) -> Value {
             protect,
             generation,
         } => json!({"create":{
-            "defaultProvider":default_provider,"id":id,"kind":kind,"origin":origin,"retain":on_removal.retains(),
+            "defaultProvider":default_provider,"id":id,"kind":kind,"origin":origin,"removal":on_removal,
             "protect":protect,"generation":attempt(generation)}}),
         Resume {
             generation,
             on_removal,
             protect,
         } => {
-            json!({"resume":{"generation":attempt(generation),"retain":on_removal.retains(),"protect":protect}})
+            json!({"resume":{"generation":attempt(generation),"removal":on_removal,"protect":protect}})
         }
         Recreate {
             generation,
             on_removal,
             protect,
         } => {
-            json!({"recreate":{"generation":attempt(generation),"retain":on_removal.retains(),"protect":protect}})
+            json!({"recreate":{"generation":attempt(generation),"removal":on_removal,"protect":protect}})
         }
         Update { upstream, protect } => json!({"update":{"upstream":upstream,"protect":protect}}),
         Replace {
@@ -131,7 +131,7 @@ fn change(t: &Transition) -> Value {
             delete_first,
             on_removal,
         } => {
-            json!({"replace":{"generation":attempt(generation),"first":delete_first,"retain":on_removal.retains()}})
+            json!({"replace":{"generation":attempt(generation),"first":delete_first,"removal":on_removal}})
         }
         Confirm {
             recorded,
