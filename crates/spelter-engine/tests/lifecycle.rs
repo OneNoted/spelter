@@ -542,6 +542,59 @@ fn an_interrupted_update_runs_again_even_if_the_props_now_match_state() {
 }
 
 #[test]
+fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
+    let world = World::new();
+    let archive = |region: &str| {
+        document(json!([widget(
+            "Archive",
+            json!({"region": region, "holds": "every record in it"})
+        )]))
+    };
+    world.deploy(&archive("eu")).unwrap();
+    let loss = "    this also deletes every record in it";
+
+    // Replaced: the line sits under the generation that goes.
+    let plan = world.plan(&archive("us")).unwrap();
+    let text = plan.to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("    delete after deployment"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(lines[at + 1], loss, "{text}");
+    assert_eq!(
+        plan.change("Archive").unwrap().removals[0].loses.as_deref(),
+        Some("every record in it")
+    );
+
+    // Removed from the program: the line sits under the heading.
+    let plan = world.plan(&document(json!([]))).unwrap();
+    let text = plan.to_string();
+    assert!(text.contains("- Archive (Test.Widget)"), "{text}");
+    assert_eq!(
+        text.lines().filter(|line| *line == loss).count(),
+        1,
+        "{text}"
+    );
+
+    // Kept in the cloud: nothing goes, and the plan does not say it does.
+    let mut kept = archive("eu");
+    kept["resources"][0]["retain"] = json!(true);
+    world.deploy(&kept).unwrap();
+    let plan = world.plan(&document(json!([]))).unwrap();
+    assert!(!plan.to_string().contains("this also deletes"), "{plan}");
+    assert!(plan.change("Archive").unwrap().removals[0].loses.is_none());
+
+    // An object that holds nothing says nothing.
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget("Plain", json!({}))])))
+        .unwrap();
+    let plan = world.plan(&document(json!([]))).unwrap();
+    assert!(!plan.to_string().contains("this also deletes"), "{plan}");
+}
+
+#[test]
 fn retained_resources_are_forgotten_but_stay_in_the_cloud() {
     let world = World::new();
     let mut precious = widget("Precious", json!({}));

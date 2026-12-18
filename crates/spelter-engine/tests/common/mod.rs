@@ -141,6 +141,10 @@ impl Provider for Cloud {
         ))
     }
 
+    fn holds(&self, _: Identity<'_>, props: &spelter_core::Sealed) -> Result<Option<String>> {
+        Ok(text(props.get("holds")))
+    }
+
     fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
         Box::pin(async move {
             let name = name_of(request.props, &request.identity);

@@ -181,6 +181,10 @@ pub struct Removal {
     pub provider: spelter_core::ProviderConfig,
     pub destination: Option<String>,
     pub target: Option<String>,
+    /// What deleting this generation destroys along with it, as its
+    /// provider describes it. Absent when it is kept or holds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loses: Option<String>,
 }
 
 /// What a deploy does to one resource, and why.
@@ -334,6 +338,18 @@ impl Change {
                 line.push_str(&format!(" at {place}"));
             }
             text.push_str(&format!("    {line}\n"));
+            if let Some(loses) = &removal.loses {
+                let line = format!("this also deletes {loses}");
+                text.push_str(&format!("    {}\n", paint.red(&line)));
+            }
+        }
+        // A direct deletion names its target in the heading, so say there
+        // what goes with it.
+        if self.action == Action::Delete
+            && let Some(loses) = self.removals.last().and_then(|last| last.loses.as_ref())
+        {
+            let line = format!("this also deletes {loses}");
+            text.push_str(&format!("    {}\n", paint.red(&line)));
         }
         if let Some(access) = &self.access {
             if access.requires_review && !access.unresolved {

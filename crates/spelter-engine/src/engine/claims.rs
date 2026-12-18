@@ -18,6 +18,8 @@ pub(crate) struct Claims {
     owners: BTreeMap<Address, (String, spelter_core::ProviderConfig)>,
     destinations: BTreeMap<(String, spelter_core::ProviderConfig), Option<String>>,
     generations: BTreeMap<(String, String), String>,
+    /// What each recorded generation holds that goes when it is deleted.
+    holds: BTreeMap<(String, String), String>,
     pub(super) planned: BTreeMap<String, String>,
 }
 
@@ -108,6 +110,14 @@ impl Claims {
                 crate::Disposition::AfterDeployment
             },
             target: self.address(row, instance),
+            // What is kept in the cloud loses nothing.
+            loses: (!retain)
+                .then(|| {
+                    self.holds
+                        .get(&(row.id().to_owned(), instance.to_owned()))
+                        .cloned()
+                })
+                .flatten(),
             provider: provider.clone(),
             destination: destination
                 .map(str::to_owned)
@@ -170,6 +180,11 @@ impl Claims {
                     claims
                         .generations
                         .insert((row.id().to_owned(), instance.to_owned()), key.clone());
+                }
+                if let Some(holds) = provider.holds(identity, props)? {
+                    claims
+                        .holds
+                        .insert((row.id().to_owned(), instance.to_owned()), holds);
                 }
                 claims.claim(row.kind(), config, key, row.id())?;
             }

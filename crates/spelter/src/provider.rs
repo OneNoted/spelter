@@ -350,6 +350,16 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
+    /// What deleting this object destroys along with it, in a few words
+    /// that finish the sentence "this also deletes ...": "every object in
+    /// it", "its log history". `None` for an object that holds nothing of
+    /// its own. A plan shows it wherever it deletes or replaces the
+    /// object, so a reviewer cannot miss that data goes. Answer from the
+    /// props alone.
+    fn holds(&self, _props: &R::Props) -> Option<String> {
+        None
+    }
+
     /// Find a resource from its identity and props. The engine checks
     /// ownership before creating or replacing an object, on retries and
     /// before cleaning up an unconfirmed attempt. Attributes are optional.

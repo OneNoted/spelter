@@ -385,6 +385,16 @@ pub trait Provider: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
+    /// What deleting this object destroys along with it, in a few words
+    /// that finish the sentence "this also deletes ...": "every object in
+    /// it", "its log history", "the rows in it". `None` for an object that
+    /// holds nothing of its own. A plan shows it wherever it deletes or
+    /// replaces the object. Answer from the recorded props alone, without
+    /// calling the service.
+    fn holds(&self, _identity: Identity<'_>, _props: &Sealed) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Look for the resource in the cloud, from its identity and props.
     fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>>;
 
