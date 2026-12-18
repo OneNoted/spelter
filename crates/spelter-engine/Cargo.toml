@@ -9,8 +9,12 @@ rust-version.workspace = true
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 globset = "0.4"
 ring = "0.17.14"
-argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
-aes-siv = { version = "0.8", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+aes-siv = { version = "0.8", default-features = false, features = ["alloc", "zeroize"] }
+# Enable key schedule and MAC cleanup in aes-siv's dependencies as well.
+aes = { version = "0.9", features = ["zeroize"] }
+cmac = { version = "0.8", features = ["zeroize"] }
+zeroize = "1.9"
 base64 = "0.22"
 getrandom = "0.4.4"
 serde = { version = "1.0.230", features = ["derive"] }

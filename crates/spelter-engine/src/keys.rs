@@ -11,14 +11,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spelter_core::{BoxFuture, DataKey, Error, KeySource, Result, Seal};
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 pub(crate) fn invalid() -> Error {
     Error::invalid("could not authenticate stage data. Check the state key, stack and stage")
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_OS_NONCE: std::cell::Cell<Option<[u8; 12]>> = const { std::cell::Cell::new(None) };
+}
+
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| Error::msg("state encryption needs OS randomness"))?;
+    #[cfg(test)]
+    if let Ok(nonce) = bytes.as_slice().try_into() {
+        LAST_OS_NONCE.set(Some(nonce));
+    }
     Ok(bytes)
 }
 
@@ -90,9 +100,9 @@ impl Derivation {
         }
         let params = Params::new(self.memory_kib, self.passes, self.lanes, Some(32))
             .map_err(|_| invalid())?;
-        let mut bytes = [0; 32];
+        let mut bytes = Zeroizing::new([0; 32]);
         Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-            .hash_password_into(passphrase.as_bytes(), &self.salt, &mut bytes)
+            .hash_password_into(passphrase.as_bytes(), &self.salt, &mut bytes[..])
             .map_err(|_| invalid())?;
         Ok(aes(&bytes))
     }
@@ -125,7 +135,9 @@ impl LocalKey {
     fn wrapping_key(&self, kdf: Option<&Derivation>) -> Result<LessSafeKey> {
         match (&self.0, kdf) {
             (Backing::Raw(key), None) => Ok(aes(key.expose())),
-            (Backing::Passphrase(read), Some(kdf)) => kdf.key(&read().map_err(|_| invalid())?),
+            (Backing::Passphrase(read), Some(kdf)) => {
+                kdf.key(&Zeroizing::new(read().map_err(|_| invalid())?))
+            }
             _ => Err(invalid()),
         }
     }
@@ -208,7 +220,10 @@ impl KeySource for LocalKey {
                     .decode(envelope.ciphertext)
                     .map_err(|_| invalid())?,
             )?;
-            Ok(DataKey::new(bytes.try_into().map_err(|_| invalid())?))
+            let bytes = Zeroizing::new(bytes);
+            Ok(DataKey::new(
+                bytes.as_slice().try_into().map_err(|_| invalid())?,
+            ))
         })
     }
 }
@@ -217,7 +232,7 @@ pub(crate) struct Keys {
     stack: String,
     stage: String,
     pub attrs: LessSafeKey,
-    fingerprint: [u8; 64],
+    fingerprint: Zeroizing<[u8; 64]>,
     pub data: DataKey,
 }
 
@@ -240,15 +255,15 @@ impl Keys {
                 .fill(out)
                 .map_err(|_| invalid())
         };
-        let mut attrs = [0; 32];
+        let mut attrs = Zeroizing::new([0; 32]);
         let mut fingerprint = [0; 64];
-        derive("attributes", &mut attrs)?;
+        derive("attributes", &mut attrs[..])?;
         derive("fingerprints", &mut fingerprint)?;
         Ok(Self {
             stack: stack.into(),
             stage: stage.into(),
             attrs: aes(&attrs),
-            fingerprint,
+            fingerprint: Zeroizing::new(fingerprint),
             data,
         })
     }
@@ -266,7 +281,7 @@ impl Keys {
     }
 
     pub fn protect(&self, seal: &Seal, location: Location<'_>, path: &[Value]) -> Result<Seal> {
-        let bytes = Aes256Siv::new(&self.fingerprint.into())
+        let bytes = Aes256Siv::new((&*self.fingerprint).into())
             .encrypt([self.binding(location, path)?], seal.encoded().as_bytes())
             .map_err(|_| invalid())?;
         Ok(Seal::protected(&STANDARD.encode(bytes)))
@@ -275,7 +290,7 @@ impl Keys {
     pub fn open(&self, seal: &Seal, location: Location<'_>, path: &[Value]) -> Result<Seal> {
         let text = seal.encoded().strip_prefix("v2:").ok_or_else(invalid)?;
         let bytes = STANDARD.decode(text).map_err(|_| invalid())?;
-        let plain = Aes256Siv::new(&self.fingerprint.into())
+        let plain = Aes256Siv::new((&*self.fingerprint).into())
             .decrypt([self.binding(location, path)?], &bytes)
             .map_err(|_| invalid())?;
         Seal::legacy(String::from_utf8(plain).map_err(|_| invalid())?)
@@ -374,7 +389,9 @@ mod tests {
         let key = aes(&[3; 32]);
         let write = || encrypt(&key, Aad::from(vec![]), vec![4; 32]).unwrap();
         let a = write();
+        assert_eq!(a[..12], LAST_OS_NONCE.take().unwrap());
         let b = write();
+        assert_eq!(b[..12], LAST_OS_NONCE.take().unwrap());
         assert_ne!(&a[..12], &b[..12]);
         assert_ne!(&a[12..], &b[12..]);
         assert_eq!(decrypt(&key, Aad::from(vec![]), &a).unwrap(), [4; 32]);

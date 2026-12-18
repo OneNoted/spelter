@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+zeroize = "1.9"
 futures-core = "0.3.34"
 pbkdf2 = { version = "0.13.0", features = ["sha2"] }
 serde = { version = "1.0.230", features = ["derive"] }

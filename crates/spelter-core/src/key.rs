@@ -6,6 +6,16 @@ use serde_json::Value;
 /// A random, 256-bit stage key. Never serialize or log the exposed bytes.
 pub struct DataKey([u8; 32]);
 
+impl Drop for DataKey {
+    fn drop(&mut self) {
+        // zeroize uses volatile writes and a compiler fence. This clears
+        // this allocation only, not copies made by the compiler or callers.
+        zeroize::Zeroize::zeroize(&mut self.0);
+        #[cfg(test)]
+        assert!(self.0 == [0; 32]);
+    }
+}
+
 impl DataKey {
     pub fn new(bytes: [u8; 32]) -> Self {
         Self(bytes)
@@ -75,4 +85,10 @@ pub trait KeySource: Send + Sync + 'static {
         stage: &'a str,
         payload: &'a Value,
     ) -> BoxFuture<'a, Result<DataKey>>;
+}
+
+#[test]
+fn data_keys_run_cleanup_on_drop() {
+    assert!(std::mem::needs_drop::<DataKey>());
+    drop(DataKey::new([1; 32]));
 }

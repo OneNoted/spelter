@@ -27,6 +27,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures 0.3.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -42,6 +43,7 @@ dependencies = [
  "ctr",
  "dbl",
  "digest 0.11.3",
+ "zeroize",
 ]
 
 [[package]]
@@ -154,6 +156,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.2",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -987,6 +990,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1097,6 +1101,7 @@ dependencies = [
  "block-buffer 0.12.2",
  "crypto-common 0.2.2",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -1431,6 +1436,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -4096,15 +4102,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
 name = "spelter-engine"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-siv",
  "argon2",
  "base64 0.22.1",
+ "cmac",
  "futures",
  "futures-util",
  "getrandom 0.4.4",
@@ -4114,6 +4123,7 @@ dependencies = [
  "serde_json",
  "spelter-core",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
