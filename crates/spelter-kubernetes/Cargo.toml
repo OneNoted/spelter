@@ -15,6 +15,9 @@ sha2 = "0.11"
 # readiness probe.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["net"] }
+# One listening socket for IPv6 and IPv4, so a pod serves on a cluster of
+# either family or both.
+socket2 = "0.6"
 
 # What only a deploy needs. The image build sets `--cfg spelter_function`,
 # and then the pod's binary has no Kubernetes client, no image packing and

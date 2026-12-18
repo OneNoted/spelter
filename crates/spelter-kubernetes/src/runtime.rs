@@ -55,13 +55,37 @@ pub(crate) fn serve<B: Bindings<Pod>>(
                         Arc::<str>::from(ready),
                         readiness,
                     ));
-            let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+            let listener = listen(port)?;
             axum::serve(listener, routes)
                 .with_graceful_shutdown(shutdown())
                 .await?;
             Ok(())
         })
     })
+}
+
+/// Listen on `port` for IPv6 and IPv4 at once, so a pod is reached, and
+/// its probes answered, on a cluster of either family or both. A node
+/// without IPv6 listens on IPv4 alone.
+fn listen(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let open = |domain, address: SocketAddr| -> std::io::Result<std::net::TcpListener> {
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        if domain == Domain::IPV6 {
+            // Whatever the node's default, take IPv4 on this socket too.
+            socket.set_only_v6(false)?;
+        }
+        // A restarted server takes its port back at once.
+        socket.set_reuse_address(true)?;
+        socket.bind(&address.into())?;
+        socket.listen(1024)?;
+        socket.set_nonblocking(true)?;
+        Ok(socket.into())
+    };
+    let listener = open(Domain::IPV6, (Ipv6Addr::UNSPECIFIED, port).into())
+        .or_else(|_| open(Domain::IPV4, (Ipv4Addr::UNSPECIFIED, port).into()))?;
+    tokio::net::TcpListener::from_std(listener)
 }
 
 /// Answer the readiness probe for routes that do not answer it.
@@ -126,6 +150,31 @@ mod tests {
                 ));
         let request = Request::get(path).body(Body::empty()).unwrap();
         routes.oneshot(request).await.unwrap().status().as_u16()
+    }
+
+    /// One listener answers on IPv4 and on IPv6, where the machine has it.
+    #[tokio::test]
+    async fn the_server_is_reached_over_ipv4_and_ipv6() {
+        use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpStream};
+        let listener = super::listen(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.write_all(b"hello").await.unwrap();
+            }
+        });
+        let mut families = vec!["127.0.0.1"];
+        // Some sandboxes have no IPv6 loopback: then only IPv4 can be asked.
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            families.push("::1");
+        }
+        for host in families {
+            let mut stream = TcpStream::connect((host, port)).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert_eq!(answer, "hello", "{host}");
+        }
     }
 
     #[tokio::test]

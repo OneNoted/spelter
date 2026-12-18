@@ -164,8 +164,8 @@ async fn stack(cx: Scope) -> Result<Outputs> {
 `.handler(f)` attaches the code, as it does on a Lambda function or a
 Worker, and what `f` returns says how the pod runs it:
 
-- A `Router` is served. Spelter listens on port 8080 unless `.port(n)`
-  says otherwise, answers the readiness probe at
+- A `Router` is served. Spelter listens on port 8080, on IPv6 and IPv4
+  at once, unless `.port(n)` says otherwise, answers the readiness probe at
   `/ready` unless the routes answer it themselves, and finishes the
   requests in flight when the pod is asked to stop. Use `.readiness(path)`
   for another path. Only a served Deployment, or an image's with a port,
