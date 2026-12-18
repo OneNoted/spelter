@@ -8,7 +8,7 @@ namespace Spelter
    We assume observation, approval and provider calls eventually succeed.
    A changed request can select a retired name or a third address. -/
 inductive Mode where
-  | create | adopt | recreate | update | rename | replace | record
+  | create | recreate | update | rename | replace | record
   deriving DecidableEq
 
 structure Request where
@@ -17,32 +17,49 @@ structure Request where
   revision : Nat
   target : Target
   first : Bool
-  retain : Bool
+  removal : OnRemoval
   protect : Bool
+  permission : Adoption
   deriving DecidableEq
 
 abbrev Program := Option Request
 
-def dispose (s : Saved) (x : Target) (next : Option Saved) : List Event :=
-  if s.retain then [.release x next] else [.delete x, .save next]
+def dispose (c : Cloud) (s : Saved) (x : Target) (confirmed : Bool) (next : Option Saved) : List Event :=
+  if s.removal.retains then [.release x next]
+  else if !confirmed && c.any (fun o => o.name.address == x.address && o.name.owner != x.owner)
+    then [.abandon x next]
+    else [.delete x, .save next]
 
-def drain (s : Saved) : List Old → Saved × List Event
-  | [] => (s, [])
+-- The policy itself is observable in each checkpoint. With the same
+-- checkpoint to save, the provider effects of disposal are identical.
+theorem deleteOrDestroy (c : Cloud) (s : Saved) (x : Target) (b : Bool) (n : Option Saved) :
+    dispose c {s with removal := .delete} x b n =
+    dispose c {s with removal := .destroy} x b n := by rfl
+
+-- Observe each candidate after the preceding deletes. In particular,
+-- removing a half-finished shared-slot replacement first clears the old
+-- occupant and then calls delete on the now empty candidate address.
+def drain (c : Cloud) (s : Saved) : List Old → Saved × Cloud × List Event
+  | [] => (s, c, [])
   | a :: as =>
     let next := dropOld s a.name
-    let (last, tail) := drain next as
-    (last, dispose s a.name (some next) ++ tail)
+    let es := dispose c s a.name a.confirmed (some next)
+    let (last, cloud, tail) := drain (run ⟨some s,c,none⟩ es).cloud next as
+    (last, cloud, es ++ tail)
 
-def finish (s : Saved) (d : Request) : List Event :=
-  let (ready, early) := drain s (s.old.filter Old.first)
+def finish (c : Cloud) (s : Saved) (d : Request) : List Event :=
+  let (ready, cloud, early) := drain c s (s.old.filter Old.first)
   let live := { ready with status := .live, revision := d.revision,
-                           retain := d.retain, protect := d.protect }
-  early ++ [.apply ready.current, .save (some live)] ++ (drain live live.old).2
+                           removal := d.removal, protect := d.protect, confirmed := true }
+  let write := Event.apply ready.current d.permission
+  let after := perform ⟨some ready,cloud,none⟩ write
+  early ++ [write, .save (some live)] ++ (drain after.cloud live live.old).2.2
 
-def removeAll (s : Saved) : List Event :=
-  let row := if s.retain then s else {s with status := .delete}
-  let (last, cleanup) := drain row row.old
-  (if s.retain then [] else [.save (some row)]) ++ cleanup ++ dispose last last.current none
+def removeAll (c : Cloud) (s : Saved) : List Event :=
+  let row := if s.removal.retains then s else {s with status := .delete}
+  let (last, cloud, cleanup) := drain c row row.old
+  (if s.removal.retains then [] else [.save (some row)]) ++ cleanup ++
+    dispose cloud last last.current last.confirmed none
 
 def interrupted (s : Saved) := [.create, .replace, .delete].contains s.status
 
@@ -54,51 +71,58 @@ def intent (s : Saved) (d : Request) : Option Saved := do
   let resumeHere := retry && same
   let replacing := if retry then !same else d.mode == .replace
   if replacing && (s.protect || d.protect) then failure
-  if replacing && same && (!d.first || s.retain || d.retain) then failure
-  if resumeHere && (s.retain || d.retain) &&
+  if replacing && same && (!d.first || s.removal.retains || d.removal.retains) then failure
+  if resumeHere && (s.removal.retains || d.removal.retains) &&
       s.old.any (fun a => a.first && a.name.address == s.current.address) then failure
   if !retry && !replacing && !same then failure
   let restored := s.old.find? (fun o => o.name.address == d.target.address)
   let x := if replacing then (restored.map Old.name).getD d.target else s.current
   let old := s.old.filter (·.name != x) ++
-    (if x == s.current then [] else [⟨s.current, !retry && d.first⟩])
+    (if x == s.current then [] else [⟨s.current, !retry && d.first, s.confirmed⟩])
   let status := if retry then (if s.status == .replace then Status.replace else .create)
     else if replacing then .replace else if d.mode == .recreate then .create else .update
   return { s with
            status, current := x, old, protect := s.protect || d.protect,
            revision := if status == .update then s.revision else d.revision,
-           retain := if status == .update then s.retain else d.retain }
+           removal := if status == .update then s.removal else d.removal }
+
+-- Select by address before asking who holds the target. For a shared
+-- delete-first slot the probe is for the old generation, never an adoption.
+def prepare (w : World) (s : Saved) (d : Request) : Option Saved := do
+  let retiring := s.old.find? fun a => a.first && a.name.address == s.current.address
+  let found := w.cloud.find? (·.name.address == s.current.address)
+  if let some a := retiring then
+    if found.any (fun o => o.kind != .managed || o.name != a.name) then failure
+    return {s with confirmed := false}
+  if !decide (authorized w s.current d.permission) then failure
+  return {s with confirmed := found.any (fun o => o.name == s.current && o.kind == .managed)}
 
 def recover (w : World) (p : Program) : Option (List Event) := do
+  let c := w.cloud
   match w.row, p with
   | none, none => return []
   | some s, none =>
-    if s.protect then none else return removeAll s
-  | r, some d =>
-    let found := w.cloud.find? (·.name.address == d.target.address)
-    -- Intended refusal for released names. A foreign object is a separate
-    -- adoption case. A reappearing drift target invalidates recreation.
-    if found.any (·.kind == .released) then failure
-    if found.any (·.kind == .foreign) && d.mode != .adopt then failure
-    match r with
-    | none =>
-      let s : Saved := ⟨d.id,d.revision,.create,d.target,[],d.retain,d.protect⟩
-      return .save (some s) :: finish s d
-    | some s =>
-      if s.status == .live && s.id == d.id && s.revision == d.revision &&
-          s.current.address == d.target.address && found.isSome then
-        let live := {s with retain := d.retain, protect := d.protect}
-        return (if s == live then [] else [.save (some live)]) ++ (drain live live.old).2
-      if d.mode == .recreate && !interrupted s && found.isSome then failure
-      let moved := if s.id == d.id then s else {s with id := d.id, status := reconcile s.status}
-      let next ← intent moved d
-      return (if moved == s then [] else [.save (some moved)]) ++
-        [.save (some next)] ++ finish next d
+    if s.protect then none else return removeAll c s
+  | none, some d =>
+    let s ← prepare w ⟨d.id,d.revision,.create,d.target,[],d.removal,d.protect,false⟩ d
+    return .save (some s) :: finish c s d
+  | some s, some d =>
+    let found := c.find? (·.name.address == d.target.address)
+    if s.status == .live && s.id == d.id && s.revision == d.revision &&
+        s.current.address == d.target.address && found == some ⟨s.current,.managed⟩ then
+      let live := {s with removal := d.removal, protect := d.protect}
+      return (if s == live then [] else [.save (some live)]) ++ (drain c live live.old).2.2
+    if d.mode == .recreate && !interrupted s && found.isSome then failure
+    let moved := if s.id == d.id then s else {s with id := d.id, status := reconcile s.status}
+    let proposed ← intent moved d
+    let next ← prepare w proposed d
+    return (if moved == s then [] else [.save (some moved)]) ++
+      [.save (some next)] ++ finish c next d
 
 -- A complete set of equality patterns for a single action starting
 -- quiescent. Names 0 and 1 denote distinct owners, even in the final case.
 inductive Action where
-  | create | adopt | recreate | update | rename | record
+  | create | adopt | takeBack | recreate | update | rename | record
   | delete | forget | later | early | reuse
   deriving DecidableEq
 
@@ -106,42 +130,44 @@ def original : Target := ⟨0,0⟩
 def successor : Target := ⟨1,1⟩
 def shared : Target := ⟨0,1⟩
 
-def initial (a : Action) (retain protect : Bool) : World :=
-  let live : Saved := ⟨0,0,.live,original,[],retain,protect⟩
+def initial (a : Action) (removal : OnRemoval) (protect : Bool) : World :=
+  let live : Saved := ⟨0,0,.live,original,[],removal,protect,true⟩
   let old : Cloud := [⟨original,.managed⟩]
   match a with
   | .create => ⟨none,[],none⟩
   | .adopt => ⟨none,[⟨⟨0,2⟩,.foreign⟩],none⟩
+  | .takeBack => ⟨none,[⟨⟨0,2⟩,.released⟩],none⟩
   | .recreate => ⟨some live,[],none⟩
-  | .delete => ⟨some {live with retain := false, protect := false},old,none⟩
-  | .forget => ⟨some {live with retain := true, protect := false},old,none⟩
-  | .reuse => ⟨some {live with retain := false, protect := false},old,none⟩
+  | .delete => ⟨some {live with removal := if removal.retains then .delete else removal, protect := false},old,none⟩
+  | .forget => ⟨some {live with removal := .retain, protect := false},old,none⟩
+  | .reuse => ⟨some {live with removal := if removal.retains then .delete else removal, protect := false},old,none⟩
   | .later | .early => ⟨some {live with protect := false},old,none⟩
   | _ => ⟨some live,old,none⟩
 
-def program (a : Action) (retain protect : Bool) : Program :=
-  let base : Request := ⟨.create,0,1,original,false,retain,protect⟩
+def program (a : Action) (removal : OnRemoval) (protect : Bool) : Program :=
+  let base : Request := ⟨.create,0,1,original,false,removal,protect,⟨false,none⟩⟩
   match a with
   | .create => some base
-  | .adopt => some {base with mode := .adopt}
+  | .adopt => some {base with permission := ⟨false,some true⟩}
+  | .takeBack => some {base with permission := ⟨true,some false⟩}
   | .recreate => some {base with mode := .recreate}
   | .update => some {base with mode := .update}
   | .rename => some {base with mode := .rename, id := 1}
-  | .record => some {base with mode := .record, revision := 0, protect := !protect, retain := !retain}
+  | .record => some {base with mode := .record, revision := 0, protect := !protect, removal := if removal.retains then .delete else .retain}
   | .delete | .forget => none
   | .later | .early => some {base with
                               mode := .replace, target := successor,
                               first := a == .early, protect := false}
   | .reuse => some {base with
                               mode := .replace, target := shared, first := true,
-                              retain := false, protect := false}
+                              removal := if removal.retains then .delete else removal, protect := false}
 
 def settled (v : World) (p : Program) : Bool :=
   let managed := (v.cloud.filter (·.kind == .managed)).map Object.name
   match v.row, p with
   | none, none => managed.isEmpty
   | some r, some d =>
-    r == ⟨d.id,d.revision,.live,d.target,[],d.retain,d.protect⟩ && managed == [r.current]
+    r == ⟨d.id,d.revision,.live,d.target,[],d.removal,d.protect,true⟩ && managed == [r.current]
   | _, _ => false
 
 def restart (w : World) : World := { w with deleted := none }
@@ -164,7 +190,7 @@ def converges (w : World) (p : Program) : Bool :=
 
 set_option maxRecDepth 8000 in
 set_option maxHeartbeats 4000000 in
-private theorem allActions (a : Action) (r b : Bool) :
+private theorem allActions (a : Action) (r : OnRemoval) (b : Bool) :
     converges (initial a r b) (program a r b) = true := by
   cases a <;> cases r <;> cases b <;> decide +kernel
 
@@ -180,7 +206,7 @@ private theorem cutAt {w es p v} (h : cuts p v w es = true) (n : Nat) :
 
 -- No successful-run premise. The two deployments must exist, pass the
 -- event rules and reach exactly the same cloud (including released names).
-theorem recoveryConverges (a : Action) (r b : Bool) (n : Nat) :
+theorem recoveryConverges (a : Action) (r : OnRemoval) (b : Bool) (n : Nat) :
     let w := initial a r b
     let p := program a r b
     ∃ es retry v, recover w p = some es ∧ Path w es v ∧ settled v p = true ∧
@@ -228,71 +254,92 @@ def orderAction : Order → Action
   | .deleteFirst => .early
   | .sameAddress => .reuse
 
-def replacement (o : Order) (r : Bool) :=
+def replacement (o : Order) (r : OnRemoval) :=
   let a := orderAction o
   let w := initial a r false
   (w, (recover w (program a r false)).getD [])
 
 -- Compare replacements of an existing object, excluding removal and
 -- recreation after external loss. Retaining at a shared key is refused.
-theorem availability (o : Order) (r : Bool) (valid : o = .sameAddress → r = false) :
+theorem availability (o : Order) (r : OnRemoval) (valid : o = .sameAddress → r.retains = false) :
     let (w, es) := replacement o r
     let missing := gap original (if o == .sameAddress then shared else successor)
-    (∃ n, missing (run w (es.take n)) = true) ↔ o ≠ .createFirst ∧ r = false := by
+    (∃ n, missing (run w (es.take n)) = true) ↔ o ≠ .createFirst ∧ r.retains = false := by
   dsimp only
   constructor
   · rintro ⟨n,h⟩
-    by_cases cond : o ≠ .createFirst ∧ r = false
+    by_cases cond : o ≠ .createFirst ∧ r.retains = false
     · exact cond
     · have safe : prefixes (replacement o r).1
           (fun w => !gap original (if o == .sameAddress then shared else successor) w)
           (replacement o r).2 = true := by
-        cases o <;> cases r <;> first | decide +kernel | simp_all
+        cases o <;> cases r <;> first | decide +kernel | simp_all [OnRemoval.retains]
       have q := eachPrefix safe n
       simp only [h, Bool.not_true, Bool.false_eq_true] at q
-  · rintro ⟨ne,rfl⟩
-    exact ⟨2, by cases o <;> first | contradiction | decide +kernel⟩
+  · rintro ⟨ne,off⟩
+    exact ⟨2, by cases o <;> cases r <;> first | contradiction | decide +kernel | simp [OnRemoval.retains] at off⟩
 
--- The two original counterexamples. Retained removal leaves an object
--- with no row. Unchecked apply can overwrite even a released object.
-def forgotten := run (initial .forget true false) [.release original none]
+-- A retained removal leaves the original tag, but no row. Reserving
+-- the address does not transfer it. Retry needs fresh permission.
+def forgotten := run (initial .forget .retain false) [.release original none]
+def returning (p : Adoption) : Program :=
+  some ⟨.create,0,1,shared,false,.delete,false,p⟩
+def refused : Adoption := ⟨false,none⟩
+def requested : Adoption := ⟨true,some false⟩
+def returned := (recover forgotten (returning requested)).getD []
+def reserved := run forgotten (returned.take 1)
 #guard forgotten.row.isNone && present forgotten.cloud original
-#guard !present (perform forgotten (.apply shared)).cloud original
-def crashed := run (initial .reuse false false) ((replacement .sameAddress false).2.take 1)
-def retryKeeping : Program := some ⟨.replace,0,1,shared,true,true,false⟩
--- Before the resumed-target guard, a retry saved retention, dropped
--- the previous generation without deleting it, then applied the successor.
+#guard (recover forgotten (returning refused)).isNone
+#guard admissible forgotten returned && settled (run forgotten returned) (returning requested)
+#guard reserved.cloud == forgotten.cloud && reserved.row.isSome
+#guard (recover reserved (returning refused)).isNone
+#guard !admissible reserved [.apply shared refused]
+#guard admissible reserved [.apply shared requested]
+#guard !present (run forgotten returned).cloud original
+#guard (recover reserved none).any fun es =>
+  admissible reserved es && run reserved es == forgotten
+
+def occupied (k : Kind) : World := ⟨none,[⟨original,k⟩],none⟩
+#guard (recover (occupied .held) (returning requested)).isNone
+#guard (recover (occupied .claimed) (returning ⟨true,some true⟩)).isNone
+#guard (recover (occupied .foreign) (returning requested)).isNone
+#guard (recover (occupied .foreign) (returning ⟨false,some true⟩)).isSome
+#guard (recover forgotten (returning ⟨false,some true⟩)).isSome
+
+def crashed := run (initial .reuse .delete false) ((replacement .sameAddress .delete).2.take 1)
+def retryKeeping : Program := some ⟨.replace,0,1,shared,true,.retain,false,requested⟩
+-- Even with adoption, a replacement cannot overwrite the object it
+-- promises to retain. The resumed-target guard must refuse before saving.
 def unsafeRetry : List Event :=
-  let s : Saved := ⟨0,1,.replace,shared,[⟨original,true⟩],true,false⟩
-  [.save (some s), .release original (some (dropOld s original)), .apply shared]
+  let s : Saved := ⟨0,1,.replace,shared,[⟨original,true,true⟩],.retain,false,false⟩
+  [.save (some s), .release original (some (dropOld s original)), .apply shared requested]
 #guard !present (run crashed unsafeRetry).cloud original
 #guard !admissible crashed unsafeRetry
 #guard (recover crashed retryKeeping).isNone
-#guard (recover crashed (program .reuse false false)).isSome
-#guard (recover forgotten (program .create false false)).isNone
+#guard (recover crashed (program .reuse .delete false)).isSome
 
 inductive Edit where
   | stay | rollback | third | remove
   deriving DecidableEq
 
-def edited (o : Order) (e : Edit) (retain protect : Bool) : Program :=
+def edited (o : Order) (e : Edit) (removal : OnRemoval) (protect adopt : Bool) : Program :=
   let fixed := o == .sameAddress
   -- Each plan proposes a fresh token. Only target selection can bring an
   -- old token back. A rollback asks for the original inputs and address.
   let rev := match e with | .stay => 1 | .rollback => 0 | _ => 2
   let address := if fixed then 0 else rev
   if e == .remove then none else
-    some ⟨.replace,0,rev,⟨address,2⟩,o != .createFirst,retain,protect⟩
+    some ⟨.replace,0,rev,⟨address,2⟩,o != .createFirst,removal,protect,⟨adopt,none⟩⟩
 
 def retrySafe (p : Program) (w : World) : Bool :=
   let u := restart w
   admissible u ((recover u p).getD [])
 
-set_option maxHeartbeats 8000000 in
+set_option maxHeartbeats 60000000 in
 set_option maxRecDepth 8000 in
-private theorem edits (o : Order) (r : Bool) (e : Edit) (keep lock : Bool) :
-    prefixes (replacement o r).1 (retrySafe (edited o e keep lock)) (replacement o r).2 = true := by
-  cases o <;> cases r <;> cases e <;> cases keep <;> cases lock <;> decide +kernel
+private theorem edits (o : Order) (r : OnRemoval) (e : Edit) (keep : OnRemoval) (lock adopt : Bool) :
+    prefixes (replacement o r).1 (retrySafe (edited o e keep lock adopt)) (replacement o r).2 = true := by
+  cases o <;> cases r <;> cases e <;> cases keep <;> cases lock <;> cases adopt <;> decide +kernel
 
 private theorem acceptedTake {w es} (ok : accepted w es = true) (n : Nat) :
     accepted w (es.take n) = true := by
@@ -314,11 +361,11 @@ private theorem combine {w u v xs ys} (p : Path w xs u) (q : Path u ys v) :
 
 -- Refusal has the empty trace. The previous action need not have made
 -- any progress, or may have run its last write and lost the reply.
-theorem editedRetries (o : Order) (r : Bool) (e : Edit) (keep lock : Bool) (n m : Nat) :
+theorem editedRetries (o : Order) (r : OnRemoval) (e : Edit) (keep : OnRemoval) (lock adopt : Bool) (n m : Nat) :
     let (w, es) := replacement o r
     let before := es.take n
     let u := restart (run w before)
-    let retry := ((recover u (edited o e keep lock)).getD []).take m
+    let retry := ((recover u (edited o e keep lock adopt)).getD []).take m
     Path w (before ++ retry) (run u retry) := by
   have first : accepted (replacement o r).1 (replacement o r).2 = true := by
     have h := allActions (orderAction o) r false
@@ -330,11 +377,11 @@ theorem editedRetries (o : Order) (r : Bool) (e : Edit) (keep lock : Bool) (n m 
       simp only [eq, Option.getD_some]
       simp only [admissible, Bool.and_eq_true] at h
       exact h.1.1.1
-  have second := eachPrefix (edits o r e keep lock) n
+  have second := eachPrefix (edits o r e keep lock adopt) n
   exact combine (acceptedPath (acceptedTake first n))
     (.crash (acceptedPath (acceptedTake (Bool.and_eq_true_iff.mp second).1 m)))
 
-theorem initialSound (a : Action) (r b : Bool) : Sound (initial a r b) := by
+theorem initialSound (a : Action) (r : OnRemoval) (b : Bool) : Sound (initial a r b) := by
   cases a <;> constructor <;>
     simp [initial, holds, kept, names, layout, exclusive]
 

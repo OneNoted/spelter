@@ -16,6 +16,7 @@ structure Target where
 structure Old where
   name : Target
   first : Bool
+  confirmed : Bool
   deriving DecidableEq, FromJson
 
 structure Saved where
@@ -24,25 +25,63 @@ structure Saved where
   status : Status
   current : Target
   old : List Old
-  retain : Bool
+  removal : OnRemoval
   protect : Bool
+  confirmed : Bool
   deriving DecidableEq, FromJson
+
+-- A resource can decline foreign objects even under --adopt. That
+-- override does not prevent taking back this stage's own released object.
+structure Adoption where
+  global : Bool
+  resource : Option Bool
+  deriving DecidableEq, FromJson
+
+def Adoption.takeBack (p : Adoption) := p.global || p.resource == some true
 
 inductive Event where
   | save (row : Option Saved)
-  | apply (name : Target)
+  | apply (name : Target) (permission : Adoption)
   | delete (name : Target)
+  | abandon (name : Target) (row : Option Saved)
   | release (name : Target) (row : Option Saved)
   deriving DecidableEq, FromJson
 
 inductive Kind where
-  | managed | released | foreign
+  | managed | released | foreign | held | claimed
   deriving DecidableEq, FromJson
 
 structure Object where
   name : Target
   kind : Kind
   deriving DecidableEq, FromJson
+
+-- The provider reports a tag. Stage ownership is a separate lookup.
+-- A matching generation of this resource has already been selected by
+-- address (or is probed for delete-first). A different tag still held
+-- by this row, including via another configuration, is a conflict too.
+inductive Holder where
+  | ours | generation (tag : Nat) | foreign | claimed
+
+def holder (x : Target) (o : Object) : Holder :=
+  match o.kind with
+  | .foreign => .foreign
+  | .claimed => .claimed
+  | .managed => if o.name.owner == x.owner then .ours else .generation o.name.owner
+  | .released | .held => .generation o.name.owner
+
+def mayTake (p : Adoption) (owned : Nat → Bool) : Holder → Bool
+  | .ours => true
+  | .generation i => !owned i && p.takeBack
+  | .foreign => p.resource.getD p.global
+  | .claimed => false
+
+theorem ownership (p : Adoption) (owned : Nat → Bool) (i : Nat) :
+    mayTake p owned .ours = true ∧
+    mayTake p owned (.generation i) = (!owned i && p.takeBack) ∧
+    mayTake p owned .foreign = p.resource.getD p.global ∧
+    mayTake p owned .claimed = false := by
+  exact ⟨rfl,rfl,rfl,rfl⟩
 
 -- A finite map. Every write shadows all objects at its physical address.
 abbrev Cloud := List Object
@@ -60,14 +99,22 @@ def names (r : Option Saved) : List Target :=
   | none => []
   | some s => s.current :: s.old.map Old.name
 
+-- The other rows are projected onto the objects they hold. A pending
+-- attempt can share an address with a release without owning its tag.
+def authorized (w : World) (x : Target) (p : Adoption) : Prop :=
+  ∀ o ∈ w.cloud, o.name.address = x.address →
+    mayTake p (fun i => o.kind == .held || (names w.row).any (·.owner == i)) (holder x o) = true
+
+instance (w x p) : Decidable (authorized w x p) := by unfold authorized; infer_instance
+
 def erase (c : Cloud) (x : Target) := c.filter (·.name.address != x.address)
 
 def leave (c : Cloud) (x : Target) :=
   c.map fun o => if o.name = x ∧ o.kind = .managed then { o with kind := .released } else o
 
 def perform (w : World) : Event → World
-  | .save r => ⟨r, w.cloud, none⟩
-  | .apply x => ⟨w.row, ⟨x, .managed⟩ :: erase w.cloud x, none⟩
+  | .save r | .abandon _ r => ⟨r, w.cloud, none⟩
+  | .apply x _ => ⟨w.row, ⟨x, .managed⟩ :: erase w.cloud x, none⟩
   | .delete x => ⟨w.row, erase w.cloud x, some x⟩
   | .release x r => ⟨r, leave w.cloud x, none⟩
 
@@ -87,28 +134,34 @@ def remove (r : Option Saved) (x : Target) (next : Option Saved) : Prop :=
      (x = s.current ∧ s.protect = false ∧ s.old = [] ∧ next = none))
 
 def cleanup (r : Option Saved) (x : Target) (retain : Bool) : Prop :=
-  ∃ s, r = some s ∧ s.retain = retain ∧
+  ∃ s, r = some s ∧ s.removal.retains = retain ∧
     ((x ∈ s.old.map Old.name ∧ x ≠ s.current) ∨
      (x = s.current ∧ s.protect = false ∧ s.old = [] ∧ (retain = true ∨ s.status = .delete)))
 
 def protects (r : Option Saved) (x : Target) : Prop :=
   ∃ s, r = some s ∧ s.protect = true ∧ s.current = x
 
-def retaining (r : Option Saved) : Prop := ∃ s, r = some s ∧ s.retain = true
+def retaining (r : Option Saved) : Prop := ∃ s, r = some s ∧ s.removal.retains = true
 
 -- Address reservation on an intent. Only a delete-first candidate may
--- share a slot. The intended ownership oracle distinguishes released
--- objects from a lost reply. Stack-level ownership alone cannot do this.
+-- share a slot. A released address can be reserved by a new instance.
+-- Only apply transfers ownership, and checks permission again.
 def exclusive (r : Option Saved) : Prop :=
   ∀ x ∈ names r, ∀ y ∈ names r, x.address = y.address → x = y
 
 def layout (r : Option Saved) : Prop :=
-  ∀ s, r = some s → (s.retain = true → exclusive r) ∧
+  ∀ s, r = some s → (s.removal.retains = true → exclusive r) ∧
     ∀ a ∈ s.old, a.name.address = s.current.address → a.first = true
 
 def reserve (c : Cloud) (s : Saved) : Prop :=
-  (∀ x ∈ names (some s), ∀ o ∈ c, o.kind = .released → x.address ≠ o.name.address) ∧
+  (∀ x ∈ names (some s), ∀ o ∈ c, o.kind = .released → x ≠ o.name) ∧
   layout (some s)
+
+-- Cleanup can drop an unconfirmed attempt without a delete only
+-- when observation finds a different occupant. No release occurs.
+def unconfirmed (r : Option Saved) (x : Target) : Prop :=
+  ∃ s, r = some s ∧ ((s.current = x ∧ s.confirmed = false) ∨
+    ∃ a ∈ s.old, a.name = x ∧ a.confirmed = false)
 
 def writing (r : Option Saved) (x : Target) : Prop :=
   ∃ s, r = some s ∧ s.current = x ∧ s.status ≠ .delete ∧ s.status ≠ .live ∧
@@ -122,7 +175,7 @@ def switching (prior : Option Saved) (s : Saved) : Prop :=
   | some r =>
     if s.current = r.current then s.old = r.old
     else (s.status = .replace ∨ s.status = .create) ∧ r.protect = false ∧
-      ∃ first : Bool, s.old = r.old.filter (·.name != s.current) ++ [⟨r.current, first⟩]
+      ∃ first : Bool, s.old = r.old.filter (·.name != s.current) ++ [⟨r.current, first, r.confirmed⟩]
 
 private theorem carried {r s} (move : switching r s) (x : Target) (h : x ∈ names r) :
     x ∈ names (some s) := by
@@ -152,9 +205,12 @@ def allows (w : World) : Event → Prop
         (∀ prev ∈ w.row, prev.protect = true → s.current = prev.current ∧ s.status ≠ .delete ∧
           (s.protect = true ∨ s.status = .live))) ∨
      (∃ x, w.deleted = some x ∧ remove w.row x next))
-  | .apply x => writing w.row x
+  | .apply x p => writing w.row x ∧ authorized w x p
+  | .abandon x r => cleanup w.row x false ∧ remove w.row x r ∧ unconfirmed w.row x ∧
+      (∃ o ∈ w.cloud, o.name.address = x.address ∧ o.name.owner ≠ x.owner) ∧
+      ⟨x,Kind.managed⟩ ∉ w.cloud
   | .delete x => cleanup w.row x false ∧
-      (∀ o ∈ w.cloud, o.name.address = x.address → o.name = x)
+      (∀ o ∈ w.cloud, o.name.address = x.address → o.name = x ∧ o.kind = .managed)
   | .release x r => cleanup w.row x true ∧ remove w.row x r
 
 -- All prefixes, with arbitrary restarts. A restart loses the volatile
@@ -166,7 +222,7 @@ inductive Path : World → List Event → World → Prop
 
 structure Sound (w : World) : Prop where
   named : ∀ x, holds w x → x ∈ names w.row
-  clear : ∀ x ∈ names w.row, ∀ y, kept w y → x.address ≠ y.address
+  clear : ∀ x ∈ names w.row, ∀ y, kept w y → x ≠ y
   slots : layout w.row
   receipt : ∀ x, w.deleted = some x → ¬holds w x
 
@@ -223,8 +279,12 @@ private theorem preserved {w e} (h : Sound w) (a : allows w e) : Sound (perform 
         slots, by simp [perform]⟩
     · exact ⟨fun y p => (removed rm y).mpr ⟨h.named y p, fun eq => h.receipt y (eq.symm ▸ d) p⟩,
         fun y hy => h.clear y ((removed rm y).mp hy).1, afterRemove h.slots rm, by simp [perform]⟩
-  | apply x =>
-    obtain ⟨s, eq, rfl, _⟩ := a
+  | abandon x n =>
+    obtain ⟨_,rm,_,_,absent⟩ := a
+    exact ⟨fun y p => (removed rm y).mpr ⟨h.named y p, fun eq => absent (eq ▸ p)⟩,
+      fun y hy => h.clear y ((removed rm y).mp hy).1, afterRemove h.slots rm, by simp [perform]⟩
+  | apply x _ =>
+    obtain ⟨s, eq, rfl, _⟩ := a.1
     refine ⟨?_, ?_, h.slots, by simp [perform]⟩
     · intro y p
       rcases List.mem_cons.mp p with e | old
@@ -241,7 +301,7 @@ private theorem preserved {w e} (h : Sound w) (a : allows w e) : Sound (perform 
     cases eq
     exact (bne_iff_ne.mp (List.mem_filter.mp p).2) rfl
   | release x n =>
-    obtain ⟨c, rm⟩ := a
+    obtain ⟨_, rm⟩ := a
     refine ⟨?_, ?_, afterRemove h.slots rm, by simp [perform]⟩
     · intro y p
       rcases left.mp p with ⟨m,ne⟩ | ⟨_,f,_⟩
@@ -251,9 +311,7 @@ private theorem preserved {w e} (h : Sound w) (a : allows w e) : Sound (perform 
       obtain ⟨mem,ne⟩ := (removed rm y).mp hy
       rcases left.mp p with ⟨m,_⟩ | ⟨rfl,_,_⟩
       · exact h.clear y mem z m
-      · have hx := cleanName c
-        obtain ⟨s,eq,keep,_⟩ := c
-        exact fun e => ne ((h.slots s eq).1 keep y mem _ hx e)
+      · exact ne
 
 private theorem soundPath {w v es} (ok : Path w es v) (h : Sound w) : Sound v := by
   induction ok with
@@ -268,7 +326,7 @@ private theorem releaseStep {w e x} (ok : allows w e)
     (new : kept (perform w e) x) (old : ¬kept w x) :
     retaining w.row ∧ holds w x ∧ ∃ n, e = .release x n := by
   cases e with
-  | save => exact False.elim (old new)
+  | save | abandon => exact False.elim (old new)
   | apply =>
     rcases List.mem_cons.mp new with f | p
     · cases f
@@ -296,36 +354,42 @@ theorem releaseOnly {w v es x} (ok : Path w es v) (old : ¬kept w x) (new : kept
     obtain ⟨b,c,n,u,eq,p,q⟩ := ih old new
     exact ⟨b,c,n,u,eq,.crash p,q⟩
 
-private theorem stays {w e x} (a : allows w e) (h : Sound w) (k : kept w x) :
-    kept (perform w e) x := by
-  have far (y) (m : y ∈ names w.row) : ⟨x,Kind.released⟩ ∈ erase w.cloud y :=
-    List.mem_filter.mpr ⟨k,bne_iff_ne.mpr (Ne.symm (h.clear y m x k))⟩
-  cases e with
-  | save => exact k
-  | release => exact left.mpr (.inl ⟨k,by simp⟩)
-  | delete => exact far _ (cleanName a.1)
-  | apply =>
-    obtain ⟨s,eq,rfl,_⟩ := a
-    exact List.mem_cons.mpr (.inr (far _ (by simp [eq,names])))
+-- A deploy must ask for adoption AND write this address. Neither a
+-- reservation, nor another resource's successful adoption, suffices.
+def takesBack (x : Target) : Event → Prop
+  | .apply y p => y.address = x.address ∧ p.takeBack = true
+  | _ => False
 
-theorem releasedSurvives {w v es x} (ok : Path w es v) (h : Sound w) (k : kept w x) :
-    kept v x := by
+private theorem stays {w e x} (a : allows w e) (k : kept w x) (no : ¬takesBack x e) :
+    kept (perform w e) x := by
+  have far (y : Target) (ne : y.address ≠ x.address) : ⟨x,Kind.released⟩ ∈ erase w.cloud y :=
+    List.mem_filter.mpr ⟨k,bne_iff_ne.mpr (Ne.symm ne)⟩
+  cases e with
+  | save | abandon => exact k
+  | release => exact left.mpr (.inl ⟨k,by simp⟩)
+  | delete => exact far _ (fun eq => by cases (a.2 _ k eq.symm).2)
+  | apply y p =>
+    refine List.mem_cons.mpr (.inr (far _ (fun eq => no ⟨eq,?_⟩)))
+    exact (Bool.and_eq_true_iff.mp (a.2 _ k eq.symm)).2
+
+theorem releasedSurvives {w v es x} (ok : Path w es v) (k : kept w x)
+    (no : ∀ e ∈ es, ¬takesBack x e) : kept v x := by
   induction ok with
   | nil => exact k
-  | more a _ ih => exact ih (preserved h a) (stays a h k)
-  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k
+  | more a _ ih => exact ih (stays a k (no _ (.head _))) (fun e he => no e (.tail _ he))
+  | crash _ ih => exact ih k no
 
 -- A change to retain is effective when saved. In particular a retry can
 -- deliberately turn it off. A same-owner apply is an in-place write.
 def liftsRetention : Event → Prop
-  | .save (some s) => s.retain = false
+  | .save (some s) => s.removal.retains = false
   | _ => False
 
 private theorem survives {w e x} (a : allows w e) (h : Sound w)
     (k : retaining w.row) (m : holds w x) : holds (perform w e) x ∨ kept (perform w e) x := by
   obtain ⟨s,eq,t⟩ := k
   cases e with
-  | save => exact .inl m
+  | save | abandon => exact .inl m
   | delete =>
     obtain ⟨⟨b,p,f,_⟩,_⟩ := a
     rw [eq] at p; cases p; simp [t] at f
@@ -333,8 +397,8 @@ private theorem survives {w e x} (a : allows w e) (h : Sound w)
     by_cases hy : x = y
     · subst y; exact .inr (left.mpr (.inr ⟨rfl,rfl,m⟩))
     · exact .inl (left.mpr (.inl ⟨m,fun e => False.elim (hy e)⟩))
-  | apply y =>
-    obtain ⟨b,p,rfl,_⟩ := a
+  | apply y _ =>
+    obtain ⟨b,p,rfl,_⟩ := a.1
     have mem : b.current ∈ names w.row := by simp [p,names]
     left
     by_cases near : x.address = b.current.address
@@ -361,26 +425,28 @@ private theorem stillRetained {w e x} (a : allows w e) (k : retaining w.row)
     | none => contradiction
     | some s =>
       refine ⟨s,rfl,?_⟩
-      cases z : s.retain
+      cases z : s.removal.retains
       · exact False.elim (nl z)
       · rfl
   | release => exact removePolicy a.2 k x mem
+  | abandon => exact removePolicy a.2.1 k x mem
 
 theorem retainedSurvives {w v es x} (ok : Path w es v) (h : Sound w)
-    (k : retaining w.row) (m : holds w x) (no : ∀ e ∈ es, ¬liftsRetention e) :
+    (k : retaining w.row) (m : holds w x) (no : ∀ e ∈ es, ¬liftsRetention e)
+    (back : ∀ e ∈ es, ¬takesBack x e) :
     holds v x ∨ kept v x := by
   induction ok with
   | nil => exact .inl m
   | @more w v es e a p ih =>
     have next := preserved h a
     rcases survives a h k m with live | released
-    · apply ih next _ live (fun f mem => no f (by simp [mem]))
+    · apply ih next _ live (fun f mem => no f (.tail _ mem)) (fun f mem => back f (.tail _ mem))
       exact stillRetained a k (no _ (.head _)) (next.named x live)
-    · exact .inr (releasedSurvives p next released)
-  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k m no
+    · exact .inr (releasedSurvives p released (fun f mem => back f (.tail _ mem)))
+  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k m no back
 
 def discharge (x : Target) (e : Event) : Prop :=
-  e = .delete x ∨ ∃ n, e = .release x n
+  e = .delete x ∨ ∃ n, e = .release x n ∨ e = .abandon x n
 
 -- A promotion leaves the instance named. Disappearance from *both*
 -- positions consumes evidence of a cleanup, even across a crash.
@@ -405,8 +471,12 @@ theorem retiredExit {w v es x} (ok : Path w es v) (old : x ∈ names w.row)
           · exact False.elim (mem ((removed rm x).mpr ⟨old,eq⟩))
       | release y n =>
         by_cases eq : x = y
-        · subst y; exact .inr ⟨.release x n,by simp,.inr ⟨n,rfl⟩⟩
+        · subst y; exact .inr ⟨.release x n,by simp,.inr ⟨n,.inl rfl⟩⟩
         · exact False.elim (mem ((removed a.2 x).mpr ⟨old,eq⟩))
+      | abandon y n =>
+        by_cases eq : x = y
+        · subst y; exact .inr ⟨.abandon x n,by simp,.inr ⟨n,.inr rfl⟩⟩
+        · exact False.elim (mem ((removed a.2.1 x).mpr ⟨old,eq⟩))
   | crash _ ih =>
     rcases ih old gone with f | h
     · contradiction
@@ -451,6 +521,9 @@ private theorem protectedStep {w e x} (ok : allows w e) (p : protects w.row x)
   | release =>
     obtain ⟨q,ne⟩ := protectedDrop p ok.2
     exact ⟨q,by simp [discharge,ne]⟩
+  | abandon =>
+    obtain ⟨q,ne⟩ := protectedDrop p ok.2.1
+    exact ⟨q,by simp [discharge,ne]⟩
 
 theorem protectedCurrent {w v es x} (ok : Path w es v) (p : protects w.row x)
     (no : ∀ e ∈ es, ¬liftsProtection e) : protects v.row x ∧ ∀ e ∈ es, ¬discharge x e := by
@@ -468,6 +541,7 @@ instance (r x b) : Decidable (cleanup r x b) := by unfold cleanup; infer_instanc
 instance (r) : Decidable (exclusive r) := by unfold exclusive; infer_instance
 instance (r) : Decidable (layout r) := by unfold layout; infer_instance
 instance (c s) : Decidable (reserve c s) := by unfold reserve; infer_instance
+instance (r x) : Decidable (unconfirmed r x) := by unfold unconfirmed; infer_instance
 instance (r x) : Decidable (writing r x) := by unfold writing; infer_instance
 instance (r s) : Decidable (switching r s) := by
   cases r <;> unfold switching <;> first | infer_instance | split <;> infer_instance
@@ -489,11 +563,11 @@ theorem acceptedPath {w es} (ok : accepted w es = true) : Path w es (run w es) :
 -- retired object before confirmation requires the delete-first flag.
 def ordered (r : Option Saved) (applied : Option Target) : List Event → Bool
   | [] => true
-  | .apply x :: es => ordered r (some x) es
+  | .apply x _ :: es => ordered r (some x) es
   | .delete x :: es =>
     r.any (fun s => s.status == .delete || s.status == .live ||
       s.old.any (fun a => a.name == x && a.first)) && ordered r none es
-  | .release _ n :: es => ordered n none es
+  | .release _ n :: es | .abandon _ n :: es => ordered n none es
   | .save n :: es =>
     (!n.any (fun s => s.status == .live && !r.any (·.status == .live) &&
         applied != some s.current)) && ordered n none es
@@ -505,54 +579,57 @@ def admissible (w : World) (es : List Event) : Bool :=
 -- Even a transient overwrite followed by restoration counts as loss.
 def destroys (x : Target) : Event → Prop
   | .delete y => y.address = x.address
-  | .apply y => y.address = x.address ∧ y.owner ≠ x.owner
+  | .apply y _ => y.address = x.address ∧ y.owner ≠ x.owner
   | _ => False
 
 def guarded (w : World) (x : Target) := kept w x ∨ (retaining w.row ∧ holds w x)
 
 private theorem guardStep {w e x} (ok : allows w e) (h : Sound w)
-    (g : guarded w x) : ¬destroys x e := by
+    (g : guarded w x) (no : ¬takesBack x e) : ¬destroys x e := by
   cases e with
   | apply =>
-    obtain ⟨s,eq,rfl,_⟩ := ok
+    obtain ⟨s,eq,rfl,_⟩ := ok.1
     have mem : s.current ∈ names w.row := by simp [eq,names]
     rintro ⟨same,diff⟩
     rcases g with free | ⟨⟨b,hb,t⟩,m⟩
-    · exact h.clear _ mem x free same
+    · exact no ⟨same,(Bool.and_eq_true_iff.mp (ok.2 _ free same.symm)).2⟩
     · exact diff (congrArg Target.owner ((h.slots b hb).1 t _ mem _ (h.named x m) same))
   | delete =>
     rcases g with free | ⟨⟨b,hb,t⟩,_⟩
-    · exact h.clear _ (cleanName ok.1) x free
+    · intro eq; cases (ok.2 _ free eq.symm).2
     · obtain ⟨⟨a,ha,f,_⟩,_⟩ := ok
       rw [hb] at ha; cases ha; simp [t] at f
-  | save | release => exact id
+  | save | release | abandon => exact id
 
 theorem noDestruction {w v es x} (p : Path w es v) (h : Sound w) (g : guarded w x)
-    (policy : kept w x ∨ ∀ e ∈ es, ¬liftsRetention e) :
+    (policy : kept w x ∨ ∀ e ∈ es, ¬liftsRetention e)
+    (back : ∀ e ∈ es, ¬takesBack x e) :
     ∀ e ∈ es, ¬destroys x e := by
   induction p with
   | nil => simp
   | @more w v es e a p ih =>
+    have now := back e (.head _)
+    have rest := fun f hf => back f (List.Mem.tail e hf)
     intro f hf
     rcases List.mem_cons.mp hf with rfl | later
-    · exact guardStep a h g
+    · exact guardStep a h g now
     have next := preserved h a
     rcases g with k | ⟨t,m⟩
-    · exact ih next (.inl (stays a h k)) (.inl (stays a h k)) f later
+    · exact ih next (.inl (stays a k now)) (.inl (stays a k now)) rest f later
     rcases policy with k | no
-    · exact ih next (.inl (stays a h k)) (.inl (stays a h k)) f later
-    apply ih next _ (.inr (fun y hy => no y (.tail _ hy))) f later
+    · exact ih next (.inl (stays a k now)) (.inl (stays a k now)) rest f later
+    apply ih next _ (.inr (fun y hy => no y (.tail _ hy))) rest f later
     rcases survives a h t m with live | released
     · exact .inr ⟨stillRetained a t (no _ (.head _)) (next.named x live),live⟩
     · exact .inl released
-  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ g policy
+  | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ g policy back
 
 -- A recorded trace starts on lock acquisition. Validate the starting
 -- assumptions too, including the absence of a cached delete receipt.
 def ready (w : World) : Prop :=
   w.deleted = none ∧ layout w.row ∧
   (∀ o ∈ w.cloud, o.kind = .managed → o.name ∈ names w.row) ∧
-  (∀ o ∈ w.cloud, o.kind = .released → ∀ x ∈ names w.row, x.address ≠ o.name.address)
+  (∀ o ∈ w.cloud, o.kind = .released → ∀ x ∈ names w.row, x ≠ o.name)
 
 instance (w) : Decidable (ready w) := by unfold ready; infer_instance
 
