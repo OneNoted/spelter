@@ -597,9 +597,9 @@ readiness polling and vary with the cluster.
 | Stack | Operation | 4460260 | 4a289a2 | Now |
 | --- | --- | ---: | ---: | ---: |
 | 17 objects | Plan | 26 | 61 | 26 |
-| 17 objects | Deploy | 184 | 246 | 187 |
+| 17 objects | Deploy | 184 | 246 | 202 |
 | 50 objects | Plan | 59 | 94 | 59 |
-| 50 objects | Deploy | 229 | 276 | 243 |
+| 50 objects | Deploy | 229 | 276 | 259 |
 
 A template change alone needs no additional reads to forecast loss. A
 lower autoscaler bound reads the target set. Enabling deletion on scale-down
