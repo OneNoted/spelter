@@ -419,8 +419,10 @@ the whole cache as private. Ordinary named deployments, including
 3. Before changing the store, use the old deployer's `state export` or
    copy the complete store while writes are stopped. Keep that recovery
    copy separate from the independent export. The new build cannot export
-   an unconverted legacy stage. Configure the key source. For generated
-   attributes written by 337c41f use the original raw `.state_key(...)`.
+   an unconverted legacy stage. For generated attributes written by
+   337c41f configure **only** the original raw `.state_key(...)`. Otherwise
+   configure the source you intend to keep. `.state_key` and `.key_source`
+   set the same field. The last call wins.
 4. Run `cargo spelter state protect --stage prod --digest '<digest>'`,
    substituting the entire result from step 2. A library caller passes
    `app.protect_state(&Options::stage("prod"), &digest).await?`.
@@ -430,8 +432,14 @@ the whole cache as private. Ordinary named deployments, including
    from the store. Conversion replaces generated records and marks all
    old input and output fingerprints for resealing, including retired
    inputs. It does not contact resource providers.
-5. Keep the source configured. Each conversion requires its own explicit
-   stage and digest. Make a fresh full plan and review it before deploying.
+5. If the conversion used a temporary source, leave it configured and set
+   `.next_key_source(new_source)`. Run `cargo spelter state rewrap --stage prod`
+   (or use `--passphrase-env NAME` instead of setting the next source).
+   Now replace the temporary source with the new one and remove the next
+   source setting. Each stage needs its own conversion and rewrap.
+6. **Without an independent export only**, replace every generator as
+   described below before deploying. **On both paths**, make a fresh full
+   plan and review it before deploying.
    A pending input says “Send its current value again.” Even an unchanged
    secret is sent again and sealed from its current value. The resource
    macro rejects `immutable` on a secret property. Unselected inputs wait
@@ -447,7 +455,7 @@ old secret associations, use `cargo spelter state digest --stage prod` in
 step 2. It locks the store and identifies exactly what you reviewed. It
 proves nothing about the store's history. Back up and convert as above.
 
-Before the first post-conversion deploy, **replace every generator**.
+Only on that unverified path, **replace every generator** in step 6.
 Change a replacement property or give it a new logical ID without a
 rename and connect every consumer to the new value. Review the full
 plan for “Generate a new secret.” at each generator, all consumer writes

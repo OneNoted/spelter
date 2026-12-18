@@ -764,7 +764,11 @@ impl Change {
                     continue;
                 }
             }
-            let words = line.text(self.action);
+            let words = if self.conditional && matches!(line, Line::NewSecret) {
+                "May generate a new secret.".to_owned()
+            } else {
+                line.text(self.action)
+            };
             if said.contains(&words) {
                 continue;
             }

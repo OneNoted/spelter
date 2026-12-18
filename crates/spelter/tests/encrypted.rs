@@ -688,11 +688,28 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
     assert_eq!(new.key.as_ref().unwrap().source, "raw");
     assert_eq!(new.rows["First"].current().encrypted_attrs().unwrap()[0], 3);
     assert!(!spelter::serde_json::to_string(&new)?.contains("v1:"));
+    let passphrase = || spelter::LocalKey::passphrase(|| Ok("converted stage".into()));
+    first.rewrap_state(&opts, &passphrase()).await?;
+    assert!(first.export_state(&opts).await.is_err());
+    let permanent = |state: spelter::MemoryState| {
+        Stack::new("vault")
+            .state(state)
+            .key_source(passphrase())
+            .program(|cx| async move {
+                let generated = cx.add(Password::new("First").label("First"));
+                Ok(outputs! { value:generated.password })
+            })
+    };
+    let current = permanent(state.clone());
+    let rewrapped = current.export_state(&opts).await?;
+    assert_eq!(rewrapped.rows, new.rows);
+    assert_eq!(rewrapped.outputs, new.outputs);
+    assert_eq!(rewrapped.key.as_ref().unwrap().source, "passphrase");
     let destination = spelter::MemoryState::new();
-    first.migrate_state(&opts, &destination).await?;
-    assert!(first.export_state(&opts).await?.is_empty());
-    let moved = app(destination, 7);
-    assert_eq!(moved.export_state(&opts).await?, new);
+    current.migrate_state(&opts, &destination).await?;
+    assert!(current.export_state(&opts).await?.is_empty());
+    let moved = permanent(destination);
+    assert_eq!(moved.export_state(&opts).await?, rewrapped);
     assert!(moved.plan(&opts).await?.is_noop());
     Ok(())
 }
@@ -1930,6 +1947,13 @@ async fn generator_attempts_require_history_or_disclose_the_new_secret() -> Resu
     let change = app.plan(&opts).await?.change("Gen").unwrap().clone();
     assert_eq!(change.action, spelter::Action::Replace);
     assert!(change.render(false).contains(notice));
+    let mut conditional = change;
+    conditional.conditional = true;
+    assert!(
+        conditional
+            .render(false)
+            .contains("May generate a new secret.")
+    );
     app.deploy(&opts).await?;
     assert!(app.plan(&opts).await?.is_noop());
     Ok(())
