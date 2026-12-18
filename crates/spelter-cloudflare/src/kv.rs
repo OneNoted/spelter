@@ -225,13 +225,18 @@ impl<N> Store<N> {
                 }
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(keys) => Ok(keys
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|key| key.starts_with(prefix))
-                .cloned()
-                .collect()),
+            Backend::Memory(keys) => {
+                if prefix.len() > LONGEST_KEY {
+                    refused(prefix, "GET")?;
+                }
+                Ok(keys
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .filter(|key| key.starts_with(prefix))
+                    .cloned()
+                    .collect())
+            }
         }
     }
 

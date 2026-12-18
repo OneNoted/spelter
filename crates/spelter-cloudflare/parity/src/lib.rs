@@ -124,6 +124,7 @@ pub enum Call {
     KvPutBytes(String, Vec<u8>),
     KvGet(String),
     KvGetBytesLen(String),
+    KvGetBytes(String),
     KvDelete(String),
     KvList(String),
     R2Put(String, String),
@@ -155,7 +156,7 @@ pub fn the_calls() -> Vec<Call> {
     let long = |n: usize| "k".repeat(n);
     let sql = |text: &str, params: Vec<Param>| D1Execute(s(text), params);
     let query = |text: &str, params: Vec<Param>, read| D1Query(s(text), params, read);
-    vec![
+    let mut calls = vec![
         // KV: keys and values it takes, and what it refuses.
         KvPut(s("note"), s("bread")),
         KvGet(s("note")),
@@ -164,6 +165,11 @@ pub fn the_calls() -> Vec<Call> {
         KvGet(s("")),
         KvPut(s("."), s("x")),
         KvPut(s(".."), s("x")),
+        KvGet(s(".")),
+        KvGetBytesLen(s("..")),
+        KvDelete(s("")),
+        KvDelete(s(".")),
+        KvDelete(s("..")),
         KvPut(s("./a"), s("x")),
         KvPut(long(512), s("longest")),
         KvGet(long(512)),
@@ -172,11 +178,19 @@ pub fn the_calls() -> Vec<Call> {
         KvDelete(long(513)),
         KvPut("é".repeat(256), s("512 bytes")),
         KvPut("é".repeat(257), s("514 bytes")),
+        KvGet("é".repeat(256)),
+        KvGetBytesLen("é".repeat(257)),
+        KvDelete("é".repeat(257)),
+        KvList("é".repeat(256)),
+        KvList("é".repeat(257)),
+        KvList(long(513)),
+        KvList(s(".")),
         KvPutSized(s("largest"), 25 * 1024 * 1024),
         KvGetBytesLen(s("largest")),
         KvPutSized(s("too-large"), 25 * 1024 * 1024 + 1),
         KvPutBytes(s("binary"), vec![0xff, 0xfe]),
         KvGet(s("binary")),
+        KvGetBytes(s("binary")),
         KvGetBytesLen(s("binary")),
         KvPut(s("empty"), s("")),
         KvGet(s("empty")),
@@ -191,6 +205,16 @@ pub fn the_calls() -> Vec<Call> {
         KvDelete(s("note")),
         KvGet(s("note")),
         KvDelete(s("ghost")),
+        KvDelete("é".repeat(256)),
+        KvGet("é".repeat(256)),
+    ];
+    let keys = || (0..1003).rev().map(|i| format!("page/{i:04}"));
+    calls.extend(keys().map(|key| KvPut(key, s("k"))));
+    calls.extend([
+        KvPut(s("page0"), s("outside")),
+        KvList(s("page/")),
+        KvDelete(s("page/0999")),
+        KvList(s("page/")),
         // R2.
         R2Put(s("note"), s("bread")),
         R2Get(s("note")),
@@ -202,10 +226,28 @@ pub fn the_calls() -> Vec<Call> {
         R2Get(long(1024)),
         R2Put(long(1025), s("x")),
         R2Get(long(1025)),
+        R2Delete(long(1025)),
+        R2Delete(s("")),
+        R2Get(s("")),
+        R2Put(s("."), s("dot")),
+        R2GetText(s(".")),
+        R2Delete(s(".")),
+        R2Put(s(".."), s("parent")),
+        R2Get(s("..")),
+        R2Delete(s("..")),
+        R2Put("é".repeat(512), s("1024 bytes")),
+        R2Get("é".repeat(512)),
+        R2Put("é".repeat(513), s("1026 bytes")),
+        R2GetText("é".repeat(513)),
+        R2Delete("é".repeat(513)),
+        R2List(long(1025)),
+        R2Delete("é".repeat(512)),
+        R2Get("é".repeat(512)),
         R2Put(s("empty"), s("")),
         R2Get(s("empty")),
         R2PutBytes(s("binary"), vec![0xff]),
         R2GetText(s("binary")),
+        R2Get(s("binary")),
         R2Put(s("a/1"), s("one")),
         R2Put(s("ab"), s("beside")),
         R2List(s("a/")),
@@ -213,6 +255,14 @@ pub fn the_calls() -> Vec<Call> {
         R2Delete(s("note")),
         R2Get(s("note")),
         R2Delete(s("ghost")),
+    ]);
+    calls.extend(keys().map(|key| R2Put(key, s("r"))));
+    calls.extend([
+        R2Put(s("page0"), s("outside")),
+        R2List(s("page/")),
+        R2Delete(s("page/0999")),
+        R2List(s("page/")),
+        R2List(s("")),
         // Queues: the limit is on the message as sent.
         QueueSend(10),
         QueueSendText(s("a\u{1}b \"quoted\" é \u{10000}")),
@@ -327,7 +377,8 @@ pub fn the_calls() -> Vec<Call> {
         Fetch(s("GET"), s("https://elsewhere.example/full"), s("")),
         Fetch(s("GET"), s("/status"), s("")),
         Fetch(s("GET"), s("/fail"), s("")),
-    ]
+    ]);
+    calls
 }
 
 async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
@@ -340,6 +391,7 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
         KvPutSized(key, size) => Answer::of(deps.store.put(key, x(*size)).await, done),
         KvPutBytes(key, value) => Answer::of(deps.store.put(key, value).await, done),
         KvGet(key) => Answer::of(deps.store.get(key).await, text),
+        KvGetBytes(key) => Answer::of(deps.store.get_bytes(key).await, bytes),
         KvGetBytesLen(key) => Answer::of(deps.store.get_bytes(key).await, |value| {
             value.map_or(Answer::Missing, |value| Answer::Count(value.len() as u64))
         }),
@@ -431,17 +483,18 @@ struct One<T> {
 }
 
 /// Make every call, in order, and say what each answered.
-pub async fn run(deps: &CallsDeps) -> Vec<(String, Answer)> {
+pub async fn run(deps: &CallsDeps, calls: &[Call]) -> Vec<(String, Answer)> {
     let mut answers = Vec::new();
-    for call in the_calls() {
+    for call in calls {
         let label: String = format!("{call:?}").chars().take(100).collect();
-        answers.push((label, perform(deps, &call).await));
+        answers.push((label, perform(deps, call).await));
     }
     answers
 }
 
-/// `GET /` makes the calls and answers with what each answered. `GET
-/// /arrived` answers with every message body the consumer has received.
+// https://developers.cloudflare.com/kv/platform/limits/ caps operations per invocation.
+pub const CHUNK: usize = 400;
+
 async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
     if request.path() == "/arrived" {
         let mut bodies = Vec::new();
@@ -450,7 +503,14 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
         }
         return Response::json(&bodies);
     }
-    Response::json(&run(deps).await)
+    let index = request
+        .path()
+        .trim_start_matches('/')
+        .parse::<usize>()
+        .unwrap_or_default();
+    let calls = the_calls();
+    let chunk = calls.chunks(CHUNK).nth(index).unwrap_or_default();
+    Response::json(&run(deps, chunk).await)
 }
 
 /// Keep each message's body, by its ID.

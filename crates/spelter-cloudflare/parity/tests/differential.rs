@@ -12,7 +12,7 @@
 //! Run by `scripts/check edge`, inside `dev`, which serves the Worker and
 //! says where in `SPELTER_URL`.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -96,34 +96,42 @@ fn get(path: &str) -> Vec<u8> {
         "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).unwrap();
-    let split = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .expect("an HTTP response");
-    let head = String::from_utf8_lossy(&response[..split]).to_ascii_lowercase();
-    let body = response[split + 4..].to_vec();
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    if head.contains("transfer-encoding: chunked") {
-        dechunk(&body)
-    } else {
-        body
-    }
-}
-
-fn dechunk(mut body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let line = body.windows(2).position(|w| w == b"\r\n").unwrap();
-        let size =
-            usize::from_str_radix(std::str::from_utf8(&body[..line]).unwrap().trim(), 16).unwrap();
-        if size == 0 {
-            return out;
+    let mut stream = BufReader::new(stream);
+    let mut lines = stream
+        .by_ref()
+        .lines()
+        .map(|line| line.unwrap().to_ascii_lowercase());
+    let status = lines.next().unwrap();
+    assert!(status.starts_with("http/1.1 200"), "{status}");
+    let mut length = None;
+    let mut chunked = false;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        if let Some(size) = line.strip_prefix("content-length: ") {
+            length = Some(size.parse::<usize>().unwrap());
         }
-        out.extend_from_slice(&body[line + 2..line + 2 + size]);
-        body = &body[line + 4 + size..];
+        chunked |= line == "transfer-encoding: chunked";
     }
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let size = usize::from_str_radix(line.trim(), 16).unwrap();
+            if size == 0 {
+                break;
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            stream.read_exact(&mut body[start..]).unwrap();
+            stream.read_exact(&mut [0; 2]).unwrap();
+        }
+    } else if let Some(length) = length {
+        body.resize(length, 0);
+        stream.read_exact(&mut body).unwrap();
+    } else {
+        stream.read_to_end(&mut body).unwrap();
+    }
+    body
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -138,7 +146,18 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
         .filter(|path| std::path::Path::new(path).exists())
     {
         Some(path) => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
-        None => (serde_json::from_slice(&get("/")).unwrap(), None),
+        None => {
+            let mut answers = Vec::new();
+            for (index, _) in worker_parity::the_calls()
+                .chunks(worker_parity::CHUNK)
+                .enumerate()
+            {
+                let chunk: Vec<(String, Answer)> =
+                    serde_json::from_slice(&get(&format!("/{index}"))).unwrap();
+                answers.extend(chunk);
+            }
+            (answers, None)
+        }
     };
     for (label, answer) in &live {
         if let Answer::Refused { message, .. } = answer {
@@ -146,7 +165,7 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
         }
     }
     let deps = memory();
-    let in_memory = worker_parity::run(&deps).await;
+    let in_memory = worker_parity::run(&deps, &worker_parity::the_calls()).await;
     assert_eq!(live.len(), in_memory.len());
     let documented = documented();
     let mut differences = Vec::new();
@@ -232,6 +251,6 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
 /// The list runs through the forms in memory alone, with no Worker.
 #[tokio::test(flavor = "current_thread")]
 async fn the_calls_run_in_memory() {
-    let answers = worker_parity::run(&memory()).await;
+    let answers = worker_parity::run(&memory(), &worker_parity::the_calls()).await;
     assert_eq!(answers.len(), worker_parity::the_calls().len());
 }
