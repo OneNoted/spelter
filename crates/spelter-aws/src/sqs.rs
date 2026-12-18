@@ -304,7 +304,7 @@ where
 
     fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
         let queue = cx.resolve::<Q>();
-        Ok(Grant::new("AWS.SQS.QueueEventSource", &queue.arn)
+        Ok(Grant::new(crate::lambda::QUEUE_EVENT_SOURCE, &queue.arn)
             .may("consume", &queue)
             .allow(Statement::allow(
                 [
@@ -648,9 +648,6 @@ where
     /// it repeatedly with the most recent ID first.
     pub fn subscription_renamed_from(mut self, previous: impl Into<String>) -> Self {
         self.options_mut().former.push(previous.into());
-        let former = self.options_mut().former.clone();
-        self.declaration
-            .set::<Vec<String>>("former_subscriptions", former);
         self
     }
 

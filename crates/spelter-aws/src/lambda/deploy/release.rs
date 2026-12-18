@@ -49,16 +49,10 @@
 //!    reached `$LATEST`. Before anything here changes it, `$LATEST` is
 //!    published as it is and the alias is created on that version.
 //!
-//!    On every deploy, before `$LATEST` changes, each event source mapping
-//!    that starts the function unqualified and carries this stage's tags
-//!    is pointed at the alias, so it starts the earlier code with its
-//!    earlier configuration until step 7: a mapping from before aliases,
-//!    or one somebody pointed back since. The plan names each, whatever
-//!    else the deploy changes. Only a function whose alias someone
-//!    deleted has none to point them at until step 7 makes it. The tags
-//!    are all the evidence there is: the function cannot know its
-//!    subscriptions' instances, so a mapping tagged by hand with this
-//!    stack's and stage's names beside an instance is taken for theirs.
+//!    Before changing `$LATEST`, the deploy points a mapping at the alias
+//!    if it reads a queue the function consumes and carries the stage's
+//!    tags. If someone deleted the alias, the mapping moves after step 7
+//!    recreates it. See <https://docs.aws.amazon.com/lambda/latest/api/API_UpdateEventSourceMapping.html>.
 //!
 //!    Any other caller that names `$LATEST` itself can still meet the new
 //!    code with the old configuration between the two calls, on every
@@ -293,59 +287,21 @@ pub(super) struct OnLatest {
     pub uuid: String,
     /// The ARN of what it reads, a queue or a stream.
     pub source: String,
-    /// Whether this stack's stage made it, by its tags: only such a mapping
-    /// is moved to the alias.
     pub ours: bool,
 }
 
-pub(super) struct Subscriptions {
-    names: BTreeSet<String>,
-    queues: BTreeSet<String>,
-}
-
-impl Subscriptions {
-    pub(super) fn new<'a>(
-        identity: spelter::Identity<'_>,
-        props: impl IntoIterator<Item = &'a super::FunctionProps>,
-    ) -> Self {
-        let mut names = BTreeSet::new();
-        let former = props
-            .into_iter()
-            .flat_map(|p| &p.former_subscriptions)
-            .collect::<Vec<_>>();
-        for id in std::iter::once(identity.id).chain(identity.naming_id) {
-            names.insert(format!("{id}Subscription"));
-            for old in &former {
-                names.insert(if let Some(absolute) = old.strip_prefix('/') {
-                    absolute.to_owned()
-                } else if let Some((parent, _)) = id.rsplit_once('/') {
-                    format!("{parent}/{old}")
-                } else {
-                    old.to_string()
-                });
-            }
-        }
-        Self {
-            names,
-            queues: BTreeSet::new(),
-        }
-    }
-
-    pub(super) fn add(&mut self, may: Option<&str>, arn: Option<&str>) {
-        if may == Some("consume")
-            && let Some(arn) = arn
-            && arn.split(':').nth(2) == Some("sqs")
-        {
-            self.queues.insert(arn.to_owned());
-        }
-    }
+pub(super) fn consumed_queues(queues: Vec<String>) -> BTreeSet<String> {
+    queues
+        .into_iter()
+        .filter(|arn| arn.split(':').nth(2) == Some("sqs"))
+        .collect()
 }
 
 pub(super) async fn on_latest(
     lambda: &aws_sdk_lambda::Client,
     identity: spelter::Identity<'_>,
     name: &str,
-    subscriptions: &Subscriptions,
+    queues: &BTreeSet<String>,
 ) -> Result<Vec<OnLatest>> {
     let unqualified = format!(":function:{name}");
     let mut pages = lambda
@@ -373,7 +329,7 @@ pub(super) async fn on_latest(
             let source = mapping.event_source_arn().unwrap_or_default();
             let candidate = mapping
                 .event_source_mapping_arn()
-                .filter(|_| subscriptions.queues.contains(source))
+                .filter(|_| queues.contains(source))
                 .map(str::to_owned);
             found.push((
                 OnLatest {
@@ -397,10 +353,9 @@ pub(super) async fn on_latest(
                         describe(&error)
                             .context(format!("reading the tags of the mapping {}", mapping.uuid))
                     })?;
-                mapping.ours =
-                    crate::ownership::subscription(identity, &subscriptions.names, |key| {
-                        tags.tags()?.get(key).map(String::as_str)
-                    });
+                mapping.ours = crate::ownership::subscription(identity, |key| {
+                    tags.tags()?.get(key).map(String::as_str)
+                });
             }
             Ok(mapping)
         })
@@ -411,16 +366,14 @@ pub(super) async fn on_latest(
 
 pub(super) fn moved_to_alias(mapping: &OnLatest, alias_arn: &str) -> String {
     format!(
-        "the event source mapping {} from {} starts $LATEST and carries this stage's tags, so this deploy points it at {alias_arn}",
+        "the event source mapping {} from {} starts $LATEST, reads a queue this function consumes and carries this stage's tags, so this deploy points it at {alias_arn}",
         mapping.uuid, mapping.source
     )
 }
 
-/// What a plan says of a mapping that starts the function at `$LATEST`
-/// and is not this stack's: it is left as it is, and what that means.
 pub(super) fn left_on_latest(mapping: &OnLatest, alias_arn: &str) -> String {
     format!(
-        "the event source mapping {} from {} is not this stack's, so it is left starting $LATEST; a deploy changes $LATEST's code and then its configuration, and between the two it can start the new code with the old configuration. Point it at {alias_arn} to have it start what callers reach",
+        "the event source mapping {} from {} stays on $LATEST because its queue or tags do not match. Point it at {alias_arn} to avoid running new code with old settings",
         mapping.uuid, mapping.source
     )
 }
@@ -436,9 +389,9 @@ pub(super) async fn mappings_to_alias(
     identity: spelter::Identity<'_>,
     name: &str,
     alias_arn: &str,
-    subscriptions: &Subscriptions,
+    queues: &BTreeSet<String>,
 ) -> Result<()> {
-    for mapping in on_latest(lambda, identity, name, subscriptions).await? {
+    for mapping in on_latest(lambda, identity, name, queues).await? {
         if !mapping.ours {
             continue;
         }

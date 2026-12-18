@@ -369,6 +369,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     Ok((
                         props::<R, _>(&request.identity, &prior.inputs.props)?,
                         public::<R>(prior.attrs)?,
+                        &prior.inputs.given,
                     ))
                 })
                 .transpose()?;
@@ -403,12 +404,13 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     protected: request.protected,
                     adopting: request.adopting,
                     identity: request.identity,
-                    prior: prior.as_ref().map(|(props, attrs)| Prior { props, attrs }),
+                    prior: prior.as_ref().map(|(props, attrs, given)| Prior {
+                        props,
+                        attrs,
+                        given,
+                    }),
                     props: news.as_ref(),
-                    grants: (
-                        &request.inputs.given,
-                        request.prior.map(|prior| &prior.inputs.given),
-                    ),
+                    grants: &request.inputs.given,
                     changes: &changes,
                 })
                 .await?;
@@ -458,6 +460,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     Ok((
                         props::<R, _>(&request.identity, &prior.inputs.props)?,
                         attrs,
+                        &prior.inputs.given,
                     ))
                 })
                 .transpose()?;
@@ -475,7 +478,11 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     props: &news,
                     secrets: &secrets,
                     given: &request.inputs.given,
-                    prior: prior.as_ref().map(|(props, attrs)| Prior { props, attrs }),
+                    prior: prior.as_ref().map(|(props, attrs, given)| Prior {
+                        props,
+                        attrs,
+                        given,
+                    }),
                     attrs: known.as_ref(),
                     changes: &changes,
                 })

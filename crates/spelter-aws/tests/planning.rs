@@ -30,7 +30,15 @@ impl Provider<Probe> for Platform {
     async fn observe(&self, request: Observe<'_, Probe>) -> Result<Option<Found<Published>>> {
         Ok(request.attrs.cloned().map(Found::ours))
     }
-    async fn apply(&self, _: Apply<'_, Probe>) -> Result<Published> {
+    async fn apply(&self, request: Apply<'_, Probe>) -> Result<Published> {
+        if request.props.revision == 2 {
+            let previous = request.prior.unwrap().given.values().next().unwrap();
+            assert!(previous.wiring.as_plain().is_none());
+            assert_eq!(
+                previous.allow.as_plain().unwrap(),
+                spelter::serde_json::json!(["1"])
+            );
+        }
         Ok(Published {
             name: "public".into(),
         })
@@ -43,8 +51,7 @@ impl Provider<Probe> for Platform {
         let debug = format!("{request:?}");
         assert!(debug.contains("grants"));
         assert!(!debug.contains(CANARY));
-        let (current, prior) = grants;
-        let grant = current.values().next().unwrap();
+        let grant = grants.values().next().unwrap();
         assert!(grant.wiring.as_plain().is_none());
         let revision = request.props.unwrap().revision;
         assert_eq!(
@@ -52,7 +59,7 @@ impl Provider<Probe> for Platform {
             spelter::serde_json::json!([revision.to_string()])
         );
         if revision > 1 {
-            let previous = prior.unwrap().values().next().unwrap();
+            let previous = request.prior.unwrap().given.values().next().unwrap();
             assert!(previous.wiring.as_plain().is_none());
             assert_eq!(
                 previous.allow.as_plain().unwrap(),
@@ -90,5 +97,6 @@ async fn planning_can_compare_grants_without_reading_secrets() -> Result<()> {
     let error = app(3).plan(&options).await.unwrap_err();
     assert!(error.to_string().contains("refused revision"));
     assert!(!format!("{error} {error:?}").contains(CANARY));
+    app(2).deploy(&options).await?;
     Ok(())
 }
