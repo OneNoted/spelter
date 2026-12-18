@@ -479,7 +479,8 @@ impl Engine<'_> {
                 // Ordinary cleanup can abandon an unconfirmed attempt.
                 // A saved delete always authorizes an actual provider call.
                 if old.attrs().is_none() {
-                    self.check_removal(document, row, &old).await?;
+                    let removed = change.action == Action::Delete;
+                    self.check_removal(document, row, &old, removed).await?;
                 }
                 let identity = Identity {
                     stack: &plan.stack,

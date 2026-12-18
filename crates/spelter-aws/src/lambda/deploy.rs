@@ -693,21 +693,44 @@ impl Aws {
 }
 
 /// The props that, when they change, publish a new version and move
-/// callers to it.
-const VERSIONED: [&str; 5] = ["code", "memory", "timeout", "architecture", "env"];
+/// callers to it. Memory and timeout do too, when the value Lambda is
+/// given changes: see [`resized`].
+const VERSIONED: [&str; 3] = ["code", "architecture", "env"];
+
+/// What a function has when its program does not say.
+const DEFAULT_MEMORY: u32 = 256;
+const DEFAULT_TIMEOUT: u32 = 10;
+
+/// Whether a memory or timeout prop that differs changes what Lambda is
+/// given. Writing the default out changes the prop and nothing else. A
+/// record from before the value was kept says 0, and then the prop
+/// decides.
+fn resized(differs: bool, new: u32, recorded: u32) -> bool {
+    differs && (recorded == 0 || new != recorded)
+}
 
 /// What a plan says when callers move off a version whose timeout is
 /// `timeout` seconds and the deploy waits less than that before it
 /// removes the version and what it needs. AWS does not document what
 /// deleting a version does to an invocation still running on it.
+///
+/// A record from before the timeout was kept says 0. The deploy reads the
+/// version's own timeout then, which a plan does not have, so the plan
+/// says what happens if it is longer than the wait.
 fn cut_short(moves: bool, timeout: u32, full: bool) -> Option<String> {
+    if !moves {
+        return None;
+    }
+    let method = ".let_old_invocations_finish() waits the whole timeout";
+    let losing = "an invocation still running on the version callers leave may lose that version and what it needs";
+    if timeout == 0 {
+        let wait = release::drain(LONGEST_TIMEOUT, full);
+        return (!full)
+            .then(|| format!("{losing} after {wait} seconds, if its timeout is longer; {method}"));
+    }
     let timeout = u64::from(timeout);
     let wait = release::drain(timeout, full);
-    (moves && wait < timeout).then(|| {
-        format!(
-            "an invocation still running on the version callers leave may lose that version and what it needs after {wait} of its {timeout} seconds; .let_old_invocations_finish() waits the whole timeout"
-        )
-    })
+    (wait < timeout).then(|| format!("{losing} after {wait} of its {timeout} seconds; {method}"))
 }
 
 fn environment_hash(vars: &HashMap<String, String>) -> Result<String> {
@@ -950,11 +973,15 @@ where
                 forecast = forecast.unknown(|function| &function.secrets_parameter);
             }
             if let Some(note) = request.props.and_then(|props| {
+                let differs =
+                    |prop: &str| request.changes.prop(prop) || request.changes.unknown(prop);
+                let memory = props.memory.unwrap_or(DEFAULT_MEMORY);
+                let timeout = props.timeout.unwrap_or(DEFAULT_TIMEOUT);
                 let moves = prior.attrs.arn != arn
                     || request.changes.given()
-                    || VERSIONED
-                        .iter()
-                        .any(|prop| request.changes.prop(prop) || request.changes.unknown(prop));
+                    || VERSIONED.iter().any(|prop| differs(prop))
+                    || resized(differs("memory"), memory, prior.attrs.memory)
+                    || resized(differs("timeout"), timeout, prior.attrs.timeout);
                 cut_short(moves, prior.attrs.timeout, props.finish_old_invocations)
             }) {
                 forecast = forecast.note(note);
@@ -968,8 +995,8 @@ where
         Ok(match request.props {
             Some(props) => forecast
                 .know(|f| &f.code_sha256, &props.code.sha256)
-                .know(|f| &f.memory, &props.memory.unwrap_or(256))
-                .know(|f| &f.timeout, &props.timeout.unwrap_or(10))
+                .know(|f| &f.memory, &props.memory.unwrap_or(DEFAULT_MEMORY))
+                .know(|f| &f.timeout, &props.timeout.unwrap_or(DEFAULT_TIMEOUT))
                 .know(|f| &f.architecture, &props.architecture)
                 .unknown(|f| &f.environment_sha256),
             None => forecast
@@ -1073,8 +1100,8 @@ where
         let role_arn = ensure_role(&iam, &name, request.identity.instance, parts.role).await?;
         sync_policy(&iam, &name, &widened.statements, &granted).await?;
 
-        let memory = props.memory.unwrap_or(256) as i32;
-        let timeout = props.timeout.unwrap_or(10) as i32;
+        let memory = props.memory.unwrap_or(DEFAULT_MEMORY) as i32;
+        let timeout = props.timeout.unwrap_or(DEFAULT_TIMEOUT) as i32;
         let architecture = match props.architecture {
             Architecture::X86_64 => SdkArchitecture::X8664,
             Architecture::Arm64 => SdkArchitecture::Arm64,
@@ -1379,6 +1406,28 @@ mod tests {
         assert_eq!(cut_short(true, 10, false), None);
         assert_eq!(cut_short(true, 900, true), None);
         assert_eq!(cut_short(true, 1800, true), None);
+        // A record without the timeout: the plan cannot know it, and says
+        // what a longer one would meet.
+        let unknown = cut_short(true, 0, false).unwrap();
+        assert!(
+            unknown.contains("after 60 seconds, if its timeout is longer"),
+            "{unknown}"
+        );
+        assert_eq!(cut_short(true, 0, true), None);
+        assert_eq!(cut_short(false, 0, false), None);
+    }
+
+    #[test]
+    fn writing_a_default_out_moves_no_caller() {
+        use super::{DEFAULT_MEMORY, DEFAULT_TIMEOUT, resized};
+        // The prop goes from unset to its default: Lambda is given the same.
+        assert!(!resized(true, DEFAULT_MEMORY, 256));
+        assert!(!resized(true, DEFAULT_TIMEOUT, 10));
+        // Another value, or a record that never kept one.
+        assert!(resized(true, 512, 256));
+        assert!(resized(true, DEFAULT_TIMEOUT, 0));
+        // The prop does not differ.
+        assert!(!resized(false, 512, 256));
     }
 
     #[test]

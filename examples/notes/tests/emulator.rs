@@ -1657,25 +1657,32 @@ async fn a_version_still_draining_stays_until_its_time_is_up_when_the_next_deplo
     // whatever the deploy is doing, and after the deploy it is gone.
     let deploy = rewired.deploy(READS);
     let watch = async {
+        let mut seen = 0;
         loop {
             let versions = kill::published(&lambda, &function).await?;
             // Read after the list, so a version missing from it went
             // before this moment.
             let now = release_now();
             if now >= until {
-                return Ok::<_, spelter::Error>(());
+                return Ok::<_, spelter::Error>(seen);
             }
             assert!(
                 versions.contains(&old),
                 "version {old} was deleted {} seconds before its drain was up: {versions:?}",
                 until - now
             );
+            seen += 1;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
     let (deployed, watched) = tokio::join!(deploy, watch);
     deployed?;
-    watched?;
+    // On a machine so busy that the drain was over before the first look,
+    // nothing was tested: fail rather than pass on that.
+    assert!(
+        watched? > 0,
+        "the drain of {old} was over before the watch first looked; run it again"
+    );
     assert!(release_now() >= until, "the deploy did not wait for {old}");
     let versions = kill::published(&lambda, &function).await?;
     assert!(
@@ -2120,54 +2127,195 @@ async fn a_function_log_group_tagged_by_another_instance_is_not_touched() -> Res
 /// own untagged group of a function this stack deployed. One tagged by
 /// another instance is someone else's even under the name of this stack's
 /// function: drift says so, and a deploy and a destroy refuse to touch it.
+/// The refusal names two ways out, and each works.
 async fn group_of_another_instance() -> Result<()> {
     let config = spelter_aws::emulator::config().await?;
     let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let lambda = aws_sdk_lambda::Client::new(&config);
     let iam = aws_sdk_iam::Client::new(&config);
     let options = Options::stage("test");
-    let stack = unique("notes-other-group");
+    for way_out in ["given back", "forgotten"] {
+        let stack = unique("notes-other-group");
+        let state = MemoryState::new();
+        let app = || logged(&stack, &state, config.clone(), true);
+        let deployed = app().deploy(&options).await?;
+        let function: String = deployed.output("function")?;
+        let group = format!("/aws/lambda/{function}");
+        let arn = format!(
+            "{}:log-group:{group}",
+            deployed_role_arn_prefix(&iam, &function).await?
+        );
+        logs.tag_resource()
+            .resource_arn(&arn)
+            .tags("spelter:instance", "someone-else")
+            .send()
+            .await?;
+
+        let report = app().drift(&options).await?;
+        assert_eq!(report.resources["ApiLogs"], spelter::Drift::Unowned);
+        let refused = app().deploy(&options).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("owned by another party"),
+            "{refused}"
+        );
+        let refused = app().destroy(&options).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("ApiLogs no longer owns")
+                && refused.contains("Give it back to ApiLogs")
+                && refused.contains("cargo spelter state delete ApiLogs"),
+            "{refused}"
+        );
+        assert_eq!(
+            groups_named(&logs, &group).await?,
+            std::slice::from_ref(&group)
+        );
+
+        if way_out == "given back" {
+            // Without another instance's tag it is this stack's by its
+            // record, and goes with the stage.
+            logs.untag_resource()
+                .resource_arn(&arn)
+                .tag_keys("spelter:instance")
+                .send()
+                .await?;
+            assert!(app().plan(&options).await?.is_noop());
+            app().destroy(&options).await?;
+            assert!(groups_named(&logs, &group).await?.is_empty());
+        } else {
+            // The stack forgets the group. The destroy then takes the
+            // function, whose delete looks for a group it still answers
+            // for, and leaves this one to whoever tagged it.
+            app().forget_state(&options, "ApiLogs").await?;
+            app().destroy(&options).await?;
+            assert!(
+                kill::function_named(&lambda, &function).await?.is_none(),
+                "the function is still there"
+            );
+            assert_eq!(
+                groups_named(&logs, &group).await?,
+                std::slice::from_ref(&group),
+                "the function's delete took a group tagged by another instance"
+            );
+            logs.delete_log_group()
+                .log_group_name(&group)
+                .send()
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn an_untagged_group_is_taken_only_under_a_function_this_stage_deployed() -> Result<()> {
+    with_local_bootstrap(untagged_group()).await?
+}
+
+/// Lambda tags nothing it makes, so an untagged group under a function's
+/// name says nothing of whose it is. Its function does: the group is this
+/// stack's only if this stack and stage deployed that function. Under the
+/// name of no function, or of another stack's, it is someone else's.
+async fn untagged_group() -> Result<()> {
+    use spelter_aws::logs;
+    let config = spelter_aws::emulator::config().await?;
+    let client = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let options = Options::stage("test");
+    // A stack that declares the log group of a function by its name.
+    let claiming = |stack: &str, state: &MemoryState, function: &str| {
+        let function = function.to_owned();
+        Stack::new(stack)
+            .state(state.clone())
+            .provide(spelter_aws::Aws::from_config(config.clone()))
+            .program(move |cx| {
+                let function = function.clone();
+                async move {
+                    cx.add(
+                        logs::Group::new("Taken", format!("/aws/lambda/{function}"))
+                            .function(function),
+                    );
+                    Ok(outputs! {})
+                }
+            })
+    };
+    let refused = |error: spelter::Error| {
+        let error = error.to_string();
+        assert!(
+            error.contains("already exists") && error.contains("--adopt"),
+            "{error}"
+        );
+    };
+
+    // No such function.
+    let stack = unique("notes-untagged");
+    let nobody = format!("{stack}-nobody");
+    let group = format!("/aws/lambda/{nobody}");
+    client
+        .create_log_group()
+        .log_group_name(&group)
+        .send()
+        .await?;
     let state = MemoryState::new();
-    let app = || logged(&stack, &state, config.clone(), true);
-    let deployed = app().deploy(&options).await?;
-    let function: String = deployed.output("function")?;
-    let group = format!("/aws/lambda/{function}");
-    let arn = format!(
-        "{}:log-group:{group}",
-        deployed_role_arn_prefix(&iam, &function).await?
+    refused(
+        claiming(&stack, &state, &nobody)
+            .deploy(&options)
+            .await
+            .map(drop)
+            .unwrap_err(),
     );
-    logs.tag_resource()
-        .resource_arn(&arn)
-        .tags("spelter:instance", "someone-else")
+    client
+        .delete_log_group()
+        .log_group_name(&group)
         .send()
         .await?;
 
-    let report = app().drift(&options).await?;
-    assert_eq!(report.resources["ApiLogs"], spelter::Drift::Unowned);
-    let refused = app().deploy(&options).await.unwrap_err();
-    assert!(
-        refused.to_string().contains("owned by another party"),
-        "{refused}"
-    );
-    let refused = app().destroy(&options).await.unwrap_err();
-    assert!(
-        refused.to_string().contains("ApiLogs no longer owns"),
-        "{refused}"
+    // A function another stack deployed, whose group lost every tag.
+    let other = unique("notes-untagged-other");
+    let other_state = MemoryState::new();
+    let deployed = logged(&other, &other_state, config.clone(), true)
+        .deploy(&options)
+        .await?;
+    let function: String = deployed.output("function")?;
+    let group = format!("/aws/lambda/{function}");
+    let found = client
+        .describe_log_groups()
+        .log_group_name_prefix(&group)
+        .send()
+        .await?;
+    let arn = found.log_groups()[0].log_group_arn().unwrap().to_owned();
+    let tags = client
+        .list_tags_for_resource()
+        .resource_arn(&arn)
+        .send()
+        .await?;
+    let keys: Vec<String> = tags
+        .tags()
+        .into_iter()
+        .flatten()
+        .map(|t| t.0.clone())
+        .collect();
+    client
+        .untag_resource()
+        .resource_arn(&arn)
+        .set_tag_keys(Some(keys))
+        .send()
+        .await?;
+    refused(
+        claiming(&stack, &state, &function)
+            .deploy(&options)
+            .await
+            .map(drop)
+            .unwrap_err(),
     );
     assert_eq!(
-        groups_named(&logs, &group).await?,
+        groups_named(&client, &group).await?,
         std::slice::from_ref(&group)
     );
 
-    // Given back, without another instance's tag, it is this stack's by
-    // its record, and goes with the stage.
-    logs.untag_resource()
-        .resource_arn(&arn)
-        .tag_keys("spelter:instance")
-        .send()
+    // The stack that deployed the function has the group by its record.
+    logged(&other, &other_state, config.clone(), true)
+        .destroy(&options)
         .await?;
-    assert!(app().plan(&options).await?.is_noop());
-    app().destroy(&options).await?;
-    assert!(groups_named(&logs, &group).await?.is_empty());
+    assert!(groups_named(&client, &group).await?.is_empty());
     Ok(())
 }
 

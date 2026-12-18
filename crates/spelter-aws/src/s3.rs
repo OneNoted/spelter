@@ -163,12 +163,12 @@ bucket_capability! {
     /// declare! { pub Photos: s3::Bucket = s3::Bucket::new("Photos"); }
     ///
     /// #[derive(Bindings)]
-    /// struct Api {
+    /// struct ApiDeps {
     ///     photos: s3::GetObject<Photos>,
     /// }
     ///
-    /// async fn thumbnail(api: &Api) -> Result<Option<Vec<u8>>> {
-    ///     api.photos.get("cat.jpg").await
+    /// async fn thumbnail(deps: &ApiDeps) -> Result<Option<Vec<u8>>> {
+    ///     deps.photos.get("cat.jpg").await
     /// }
     /// ```
     GetObject, may = "read", actions = ["s3:GetObject"], list_bucket = true

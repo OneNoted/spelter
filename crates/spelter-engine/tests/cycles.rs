@@ -190,7 +190,14 @@ fn a_transfer_of_the_retiring_peer_stops_the_whole_cycle_before_writes() {
         world.cloud.insert_foreign(retiring);
         world.cloud.clear_log();
         let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
-        assert!(error.to_string().contains("no longer owns"), "{error}");
+        // A replaced generation: forgetting A would also forget what
+        // replaces it, so the refusal names only the way out that works.
+        assert!(
+            error.to_string().ends_with(
+                "A no longer owns its object: something else holds it now, so it is not deleted. Give it back to A"
+            ),
+            "{error}"
+        );
         assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
         assert_eq!(world.rows("unit"), before);
         assert!(world.cloud.get(retiring).unwrap().owner.is_none());

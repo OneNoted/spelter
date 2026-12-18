@@ -214,22 +214,23 @@ const HANDLER_FIELD: &str = "@handler";
 /// declare! {
 ///     pub Notes: s3::Bucket = s3::Bucket::new("Notes");
 ///     /// Invoked with a note's name; answers with its text.
-///     pub Read: lambda::Function<Reader, String, Option<String>> =
+///     pub Read: lambda::Function<ReadDeps, String, Option<String>> =
 ///         lambda::Function::new("Read").handler(read);
 /// }
 ///
 /// #[derive(Bindings)]
-/// pub struct Reader {
+/// pub struct ReadDeps {
 ///     notes: s3::GetObject<Notes>,
 /// }
 ///
-/// async fn read(reader: &Reader, name: String) -> Result<Option<String>, lambda::Error> {
-///     Ok(reader.notes.get_string(&name).await?)
+/// async fn read(deps: &ReadDeps, name: String) -> Result<Option<String>, lambda::Error> {
+///     Ok(deps.notes.get_string(&name).await?)
 /// }
 ///
-/// async fn serve(reader: &Reader, request: lambda::Request) -> Result<String, lambda::Error> {
+/// // Two functions can be given the same things.
+/// async fn serve(deps: &ReadDeps, request: lambda::Request) -> Result<String, lambda::Error> {
 ///     let name = request.uri().path().trim_start_matches('/');
-///     Ok(reader.notes.get_string(name).await?.unwrap_or_default())
+///     Ok(deps.notes.get_string(name).await?.unwrap_or_default())
 /// }
 ///
 /// async fn stack(cx: Scope) -> Result<Outputs> {
@@ -573,12 +574,12 @@ pub(crate) fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<Str
 /// }
 ///
 /// #[derive(Bindings)]
-/// struct Api {
+/// struct ApiDeps {
 ///     stripe: lambda::SecretValue<StripeKey>,
 /// }
 ///
-/// fn key(api: &Api) -> &str {
-///     api.stripe.expose()
+/// fn key(deps: &ApiDeps) -> &str {
+///     deps.stripe.expose()
 /// }
 /// ```
 pub struct SecretValue<S> {

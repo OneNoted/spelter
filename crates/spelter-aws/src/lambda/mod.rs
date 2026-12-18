@@ -13,19 +13,19 @@
 //!
 //! /// Application dependencies. The execution role also permits logging.
 //! #[derive(Bindings)]
-//! struct Api {
+//! struct ApiDeps {
 //!     photos: s3::GetObject<Photos>,
 //! }
 //!
-//! async fn serve(api: &Api, request: lambda::Request) -> Result<lambda::Response<lambda::Body>, lambda::Error> {
+//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<lambda::Response<lambda::Body>, lambda::Error> {
 //!     let key = request.uri().path().trim_start_matches('/');
-//!     Ok(match api.photos.get(key).await? {
+//!     Ok(match deps.photos.get(key).await? {
 //!         Some(bytes) => lambda::Response::new(bytes.into()),
 //!         None => lambda::Response::builder().status(404).body("not found".into())?,
 //!     })
 //! }
 //!
-//! fn api() -> lambda::Function<Api, lambda::Request> {
+//! fn api() -> lambda::Function<ApiDeps, lambda::Request> {
 //!     lambda::Function::new("Api").handler(serve).url(true)
 //! }
 //! ```
@@ -42,7 +42,7 @@
 //! function callable with `Invoke` (with the `invoke` feature). See
 //! [`Trigger`].
 //!
-//! The types rule out these mistakes. `api.photos.put(...)` does not
+//! The types rule out these mistakes. `deps.photos.put(...)` does not
 //! compile, because reading was all that was granted. A function without a
 //! handler cannot be declared, and only an HTTP function has a URL.
 //! Invoking a function with the wrong event, or reading the wrong reply,

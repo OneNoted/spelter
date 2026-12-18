@@ -377,6 +377,31 @@ fn kept_earlier() -> Error {
     )
 }
 
+impl Engine<'_> {
+    /// A generation of `row` that the deploy was to delete is no longer
+    /// its resource's: something else holds the object now. `removed`
+    /// says the deploy removes the resource, not one generation of it for
+    /// a replacement.
+    ///
+    /// Giving the object back always works. Forgetting the resource is
+    /// offered only where it leaves nothing else of it behind: the
+    /// resource is going, and this generation is all it has.
+    pub(crate) fn lost(&self, row: &Row, removed: bool) -> Error {
+        let id = row.id();
+        let whole =
+            removed && row.retired().is_empty() && row.status() == Status::Live && !row.protect();
+        let advice = if whole {
+            let forget = (self.options.advise)(&Advice::Forget { id: id.to_owned() });
+            format!("Give it back to {id}, or leave it where it is. {forget}")
+        } else {
+            format!("Give it back to {id}")
+        };
+        Error::conflict(format!(
+            "{id} no longer owns its object: something else holds it now, so it is not deleted. {advice}"
+        ))
+    }
+}
+
 /// The generations of a stage, by instance: which resource each belongs
 /// to, and which resources the program declares.
 pub(crate) struct Generations {

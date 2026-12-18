@@ -1485,6 +1485,34 @@ fn a_late_replacement_cannot_override_protection_even_with_approval() {
     assert_eq!(world.row("Data").unwrap().status(), Status::Live);
 }
 
+/// Something else took the object of a resource the stack removes. The
+/// refusal deletes nothing and names both ways out, since forgetting the
+/// resource leaves nothing else of it behind.
+#[test]
+fn removing_a_resource_whose_object_changed_hands_names_both_ways_out() {
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    world.cloud.insert_foreign("target");
+    world.cloud.clear_log();
+    let error = world.destroy("unit").unwrap_err().to_string();
+    assert!(
+        error.ends_with(
+            "Data no longer owns its object: something else holds it now, so it is not deleted. Give it back to Data, or leave it where it is. To leave it and forget Data: cargo spelter state delete Data"
+        ),
+        "{error}"
+    );
+    assert!(
+        world
+            .cloud
+            .log()
+            .iter()
+            .all(|call| !call.starts_with("delete")),
+        "{:?}",
+        world.cloud.log()
+    );
+    assert_eq!(world.cloud.get("target").unwrap().owner, None);
+}
+
 #[test]
 fn a_replacement_rechecks_a_name_taken_after_planning() {
     let world = World::new();

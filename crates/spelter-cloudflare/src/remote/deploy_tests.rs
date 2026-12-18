@@ -1011,10 +1011,7 @@ mod recreated {
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            error.ends_with("no longer owns the target scheduled for deletion"),
-            "{error}"
-        );
+        assert!(error.contains("no longer owns its object"), "{error}");
         let account = account.lock().unwrap();
         assert!(
             account.writes[writes..].is_empty(),

@@ -91,9 +91,7 @@ async fn tags(logs: &aws_sdk_cloudwatchlogs::Client, arn: &str) -> Result<HashMa
 /// Whose a group is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
-    /// This instance's: it carries this instance's tag, or it was applied
-    /// as this instance's before, or it is the group Lambda made for this
-    /// stack's function before the group was a resource.
+    /// This instance's, by one of the kinds of evidence [`evidence`] takes.
     This,
     /// Made by its function's deploy, which could not wait for this
     /// instance (see [`MADE_FOR`]), and not yet applied as this
@@ -107,16 +105,28 @@ enum Owner {
 #[derive(Debug, PartialEq, Eq)]
 enum Evidence {
     Is(Owner),
-    /// No tags at all, under the name of a function: the group Lambda
-    /// makes when a function first logs, if that function is one spelter
-    /// deployed. Lambda tags nothing it makes.
+    /// No tags at all, under the name of a function, and never applied as
+    /// this instance's: the group Lambda makes when a function first logs.
+    /// Lambda tags nothing it makes, so the tags cannot say whose it is;
+    /// its function can.
     MadeByLambda,
 }
 
 /// Whose a group is, from its tags: `identity` is this group's,
 /// `function` the function it is declared for, and `recorded` whether it
-/// was applied as this instance's before. A tag of another instance
-/// always means someone else's.
+/// was applied as this instance's before. A name alone is never evidence.
+///
+/// - A tag of this instance means this instance's, and a tag of another
+///   always means someone else's.
+/// - With no instance tag, a group that is not a function's is this
+///   instance's only if it was recorded and still carries this stack's,
+///   stage's and resource's tags, as every AWS resource is judged.
+/// - With no instance tag, a function's group tagged as made for that
+///   function is the one its deploy made, and one tagged as made for
+///   another function is someone else's, recorded or not.
+/// - Otherwise a function's group that was recorded is this instance's,
+///   one with no tags at all is Lambda's own, and one that carries only
+///   other tags is someone else's: a person put them there.
 fn evidence(
     identity: Identity<'_>,
     function: Option<&str>,
@@ -147,14 +157,32 @@ fn evidence(
     }
 }
 
-/// Whether `function` is a Lambda function spelter deployed: it carries
-/// an instance tag. Its name ends in a suffix only that instance has.
-async fn deployed_by_spelter(config: &aws_config::SdkConfig, function: &str) -> Result<bool> {
+/// Whether `function` is a Lambda function that the stack and stage of
+/// `identity` deployed: it carries their tags. Its name ends in a suffix
+/// only that function's instance has, so the untagged group under its name
+/// is the one Lambda made for it.
+///
+/// Lambda leaves a function's tags out when the caller may not list them
+/// (<https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html>).
+/// That is not an answer, and is refused as one.
+async fn deployed_here(
+    config: &aws_config::SdkConfig,
+    identity: Identity<'_>,
+    function: &str,
+) -> Result<bool> {
     let lambda = aws_sdk_lambda::Client::new(config);
     match lambda.get_function().function_name(function).send().await {
-        Ok(found) => Ok(found
-            .tags()
-            .is_some_and(|tags| tags.contains_key(ownership::INSTANCE))),
+        Ok(found) => {
+            if let Some(error) = found.tags_error() {
+                return Err(Error::conflict(format!(
+                    "cannot read the tags of function {function}, which say whether its log group is this stack's: {}. The deployer needs lambda:ListTags",
+                    error.message()
+                )));
+            }
+            Ok(found.tags().is_some_and(|tags| {
+                ownership::of_stage(identity, |key| tags.get(key).map(String::as_str))
+            }))
+        }
         Err(error) if is_missing(&error) => Ok(false),
         Err(error) => Err(describe(&error).context(format!("looking up function {function}"))),
     }
@@ -174,7 +202,7 @@ async fn owner(
         Evidence::Is(owner) => owner,
         Evidence::MadeByLambda => {
             let function = function.unwrap_or_default();
-            if deployed_by_spelter(aws.config().await, function).await? {
+            if deployed_here(aws.config().await, identity, function).await? {
                 Owner::This
             } else {
                 Owner::Other
@@ -183,20 +211,12 @@ async fn owner(
     })
 }
 
-/// Delete the log group of `function` if the function still answers for
-/// it: its deploy made the group and the group's own resource has not
-/// applied it yet, or Lambda made it before the group was a resource.
-/// Either way no resource in state holds it, and the group goes with its
-/// function. A group carrying an instance tag is its resource's to delete.
-pub(crate) async fn delete_unclaimed(
-    logs: &aws_sdk_cloudwatchlogs::Client,
-    function: &str,
-) -> Result<()> {
-    let name = crate::lambda::log_group_name(function);
-    let Some(group) = find(logs, &name).await? else {
-        return Ok(());
-    };
-    let tags = tags(logs, &arn(&group)?).await?;
+/// Whether the group of `function` with these tags is one its function
+/// still answers for: no resource has applied it, and either the
+/// function's deploy made it or Lambda did. A group that carries any
+/// instance tag is its resource's to delete or someone else's, and so is
+/// one that a person tagged or that was made for another function.
+fn unclaimed(function: &str, tags: &HashMap<String, String>) -> bool {
     // Without an instance tag, the identity passed is never compared.
     let nobody = Identity {
         stack: "",
@@ -205,12 +225,32 @@ pub(crate) async fn delete_unclaimed(
         instance: "",
         naming_id: None,
     };
-    let unclaimed = !tags.contains_key(ownership::INSTANCE)
+    !tags.contains_key(ownership::INSTANCE)
         && matches!(
-            evidence(nobody, Some(function), false, &tags),
+            evidence(nobody, Some(function), false, tags),
             Evidence::Is(Owner::Made) | Evidence::MadeByLambda
-        );
-    if !unclaimed {
+        )
+}
+
+/// Delete the log group of `function` if the function still answers for
+/// it (see [`unclaimed`]). Either way no resource in state holds it, and
+/// the group goes with its function.
+///
+/// Only the delete of a function reaches this, and the engine deletes
+/// only a generation its state records. That record stands here for what
+/// the group's own resource asks the function's tags: the function was
+/// this stack's, under a name only its instance has. It still holds when
+/// the function is already gone, as on a retry after a crash, where the
+/// tags can no longer be asked.
+pub(crate) async fn delete_unclaimed(
+    logs: &aws_sdk_cloudwatchlogs::Client,
+    function: &str,
+) -> Result<()> {
+    let name = crate::lambda::log_group_name(function);
+    let Some(group) = find(logs, &name).await? else {
+        return Ok(());
+    };
+    if !unclaimed(function, &tags(logs, &arn(&group)?).await?) {
         return Ok(());
     }
     match logs.delete_log_group().log_group_name(&name).send().await {
@@ -413,7 +453,7 @@ impl Provider<Group> for Aws {
 
 #[cfg(test)]
 mod tests {
-    use super::{Evidence, GroupProps, MADE_FOR, Owner, check, evidence};
+    use super::{Evidence, GroupProps, MADE_FOR, Owner, check, evidence, unclaimed};
     use crate::ownership::INSTANCE;
     use spelter::Identity;
     use std::collections::HashMap;
@@ -471,6 +511,29 @@ mod tests {
         ]);
         assert_eq!(evidence(i1, None, true, &labelled), is(Owner::This));
         assert_eq!(evidence(i1, None, false, &labelled), is(Owner::Other));
+    }
+
+    #[test]
+    fn a_function_answers_only_for_a_group_no_one_has_claimed_or_marked() {
+        let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        // Its deploy made the group, or Lambda did: it goes with the
+        // function.
+        assert!(unclaimed("api-abc", &tags(&[(MADE_FOR, "api-abc")])));
+        assert!(unclaimed("api-abc", &tags(&[])));
+        // Any instance tag: its resource's to delete, or someone else's.
+        assert!(!unclaimed("api-abc", &tags(&[(INSTANCE, "i1")])));
+        assert!(!unclaimed(
+            "api-abc",
+            &tags(&[(INSTANCE, "i2"), (MADE_FOR, "api-abc")])
+        ));
+        // Made for another function, or marked by a person.
+        assert!(!unclaimed("api-abc", &tags(&[(MADE_FOR, "api-xyz")])));
+        assert!(!unclaimed("api-abc", &tags(&[("team", "audit")])));
     }
 
     fn props(name: &str, retention: Option<u32>, function: Option<&str>) -> GroupProps {

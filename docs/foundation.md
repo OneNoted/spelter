@@ -514,12 +514,12 @@ impl NoteStore for NotesInS3 {
 }
 
 #[derive(Bindings)]
-struct Api<S> {
+struct ApiDeps<S> {
     notes: S,
 }
 
-async fn serve<S: NoteStore>(api: &Api<S>, request: Request) -> ... {
-    api.notes.find(name).await
+async fn serve<S: NoteStore>(deps: &ApiDeps<S>, request: Request) -> ... {
+    deps.notes.find(name).await
 }
 ```
 

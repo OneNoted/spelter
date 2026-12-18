@@ -27,6 +27,12 @@ pub enum Advice {
         /// What is in it and kept.
         contained: String,
     },
+    /// The resource `id` no longer holds its object, and the stack can
+    /// stop managing it without touching the object.
+    Forget {
+        /// The resource whose object someone else holds.
+        id: String,
+    },
 }
 
 impl Advice {
@@ -43,6 +49,9 @@ impl Advice {
             } => format!(
                 "Keep {container} with .retain(), or let {contained} go with it: .destroy() on {contained}"
             ),
+            Advice::Forget { id } => {
+                format!("To leave it and forget {id}: cargo spelter state delete {id}")
+            }
         }
     }
 }

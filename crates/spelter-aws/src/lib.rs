@@ -33,13 +33,13 @@
 //! }
 //!
 //! #[derive(Bindings)]
-//! struct Api {
+//! struct ApiDeps {
 //!     notes: s3::GetObject<Notes>,
 //! }
 //!
-//! async fn serve(api: &Api, request: lambda::Request) -> Result<String, lambda::Error> {
+//! async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<String, lambda::Error> {
 //!     let key = request.uri().path().trim_start_matches('/');
-//!     Ok(api.notes.get_string(key).await?.unwrap_or_else(|| "no such note".to_string()))
+//!     Ok(deps.notes.get_string(key).await?.unwrap_or_else(|| "no such note".to_string()))
 //! }
 //!
 //! fn main() -> App {

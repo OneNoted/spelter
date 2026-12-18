@@ -20,6 +20,12 @@ pub(crate) fn tags(id: Identity<'_>) -> impl Iterator<Item = (String, String)> {
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
 }
 
+/// Whether the tags are those of an object that the stack and stage of
+/// `id` deployed, whichever resource and instance of theirs it is.
+pub(crate) fn of_stage<'a>(id: Identity<'_>, tag: impl Fn(&str) -> Option<&'a str>) -> bool {
+    tag(STACK) == Some(id.stack) && tag(STAGE) == Some(id.stage) && tag(INSTANCE).is_some()
+}
+
 /// Buckets and queues deployed before the instance tag was added had
 /// three logical labels. Honor those only with a recorded generation.
 /// A matching logical name must never override a different instance.
@@ -71,5 +77,43 @@ mod tests {
         assert!(!check(moved, false, &current));
         current.remove(ID);
         assert!(!check(first, true, &current));
+    }
+
+    #[test]
+    fn an_object_is_of_a_stage_only_with_its_stack_its_stage_and_an_instance() {
+        let function = Identity {
+            stack: "notes",
+            stage: "test",
+            id: "Api",
+            instance: "a",
+            naming_id: None,
+        };
+        let group = Identity {
+            id: "ApiLogs",
+            instance: "b",
+            ..function
+        };
+        let mut current: BTreeMap<_, _> = tags(function).collect();
+        let check = |id, current: &BTreeMap<String, String>| {
+            of_stage(id, |key| current.get(key).map(String::as_str))
+        };
+        // Another resource of the same stack and stage.
+        assert!(check(group, &current));
+        assert!(!check(
+            Identity {
+                stage: "prod",
+                ..group
+            },
+            &current
+        ));
+        assert!(!check(
+            Identity {
+                stack: "billing",
+                ..group
+            },
+            &current
+        ));
+        current.remove(INSTANCE);
+        assert!(!check(group, &current));
     }
 }

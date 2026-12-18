@@ -235,7 +235,7 @@ use spelter::Bindings;
 use spelter_aws::s3;
 
 #[derive(Bindings)]
-struct Archive {
+struct ArchiveDeps {
     history: s3::GetObjectVersion<notes::Notes>,
 }
 ```
@@ -263,16 +263,18 @@ supporting resources.
 
 The deployer needs, for a function:
 
-- Lambda: `GetFunction`, `GetFunctionConfiguration`, `ListFunctions`,
-  `CreateFunction` with `TagResource`, `UpdateFunctionCode`,
-  `UpdateFunctionConfiguration`, `DeleteFunction`, `PublishVersion`,
-  `ListVersionsByFunction`, `GetAlias`, `CreateAlias`, `UpdateAlias`,
-  `GetFunctionUrlConfig`, `CreateFunctionUrlConfig`,
+- Lambda: `GetFunction` and `ListTags`, `GetFunctionConfiguration`,
+  `ListFunctions`, `CreateFunction` with `TagResource`,
+  `UpdateFunctionCode`, `UpdateFunctionConfiguration`, `DeleteFunction`,
+  `PublishVersion`, `ListVersionsByFunction`, `GetAlias`, `CreateAlias`,
+  `UpdateAlias`, `GetFunctionUrlConfig`, `CreateFunctionUrlConfig`,
   `DeleteFunctionUrlConfig`, `GetPolicy`, `AddPermission` and
   `RemovePermission`, and for a queue's mapping
   `CreateEventSourceMapping`, `GetEventSourceMapping`,
-  `ListEventSourceMappings`, `UpdateEventSourceMapping`,
-  `DeleteEventSourceMapping` and `ListTags`.
+  `ListEventSourceMappings`, `UpdateEventSourceMapping` and
+  `DeleteEventSourceMapping`. Without `ListTags`, Lambda leaves a
+  function's tags out of its answer, and a deploy stops because it cannot
+  confirm whose the function or its log group is.
 - IAM: `CreateRole` with `TagRole`, `GetRole`, `PassRole`,
   `GetRolePolicy`, `PutRolePolicy`, `DeleteRolePolicy`,
   `ListAttachedRolePolicies`, `DetachRolePolicy` (for roles an earlier
@@ -386,13 +388,17 @@ events are kept with `.log_retention(days)`, one of the values
 [CloudWatch Logs accepts](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutRetentionPolicy.html);
 without it they are kept for ever.
 
-A group is the stack's by evidence: its `spelter:instance` tag, its record
-in state, or, for the untagged group Lambda made for a function deployed
-before the group was a resource, the function's own instance tag. That
-group is taken over on the next deploy. A group tagged by another instance
-is someone else's, even under the function's name: drift reports it as
-`unowned`, and a deploy or destroy refuses to touch it. Any other group is
-taken over only with `--adopt`.
+A group is the stack's by evidence, never by its name alone: its
+`spelter:instance` tag, or its record in state, or, for the untagged group
+Lambda made for a function deployed before the group was a resource, the
+tags of that function, which must be this stack's and stage's. That group
+is taken over on the next deploy. A group tagged by another instance is
+someone else's, even under the function's name: drift reports it as
+`unowned`, and a deploy or destroy refuses to touch it. The refusal says
+how to go on: give the group back by removing that tag, or have the stack
+forget it with `cargo spelter state delete ApiLogs`, which leaves the
+group where it is. Any other group, such as one a person tagged, is taken
+over only with `--adopt`, and nothing deletes it when its function goes.
 
 A companion is ordered after the resource it goes with, and the group's
 name comes from the function's. So that no version callers can reach is

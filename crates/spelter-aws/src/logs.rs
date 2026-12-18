@@ -28,13 +28,24 @@ pub struct GroupAttrs {
 /// destroyed or replaced takes its log history with it. Set its retention
 /// with the function's `log_retention`.
 ///
-/// A group is this stack's by evidence: it carries this instance's tag,
-/// it was applied as this instance's before, or it is the untagged group
-/// Lambda made for a function spelter deployed, before the group was a
-/// resource. A group tagged by another instance is someone else's, even
-/// under the name of this stack's function, and so is any other group of
-/// the same name. Someone else's group is taken over only when adoption
-/// is asked for.
+/// A group is this stack's by evidence, never by its name alone:
+///
+/// - It carries this instance's tag.
+/// - It carries no instance tag and was applied as this instance's
+///   before. A group that is not a function's must then still carry this
+///   stack's, stage's and resource's tags.
+/// - Its function's deploy made it a moment before, and tagged it as made
+///   for that function. Its resource then creates it, as its plan said, by
+///   taking it over.
+/// - It has no tags at all and is under the name of a function that this
+///   stack and stage deployed: the group Lambda made for that function
+///   before the group was a resource.
+///
+/// Any other group of the same name is someone else's: one tagged by
+/// another instance, even under the name of this stack's function, one
+/// made for another function, and one that carries only tags a person
+/// put there. Someone else's group is taken over only when adoption is
+/// asked for, and nothing deletes it when its function goes.
 #[spelter::resource("AWS.Logs.LogGroup", attrs = GroupAttrs, provider = Aws)]
 pub struct Group {
     /// The group's name. Changing it replaces the group.

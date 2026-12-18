@@ -140,7 +140,7 @@ Method: standalone projects in `/tmp` pointing at this checkout with
 
 ## Run it
 
-Use Linux, Python 3, Rust and the [Worker tools](cloudflare.md#local-services).
+Use Linux, Python 3, Rust and the [Worker tools](cloudflare.md#local-development).
 Install the matching `wasm-bindgen-cli` for the fast development build.
 The Alchemy comparison also needs Node.js, npm and Bun. Keep port 8777 free.
 From the checkout root, prepare the dependencies once.

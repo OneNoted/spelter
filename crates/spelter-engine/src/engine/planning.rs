@@ -56,7 +56,8 @@ impl Engine<'_> {
                 // Ordinary cleanup can abandon an unconfirmed attempt without
                 // touching a foreign object. Saved deletes check these too.
                 if old.attrs().is_some() {
-                    self.check_removal(document, row, &old).await?;
+                    let removed = change.action == Action::Delete;
+                    self.check_removal(document, row, &old, removed).await?;
                 }
             }
         }
@@ -68,6 +69,7 @@ impl Engine<'_> {
         document: &Document,
         row: &Row,
         old: &spelter_core::Retired,
+        removed: bool,
     ) -> Result<()> {
         let provider = self.provider_of(row, old.provider())?;
         let identity = Identity {
@@ -87,10 +89,7 @@ impl Engine<'_> {
             })
             .await?;
         if live.is_some_and(|object| !object.is_ours()) {
-            return Err(Error::conflict(format!(
-                "{} no longer owns the target scheduled for deletion",
-                row.id()
-            )));
+            return Err(self.lost(row, removed));
         }
         Ok(())
     }

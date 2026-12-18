@@ -285,7 +285,7 @@ impl LocalLambda {
     }
 
     /// What a deploy wires to the function, by field: for
-    /// `struct Api { notes: s3::GetObject<Notes> }`, `{"notes": "<bucket>"}`.
+    /// `struct ApiDeps { notes: s3::GetObject<Notes> }`, `{"notes": "<bucket>"}`.
     /// A deploy works this out from the function's bindings; a test that
     /// starts the function by hand says it here.
     pub fn wiring(&self, wiring: &Value) -> Vec<(String, String)> {
