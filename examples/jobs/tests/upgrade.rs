@@ -348,7 +348,7 @@ async fn left_alone() -> Result<()> {
     assert!(
         plan.contains(&format!(
             "the event source mapping {ours} from arn:aws:sqs:"
-        )) && plan.contains("carries this stage's tags, so it is pointed at"),
+        )) && plan.contains("carries this stage's tags, so this deploy points it at"),
         "the plan does not name the mapping {ours} it moves:\n{plan}"
     );
     now(config.clone()).deploy(&options).await?;

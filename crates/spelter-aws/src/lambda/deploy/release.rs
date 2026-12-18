@@ -49,11 +49,13 @@
 //!    reached `$LATEST`. Before anything here changes it, `$LATEST` is
 //!    published as it is and the alias is created on that version.
 //!
-//!    Before `$LATEST` changes, on every deploy, each event source mapping
+//!    On every deploy, before `$LATEST` changes, each event source mapping
 //!    that starts the function unqualified and carries this stage's tags
 //!    is pointed at the alias, so it starts the earlier code with its
 //!    earlier configuration until step 7: a mapping from before aliases,
-//!    or one somebody pointed back since. The plan names each. The tags
+//!    or one somebody pointed back since. The plan names each, whatever
+//!    else the deploy changes. Only a function whose alias someone
+//!    deleted has none to point them at until step 7 makes it. The tags
 //!    are all the evidence there is: the function cannot know its
 //!    subscriptions' instances, so a mapping tagged by hand with this
 //!    stack's and stage's names beside an instance is taken for theirs.
@@ -359,7 +361,7 @@ pub(super) async fn on_latest(
 
 pub(super) fn moved_to_alias(mapping: &OnLatest, alias_arn: &str) -> String {
     format!(
-        "the event source mapping {} from {} starts $LATEST and carries this stage's tags, so it is pointed at {alias_arn} before $LATEST changes",
+        "the event source mapping {} from {} starts $LATEST and carries this stage's tags, so this deploy points it at {alias_arn}",
         mapping.uuid, mapping.source
     )
 }

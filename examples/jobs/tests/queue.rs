@@ -814,15 +814,22 @@ async fn a_mapping_pointed_back_at_latest_is_named_and_moved_before_latest_chang
 }
 
 fn consumer(state: &MemoryState, memory: u32) -> spelter::App {
+    consumer_that(state, memory, false)
+}
+
+fn consumer_that(state: &MemoryState, memory: u32, finishes: bool) -> spelter::App {
     Stack::new("jobs")
         .state(state.clone())
         .program(move |cx| async move {
             let queue = cx.add(jobs::Jobs);
-            cx.add(
-                lambda::Function::new("Consume")
-                    .handler(drain)
-                    .memory(memory),
-            );
+            let function = lambda::Function::new("Consume")
+                .handler(drain)
+                .memory(memory);
+            cx.add(if finishes {
+                function.let_old_invocations_finish()
+            } else {
+                function
+            });
             Ok(spelter::outputs! { arn: queue.arn })
         })
 }
@@ -830,7 +837,11 @@ fn consumer(state: &MemoryState, memory: u32) -> spelter::App {
 async fn left_behind() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let client = aws_sdk_lambda::Client::new(&config);
-    for (stage, recorded_gone) in [("behind", false), ("behindgone", true)] {
+    for (stage, recorded_gone, alike) in [
+        ("behind", false, false),
+        ("behindgone", true, false),
+        ("behindalike", false, true),
+    ] {
         let state = MemoryState::new();
         let options = Options::stage(stage);
         let deployment = consumer(&state, 128).deploy(&options).await.unwrap();
@@ -840,10 +851,26 @@ async fn left_behind() {
             .unwrap()
             .to_owned();
         let alias = deployment.resources["Consume"]["arn"].as_str().unwrap();
+        let recorded = client
+            .get_event_source_mapping()
+            .uuid(&ours)
+            .send()
+            .await
+            .unwrap();
+        let tags = client
+            .list_tags()
+            .resource(recorded.event_source_mapping_arn().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .tags()
+            .cloned()
+            .unwrap();
         let other = client
             .create_event_source_mapping()
             .event_source_arn(&queue)
             .function_name(alias.strip_suffix(":live").unwrap())
+            .set_tags(alike.then_some(tags))
             .send()
             .await
             .unwrap()
@@ -913,22 +940,52 @@ async fn pointed_back() {
     settles(&client, &uuid, "Enabled").await;
     assert_ne!(target().await, alias);
 
-    let plan = consumer(&state, 192)
-        .plan(&options)
-        .await
-        .unwrap()
-        .to_string();
-    assert!(
-        plan.contains(&format!(
-            "the event source mapping {uuid} from arn:aws:sqs:"
-        )) && plan.contains(&format!(
-            "carries this stage's tags, so it is pointed at {alias} before $LATEST changes"
-        )),
-        "{plan}"
+    let named = |plan: String| {
+        assert!(
+            plan.contains(&format!(
+                "the event source mapping {uuid} from arn:aws:sqs:"
+            )) && plan.contains(&format!(
+                "carries this stage's tags, so this deploy points it at {alias}"
+            )),
+            "{plan}"
+        );
+    };
+    named(
+        consumer(&state, 192)
+            .plan(&options)
+            .await
+            .unwrap()
+            .to_string(),
     );
     consumer(&state, 192).deploy(&options).await.unwrap();
     assert_eq!(target().await, alias);
-    consumer(&state, 192).destroy(&options).await.unwrap();
+
+    settles(&client, &uuid, "Enabled").await;
+    client
+        .update_event_source_mapping()
+        .uuid(&uuid)
+        .function_name(alias.strip_suffix(":live").unwrap())
+        .send()
+        .await
+        .unwrap();
+    settles(&client, &uuid, "Enabled").await;
+    assert_ne!(target().await, alias);
+    named(
+        consumer_that(&state, 192, true)
+            .plan(&options)
+            .await
+            .unwrap()
+            .to_string(),
+    );
+    consumer_that(&state, 192, true)
+        .deploy(&options)
+        .await
+        .unwrap();
+    assert_eq!(target().await, alias);
+    consumer_that(&state, 192, true)
+        .destroy(&options)
+        .await
+        .unwrap();
 }
 
 /// Delete a mapping and wait until Lambda has.

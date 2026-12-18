@@ -303,34 +303,10 @@ async fn mapping(
     props: &SubscriptionProps,
     known: Option<&SubscriptionAttrs>,
 ) -> Result<Option<aws_sdk_lambda::types::EventSourceMappingConfiguration>> {
-    if let Some(known) = known {
-        match client
-            .get_event_source_mapping()
-            .uuid(&known.uuid)
-            .send()
-            .await
-        {
-            Ok(found) if found.event_source_arn() == Some(&props.queue_arn) => {
-                return Ok(Some(
-                    aws_sdk_lambda::types::EventSourceMappingConfiguration::builder()
-                        .set_uuid(found.uuid)
-                        .set_event_source_arn(found.event_source_arn)
-                        .set_function_arn(found.function_arn)
-                        .set_state(found.state)
-                        .set_batch_size(found.batch_size)
-                        .set_maximum_batching_window_in_seconds(
-                            found.maximum_batching_window_in_seconds,
-                        )
-                        .set_scaling_config(found.scaling_config)
-                        .set_function_response_types(found.function_response_types)
-                        .set_event_source_mapping_arn(found.event_source_mapping_arn)
-                        .build(),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if is_missing(&error) => {}
-            Err(error) => return Err(describe(&error)),
-        }
+    if let Some(known) = known
+        && let Some(found) = recorded(client, props, known).await?
+    {
+        return Ok(Some(found));
     }
     // The function as a mapping made before aliases names it.
     let unqualified = props
@@ -366,6 +342,38 @@ async fn mapping(
     } else {
         found.into_iter().next()
     })
+}
+
+/// The mapping state recorded, by its UUID, if it is still there and
+/// still reads the queue.
+async fn recorded(
+    client: &aws_sdk_lambda::Client,
+    props: &SubscriptionProps,
+    known: &SubscriptionAttrs,
+) -> Result<Option<aws_sdk_lambda::types::EventSourceMappingConfiguration>> {
+    match client
+        .get_event_source_mapping()
+        .uuid(&known.uuid)
+        .send()
+        .await
+    {
+        Ok(found) if found.event_source_arn() == Some(&props.queue_arn) => Ok(Some(
+            aws_sdk_lambda::types::EventSourceMappingConfiguration::builder()
+                .set_uuid(found.uuid)
+                .set_event_source_arn(found.event_source_arn)
+                .set_function_arn(found.function_arn)
+                .set_state(found.state)
+                .set_batch_size(found.batch_size)
+                .set_maximum_batching_window_in_seconds(found.maximum_batching_window_in_seconds)
+                .set_scaling_config(found.scaling_config)
+                .set_function_response_types(found.function_response_types)
+                .set_event_source_mapping_arn(found.event_source_mapping_arn)
+                .build(),
+        )),
+        Ok(_) => Ok(None),
+        Err(error) if is_missing(&error) => Ok(None),
+        Err(error) => Err(describe(&error)),
+    }
 }
 
 /// The refusal to touch a mapping that is not this subscription's.
@@ -632,9 +640,13 @@ impl Provider<Subscription> for Aws {
 
     async fn delete(&self, request: Delete<'_, Subscription>) -> Result<()> {
         let client = aws_sdk_lambda::Client::new(self.config().await);
-        if let Some(existing) =
-            mapping(&client, request.identity, request.props, request.attrs).await?
-        {
+        // The mapping state recorded and no other: a delete asks again
+        // until it is gone, and must not then find one that looks alike.
+        let existing = match request.attrs {
+            Some(known) => recorded(&client, request.props, known).await?,
+            None => mapping(&client, request.identity, request.props, None).await?,
+        };
+        if let Some(existing) = existing {
             let uuid = existing
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?;

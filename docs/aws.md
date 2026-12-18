@@ -388,10 +388,13 @@ The deployer needs, for a function:
   `ListEventSourceMappings`, `UpdateEventSourceMapping` and
   `DeleteEventSourceMapping`. Without `ListTags`, Lambda leaves a
   function's tags out of its answer, and a deploy stops because it cannot
-  confirm whose the function or its log group is. A plan that changes a
-  function also needs `ListEventSourceMappings` and `ListTags` when the
-  function has no queue: it lists what starts the function unqualified
-  and reads each such mapping's tags, and stops if it cannot.
+  confirm whose the function or its log group is. Every plan and deploy
+  that changes a function lists what starts it unqualified and reads each
+  such mapping's tags, and stops if it cannot, whether or not the stack
+  gives the function a queue. That takes `ListEventSourceMappings`,
+  `ListTags` on the account's event source mapping ARNs
+  (`arn:aws:lambda:REGION:ACCOUNT:event-source-mapping:*`), and
+  `UpdateEventSourceMapping` to point one of the stage's at the alias.
 - IAM: `CreateRole` with `TagRole`, `GetRole`, `PassRole`,
   `GetRolePolicy`, `PutRolePolicy`, `DeleteRolePolicy`,
   `ListAttachedRolePolicies`, `DetachRolePolicy` (for roles an earlier
@@ -490,10 +493,12 @@ the function's queue mappings that this stage made at the alias in place:
 from then on the mapping, and every caller that names the alias, start the
 earlier code with its earlier configuration until the alias moves to the
 new version. It does the same on every later deploy that changes the
-function, for a mapping of this stage that someone has pointed back at the
-unqualified function since. The plan names each mapping it will move: "the
-event source mapping UUID from ARN starts $LATEST and carries this stage's
-tags, so it is pointed at ALIAS before $LATEST changes".
+function in any way, for a mapping of this stage that someone has pointed
+back at the unqualified function since, before it changes `$LATEST`. The
+plan names each mapping it will move: "the event source mapping UUID from
+ARN starts $LATEST and carries this stage's tags, so this deploy points
+it at ALIAS". Only a function whose alias someone deleted has none to
+point a mapping at until the deploy has made it again.
 
 A mapping is this stage's by its tags, `spelter:stack` and
 `spelter:stage` of this stage beside a `spelter:instance`, which every
@@ -526,8 +531,9 @@ object, and the subscription's own is gone. Making it again then meets
 what a first deploy would: the plan refuses, "its recorded object is gone
 and another is in its place: it already exists and was not created by
 this stack", and a deploy with `--adopt` takes the other one over.
-Removing the subscription, or destroying the stack, deletes the stack's
-own mapping if it is still there and leaves any other as it is.
+Removing the subscription, or destroying the stack, deletes the mapping
+state recorded if it is still there, and no other: not one that reads the
+same queue, and not one that carries a copy of its tags.
 
 ### What still reaches `$LATEST`
 

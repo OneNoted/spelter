@@ -1032,15 +1032,16 @@ where
                 {
                     forecast = forecast.note(note);
                 }
-                if moves {
-                    let lambda = aws_sdk_lambda::Client::new(self.config().await);
-                    for mapping in release::on_latest(&lambda, request.identity, &name).await? {
-                        forecast = forecast.note(if mapping.ours {
-                            release::moved_to_alias(&mapping, &arn)
-                        } else {
-                            release::left_on_latest(&mapping, &arn)
-                        });
-                    }
+                // Named on every plan that changes the function, as the
+                // deploy moves them on every pass: what `$LATEST` is by
+                // then is not known here.
+                let lambda = aws_sdk_lambda::Client::new(self.config().await);
+                for mapping in release::on_latest(&lambda, request.identity, &name).await? {
+                    forecast = forecast.note(if mapping.ours {
+                        release::moved_to_alias(&mapping, &arn)
+                    } else {
+                        release::left_on_latest(&mapping, &arn)
+                    });
                 }
             }
         }
@@ -1204,8 +1205,8 @@ where
         // 3a. Before aliases, callers reached `$LATEST`, which the two calls
         // below change one after the other. Pin what they reach first:
         // publish `$LATEST` as it is and point the new alias at it. Then,
-        // on every deploy that changes `$LATEST`, point at the alias each
-        // mapping of this stage that starts the function unqualified.
+        // on every deploy, point at the alias each mapping of this stage
+        // that starts the function unqualified, as the plan said.
         let before_aliases = request
             .prior
             .is_some_and(|prior| !prior.attrs.arn.ends_with(&format!(":{}", release::ALIAS)));
@@ -1221,12 +1222,13 @@ where
             let version = pinned.version().unwrap_or_default();
             release::point(&lambda, &name, None, version, None).await?;
         }
-        if (before_aliases || changes_latest) && release::alias(&lambda, &name).await?.is_some() {
-            let alias_arn = format!(
-                "{}:{}",
-                latest.function_arn().unwrap_or_default(),
-                release::ALIAS
-            );
+        let alias_arn = format!(
+            "{}:{}",
+            latest.function_arn().unwrap_or_default(),
+            release::ALIAS
+        );
+        let moved = release::alias(&lambda, &name).await?.is_some();
+        if moved {
             release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn).await?;
         }
 
@@ -1313,6 +1315,11 @@ where
                 new
             }
         };
+
+        // There was no alias to point them at before.
+        if !moved {
+            release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn).await?;
+        }
 
         // 8.
         let url = sync_url(&lambda, &name, props.url).await?;
