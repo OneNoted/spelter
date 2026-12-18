@@ -767,7 +767,31 @@ mod consumers {
         };
         plan(false).await.unwrap();
         let error = plan(true).await.unwrap_err().to_string();
-        assert!(error.contains("no HTTP handler"), "{error}");
+        assert!(
+            error.contains(
+                "the service binding BACKEND calls the Worker Quiet, which has no HTTP handler"
+            ),
+            "{error}"
+        );
+
+        // What the binding names is the Worker's script as it is: the
+        // permissions report shows that, and a saved plan needs no callback.
+        let app = app(&server, &MemoryState::new(), move |cx: Scope| {
+            cx.add(Worker::new("Front").handler(call));
+        });
+        let document = app.document(&Options::stage("prod")).await.unwrap().write();
+        let front = document["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|resource| resource["id"] == "Front")
+            .unwrap();
+        assert_eq!(
+            front["given"]["backend"]["allow"],
+            serde_json::json!([
+                {"name": "BACKEND", "service": {"$ref": ["Backend", "name"]}, "type": "service"}
+            ])
+        );
     }
 
     /// A domain follows its Worker: renamed with it, and retained with it.

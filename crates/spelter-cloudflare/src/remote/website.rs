@@ -619,6 +619,34 @@ mod tests {
         assert!(renamed.invalid.unwrap().contains("ID Site"));
     }
 
+    spelter::secret! {
+        pub Token = "SPELTER_WEBSITE_TOKEN";
+    }
+
+    /// A release carries plain variables only, so a site's Worker is never
+    /// given a secret: one that asks for one is refused before anything is
+    /// read or built.
+    #[test]
+    fn a_site_cannot_be_given_a_secret() {
+        #[derive(spelter::Bindings)]
+        struct WithSecret {
+            #[allow(dead_code)]
+            token: spelter::SecretValue<Token>,
+        }
+        async fn serve(
+            _deps: &WithSecret,
+            _: crate::worker::Request,
+        ) -> spelter::Result<crate::worker::Response> {
+            Ok(crate::worker::Response::ok(""))
+        }
+        let site = Website::private("demo", Worker::new("Site").handler(serve));
+        let refusal = site.invalid.unwrap();
+        assert!(
+            refusal.contains("variables and Workers AI only"),
+            "{refusal}"
+        );
+    }
+
     /// A site deployed before Workers were declared in a stack keeps its
     /// resources: the same IDs, kinds, physical names and props, so with
     /// the same build its plan is empty. The props below are what that

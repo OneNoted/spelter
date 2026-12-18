@@ -699,4 +699,154 @@ mod tests {
         let repaired = deploy(5).await;
         assert_eq!(retries(&repaired), 5);
     }
+
+    /// Each secret is quoted so that the dotenv parser Wrangler uses reads
+    /// it back as it is, and one it cannot is refused rather than changed.
+    #[test]
+    fn secrets_are_quoted_as_wrangler_reads_them_back() {
+        let secrets = |value: &str| {
+            super::dev_vars_body(&super::Secrets::from([(
+                "TOKEN".to_owned(),
+                spelter::Secret::new(value.to_owned()),
+            )]))
+        };
+        assert_eq!(secrets("plain").unwrap(), "TOKEN='plain'\n");
+        assert_eq!(secrets("it's").unwrap(), "TOKEN=`it's`\n");
+        assert_eq!(secrets("it's `x`").unwrap(), "TOKEN=\"it's `x`\"\n");
+        // Double quotes would turn a literal \n into a line break.
+        assert!(secrets("it's `x` \\n").is_err());
+        assert!(secrets("'`\"").is_err());
+    }
+
+    std::thread_local! {
+        static TOKEN: std::cell::RefCell<String> = std::cell::RefCell::new("first-canary-4f1a".into());
+    }
+
+    struct Token;
+
+    impl spelter::SecretSource for Token {
+        const NAME: &'static str = "SPELTER_LOCAL_TOKEN";
+
+        fn read() -> spelter::Result<spelter::Secret<String>> {
+            Ok(spelter::Secret::new(
+                TOKEN.with(|token| token.borrow().clone()),
+            ))
+        }
+    }
+
+    spelter::vars! {
+        Limit: u32 = 3;
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct ApiDeps {
+        token: spelter::SecretValue<Token>,
+        limit: spelter::Var<Limit>,
+    }
+
+    async fn fetch(
+        _deps: &ApiDeps,
+        _: crate::worker::Request,
+    ) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(""))
+    }
+
+    /// In local Wrangler a Worker's secret is in `.dev.vars` beside its
+    /// configuration, readable by its owner alone, and in no configuration,
+    /// state or plan. A new value is an update that rewrites the file.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_local_worker_reads_its_secrets_from_a_file_only_its_owner_can_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("module");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("index.js"), "export default {}").unwrap();
+        std::fs::write(
+            module.join("index_bg.wasm"),
+            crate::build::evidence(&<ApiDeps as spelter::Bindings<Worker>>::CONTRACT),
+        )
+        .unwrap();
+        let module = Artifact::from_path(&module).unwrap();
+        let store = LocalState::new(dir.path().join("state"));
+        let deploy = || {
+            let app = Stack::new("inbox").program(|cx| async move {
+                cx.add(Worker::new("Api").handler(fetch));
+                Ok(())
+            });
+            let (root, module, store) = (dir.path().to_path_buf(), module.clone(), store.clone());
+            async move {
+                super::ROOT
+                    .scope(
+                        root,
+                        crate::build::PREBUILT.scope(
+                            module,
+                            app.deploy_dev("dev", crate::Cloudflare::local(), &store),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let everything_on_disk = || {
+            let mut all = Vec::new();
+            for entry in walk(dir.path()) {
+                if entry.file_name() != Some(std::ffi::OsStr::new(".dev.vars")) {
+                    all.extend(std::fs::read(&entry).unwrap());
+                }
+            }
+            String::from_utf8_lossy(&all).into_owned()
+        };
+        let first = deploy().await;
+        let config = std::path::PathBuf::from(
+            first.resources_of::<Worker<()>>().unwrap()["Api"]
+                .config
+                .clone()
+                .unwrap(),
+        );
+        let secrets = config.with_file_name(".dev.vars");
+        let file = std::fs::read_to_string(&secrets).unwrap();
+        assert!(file.ends_with("\nTOKEN='first-canary-4f1a'\n"), "{file}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&secrets).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(document["vars"]["LIMIT"], "3");
+        assert!(!everything_on_disk().contains("first-canary"));
+
+        // The same secret again changes nothing, the file included.
+        let again = deploy().await;
+        let api = again.changes.iter().find(|(id, _)| id == "Api").unwrap().1;
+        assert_eq!(api, Action::Noop, "{:?}", again.changes);
+        assert_eq!(std::fs::read_to_string(&secrets).unwrap(), file);
+
+        TOKEN.with(|token| *token.borrow_mut() = "second-canary-9b2c".into());
+        let rotated = deploy().await;
+        let api = rotated
+            .changes
+            .iter()
+            .find(|(id, _)| id == "Api")
+            .unwrap()
+            .1;
+        assert_eq!(api, Action::Update, "{:?}", rotated.changes);
+        let file = std::fs::read_to_string(&secrets).unwrap();
+        assert!(file.ends_with("\nTOKEN='second-canary-9b2c'\n"), "{file}");
+        assert!(!everything_on_disk().contains("canary"));
+    }
+
+    fn walk(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(walk(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
 }
