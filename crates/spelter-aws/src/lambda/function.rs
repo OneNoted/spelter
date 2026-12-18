@@ -171,6 +171,7 @@ pub struct FunctionProps {
     /// Environment variables set by the program.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[cfg(not(spelter_function))]
     #[serde(default)]
     pub(crate) former_subscriptions: Vec<String>,
     /// The function's built code.
@@ -644,6 +645,13 @@ const RUNTIME: &[&str] = &[
     "AWS_XRAY_CONTEXT_MISSING",
     "AWS_XRAY_DAEMON_ADDRESS",
     "AWS_LAMBDA_DOTNET_PREJIT",
+    // https://docs.rs/lambda_runtime_api_client/1.1.1/src/lambda_runtime_api_client/tracing.rs.html
+    "AWS_LAMBDA_LOG_LEVEL",
+    "AWS_LAMBDA_LOG_FORMAT",
+    // https://docs.rs/crate/lambda_http/1.3.2/source/src/request.rs#408
+    "AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH",
+    // https://docs.rs/crate/aws-config/1.14.0/source/src/cache_file_permissions.rs#12
+    "AWS_RESTRICT_FILE_PERMISSIONS",
     // https://docs.aws.amazon.com/sdkref/latest/guide/settings-reference.html
     "AWS_ACCOUNT_ID",
     "AWS_ACCOUNT_ID_ENDPOINT_MODE",
@@ -901,6 +909,10 @@ mod environment_tests {
         }
         for name in [
             "AWS_ENDPOINT_URL_S3",
+            "AWS_LAMBDA_LOG_LEVEL",
+            "AWS_LAMBDA_LOG_FORMAT",
+            "AWS_LAMBDA_HTTP_IGNORE_STAGE_IN_PATH",
+            "AWS_RESTRICT_FILE_PERMISSIONS",
             "LD_LIBRARY_PATH",
             "RUST_MIN_STACK",
             "RUST_LIB_BACKTRACE",
