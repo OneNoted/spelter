@@ -108,6 +108,7 @@ struct Durable {
     released: BTreeSet<String>,
     rows: BTreeMap<String, Row>,
     outputs: Option<Sealed>,
+    envelope: Option<spelter_core::WrappedKey>,
     action: Option<Value>,
     /// Keys the cloud has handed out.
     keys: u64,
@@ -620,6 +621,14 @@ impl Drop for StageLock {
 }
 
 impl StateStore for Sim {
+    fn wrapped_key<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<spelter_core::WrappedKey>>> {
+        Box::pin(async move { Ok(self.world().durable.envelope.clone()) })
+    }
+
     fn address(&self) -> Result<String> {
         Ok("simulation".into())
     }
@@ -677,11 +686,33 @@ impl StateStore for Sim {
 }
 
 impl spelter_core::StateWriter for StageLock {
+    fn put_key<'a>(&'a self, key: &'a spelter_core::WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.write().await?.durable.envelope = Some(key.clone());
+            Ok(())
+        })
+    }
+
+    fn replace_stage<'a>(
+        &'a self,
+        archive: &'a spelter_core::StateArchive,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut world = self.write().await?;
+            archive.check(&self.stack, &self.stage)?;
+            world.durable.rows.clone_from(&archive.rows);
+            world.durable.outputs.clone_from(&archive.outputs);
+            world.durable.envelope.clone_from(&archive.key);
+            Ok(())
+        })
+    }
+
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
             let mut world = self.write().await?;
             world.durable.rows.clear();
             world.durable.outputs = None;
+            world.durable.envelope = None;
             Ok(())
         }))
     }
@@ -690,11 +721,15 @@ impl spelter_core::StateWriter for StageLock {
         Box::pin(async move {
             let mut world = self.write().await?;
             archive.check(&self.stack, &self.stage)?;
-            if !world.durable.rows.is_empty() || world.durable.outputs.is_some() {
+            if !world.durable.rows.is_empty()
+                || world.durable.outputs.is_some()
+                || world.durable.envelope.is_some()
+            {
                 return Err(Error::conflict("the destination stage already has state"));
             }
             world.durable.rows.clone_from(&archive.rows);
             world.durable.outputs.clone_from(&archive.outputs);
+            world.durable.envelope.clone_from(&archive.key);
             Ok(())
         })
     }

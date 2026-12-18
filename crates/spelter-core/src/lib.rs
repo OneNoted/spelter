@@ -19,6 +19,7 @@ mod data;
 mod document;
 mod error;
 mod expr;
+mod key;
 mod naming;
 mod provider;
 mod seal;
@@ -33,6 +34,7 @@ pub use document::{
 };
 pub use error::{Error, ErrorKind, Result, ResultExt};
 pub use expr::{Call, Expr, External, Hole, Ref, SecretRef, SecretUse, Source};
+pub use key::{DataKey, KeySource, WrappedKey};
 pub use naming::{NameOptions, physical_name};
 pub use provider::{
     Apply, BoxFuture, Contents, Delete, DeleteReason, Description, Difference, Effect, Holder,

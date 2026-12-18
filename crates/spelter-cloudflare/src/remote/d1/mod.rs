@@ -10,7 +10,9 @@ use std::{
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter_core::{BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore};
+use spelter_core::{
+    BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore, WrappedKey,
+};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use super::{Cloudflare, api::Api};
@@ -282,6 +284,14 @@ impl Drop for Guard {
 }
 
 impl StateStore for D1State {
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        Box::pin(async move { Ok(self.snapshot(stack, stage, None).await?.key) })
+    }
+
     fn address(&self) -> Result<String> {
         match &*self.access {
             Access::Account { path, .. } => path
@@ -389,6 +399,20 @@ impl StateStore for D1State {
 }
 
 impl spelter_core::StateWriter for Guard {
+    fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.edit(|dest| {
+            dest.key = Some(key.clone());
+            Ok(())
+        }))
+    }
+
+    fn replace_stage<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.edit(|dest| {
+            dest.clone_from(archive);
+            Ok(())
+        }))
+    }
+
     fn release(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
         Box::pin(self.finish())
     }

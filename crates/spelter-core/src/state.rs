@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::WrappedKey;
 use crate::document::{Inputs, OnRemoval};
 use crate::error::{Error, Result, ResultExt};
 use crate::provider::BoxFuture;
@@ -875,6 +876,8 @@ pub struct StateArchive {
     pub stage: String,
     pub rows: BTreeMap<String, Row>,
     pub outputs: Option<Sealed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<WrappedKey>,
 }
 
 impl StateArchive {
@@ -887,11 +890,12 @@ impl StateArchive {
             stage: stage.into(),
             rows: BTreeMap::new(),
             outputs: None,
+            key: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.outputs.is_none()
+        self.rows.is_empty() && self.outputs.is_none() && self.key.is_none()
     }
 
     pub fn check(&self, stack: &str, stage: &str) -> Result<()> {
@@ -962,6 +966,15 @@ pub trait StateStore: Send + Sync + 'static {
     /// Every row of a stage.
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>>;
 
+    /// The stage's client-side key envelope, if any.
+    fn wrapped_key<'a>(
+        &'a self,
+        _stack: &'a str,
+        _stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// The outputs the program reported on the last deploy. Secrets are
     /// fingerprints.
     fn outputs<'a>(
@@ -988,6 +1001,24 @@ pub trait StateWriter: Send + Sync + 'static {
     /// awaits the future after verifying the destination.
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Err(Error::invalid("this store cannot clear a migrated stage"))
+    }
+
+    /// Atomically publish one envelope, preserving rows and outputs.
+    fn put_key<'a>(&'a self, _key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this state store does not support stage keys",
+            ))
+        })
+    }
+
+    /// Atomically install a complete stage, including its envelope.
+    fn replace_stage<'a>(&'a self, _archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(Error::invalid(
+                "this state store does not support atomic stage replacement",
+            ))
+        })
     }
 
     /// Atomically install an archive in an empty stage under its lock.
@@ -1135,7 +1166,9 @@ impl LocalState {
             return Ok(!archive.is_empty());
         }
         let directory = self.stage_directory(stack, stage);
-        if directory.join("outputs.json").try_exists()? {
+        if directory.join("outputs.json").try_exists()?
+            || directory.join("key.json").try_exists()?
+        {
             return Ok(true);
         }
         if let Some(rows) = self.snapshot(stack, stage)? {
@@ -1154,6 +1187,14 @@ impl LocalState {
         }
     }
 
+    fn write_key(&self, stack: &str, stage: &str, key: Option<&WrappedKey>) -> Result<()> {
+        let path = self.stage_directory(stack, stage).join("key.json");
+        match key {
+            Some(key) => write_atomically(&path, &serde_json::to_vec(key)?),
+            None => remove_if_present(&path),
+        }
+    }
+
     fn write_archive(&self, archive: &StateArchive) -> Result<()> {
         let path = self
             .stage_directory(&archive.stack, &archive.stage)
@@ -1166,6 +1207,7 @@ impl LocalState {
         let (stack, stage) = (&archive.stack, &archive.stage);
         self.install(stack, stage, &archive.rows)?;
         self.write_outputs(stack, stage, archive.outputs.as_ref())?;
+        self.write_key(stack, stage, archive.key.as_ref())?;
         remove_if_present(&self.stage_directory(stack, stage).join("restore.json"))
     }
 
@@ -1310,6 +1352,23 @@ fn read_directory(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 impl StateStore for LocalState {
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        Box::pin(async move {
+            if let Some(archive) = self.restoring(stack, stage)? {
+                return Ok(archive.key);
+            }
+            match std::fs::read(self.stage_directory(stack, stage).join("key.json")) {
+                Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
     fn address(&self) -> Result<String> {
         let path = std::path::absolute(&self.root)?;
         let mut existing = path.as_path();
@@ -1431,6 +1490,21 @@ impl StateStore for LocalState {
 }
 
 impl StateWriter for LocalGuard {
+    fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.check()?;
+            self.store.write_key(&self.key.0, &self.key.1, Some(key))
+        })
+    }
+
+    fn replace_stage<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let _writer = self.check()?;
+            archive.check(&self.key.0, &self.key.1)?;
+            self.store.write_archive(archive)
+        })
+    }
+
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
             let _writer = self.check()?;
@@ -1499,6 +1573,7 @@ type StageKey = (String, String);
 struct Memory {
     rows: BTreeMap<StageKey, BTreeMap<String, Row>>,
     outputs: BTreeMap<StageKey, Sealed>,
+    keys: BTreeMap<StageKey, WrappedKey>,
     locked: BTreeMap<StageKey, String>,
 }
 
@@ -1569,6 +1644,14 @@ fn check_owner(
 }
 
 impl StateStore for MemoryState {
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        Box::pin(async move { Ok(self.memory().keys.get(&key(stack, stage)).cloned()) })
+    }
+
     fn unlock<'a>(
         &'a self,
         stack: &'a str,
@@ -1644,11 +1727,26 @@ impl StateStore for MemoryState {
                 .filter(|(_, rows)| !rows.is_empty())
                 .map(|(key, _)| key)
                 .chain(store.outputs.keys())
+                .chain(store.keys.keys())
                 .filter(|(name, _)| name == stack)
                 .map(|(_, stage)| stage.clone())
                 .collect();
             Ok(stages.into_iter().collect())
         })
+    }
+}
+
+impl Memory {
+    fn install(&mut self, key: &StageKey, archive: &StateArchive) {
+        self.rows.insert(key.clone(), archive.rows.clone());
+        self.outputs.remove(key);
+        self.keys.remove(key);
+        if let Some(outputs) = &archive.outputs {
+            self.outputs.insert(key.clone(), outputs.clone());
+        }
+        if let Some(record) = &archive.key {
+            self.keys.insert(key.clone(), record.clone());
+        }
     }
 }
 
@@ -1659,12 +1757,29 @@ impl MemoryLock {
 }
 
 impl StateWriter for MemoryLock {
+    fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.check()?.keys.insert(self.key.clone(), key.clone());
+            Ok(())
+        })
+    }
+
+    fn replace_stage<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut store = self.check()?;
+            archive.check(&self.key.0, &self.key.1)?;
+            store.install(&self.key, archive);
+            Ok(())
+        })
+    }
+
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
             let mut store = self.check()?;
             let key = self.key.clone();
             store.rows.remove(&key);
             store.outputs.remove(&key);
+            store.keys.remove(&key);
             Ok(())
         }))
     }
@@ -1674,15 +1789,13 @@ impl StateWriter for MemoryLock {
             let mut store = self.check()?;
             archive.check(&self.key.0, &self.key.1)?;
             let key = self.key.clone();
-            if store.outputs.contains_key(&key)
+            if store.keys.contains_key(&key)
+                || store.outputs.contains_key(&key)
                 || store.rows.get(&key).is_some_and(|rows| !rows.is_empty())
             {
                 return Err(Error::conflict("the destination stage already has state"));
             }
-            store.rows.insert(key.clone(), archive.rows.clone());
-            if let Some(outputs) = &archive.outputs {
-                store.outputs.insert(key, outputs.clone());
-            }
+            store.install(&key, archive);
             Ok(())
         })
     }
