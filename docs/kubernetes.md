@@ -360,12 +360,13 @@ a plan never calls retained an object that the namespace's deletion
 takes. A chart's objects take Helm's policy. Delete a retained object
 yourself once its data may go.
 
-An ID names one object. Changing an object's kind or API group under its
-ID is refused, and so is changing the name or namespace of one that holds
-data, a namespace included: give the new object its own ID, and the old
-one leaves the stack under the policy it was deployed with. A name or
-namespace change of what can be recreated, such as a Job whose name
-follows its template or a renamed ConfigMap, stays a replacement.
+An ID names one object. Changing the name, namespace, kind or API group
+of an object that holds data under its ID is refused, a namespace
+included, and so is changing an object's kind into one that holds data:
+give the new object its own ID, and the old one leaves the stack under the
+policy it was deployed with. A change to what can be recreated stays a
+replacement: a Job whose name follows its template, a renamed ConfigMap or
+a Deployment that becomes a Job.
 
 What a deploy or destroy kept stays in the cluster with this stack and
 stage written on it. Declaring it again is refused with that reason until

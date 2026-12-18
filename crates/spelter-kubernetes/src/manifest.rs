@@ -270,24 +270,29 @@ impl Manifest {
 
     /// Why this object cannot take the place of `before`, the object last
     /// deployed under the same ID, or `None` if it can. An ID names one
-    /// object. A change of kind or API group makes another object, and so
-    /// does a change of name or namespace of one that holds data: a
-    /// replacement would delete or keep the old object by the new one's
-    /// removal policy. A name or namespace change of what can be recreated,
-    /// such as a Job whose name follows its template, stays a replacement.
+    /// object, and a replacement deletes or keeps the old object by the new
+    /// one's removal policy. That is right only where neither holds data:
+    /// a change of name, namespace, kind or API group of an object that
+    /// holds data is refused, and so is a change of kind into one that
+    /// does. What can be recreated is still replaced, such as a Job whose
+    /// name follows its template, a renamed ConfigMap or a Deployment that
+    /// becomes a Job.
     pub(crate) fn succeeds(&self, before: &Manifest) -> Option<Error> {
         let same_kind =
             self.kind() == before.kind() && self.group_version().0 == before.group_version().0;
-        if same_kind && !before.holds_data() {
-            return None;
-        }
-        let why = if same_kind {
+        let why = if before.holds_data() {
             format!(
-                "{} holds data, which replacing it would delete or keep by the new object's removal policy rather than its own",
+                "{} holds data, which a replacement would delete or keep by the new object's removal policy rather than its own",
+                before.key()
+            )
+        } else if !same_kind && self.holds_data() {
+            format!(
+                "{} holds data and is kept on removal, and a replacement would keep {} by that policy rather than delete it by its own",
+                self.key(),
                 before.key()
             )
         } else {
-            "a change of kind is not a change to the object".into()
+            return None;
         };
         let namespace = if before.kind() == "Namespace" {
             ". A namespace from Namespace::dedicated has the ID \"Namespace\" in its scope: \
@@ -319,9 +324,9 @@ impl Manifest {
 /// A namespace from [`Namespace::dedicated`](crate::Namespace::dedicated)
 /// is kept only when something kept is declared in it.
 ///
-/// An ID names one object: a change of its kind or API group is refused,
-/// and so is a change of name or namespace of one that holds data. Give the
-/// new object its own ID.
+/// An ID names one object: a change of name, namespace, kind or API group
+/// of one that holds data is refused, and so is a change of kind into one
+/// that does. Give the new object its own ID.
 #[derive(Clone, Debug)]
 pub struct Object {
     declaration: Declaration,
@@ -450,3 +455,74 @@ pub trait ObjectKind:
 }
 
 impl ObjectKind for Object {}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::Manifest;
+
+    fn object(version: &str, kind: &str, name: &str) -> Manifest {
+        Manifest::new(json!({"apiVersion":version,"kind":kind,
+            "metadata":{"name":name,"namespace":"ns"}}))
+        .unwrap()
+    }
+
+    /// Which changes under one ID stay a replacement, and which are refused
+    /// because one side holds data.
+    #[test]
+    fn a_replacement_is_refused_where_either_object_holds_data() {
+        let claim = |name| object("v1", "PersistentVolumeClaim", name);
+        let page = |name| object("v1", "ConfigMap", name);
+        let deployment = object("apps/v1", "Deployment", "web");
+        let stateful = object("apps/v1", "StatefulSet", "web");
+        let job = object("batch/v1", "Job", "web-0123456789ab");
+        let kept = Manifest::new(json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{
+            "name":"kept","namespace":"ns","annotations":{"helm.sh/resource-policy":"keep"}}}))
+        .unwrap();
+        let mut moved = claim("data").0;
+        moved["metadata"]["namespace"] = json!("other");
+        let moved = Manifest(moved);
+        let namespace = |name| {
+            Manifest::new(json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name}}))
+                .unwrap()
+        };
+        let definition = |group: &str| {
+            Manifest::new(json!({"apiVersion":"apiextensions.k8s.io/v1",
+                "kind":"CustomResourceDefinition","metadata":{"name":format!("notes.{group}")}}))
+            .unwrap()
+        };
+        for (before, after, refused) in [
+            (page("page"), page("page-two"), false),
+            (
+                job.clone(),
+                object("batch/v1", "Job", "web-ba9876543210"),
+                false,
+            ),
+            (deployment.clone(), job.clone(), false),
+            (claim("data"), claim("moved"), true),
+            (claim("data"), moved, true),
+            (stateful.clone(), deployment.clone(), true),
+            (deployment, stateful, true),
+            (kept.clone(), page("kept-two"), true),
+            (namespace("one"), namespace("two"), true),
+            (definition("one.test"), definition("two.test"), true),
+        ] {
+            let refusal = after.succeeds(&before);
+            assert_eq!(
+                refusal.is_some(),
+                refused,
+                "{} -> {}: {refusal:?}",
+                before.key(),
+                after.key()
+            );
+            if let Some(refusal) = refusal {
+                let text = refusal.to_string();
+                assert!(
+                    text.contains("different objects") && text.contains("its own ID"),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
