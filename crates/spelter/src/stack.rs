@@ -62,7 +62,7 @@ pub struct Stack {
     #[cfg(not(spelter_function))]
     next: Option<Arc<dyn crate::KeySource>>,
     #[cfg(not(spelter_function))]
-    converting: bool,
+    conversion: Option<(String, String)>,
 }
 
 impl Stack {
@@ -80,7 +80,7 @@ impl Stack {
             #[cfg(not(spelter_function))]
             next: None,
             #[cfg(not(spelter_function))]
-            converting: false,
+            conversion: None,
         }
     }
 
@@ -191,16 +191,21 @@ impl Stack {
         self
     }
 
-    /// Temporarily enable `state protect` for verified, never-protected stages.
-    /// Remove this setting once every stage is converted.
-    pub fn temporarily_allow_state_protection(self) -> Self {
+    pub fn temporarily_allow_state_protection(
+        self,
+        stage: impl Into<String>,
+        digest: impl Into<String>,
+    ) -> Self {
         #[cfg(not(spelter_function))]
         return Self {
-            converting: true,
+            conversion: Some((stage.into(), digest.into())),
             ..self
         };
         #[cfg(spelter_function)]
-        self
+        {
+            let _ = (stage, digest);
+            self
+        }
     }
 
     /// Protect this stack with a client-side stage key service.
@@ -291,7 +296,7 @@ impl Stack {
                 self.state,
                 self.key,
                 self.next,
-                self.converting,
+                self.conversion,
             ),
             #[cfg(not(spelter_function))]
             build: None,

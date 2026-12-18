@@ -276,6 +276,8 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum StateCommand {
+    #[command(about = "Print the SHA-256 digest of a trusted archive or the entire locked stage")]
+    Digest { file: Option<std::path::PathBuf> },
     /// Protect a trusted stage with its first key source.
     Protect {
         #[arg(long, short)]

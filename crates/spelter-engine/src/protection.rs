@@ -62,7 +62,7 @@ impl Runtime {
             .ok_or_else(|| missing(&envelope.source))?;
         if source.id() != envelope.source {
             return Err(Error::invalid(format!(
-                "stage key was wrapped by {}, configured source is {}. Restore the original source or rewrap the stage",
+                "stage key was wrapped by {}, configured source is {}. Configure the original source before opening or rewrapping the stage",
                 envelope.source,
                 source.id()
             )));
@@ -234,23 +234,76 @@ impl Runtime {
         stack: &str,
         stage: &str,
     ) -> Result<()> {
-        if self.source.is_some()
-            && (!store.list(stack, stage).await?.is_empty()
-                || store.outputs(stack, stage).await?.is_some())
-        {
-            return Err(self.no_record());
+        if self.source.is_some() {
+            let rows = Row::index(store.list(stack, stage).await?)?;
+            let outputs = store.outputs(stack, stage).await?;
+            if !rows.is_empty() || outputs.is_some() {
+                return Err(Self::unkeyed_error(&rows, outputs.as_ref()));
+            }
         }
         Ok(())
     }
 
-    fn no_record(&self) -> Error {
-        if self.converting {
-            Error::invalid(
-                "missing stage key record. Compare the stage with a trusted copy or export of the last deployment. Only if it matches and was never protected, run `cargo spelter state protect`. Otherwise restore a trusted backup",
-            )
-        } else {
-            StateArchive::missing_key()
+    fn legacy_error() -> Error {
+        Error::invalid(
+            "legacy generated attributes require the original raw Stack::state_key and a pinned conversion in place. For a trusted 337c41f archive, restore it with that deployer in an isolated store first",
+        )
+    }
+
+    fn unkeyed_error(rows: &BTreeMap<String, Row>, outputs: Option<&Sealed>) -> Error {
+        let mut legacy = false;
+        let mut protected = false;
+        let mut inspect = |seal: &Seal| protected |= !seal.encoded().starts_with("v1:");
+        if let Some(tree) = outputs {
+            tree.leaves(&mut inspect);
         }
+        for row in rows.values() {
+            row.current().inputs().to_tree().leaves(&mut inspect);
+            for old in row.retired() {
+                old.props().leaves(&mut inspect);
+            }
+            if let Some(record) = row.current().encrypted_attrs() {
+                if record.first() != Some(&1) {
+                    return StateArchive::missing_key();
+                }
+                legacy = true;
+            }
+        }
+        if protected {
+            StateArchive::missing_key()
+        } else if legacy {
+            Self::legacy_error()
+        } else {
+            Error::invalid(
+                "this populated stage has no key record. If never protected, pin a trusted copy for conversion in place. If previously protected, restore a complete protected backup",
+            )
+        }
+    }
+
+    fn check_conversion(&self, archive: &StateArchive) -> Result<()> {
+        let Some((stage, digest)) = &self.conversion else {
+            if archive.is_empty() {
+                return Err(Error::invalid(
+                    "no conversion pinned in the stack. For a new stage, configure a key source and deploy normally",
+                ));
+            }
+            return Err(Self::unkeyed_error(&archive.rows, archive.outputs.as_ref())
+                .context("no conversion pinned in the stack"));
+        };
+        if stage != &archive.stage || digest != &archive.digest()? {
+            return Err(Error::invalid(
+                "the stage or digest differs from the pinned snapshot. Stop and investigate against the independent trusted backup. Do not copy a digest from this store",
+            ));
+        }
+        if archive.rows.values().any(|row| {
+            row.current()
+                .encrypted_attrs()
+                .is_some_and(|b| b.first() == Some(&1))
+        }) && self.legacy.is_none()
+        {
+            return Err(Self::legacy_error());
+        }
+        Ok(())
     }
 
     pub(crate) fn unconfirmed_inputs(&self, row: &Row) -> Result<Vec<String>> {
@@ -292,7 +345,7 @@ impl Runtime {
             && (self.installing || self.record.is_none())
             && (!rows.is_empty() || outputs.is_some())
         {
-            return Err(self.no_record());
+            return Err(Self::unkeyed_error(rows, outputs.as_ref()));
         }
         let keys = target.and_then(|t| t.keys.as_deref());
         for row in rows.values_mut() {
@@ -315,6 +368,9 @@ impl Runtime {
                         && (target.is_none()
                             || generation.encrypted_attrs().and_then(|b| b.first()) != Some(&1))
                     {
+                        if generation.encrypted_attrs().and_then(|b| b.first()) == Some(&1) {
+                            return Err(Self::legacy_error());
+                        }
                         return Err(StateArchive::missing_key());
                     }
                     let data = self.restore(identity, generation)?;
@@ -361,9 +417,7 @@ impl Runtime {
         if archive.key.is_some() {
             return Err(Error::conflict("this stage is already protected"));
         }
-        if !self.converting {
-            return Err(StateArchive::missing_key());
-        }
+        self.check_conversion(&archive)?;
         let (stack, stage) = (&archive.stack, &archive.stage);
         let new = self.generate(stack, stage).await?;
         self.project(
@@ -391,7 +445,7 @@ impl Runtime {
         let data = &old
             .keys
             .as_ref()
-            .ok_or_else(StateArchive::missing_key)?
+            .ok_or_else(|| Error::invalid("cannot rotate or rewrap a stage without a key record. Check the stage and recover its protected backup if the record was lost"))?
             .data;
         let (stack, stage) = (&archive.stack, &archive.stage);
         if let Some(source) = destination {

@@ -29,7 +29,7 @@ impl Deploy {
         state: Option<Arc<dyn StateStore>>,
         key: Option<super::Protection>,
         next: Option<Arc<dyn crate::KeySource>>,
-        converting: bool,
+        conversion: Option<(String, String)>,
     ) -> Self {
         let mut runtime = Runtime::new(|duration| Box::pin(tokio::time::sleep(duration)));
         if let Some(key) = key {
@@ -38,8 +38,8 @@ impl Deploy {
                 super::Protection::Source(source) => runtime.key_source(source),
             };
         }
-        if converting {
-            runtime = runtime.temporarily_allow_state_protection();
+        if let Some((stage, digest)) = conversion {
+            runtime = runtime.temporarily_allow_state_protection(stage, digest);
         }
         Deploy {
             next,
@@ -538,6 +538,17 @@ impl App {
                 .await?;
         }
         Ok(key.map(|k| (k.source, k.wrapped_at)))
+    }
+
+    pub async fn state_digest(&self, options: &Options) -> Result<String> {
+        options.require_full("state digest")?;
+        let stage = self.stage(options)?;
+        let state = self.deploy.state.as_ref();
+        state
+            .lock(&self.name, &stage)
+            .await?
+            .run(async |_| self.snapshot(state, &stage).await?.digest())
+            .await
     }
 
     /// Bring a trusted, existing stage under its first wrapping source.

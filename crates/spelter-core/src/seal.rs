@@ -11,7 +11,7 @@ use crate::data::Hidden;
 use crate::error::{Error, Result};
 use crate::tree::{Marked, Tree, Written};
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

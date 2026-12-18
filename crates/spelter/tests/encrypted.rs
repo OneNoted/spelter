@@ -517,14 +517,19 @@ async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
     ] {
         let message = err.to_string();
         assert!(
-            message.contains("backup") && !message.contains("state protect"),
+            message.contains("pin a trusted copy")
+                && message.contains("backup")
+                && !message.contains("state protect"),
             "{message}"
         );
     }
-    let protected = supplied(configured().temporarily_allow_state_protection(), &cloud);
+    let protected = supplied(
+        configured().temporarily_allow_state_protection("unit", old.digest()?),
+        &cloud,
+    );
     cloud.clear_log();
     let error = protected.plan(&opts).await.unwrap_err().to_string();
-    assert!(error.contains("state protect") && error.contains("trusted copy or export"));
+    assert!(error.contains("no key record") && !error.contains("state protect"));
     assert!(protected.deploy(&opts).await.is_err());
     assert!(protected.save_plan(&opts).await.is_err());
     assert!(protected.drift(&opts).await.is_err());
@@ -590,7 +595,7 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
         Stack::new("vault")
             .state(state)
             .state_key(Secret::new([key; 32]))
-            .temporarily_allow_state_protection()
+            .temporarily_allow_state_protection("unit", archive.digest().unwrap())
             .program(|cx| async move {
                 let generated = cx.add(Password::new("First").label("First"));
                 Ok(outputs! { value:generated.password })
@@ -615,9 +620,17 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
             .await
             .unwrap_err()
             .to_string()
-            .contains("key record")
+            .contains("restore it with that deployer")
     );
     state.lock("vault", "unit").await?.restore(&archive).await?;
+    assert!(
+        unkeyed
+            .plan(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("original raw Stack::state_key")
+    );
     assert!(first.plan(&opts).await.is_err());
     assert!(first.deploy(&opts).await.is_err());
     assert!(first.export_state(&opts).await.is_err());
@@ -627,13 +640,15 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
         archive
     );
     first.protect_state(&opts).await?;
+    let plan = first.plan(&opts).await?;
     assert!(
-        first
-            .plan(&opts)
-            .await?
-            .to_string()
-            .contains("Secret output")
+        plan.changes
+            .iter()
+            .all(|c| c.action == spelter::Action::Noop)
     );
+    assert!(!plan.is_noop());
+    assert!(plan.to_string().contains("Secret output"));
+    assert!(!plan.to_string().contains("no changes"));
     assert_eq!(
         first
             .deploy(&opts)
@@ -961,15 +976,15 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cloud = Cloud::default();
     let stack = || Stack::new("app").state(LocalState::new(root.path()));
-    let keyed = supplied(
-        stack()
-            .state_key(Secret::new([2; 32]))
-            .temporarily_allow_state_protection(),
-        &cloud,
-    );
     let plain = supplied(stack(), &cloud);
     let opts = options();
     plain.deploy(&opts).await?;
+    let keyed = supplied(
+        stack()
+            .state_key(Secret::new([2; 32]))
+            .temporarily_allow_state_protection("unit", plain.state_digest(&opts).await?),
+        &cloud,
+    );
     let dir = root.path().join("app/unit");
     let row = dir.join("resources/Site.json");
     let old = fs::read(&row)?;
@@ -1003,7 +1018,7 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
             .await
             .unwrap_err()
             .to_string()
-            .contains("state protect")
+            .contains("no key record")
     );
     fs::write(&row, &new)?;
     for app in [&plain, &keyed] {
@@ -1037,7 +1052,7 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
     );
     let restored = Stack::new("vault")
         .state(store)
-        .temporarily_allow_state_protection()
+        .temporarily_allow_state_protection("unit", only.digest()?)
         .state_key(Secret::new([7; 32]))
         .program(|_| async { Ok(()) });
     assert!(
@@ -1155,7 +1170,12 @@ async fn every_install_checks_the_source_before_publishing() -> Result<()> {
         Stack::new("app")
             .state(state.clone())
             .key_source(source)
-            .temporarily_allow_state_protection()
+            .temporarily_allow_state_protection(
+                "unit",
+                spelter::StateArchive::empty("app", "unit")
+                    .digest()
+                    .unwrap(),
+            )
             .program(|_| async { Ok(()) })
     };
     let opts = options();
@@ -1322,7 +1342,7 @@ async fn provider_upgrades_reseal_renamed_secret_properties() -> Result<()> {
     let next = supplied(
         stack()
             .state_key(Secret::new([2; 32]))
-            .temporarily_allow_state_protection(),
+            .temporarily_allow_state_protection("unit", first.state_digest(&opts).await?),
         &cloud,
     );
     next.protect_state(&opts).await?;
@@ -1535,9 +1555,13 @@ async fn conversion_discards_matching_and_different_digests_before_planning() ->
             .replace_stage(&from_value(archive)?)
             .await?;
         let configured = || stack().state_key(Secret::new([4; 32]));
-        supplied(configured().temporarily_allow_state_protection(), &cloud)
-            .protect_state(&opts)
-            .await?;
+        supplied(
+            configured()
+                .temporarily_allow_state_protection("unit", plain.state_digest(&opts).await?),
+            &cloud,
+        )
+        .protect_state(&opts)
+        .await?;
         let app = supplied(configured(), &cloud);
         cloud.clear_log();
         app.rotate_state_key(&opts).await?;
@@ -1624,5 +1648,120 @@ async fn a_remote_generator_requires_its_row_only_after_a_consumer_refers_to_it(
     }
     assert!(cloud.log().is_empty());
     assert_eq!(cloud.get("db").unwrap(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snapshot() -> Result<()>
+{
+    use spelter::serde_json::{from_value, json, to_value};
+    let archive: spelter::StateArchive =
+        spelter::serde_json::from_str(include_str!("fixtures/raw-337c41f.json"))?;
+    let digest = archive.digest()?;
+    assert_eq!(
+        digest,
+        "def00e04a5df11ab9e05f1d9e7ee88e840e007f42e41ade942e25b96b65faf05"
+    );
+    let store = spelter::MemoryState::new();
+    let stack = || Stack::new("vault").state(store.clone());
+    let app = |stage| {
+        stack()
+            .state_key(Secret::new([7; 32]))
+            .temporarily_allow_state_protection(stage, &digest)
+            .program(|_| async { Ok(()) })
+    };
+    let opts = options();
+    let pinned = app("unit");
+    store.lock("vault", "unit").await?.restore(&archive).await?;
+    assert_eq!(pinned.state_digest(&opts).await?, digest);
+    assert!(
+        app("different")
+            .protect_state(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pinned snapshot")
+    );
+    pinned.protect_state(&opts).await?;
+    let never = stack()
+        .key_source(spelter::LocalKey::passphrase(|| {
+            panic!("read before checking the pin")
+        }))
+        .temporarily_allow_state_protection("unit", &digest)
+        .program(|_| async { Ok(()) });
+    for change in ["id", "outputs", "public", "private"] {
+        let mut copy = to_value(&archive)?;
+        let row = &mut copy["rows"]["First"];
+        match change {
+            "id" => {
+                row["id"] = json!("Second");
+                let renamed = row.take();
+                copy["rows"] = json!({"Second": renamed});
+            }
+            "outputs" => copy["outputs"] = json!(null),
+            "public" => row["retain"] = json!(true),
+            _ => row["current"]["encrypted_attrs"][1] = json!(42),
+        }
+        let changed = from_value(copy)?;
+        store
+            .lock("vault", "unit")
+            .await?
+            .replace_stage(&changed)
+            .await?;
+        for candidate in [&pinned, &never] {
+            let error = candidate
+                .protect_state(&opts)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("pinned snapshot") && !error.contains("state protect"),
+                "{change}: {error}"
+            );
+            assert!(candidate.plan(&opts).await.is_err());
+        }
+        assert_eq!(
+            spelter::StateArchive::read(&store, "vault", "unit").await?,
+            changed
+        );
+    }
+    store
+        .lock("vault", "unit")
+        .await?
+        .replace_stage(&archive)
+        .await?;
+    pinned.protect_state(&opts).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn obsolete_protection_names_the_incompatible_format_and_recovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = Stack::new("vault")
+        .state(LocalState::new(dir.path()))
+        .state_key(Secret::new([7; 32]))
+        .program(|_| async { Ok(()) });
+    let opts = options();
+    app.deploy(&opts).await?;
+    let mut archive = spelter::serde_json::to_value(app.export_state(&opts).await?)?;
+    archive["format"] = "protected-v2".into();
+    fs::write(
+        dir.path().join("vault/unit/resources/$format.json"),
+        br#""protected-v2""#,
+    )?;
+    for error in [
+        app.plan(&opts).await.unwrap_err(),
+        app.import_state(&opts, &spelter::serde_json::from_value(archive)?)
+            .await
+            .unwrap_err(),
+    ] {
+        let text = error.to_string();
+        assert!(
+            text.contains("protected-v2")
+                && text.contains("cannot be converted")
+                && text.contains("pre-v2 backup"),
+            "{text}"
+        );
+    }
     Ok(())
 }

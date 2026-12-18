@@ -209,6 +209,14 @@ async fn postgres_requires_a_versioned_key_even_without_resources() {
         row.try_get::<_, tokio_postgres::types::Json<spelter::WrappedKey>>(0)
             .is_err()
     );
+    control.execute(r#"UPDATE spelter_state SET payload=jsonb_set(payload,'{0}','"protected-v2"') WHERE stack='marker' AND id='$key'"#, &[]).await.unwrap();
+    assert!(
+        app.plan(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("protected-v2")
+    );
     for sql in [
         "UPDATE spelter_state SET payload=jsonb_set(payload,'{0}','1') WHERE stack='marker' AND id='$key'",
         "UPDATE spelter_state SET payload=payload->1 WHERE stack='marker' AND id='$key'",

@@ -335,7 +335,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 | Command::Prove { .. }
                 | Command::Verify { file: Some(_), .. }
                 | Command::State {
-                    command: Some(StateCommand::Backends)
+                    command: Some(StateCommand::Backends | StateCommand::Digest { file: Some(_) })
                 }
         )
     {
@@ -729,11 +729,22 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             }
         }
         Command::State { command } => match command.unwrap_or(StateCommand::Protection) {
+            StateCommand::Digest { file } => {
+                let digest = if let Some(file) = file {
+                    let archive: crate::StateArchive =
+                        serde_json::from_slice(&std::fs::read(file)?)?;
+                    archive.check(app.name(), &app.stage(&options)?)?;
+                    archive.digest()?
+                } else {
+                    app.state_digest(&options).await?
+                };
+                write_stdout(|out| writeln!(out, "{digest}"))?;
+            }
             StateCommand::Protect { yes } => {
                 let stage = app.stage(&options)?;
                 if !yes
                     && !ask(&format!(
-                        "Protect stage {stage}? Compare it with a trusted copy or export of the last deployment first. Continue only for a never-protected stage. The next deploy will resend secrets."
+                        "Convert the pinned snapshot of {stage}? Continue only if the digest came from a trusted, never-protected copy. The next deploy will resend secrets."
                     ))
                 {
                     return Ok(ExitCode::FAILURE);
@@ -959,6 +970,10 @@ mod tests {
                 result.status.success() && stdout.contains("1 passed"),
                 "{stdout} {stderr}"
             );
+            assert!(stdout.contains(&crate::StateArchive::empty("app", "unit").digest()?));
+            assert!(
+                stdout.contains("def00e04a5df11ab9e05f1d9e7ee88e840e007f42e41ade942e25b96b65faf05")
+            );
             assert!(stdout.contains("passphrase") && stdout.contains("wrapped_at"));
             return Ok(());
         }
@@ -972,10 +987,31 @@ mod tests {
         let state = crate::MemoryState::new();
         let opts = Options::stage("unit");
         let stack = || crate::Stack::new("app").state(state.clone());
+        let digest = crate::StateArchive::empty("app", "unit").digest()?;
         let mut original = stack()
             .state_passphrase::<Original>()
-            .temporarily_allow_state_protection()
+            .temporarily_allow_state_protection("unit", &digest)
             .program(|_| async { Ok(()) });
+        execute(
+            &mut original,
+            Cli::parse_from(["app", "--stage", "unit", "state", "digest"]),
+            false,
+        )
+        .await?;
+        let mut offline = crate::Stack::new("vault")
+            .program(|_| async { Err::<(), _>(Error::msg("ran the program")) });
+        let file = |stage| {
+            Cli::parse_from([
+                "vault",
+                "--stage",
+                stage,
+                "state",
+                "digest",
+                "tests/fixtures/raw-337c41f.json",
+            ])
+        };
+        execute(&mut offline, file("unit"), false).await?;
+        assert!(execute(&mut offline, file("wrong"), false).await.is_err());
         let protect = Cli::parse_from(["app", "--stage", "unit", "state", "protect", "--yes"]);
         execute(&mut original, protect, false).await?;
         let before = original.export_state(&opts).await?;

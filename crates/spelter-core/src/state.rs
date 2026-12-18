@@ -898,6 +898,8 @@ fn local_token() -> String {
 pub enum ArchiveFormat {
     #[serde(rename = "protected-v3")]
     Protected,
+    #[serde(rename = "protected-v2")]
+    ProtectedV2,
     #[serde(untagged)]
     Plain(u32),
 }
@@ -916,6 +918,22 @@ pub struct StateArchive {
 }
 
 impl StateArchive {
+    pub fn digest(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        self.check(&self.stack, &self.stage)?;
+        let mut archive = serde_json::to_value(self)?;
+        archive.sort_all_objects();
+        Ok(crate::seal::hex(&Sha256::digest(serde_json::to_vec(
+            &archive,
+        )?)))
+    }
+
+    pub fn obsolete_format() -> Error {
+        Error::invalid(
+            "unsupported state format protected-v2. This unreleased format cannot be converted. Use the build that wrote it to tear down the stage and recreate it with this version, or recover from a trusted pre-v2 backup",
+        )
+    }
+
     pub fn set_key(&mut self, key: WrappedKey) {
         self.key = Some(key);
         self.format = ArchiveFormat::Protected;
@@ -950,13 +968,18 @@ impl StateArchive {
     pub fn check(&self, stack: &str, stage: &str) -> Result<()> {
         match (self.format, &self.key) {
             (ArchiveFormat::Plain(1), None) | (ArchiveFormat::Protected, Some(_)) => {}
+            (ArchiveFormat::ProtectedV2, _) => return Err(Self::obsolete_format()),
             (ArchiveFormat::Protected, None) => return Err(Self::missing_key()),
             (ArchiveFormat::Plain(1), Some(_)) => return Err(Self::older_writer()),
-            _ => return Err(Error::invalid("unsupported archive format")),
+            _ => {
+                return Err(Error::invalid(
+                    "unsupported archive format. Use the deployer that wrote this archive",
+                ));
+            }
         }
         if self.stack != stack || self.stage != stage {
             return Err(Error::invalid(
-                "the archive format, stack or stage does not match",
+                "the archive stack or stage does not match. Select its original stack and stage",
             ));
         }
         crate::Document::empty(stack, stage).check()?;
@@ -969,7 +992,7 @@ impl StateArchive {
 
     pub fn older_writer() -> Error {
         Error::invalid(
-            "an older deployer wrote old-format data beside a stage key. Stop older deployers, restore a complete protected backup and rotate any exposed secrets",
+            "old or missing format information beside a stage key. Stop any older deployer, restore a complete protected backup and rotate any exposed secrets",
         )
     }
 
@@ -1225,6 +1248,9 @@ impl LocalState {
         let path = self.marker(stack, stage);
         let marked = match std::fs::read(&path) {
             Ok(bytes) if bytes == PROTECTED => true,
+            Ok(bytes) if bytes == br#""protected-v2""# => {
+                return Err(StateArchive::obsolete_format());
+            }
             Ok(_) => {
                 return Err(Error::invalid(format!(
                     "unsupported state format in {}. Check the deployer version or restore a complete backup",
