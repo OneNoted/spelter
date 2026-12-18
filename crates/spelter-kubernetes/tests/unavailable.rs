@@ -30,6 +30,18 @@ fn kubectl(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// An API service, deleted when this goes.
+struct Down(String);
+
+impl Drop for Down {
+    fn drop(&mut self) {
+        let _ = Command::new("kubectl")
+            .args(["--context", &context(), "delete", "apiservice"])
+            .args([&self.0, "--ignore-not-found"])
+            .output();
+    }
+}
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..240 {
         if done() {
@@ -79,6 +91,9 @@ async fn what_an_unavailable_api_serves_could_not_be_looked_into() -> Result<()>
                 "service":{"name":"nothing","namespace":"default","port":443}}}),
     )?;
     kubectl(&["create", "-f", file.path().to_str().unwrap()]);
+    // Taken away however the test ends: while it is down, every plan on
+    // the cluster could not look into it.
+    let down = Down(service.clone());
     wait_for("the API service to be unavailable", || {
         kubectl(&[
             "get",
@@ -91,7 +106,7 @@ async fn what_an_unavailable_api_serves_could_not_be_looked_into() -> Result<()>
     let unseen = format!(
         "what could not be looked into: the objects of API {group}/v1 (its API service is not available, so its discovery is stale)"
     );
-    let result = async {
+    {
         let error = app(false)
             .plan_destroy(&options)
             .await
@@ -111,11 +126,8 @@ async fn what_an_unavailable_api_serves_could_not_be_looked_into() -> Result<()>
             shown.contains(&format!("this also deletes {unseen}")),
             "{shown}"
         );
-        Ok::<_, spelter::Error>(())
     }
-    .await;
-    kubectl(&["delete", "apiservice", &service]);
-    result?;
+    drop(down);
     wait_for("discovery to drop the group", || {
         !kubectl(&["api-versions"]).contains(&group)
     });
