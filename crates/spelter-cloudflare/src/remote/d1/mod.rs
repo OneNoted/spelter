@@ -571,3 +571,70 @@ async fn writes_fail_after_manual_unlock() {
     })
     .await;
 }
+
+#[cfg(all(test, feature = "testing"))]
+fn rest_rows(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    params: impl Iterator<Item = String>,
+) -> Vec<Value> {
+    use rusqlite::types::ValueRef;
+    let mut statement = connection.prepare(sql).unwrap();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
+    statement
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            let mut object = serde_json::Map::new();
+            for (index, name) in names.iter().enumerate() {
+                let value = match row.get_ref(index)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => n.into(),
+                    ValueRef::Real(n) => n.into(),
+                    ValueRef::Text(text) => String::from_utf8_lossy(text).into_owned().into(),
+                    ValueRef::Blob(bytes) => bytes.to_vec().into(),
+                };
+                object.insert(name.clone(), value);
+            }
+            Ok(Value::Object(object))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn d1_fences_envelopes_and_replaces_the_complete_stage() {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let db = std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap());
+    Mock::given(path("/query"))
+        .respond_with(move |req: &Request| {
+            let body: Value = req.body_json().unwrap();
+            let sql = body["sql"].as_str().unwrap();
+            let params = body["params"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap().to_owned());
+            let results = rest_rows(&db.lock().unwrap(), sql, params);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "success":true,"result":[{"success":true,"results":results}]
+            }))
+        })
+        .mount(&server)
+        .await;
+    let store = D1State::connect(Access::Account {
+        cloud: Cloudflare::mock(server.uri()),
+        name: "test".into(),
+        zone: None,
+        path: OnceCell::new_with(Some("/query".into())),
+    });
+    fencing::check(&store, "app", "prod", async {
+        let locked = store.access.query("read", &["app", "prod"]).await.unwrap();
+        store
+            .unlock("app", "prod", locked[0]["owner"].as_str().unwrap())
+            .await
+            .unwrap();
+    })
+    .await;
+}

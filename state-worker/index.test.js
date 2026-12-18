@@ -67,7 +67,12 @@ test("the SQL fences every write, hides the owner and releases by exact ID", asy
   assert.deepEqual(await run("claim", other), [])
   assert.deepEqual(await run("read_locked", other), [])
   assert.deepEqual(await run("write", other, data), [])
+  const keyOnly = JSON.stringify({ format: 1, stack: "site", stage: "prod", rows: {},
+    key: { source: "raw", wrapped_at: 1, payload: "wrapped" } })
+  assert.deepEqual(await run("write", owner, keyOnly), [{owner}])
+  assert.deepEqual(await run("read"), [{data: keyOnly}])
   assert.deepEqual(await run("write", owner, data), [{owner}])
+  assert.deepEqual(await run("write", owner, keyOnly), [])
   assert.deepEqual(await run("read"), [{data}])
   assert.deepEqual(await run("read_locked", owner), [{data, owner}])
   assert.deepEqual(await run("release", other), [])

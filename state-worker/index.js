@@ -45,7 +45,10 @@ function valid({ op, params }, env) {
     const archive = JSON.parse(data)
     if (archive.format !== 1 || archive.stack !== stack || archive.stage !== stage ||
         !archive.rows || Array.isArray(archive.rows) ||
-        typeof archive.rows !== "object" || Object.keys(archive.rows).length === 0) return false
+        typeof archive.rows !== "object") return false
+    if (Object.keys(archive.rows).length === 0 &&
+        (!archive.key || typeof archive.key.source !== "string" ||
+         !Number.isSafeInteger(archive.key.wrapped_at) || archive.key.payload == null)) return false
   }
   return true
 }
@@ -66,7 +69,10 @@ export async function handle(request, env, keySet) {
   }
   try {
     const { op, params } = body
-    const result = await env.DB.prepare(queries[op]).bind(...params).all()
+    // A first deploy can publish just the envelope. Keep the existing
+    // no-reset rule atomic with the owner's write, even on this new path.
+    const keyOnly = op === "write" && Object.keys(JSON.parse(params[3]).rows).length === 0
+    const result = await env.DB.prepare(queries[keyOnly ? "write_key_only" : op]).bind(...params).all()
     if (!result.success) return error(500)
     // Only the local administrator can discover another session's lock ID.
     const results = op === "read" ? result.results.map(({data}) => ({data})) : result.results
