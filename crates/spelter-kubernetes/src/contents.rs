@@ -133,7 +133,15 @@ impl Reading {
             None => Api::<PersistentVolumeClaim>::all(self.client.clone()),
         };
         match api.list(&ListParams::default()).await {
-            Ok(list) => list.items,
+            Ok(mut list) => {
+                list.items.sort_by(|a, b| {
+                    let at = |c: &PersistentVolumeClaim| {
+                        (c.metadata.namespace.clone(), c.metadata.name.clone())
+                    };
+                    at(a).cmp(&at(b))
+                });
+                list.items
+            }
             Err(error) => {
                 let place = match namespace {
                     Some(namespace) => format!("in namespace {namespace}"),
@@ -170,10 +178,14 @@ impl Reading {
                 return;
             }
         };
-        let resources: Vec<_> = discovery
+        // In the same order every time: a saved plan compares what its
+        // review showed with what applying it reads, and the cluster's
+        // groups are discovered in no order.
+        let mut resources: Vec<_> = discovery
             .groups()
             .flat_map(|group| group.recommended_resources())
             .collect();
+        resources.sort_by(|(a, _), (b, _)| (&a.group, &a.kind).cmp(&(&b.group, &b.kind)));
         let namespaced: BTreeSet<(String, String)> = resources
             .iter()
             .filter(|(_, capabilities)| capabilities.scope == Scope::Namespaced)
@@ -194,7 +206,7 @@ impl Reading {
             }
         });
         for (resource, list) in join_all(lists).await {
-            let items = match list {
+            let mut items = match list {
                 Ok(list) => list.items,
                 // Not served, or not listable after all.
                 Err(kube::Error::Api(status)) if matches!(status.code, 404 | 405) => continue,
@@ -208,6 +220,7 @@ impl Reading {
                     continue;
                 }
             };
+            items.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
             for object in items {
                 let meta = &object.metadata;
                 if made_by_kubernetes(&resource.group, &resource.kind, meta) {
@@ -262,7 +275,13 @@ impl Reading {
         };
         let api = Api::<DynamicObject>::all_with(self.client.clone(), &resource);
         match api.list_metadata(&ListParams::default()).await {
-            Ok(list) => {
+            Ok(mut list) => {
+                list.items.sort_by(|a, b| {
+                    let at = |o: &kube::core::PartialObjectMeta<DynamicObject>| {
+                        (o.metadata.namespace.clone(), o.metadata.name.clone())
+                    };
+                    at(a).cmp(&at(b))
+                });
                 for object in list.items {
                     let meta = object.metadata;
                     let namespace = meta.namespace.as_deref().filter(|_| namespaced);

@@ -135,6 +135,8 @@ volume. A provider reports this in `contents`, and the engine decides.
   an object listed.
 - Put what could not be looked into, such as a kind whose list was
   forbidden, in `unseen`, in words. Do not fail the plan for it.
+- Answer in the same order every time. A saved plan is applied only if
+  what goes reads as its review showed it.
 
 Spelter matches each address exactly at the destination. An object the
 plan keeps, declares or forgets refuses the deletion, naming both. An

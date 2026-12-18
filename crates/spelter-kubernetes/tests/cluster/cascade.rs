@@ -959,3 +959,81 @@ async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() 
     kubectl(&["delete", "namespace", &ns, "--wait=false"]);
     Ok(())
 }
+
+/// A saved plan that deletes a namespace applies as it was reviewed. What
+/// is in the namespace is read again when the plan is applied, in another
+/// process or later, and is said in the same order every time, whatever
+/// order the cluster's kinds are discovered in.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_saved_plan_that_deletes_a_namespace_applies_as_reviewed() -> Result<()> {
+    let ns = format!("saved-{}", std::process::id());
+    let name = ns.clone();
+    let app = Stack::new("saved")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?.destroy();
+                ns.config_map("page", [("greeting", "hello")])?;
+                Ok(())
+            }
+        });
+    let options = Options::stage("test");
+    app.deploy(&options).await?;
+    // Objects of several API groups, made by hand.
+    kubectl(&[
+        "-n",
+        &ns,
+        "create",
+        "secret",
+        "generic",
+        "token",
+        "--from-literal=a=b",
+    ]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "create",
+        "role",
+        "reader",
+        "--verb=get",
+        "--resource=pods",
+    ]);
+    kubectl(&[
+        "-n",
+        &ns,
+        "create",
+        "poddisruptionbudget",
+        "budget",
+        "--selector=app=x",
+        "--min-available=1",
+    ]);
+    kubectl(&["-n", &ns, "create", "serviceaccount", "builder"]);
+    create(
+        &json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
+        "metadata":{"name":"quiet","namespace":ns},"spec":{"podSelector":{}}}),
+    );
+    for _ in 0..3 {
+        let (_, saved) = app
+            .review_document(spelter::Document::empty("saved", "test"), &options)
+            .await?;
+        let again = app
+            .review_document(spelter::Document::empty("saved", "test"), &options)
+            .await?
+            .1;
+        assert_eq!(
+            serde_json::to_value(saved.changes())?,
+            serde_json::to_value(again.changes())?
+        );
+    }
+    let (_, saved) = app
+        .review_document(spelter::Document::empty("saved", "test"), &options)
+        .await?;
+    app.apply_saved(&saved, saved.digest(), false).await?;
+    wait_for("the namespace to go", || {
+        kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty()
+    });
+    Ok(())
+}

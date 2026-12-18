@@ -171,7 +171,12 @@ impl Provider<RandomSecret> for Kubernetes {
             &props.name,
             props.keys.iter().map(String::as_str),
         )?;
-        Ok(format!("core/Secret/{}/{}", props.namespace, props.name))
+        Ok(crate::manifest::key(
+            "",
+            "Secret",
+            Some(&props.namespace),
+            &props.name,
+        ))
     }
     async fn plan(&self, req: Planning<'_, RandomSecret>) -> Result<Forecast<RandomSecret>> {
         let Some(props) = req.props else {
