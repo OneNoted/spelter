@@ -1733,22 +1733,21 @@ pub fn all() -> Vec<Scenario> {
             Op::Deploy(vec![]),
             "go",
         );
-        // A bare Pod owning a bound claim made by hand, again with a Pod
-        // the provider can deploy.
         let t = book.tag();
         let a = format!("{t}-a");
         book.add(
-            "remove Pod: bound claim it owns, made by hand (rerun)",
+            "remove Pod: bound claim stays with a surviving ConfigMap owner",
             vec![
                 Step::Create(namespace(&t, &a)),
+                Step::Create(cm(&t, "keeper", Some(&a), vec![])),
                 Step::Create(pvc(&t, "data", Some(&a), vec![])),
                 Step::Bind(a.clone(), "data".into()),
                 Step::Deploy(vec![obj("runner", Some(&a), pod(&t, "runner", false), None)]),
                 Step::Patch("pvc".into(), a.clone(), "data".into(),
-                    json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false)]}})),
+                    json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false),owner("v1","ConfigMap","configmaps",&a,"keeper",false)]}})),
             ],
             Op::Deploy(vec![]),
-            "(the data in it)",
+            "go",
         );
     }
 
