@@ -766,6 +766,39 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
 }
 
 #[test]
+fn text_that_reads_like_a_secret_is_never_taken_for_one() {
+    let world = World::new();
+    world.secret("A", "canary");
+    let shown = |text: Value| {
+        let plan = world
+            .plan(&function(json!({ "token": {
+                "capability": "Test.Token",
+                "on": [],
+                "allow": [{ "text": text }],
+                "wiring": "TOKEN",
+            } })))
+            .unwrap();
+        let change = plan.change("Api").unwrap();
+        let after = change.access.as_ref().unwrap().after.as_ref().unwrap();
+        (
+            after.bindings["token"][0]["text"].clone(),
+            change.grants[0].allow[0]["text"].clone(),
+            plan.to_string(),
+        )
+    };
+    let (statement, grant, _) = shown(json!({ "$secret": "A" }));
+    assert_eq!(statement, json!("<secret A>"));
+    assert_eq!(grant, json!("<secret A>"));
+    for text in ["<secret A>", "<secret>", "<known after deploy>"] {
+        let marked = format!("<text {text}>");
+        let (statement, grant, plan) = shown(json!(text));
+        assert_eq!(statement, json!(marked));
+        assert_eq!(grant, json!(marked));
+        assert!(plan.contains(&marked), "{plan}");
+    }
+}
+
+#[test]
 fn a_recorded_object_that_is_gone_is_made_again_only_over_nothing_or_with_adopt() {
     let mut world = World::new();
     let app = |size: u64| document(json!([widget("Main", json!({ "size": size }))]));

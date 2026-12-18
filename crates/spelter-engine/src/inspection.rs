@@ -238,6 +238,7 @@ pub(crate) fn public_named(value: &Sealed, pointer: &str, secrets: &BTreeSet<Sec
                     .collect(),
             ),
             Tree::Leaf(_) => Value::String(secret_at(pointer, secrets)),
+            Tree::String(text) => Value::String(crate::seal::literal(text)),
             plain => public(plain),
         }
     }

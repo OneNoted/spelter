@@ -265,6 +265,13 @@ in "Bearer <secret WRITE_TOKEN>"`. A permission statement holding any other
 private value, such as a generated attribute of another resource, cannot
 be approved, because nothing a reviewer reads would say what it is.
 
+Where a statement or a plan shows `<secret ...>`, a secret is there.
+Plain text that would read the same, such as a string that is itself
+`<secret WRITE_TOKEN>`, is shown as `<text <secret WRITE_TOKEN>>`, so a
+policy that allows the secret does not allow the text, and a statement
+written before this version, with `<secret>` for a named secret, no longer
+matches and is approved again.
+
 If an input needs a new resource's output,
 the provider must forecast it accurately or you must deploy the prerequisite
 first. Adoption requires a separate ownership decision, including for

@@ -108,12 +108,39 @@ pub(crate) fn settled_inputs(inputs: &Inputs<Veil>) -> Option<Inputs<Seal>> {
 
 /// How a sealed value reads in a plan.
 pub(crate) fn show(veiled: &Veiled) -> Value {
-    let shown: Tree<std::convert::Infallible> = veiled.map_leaves(&mut |leaf| match leaf {
-        Veil::Seal(_) => Tree::from(SECRET),
-        Veil::Unknown => Tree::from(UNKNOWN),
-    });
-    shown.as_plain().unwrap_or(Value::Null)
+    shown(veiled, &mut |leaf| {
+        Value::from(match leaf {
+            Veil::Seal(_) => SECRET,
+            Veil::Unknown => UNKNOWN,
+        })
+    })
 }
+
+pub(crate) fn shown<L>(tree: &Tree<L>, leaf: &mut impl FnMut(&L) -> Value) -> Value {
+    match tree {
+        Tree::Null => Value::Null,
+        Tree::Bool(value) => Value::Bool(*value),
+        Tree::Number(value) => Value::Number(value.clone()),
+        Tree::String(text) => Value::String(literal(text)),
+        Tree::List(items) => items.iter().map(|item| shown(item, leaf)).collect(),
+        Tree::Map(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), shown(value, leaf)))
+                .collect(),
+        ),
+        Tree::Leaf(value) => leaf(value),
+    }
+}
+
+pub(crate) fn literal(text: &str) -> String {
+    if text.starts_with("<secret") || text == UNKNOWN || text.starts_with(LITERAL) {
+        format!("{LITERAL}{text}>")
+    } else {
+        text.to_owned()
+    }
+}
+
+const LITERAL: &str = "<text ";
 
 /// What a plan prints in place of a secret.
 pub const SECRET: &str = "<secret>";
@@ -174,6 +201,15 @@ mod tests {
         let veiled = seal(&partial, None, &runtime).unwrap();
         assert!(settled(&veiled).is_none());
         assert_eq!(show(&veiled), json!(["<secret>", "<known after deploy>"]));
+        let text = |text: &str| show(&Tree::String(text.to_owned()));
+        assert_eq!(text("<secret>"), json!("<text <secret>>"));
+        assert_eq!(text("<secret TOKEN>"), json!("<text <secret TOKEN>>"));
+        assert_eq!(
+            text("<known after deploy>"),
+            json!("<text <known after deploy>>")
+        );
+        assert_eq!(text("<text <secret>>"), json!("<text <text <secret>>>"));
+        assert_eq!(text("<p>secret</p>"), json!("<p>secret</p>"));
         assert!(complete(&partial).is_none());
     }
 }
