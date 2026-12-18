@@ -98,7 +98,13 @@ impl Access {
                         api.request(Method::POST, "/v1")
                             .json(&json!({"op":op,"params":params})),
                     )
-                    .await?
+                    .await.map_err(|error| {
+                        if op == "write" && error.kind() == spelter_core::ErrorKind::Conflict {
+                            Error::conflict("the state Worker refused to remove the last resource or change the stage key. Use direct D1 access for removal, rotation or rewrap")
+                        } else {
+                            error
+                        }
+                    })?
                 }
             };
         let mut statements = statements.into_iter();
@@ -637,4 +643,43 @@ async fn d1_fences_envelopes_and_replaces_the_complete_stage() {
             .unwrap();
     })
     .await;
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn worker_refusal_is_distinct_from_a_lost_lock() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    for (status, expected, unexpected) in [
+        (409, "state Worker refused", "lost lock"),
+        (200, "lost lock", "refused"),
+    ] {
+        let server = MockServer::start().await;
+        let owner = "a".repeat(32);
+        Mock::given(path("/v1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "success":true,"result":[{"success":true,"results":[{"data":null,"owner":owner}]}]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "success":status == 200,"result":[{"success":true,"results":[]}]
+            })))
+            .mount(&server)
+            .await;
+        let guard = Guard {
+            store: D1State::connect(Access::Github(
+                Api::new(server.uri(), "unused".into()).unwrap(),
+            )),
+            key: ("app".into(), "prod".into()),
+            owner,
+            finished: true,
+        };
+        let error = guard.edit(|_| Ok(())).await.unwrap_err().to_string();
+        assert!(
+            error.contains(expected) && !error.contains(unexpected),
+            "{error}"
+        );
+    }
 }

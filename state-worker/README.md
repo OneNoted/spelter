@@ -50,6 +50,14 @@ A maintainer able to change that workflow can use its deployment authority.
 
 Each stage is one JSON archive in a D1 row. Keep the entire row within
 [D1's row size limit](https://developers.cloudflare.com/d1/platform/limits/).
+The stored envelope records protection. Each Worker write must preserve
+that envelope exactly once present, including on an otherwise empty stage.
+The Worker can install the first envelope. It cannot remove the last resource
+or replace the key. Run removal, `state rewrap` and `state rotate-key` locally
+with direct D1 access. Those key changes use a single owner-checked update.
+A Worker refusal (HTTP 409) means the write was blocked while the caller
+still owned the lock. Unlocking cannot resolve it.
+
 An active deploy holds a random lock ID. Every write and release checks
 the ID. A crash can leave a lock behind. Confirm the old process has
 stopped before unlocking. A stale ID cannot release a newer lock.
