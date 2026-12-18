@@ -65,7 +65,6 @@ structure Row where
   kind : String
   origin : Option String
   status : Status
-  recreating : Bool
   removal : OnRemoval
   protect : Bool
   current : Generation
@@ -145,7 +144,7 @@ def save (r : Row) := Result.saved { r with approval := none }
 
 def step : Option Row → Transition → Result
   | none, .create dp id kind origin removal protect a =>
-    save ⟨none, dp, [], id, kind, origin, .create, false, removal, protect, ⟨a, none, none⟩, []⟩
+    save ⟨none, dp, [], id, kind, origin, .create, removal, protect, ⟨a, none, none⟩, []⟩
   | none, _ | some _, .create .. => .error
   | some r, .checkpoint approval => .saved { r with approval }
   | some r, .rename id =>
@@ -183,7 +182,7 @@ def step : Option Row → Transition → Result
     let c := r.current.data
     if [.live, .update].contains r.status && a.key == c.key && a.provider == c.provider &&
         a.naming == c.naming && a.attrs.isNone then
-      save { (start r .create a removal protect false) with recreating := true }
+      save (start r .create a removal protect false)
     else .error
   | some r, .update upstream protect =>
     if [.live, .update].contains r.status then
@@ -198,7 +197,7 @@ def step : Option Row → Transition → Result
   | some r, .confirm d encrypted access attrs =>
     if [.create, .replace, .update].contains r.status then
       let n := record r d
-      save { n with status := .live, recreating := false, current := ⟨{ n.current.data with attrs := some attrs }, encrypted, access⟩ }
+      save { n with status := .live, current := ⟨{ n.current.data with attrs := some attrs }, encrypted, access⟩ }
     else .error
   | some r, .record d => if r.status == .live then save (record r d) else .error
   | some r, .drop key =>

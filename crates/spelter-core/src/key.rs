@@ -59,7 +59,7 @@ pub trait KeySource: Send + Sync + 'static {
     /// Only a source that sanitizes every error may expose more detail.
     fn public_error(&self, _error: crate::Error) -> crate::Error {
         crate::Error::invalid(format!(
-            "could not authenticate the stage key with {}. Check the key, passphrase or service permissions",
+            "could not authenticate the stage key with {}. Check the key, passphrase or service permissions or restore a complete trusted backup",
             self.id()
         ))
     }

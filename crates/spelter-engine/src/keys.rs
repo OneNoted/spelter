@@ -14,7 +14,9 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub(crate) fn invalid() -> Error {
-    Error::invalid("could not authenticate stage data. Check the state key, stack and stage")
+    Error::invalid(
+        "could not authenticate stage data. Check the state key, stack and stage or restore a complete trusted backup",
+    )
 }
 
 #[cfg(test)]

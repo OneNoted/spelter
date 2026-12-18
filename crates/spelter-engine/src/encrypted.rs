@@ -63,11 +63,12 @@ impl Runtime {
     }
 
     pub(crate) fn restore(&self, id: Identity<'_>, generation: &Generation) -> Result<Data> {
-        let public = generation
-            .attrs()
-            .ok_or_else(|| Error::invalid("missing confirmed attributes"))?;
         let Some(record) = generation.encrypted_attrs() else {
-            return Ok(Data::from(public.clone()));
+            return generation
+                .attrs()
+                .cloned()
+                .map(Data::from)
+                .ok_or_else(|| Error::invalid("missing confirmed attributes"));
         };
         let (&version, body) = record.split_first().ok_or_else(invalid)?;
         let key = match version {
@@ -83,7 +84,10 @@ impl Runtime {
         let json = decrypt(key, binding(version, id)?, body)?;
         let tree = Tree::<Leaf>::read(&serde_json::from_slice(&json).map_err(|_| invalid())?)?;
         let data = tree.map_leaves(&mut |leaf| Tree::Leaf(Hidden::new(leaf.0.clone())));
-        if &data.redacted() != public {
+        if generation
+            .attrs()
+            .is_some_and(|public| &data.redacted() != public)
+        {
             return Err(invalid());
         }
         Ok(data)

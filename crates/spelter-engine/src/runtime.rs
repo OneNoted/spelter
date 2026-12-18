@@ -66,6 +66,10 @@ impl Runtime {
         self
     }
 
+    pub fn has_source(&self) -> bool {
+        self.source.is_some()
+    }
+
     pub(crate) fn source(&self) -> Option<&dyn KeySource> {
         self.source
             .as_deref()

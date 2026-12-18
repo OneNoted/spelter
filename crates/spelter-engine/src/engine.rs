@@ -557,7 +557,7 @@ impl<'e> Engine<'e> {
             ));
         }
         let rows = Row::index(rows)?;
-        self.check_records(&rows)?;
+        self.check_records(&rows, stage)?;
         let kinds = self
             .options
             .selection

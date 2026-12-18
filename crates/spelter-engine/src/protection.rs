@@ -368,7 +368,9 @@ impl Runtime {
                         }
                         return Err(StateArchive::missing_key());
                     }
-                    let data = self.restore(identity, generation)?;
+                    let data = self
+                        .restore(identity, generation)
+                        .map_err(|error| error.context(id.clone()))?;
                     match target {
                         Some(runtime) => {
                             runtime.encrypt(identity, &data, true)?.ok_or_else(invalid)
@@ -483,66 +485,85 @@ impl Runtime {
     }
 }
 
-impl Engine<'_> {
-    pub(crate) fn check_records(&self, rows: &BTreeMap<String, Row>) -> Result<()> {
-        for row in rows.values() {
-            let Some(provider) = self.providers.select(row.kind(), row.current().provider()) else {
-                continue;
-            };
-            if row.recreating() && !provider.recreate_missing() {
-                return Err(Error::invalid(format!(
-                    "invalid archive row {:?}: the provider cannot recreate missing objects",
-                    row.id()
-                )));
-            }
-            if matches!(
-                row.status(),
-                spelter_core::Status::Live
-                    | spelter_core::Status::Pending(spelter_core::Step::Update)
-            ) && provider.generates_secrets()
-                && row.current().encrypted_attrs().is_none()
-            {
-                return Err(Error::invalid(format!(
-                    "{} is missing its encrypted attributes. Restore the complete stage from a trusted backup",
-                    row.id()
-                )));
-            }
-        }
-        Ok(())
+impl crate::Providers {
+    pub fn generator(&self, row: &Row) -> bool {
+        let config = row.current().provider();
+        self.canonical(row.kind(), config)
+            .ok()
+            .flatten()
+            .and_then(|kind| self.select(kind, config))
+            .is_some_and(|provider| provider.generates_secrets())
     }
 
-    /// A saved consumer proves this is not the first declaration. Check
-    /// former IDs too, since the missing row could not have been renamed.
-    pub(crate) fn check_missing_generators(
+    pub fn refusals(&self, rows: &BTreeMap<String, Row>, stage: &str) -> BTreeMap<String, String> {
+        let mut problems = StateArchive::refusals(rows, |row| self.generator(row));
+        for (id, reason) in &mut problems {
+            *reason = format!(
+                "{id}: {reason}. Restore the complete stage from a trusted backup or run cargo spelter state delete {id} --stage {stage} to leave its objects unmanaged"
+            );
+        }
+        problems
+    }
+
+    pub fn missing_generators(
         &self,
         document: &spelter_core::Document,
         rows: &BTreeMap<String, Row>,
-    ) -> Result<()> {
+    ) -> BTreeMap<String, String> {
+        let mut problems = BTreeMap::new();
         for resource in &document.resources {
             if rows.contains_key(&resource.id)
                 || !self
-                    .providers
                     .select(&resource.kind, &resource.provider)
                     .is_some_and(|p| p.generates_secrets())
             {
                 continue;
             }
             for id in std::iter::once(&resource.id).chain(&resource.former) {
-                if !rows.contains_key(id)
-                    && let Some(consumer) = rows.values().find(|r| {
-                        r.current().upstream().contains(id)
-                            || r.retired().iter().any(|g| g.upstream().contains(id))
-                            || r.links().iter().any(|link| link.source.resource == *id)
-                    })
+                if rows.contains_key(id) {
+                    continue;
+                }
+                for consumer in rows
+                    .values()
+                    .filter(|row| row.references().any(|name| name == id))
                 {
-                    return Err(Error::invalid(format!(
-                        "{} refers to missing generator {id}. Restore the complete stage from a trusted backup before deploying",
-                        consumer.id()
-                    )));
+                    let name = consumer.id();
+                    let stage = &document.stage;
+                    problems.insert(name.to_owned(), format!(
+                        "{name} refers to missing generator {id}. Restore a trusted backup or run cargo spelter state delete {name} --stage {stage} for this consumer. After forgetting all affected consumers, run cargo spelter deploy --adopt --stage {stage} to take them back and send the new secret. Once the generator exists, a planned create may need to take back an existing object. Deploy asks before doing that. With --yes it stops there. Review the adoption and run the deploy once more"
+                    ));
                 }
             }
         }
-        Ok(())
+        problems
+    }
+}
+
+impl Engine<'_> {
+    pub(crate) fn check_records(&self, rows: &BTreeMap<String, Row>, stage: &str) -> Result<()> {
+        let problems = self.providers.refusals(rows, stage);
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                problems.into_values().collect::<Vec<_>>().join("\n"),
+            ))
+        }
+    }
+
+    pub(crate) fn check_missing_generators(
+        &self,
+        document: &spelter_core::Document,
+        rows: &BTreeMap<String, Row>,
+    ) -> Result<()> {
+        let problems = self.providers.missing_generators(document, rows);
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                problems.into_values().collect::<Vec<_>>().join("\n"),
+            ))
+        }
     }
 
     pub(crate) fn scoped<'a>(&'a self, runtime: &'a Runtime) -> Engine<'a> {

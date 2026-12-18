@@ -63,7 +63,7 @@ fn project(r: &Row) -> Value {
     };
     json!({
         "approval": r.approval, "defaultProvider": r.default_provider, "links": links(&r.links),
-        "id": r.id, "kind": r.kind, "origin": r.origin, "status": status, "recreating": r.recreating,
+        "id": r.id, "kind": r.kind, "origin": r.origin, "status": status,
         "removal": r.on_removal, "protect": r.protect, "retired": old,
         "current": {"data":data, "encrypted": c.encrypted_attrs.as_ref().map(opaque),
                     "access": c.access.as_ref().map(opaque)}

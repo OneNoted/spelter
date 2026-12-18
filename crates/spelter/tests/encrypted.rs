@@ -24,6 +24,9 @@ spelter::manages!(Generator: Password);
 
 const VALUE: &str = "generated-value-for-this-test";
 impl Provider<Password> for Generator {
+    fn physical_key(&self, identity: spelter::Identity<'_>, _: &PasswordProps) -> Result<String> {
+        Ok(format!("password-{}", identity.instance))
+    }
     fn observation(&self) -> spelter::Observation {
         spelter::Observation::StateOnly
     }
@@ -1429,11 +1432,9 @@ async fn relabelled_records_fail_even_when_the_original_row_is_gone() -> Result<
         }
         let archive: spelter::StateArchive = from_value(snapshot)?;
         assert!(
-            archive
-                .check("vault", "unit")
-                .unwrap_err()
-                .to_string()
-                .contains("repeated generation instance")
+            spelter::StateArchive::refusals(&archive.rows, |_| false)
+                .values()
+                .any(|message| message.contains("repeated generation instance"))
         );
     }
     assert!(cloud.log().is_empty());
@@ -1673,11 +1674,34 @@ async fn a_remote_generator_requires_its_row_only_after_a_consumer_refers_to_it(
         attempt
             .rows
             .insert("Key".into(), from_value(pending.clone())?);
-        let error = attempt.check("remote", "unit").unwrap_err().to_string();
+        attempt.check("remote", "unit")?;
+        store
+            .lock("remote", "unit")
+            .await?
+            .replace_stage(&attempt)
+            .await?;
+        let error = app.plan(&opts).await.unwrap_err().to_string();
         assert!(
             error.contains("Consumer refers to an unconfirmed first create"),
             "{reference}: {error}"
         );
+        assert_eq!(app.export_state(&opts).await?, attempt);
+        assert_eq!(app.resources(&opts).await?.len(), 2);
+        if reference == "current" {
+            let mut observed = to_value(&attempt)?;
+            observed["rows"]["Consumer"]["status"] = json!({"pending":"create"});
+            for field in ["attrs", "access", "encrypted_attrs"] {
+                observed["rows"]["Consumer"]["current"][field] = json!(null);
+            }
+            let unconfirmed: spelter::StateArchive = from_value(observed)?;
+            let generates = |row: &spelter_core::Row| row.id() == "Key";
+            assert!(spelter::StateArchive::refusals(&unconfirmed.rows, generates).is_empty());
+            let mut history = to_value(&attempt)?;
+            history["rows"]["Key"]["retired"] =
+                json!([{"instance":"previous","props":{},"attrs":{}}]);
+            let prior: spelter::StateArchive = from_value(history)?;
+            assert!(spelter::StateArchive::refusals(&prior.rows, generates).is_empty());
+        }
         store
             .lock("remote", "unit")
             .await?
@@ -1710,11 +1734,7 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
     empty["rows"]["First"]["current"]["instance"] = json!("");
     let empty: spelter::StateArchive = from_value(empty)?;
     assert!(
-        empty
-            .check("vault", "unit")
-            .unwrap_err()
-            .to_string()
-            .contains("generation instance")
+        spelter::StateArchive::refusals(&empty.rows, |_| false)["First"].contains("instance ID")
     );
     let digest = archive.digest()?;
     let mut other = archive.clone();
@@ -1887,11 +1907,7 @@ async fn generator_attempts_require_history_or_disclose_the_new_secret() -> Resu
                     app.deploy(&opts).await.unwrap_err(),
                 ] {
                     let message = error.to_string();
-                    assert!(
-                        message.contains("invalid archive row")
-                            || message.contains("missing its encrypted attributes"),
-                        "{message}"
-                    );
+                    assert!(message.contains(&format!("state delete {id}")), "{message}");
                 }
             }
         }
@@ -1937,5 +1953,113 @@ async fn adopting_a_generator_discloses_the_new_secret() -> Result<()> {
     let plan = app.plan(&options()).await?;
     assert_eq!(plan.change("Key").unwrap().action, spelter::Action::Adopt);
     assert!(plan.to_string().contains("Generate a new secret."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_generator_and_its_consumer_can_be_recovered_without_editing_state() -> Result<()>
+{
+    for yes in [false, true] {
+        recover_consumer(yes).await?;
+    }
+    Ok(())
+}
+
+async fn recover_consumer(yes: bool) -> Result<()> {
+    use spelter::serde_json::{Value, from_slice, json, to_vec};
+    let root = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let opts = options();
+    let app = program(root.path(), &cloud, Some(7), "First");
+    app.deploy(&opts).await?;
+    let (_, review) = app.save_plan(&opts).await?;
+    let path = root.path().join("vault/unit/resources/First.json");
+    let mut row: Value = from_slice(&fs::read(&path)?)?;
+    row["status"] = json!({"pending":"create"});
+    row["current"]["attrs"] = Value::Null;
+    row["current"]["encrypted_attrs"] = Value::Null;
+    row["current"]["access"] = Value::Null;
+    row["protect"] = json!(true);
+    fs::write(&path, to_vec(&row)?)?;
+    cloud.clear_log();
+    for error in [
+        app.plan(&opts).await.unwrap_err(),
+        app.deploy(&opts).await.unwrap_err(),
+        app.destroy(&opts).await.unwrap_err(),
+        app.drift(&opts).await.unwrap_err(),
+        app.repair(&opts).await.unwrap_err(),
+        app.apply_saved(&review, review.digest(), false)
+            .await
+            .unwrap_err(),
+    ] {
+        let msg = error.to_string();
+        assert!(
+            msg.contains("Consumer refers to an unconfirmed first create")
+                && msg.contains("state delete First --stage unit"),
+            "{msg}"
+        );
+    }
+    assert!(cloud.log().is_empty());
+    assert_eq!(app.resources(&opts).await?.len(), 2);
+    assert!(app.state_protection(&opts).await?.is_some());
+    let archive = app.export_state(&opts).await?;
+    let prompt = archive.forget_question("First", true, true)?;
+    for words in [
+        "Test.Password",
+        "no longer be managed",
+        "revoke",
+        "state delete Consumer",
+        "--adopt",
+    ] {
+        assert!(prompt.contains(words), "{prompt}");
+    }
+    app.forget_state(&opts, "First").await?;
+    assert_eq!(app.resources(&opts).await?.len(), 1);
+    let error = app.deploy(&opts).await.unwrap_err().to_string();
+    assert!(
+        error.contains("state delete Consumer") && error.contains("deploy --adopt"),
+        "{error}"
+    );
+    app.forget_state(&opts, "Consumer").await?;
+    assert!(app.resources(&opts).await?.is_empty());
+    let adopt = spelter::Options {
+        adopt: true,
+        ..opts.clone()
+    };
+    let plan = app.plan(&adopt).await?;
+    assert!(plan.to_string().contains("Generate a new secret."));
+    assert_eq!(
+        plan.change("Consumer").unwrap().action,
+        spelter::Action::Create
+    );
+    let before = cloud.get("db").unwrap();
+    let result = if yes {
+        let run = || app.deploy_with(&adopt, &spelter::Silent, &spelter::ApprovePlanned);
+        let error = run().await.unwrap_err().to_string();
+        assert!(
+            error.contains("stopped before taking ownership") && error.contains("Deploy again"),
+            "{error}"
+        );
+        assert_eq!(cloud.get("db").unwrap(), before);
+        let rows = app.resources(&opts).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id(), "First");
+        let again = app.plan(&adopt).await?;
+        assert_eq!(
+            again.change("Consumer").unwrap().action,
+            spelter::Action::Adopt
+        );
+        assert!(!again.to_string().contains("Generate a new secret."));
+        run().await?
+    } else {
+        app.deploy(&adopt).await?
+    };
+    assert_eq!(result.action("Consumer"), Some(spelter::Action::Adopt));
+    assert_ne!(before.owner, cloud.get("db").unwrap().owner);
+    assert_eq!(result.output::<Secret>("value")?.expose(), VALUE);
+    assert_eq!(cloud.names(), ["db"]);
+    assert_eq!(cloud.get("db").unwrap().token.as_deref(), Some(VALUE));
+    assert_eq!(app.resources(&opts).await?.len(), 2);
+    assert!(app.plan(&opts).await?.is_noop());
     Ok(())
 }

@@ -219,8 +219,9 @@ impl D1State {
         match row.get("data") {
             Some(Value::Null) => Ok(StateArchive::empty(stack, stage)),
             Some(Value::String(data)) => {
-                let archive: StateArchive = serde_json::from_str(data)
-                    .map_err(|_| Error::invalid("invalid D1 state record"))?;
+                let archive: StateArchive = serde_json::from_str(data).map_err(|_| {
+                    Error::invalid("invalid D1 state record. Restore a complete stage backup")
+                })?;
                 archive.check(stack, stage)?;
                 Ok(archive)
             }

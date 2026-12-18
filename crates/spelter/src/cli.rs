@@ -820,15 +820,12 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 app.unlock_state(&options, &owner).await?;
             }
             StateCommand::Delete { id, yes } => {
-                let stage = app.stage(&options)?;
-                if !yes
-                    && !ask(&format!(
-                        "Forget {id} in stage {stage} without deleting the cloud object?"
-                    ))
+                if !app
+                    .confirm_forget(&options, &id, |question| yes || ask(question))
+                    .await?
                 {
                     return Ok(ExitCode::FAILURE);
                 }
-                app.forget_state(&options, &id).await?;
             }
             StateCommand::Export => {
                 let archive = serde_json::to_value(app.export_state(&options).await?)?;

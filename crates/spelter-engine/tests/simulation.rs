@@ -89,7 +89,7 @@ struct Shape {
 }
 
 /// One object in the pretend cloud.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 struct Object {
     /// The resource it belongs to, and the instance: the tag it is found by.
     owner: String,
@@ -690,7 +690,9 @@ impl StateStore for Sim {
 impl spelter_core::StateWriter for StageLock {
     fn put_key<'a>(&'a self, key: &'a spelter_core::WrappedKey) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.write().await?.durable.envelope = Some(key.clone());
+            let mut world = self.write().await?;
+            world.durable.envelope = Some(key.clone());
+            checkpoints::check(&world.durable);
             Ok(())
         })
     }
@@ -703,9 +705,9 @@ impl spelter_core::StateWriter for StageLock {
             let mut world = self.write().await?;
             archive.check(&self.stack, &self.stage)?;
             world.durable.rows.clone_from(&archive.rows);
-            checkpoints::check(&world.durable.rows);
             world.durable.outputs.clone_from(&archive.outputs);
             world.durable.envelope.clone_from(&archive.key);
+            checkpoints::check(&world.durable);
             Ok(())
         })
     }
@@ -731,9 +733,9 @@ impl spelter_core::StateWriter for StageLock {
                 return Err(Error::conflict("the destination stage already has state"));
             }
             world.durable.rows.clone_from(&archive.rows);
-            checkpoints::check(&world.durable.rows);
             world.durable.outputs.clone_from(&archive.outputs);
             world.durable.envelope.clone_from(&archive.key);
+            checkpoints::check(&world.durable);
             Ok(())
         })
     }
@@ -749,7 +751,7 @@ impl spelter_core::StateWriter for StageLock {
                 c.batch(durable, rows);
             }
             world.durable.rows.clone_from(rows);
-            checkpoints::check(&world.durable.rows);
+            checkpoints::check(&world.durable);
             Ok(())
         })
     }
@@ -765,7 +767,7 @@ impl spelter_core::StateWriter for StageLock {
             }
             durable.checkpoint(row.id(), Some(row));
             world.durable.rows.insert(row.id().to_owned(), row.clone());
-            checkpoints::check(&world.durable.rows);
+            checkpoints::check(&world.durable);
             Ok(())
         })
     }
@@ -781,7 +783,7 @@ impl spelter_core::StateWriter for StageLock {
             }
             durable.checkpoint(id, None);
             world.durable.rows.remove(id);
-            checkpoints::check(&world.durable.rows);
+            checkpoints::check(&world.durable);
             Ok(())
         })
     }
@@ -790,6 +792,7 @@ impl spelter_core::StateWriter for StageLock {
         Box::pin(async move {
             let mut world = self.write().await?;
             world.durable.outputs = outputs.cloned();
+            checkpoints::check(&world.durable);
             Ok(())
         })
     }

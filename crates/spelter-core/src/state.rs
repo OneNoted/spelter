@@ -257,8 +257,6 @@ pub struct Row {
     origin: Option<String>,
     /// Where it is in its lifecycle.
     status: Status,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    recreating: bool,
     /// What becomes of its object when it leaves the stack, as the last
     /// deploy recorded it. Written as `retain` and `destroy`.
     #[serde(flatten, with = "removal")]
@@ -316,9 +314,6 @@ impl Row {
     }
     pub fn origin(&self) -> Option<&str> {
         self.origin.as_deref()
-    }
-    pub fn recreating(&self) -> bool {
-        self.recreating
     }
     pub fn status(&self) -> Status {
         self.status
@@ -398,28 +393,42 @@ pub struct InputLink {
 }
 
 impl Row {
-    fn valid_checkpoint(&self) -> bool {
+    fn checkpoint_problem(&self) -> Option<&'static str> {
         let observed = self.current.attrs.is_some();
         let recorded = self.current.encrypted_attrs.is_some() || self.current.access.is_some();
         let mut first = self.retired.iter().filter(|old| old.delete_first);
         let pending_delete = first.next();
-        if pending_delete.is_some_and(|old| old.attrs.is_none() || self.recreating)
-            || first.next().is_some()
-        {
-            return false;
+        if pending_delete.is_some_and(|old| old.attrs.is_none()) {
+            return Some(
+                "the generation marked for deletion before replacement has no recorded attributes",
+            );
+        }
+        if first.next().is_some() {
+            return Some("more than one generation is marked for deletion before replacement");
         }
         match self.status {
-            Status::Live | Status::Pending(Step::Update) => {
-                observed && !self.recreating && pending_delete.is_none()
+            Status::Pending(Step::Delete) if self.protect || self.retain() => {
+                Some("deletion has started even though the resource is protected or retained")
             }
-            Status::Pending(Step::Create) => !recorded,
-            Status::Pending(Step::Replace) => !recorded && !self.recreating,
-            Status::Pending(Step::Delete) => {
-                !self.protect
-                    && !self.retain()
-                    && (!recorded || (observed && !self.recreating && pending_delete.is_none()))
+            Status::Pending(Step::Delete) if !recorded => None,
+            Status::Pending(Step::Create | Step::Replace) => {
+                recorded.then_some("a create or replacement already has a confirmation record")
             }
+            _ if !observed => Some("the confirmed generation has no recorded attributes"),
+            _ if pending_delete.is_some() => Some(
+                "a generation due for deletion before replacement still remains after confirmation",
+            ),
+            _ => None,
         }
+    }
+
+    pub fn references(&self) -> impl Iterator<Item = &str> {
+        self.current
+            .upstream
+            .iter()
+            .chain(self.retired.iter().flat_map(|old| &old.upstream))
+            .chain(self.links.iter().map(|link| &link.source.resource))
+            .map(String::as_str)
     }
 
     fn confirmed_reference(&self, id: &str) -> bool {
@@ -461,7 +470,7 @@ impl Row {
         for row in rows {
             if let Some(previous) = indexed.insert(row.id.clone(), row) {
                 return Err(Error::conflict(format!(
-                    "multiple state rows for resource {:?} in the same stage",
+                    "multiple state rows for resource {:?} in the same stage. Restore a complete stage backup",
                     previous.id
                 )));
             }
@@ -765,7 +774,6 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             kind,
             origin,
             status: Pending(Step::Create),
-            recreating: false,
             on_removal,
             protect,
             current: generation.start(),
@@ -809,7 +817,6 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             && generation.attrs.is_none() =>
         {
             let mut next = row.start_attempt(Pending(Step::Create), generation, on_removal, false);
-            next.recreating = true;
             next.protect |= protect;
             next
         }
@@ -857,7 +864,6 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
         {
             Row {
                 status: Live,
-                recreating: false,
                 links: recorded.links,
                 default_provider: recorded.default_provider,
                 on_removal,
@@ -1027,7 +1033,7 @@ impl StateArchive {
             (ArchiveFormat::Plain(1), Some(_)) => return Err(Self::older_writer()),
             _ => {
                 return Err(Error::invalid(
-                    "unsupported archive format. Use the deployer that wrote this archive",
+                    "unsupported archive format. Use the deployer that wrote this archive or restore a complete backup",
                 ));
             }
         }
@@ -1050,50 +1056,110 @@ impl StateArchive {
         )
     }
 
-    fn check_attempts(rows: &BTreeMap<String, Row>) -> Result<()> {
-        for row in rows.values() {
-            if !row.valid_checkpoint() {
-                return Err(Error::invalid(format!("invalid archive row {:?}", row.id)));
-            }
-            if row.status != Status::Pending(Step::Create)
-                || row.recreating
-                || !row.retired.is_empty()
-            {
-                continue;
-            }
-            for other in rows.values() {
-                if other.id != row.id
-                    && other.confirmed_reference(&row.id)
-                    && !row.in_cycle_with(other, rows)
-                {
-                    return Err(Error::invalid(format!(
-                        "invalid archive row {:?}: {} refers to an unconfirmed first create",
-                        row.id, other.id
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Check all identities before making a replacement durable.
-    pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
-        let mut instances = BTreeSet::new();
+    pub fn refusals(
+        rows: &BTreeMap<String, Row>,
+        generates: impl Fn(&Row) -> bool,
+    ) -> BTreeMap<String, String> {
+        let mut problems = BTreeMap::new();
+        let mut instances = BTreeMap::new();
         for (id, row) in rows {
             for instance in std::iter::once(row.current.instance())
                 .chain(row.retired.iter().map(Retired::instance))
             {
-                if instance.is_empty() || !instances.insert(instance) {
-                    return Err(Error::invalid(format!(
-                        "missing or repeated generation instance in resource {id}. Restore a complete stage from a trusted backup"
-                    )));
+                if instance.is_empty() {
+                    problems.insert(id.clone(), "a generation has no instance ID".to_owned());
+                } else if let Some(other) = instances.insert(instance, id) {
+                    for name in [other, id] {
+                        problems.insert(
+                            name.clone(),
+                            format!("repeated generation instance in {other} and {id}"),
+                        );
+                    }
                 }
             }
-            if id != &row.id || crate::invalid_id(id).is_some() || row.kind.is_empty() {
-                return Err(Error::invalid(format!("invalid archive row {id:?}")));
+            if row.kind.is_empty() {
+                problems.insert(id.clone(), "the resource type is missing".into());
+            } else if let Some(problem) = row.checkpoint_problem() {
+                problems.insert(id.clone(), problem.into());
+            } else if generates(row) {
+                if matches!(row.status, Status::Live | Status::Pending(Step::Update))
+                    && row.current.encrypted_attrs.is_none()
+                {
+                    problems.insert(
+                        id.clone(),
+                        "the generator is missing its encrypted attributes".into(),
+                    );
+                }
+                if row.status == Status::Pending(Step::Create)
+                    && row.retired.is_empty()
+                    && let Some(other) = rows.values().find(|other| {
+                        other.id != row.id
+                            && other.confirmed_reference(id)
+                            && !row.in_cycle_with(other, rows)
+                    })
+                {
+                    problems.insert(
+                        id.clone(),
+                        format!(
+                            "{} refers to an unconfirmed first create of this generator",
+                            other.id
+                        ),
+                    );
+                }
             }
         }
-        Self::check_attempts(rows)
+        problems
+    }
+
+    pub fn forget_question(&self, id: &str, refused: bool, generator: bool) -> Result<String> {
+        let row = self
+            .rows
+            .get(id)
+            .ok_or_else(|| Error::invalid("no such resource in state"))?;
+        let stage = &self.stage;
+        if !refused && (row.protect() || row.status() != Status::Live || !row.retired().is_empty())
+        {
+            return Err(Error::conflict(format!(
+                "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
+            )));
+        }
+        let mut question = format!(
+            "Forget {id} ({}) in stage {stage}? Its current and retired objects, if any, stay in place and will no longer be managed.",
+            row.kind()
+        );
+        if generator {
+            question.push_str(" Its credential stays live until you revoke it.");
+        }
+        for other in self
+            .rows
+            .values()
+            .filter(|r| r.id() != id && r.references().any(|name| name == id))
+        {
+            let name = other.id();
+            if !refused {
+                return Err(Error::conflict(format!(
+                    "{name} still depends on {id}. Remove the dependency and run cargo spelter deploy --stage {stage} first"
+                )));
+            }
+            if generator {
+                question.push_str(&format!(" {name} refers to {id}. If still declared, the missing generator will block planning. Run cargo spelter state delete {name} --stage {stage} and then cargo spelter deploy --adopt --stage {stage} to reconnect it."));
+            } else {
+                question.push_str(&format!(" {name} refers to {id}. If still declared, the plan will show a create for {id} and any change to {name}."));
+            }
+        }
+        question.push_str(" Continue?");
+        Ok(question)
+    }
+
+    pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
+        for (id, row) in rows {
+            if id != &row.id || crate::invalid_id(id).is_some() {
+                return Err(Error::invalid(format!(
+                    "cannot identify archive row {id:?}. Restore the complete stage from a trusted backup"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

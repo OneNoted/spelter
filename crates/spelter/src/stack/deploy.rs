@@ -633,18 +633,51 @@ impl App {
         crate::StateArchive::read(store, &self.name, stage).await
     }
 
-    /// Public wrapping metadata. Does not read credentials or call a key service.
+    async fn inspect_state(
+        &self,
+        options: &Options,
+        archive: &crate::StateArchive,
+    ) -> (spelter_engine::Providers, BTreeMap<String, String>) {
+        let scope = self.configured_scope(&archive.stage, options, Phase::Plan);
+        let rows: Vec<_> = archive.rows.values().cloned().collect();
+        if let Err(error) = scope.recover_providers(&rows) {
+            eprintln!("Could not check every provider. {error}");
+        }
+        let providers = scope
+            .collect(Vec::new())
+            .map(|c| c.providers)
+            .unwrap_or_default();
+        let mut problems = providers.refusals(&archive.rows, &archive.stage);
+        if archive.key.is_some()
+            && rows
+                .iter()
+                .any(|row| row.references().any(|id| !archive.rows.contains_key(id)))
+        {
+            match self.declaration(&Options::stage(&archive.stage)).await {
+                Ok(collected) => problems.extend(
+                    collected
+                        .providers
+                        .missing_generators(&collected.document, &archive.rows),
+                ),
+                Err(error) => {
+                    eprintln!("Could not check missing generators against the declaration. {error}")
+                }
+            }
+        }
+        for reason in problems.values() {
+            eprintln!("Refused row {reason}");
+        }
+        (providers, problems)
+    }
+
     pub async fn state_protection(&self, options: &Options) -> Result<Option<(String, u64)>> {
         let stage = self.stage(options)?;
-        let state = self.deploy.state.as_ref();
-        let key = state.wrapped_key(&self.name, &stage).await?;
-        if key.is_none() {
-            self.deploy
-                .runtime
-                .check_unkeyed(state, &self.name, &stage)
-                .await?;
+        let archive = self.snapshot(self.deploy.state.as_ref(), &stage).await?;
+        if archive.key.is_none() || self.deploy.runtime.has_source() {
+            self.deploy.runtime.verify_archive(&archive).await?;
         }
-        Ok(key.map(|k| (k.source, k.wrapped_at)))
+        self.inspect_state(options, &archive).await;
+        Ok(archive.key.map(|k| (k.source, k.wrapped_at)))
     }
 
     pub async fn state_digest(&self, options: &Options) -> Result<String> {
@@ -726,7 +759,6 @@ impl App {
         }
     }
 
-    /// Export a consistent stage snapshot. This does not evaluate the program.
     pub async fn export_state(&self, options: &Options) -> Result<crate::StateArchive> {
         let stage = self.stage(options)?;
         let state = &self.deploy.state;
@@ -734,6 +766,7 @@ impl App {
         lock.run(async |_| {
             let archive = self.snapshot(state.as_ref(), &stage).await?;
             self.deploy.runtime.verify_archive(&archive).await?;
+            self.inspect_state(options, &archive).await;
             Ok(archive)
         })
         .await
@@ -802,59 +835,45 @@ impl App {
         }).await
     }
 
-    /// Forget a resource without touching its cloud object or stack outputs.
-    /// Refuse to strand active consumers or pending cleanup.
     pub async fn forget_state(&self, options: &Options, id: &str) -> Result<()> {
+        self.confirm_forget(options, id, |_| true).await.map(drop)
+    }
+
+    pub(crate) async fn confirm_forget(
+        &self,
+        options: &Options,
+        id: &str,
+        confirm: impl FnOnce(&str) -> bool,
+    ) -> Result<bool> {
         if let Some(reason) = spelter_core::invalid_id(id) {
             return Err(Error::invalid(reason));
         }
         let stage = self.stage(options)?;
         let state = &self.deploy.state;
         let lock = state.lock(&self.name, &stage).await?;
-        lock.run(async |writer| self.forget_locked(writer, &stage, id).await)
-            .await
-    }
-
-    async fn forget_locked(
-        &self,
-        writer: &dyn spelter_core::StateWriter,
-        stage: &str,
-        id: &str,
-    ) -> Result<()> {
-        let state = &self.deploy.state;
-        let archive = self.snapshot(state.as_ref(), stage).await?;
-        self.deploy.runtime.verify_archive(&archive).await?;
-        let rows: Vec<_> = archive.rows.into_values().collect();
-        let Some(row) = rows.iter().find(|row| row.id() == id) else {
-            return Ok(());
-        };
-        if row.protect() || row.status() != spelter_core::Status::Live || !row.retired().is_empty()
-        {
-            return Err(Error::conflict(format!(
-                "cannot forget protected or unfinished resource {id}"
-            )));
-        }
-        for other in &rows {
-            let uses = |deps: &[String]| deps.iter().any(|dep| dep == id);
-            if other.id() != id
-                && (uses(other.current().upstream())
-                    || other.retired().iter().any(|g| uses(g.upstream())))
-            {
-                return Err(Error::conflict(format!(
-                    "{} still depends on {id}",
-                    other.id()
-                )));
+        lock.run(async |writer| {
+            let archive = self.snapshot(state.as_ref(), &stage).await?;
+            self.deploy.runtime.verify_archive(&archive).await?;
+            let (providers, refused) = self.inspect_state(options, &archive).await;
+            let Some(row) = archive.rows.get(id) else {
+                return Ok(true);
+            };
+            let question =
+                archive.forget_question(id, refused.contains_key(id), providers.generator(row))?;
+            if !confirm(&question) {
+                return Ok(false);
             }
-        }
-        writer.remove(id).await
+            writer.remove(id).await?;
+            Ok(true)
+        })
+        .await
     }
 
-    /// The state rows of a stage. Filters match recorded IDs directly,
-    /// without running the program or adding upstream dependencies.
     pub async fn resources(&self, options: &Options) -> Result<Vec<Row>> {
         let stage = self.stage(options)?;
         let archive = self.snapshot(self.deploy.state.as_ref(), &stage).await?;
         self.deploy.runtime.verify_archive(&archive).await?;
+        self.inspect_state(options, &archive).await;
         let mut rows: Vec<_> = archive.rows.into_values().collect();
         if options.filtered() {
             let ids = spelter_engine::Selection::matching_with(
