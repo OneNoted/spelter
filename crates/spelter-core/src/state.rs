@@ -1198,6 +1198,15 @@ impl Drop for LocalGuard {
 const MARKER: &str = "$format.json";
 const PROTECTED: &[u8] = br#""protected-v2""#;
 
+fn decode_state<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|_| {
+        Error::invalid(format!(
+            "damaged {}. Restore a complete stage backup",
+            path.display()
+        ))
+    })
+}
+
 impl LocalState {
     fn marker(&self, stack: &str, stage: &str) -> PathBuf {
         self.stage_directory(stack, stage)
@@ -1241,12 +1250,7 @@ impl LocalState {
         }
         let path = self.stage_directory(stack, stage).join("key.json");
         let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Some(serde_json::from_slice(&bytes).map_err(|_| {
-            Error::invalid(format!(
-                "damaged {}. Restore a complete stage backup",
-                path.display()
-            ))
-        })?))
+        Ok(Some(decode_state(&path, &bytes)?))
     }
 
     fn read_outputs(&self, stack: &str, stage: &str) -> Result<Option<Sealed>> {
@@ -1256,7 +1260,7 @@ impl LocalState {
         self.protected(stack, stage)?;
         let path = self.stage_directory(stack, stage).join("outputs.json");
         match std::fs::read(&path) {
-            Ok(contents) => Ok(Some(serde_json::from_slice(&contents)?)),
+            Ok(contents) => Ok(Some(decode_state(&path, &contents)?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -1279,8 +1283,7 @@ impl LocalState {
                 continue;
             }
             let contents = std::fs::read(&path)?;
-            let row: Row = serde_json::from_slice(&contents)
-                .with_context(|| format!("reading state file {}", path.display()))?;
+            let row: Row = decode_state(&path, &contents)?;
             rows.push(row);
         }
         Ok(rows)
@@ -1337,9 +1340,7 @@ impl LocalState {
             return Ok(!archive.is_empty());
         }
         let directory = self.stage_directory(stack, stage);
-        if directory.join("outputs.json").try_exists()?
-            || directory.join("key.json").try_exists()?
-        {
+        if self.protected(stack, stage)? || directory.join("outputs.json").try_exists()? {
             return Ok(true);
         }
         if let Some(rows) = self.snapshot(stack, stage)? {
@@ -1398,9 +1399,9 @@ impl LocalState {
 
     fn snapshot(&self, stack: &str, stage: &str) -> Result<Option<BTreeMap<String, Row>>> {
         let path = self.stage_directory(stack, stage).join("migration.json");
-        match std::fs::read(path) {
+        match std::fs::read(&path) {
             Ok(bytes) => {
-                let rows = serde_json::from_slice(&bytes)?;
+                let rows = decode_state(&path, &bytes)?;
                 StateArchive::check_rows(&rows)?;
                 Ok(Some(rows))
             }
@@ -1442,7 +1443,7 @@ impl LocalState {
             if !name.ends_with(".json") || !name.contains("___") {
                 continue;
             }
-            let row: Row = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let row: Row = decode_state(&path, &std::fs::read(&path)?)?;
             let next = self.row_path(stack, stage, &row.id);
             if crate::invalid_id(&row.id).is_some()
                 || name != format!("{}.json", row.id.replace('/', "__"))

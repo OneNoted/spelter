@@ -175,6 +175,7 @@ impl Provider<Widget> for Cloud {
     fn upgrade(&self, mut record: spelter::Upgrade<'_>) -> Result<()> {
         if record.from == 0 {
             record.rename("legacy_name", "name")?;
+            record.rename("legacy_token", "token")?;
         }
         Ok(())
     }

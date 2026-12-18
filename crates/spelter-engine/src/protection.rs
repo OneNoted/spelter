@@ -138,6 +138,36 @@ impl Runtime {
         })?)
     }
 
+    /// A provider schema upgrade can rename a property. Only fingerprints
+    /// authenticated in this generation's original props may move with it.
+    pub(crate) fn rebind_props(
+        &self,
+        instance: &str,
+        before: &Sealed,
+        after: &mut Sealed,
+    ) -> Result<()> {
+        let Some(keys) = self.keys.as_ref().filter(|_| before != after) else {
+            return Ok(());
+        };
+        let location = Location::Inputs(instance);
+        let property = |path: &[Value]| {
+            let mut full = vec![Value::from("props")];
+            full.extend_from_slice(path);
+            full
+        };
+        let mut original = BTreeMap::new();
+        at_paths(before, None, &mut |seal, _, path| {
+            let digest = keys.open(seal, location, &property(path))?;
+            original.insert(seal.encoded().to_owned(), digest);
+            Ok(())
+        })?;
+        *after = at_paths(after, None, &mut |seal, _, path| {
+            let digest = original.get(seal.encoded()).ok_or_else(invalid)?;
+            keys.protect(digest, location, &property(path))
+        })?;
+        Ok(())
+    }
+
     fn transform(
         &self,
         seal: &Seal,

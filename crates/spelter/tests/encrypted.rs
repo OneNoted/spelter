@@ -835,6 +835,7 @@ async fn protected_format_blocks_old_readers_even_without_rows() -> Result<()> {
     assert!(spelter::serde_json::from_slice::<spelter_core::Row>(&fs::read(&marker)?).is_err());
     assert_eq!(app.export_state(&opts).await?, archive);
     fs::write(&marker, b"99")?;
+    assert!(app.stages().await.is_err());
     assert!(
         app.plan(&opts)
             .await
@@ -859,7 +860,22 @@ async fn a_damaged_restore_journal_names_the_file_and_recovery() -> Result<()> {
     let app = program(root.path(), &Cloud::default(), Some(7), "First");
     let opts = options();
     app.deploy(&opts).await?;
-    let path = root.path().join("vault/unit/restore.json");
+    let directory = root.path().join("vault/unit");
+    for name in ["key.json", "outputs.json", "migration.json"] {
+        let path = directory.join(name);
+        let prior = fs::read(&path).ok();
+        fs::write(&path, b"{")?;
+        let message = app.plan(&opts).await.unwrap_err().to_string();
+        assert!(
+            message.contains(name) && message.contains("backup"),
+            "{message}"
+        );
+        match prior {
+            Some(data) => fs::write(path, data)?,
+            None => fs::remove_file(path)?,
+        }
+    }
+    let path = directory.join("restore.json");
     for broken in [
         r#"{"format":"#,
         r#"{"format":1,"stack":"other","stage":"unit","rows":{}}"#,
@@ -1197,5 +1213,37 @@ async fn seals_follow_replacements_and_refuse_other_rows_or_paths() -> Result<()
     cloud.0.lock().unwrap().refuse_delete = false;
     first.deploy(&opts).await?;
     assert!(first.plan(&opts).await?.is_noop());
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_upgrades_reseal_renamed_secret_properties() -> Result<()> {
+    use spelter::serde_json::{from_value, json, to_value};
+    let store = spelter::MemoryState::new();
+    let cloud = Cloud::default();
+    let stack = || Stack::new("app").state(store.clone());
+    let opts = options();
+    let first = supplied(stack(), &cloud);
+    first.deploy(&opts).await?;
+    // Reproduce a version-zero provider before adding the stage key.
+    let mut old = to_value(first.export_state(&opts).await?)?;
+    let current = &mut old["rows"]["Site"]["current"];
+    current["version"] = json!(0);
+    let props = current["inputs"]["props"].as_object_mut().unwrap();
+    let seal = props.remove("token").unwrap();
+    props.insert("legacy_token".into(), seal);
+    store
+        .lock("app", "unit")
+        .await?
+        .replace_stage(&from_value(old)?)
+        .await?;
+    let next = supplied(stack().state_key(Secret::new([2; 32])), &cloud);
+    next.protect_state(&opts).await?;
+    cloud.clear_log();
+    next.deploy(&opts).await?;
+    assert!(!cloud.log().iter().any(|entry| entry.starts_with("rotate")));
+    assert!(next.plan(&opts).await?.is_noop());
+    next.rotate_state_key(&opts).await?;
+    assert!(next.plan(&opts).await?.is_noop());
     Ok(())
 }

@@ -514,7 +514,7 @@ impl Engine<'_> {
             &mut outputs,
             None,
         )?;
-        let migration = crate::rename::resolve(document, &saved, self.providers)?;
+        let migration = crate::rename::resolve(document, &saved, self.providers, self.runtime)?;
         if migration.is_some() && self.options.selection.is_some() {
             return Err(Error::invalid(
                 "a rename or provider state upgrade requires a full deployment",

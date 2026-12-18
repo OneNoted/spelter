@@ -16,6 +16,7 @@ pub(crate) fn resolve(
     doc: &Document,
     saved: &Rows,
     providers: &crate::Providers,
+    runtime: &crate::Runtime,
 ) -> Result<Option<Migration>> {
     let mut claims = BTreeMap::new();
     let mut pending = BTreeMap::new();
@@ -56,6 +57,11 @@ pub(crate) fn resolve(
                         props: &mut props,
                         links: &mut links,
                     })?;
+                    runtime.rebind_props(
+                        row.current().instance(),
+                        &row.current().inputs().props,
+                        &mut props,
+                    )?;
                 }
                 *row = step(
                     Some(row),
@@ -88,6 +94,7 @@ pub(crate) fn resolve(
                         props: &mut props,
                         links: &mut [],
                     })?;
+                    runtime.rebind_props(old.instance(), old.props(), &mut props)?;
                     *row = step(
                         Some(row),
                         Transition::UpgradeRetired {
