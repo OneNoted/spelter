@@ -406,7 +406,8 @@ impl Provider for Sim {
                 .any(|difference| difference.known && difference.path == "props.region");
             let effect = if replaced {
                 Effect::Replace {
-                    delete_first: self.shape.delete_first,
+                    delete_first: self.shape.delete_first
+                        || number(request.inputs.props.get("deleteFirst")) == Some(1),
                 }
             } else {
                 Effect::Update

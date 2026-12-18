@@ -700,3 +700,66 @@ fn a_service_key_distinguishes_a_missing_object_from_the_next_occupant() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn a_generator_amendment_names_the_new_secret_exactly_once() -> Result<()> {
+    #[derive(Default)]
+    struct Review(Mutex<Vec<(Action, Change)>>);
+    impl Approver for Review {
+        fn plan<'a>(&'a self, _: &'a Plan) -> BoxFuture<'a, bool> {
+            Box::pin(async { true })
+        }
+        fn amendment<'a>(&'a self, a: Amendment<'a>) -> BoxFuture<'a, bool> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((a.planned.action, a.now.clone()));
+            Box::pin(async { true })
+        }
+    }
+    for (field, expected) in [("region", Action::Update), ("deleteFirst", Action::Replace)] {
+        let case = cases()
+            .into_iter()
+            .find(|c| c.name == "encrypted-update")
+            .unwrap();
+        let (mut machine, _, _) = case.prepare();
+        machine.providers.insert(
+            "Sim.Thing",
+            None,
+            Arc::new(Sim {
+                shape: Shape {
+                    forecast: Forecast::Nothing,
+                    ..machine.sim.shape
+                },
+                ..machine.sim.clone()
+            }),
+        );
+        let mut db = thing("Db", 2, 1);
+        db["type"] = json!("Sim.Db");
+        db["props"][field] = json!({"$ref":["Source","size"]});
+        let doc = app(json!([
+            thing("Source", 1, if field == "region" { 2 } else { 1 }),
+            db,
+            client("Db")
+        ]));
+        let review = Review::default();
+        block_on(machine.deploy_document(&machine.engine(), &doc, &review))?;
+        let asked = review.0.lock().unwrap();
+        let (earlier, now) = asked.iter().find(|(_, c)| c.id == "Db").expect("amendment");
+        assert_eq!(*earlier, expected);
+        assert_eq!(now.action, Action::Replace);
+        assert_eq!(
+            now.lines
+                .iter()
+                .filter(|l| matches!(l, spelter_engine::Line::NewSecret))
+                .count(),
+            1
+        );
+        assert_eq!(
+            now.render(false).matches("Generate a new secret.").count(),
+            1
+        );
+        assert!(block_on(machine.engine().plan(&doc))?.is_noop());
+    }
+    Ok(())
+}
