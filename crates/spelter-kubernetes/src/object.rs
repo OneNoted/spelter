@@ -948,7 +948,12 @@ impl Kubernetes {
             if start.elapsed() >= self.timeout {
                 bail!("{}: timed out waiting for {what}", manifest.key());
             }
-            sleep(Duration::from_millis(300)).await;
+            let delay = if start.elapsed() < Duration::from_secs(5) {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(300)
+            };
+            sleep(delay).await;
         }
         Ok(())
     }
@@ -1029,7 +1034,12 @@ impl Kubernetes {
                     self.timeout
                 );
             }
-            sleep(Duration::from_millis(500)).await;
+            let delay = if start.elapsed() < Duration::from_secs(10) {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(500)
+            };
+            sleep(delay).await;
             object = api.get(manifest.name()).await.map_err(classify)?;
         }
     }

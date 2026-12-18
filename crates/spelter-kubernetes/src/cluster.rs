@@ -43,6 +43,9 @@ pub(crate) struct Session {
     pub destination: String,
     pub(crate) client: Client,
     discovery: RwLock<Discovery>,
+    kind_cluster: OnceCell<(Kind, String)>,
+    kind_nodes: OnceCell<Vec<String>>,
+    node_architectures: OnceCell<Vec<String>>,
 }
 
 /// A lazy client. Anonymous selections of the current context are intentionally
@@ -149,6 +152,9 @@ impl Kubernetes {
                     destination,
                     client: Client::try_from(config)?,
                     discovery: RwLock::default(),
+                    kind_cluster: OnceCell::new(),
+                    kind_nodes: OnceCell::new(),
+                    node_architectures: OnceCell::new(),
                 })
             })
             .await
@@ -182,28 +188,77 @@ impl Kubernetes {
 
     /// Verify that the runtime about to receive an archive serves the same
     /// cluster as the kubeconfig client, even if a context was renamed.
+    /// Cached per session because the session's context and endpoint are fixed.
     pub(crate) async fn kind_cluster(&self) -> Result<(Kind, String)> {
-        let context = self.selected()?;
-        let name = context.strip_prefix("kind-").filter(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c==b'-'))
-            .ok_or_else(|| Error::invalid("Rust images outside kind need a registry. Set SPELTER_KUBE_REPOSITORY or use RustImage::repository"))?;
-        let kind = self.kind()?;
-        let result = kind
-            .command()
-            .args(["get", "kubeconfig", "--name", name])
-            .output()
+        let session = self.session().await?;
+        session
+            .kind_cluster
+            .get_or_try_init(|| async {
+                let context = self.selected()?;
+                let name = context
+                    .strip_prefix("kind-")
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    })
+                    .ok_or_else(|| {
+                        Error::invalid(
+                            "Rust images outside kind need a registry. Set SPELTER_KUBE_REPOSITORY or use RustImage::repository",
+                        )
+                    })?;
+                let kind = self.kind()?;
+                let result = kind
+                    .command()
+                    .args(["get", "kubeconfig", "--name", name])
+                    .output()
+                    .await
+                    .context("getting local kind configuration")?;
+                if !result.status.success() {
+                    bail!("kind could not locate cluster {name}");
+                }
+                let file = Kubeconfig::from_yaml(std::str::from_utf8(&result.stdout)?)?;
+                let config =
+                    Config::from_custom_kubeconfig(file, &KubeConfigOptions::default()).await?;
+                if Self::endpoint(&config)? != session.destination {
+                    bail!(
+                        "kind cluster {name} and Kubernetes context {context} identify different destinations"
+                    );
+                }
+                Ok((kind, name.into()))
+            })
             .await
-            .context("getting local kind configuration")?;
-        if !result.status.success() {
-            bail!("kind could not locate cluster {name}");
-        }
-        let file = Kubeconfig::from_yaml(std::str::from_utf8(&result.stdout)?)?;
-        let config = Config::from_custom_kubeconfig(file, &KubeConfigOptions::default()).await?;
-        if Self::endpoint(&config)? != self.session().await?.destination {
-            bail!(
-                "kind cluster {name} and Kubernetes context {context} identify different destinations"
-            );
-        }
-        Ok((kind, name.into()))
+            .cloned()
+    }
+
+    /// Nodes belonging to this session's kind cluster, cached per session.
+    pub(crate) async fn kind_nodes(&self) -> Result<(Kind, String, Vec<String>)> {
+        let (kind, name) = self.kind_cluster().await?;
+        let session = self.session().await?;
+        let nodes = session
+            .kind_nodes
+            .get_or_try_init(|| async {
+                let nodes = kind
+                    .command()
+                    .args(["get", "nodes", "--name", &name])
+                    .output()
+                    .await?;
+                if !nodes.status.success() || nodes.stdout.is_empty() {
+                    bail!("could not list nodes in kind cluster {name}");
+                }
+                let mut list = Vec::new();
+                for node in std::str::from_utf8(&nodes.stdout)?.lines() {
+                    if !node.starts_with(&format!("{name}-")) {
+                        bail!("unexpected kind node {node}");
+                    }
+                    list.push(node.to_owned());
+                }
+                Ok(list)
+            })
+            .await?
+            .clone();
+        Ok((kind, name, nodes))
     }
 
     pub(crate) async fn api(&self, manifest: &Manifest) -> Result<Api<DynamicObject>> {
@@ -242,17 +297,23 @@ impl Kubernetes {
         let api = Api::<CustomResourceDefinition>::all(self.session().await?.client.clone());
         Ok(api.get_opt(name).await?.is_some())
     }
-    /// The architecture of each node, as kubelet reports it.
+    /// The architecture of each node, as kubelet reports it. Cached per session.
     pub(crate) async fn node_architectures(&self) -> Result<Vec<String>> {
-        let api =
-            Api::<k8s_openapi::api::core::v1::Node>::all(self.session().await?.client.clone());
-        Ok(api
-            .list(&Default::default())
+        let session = self.session().await?;
+        session
+            .node_architectures
+            .get_or_try_init(|| async {
+                let api = Api::<k8s_openapi::api::core::v1::Node>::all(session.client.clone());
+                Ok(api
+                    .list(&Default::default())
+                    .await
+                    .context("listing the cluster's nodes to choose the image architecture")?
+                    .into_iter()
+                    .filter_map(|node| Some(node.status?.node_info?.architecture))
+                    .collect())
+            })
             .await
-            .context("listing the cluster's nodes to choose the image architecture")?
-            .into_iter()
-            .filter_map(|node| Some(node.status?.node_info?.architecture))
-            .collect())
+            .cloned()
     }
 
     pub(crate) async fn namespace_exists(&self, name: &str) -> Result<bool> {

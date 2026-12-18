@@ -5,6 +5,8 @@
 //! A pod's binary builds nothing, so all of that is left out of it.
 use std::path::PathBuf;
 #[cfg(not(spelter_function))]
+use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(spelter_function))]
 use std::{io::Write, process::Stdio};
 
 #[cfg(not(spelter_function))]
@@ -76,40 +78,65 @@ fn directory<W: Write>(archive: &mut tar::Builder<W>, name: &str, mode: u32) -> 
 #[cfg(not(spelter_function))]
 /// Mozilla's roots as Cargo.lock pins them, then the caller's own, in PEM.
 fn ca_bundle(extra: Option<&str>) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut pem = String::new();
-    for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        let mut encoded = Vec::new();
-        for chunk in certificate.as_ref().chunks(3) {
-            let bits = chunk.iter().enumerate().fold(0u32, |bits, (i, byte)| {
-                bits | u32::from(*byte) << (16 - 8 * i)
-            });
-            for i in 0..4 {
-                encoded.push(if i <= chunk.len() {
-                    ALPHABET[(bits >> (18 - 6 * i) & 63) as usize]
-                } else {
-                    b'='
+    static MOZILLA: OnceLock<String> = OnceLock::new();
+    let base = MOZILLA.get_or_init(|| {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut pem = String::new();
+        for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            let mut encoded = Vec::new();
+            for chunk in certificate.as_ref().chunks(3) {
+                let bits = chunk.iter().enumerate().fold(0u32, |bits, (i, byte)| {
+                    bits | u32::from(*byte) << (16 - 8 * i)
                 });
+                for i in 0..4 {
+                    encoded.push(if i <= chunk.len() {
+                        ALPHABET[(bits >> (18 - 6 * i) & 63) as usize]
+                    } else {
+                        b'='
+                    });
+                }
             }
+            pem.push_str("-----BEGIN CERTIFICATE-----\n");
+            for line in encoded.chunks(64) {
+                pem.push_str(std::str::from_utf8(line).unwrap());
+                pem.push('\n');
+            }
+            pem.push_str("-----END CERTIFICATE-----\n");
         }
-        pem.push_str("-----BEGIN CERTIFICATE-----\n");
-        for line in encoded.chunks(64) {
-            pem.push_str(std::str::from_utf8(line).unwrap());
+        pem
+    });
+    match extra {
+        Some(extra) => {
+            let mut pem = String::with_capacity(base.len() + extra.len() + 1);
+            pem.push_str(base);
+            pem.push_str(extra.trim_end());
             pem.push('\n');
+            pem
         }
-        pem.push_str("-----END CERTIFICATE-----\n");
+        None => base.clone(),
     }
-    if let Some(extra) = extra {
-        pem.push_str(extra.trim_end());
-        pem.push('\n');
-    }
-    pem
 }
 
 #[cfg(not(spelter_function))]
 struct Archive {
     bytes: Vec<u8>,
     digest: String,
+}
+
+#[cfg(not(spelter_function))]
+#[derive(PartialEq, Eq)]
+struct ArchiveKey {
+    executable_digest: String,
+    certificates: Option<String>,
+    repository: String,
+    architecture: String,
+    kind: bool,
+}
+
+#[cfg(not(spelter_function))]
+fn archive_cache() -> &'static Mutex<Option<(ArchiveKey, Arc<Archive>)>> {
+    static CACHE: OnceLock<Mutex<Option<(ArchiveKey, Arc<Archive>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 #[cfg(not(spelter_function))]
@@ -682,7 +709,13 @@ impl RustImage {
             }
             None => None,
         };
-        let archive = pack(&bytes, certificates.as_deref(), repo, architecture, local)?;
+        let archive = Arc::new(pack(
+            &bytes,
+            certificates.as_deref(),
+            repo,
+            architecture,
+            local,
+        )?);
         // A saved plan pins an executable. A trusted packer always constructs
         // the archive, including all references, from those exact bytes.
         let path = location.join(&content);
@@ -693,6 +726,16 @@ impl RustImage {
         }
         let artifact = Artifact::from_path(&path)?;
         let reference = format!("{repo}@sha256:{}", archive.digest);
+        *archive_cache().lock().unwrap() = Some((
+            ArchiveKey {
+                executable_digest: artifact.digest.clone(),
+                certificates: certificates.clone(),
+                repository: repo.to_owned(),
+                architecture: architecture.to_owned(),
+                kind: local,
+            },
+            archive,
+        ));
         Ok(Built {
             reference,
             executable: artifact,
@@ -795,22 +838,56 @@ fn coordinates(reference: &str) -> Result<(&str, &str)> {
 
 #[cfg(not(spelter_function))]
 impl DeliveryProps {
-    fn archive(&self) -> Result<Archive> {
+    fn archive(&self) -> Result<Arc<Archive>> {
         let (repo, digest) = coordinates(&self.reference)?;
+        let key = ArchiveKey {
+            executable_digest: self.executable.digest.clone(),
+            certificates: self.certificates.clone(),
+            repository: repo.to_owned(),
+            architecture: self.architecture.clone(),
+            kind: self.kind,
+        };
+        let cached = archive_cache()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, archive)| Arc::clone(archive));
+        if let Some(archive) = cached {
+            if !self.executable.path.is_file() {
+                return Err(Error::invalid(format!(
+                    "expected an artifact file at {}",
+                    self.executable.path.display()
+                )));
+            }
+            if !self.executable.is_current()? {
+                return Err(Error::conflict(format!(
+                    "artifact changed since it was pinned at {}",
+                    self.executable.path.display()
+                )));
+            }
+            if archive.digest != digest {
+                return Err(Error::conflict(
+                    "the OCI digest does not match the reviewed Rust executable and platform",
+                ));
+            }
+            return Ok(archive);
+        }
         let bytes = self.executable.read_file()?;
         inspect_binary(&bytes, &self.architecture)?;
-        let archive = pack(
+        let archive = Arc::new(pack(
             &bytes,
             self.certificates.as_deref(),
             repo,
             &self.architecture,
             self.kind,
-        )?;
+        )?);
         if archive.digest != digest {
             return Err(Error::conflict(
                 "the OCI digest does not match the reviewed Rust executable and platform",
             ));
         }
+        *archive_cache().lock().unwrap() = Some((key, Arc::clone(&archive)));
         Ok(archive)
     }
 
@@ -850,22 +927,11 @@ impl Kubernetes {
             }
             return Ok(sha(&result.stdout) == digest);
         }
-        let (kind, name) = self.kind_cluster().await?;
-        let nodes = kind
-            .command()
-            .args(["get", "nodes", "--name", &name])
-            .output()
-            .await?;
-        if !nodes.status.success() || nodes.stdout.is_empty() {
-            bail!("could not list nodes in kind cluster {name}");
-        }
-        for node in std::str::from_utf8(&nodes.stdout)?.lines() {
-            if !node.starts_with(&format!("{name}-")) {
-                bail!("unexpected kind node {node}");
-            }
+        let (kind, _name, nodes) = self.kind_nodes().await?;
+        for node in nodes {
             let result = kind
                 .runtime()
-                .args(["exec", node, "crictl", "images", "-o", "json"])
+                .args(["exec", &node, "crictl", "images", "-o", "json"])
                 .output()
                 .await?;
             if !result.status.success() {
@@ -883,6 +949,63 @@ impl Kubernetes {
             }
         }
         Ok(true)
+    }
+
+    /// Stream the OCI archive directly into each kind node's containerd via
+    /// `ctr images import`, skipping the temporary archive file and `kind` CLI
+    /// wrapper. Falls back to `kind load image-archive` if `ctr` is unavailable.
+    async fn load_into_kind(&self, archive: &[u8]) -> Result<bool> {
+        use tokio::io::AsyncWriteExt;
+        let (kind, name, nodes) = self.kind_nodes().await?;
+        let mut all_ok = !nodes.is_empty();
+        for node in &nodes {
+            let child = kind
+                .runtime()
+                .args([
+                    "exec",
+                    "-i",
+                    node,
+                    "ctr",
+                    "--namespace=k8s.io",
+                    "images",
+                    "import",
+                    "--digests",
+                    "--snapshotter=overlayfs",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn();
+            let Ok(mut child) = child else {
+                all_ok = false;
+                break;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(archive).await;
+                let _ = stdin.shutdown().await;
+            }
+            if !child.wait().await.is_ok_and(|s| s.success()) {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return Ok(true);
+        }
+        let mut copy = tempfile::NamedTempFile::new()?;
+        copy.write_all(archive)?;
+        Ok(kind
+            .command()
+            .args(["load", "image-archive", "--name", &name])
+            .arg(copy.path())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await
+            .context("loading image into kind")?
+            .success())
     }
 }
 
@@ -944,18 +1067,8 @@ impl Provider<Delivery> for Kubernetes {
         let (repo, digest) = coordinates(&props.reference)?;
         props.validate(self.dev_kind.is_some())?;
         let archive = props.archive()?;
-        let status = if props.kind {
-            let mut copy = tempfile::NamedTempFile::new()?;
-            copy.write_all(&archive.bytes)?;
-            let (kind, name) = self.kind_cluster().await?;
-            kind.command()
-                .args(["load", "image-archive", "--name", &name])
-                .arg(copy.path())
-                .stdout(Stdio::null())
-                .kill_on_drop(true)
-                .status()
-                .await
-                .context("loading image into kind")?
+        let delivered = if props.kind {
+            self.load_into_kind(&archive.bytes).await?
         } else {
             // The archive was constructed here, never supplied by a caller.
             // Use an OCI layout for skopeo. Its archive transport may try to
@@ -974,8 +1087,9 @@ impl Provider<Delivery> for Kubernetes {
                 .status()
                 .await
                 .context("publish OCI image with skopeo")?
+                .success()
         };
-        if !status.success() || !self.loaded(props).await? {
+        if !delivered || !self.loaded(props).await? {
             bail!("image delivery failed for {}", props.reference);
         }
         Ok(DeliveryAttrs {
