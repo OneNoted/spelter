@@ -76,12 +76,6 @@ enum When {
     /// One whose label names the controller that made it, with one of
     /// these values.
     Labeled(&'static str, &'static [&'static str]),
-    /// A claim that a pod's generic ephemeral volume made: its controller
-    /// is the pod, and its name is the pod's and the volume's.
-    Ephemeral,
-    /// A resource claim made for a pod from its template: its controller
-    /// is the pod, and an annotation names the pod's claim.
-    PodClaim,
 }
 
 /// What goes with a deletion and is not named. It trims noise and decides
@@ -186,18 +180,6 @@ pub(crate) static UNNAMED: &[Unnamed] = &[
         kind: "Job",
         when: When::Controlled,
         why: "a CronJob's runs, which it makes on its schedule",
-    },
-    Unnamed {
-        group: "",
-        kind: "PersistentVolumeClaim",
-        when: When::Ephemeral,
-        why: "a generic ephemeral volume: scratch by definition, made for its pod and deleted with it, as a rollout does",
-    },
-    Unnamed {
-        group: "resource.k8s.io",
-        kind: "ResourceClaim",
-        when: When::PodClaim,
-        why: "a device claim made for its pod from a template, and deleted with it",
     },
 ];
 
@@ -369,7 +351,6 @@ fn unnamed(group: &str, kind: &str, meta: &ObjectMeta) -> Option<&'static Unname
         .iter()
         .flatten()
         .find(|owner| owner.controller == Some(true));
-    let pod = controller.filter(|owner| owner.kind == "Pod" && owner.api_version == "v1");
     UNNAMED.iter().find(|row| {
         row.kind_is(group, kind)
             && match row.when {
@@ -381,15 +362,6 @@ fn unnamed(group: &str, kind: &str, meta: &ObjectMeta) -> Option<&'static Unname
                     .as_ref()
                     .and_then(|labels| labels.get(label))
                     .is_some_and(|value| values.contains(&value.as_str())),
-                When::Ephemeral => {
-                    pod.is_some_and(|pod| name.starts_with(&format!("{}-", pod.name)))
-                }
-                When::PodClaim => {
-                    pod.is_some()
-                        && meta.annotations.as_ref().is_some_and(|annotations| {
-                            annotations.contains_key("resource.kubernetes.io/pod-claim-name")
-                        })
-                }
             }
     })
 }
@@ -2402,7 +2374,7 @@ mod tests {
                 "",
                 "PersistentVolumeClaim",
                 meta("web-7d9-abc-scratch", vec![pod.clone()]),
-                true,
+                false,
             ),
             // A claim a pod owns but its ephemeral volume did not make.
             (
@@ -2417,7 +2389,7 @@ mod tests {
                 meta("files-db-0", vec![]),
                 false,
             ),
-            ("resource.k8s.io", "ResourceClaim", pod_claim, true),
+            ("resource.k8s.io", "ResourceClaim", pod_claim, false),
             (
                 "resource.k8s.io",
                 "ResourceClaim",
@@ -2513,7 +2485,7 @@ mod tests {
                     "web-1-a-scratch",
                     "PersistentVolumeClaim",
                     &["web-1-a"],
-                    true,
+                    false,
                 ),
                 listed_object("web-1-a", "Pod", &["web-1"], true),
                 listed_object("web-1", "ReplicaSet", &["web"], true),

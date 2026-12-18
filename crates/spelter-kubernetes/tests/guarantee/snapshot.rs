@@ -16,7 +16,6 @@ use kube::{
 pub struct Owner {
     pub uid: String,
     pub kind: String,
-    pub name: String,
     pub controller: bool,
 }
 
@@ -94,7 +93,6 @@ impl Obj {
             {
                 self.owners.push(Owner {
                     uid: owner.uid,
-                    name: owner.name,
                     kind: owner.kind,
                     controller: true,
                 });
@@ -279,7 +277,6 @@ pub async fn take(client: &Client) -> Snapshot {
                         .map(|o| Owner {
                             uid: o.uid.clone(),
                             kind: o.kind.clone(),
-                            name: o.name.clone(),
                             controller: o.controller == Some(true),
                         })
                         .collect(),

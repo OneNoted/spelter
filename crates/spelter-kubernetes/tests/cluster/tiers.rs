@@ -428,14 +428,9 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     Ok(())
 }
 
-/// Findings 3 and 8. A Deployment with a generic ephemeral volume, whose
-/// claim template says only what a person would, deploys; its claim is
-/// scratch, made for its pod, and goes as a rollout takes it: removing
-/// the Deployment, changing its selector and destroying the stage each go
-/// through without naming it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
-async fn a_deployment_with_an_ephemeral_volume_is_ordinary_work() -> Result<()> {
+async fn deleting_a_deployment_names_its_pods_ephemeral_claim_and_volume() -> Result<()> {
     let ns = format!("scratch-{}", std::process::id());
     let state = MemoryState::new();
     let options = Options::stage("test");
@@ -447,10 +442,10 @@ async fn a_deployment_with_an_ephemeral_volume_is_ordinary_work() -> Result<()> 
             .program(move |cx| {
                 let name = name.clone();
                 async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
+                    let ns = Namespace::dedicated(&cx, name)?.destroy();
                     ns.config_map("page", [("a", "b")])?;
                     if let Some(selector) = web {
-                        ns.apply("web", with_scratch(selector))?;
+                        ns.apply_with("web", with_scratch(selector), RemovalPolicy::Destroy)?;
                     }
                     Ok(())
                 }
@@ -460,21 +455,21 @@ async fn a_deployment_with_an_ephemeral_volume_is_ordinary_work() -> Result<()> 
     wait_for("the scratch claim", || claims(&ns).len() == 1);
     assert!(app(Some("one")).plan(&options).await?.is_noop());
 
-    let quiet = |shown: &str| {
-        assert!(!shown.contains("PersistentVolume"), "{shown}");
-        assert!(!shown.contains("this also deletes"), "{shown}");
+    let names_both = |shown: &str| {
+        assert!(shown.contains("core/PersistentVolumeClaim/"), "{shown}");
+        assert!(shown.contains("core/PersistentVolume/-/"), "{shown}");
     };
-    quiet(&app(None).plan(&options).await?.render(false));
+    names_both(&app(None).plan(&options).await?.render(false));
     let replaced = app(Some("two")).plan(&options).await?;
     assert_eq!(replaced.change("web").unwrap().action, Action::Replace);
-    quiet(&replaced.render(false));
+    names_both(&replaced.render(false));
     let before = claims(&ns);
     app(Some("two")).deploy(&options).await?;
     wait_for("a new scratch claim", || {
         let now = claims(&ns);
         now.len() == 1 && now != before
     });
-    quiet(&app(Some("two")).plan_destroy(&options).await?.render(false));
+    names_both(&app(Some("two")).plan_destroy(&options).await?.render(false));
     app(Some("two")).destroy(&options).await?;
     wait_for("the namespace to go", || {
         kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty()

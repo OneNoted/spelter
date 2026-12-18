@@ -296,7 +296,11 @@ pub fn all() -> Vec<Scenario> {
             ),
             vec![Step::Deploy(v1)],
             Op::Destroy,
-            "go",
+            if ns_pol.is_some() {
+                "go"
+            } else {
+                "(the data in it)"
+            },
         );
         // 1d. a ClusterRoleBinding made by hand, owned by the namespace.
         let t = book.tag();
@@ -625,7 +629,12 @@ pub fn all() -> Vec<Scenario> {
             "remove Pod with ephemeral volume",
             vec![
                 Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj("runner", Some(&a), pod(&t, "runner", true), None)]),
+                Step::Deploy(vec![obj(
+                    "runner",
+                    Some(&a),
+                    pod(&t, "runner", true),
+                    Some(Pol::Destroy),
+                )]),
             ],
             Op::Deploy(vec![]),
             "go",

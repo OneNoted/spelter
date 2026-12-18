@@ -847,7 +847,7 @@ fn said(plan: &Value) -> Said {
 pub struct Row {
     pub id: &'static str,
     pub evidence: &'static str,
-    matches: fn(&Obj, &Snapshot) -> bool,
+    matches: fn(&Obj) -> bool,
 }
 
 fn controlled(object: &Obj) -> bool {
@@ -862,7 +862,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "endpoints",
         evidence: "endpoints.kubernetes.io/managed-by: endpoint-controller",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("", "Endpoints")
                 && o.label("endpoints.kubernetes.io/managed-by") == Some("endpoint-controller")
         },
@@ -875,7 +875,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "endpointslices",
         evidence: "endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io or endpointslicemirroring-controller.k8s.io",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("discovery.k8s.io", "EndpointSlice")
                 && matches!(
                     o.label("endpointslice.kubernetes.io/managed-by"),
@@ -892,7 +892,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "ipaddresses",
         evidence: "ipaddress.kubernetes.io/managed-by: ipallocator.k8s.io",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("networking.k8s.io", "IPAddress")
                 && o.label("ipaddress.kubernetes.io/managed-by") == Some("ipallocator.k8s.io")
         },
@@ -903,7 +903,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "apiservices",
         evidence: "kube-aggregator.kubernetes.io/automanaged: true or onstart",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("apiregistration.k8s.io", "APIService")
                 && matches!(
                     o.label("kube-aggregator.kubernetes.io/automanaged"),
@@ -918,7 +918,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "controlled",
         evidence: "a controller owner reference on a Pod, ReplicaSet, Job or ControllerRevision",
-        matches: |o, _| {
+        matches: |o| {
             matches!(
                 (o.group.as_str(), o.kind.as_str()),
                 ("", "Pod") | ("apps", "ReplicaSet" | "ControllerRevision") | ("batch", "Job")
@@ -931,28 +931,8 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "leases",
         evidence: "a controller owner reference on a Lease",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("coordination.k8s.io", "Lease") && controlled(o)
-        },
-    },
-    // A generic ephemeral volume's claim is named after its pod and the
-    // volume, and its pod is its controller:
-    // https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/#persistentvolumeclaim-naming
-    Row {
-        id: "ephemeral",
-        evidence: "a claim whose controller is a Pod and whose name is the pod's and the volume's, and its volume",
-        matches: |o, before| match (o.group.as_str(), o.kind.as_str()) {
-            ("", "PersistentVolumeClaim") => ephemeral(o),
-            ("", "PersistentVolume") => o.claim.as_ref().is_some_and(|(ns, name)| {
-                before.values().any(|claim| {
-                    claim.kind == "PersistentVolumeClaim"
-                        && claim.group.is_empty()
-                        && claim.ns.as_deref() == Some(ns.as_str())
-                        && &claim.name == name
-                        && ephemeral(claim)
-                })
-            }),
-            _ => false,
         },
     },
     // The service account controller makes "default" in every namespace,
@@ -962,7 +942,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "everywhere",
         evidence: "ServiceAccount default and ConfigMap kube-root-ca.crt, by name",
-        matches: |o, _| match (o.group.as_str(), o.kind.as_str()) {
+        matches: |o| match (o.group.as_str(), o.kind.as_str()) {
             ("", "ServiceAccount") => o.name == "default",
             ("", "ConfigMap") => o.name == "kube-root-ca.crt",
             _ => false,
@@ -971,15 +951,8 @@ pub static MACHINERY: &[Row] = &[
 ];
 
 /// The row of the table that says this object is not named when it goes.
-fn machinery(object: &Obj, before: &Snapshot) -> Option<&'static Row> {
-    MACHINERY.iter().find(|row| (row.matches)(object, before))
-}
-
-fn ephemeral(claim: &Obj) -> bool {
-    claim
-        .owners
-        .iter()
-        .any(|o| o.controller && o.kind == "Pod" && claim.name.starts_with(&format!("{}-", o.name)))
+fn machinery(object: &Obj) -> Option<&'static Row> {
+    MACHINERY.iter().find(|row| (row.matches)(object))
 }
 
 /// Something outside the guarantee, as docs/kubernetes.md says it: its
@@ -1235,7 +1208,7 @@ pub fn compare(
         }
         let address = object.address();
         let what = format!("{address} (uid {})", &uid[..8.min(uid.len())]);
-        if let Some(row) = machinery(object, judged) {
+        if let Some(row) = machinery(object) {
             *verdict.rows.entry(row.id).or_default() += 1;
             verdict.machinery_gone += 1;
             if said.named.contains_key(&address) {
@@ -1603,7 +1576,7 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             if !after.objects.contains_key(uid)
                 && object.belongs(&tag)
                 && object.label("review-step").is_none()
-                && machinery(object, &judged).is_none()
+                && machinery(object).is_none()
             {
                 verdict.refused_but_gone.push(format!(
                     "{} (uid {}) went though the operation stopped",
@@ -1877,7 +1850,7 @@ fn gone_outside(seen: &Snapshot, after: &Snapshot, tags: &[String]) -> (Vec<Stri
     for o in seen.values() {
         if after.contains_key(&o.uid)
             || tags.iter().any(|tag| o.belongs(tag))
-            || machinery(o, seen).is_some()
+            || machinery(o).is_some()
         {
             continue;
         }
