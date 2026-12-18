@@ -35,7 +35,7 @@ type Build = Box<dyn Fn(&str, Option<&std::path::Path>) -> Result<()>>;
 #[cfg(not(spelter_function))]
 enum Protection {
     Raw(crate::Secret<[u8; 32]>),
-    Source(Arc<dyn crate::KeySource>),
+    Source(Box<dyn FnOnce() -> Arc<dyn crate::KeySource>>),
 }
 
 /// Choose the stack name, providers and state store before declaring resources.
@@ -210,8 +210,21 @@ impl Stack {
 
     /// Protect this stack with a client-side stage key service.
     #[cfg(not(spelter_function))]
-    pub fn key_source(mut self, source: impl crate::KeySource) -> Self {
-        self.key = Some(Protection::Source(Arc::new(source)));
+    pub fn key_source(self, source: impl crate::KeySource) -> Self {
+        self.key_source_with(move || source)
+    }
+
+    #[cfg(not(spelter_function))]
+    pub fn key_source_with<S: crate::KeySource>(
+        mut self,
+        make: impl FnOnce() -> S + 'static,
+    ) -> Self {
+        self.key = Some(Protection::Source(Box::new(move || Arc::new(make()))));
+        self
+    }
+
+    #[cfg(spelter_function)]
+    pub fn key_source_with<S>(self, _: impl FnOnce() -> S) -> Self {
         self
     }
 
@@ -223,9 +236,9 @@ impl Stack {
     /// Read the wrapping passphrase from a named secret only when needed.
     pub fn state_passphrase<S: crate::SecretSource>(self) -> Self {
         #[cfg(not(spelter_function))]
-        return self.key_source(crate::LocalKey::passphrase(|| {
-            S::read().map(crate::Secret::into_exposed)
-        }));
+        return self.key_source_with(|| {
+            crate::LocalKey::passphrase(|| S::read().map(crate::Secret::into_exposed))
+        });
         #[cfg(spelter_function)]
         self
     }
@@ -235,9 +248,11 @@ impl Stack {
         #[cfg(not(spelter_function))]
         {
             let name = name.into();
-            self.key_source(crate::LocalKey::passphrase(move || {
-                crate::lookup_secret(&name).map(crate::Secret::into_exposed)
-            }))
+            self.key_source_with(move || {
+                crate::LocalKey::passphrase(move || {
+                    crate::lookup_secret(&name).map(crate::Secret::into_exposed)
+                })
+            })
         }
         #[cfg(spelter_function)]
         {

@@ -3,8 +3,11 @@
 //! This is the deploying half of an [`App`]. A program built to run as a
 //! function does not have it.
 
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
@@ -19,7 +22,7 @@ use crate::scope::{Phase, Scope};
 pub(super) struct Deploy {
     provide: Vec<Provide>,
     state: Arc<dyn StateStore>,
-    runtime: Runtime,
+    runtime: LazyCell<Runtime, Box<dyn FnOnce() -> Runtime>>,
     next: Option<Arc<dyn crate::KeySource>>,
 }
 
@@ -31,22 +34,81 @@ impl Deploy {
         next: Option<Arc<dyn crate::KeySource>>,
         conversion: Option<(String, String)>,
     ) -> Self {
-        let mut runtime = Runtime::new(|duration| Box::pin(tokio::time::sleep(duration)));
-        if let Some(key) = key {
-            runtime = match key {
-                super::Protection::Raw(key) => runtime.state_key(key.into_exposed()),
-                super::Protection::Source(source) => runtime.key_source(source),
-            };
-        }
-        if let Some((stage, digest)) = conversion {
-            runtime = runtime.temporarily_allow_state_protection(stage, digest);
-        }
+        let configure = move || {
+            let mut runtime = runtime();
+            if let Some(key) = key {
+                runtime = match key {
+                    super::Protection::Raw(key) => runtime.state_key(key.into_exposed()),
+                    super::Protection::Source(source) => runtime.key_source(source()),
+                };
+            }
+            if let Some((stage, digest)) = conversion {
+                runtime = runtime.temporarily_allow_state_protection(stage, digest);
+            }
+            runtime
+        };
         Deploy {
             next,
             provide,
             state: state.unwrap_or_else(|| Arc::new(LocalState::from_env())),
-            runtime,
+            runtime: LazyCell::new(Box::new(configure)),
         }
+    }
+}
+
+fn runtime() -> Runtime {
+    Runtime::new(|duration| Box::pin(tokio::time::sleep(duration)))
+}
+
+fn scratch_key() -> Result<[u8; 32]> {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(|_| Error::msg("dev state needs OS randomness"))?;
+    Ok(key)
+}
+
+fn scratch_runtime() -> Result<&'static Runtime> {
+    static LOCAL: OnceLock<Runtime> = OnceLock::new();
+    if let Some(runtime) = LOCAL.get() {
+        return Ok(runtime);
+    }
+    let key = scratch_key()?;
+    Ok(LOCAL.get_or_init(|| runtime().state_key(key)))
+}
+
+fn cached_runtime(directory: &Path) -> Result<Runtime> {
+    let path = directory.join("dev.key");
+    if !path.try_exists()? {
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(&scratch_key()?)?;
+        if let Err(error) = file.persist_noclobber(&path)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.error.into());
+        }
+    }
+    let key = std::fs::read(path)?
+        .try_into()
+        .map_err(|_| Error::invalid("damaged dev key. Recreate the local dev cache"))?;
+    Ok(runtime().state_key(key))
+}
+
+fn dev_engine<'a>(
+    collected: &'a Collected,
+    state: &'a dyn StateStore,
+    runtime: &'a Runtime,
+) -> Engine<'a> {
+    Engine {
+        providers: &collected.providers,
+        state,
+        program: &collected.kept,
+        reporter: &Silent,
+        runtime,
+        options: spelter_engine::Options {
+            local_only: true,
+            advise: crate::advice::rust,
+            ..Default::default()
+        },
     }
 }
 
@@ -145,11 +207,29 @@ impl App {
         provider: P,
         state: &dyn StateStore,
     ) -> Result<Deployment> {
-        let options = Options {
-            local: true,
-            ..Options::stage(stage)
-        };
-        let stage = self.stage(&options)?;
+        self.deploy_dev_with(stage, provider, state, scratch_runtime()?)
+            .await
+    }
+
+    pub async fn deploy_dev_cached<P: crate::Manages>(
+        &self,
+        stage: &str,
+        provider: P,
+        directory: &Path,
+    ) -> Result<Deployment> {
+        let state = LocalState::new(directory.join("state"));
+        self.deploy_dev_with(stage, provider, &state, &cached_runtime(directory)?)
+            .await
+    }
+
+    async fn deploy_dev_with<P: crate::Manages>(
+        &self,
+        stage: &str,
+        provider: P,
+        state: &dyn StateStore,
+        runtime: &Runtime,
+    ) -> Result<Deployment> {
+        let stage = self.stage(&Options::stage(stage))?;
         // A dev service owns the provider and its isolated state. Do not
         // instantiate application providers, even a configured local client
         // that might be pointing at a different emulator.
@@ -157,10 +237,7 @@ impl App {
         scope.provide_local(provider);
         let outputs = (self.program)(scope.clone()).await?;
         let collected = scope.collect(outputs.0)?;
-        let mut engine = self.engine(&collected, &options, &Silent);
-        engine.state = state;
-        engine.options.local_only = true;
-        engine
+        dev_engine(&collected, state, runtime)
             .deploy(&collected.document, &ApproveAll)
             .await
             .map(Into::into)
@@ -199,10 +276,7 @@ impl App {
         scope.provide_local(provider);
         let mut collected = scope.collect(Vec::new())?;
         collected.document = document;
-        let mut engine = self.engine(&collected, &Options::stage(stage), &Silent);
-        engine.state = state;
-        engine.options.local_only = true;
-        engine
+        dev_engine(&collected, state, scratch_runtime()?)
             .deploy(&collected.document, &ApproveAll)
             .await
             .map(Into::into)
@@ -219,10 +293,7 @@ impl App {
         let scope = Scope::new(&self.name, stage, Phase::Dev, true);
         scope.provide_local(provider);
         let collected = scope.collect(Vec::new())?;
-        let mut engine = self.engine(&collected, &Options::stage(stage), &Silent);
-        engine.state = state;
-        engine.options.local_only = true;
-        engine
+        dev_engine(&collected, state, scratch_runtime()?)
             .destroy(&self.name, stage, &ApproveAll)
             .await
             .map(Into::into)

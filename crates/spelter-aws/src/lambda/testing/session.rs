@@ -12,7 +12,7 @@ use axum::{
     routing::post,
 };
 use serde::{Deserialize, Serialize};
-use spelter::{App, Deployment, LocalState};
+use spelter::{App, Deployment};
 use tokio::{
     net::TcpListener,
     process::{Child, Command},
@@ -344,14 +344,14 @@ impl LocalStack {
 
 async fn deploy(app: &App, stage: &str) -> Result<Deployment, Error> {
     let bootstrap = env::var_os("SPELTER_DEV_BOOTSTRAP").ok_or("missing local bootstrap")?;
-    let state = LocalState::new(
-        PathBuf::from(env::var_os("SPELTER_DIR").ok_or("missing dev state directory")?)
-            .join("state"),
-    );
+    let directory = PathBuf::from(env::var_os("SPELTER_DIR").ok_or("missing dev state directory")?);
     let config = crate::emulator::config().await?;
     let provider = Aws::for_dev(config);
     let deployment = LOCAL_BOOTSTRAP
-        .scope(bootstrap.into(), app.deploy_dev(stage, provider, &state))
+        .scope(
+            bootstrap.into(),
+            app.deploy_dev_cached(stage, provider, &directory),
+        )
         .await?;
     Ok(deployment)
 }

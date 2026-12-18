@@ -548,7 +548,15 @@ impl Engine<'_> {
         }
         // Reject unprotected private state before invoking a new source, even
         // for a saved first deploy or a plan that waited outside the lock.
-        if stored.is_none() {
+        if stored.is_none() && self.options.local_only {
+            if !self.rows(stack, stage).await?.is_empty()
+                || self.state.outputs(stack, stage).await?.is_some()
+            {
+                return Err(Error::invalid(
+                    "dev state has no scratch key record. Recreate the local dev cache",
+                ));
+            }
+        } else if stored.is_none() {
             self.runtime.check_unkeyed(self.state, stack, stage).await?;
         }
         let pending = reviewed.and_then(Option::as_ref);

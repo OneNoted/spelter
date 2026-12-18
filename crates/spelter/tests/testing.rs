@@ -162,3 +162,80 @@ async fn dev_checks_the_stage_under_lock_even_if_it_changed_during_collection() 
             .contains("remote resources")
     );
 }
+
+#[tokio::test]
+async fn dev_deploy_reload_and_teardown_never_read_the_configured_source() -> Result<()> {
+    use spelter::StateStore;
+    let app = Stack::new("suite")
+        .state(MemoryState::new())
+        .key_source(spelter::LocalKey::passphrase(|| {
+            panic!("read the real passphrase")
+        }))
+        .program(|cx| async move {
+            cx.add(Widget::new("Data"));
+            Ok(())
+        });
+    let local = Cloud::default();
+    let scratch = MemoryState::new();
+    let first = app.deploy_dev("dev", local.clone(), &scratch).await?;
+    assert_eq!(first.action("Data"), Some(Action::Create));
+    let key = scratch.wrapped_key("suite", "dev").await?.unwrap();
+    assert_eq!(key.source, "raw");
+    let doc = app.dev_document("dev").await?;
+    let again = app
+        .deploy_dev_document("dev", doc, local.clone(), &scratch)
+        .await?;
+    assert_eq!(again.action("Data"), Some(Action::Noop));
+    assert_eq!(scratch.wrapped_key("suite", "dev").await?, Some(key));
+    app.destroy_dev_document("dev", local.clone(), &scratch)
+        .await?;
+    assert!(local.names().is_empty());
+    assert!(app.stages().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_dev_uses_only_its_own_private_key_across_rebuilds() -> Result<()> {
+    let app = || {
+        Stack::new("suite")
+            .key_source_with(|| -> spelter::LocalKey { panic!("constructed the real source") })
+            .program(|cx| async move {
+                cx.add(Widget::new("Data"));
+                Ok(())
+            })
+    };
+    let local = Cloud::default();
+    let cache = tempfile::tempdir()?;
+    let deploy = || async {
+        app()
+            .deploy_dev_cached("dev", local.clone(), cache.path())
+            .await
+    };
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
+    let path = cache.path().join("dev.key");
+    let key = std::fs::read(&path)?;
+    assert_eq!(key.len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o077, 0);
+    }
+    assert_eq!(deploy().await?.action("Data"), Some(Action::Noop));
+    let other = tempfile::tempdir()?;
+    app()
+        .deploy_dev_cached("dev", Cloud::default(), other.path())
+        .await?;
+    let other_key = std::fs::read(other.path().join("dev.key"))?;
+    assert_ne!(other_key, key);
+    std::fs::write(&path, other_key)?;
+    assert!(deploy().await.is_err());
+    std::fs::write(&path, &key[..31])?;
+    assert!(
+        deploy()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("damaged dev key")
+    );
+    Ok(())
+}
