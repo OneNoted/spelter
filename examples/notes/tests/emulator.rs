@@ -2219,7 +2219,13 @@ async fn notes_under(app: &spelter::App) -> Result<Vec<String>> {
     let plan = app.plan(&Options::stage("test")).await?;
     Ok(plan
         .change("Api")
-        .map(|change| change.notes.clone())
+        .map(|change| {
+            change
+                .lines
+                .iter()
+                .map(|line| line.text(change.action))
+                .collect()
+        })
         .unwrap_or_default())
 }
 

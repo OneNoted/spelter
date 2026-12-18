@@ -187,13 +187,13 @@ async fn upgrade() -> Result<()> {
                 Some("AWS.Logs.LogGroup")
             );
             // Its URL moves to the alias: a new one.
-            let notes = &plan.change("Api").unwrap().notes;
+            let api = plan.change("Api").unwrap();
+            let said: Vec<String> = api.lines.iter().map(|l| l.text(api.action)).collect();
             assert!(
-                notes
-                    .iter()
-                    .any(|note| note
+                said.iter()
+                    .any(|line| line
                         == "its public URL changes, and the one it has now stops working"),
-                "{notes:?}"
+                "{said:?}"
             );
         }
 
