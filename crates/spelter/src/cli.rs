@@ -946,6 +946,56 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn plan_check_reports_output_only_resealing_until_applied() -> Result<()> {
+        struct Token;
+        impl crate::SecretSource for Token {
+            const NAME: &'static str = "OUTPUT_TOKEN";
+            fn read() -> Result<crate::Secret> {
+                Ok(crate::Secret::new("output-only".into()))
+            }
+        }
+        let state = crate::MemoryState::new();
+        let opts = Options::stage("unit");
+        let stack = || {
+            crate::Stack::new("app")
+                .state(state.clone())
+                .provide_secret::<Token>()
+        };
+        let program = |_: crate::Scope| async {
+            Ok(crate::outputs! { private: crate::Input::<crate::Secret>::named::<Token>() })
+        };
+        let plain = stack().program(program);
+        plain.deploy(&opts).await?;
+        let mut keyed = stack()
+            .state_key(crate::Secret::new([2; 32]))
+            .temporarily_allow_state_protection("unit", plain.state_digest(&opts).await?)
+            .program(program);
+        keyed.protect_state(&opts).await?;
+        let check = || Cli::parse_from(["app", "--stage", "unit", "plan", "--check"]);
+        assert_eq!(
+            execute(&mut keyed, check(), false).await?,
+            ExitCode::from(2)
+        );
+        let (plan, saved) = keyed.save_plan(&opts).await?;
+        assert!(plan.changes.is_empty());
+        assert!(!plan.is_noop());
+        for text in [plan.render(false), saved.render(false)] {
+            assert!(
+                text.contains("1 output(s) to reseal")
+                    && text.contains("private")
+                    && !text.contains("no changes"),
+                "{text}"
+            );
+        }
+        keyed.apply_saved(&saved, saved.digest(), false).await?;
+        assert_eq!(
+            execute(&mut keyed, check(), false).await?,
+            ExitCode::SUCCESS
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn state_commands_show_only_metadata_and_rotate_passphrases() -> Result<()> {
         const OLD: &str = "canary-original-passphrase";
         const NEW: &str = "canary-next-passphrase";

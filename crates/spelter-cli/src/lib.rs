@@ -146,8 +146,10 @@ pub enum Command {
     Plan {
         #[command(flatten)]
         selection: SelectionArgs,
-        /// Exit 2 if resources or management settings would change, 0 if unchanged, 1 on error.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Exit 2 for planned resource or state changes, including output resealing, 0 if unchanged, 1 on error"
+        )]
         check: bool,
         /// Save an approval bound to this executable, state, inputs and targets.
         #[arg(long, value_name = "FILE")]

@@ -39,7 +39,7 @@ impl Deploy {
             if let Some(key) = key {
                 runtime = match key {
                     super::Protection::Raw(key) => runtime.state_key(key.into_exposed()),
-                    super::Protection::Source(source) => runtime.key_source(source()),
+                    super::Protection::Source(source) => runtime.key_source_with(source),
                 };
             }
             if let Some((stage, digest)) = conversion {

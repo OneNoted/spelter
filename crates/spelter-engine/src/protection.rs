@@ -29,7 +29,7 @@ fn record(source: &dyn KeySource, payload: Value) -> Result<WrappedKey> {
 
 fn missing(source: &str) -> Error {
     Error::invalid(format!(
-        "this stage needs {source}. Configure Stack::key_source or restore the original Stack::state_key"
+        "this stage needs {source}. Configure the original Stack::key_source, passphrase or Stack::state_key"
     ))
 }
 
@@ -56,10 +56,7 @@ impl Runtime {
         envelope: &WrappedKey,
         installing: bool,
     ) -> Result<Self> {
-        let source = self
-            .source
-            .as_deref()
-            .ok_or_else(|| missing(&envelope.source))?;
+        let source = self.source().ok_or_else(|| missing(&envelope.source))?;
         if source.id() != envelope.source {
             return Err(Error::invalid(format!(
                 "stage key was wrapped by {}, configured source is {}. Configure the original source before opening or rewrapping the stage",
@@ -75,10 +72,7 @@ impl Runtime {
     }
 
     async fn generate(&self, stack: &str, stage: &str) -> Result<Self> {
-        let source = self
-            .source
-            .as_deref()
-            .ok_or_else(|| missing("a key source"))?;
+        let source = self.source().ok_or_else(|| missing("a key source"))?;
         let (key, payload) = source
             .generate(stack, stage)
             .await
@@ -234,14 +228,22 @@ impl Runtime {
         stack: &str,
         stage: &str,
     ) -> Result<()> {
-        if self.source.is_some() {
-            let rows = Row::index(store.list(stack, stage).await?)?;
-            let outputs = store.outputs(stack, stage).await?;
-            if !rows.is_empty() || outputs.is_some() {
-                return Err(Self::unkeyed_error(&rows, outputs.as_ref()));
-            }
+        let mut archive = StateArchive::empty(stack, stage);
+        archive.rows = Row::index(store.list(stack, stage).await?)?;
+        archive.outputs = store.outputs(stack, stage).await?;
+        if archive.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        if self.source.is_none() {
+            return self.project(stack, stage, &mut archive.rows, &mut archive.outputs, None);
+        }
+        if self.conversion.is_some() {
+            self.check_conversion(&archive)?;
+            return Err(Error::invalid(
+                "the pinned stage has no key record yet. Verify that this is the trusted original before converting. If already converted, restore the latest protected backup",
+            ));
+        }
+        Err(Self::unkeyed_error(&archive.rows, archive.outputs.as_ref()))
     }
 
     fn legacy_error() -> Error {
@@ -415,7 +417,9 @@ impl Runtime {
     pub async fn protect(&self, writer: &dyn StateWriter, mut archive: StateArchive) -> Result<()> {
         archive.check(&archive.stack, &archive.stage)?;
         if archive.key.is_some() {
-            return Err(Error::conflict("this stage is already protected"));
+            return Err(Error::conflict(
+                "this stage is already protected. Use rewrap to change the source or rotate-key to change the data key",
+            ));
         }
         self.check_conversion(&archive)?;
         let (stack, stage) = (&archive.stack, &archive.stage);
@@ -556,7 +560,7 @@ impl Engine<'_> {
                     "dev state has no scratch key record. Recreate the local dev cache",
                 ));
             }
-        } else if stored.is_none() {
+        } else if stored.is_none() && self.runtime.source.is_some() {
             self.runtime.check_unkeyed(self.state, stack, stage).await?;
         }
         let pending = reviewed.and_then(Option::as_ref);
@@ -583,7 +587,10 @@ mod tests {
             archive.key = runtime.generate("app", "prod").await.unwrap().record;
             let store = MemoryState::new();
             let writer = store.lock("app", "prod").await.unwrap();
-            let err = runtime.rotate(&*writer, archive, None).await.unwrap_err();
+            let err = runtime
+                .rotate(&*writer, archive, Some(&crate::LocalKey::raw([5; 32])))
+                .await
+                .unwrap_err();
             assert!(err.to_string().contains("older deployer"));
             assert!(store.wrapped_key("app", "prod").await.unwrap().is_none());
         });

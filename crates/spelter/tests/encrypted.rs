@@ -204,7 +204,7 @@ async fn a_copied_state_restores_generated_secrets_and_authenticates_the_record(
             .await
             .unwrap_err()
             .to_string()
-            .contains("missing its encrypted attributes")
+            .contains("missing its encrypted attributes. Restore the complete stage")
     );
     fs::remove_dir_all(root).unwrap();
 }
@@ -623,6 +623,14 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
             .contains("restore it with that deployer")
     );
     state.lock("vault", "unit").await?.restore(&archive).await?;
+    assert!(
+        unkeyed
+            .state_protection(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("original raw Stack::state_key")
+    );
     assert!(
         unkeyed
             .plan(&opts)
@@ -1077,7 +1085,13 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
         .state(bad)
         .state_key(Secret::new([7; 32]))
         .program(|_| async { Ok(()) });
-    assert!(app.export_state(&opts).await.is_err());
+    assert!(
+        app.export_state(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("older deployer")
+    );
     assert!(app.drift(&opts).await.is_err());
     Ok(())
 }
@@ -1694,9 +1708,9 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
     );
     pinned.protect_state(&opts).await?;
     let never = stack()
-        .key_source(spelter::LocalKey::passphrase(|| {
-            panic!("read before checking the pin")
-        }))
+        .key_source_with(|| -> spelter::LocalKey {
+            panic!("constructed a source before checking the pin")
+        })
         .temporarily_allow_state_protection("unit", &digest)
         .program(|_| async { Ok(()) });
     for change in ["id", "outputs", "public", "private"] {
@@ -1728,7 +1742,8 @@ async fn conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snap
                 error.contains("pinned snapshot") && !error.contains("state protect"),
                 "{change}: {error}"
             );
-            assert!(candidate.plan(&opts).await.is_err());
+            let refusal = candidate.plan(&opts).await.unwrap_err().to_string();
+            assert!(refusal.contains("pinned snapshot") && !refusal.contains("state protect"));
         }
         assert_eq!(
             spelter::StateArchive::read(&store, "vault", "unit").await?,

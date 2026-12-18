@@ -35,7 +35,7 @@ type Build = Box<dyn Fn(&str, Option<&std::path::Path>) -> Result<()>>;
 #[cfg(not(spelter_function))]
 enum Protection {
     Raw(crate::Secret<[u8; 32]>),
-    Source(Box<dyn FnOnce() -> Arc<dyn crate::KeySource>>),
+    Source(Box<dyn FnOnce() -> Arc<dyn crate::KeySource> + Send + Sync>),
 }
 
 /// Choose the stack name, providers and state store before declaring resources.
@@ -217,7 +217,7 @@ impl Stack {
     #[cfg(not(spelter_function))]
     pub fn key_source_with<S: crate::KeySource>(
         mut self,
-        make: impl FnOnce() -> S + 'static,
+        make: impl FnOnce() -> S + Send + Sync + 'static,
     ) -> Self {
         self.key = Some(Protection::Source(Box::new(move || Arc::new(make()))));
         self

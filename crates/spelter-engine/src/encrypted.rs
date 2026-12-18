@@ -76,6 +76,7 @@ impl Runtime {
                     "legacy encrypted attributes require the original raw Stack::state_key",
                 )
             })?,
+            1 => return Err(spelter_core::StateArchive::older_writer()),
             3 => self.require_key()?,
             _ => return Err(invalid()),
         };

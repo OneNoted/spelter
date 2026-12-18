@@ -746,7 +746,7 @@ impl<'e> Engine<'e> {
         };
         if provider.generates_secrets() && row.current().encrypted_attrs().is_none() {
             return Err(Error::invalid(format!(
-                "{} is missing its encrypted attributes",
+                "{} is missing its encrypted attributes. Restore the complete stage from a trusted backup",
                 row.id()
             )));
         }
