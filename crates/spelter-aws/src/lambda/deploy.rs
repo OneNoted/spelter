@@ -155,10 +155,10 @@ fn function_environment(
 
 // https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html
 fn check_size(env: &HashMap<String, String>) -> Result<()> {
-    let size: usize = env.iter().map(|(key, value)| key.len() + value.len()).sum();
+    let size = serde_json::to_vec(env)?.len();
     if size > 4096 {
         return Err(Error::invalid(format!(
-            "Lambda environment needs {size} bytes including binding wiring. Reduce it to 4096 bytes (4 KB) or less (https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)"
+            "The function’s environment variables take {size} bytes as JSON. Reduce the total to 4096 bytes (4 KB) or less (https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)"
         )));
     }
     Ok(())

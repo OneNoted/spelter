@@ -1214,19 +1214,52 @@ async fn planning_counts_wiring_in_the_environment_limit() {
                     cx.add(
                         lambda::Function::new("Consume")
                             .handler(drain)
-                            .env([("PADDING", "é".repeat(bytes / 2))]),
+                            .env([("PADDING", format!("é\"{}", "x".repeat(bytes)))]),
                     );
                     Ok(())
                 })
         };
-        app(3700).plan(&options).await.unwrap();
-        let error = app(4020).plan(&options).await.unwrap_err().to_string();
+        let deployed = app(0).deploy(&options).await.unwrap();
+        let config = spelter_aws::emulator::config().await.unwrap();
+        let client = aws_sdk_lambda::Client::new(&config);
+        let name = deployed.resources["Consume"]["name"].as_str().unwrap();
+        let live = client
+            .get_function_configuration()
+            .function_name(name)
+            .send()
+            .await
+            .unwrap();
+        let mut variables = live.environment().unwrap().variables().unwrap().clone();
+        let padding = 4096 - spelter::serde_json::to_vec(&variables).unwrap().len();
+        app(padding).plan(&options).await.unwrap();
+        let error = app(padding + 1)
+            .plan(&options)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
-            error.contains("4096")
-                && error.contains("https://docs.aws.amazon.com/")
-                && !error.contains("é"),
+            error.contains("4097") && error.contains("4096") && !error.contains("é"),
             "{error}"
         );
+        app(padding).deploy(&options).await.unwrap();
+        variables
+            .get_mut("PADDING")
+            .unwrap()
+            .push_str(&"x".repeat(padding + 1));
+        let too_large = aws_sdk_lambda::types::Environment::builder()
+            .set_variables(Some(variables))
+            .build();
+        let error = client
+            .update_function_configuration()
+            .function_name(name)
+            .environment(too_large)
+            .send()
+            .await
+            .unwrap_err()
+            .into_service_error()
+            .to_string();
+        assert!(error.contains("4097"), "{error}");
+        app(padding).destroy(&options).await.unwrap();
     })
     .await
     .unwrap();

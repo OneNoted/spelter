@@ -67,18 +67,21 @@ field; a secret is declared once with `spelter::secret!` and read through a
   [Lambda reserves](https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime),
   such as `AWS_REGION` or `_HANDLER` (the names, not their prefixes:
   AWS lets a function set `AWS_XRAY_CONTEXT_MISSING`), a name that starts
-  with `SPELTER_`, and one Lambda does not take, which starts with a
-  letter and holds letters, digits and underscores. A declared variable
+  with `SPELTER_`, and names outside Lambda’s rules. Use at least two ASCII
+  characters. Start with a letter and use only letters, digits and
+  underscores. A declared variable
   cannot take a [runtime setting](../crates/spelter-aws/src/lambda/function.rs)
   such as `RUST_LOG`, `LD_PRELOAD`, `AWS_PROFILE` or `HTTPS_PROXY`.
   Use `Function::env` to configure the runtime intentionally. Other names
-  such as `AWS_REGION_HINT` are available to the program. Planning counts
-  UTF-8 bytes of keys and values, including public binding wiring, the
-  function ID, stage and any secret parameter name and version, against
-  [Lambda's 4 KB total](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html).
-  Unknown values and extra digits in the parameter version are checked at
-  deploy once they are known. A variable grants
-  the function nothing, and the Lean policy reads it that way.
+  such as `AWS_REGION_HINT` are available to the program.
+  [Lambda’s 4 KB limit](https://docs.aws.amazon.com/lambda/latest/dg/troubleshooting-deployment.html)
+  applies to the variables as a JSON object, including quotes, escapes and
+  punctuation. Planning counts the bytes of that object, including the
+  function ID, stage, binding values and any secret parameter name. It
+  allows one digit for the parameter version. Deploy checks again with
+  the actual version number and any values the plan could not predict.
+  A variable grants the function nothing, and the Lean policy reads it
+  that way.
 - A secret is read from the deployer's environment or `.env` when the stack
   is deployed. It goes into an encrypted Parameter Store parameter, which
   the role may read and the function reads once per cold start; see

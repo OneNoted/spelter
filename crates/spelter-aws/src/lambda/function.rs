@@ -716,17 +716,31 @@ const RUNTIME: &[&str] = &[
     "RUST_LIB_BACKTRACE",
     // https://doc.rust-lang.org/std/thread/index.html#stack-size
     "RUST_MIN_STACK",
-    // https://docs.rs/env_logger/latest/env_logger/
+    // https://docs.rs/crate/lambda_runtime_api_client/1.1.1/source/src/tracing.rs#65
     "RUST_LOG",
-    "RUST_LOG_STYLE",
-    // https://docs.openssl.org/master/man7/openssl-env/
+    // https://docs.rs/crate/rustls-native-certs/0.8.5/source/src/lib.rs#201
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
-    // https://docs.rs/reqwest/latest/reqwest/#proxies
+    // https://docs.rs/crate/aws-smithy-http-client/1.6.0/source/src/client/proxy.rs#448
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    // https://sourceware.org/glibc/manual/latest/html_node/Tunables.html
+    "GLIBC_TUNABLES",
+    // https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html
+    "MALLOC_ARENA_MAX",
+    "MALLOC_ARENA_TEST",
+    "MALLOC_CHECK_",
+    "MALLOC_MMAP_MAX_",
+    "MALLOC_MMAP_THRESHOLD_",
+    "MALLOC_PERTURB_",
+    "MALLOC_TOP_PAD_",
+    "MALLOC_TRIM_THRESHOLD_",
     // https://docs.rs/tokio/latest/tokio/runtime/struct.Builder.html#method.worker_threads
     "TOKIO_WORKER_THREADS",
     // https://doc.rust-lang.org/std/env/fn.home_dir.html
@@ -761,10 +775,10 @@ fn not_for_a_function(name: &str) -> Option<String> {
 /// if it cannot: no function can, or the process reads it.
 fn not_for_a_variable(name: &str) -> Option<String> {
     if let Some(why) = not_for_a_function(name) {
-        return Some(why);
+        return Some(format!("{why}. Rename the variable"));
     }
     RUNTIME.contains(&name).then(|| {
-        format!("{name} configures the runtime. Use Function::env to set it intentionally")
+        format!("{name} configures the runtime. Rename the variable or set it explicitly with Function::env")
     })
 }
 
@@ -819,7 +833,7 @@ impl<V: Variable> Bindings<Function> for Var<V> {
         let name = Var::<V>::name();
         if let Some(why) = not_for_a_variable(&name) {
             return Err(Error::invalid(format!(
-                "the variable {} is the environment variable {name}, and {why}; rename the variable",
+                "the variable {} is the environment variable {name}, and {why}",
                 V::NAME
             )));
         }
@@ -903,8 +917,42 @@ mod environment_tests {
     }
 
     #[test]
+    fn a_lambda_name_needs_two_characters() {
+        assert!(not_for_a_function("A").is_some());
+        assert!(not_for_a_function("AB").is_none());
+    }
+
+    #[test]
+    fn declared_variables_cannot_change_runtime_settings() {
+        for name in RUNTIME.iter().copied().chain([
+            "TOKIO_WORKER_THREADS",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "GLIBC_TUNABLES",
+            "MALLOC_ARENA_MAX",
+            "MALLOC_ARENA_TEST",
+            "MALLOC_CHECK_",
+            "MALLOC_MMAP_MAX_",
+            "MALLOC_MMAP_THRESHOLD_",
+            "MALLOC_PERTURB_",
+            "MALLOC_TOP_PAD_",
+            "MALLOC_TRIM_THRESHOLD_",
+        ]) {
+            assert!(not_for_a_variable(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
     fn runtime_prefixes_do_not_claim_every_name_is_read() {
-        for name in ["AWS_REGION_HINT", "RUST_COLOUR", "LD_LABEL"] {
+        for name in [
+            "AWS_REGION_HINT",
+            "RUST_COLOUR",
+            "LD_LABEL",
+            "RUST_LOG_STYLE",
+            "MALLOC_LABEL",
+        ] {
             assert_eq!(not_for_a_variable(name), None);
         }
         for name in [
