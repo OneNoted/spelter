@@ -14,10 +14,11 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// An error type of your own keeps its kind when `?` turns it into an
 /// [`Error`] by returning [`ErrorKind::as_source`] from
-/// `std::error::Error::source`: the conversion takes the kind of the first
-/// one it meets on the chain of sources. The type stays an ordinary
-/// `std::error::Error`, so `anyhow`, `Box<dyn Error>` and `thiserror`'s
-/// `#[from]` take it too.
+/// [`std::error::Error::source`](https://doc.rust-lang.org/std/error/trait.Error.html#method.source).
+/// Only a direct source supplies a kind. A wrapper must opt in itself.
+/// With [`anyhow`](https://docs.rs/anyhow/latest/anyhow/struct.Error.html#display-representations),
+/// `{:#}` appends the kind (for example `: not found`) and `{:?}` lists
+/// it under `Caused by:`. [`Other`](Self::Other) supplies no source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -39,13 +40,13 @@ impl ErrorKind {
     /// This kind as a source of another error, which gives that error
     /// this kind when it converts into an [`Error`]. Its own text is left
     /// out of the message.
-    pub fn as_source(self) -> &'static (dyn std::error::Error + 'static) {
+    pub fn as_source(self) -> Option<&'static (dyn std::error::Error + 'static)> {
         match self {
-            ErrorKind::NotFound => &ErrorKind::NotFound,
-            ErrorKind::Conflict => &ErrorKind::Conflict,
-            ErrorKind::NotReady => &ErrorKind::NotReady,
-            ErrorKind::Invalid => &ErrorKind::Invalid,
-            ErrorKind::Other => &ErrorKind::Other,
+            ErrorKind::NotFound => Some(&ErrorKind::NotFound),
+            ErrorKind::Conflict => Some(&ErrorKind::Conflict),
+            ErrorKind::NotReady => Some(&ErrorKind::NotReady),
+            ErrorKind::Invalid => Some(&ErrorKind::Invalid),
+            ErrorKind::Other => None,
         }
     }
 }
@@ -155,18 +156,16 @@ impl fmt::Debug for Error {
     }
 }
 
-/// The message is the error's and its sources', and the kind is that of
-/// the first [`ErrorKind`] among its sources, else
-/// [`Other`](ErrorKind::Other).
 impl<E: std::error::Error> From<E> for Error {
     fn from(error: E) -> Self {
         let mut message = error.to_string();
-        let mut kind = None;
         let mut source = error.source();
+        let kind = source
+            .and_then(|cause| cause.downcast_ref::<ErrorKind>())
+            .copied()
+            .unwrap_or_default();
         while let Some(cause) = source {
-            if let Some(found) = cause.downcast_ref::<ErrorKind>() {
-                kind.get_or_insert(*found);
-            } else {
+            if !cause.is::<ErrorKind>() {
                 let cause_text = cause.to_string();
                 if !message.contains(&cause_text) {
                     message.push_str(": ");
@@ -175,7 +174,7 @@ impl<E: std::error::Error> From<E> for Error {
             }
             source = cause.source();
         }
-        Error::new(kind.unwrap_or_default(), message)
+        Error::new(kind, message)
     }
 }
 
@@ -250,7 +249,7 @@ mod tests {
 
     impl std::error::Error for Missing {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(ErrorKind::NotFound.as_source())
+            ErrorKind::NotFound.as_source()
         }
     }
 
@@ -265,6 +264,25 @@ mod tests {
         // Any other error is Other, with its sources' text.
         let io = std::io::Error::other("disk full");
         assert_eq!(Error::from(io).kind(), ErrorKind::Other);
+    }
+
+    #[test]
+    fn wrapping_a_missing_object_does_not_make_a_delete_succeed() {
+        #[derive(Debug)]
+        struct Wrapper(Missing);
+        impl fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("lookup failed")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let error = Error::from(Wrapper(Missing("7")));
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert_eq!(error.to_string(), "lookup failed: no job 7");
     }
 
     #[test]
