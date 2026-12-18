@@ -324,8 +324,18 @@ empty. The suite deliberately edits and deletes objects.
   disappeared. For secret properties, pass `spelter::testing::Canary`
   as a named source. Check for `SECRET_CANARY` inside the fixture without
   printing the value.
-- Create a foreign object, verify that ownership is respected and remove it.
-  Make an independent edit to exercise drift and repair. Implement
+- Create a foreign object at the initial revision's address, verify that
+  ownership is respected and remove it. The suite always asks for one,
+  unless that address depends on the instance the engine chooses, which
+  it checks by planning twice. A provider whose names are generated per
+  instance can add a case with `foreign_target`, a declaration named by
+  hand; it adds a case and never replaces the one at the initial address.
+- A create whose confirmation was lost must recover without adoption. Only
+  for a revision the fixture says is `named_by_hand` does the suite accept
+  a refusal instead, when it names `--adopt` and adopting then recovers;
+  the suite checks that such a revision's address does not depend on the
+  instance, so a generated name cannot be passed off as one fixed by hand.
+- Make an independent edit to exercise drift and repair. Implement
   `remove` to simulate loss of a confirmed object. The suite expects an
   explicit create when recovery is safe and a refusal otherwise.
 - The harness checks the service before and after planning, interrupts

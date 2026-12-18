@@ -59,34 +59,65 @@ pub trait ProviderFixture: Clone + 'static {
     fn drift(&self) -> impl Future<Output = Result<()>>;
     /// Remove the managed object directly, without invoking provider code.
     fn remove(&self, revision: Revision) -> impl Future<Output = Result<()>>;
-    /// The declaration whose address [`create_foreign`](Self::create_foreign)
-    /// takes. The initial revision by default.
+    /// Whether the program fixes the name of this revision by hand, rather
+    /// than leaving it to the provider to generate. False by default.
     ///
-    /// A provider that names its objects after the instance the engine
-    /// chooses, and knows its own by that name, can be offered no foreign
-    /// object at the initial address: nothing outside can know it. Such a
-    /// fixture names the object by hand here, and the suite checks that a
-    /// declaration of that name refuses the foreign object.
-    fn foreign_target(&self) -> Self::Resource {
-        self.resource(Revision::Initial)
+    /// A provider whose objects carry no owner knows its own after a
+    /// create whose acknowledgement was lost only by a name it generated
+    /// for the instance; under a name fixed by hand it cannot tell its
+    /// object from someone else's. For a revision named by hand the suite
+    /// accepts a restarted deploy that is refused, when the refusal names
+    /// `--adopt` and adopting then recovers. Every other revision must
+    /// recover without adoption. The suite checks that a revision said to
+    /// be named by hand has an address that does not depend on the
+    /// instance the engine chooses.
+    fn named_by_hand(&self, _revision: Revision) -> bool {
+        false
     }
-    /// Whether a create of this revision whose acknowledgement was lost is
-    /// recovered without adoption. True by default.
-    ///
-    /// A provider whose objects carry no owner can recognise its own only
-    /// by a name it generated for the instance. Under a name the program
-    /// fixed by hand, it cannot tell its object from someone else's. Such
-    /// a fixture answers false for a revision with such a name, and the
-    /// suite checks that the restarted deploy is refused with a message
-    /// that names `--adopt`, and that adopting recovers it.
-    fn recovers_lost_create(&self, _revision: Revision) -> bool {
-        true
+    /// Create an object the stack does not own at the address of the
+    /// initial revision. The suite does so, and checks that the plan
+    /// refuses it, unless that address depends on the instance the engine
+    /// chooses, which nothing outside the engine can know.
+    fn create_foreign(&self) -> impl Future<Output = Result<()>> {
+        async {
+            Err(Error::invalid(
+                "the initial revision's address does not depend on the instance, so the suite needs create_foreign to place an object the stack does not own there",
+            ))
+        }
     }
-    /// Create an object at the address of [`foreign_target`](Self::foreign_target)
-    /// that the stack does not own.
-    fn create_foreign(&self) -> impl Future<Output = Result<()>>;
     /// Confirm the foreign object is unchanged and remove it.
-    fn check_foreign_and_remove(&self) -> impl Future<Output = Result<()>>;
+    fn check_foreign_and_remove(&self) -> impl Future<Output = Result<()>> {
+        async {
+            Err(Error::invalid(
+                "implement check_foreign_and_remove beside create_foreign",
+            ))
+        }
+    }
+    /// Another declaration of the resource, with a name fixed by hand, at
+    /// whose address [`create_foreign_target`](Self::create_foreign_target)
+    /// places an object the stack does not own. The suite checks that the
+    /// plan refuses it, as well as one at the initial address. `None` by
+    /// default.
+    fn foreign_target(&self) -> Option<Self::Resource> {
+        None
+    }
+    /// Create an object the stack does not own at the address of
+    /// [`foreign_target`](Self::foreign_target).
+    fn create_foreign_target(&self) -> impl Future<Output = Result<()>> {
+        async {
+            Err(Error::invalid(
+                "implement create_foreign_target beside foreign_target",
+            ))
+        }
+    }
+    /// Confirm the object at the foreign target is unchanged and remove it.
+    fn check_foreign_target_and_remove(&self) -> impl Future<Output = Result<()>> {
+        async {
+            Err(Error::invalid(
+                "implement check_foreign_target_and_remove beside foreign_target",
+            ))
+        }
+    }
 }
 
 fn public(value: impl serde::Serialize) -> Result<()> {
@@ -115,26 +146,49 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
             })
     };
     let id = fixture.resource(Initial).id().to_owned();
-    let foreign = {
+    fixture.check(None).await?;
+    for revision in [Initial, Updated, Replaced] {
+        if fixture.named_by_hand(revision) && depends_on_instance(&fixture, revision).await? {
+            return Err(Error::invalid(format!(
+                "the fixture says the {revision:?} revision is named by hand, but its address depends on the instance the engine chooses"
+            )));
+        }
+    }
+    // An object the stack does not own, at the initial address whenever
+    // anything outside the engine can know it, and at the fixture's
+    // foreign target too.
+    let refused = |rejected: Result<crate::Plan>| {
+        let error = rejected
+            .err()
+            .ok_or_else(|| Error::invalid("the plan would take over an unowned object"))?;
+        if !error.to_string().contains("adopt") {
+            return Err(error.context("expected an ownership conflict"));
+        }
+        Ok(())
+    };
+    if !depends_on_instance(&fixture, Initial).await? {
+        fixture.create_foreign().await?;
+        let rejected = app(Initial, false).plan(&options).await;
+        fixture.check_foreign_and_remove().await?;
+        refused(rejected)?;
+    }
+    if fixture.foreign_target().is_some() {
         let f = fixture.clone();
-        Stack::new("conformance")
+        let foreign = Stack::new("conformance")
             .provide(f.provider())
             .state(state.clone())
             .program(move |cx| {
-                cx.add(f.foreign_target());
+                if let Some(target) = f.foreign_target() {
+                    cx.add(target);
+                }
                 async { Ok(()) }
-            })
-    };
-    fixture.check(None).await?;
-    fixture.create_foreign().await?;
-    let rejected = foreign.plan(&options).await;
-    fixture.check_foreign_and_remove().await?;
-    let error = rejected
-        .err()
-        .ok_or_else(|| Error::invalid("the plan would take over an unowned object"))?;
-    if !error.to_string().contains("adopt") {
-        return Err(error.context("expected an ownership conflict"));
+            });
+        fixture.create_foreign_target().await?;
+        let rejected = foreign.plan(&options).await;
+        fixture.check_foreign_target_and_remove().await?;
+        refused(rejected)?;
     }
+    fixture.check(None).await?;
     async fn review(app: &App, options: &Options, id: &str, action: Action) -> Result<()> {
         let plan = app.plan(options).await?;
         public(&plan)?;
@@ -163,11 +217,8 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
         // Simulate process restart. The only continuity is the backend and
         // the service itself, never a cached resource handle.
         let restarted = app(revision, false);
-        if action == Action::Update || fixture.recovers_lost_create(revision) {
-            restarted.deploy(&options).await?;
-        } else {
-            recover_by_adoption(&restarted, &options).await?;
-        }
+        let by_hand = action != Action::Update && fixture.named_by_hand(revision);
+        recover(&restarted, &options, by_hand).await?;
         fixture.check(Some(revision)).await?;
         public(restarted.export_state(&options).await?)?;
         review(&restarted, &options, &id, Action::Noop).await?;
@@ -224,11 +275,12 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
         state.arm();
         state.assert_interrupted(final_app.deploy(&refresh).await)?;
         // A new server identity must survive a lost create acknowledgement.
-        if fixture.recovers_lost_create(Replaced) {
-            app(Replaced, false).deploy(&refresh).await?;
-        } else {
-            recover_by_adoption(&app(Replaced, false), &refresh).await?;
-        }
+        recover(
+            &app(Replaced, false),
+            &refresh,
+            fixture.named_by_hand(Replaced),
+        )
+        .await?;
         fixture.check(Some(Replaced)).await?;
         review(&final_app, &refresh, &id, Action::Noop).await?;
     } else {
@@ -251,13 +303,56 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     Ok(())
 }
 
+/// Whether the address of a revision depends on the instance the engine
+/// chooses: two plans from empty state, each with an instance of its own,
+/// target different addresses. A provider that reports no address beside
+/// the instance does not show that it does, and is held to the checks of
+/// one whose address anyone can know.
+async fn depends_on_instance<F: ProviderFixture>(fixture: &F, revision: Revision) -> Result<bool> {
+    let mut targets = Vec::new();
+    for _ in 0..2 {
+        let f = fixture.clone();
+        let plan = Stack::new("conformance")
+            .provide(f.provider())
+            .state(MemoryState::new())
+            .program(move |cx| {
+                cx.add(f.resource(revision));
+                async { Ok(()) }
+            })
+            .plan(&Options::stage("test"))
+            .await?;
+        let id = fixture.resource(revision).id().to_owned();
+        let change = plan
+            .change(&id)
+            .ok_or_else(|| Error::invalid(format!("the plan has no change for {id}")))?;
+        let Some(target) = change.target.clone() else {
+            return Ok(false);
+        };
+        targets.push(target);
+    }
+    Ok(targets[0] != targets[1])
+}
+
+/// Deploy again after a create whose acknowledgement was lost. It must
+/// recover without adoption, unless the revision is named by hand: then a
+/// refusal is accepted when it names `--adopt`, and adopting must recover.
+async fn recover(app: &App, options: &Options, by_hand: bool) -> Result<()> {
+    let refused = match app.deploy(options).await {
+        Ok(_) => return Ok(()),
+        Err(error) if by_hand => error,
+        Err(error) => {
+            return Err(error.context(
+                "a create whose acknowledgement was lost must recover without adoption under a name the provider generates",
+            ));
+        }
+    };
+    recover_by_adoption(app, options, refused).await
+}
+
 /// A create whose acknowledgement was lost, under a name the provider
-/// cannot recognise as its own: the deploy is refused and names
-/// `--adopt`, and adopting recovers it.
-async fn recover_by_adoption(app: &App, options: &Options) -> Result<()> {
-    let refused = app.deploy(options).await.err().ok_or_else(|| {
-        Error::invalid("a lost create under a name fixed by hand was taken over without adoption")
-    })?;
+/// cannot recognise as its own: the deploy was refused and must name
+/// `--adopt`, and adopting must recover it.
+async fn recover_by_adoption(app: &App, options: &Options, refused: Error) -> Result<()> {
     if !refused.to_string().contains("--adopt") {
         return Err(refused.context("expected the refusal to name --adopt"));
     }
@@ -323,21 +418,13 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
         public(app(None).export_state(&options).await?)?;
         if let Some(revision) = revision
             && expected != Action::Update
-            && !fixture.recovers_lost_create(revision)
+            && fixture.named_by_hand(revision)
+            && let Err(refused) = app(None).apply_saved(&file, digest, false).await
         {
-            // The approval did not cover adoption: replaying it is refused,
-            // and an adopting deploy, reviewed anew, recovers.
-            let refused = app(None)
-                .apply_saved(&file, digest, false)
-                .await
-                .err()
-                .ok_or_else(|| {
-                    Error::invalid("an approval took over an object it cannot show it created")
-                })?;
-            if !refused.to_string().contains("--adopt") {
-                return Err(refused.context("expected the refusal to name --adopt"));
-            }
-            recover_by_adoption(&app(Some(revision)), &options).await?;
+            // Under a name fixed by hand, the approval need not cover
+            // adoption: a refused replay must name --adopt, and an adopting
+            // deploy, reviewed anew, must recover.
+            recover_by_adoption(&app(Some(revision)), &options, refused).await?;
             fixture.check(Some(revision)).await?;
             previous = Some(revision);
             continue;

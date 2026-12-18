@@ -52,8 +52,10 @@ fixture!(Indexes);
 
 // Every revision but one is named by Spelter: a name generated for the
 // instance is how the provider knows its own object when the reply to its
-// creation was lost. The foreign object of each fixture sits at a name the
-// program fixes by hand, where Spelter claims nothing it cannot show.
+// creation was lost, and nothing outside the engine can know it, so the
+// suite places no foreign object there. The foreign object of each fixture
+// sits at a name the program fixes by hand, where Spelter claims nothing
+// it cannot show.
 
 /// True when `name` is one Spelter generated for the resource `id` of the
 /// conformance stack: `conformance-{id}-test-` and the instance's suffix.
@@ -82,8 +84,8 @@ impl ProviderFixture for Namespaces {
         }
     }
 
-    fn foreign_target(&self) -> kv::Namespace {
-        kv::Namespace::new("Notes").title(KV_FOREIGN)
+    fn foreign_target(&self) -> Option<kv::Namespace> {
+        Some(kv::Namespace::new("Notes").title(KV_FOREIGN))
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
@@ -121,7 +123,7 @@ impl ProviderFixture for Namespaces {
         Ok(())
     }
 
-    async fn create_foreign(&self) -> Result<()> {
+    async fn create_foreign_target(&self) -> Result<()> {
         let mut account = self.0.lock();
         account.kv.insert(
             "f".repeat(32),
@@ -133,7 +135,7 @@ impl ProviderFixture for Namespaces {
         Ok(())
     }
 
-    async fn check_foreign_and_remove(&self) -> Result<()> {
+    async fn check_foreign_target_and_remove(&self) -> Result<()> {
         let foreign = self.0.lock().kv.remove(&"f".repeat(32)).unwrap();
         assert_eq!(foreign.title, KV_FOREIGN);
         Ok(())
@@ -161,12 +163,12 @@ impl ProviderFixture for Queues {
         }
     }
 
-    fn foreign_target(&self) -> queues::Queue<String> {
-        queues::Queue::new("Jobs").name(QUEUE_FOREIGN)
+    fn foreign_target(&self) -> Option<queues::Queue<String>> {
+        Some(queues::Queue::new("Jobs").name(QUEUE_FOREIGN))
     }
 
-    fn recovers_lost_create(&self, revision: Revision) -> bool {
-        revision != Revision::Replaced
+    fn named_by_hand(&self, revision: Revision) -> bool {
+        revision == Revision::Replaced
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
@@ -209,7 +211,7 @@ impl ProviderFixture for Queues {
         Ok(())
     }
 
-    async fn create_foreign(&self) -> Result<()> {
+    async fn create_foreign_target(&self) -> Result<()> {
         self.0.lock().queues.insert(
             "f".repeat(32),
             simulator::Queue {
@@ -221,7 +223,7 @@ impl ProviderFixture for Queues {
         Ok(())
     }
 
-    async fn check_foreign_and_remove(&self) -> Result<()> {
+    async fn check_foreign_target_and_remove(&self) -> Result<()> {
         let foreign = self.0.lock().queues.remove(&"f".repeat(32)).unwrap();
         assert_eq!(foreign.message_retention_period, Some(60));
         Ok(())
@@ -248,8 +250,8 @@ impl ProviderFixture for Buckets {
         }
     }
 
-    fn foreign_target(&self) -> r2::Bucket {
-        r2::Bucket::new("Files").name(BUCKET_FOREIGN)
+    fn foreign_target(&self) -> Option<r2::Bucket> {
+        Some(r2::Bucket::new("Files").name(BUCKET_FOREIGN))
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
@@ -300,7 +302,7 @@ impl ProviderFixture for Buckets {
         Ok(())
     }
 
-    async fn create_foreign(&self) -> Result<()> {
+    async fn create_foreign_target(&self) -> Result<()> {
         self.0.lock().buckets.insert(
             BUCKET_FOREIGN.into(),
             simulator::Bucket {
@@ -313,7 +315,7 @@ impl ProviderFixture for Buckets {
         Ok(())
     }
 
-    async fn check_foreign_and_remove(&self) -> Result<()> {
+    async fn check_foreign_target_and_remove(&self) -> Result<()> {
         let foreign = self.0.lock().buckets.remove(BUCKET_FOREIGN).unwrap();
         assert_eq!(foreign.location.as_deref(), Some("weur"));
         assert_eq!(foreign.objects, 3);
@@ -340,8 +342,8 @@ impl ProviderFixture for Databases {
         }
     }
 
-    fn foreign_target(&self) -> d1::Database {
-        d1::Database::new("Orders").name(DATABASE_FOREIGN)
+    fn foreign_target(&self) -> Option<d1::Database> {
+        Some(d1::Database::new("Orders").name(DATABASE_FOREIGN))
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
@@ -381,7 +383,7 @@ impl ProviderFixture for Databases {
         Ok(())
     }
 
-    async fn create_foreign(&self) -> Result<()> {
+    async fn create_foreign_target(&self) -> Result<()> {
         self.0.lock().databases.insert(
             DATABASE_FOREIGN_ID.into(),
             simulator::Database {
@@ -393,7 +395,7 @@ impl ProviderFixture for Databases {
         Ok(())
     }
 
-    async fn check_foreign_and_remove(&self) -> Result<()> {
+    async fn check_foreign_target_and_remove(&self) -> Result<()> {
         let foreign = self.0.lock().databases.remove(DATABASE_FOREIGN_ID).unwrap();
         assert!(foreign.read_replication);
         Ok(())
@@ -420,8 +422,8 @@ impl ProviderFixture for Indexes {
         }
     }
 
-    fn foreign_target(&self) -> vectorize::Index {
-        vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine).name(INDEX_FOREIGN)
+    fn foreign_target(&self) -> Option<vectorize::Index> {
+        Some(vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine).name(INDEX_FOREIGN))
     }
 
     async fn check(&self, expected: Option<Revision>) -> Result<()> {
@@ -472,7 +474,7 @@ impl ProviderFixture for Indexes {
         Ok(())
     }
 
-    async fn create_foreign(&self) -> Result<()> {
+    async fn create_foreign_target(&self) -> Result<()> {
         self.0.lock().indexes.insert(
             INDEX_FOREIGN.into(),
             simulator::Index {
@@ -486,7 +488,7 @@ impl ProviderFixture for Indexes {
         Ok(())
     }
 
-    async fn check_foreign_and_remove(&self) -> Result<()> {
+    async fn check_foreign_target_and_remove(&self) -> Result<()> {
         let foreign = self.0.lock().indexes.remove(INDEX_FOREIGN).unwrap();
         assert_eq!(foreign.dimensions, 768);
         Ok(())
@@ -563,4 +565,53 @@ async fn looked_up_resources_are_only_read() -> Result<()> {
     assert!(app("missing").plan(&Options::stage("test")).await.is_err());
     assert!(account.lock().unwrap().writes.is_empty());
     Ok(())
+}
+
+/// A fixture that says a generated name is fixed by hand, to be let off
+/// recovering a lost create, is refused by the suite before it starts.
+#[derive(Clone)]
+struct Lenient<F>(F);
+
+impl<F: ProviderFixture> ProviderFixture for Lenient<F> {
+    type Resource = F::Resource;
+
+    fn provider(&self) -> <F::Resource as spelter::Resource>::Provider {
+        self.0.provider()
+    }
+
+    fn resource(&self, revision: Revision) -> F::Resource {
+        self.0.resource(revision)
+    }
+
+    fn named_by_hand(&self, _: Revision) -> bool {
+        true
+    }
+
+    async fn check(&self, expected: Option<Revision>) -> Result<()> {
+        self.0.check(expected).await
+    }
+
+    async fn drift(&self) -> Result<()> {
+        self.0.drift().await
+    }
+
+    async fn remove(&self, revision: Revision) -> Result<()> {
+        self.0.remove(revision).await
+    }
+}
+
+#[tokio::test]
+async fn the_suite_refuses_a_generated_name_called_one_fixed_by_hand() {
+    let (_server, fixture) = Fixture::new().await;
+    let error = check_provider(Lenient(Namespaces(fixture.clone())))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "the Initial revision is named by hand, but its address depends on the instance"
+        ),
+        "{error}"
+    );
+    assert!(fixture.lock().kv.is_empty());
 }
