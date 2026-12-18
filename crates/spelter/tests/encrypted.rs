@@ -1557,3 +1557,72 @@ async fn conversion_discards_matching_and_different_digests_before_planning() ->
     assert_eq!(outcomes[0], outcomes[1]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_remote_generator_requires_its_row_only_after_a_consumer_refers_to_it() -> Result<()> {
+    use spelter::serde_json::{from_value, json, to_value};
+    let issuer = Issuer::default();
+    let cloud = Cloud::default();
+    let store = spelter::MemoryState::new();
+    let app = |issue| {
+        Stack::new("remote")
+            .state(store.clone())
+            .state_key(Secret::new([2; 32]))
+            .provide(issuer.clone())
+            .provide(cloud.clone())
+            .program(move |cx| async move {
+                let mut consumer = Widget::new("Consumer").name("db");
+                if issue {
+                    let key = cx.add(Access::new("Key", "database"));
+                    consumer = consumer.token(&key.credential);
+                }
+                cx.add(consumer);
+                Ok(())
+            })
+    };
+    let opts = options();
+    app(false).deploy(&opts).await?;
+    let app = app(true);
+    assert_eq!(
+        app.deploy(&opts).await?.action("Key"),
+        Some(spelter::Action::Create)
+    );
+    let before = cloud.get("db").unwrap();
+    let mut archive = app.export_state(&opts).await?;
+    archive.rows.remove("Key").unwrap();
+    cloud.clear_log();
+    for reference in ["links", "current", "retired"] {
+        let mut copy = to_value(&archive)?;
+        let consumer = &mut copy["rows"]["Consumer"];
+        if reference != "links" {
+            consumer["links"] = json!([]);
+        }
+        if reference != "current" {
+            consumer["current"]["upstream"] = json!([]);
+        }
+        if reference == "retired" {
+            consumer["retired"] = json!([{
+                "version":1,"instance":"previous","props":{},"attrs":{},"upstream":["Key"]
+            }]);
+        }
+        store
+            .lock("remote", "unit")
+            .await?
+            .replace_stage(&from_value(copy)?)
+            .await?;
+        for error in [
+            app.plan(&opts).await.unwrap_err(),
+            app.deploy(&opts).await.unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("Consumer refers to missing generator Key"),
+                "{reference}: {error}"
+            );
+        }
+    }
+    assert!(cloud.log().is_empty());
+    assert_eq!(cloud.get("db").unwrap(), before);
+    Ok(())
+}

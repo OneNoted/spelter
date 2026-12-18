@@ -440,10 +440,7 @@ impl Engine<'_> {
                 || !self
                     .providers
                     .select(&resource.kind, &resource.provider)
-                    .is_some_and(|p| {
-                        p.generates_secrets()
-                            && p.observation() == spelter_core::Observation::StateOnly
-                    })
+                    .is_some_and(|p| p.generates_secrets())
             {
                 continue;
             }
