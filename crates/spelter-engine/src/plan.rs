@@ -241,6 +241,10 @@ pub struct Change {
     /// that this change replaces with other content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
+    /// What the provider says a reviewer must know about this change that
+    /// the differing props do not show.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl Change {
@@ -288,6 +292,11 @@ impl Change {
         }
         for artifact in &self.artifacts {
             text.push_str(&format!("    {artifact} changed\n"));
+        }
+        if self.action != Action::Noop {
+            for note in &self.notes {
+                text.push_str(&format!("    {}\n", paint.red(note)));
+            }
         }
         if let Some(protect) = self.protect {
             let verb = if protect { "enable" } else { "disable" };
@@ -749,6 +758,8 @@ pub(crate) struct Diff {
     pub(crate) props: Vec<PropChange>,
     pub(crate) grants: Vec<GrantChange>,
     pub(crate) differences: Vec<Difference>,
+    /// What the provider said about the change beside the props.
+    pub(crate) notes: Vec<String>,
 }
 
 impl Diff {

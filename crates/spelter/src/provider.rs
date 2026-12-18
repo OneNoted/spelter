@@ -138,6 +138,7 @@ impl<R: Resource> Planning<'_, R> {
 pub struct Forecast<R: Resource> {
     pub(crate) effect: Effect,
     pub(crate) attrs: Partial,
+    pub(crate) notes: Vec<String>,
     resource: PhantomData<fn() -> R>,
 }
 
@@ -146,6 +147,7 @@ impl<R: Resource> Forecast<R> {
         Forecast {
             effect,
             attrs: Tree::Leaf(Opaque::Unknown),
+            notes: Vec::new(),
             resource: PhantomData,
         }
     }
@@ -175,6 +177,15 @@ impl<R: Resource> Forecast<R> {
     }
 
     /// Every attribute will be as `attrs` says.
+    /// Tell whoever reviews the plan something about this change that the
+    /// differing props do not show, in one short sentence: "its public URL
+    /// changes; the old one stops working". The plan prints it under the
+    /// change, where it cannot be missed.
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
+
     pub fn attrs(mut self, attrs: &PublicAttrs<R>) -> Self {
         if let Ok(json) = serde_json::to_value(attrs) {
             self.attrs = Tree::from(json);

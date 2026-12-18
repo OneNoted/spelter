@@ -390,6 +390,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 })
                 .await?;
             Ok(spelter_core::Planned {
+                notes: forecast.notes,
                 effect: forecast.effect,
                 attrs: {
                     let mut attrs = forecast.attrs;

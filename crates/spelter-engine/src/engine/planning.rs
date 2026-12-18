@@ -173,6 +173,7 @@ impl Engine<'_> {
             removals: Vec::new(),
             loses_on_removal: None,
             artifacts: Vec::new(),
+            notes: diff.notes,
         };
         let fresh = |action| {
             let initial = if action == Action::Run {
@@ -574,6 +575,7 @@ impl Engine<'_> {
                 removals: Vec::new(),
                 loses_on_removal: None,
                 artifacts: Vec::new(),
+                notes: Vec::new(),
             });
         }
         if !problems.is_empty() {

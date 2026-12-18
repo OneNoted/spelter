@@ -894,6 +894,7 @@ mod tests {
             declined: AtomicBool::new(false),
         };
         let planned = spelter_engine::Change {
+            notes: Vec::new(),
             provider: Default::default(),
             destination: None,
             id: "Site".into(),

@@ -131,6 +131,10 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
         Ok(name(identity, props))
     }
 
+    fn holds(&self, _: &QueueProps) -> Option<String> {
+        Some("every message in it not yet delivered".to_owned())
+    }
+
     async fn plan(&self, request: Planning<'_, Queue<T>>) -> Result<Forecast<Queue<T>>> {
         let mut forecast = request.forecast();
         if let Some(props) = request.props {

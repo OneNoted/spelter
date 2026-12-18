@@ -915,6 +915,11 @@ where
                 || prior.attrs.arn != arn
             {
                 forecast = forecast.unknown(|function| &function.url);
+                // The props show nothing of this, and callers hold the URL.
+                if prior.attrs.url.is_some() {
+                    forecast = forecast
+                        .note("its public URL changes, and the one it has now stops working");
+                }
             }
             if request.changes.given() {
                 forecast = forecast.unknown(|function| &function.secrets_parameter);

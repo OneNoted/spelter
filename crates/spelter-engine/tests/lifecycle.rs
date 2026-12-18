@@ -542,6 +542,34 @@ fn an_interrupted_update_runs_again_even_if_the_props_now_match_state() {
 }
 
 #[test]
+fn a_plan_prints_what_a_provider_says_about_a_change() {
+    let world = World::new();
+    let site = |size: u64| {
+        document(json!([widget(
+            "Site",
+            json!({"size": size, "note": "its public address changes"})
+        )]))
+    };
+    world.deploy(&site(1)).unwrap();
+
+    // A change: the note sits under it, and the JSON plan carries it.
+    let plan = world.plan(&site(2)).unwrap();
+    let change = plan.change("Site").unwrap();
+    assert_eq!(change.action, Action::Update);
+    assert_eq!(change.notes, ["its public address changes"]);
+    let text = plan.to_string();
+    assert!(
+        text.lines()
+            .any(|line| line == "    its public address changes"),
+        "{text}"
+    );
+
+    // Nothing changes: nothing is said.
+    let plan = world.plan(&site(1)).unwrap();
+    assert!(!plan.to_string().contains("public address"), "{plan}");
+}
+
+#[test]
 fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
     let world = World::new();
     let archive = |region: &str| {

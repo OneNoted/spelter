@@ -198,12 +198,14 @@ impl Provider for Cloud {
                             json!("generated-value"),
                         )))]),
                     )])),
+                    notes: Vec::new(),
                 });
             }
             if self.state().foresees_nothing {
                 return Ok(Planned {
                     effect,
                     attrs: unknown(),
+                    notes: Vec::new(),
                 });
             }
             let props = &request.inputs.props;
@@ -228,6 +230,11 @@ impl Provider for Cloud {
                     ("arn".to_string(), arn),
                     ("size".to_string(), size),
                 ])),
+                // A widget can say something about a change to it.
+                notes: match props.get("note") {
+                    Some(Tree::String(note)) => vec![note.clone()],
+                    _ => Vec::new(),
+                },
             })
         })
     }
@@ -348,6 +355,7 @@ impl Provider for Functions {
                     ),
                     ("given".to_string(), unknown()),
                 ])),
+                notes: Vec::new(),
             })
         })
     }

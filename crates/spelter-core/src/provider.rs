@@ -211,6 +211,11 @@ pub struct Planned {
     /// Whatever is left unknown is shown as known after the deploy, and
     /// whatever depends on it is planned as "may change".
     pub attrs: Partial,
+    /// What a reviewer must know about this change that the differing
+    /// props do not show, each a short sentence: "its public URL changes;
+    /// the old one stops working". The plan prints each under the change.
+    /// Ignored when the change turns out to do nothing.
+    pub notes: Vec<String>,
 }
 
 /// Make a resource match its inputs.

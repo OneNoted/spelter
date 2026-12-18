@@ -196,6 +196,14 @@ impl Provider<Bucket> for Aws {
         Ok(bucket_name(props, &identity))
     }
 
+    /// AWS refuses to delete a bucket that holds objects. Only a bucket
+    /// declared with `force_destroy` is emptied first.
+    fn holds(&self, props: &BucketProps) -> Option<String> {
+        props
+            .force_destroy
+            .then(|| "every object in it, in every version".to_owned())
+    }
+
     async fn observe(&self, request: Observe<'_, Bucket>) -> Result<Option<Found<BucketAttrs>>> {
         let name = bucket_name(request.props, &request.identity);
         if !exists(self, &name).await? {

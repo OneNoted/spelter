@@ -737,6 +737,8 @@ impl<'e> Engine<'e> {
             })
             .await?;
         self.check_forecast(&planned.attrs)?;
+        let mut diff = diff;
+        diff.notes = planned.notes;
         // A missing object requires create authority. Its former attributes
         // (UID, URL, etc.) cannot be used to forecast this attempt. Still let
         // the provider request a replacement for a change of identity.

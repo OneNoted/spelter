@@ -148,6 +148,10 @@ impl Provider<Group> for Aws {
         Ok(props.name.clone())
     }
 
+    fn holds(&self, _: &GroupProps) -> Option<String> {
+        Some("the log history in it".to_owned())
+    }
+
     async fn list(&self) -> Result<Vec<GroupAttrs>> {
         let logs = aws_sdk_cloudwatchlogs::Client::new(self.config().await);
         let mut pages = logs.describe_log_groups().into_paginator().send();
