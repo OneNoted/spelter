@@ -266,10 +266,6 @@ fn declared_value(value: &serde_json::Value) -> Result<serde_json::Value> {
             ),
             Tree::List(values) => Value::Array(values.iter().map(show).collect()),
             Tree::String(text) => Value::String(shown::literal(text)),
-            Tree::Leaf(Hole::Ref(reference)) => Value::String(shown::reference(
-                &reference.resource,
-                reference.path.iter().map(String::as_str),
-            )),
             Tree::Leaf(_) => {
                 let mut secret = false;
                 expr.visit_sources(|source, _, _| secret |= matches!(source, Hole::Secret(_)));
