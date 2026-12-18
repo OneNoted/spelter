@@ -104,7 +104,7 @@ async fn callers_can_start(config: &aws_config::SdkConfig, function: &str) -> Re
         let environment = environment
             .and_then(|e| e.variables().cloned())
             .unwrap_or_default();
-        lambda::testing::cold_start::<notes::Api>(config, &environment)
+        lambda::testing::cold_start::<notes::ApiDeps>(config, &environment)
             .await
             .map_err(|error| error.context(format!("a cold start of what {caller} reaches")))?;
         let account = arn.unwrap().split(':').nth(4).unwrap();

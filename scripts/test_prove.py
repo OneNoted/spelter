@@ -114,6 +114,8 @@ theorem right_stage : stack.report.stage = "demo" := by decide
     print(cli(root, "prove", "stage.lean", env=env), end="")
     source = root / "src/lib.rs"
     original = source.read_text()
+    anchor = "let api = cx.add(Api);"
+    assert anchor in original, f"the notes stack no longer adds {anchor}"
     for client, url, expected in [
         ("s3::DeleteObject<Notes>", "", ["nobody_deletes_notes"]),
         ("()", ".url(true)", ["only_the_api_is_public"]),
@@ -127,7 +129,7 @@ async fn other(_: &{client}, _: Request) -> Result<Response<Body>, lambda::Error
     respond(200, "ok")
 }}
 """
-        source.write_text(original.replace("let api = cx.add(api());", other + "\n    let api = cx.add(api());")
+        source.write_text(original.replace(anchor, other + "\n    " + anchor)
                           + handler + (UNKNOWN if client == "Unknown" else ""))
         output = cli(root, "prove", failure=True)
         print(output, end="")

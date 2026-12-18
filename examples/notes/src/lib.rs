@@ -3,8 +3,9 @@
 //! `GET /name` returns a note. `PUT /name` stores the request body as a
 //! note, if the request carries the write token.
 //!
-//! Nothing here names a role, a policy or an environment variable. [`Api`]
-//! lists the handler's dependencies. The provider also sets up logging.
+//! Nothing here names a role, a policy or an environment variable.
+//! [`ApiDeps`] lists the handler's dependencies. The provider also sets up
+//! logging.
 
 use spelter::prelude::*;
 use spelter_aws::lambda::{self, Body, Request, Response};
@@ -23,16 +24,23 @@ spelter::secret! {
     pub WriteToken = "NOTES_WRITE_TOKEN";
 }
 
-/// The API reads and writes current notes. It has no history binding.
+/// What the API's handler is given: it reads and writes current notes,
+/// and has no history binding.
 #[derive(Bindings)]
-pub struct Api {
+pub struct ApiDeps {
     read: s3::GetObject<Notes>,
     write: s3::PutObject<Notes>,
     token: lambda::SecretValue<WriteToken>,
 }
 
-/// The HTTP API in front of the bucket.
-pub fn api() -> lambda::Function<Api, Request> {
+spelter::declare! {
+    /// The HTTP API in front of the bucket.
+    pub Api: lambda::Function<ApiDeps, Request> = api();
+}
+
+/// [`Api`] as a value, for a program that changes it or adds it more than
+/// once.
+pub fn api() -> lambda::Function<ApiDeps, Request> {
     lambda::Function::new("Api").handler(serve).url(true)
 }
 
@@ -54,30 +62,30 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
-fn may_write(api: &Api, request: &Request) -> bool {
+fn may_write(deps: &ApiDeps, request: &Request) -> bool {
     let sent = request
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default();
-    same(sent.as_bytes(), api.token.expose().as_bytes())
+    same(sent.as_bytes(), deps.token.expose().as_bytes())
 }
 
 /// Runs once per request, inside Lambda.
-async fn serve(api: &Api, request: Request) -> Result<Response<Body>, lambda::Error> {
+async fn serve(deps: &ApiDeps, request: Request) -> Result<Response<Body>, lambda::Error> {
     let name = request.uri().path().trim_start_matches('/').to_string();
     if name.is_empty() {
         return respond(400, "name a note in the path, for example /shopping-list\n");
     }
     match request.method().as_str() {
-        "GET" => match api.read.get(&name).await? {
+        "GET" => match deps.read.get(&name).await? {
             Some(note) => respond(200, note),
             None => respond(404, format!("there is no note called {name}\n")),
         },
-        "PUT" if !may_write(api, &request) => respond(401, "writing needs the write token\n"),
+        "PUT" if !may_write(deps, &request) => respond(401, "writing needs the write token\n"),
         "PUT" => {
-            api.write.put(&name, request.body().to_vec()).await?;
+            deps.write.put(&name, request.body().to_vec()).await?;
             respond(200, format!("saved {name}\n"))
         }
         _ => respond(405, "use GET or PUT\n"),
@@ -86,7 +94,7 @@ async fn serve(api: &Api, request: Request) -> Result<Response<Body>, lambda::Er
 
 /// The same declarations serve the normal deployer and local development.
 pub async fn stack(cx: Scope) -> Result<spelter::Outputs> {
-    let api = cx.add(api());
+    let api = cx.add(Api);
     let bucket = cx.add(Notes);
     Ok(outputs! { url: api.url, bucket: bucket.name })
 }

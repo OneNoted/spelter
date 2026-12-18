@@ -22,11 +22,11 @@ async fn a_version_reader_needs_only_the_version_action_on_its_bucket() {
     use spelter_aws::{lambda, s3};
 
     #[derive(spelter::Bindings)]
-    struct Archive {
+    struct ArchiveDeps {
         history: s3::GetObjectVersion<notes::Notes>,
     }
-    async fn lookup(archive: &Archive, version: String) -> Result<Vec<u8>, lambda::Error> {
-        Ok(archive.history.get("entry", &version).await?)
+    async fn lookup(deps: &ArchiveDeps, version: String) -> Result<Vec<u8>, lambda::Error> {
+        Ok(deps.history.get("entry", &version).await?)
     }
 
     let report = Stack::new("demo")

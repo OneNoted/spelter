@@ -257,7 +257,7 @@ from a queue gets the subscription and the right to poll it, any other
 serializable input makes the function callable with typed input and output.
 Declare it as a type when something else must name it. A callable
 function's declared type names its reply too, because Rust cannot infer a
-declared type from its value: `lambda::Function<Publisher, Job, String>`.
+declared type from its value: `lambda::Function<PublishDeps, Job, String>`.
 What a trigger needs beside the function, such as an event source
 mapping, the function declares itself when it is added
 ([`Resource::companions`](../crates/spelter/src/resource.rs)). Such a

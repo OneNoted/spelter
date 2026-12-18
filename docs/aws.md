@@ -20,15 +20,31 @@ spelter::secret! {
     pub WriteToken = "NOTES_WRITE_TOKEN";
 }
 
-/// The handlers use these bindings. The provider also lets the function
-/// write to its own log group, and no other.
+/// What the handler is given. The provider also lets the function write
+/// to its own log group, and no other.
 #[derive(Bindings)]
-pub struct Api {
+pub struct ApiDeps {
     read: s3::GetObject<Notes>,
     write: s3::PutObject<Notes>,
     token: lambda::SecretValue<WriteToken>,
 }
+
+spelter::declare! {
+    /// The HTTP API in front of the bucket.
+    pub Api: lambda::Function<ApiDeps, lambda::Request> = api();
+}
+
+pub fn api() -> lambda::Function<ApiDeps, lambda::Request> {
+    lambda::Function::new("Api").handler(serve).url(true)
+}
+
+async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<lambda::Response<lambda::Body>, lambda::Error> {
+    // ...
+}
 ```
+
+A declared resource takes the bare name, `Api`; the struct of what its
+handler is given is `ApiDeps`; the handler's first parameter is `deps`.
 
 The [binary](../examples/notes/src/main.rs) returns the app. In the runtime build the same entry point dispatches the handler.
 
@@ -127,22 +143,22 @@ type chooses what starts the function.
 ```rust
 spelter::declare! {
     pub Jobs: sqs::Queue<Job> = sqs::Queue::new("Jobs").visibility_timeout(180u32);
-    pub Publish: lambda::Function<Publisher, Job, String> = lambda::Function::new("Publish").handler(publish);
-    pub Consume: lambda::Function<Worker, sqs::Batch<Jobs>> = lambda::Function::new("Consume").handler(consume);
+    pub Publish: lambda::Function<PublishDeps, Job, String> = lambda::Function::new("Publish").handler(publish);
+    pub Consume: lambda::Function<ConsumeDeps, sqs::Batch<Jobs>> = lambda::Function::new("Consume").handler(consume);
 }
 
-#[derive(Bindings)] pub struct Publisher { jobs: sqs::Send<Jobs> }
-#[derive(Bindings)] pub struct Submitter { publish: lambda::Invoke<Publish> }
-#[derive(Bindings)] pub struct Worker { archive: s3::PutObject<Archive> }
+#[derive(Bindings)] pub struct PublishDeps { jobs: sqs::Send<Jobs> }
+#[derive(Bindings)] pub struct SubmitDeps { publish: lambda::Invoke<Publish> }
+#[derive(Bindings)] pub struct ConsumeDeps { archive: s3::PutObject<Archive> }
 
-async fn publish(deps: &Publisher, job: Job) -> Result<String, lambda::Error> {
+async fn publish(deps: &PublishDeps, job: Job) -> Result<String, lambda::Error> {
     Ok(deps.jobs.send(&job).await?)
 }
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
     cx.add(Jobs);
     cx.add(Publish);
-    cx.add(lambda::Function::new("Submit").handler(submit).url(true));
+    cx.add(lambda::Function::new("Submit").handler(submit));
     cx.add(Consume);
     // ...
 }
@@ -163,7 +179,7 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
   the timeout is raised later, which Lambda does not check; AWS recommends
   six times the timeout, plus the batch window.
 - A handler that takes anything else that deserializes is invoked with it.
-  Its declared type names the reply: `lambda::Function<Publisher, Job,
+  Its declared type names the reply: `lambda::Function<PublishDeps, Job,
   String>`. A caller holds `lambda::Invoke<Publish>`, whose `invoke` takes a
   `&Job` and returns a `String`; anything else does not compile. Enable the
   `invoke` feature on `spelter-aws` for it. A failed call returns a

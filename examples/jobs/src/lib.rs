@@ -11,32 +11,32 @@ pub struct Job {
 
 spelter::declare! {
     pub Jobs: sqs::Queue<Job> = sqs::Queue::new("Jobs").visibility_timeout(180u32);
-    pub Publish: lambda::Function<Publisher, Job, String> = lambda::Function::new("Publish").handler(publish);
-    pub Consume: lambda::Function<Worker, sqs::Batch<Jobs>> = lambda::Function::new("Consume").handler(consume);
+    pub Publish: lambda::Function<PublishDeps, Job, String> = lambda::Function::new("Publish").handler(publish);
+    pub Consume: lambda::Function<ConsumeDeps, sqs::Batch<Jobs>> = lambda::Function::new("Consume").handler(consume);
     /// Every job the consumer processed. Demo data.
     pub Archive: s3::Bucket = s3::Bucket::new("Archive").force_destroy(true);
 }
 
 #[derive(Bindings)]
-pub struct Publisher {
+pub struct PublishDeps {
     jobs: sqs::Send<Jobs>,
 }
 
 #[derive(Bindings)]
-pub struct Submitter {
+pub struct SubmitDeps {
     publish: lambda::Invoke<Publish>,
 }
 
 #[derive(Bindings)]
-pub struct Worker {
+pub struct ConsumeDeps {
     archive: s3::PutObject<Archive>,
 }
 
-async fn publish(deps: &Publisher, job: Job) -> Result<String, lambda::Error> {
+async fn publish(deps: &PublishDeps, job: Job) -> Result<String, lambda::Error> {
     Ok(deps.jobs.send(&job).await?)
 }
 
-async fn submit(deps: &Submitter, request: Request) -> Result<Response<String>, lambda::Error> {
+async fn submit(deps: &SubmitDeps, request: Request) -> Result<Response<String>, lambda::Error> {
     accept(&deps.publish, request).await
 }
 
@@ -73,7 +73,7 @@ pub async fn accept(
     Ok(Response::builder().status(202).body(id)?)
 }
 
-async fn consume(deps: &Worker, batch: sqs::Batch<Jobs>) -> sqs::BatchResponse {
+async fn consume(deps: &ConsumeDeps, batch: sqs::Batch<Jobs>) -> sqs::BatchResponse {
     batch
         .process(|message| async move {
             let attempt = message.receive_count();

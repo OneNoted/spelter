@@ -30,15 +30,15 @@ async fn the_http_entry_can_only_invoke_the_publisher() {
 #[tokio::test]
 async fn the_same_handler_can_send_directly_with_only_the_queue_grant() {
     #[derive(spelter::Bindings)]
-    struct Direct {
+    struct SubmitDeps {
         jobs: sqs::Send<jobs::Jobs>,
     }
 
     async fn submit(
-        direct: &Direct,
+        deps: &SubmitDeps,
         request: lambda::Request,
     ) -> Result<lambda::Response<String>, lambda::Error> {
-        jobs::accept(&direct.jobs, request).await
+        jobs::accept(&deps.jobs, request).await
     }
 
     let app = Stack::new("direct").program(|cx| async move {

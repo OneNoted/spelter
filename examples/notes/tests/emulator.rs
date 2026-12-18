@@ -589,12 +589,12 @@ impl SecretSource for Rotating {
 }
 
 #[derive(Bindings)]
-struct Vault {
+struct VaultDeps {
     #[allow(dead_code)]
     secret: lambda::SecretValue<Rotating>,
 }
 
-async fn open(_: &Vault, _: Value) -> Result<Value, lambda::Error> {
+async fn open(_: &VaultDeps, _: Value) -> Result<Value, lambda::Error> {
     Ok(Value::Null)
 }
 

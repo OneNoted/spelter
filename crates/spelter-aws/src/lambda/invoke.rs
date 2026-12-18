@@ -12,7 +12,7 @@ use crate::iam::Statement;
 /// `lambda:InvokeFunction` on that function.
 ///
 /// The types come from the declaration. For a function declared as
-/// `lambda::Function<Publisher, Job, String>`, [`invoke`](Invoke::invoke)
+/// `lambda::Function<PublishDeps, Job, String>`, [`invoke`](Invoke::invoke)
 /// takes a `&Job` and returns a `String`. Enable the `invoke` feature on
 /// `spelter-aws` in the calling application.
 pub struct Invoke<F> {
