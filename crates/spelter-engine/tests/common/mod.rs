@@ -140,6 +140,17 @@ fn unknown() -> Partial {
 }
 
 impl Provider for Cloud {
+    /// A widget with a `code` prop names it as content, by digest.
+    fn describe(&self, request: &spelter_core::Inspection<'_>) -> spelter_core::Description {
+        let mut description = spelter_core::Description::default();
+        if let Some(code) = request.props.get("code").and_then(Value::as_str) {
+            description
+                .artifacts
+                .insert("code".into(), format!("sha256:{code}"));
+        }
+        description
+    }
+
     fn physical_key(&self, identity: Identity<'_>, props: &spelter_core::Sealed) -> Result<String> {
         Ok(format!(
             "{}{}",

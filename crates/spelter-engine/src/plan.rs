@@ -237,6 +237,10 @@ pub struct Change {
     /// removing it will then delete with it, as its provider describes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loses_on_removal: Option<String>,
+    /// Content the provider names by digest, such as a container image,
+    /// that this change replaces with other content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
 }
 
 impl Change {
@@ -281,6 +285,9 @@ impl Change {
         }
         if let Some(old) = &self.renamed_from {
             text.push_str(&format!("    renamed from {old}\n"));
+        }
+        for artifact in &self.artifacts {
+            text.push_str(&format!("    {artifact} changed\n"));
         }
         if let Some(protect) = self.protect {
             let verb = if protect { "enable" } else { "disable" };

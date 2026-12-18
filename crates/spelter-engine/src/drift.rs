@@ -332,6 +332,7 @@ impl Engine<'_> {
                 leftovers: 0,
                 removals: vec![],
                 loses_on_removal: None,
+                artifacts: Vec::new(),
             });
             decided.push(Decided {
                 instance: row.current().instance().to_owned(),

@@ -729,6 +729,22 @@ fn opting_out_of_keeping_an_object_says_what_its_removal_then_deletes() {
 }
 
 #[test]
+fn a_plan_says_in_words_that_content_a_provider_names_changed() {
+    let world = World::new();
+    let site = |code: &str, size: u64| {
+        document(json!([widget("Site", json!({"code": code, "size": size}))]))
+    };
+    world.deploy(&site("aaa", 1)).unwrap();
+    let text = world.plan(&site("bbb", 1)).unwrap().to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    let heading = lines.iter().position(|l| l.starts_with("~ Site")).unwrap();
+    assert_eq!(lines[heading + 1], "    code changed", "{text}");
+    // Another change leaves the content alone and says nothing about it.
+    let text = world.plan(&site("aaa", 2)).unwrap().to_string();
+    assert!(!text.contains("changed"), "{text}");
+}
+
+#[test]
 fn a_resource_whose_state_was_lost_is_found_again_not_duplicated() {
     let world = World::new();
     let app = document(json!([widget("Named", json!({ "name": "fixed-name" }))]));

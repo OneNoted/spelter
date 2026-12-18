@@ -304,7 +304,13 @@ replacement and teardown.
 An edit that changes the Links executable changes one image digest. Every
 workload that runs it then gets the new image, including a new migration
 Job. A changed Job template gets a new physical name. Write migrations so
-retries are safe.
+retries are safe. A plan says `containers[0].image changed` on each such
+workload, so the update reads as the new build it is.
+
+On a real cluster every edit, however small, therefore rolls every Rust
+Deployment, runs the `runs_first` Jobs again and changes every CronJob,
+each pod pulling the new image. Expect that cost on each deploy, and keep
+what runs first quick and safe to repeat.
 
 ## Objects, custom resources and charts
 

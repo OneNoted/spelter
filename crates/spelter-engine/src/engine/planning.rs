@@ -172,6 +172,7 @@ impl Engine<'_> {
             leftovers,
             removals: Vec::new(),
             loses_on_removal: None,
+            artifacts: Vec::new(),
         };
         let fresh = |action| {
             let initial = if action == Action::Run {
@@ -572,6 +573,7 @@ impl Engine<'_> {
                 leftovers: 0,
                 removals: Vec::new(),
                 loses_on_removal: None,
+                artifacts: Vec::new(),
             });
         }
         if !problems.is_empty() {
@@ -646,6 +648,27 @@ impl Engine<'_> {
                     target,
                     change.destination.as_deref(),
                 );
+                // Content the provider names, such as a container image,
+                // that this change replaces: a plan says so in words.
+                if let Some(previous) = previous {
+                    let before = crate::inspection::inspect(
+                        provider,
+                        previous.inputs(),
+                        target,
+                        change.destination.as_deref(),
+                    );
+                    change.artifacts = description
+                        .artifacts
+                        .iter()
+                        .filter(|(name, digest)| {
+                            before
+                                .artifacts
+                                .get(*name)
+                                .is_some_and(|old| old != *digest)
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                }
                 Some(crate::AccessReport::new(
                     &document.resources[index],
                     inputs,

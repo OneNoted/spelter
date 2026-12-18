@@ -908,6 +908,7 @@ mod tests {
             leftovers: 0,
             removals: vec![],
             loses_on_removal: None,
+            artifacts: Vec::new(),
             props: vec![],
             grants: vec![],
             access: None,
