@@ -1,11 +1,14 @@
-//! Decide whether a source edit changed only Worker handler bodies or
-//! `#[cfg(test)]` blocks, so local `dev` can skip rebuilding the native
-//! deployer binary while still compiling and verifying the Wasm module.
+//! Guess whether a source edit changed only Worker handler bodies or
+//! `#[cfg(test)]` blocks, so local `dev` can serve the rebuilt module
+//! before the native program has been rebuilt too.
 //!
-//! Sound by construction: replace every eligible handler or test body with
-//! `{}` and require the rest of the file (the skeleton) to be byte-for-byte
-//! identical. Any uncertainty returns `false` and falls back to a full native
-//! rebuild.
+//! This is a hint and not a proof. It reads source text: it replaces every
+//! eligible handler or test body with `{}` and asks that the rest of the
+//! file be identical. It cannot see what a macro in a body expands to, or
+//! every way a function is reached. So nothing depends on it being right:
+//! the program is always rebuilt and run afterwards, and what it says
+//! replaces what was served wherever the two differ. A wrong "yes" costs a
+//! second reload a moment later, and a wrong "no" costs a slower one.
 
 use std::collections::BTreeMap;
 use std::ops::Range;

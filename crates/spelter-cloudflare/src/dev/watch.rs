@@ -127,11 +127,14 @@ impl Session {
             .eq(configs.iter().map(|p| worker_name(Path::new(p))))
     }
 
-    fn reload(&mut self, configs: &[String]) -> Result<()> {
+    /// Hand Wrangler the configs that differ from what it has. True if
+    /// any did.
+    fn reload(&mut self, configs: &[String]) -> Result<bool> {
         let updates = configs
             .iter()
             .map(std::fs::read)
             .collect::<std::io::Result<Vec<_>>>()?;
+        let mut changed = false;
         for (file, mut bytes) in self.files.iter_mut().zip(updates).rev() {
             let previous = std::fs::read(file.path())?;
             if previous.trim_ascii_end() == bytes.trim_ascii_end() {
@@ -142,8 +145,9 @@ impl Session {
             bytes.resize(bytes.len().max(previous.len()), b' ');
             file.rewind()?;
             file.write_all(&bytes)?;
+            changed = true;
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -185,12 +189,25 @@ pub(super) async fn serve(
             *path = canon.join(name);
         }
     }
-    // Track the most recently prepared module directory and source snapshot so
-    // fixture-only edits skip Rust entirely and handler-only edits skip the
-    // native deployer rebuild while still verifying every binding contract.
+    // The module Wrangler is serving and the stack binary that prepared it.
+    // A fixture-only edit skips Rust and prepares with both again. Any other
+    // edit builds both sides. The module is usually ready first, and where
+    // the edit looks like one to handler code alone, it is served as soon
+    // as the program as last built accepts it.
     let mut last_module = module_dir_from_configs(&configs);
-    let mut last_exe = env::current_exe().ok();
     let mut snapshot = super::edits::Snapshot::capture(workspace.package_roots());
+    // Cargo replaces the stack binary while this session may still run the
+    // one before it, so the session keeps its own name for each build.
+    let mut builds = 0u32;
+    let mut keep = |exe: &Path| -> PathBuf {
+        builds += 1;
+        let kept = reloads.path().join(format!("stack-{builds}"));
+        match std::fs::hard_link(exe, &kept).or_else(|_| std::fs::copy(exe, &kept).map(drop)) {
+            Ok(()) => kept,
+            Err(_) => exe.to_path_buf(),
+        }
+    };
+    let mut last_exe = env::current_exe().ok().map(|exe| keep(&exe));
     let prepare_exe = |exe: &Path, module: Option<&Path>| {
         let mut command = Command::from(tool(exe.as_os_str()));
         command
@@ -240,6 +257,8 @@ pub(super) async fn serve(
                 result = session.server.wait() => return super::status(result?),
                 Some(changed) = edits.changed_paths() => {
                     eprintln!("Rebuilding local Workers…");
+                    // Whether this edit's module is already being served.
+                    let mut served_early = false;
                     let fixtures_only = !changed.is_empty()
                         && changed.iter().all(|path| fixture_files.contains(path));
                     let next = if fixtures_only
@@ -248,30 +267,11 @@ pub(super) async fn serve(
                     {
                         let mut cmd = prepare_exe(exe, Some(module));
                         prepare(&mut cmd).await
-                    } else if snapshot.is_handler_only(&changed)
-                        && let Some(exe) = last_exe.clone()
-                    {
-                        // Only Worker handler bodies or #[cfg(test)] changed:
-                        // compile and package Wasm, then re-run the existing
-                        // native stack binary against the new module so binding
-                        // contracts are still verified and configs updated.
-                        match crate::build::build_local_module(&workspace, reloads.path()).await {
-                            Ok(module) => {
-                                let mut cmd = prepare_exe(&exe, Some(&module.path));
-                                let prepared = prepare(&mut cmd).await;
-                                if prepared.is_ok() {
-                                    last_module = Some(module.path);
-                                    snapshot.refresh(workspace.package_roots());
-                                }
-                                prepared
-                            }
-                            Err(error) => Err(error),
-                        }
                     } else {
-                        // Compile the native stack binary and the Wasm Worker
-                        // module in parallel, then run the new stack binary
-                        // against the prebuilt module to verify every binding
-                        // contract and write the updated local configs.
+                        // Compile the native stack binary and the Wasm
+                        // module side by side. Nothing here reads the
+                        // source to guess what an edit touched: the built
+                        // module is checked against a built program.
                         let build_tool = |name: &std::ffi::OsStr| {
                             let mut command = tool(name);
                             for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL"] {
@@ -281,18 +281,52 @@ pub(super) async fn serve(
                             }
                             command
                         };
-                        match tokio::try_join!(
-                            workspace.compile_stack(build_tool),
-                            crate::build::build_local_module(&workspace, reloads.path()),
-                        ) {
+                        // A reload is all or nothing: a request must never
+                        // meet new handlers with the settings of the program
+                        // before the edit. So the module, though usually
+                        // ready first, is served early only where the edit
+                        // looks like one to handler code alone, and only if
+                        // the program as last built accepts it: every
+                        // binding the new handlers ask for is then one that
+                        // program declares.
+                        let handlers_only = snapshot.is_handler_only(&changed);
+                        let mut early_served = false;
+                        let early = async {
+                            let module =
+                                crate::build::build_local_module(&workspace, reloads.path()).await?;
+                            if handlers_only && let Some(exe) = &last_exe {
+                                let mut cmd = prepare_exe(exe, Some(&module.path));
+                                cmd.stderr(Stdio::null());
+                                if let Ok(configs) = prepare(&mut cmd).await
+                                    && session.same_workers(&configs)
+                                {
+                                    session.reload(&configs)?;
+                                    last_module = Some(module.path.clone());
+                                    early_served = true;
+                                }
+                            }
+                            Ok::<_, Error>(module)
+                        };
+                        // The program as it is now has the last word. The
+                        // guess above reads source text and can be wrong;
+                        // what this says replaces what was served wherever
+                        // the two differ.
+                        let built = tokio::try_join!(workspace.compile_stack(build_tool), early);
+                        match built {
                             Ok((exe, module)) => {
+                                let exe = keep(&exe);
                                 let mut cmd = prepare_exe(&exe, Some(&module.path));
                                 let prepared = prepare(&mut cmd).await;
                                 if prepared.is_ok() {
-                                    last_exe = Some(exe);
+                                    if let Some(old) = last_exe.replace(exe)
+                                        && old.starts_with(reloads.path())
+                                    {
+                                        let _ = std::fs::remove_file(old);
+                                    }
                                     last_module = Some(module.path);
                                     snapshot.refresh(workspace.package_roots());
                                 }
+                                served_early = early_served;
                                 prepared
                             }
                             Err(error) => Err(error),
@@ -306,7 +340,11 @@ pub(super) async fn serve(
                         }
                     };
                     if session.same_workers(&next) {
-                        session.reload(&next)?;
+                        if session.reload(&next)? && served_early {
+                            eprintln!(
+                                "That edit changed the stack program too; reloaded again with what it now declares."
+                            );
+                        }
                     } else {
                         // Wrangler takes the ordered set of Workers at startup.
                         super::stop(&mut session.server).await?;
