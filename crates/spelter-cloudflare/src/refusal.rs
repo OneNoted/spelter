@@ -7,14 +7,43 @@
 //! form in memory can give the same words.
 
 use ::worker::js_sys;
-use ::worker::wasm_bindgen::{JsCast, JsValue};
+use ::worker::wasm_bindgen::JsValue;
 
-/// The `message` of a thrown JavaScript value.
+fn property(value: &JsValue, key: &str) -> Option<JsValue> {
+    js_sys::Reflect::get(value, &key.into())
+        .ok()
+        .filter(|v| !v.is_null_or_undefined())
+}
+
+fn detail(value: &JsValue) -> Option<String> {
+    value
+        .as_string()
+        .or_else(|| value.as_f64().map(|n| n.to_string()))
+        .or_else(|| value.as_bool().map(|b| b.to_string()))
+        .or_else(|| property(value, "message")?.as_string())
+}
+
+// https://developers.cloudflare.com/d1/observability/debug-d1/ describes
+// both message and cause. Read only diagnostic fields, never the stack.
 fn message(value: &JsValue) -> String {
-    if let Some(error) = value.dyn_ref::<js_sys::Error>() {
-        return String::from(error.message());
+    let mut text = detail(value).unwrap_or_default();
+    for key in ["cause", "code"] {
+        if let Some(extra) = property(value, key).and_then(|v| detail(&v))
+            && !text.contains(&extra)
+        {
+            if !text.is_empty() {
+                text.push_str(": ");
+            }
+            text.push_str(&extra);
+        }
     }
-    value.as_string().unwrap_or_else(|| format!("{value:?}"))
+    if text.is_empty() {
+        return "the binding failed without a message".into();
+    }
+    if let Some(stack) = text.find("\n    at ") {
+        text.truncate(stack);
+    }
+    text
 }
 
 /// A refusal from a KV binding.
@@ -31,11 +60,11 @@ pub(crate) fn worker(error: ::worker::Error) -> spelter::Error {
         ::worker::Error::KvError(error) => kv(error),
         ::worker::Error::D1(error) => {
             let thrown: &js_sys::Error = error.as_ref();
-            spelter::Error::msg(String::from(thrown.message()))
+            spelter::Error::msg(message(thrown.as_ref()))
         }
-        ::worker::Error::UnknownJsError { message, .. } => spelter::Error::msg(message),
-        ::worker::Error::JsError(message) => spelter::Error::msg(message),
-        ::worker::Error::Internal(value) => spelter::Error::msg(message(&value)),
+        ::worker::Error::UnknownJsError { .. }
+        | ::worker::Error::JsError(_)
+        | ::worker::Error::Internal(_) => spelter::Error::msg(message(&error.to_js_value())),
         other => spelter::Error::from(other),
     }
 }
