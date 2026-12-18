@@ -43,17 +43,30 @@ pub fn name(name: &str) -> String {
 pub fn secret<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     let names: Vec<String> = names.into_iter().map(name).collect();
     if names.is_empty() {
-        "<secret>".to_owned()
+        SECRET.to_owned()
     } else {
         format!("<secret {}>", names.join(", "))
     }
 }
 
-/// A reference to an attribute: `<Resource.path.to.it>`.
+/// A reference to an attribute: `<Resource.path.to.it>`. A resource named
+/// as a placeholder is, and referred to whole, is quoted.
 pub fn reference<'a>(resource: &'a str, path: impl IntoIterator<Item = &'a str>) -> String {
-    let parts: Vec<String> = std::iter::once(resource).chain(path).map(name).collect();
+    let mut parts: Vec<String> = std::iter::once(resource).chain(path).map(name).collect();
+    if let [whole] = parts.as_mut_slice()
+        && [SECRET, COMPUTED, VALUE].contains(&format!("<{whole}>").as_str())
+    {
+        *whole = serde_json::Value::from(whole.as_str()).to_string();
+    }
     format!("<{}>", parts.join("."))
 }
+
+/// A secret that has no name.
+pub const SECRET: &str = "<secret>";
+/// What a function of the program computes.
+pub const COMPUTED: &str = "<computed>";
+/// A list or a map where text was expected.
+pub const VALUE: &str = "<value>";
 
 #[cfg(test)]
 mod tests {
@@ -66,6 +79,7 @@ mod tests {
         Text(String),
         Secret(Vec<String>),
         Reference(Vec<String>),
+        Fixed(&'static str),
     }
 
     const TEXTS: [&str; 16] = [
@@ -101,6 +115,11 @@ mod tests {
         }
         all.push(Piece::Secret(Vec::new()));
         all.push(Piece::Reference(vec!["text".to_owned()]));
+        for whole in ["secret", "computed", "value", "Notes"] {
+            all.push(Piece::Reference(vec![whole.to_owned()]));
+        }
+        all.push(Piece::Fixed(COMPUTED));
+        all.push(Piece::Fixed(VALUE));
         all.push(Piece::Reference(
             ["Notes", "a", "b"].map(str::to_owned).to_vec(),
         ));
@@ -130,6 +149,7 @@ mod tests {
                 Piece::Reference(parts) => {
                     reference(&parts[0], parts[1..].iter().map(String::as_str))
                 }
+                Piece::Fixed(placeholder) => (*placeholder).to_owned(),
             })
             .collect()
     }
@@ -176,6 +196,9 @@ mod tests {
         assert_eq!(secret(["A, B"]), "<secret \"A, B\">");
         assert_eq!(secret(["X>foo"]), "<secret \"X>foo\">");
         assert_eq!(secret(std::iter::empty()), "<secret>");
+        assert_eq!(secret([""]), "<secret \"\">");
+        assert_eq!(reference("secret", []), "<\"secret\">");
+        assert_eq!(reference("secret", ["arn"]), "<secret.arn>");
         assert_eq!(reference("Notes", ["arn"]), "<Notes.arn>");
         assert_eq!(reference("Notes", ["a.b"]), "<Notes.\"a.b\">");
     }

@@ -22,8 +22,14 @@ const ROUNDS: u32 = 10_000;
 
 /// The fingerprint of a secret: `v1:<salt>:<hash>`. It can be compared and
 /// cannot be read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Seal(String);
+
+impl std::fmt::Debug for Seal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Seal(<sealed>)")
+    }
+}
 
 impl Seal {
     /// The fingerprint of `value` under `salt`.

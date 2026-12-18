@@ -958,6 +958,20 @@ mod tests {
             says(&replaced, &replaced),
             "Site now needs deletion before replacement."
         );
+        let adopted = spelter_engine::Change {
+            action: Action::Adopt,
+            adopting: true,
+            ..planned.clone()
+        };
+        let replacing = spelter_engine::Change {
+            action: Action::Replace,
+            adopting: true,
+            ..planned.clone()
+        };
+        assert_eq!(
+            says(&adopted, &replacing),
+            "Site needs a replacement, and the plan showed an adoption. A value it depends on was not known until now."
+        );
     }
 
     #[test]
