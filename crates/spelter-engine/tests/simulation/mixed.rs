@@ -184,7 +184,9 @@ fn adoption_refused(machine: &Machine, base: &Durable, error: Error, case: &str)
         error
             .message()
             .contains("kept by an earlier deploy or destroy")
-            && error.message().contains("--adopt"),
+            // The engine names no command line: it says a deploy that
+            // allows adoption takes the object back.
+            && error.message().contains("allowing adoption"),
         "{case}: {error}"
     );
     assert_eq!(machine.sim.world().effects, 0, "{case}: {error}");
