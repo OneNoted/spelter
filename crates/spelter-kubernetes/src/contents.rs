@@ -1822,8 +1822,13 @@ impl Kubernetes {
             }
             _ => return Ok(none()),
         };
-        let condemned = condemned(&after, &before, name);
-        if condemned.is_empty() {
+        let mut removed = condemned(&after, &before, name);
+        let mut from = replicas(&before);
+        if target.is_some() && kind == ("apps", "StatefulSet") {
+            removed.extend(condemned(&after, spec, name));
+            from = from.max(replicas(spec));
+        }
+        if removed.is_empty() {
             return Ok(none());
         }
         let read = self.namespace_read(namespace).await;
@@ -1834,7 +1839,7 @@ impl Kubernetes {
             .filter(|o| {
                 o.group.is_empty()
                     && o.kind == "PersistentVolumeClaim"
-                    && condemned.contains(&o.name)
+                    && removed.contains(&o.name)
                     && !o.deleting
             })
             .collect();
@@ -1852,8 +1857,7 @@ impl Kubernetes {
         let start = |s: &serde_json::Value| s["ordinals"]["start"].as_u64().unwrap_or(0);
         let mut cause = if let Some(scaler) = target {
             format!(
-                "autoscaler {scaler} scales StatefulSet {name} from {} to {} replicas",
-                replicas(&before),
+                "autoscaler {scaler} scales StatefulSet {name} from {from} to {} replicas",
                 replicas(&after)
             )
         } else {

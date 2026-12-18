@@ -1158,4 +1158,35 @@ pub(super) fn more(book: &mut Book) {
             },
         );
     }
+    {
+        let t = book.tag();
+        let a = format!("{t}-a");
+        let set = |count, scaled| {
+            obj(
+                "db",
+                Some(&a),
+                stateful_set(&t, "db", count, "Retain", scaled),
+                None,
+            )
+        };
+        let scaler = || {
+            obj(
+                "bound",
+                Some(&a),
+                hpa(&t, "bound", "StatefulSet", "db", 1),
+                None,
+            )
+        };
+        book.add(
+            "scale back up under an existing autoscaler after a scale-down kept a bound claim",
+            vec![
+                Step::Create(namespace(&t, &a)),
+                Step::Deploy(vec![set(2, "Retain")]),
+                Step::Deploy(vec![set(1, "Retain"), scaler()]),
+                until(&["-n", &a, "wait", "--for=delete", "pod/db-1", "--timeout=5s"]),
+            ],
+            Op::Deploy(vec![set(2, "Delete"), scaler()]),
+            "autoscaler bound scales StatefulSet db from 2 to 1 replicas",
+        );
+    }
 }
