@@ -278,12 +278,22 @@ in `prod`, the `CustomDomain` `Apex`, with the same props as before, so an
 existing site plans as unchanged for the same build. Its releases,
 `cargo spelter build --stage prod --out release`, the
 [protected publisher](../crates/spelter-cloudflare/proof) and its Lean
-policy are unchanged. A release holds the reviewed record of the handler's
-bindings: each struct's fields and types as the derive records them, and
-the binding and kind each field is given. The publisher reads the record
-the module itself carries, `spelter.bindings.v1`, compares it with the
-reviewed one struct by struct, and refuses a module that wants a binding
-the reviewed plan lacks.
+policy are unchanged.
+
+What the publisher compares does not make a release reviewed.
+`spelter-publish --check` compares the record of bindings the module
+carries, `spelter.bindings.v1` in `index_bg.wasm`, with the record, the
+contract and the bindings in `release.json`. Every one of them comes from
+the release directory, which the application's own build writes. The
+comparison catches an honest mismatch, such as a module built from other
+code than the record beside it. It does not catch a hostile build, which
+can change the module, the record, the contract and the bindings together.
+What protects production does not trust the release: a release may give
+the Worker plain-text variables only, never a store, a queue or another
+Worker, and at publication the Lean policy checks the live plan, under the
+stage's lock, and allows at most one write: an in-place update of the
+existing `Site` Worker's code, assets, variables, limits and compatibility
+date, with its domain unchanged and no `workers.dev` or preview address.
 
 ```rust
 vars! { pub ShowDates: bool = true; }
