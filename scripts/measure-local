@@ -343,8 +343,9 @@ def measure(args, root):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AWS_", "ALCHEMY_", "CLOUDFLARE_", "CF_", "SPELTER_",
                                 "CARGO_TARGET_", "CARGO_BUILD_BUILD_DIR", "KUBE"))}
-    if "SPELTER_KIND_IMAGE" in os.environ:
-        env["SPELTER_KIND_IMAGE"] = os.environ["SPELTER_KIND_IMAGE"]
+    for key in ("SPELTER_KIND_IMAGE", "SPELTER_DEV_CLUSTER"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     env.update(CARGO_NET_OFFLINE="true", ALCHEMY_TELEMETRY_DISABLED="1", NO_COLOR="1")
     env.pop("CARGO_PROFILE_DEV_DEBUG", None)
     env.pop("CARGO_INCREMENTAL", None)
