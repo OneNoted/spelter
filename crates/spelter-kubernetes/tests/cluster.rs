@@ -3045,7 +3045,7 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
     // controller a plan cannot see: the program says it may go.
     stop_after_the_handover(
         &ns,
-        &labelled_web(&ns, &state, |web| spelter::ResourceExt::destroy(web)),
+        &labelled_web(&ns, &state, spelter::ResourceExt::destroy),
     )
     .await;
     assert_eq!(ready_endpoints(&ns), old, "the old pods stopped serving");
@@ -3138,7 +3138,7 @@ async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Resu
     // controller a plan cannot see: the program says it may go.
     stop_after_the_handover(
         &ns,
-        &labelled_web(&ns, &state, |web| spelter::ResourceExt::destroy(web)),
+        &labelled_web(&ns, &state, spelter::ResourceExt::destroy),
     )
     .await;
     assert_eq!(ready_endpoints(&ns), old, "the old pods stopped serving");

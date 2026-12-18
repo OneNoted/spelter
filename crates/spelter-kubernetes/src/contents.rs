@@ -430,13 +430,17 @@ struct Listed {
     address: String,
     uid: String,
     owners: Vec<OwnerRef>,
-    /// Not named when it goes; what it takes still is.
+    /// Not named when it goes; what it takes still is. What is being
+    /// deleted already goes whatever a plan does, and is not named either.
     unnamed: bool,
     /// A claim's volume, by name.
     volume: Option<String>,
     /// A snapshot's content, by name.
     content: Option<String>,
     finalizers: Vec<String>,
+    /// It is being deleted already: its controller acts whatever a plan
+    /// does.
+    deleting: bool,
     /// Its kind, as discovery serves it.
     resource: usize,
 }
@@ -694,7 +698,8 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
                         name: owner.name.clone(),
                     })
                     .collect(),
-                unnamed: unnamed(group, kind, &meta).is_some(),
+                unnamed: unnamed(group, kind, &meta).is_some() || meta.deletion_timestamp.is_some(),
+                deleting: meta.deletion_timestamp.is_some(),
                 volume: data["spec"]["volumeName"].as_str().map(str::to_owned),
                 content: data["status"]["boundVolumeSnapshotContentName"]
                     .as_str()
@@ -857,7 +862,12 @@ impl Going {
         let mut volumes = Vec::new();
         let mut contents = Vec::new();
         for object in found {
-            for finalizer in foreign(&object.finalizers) {
+            let finalizers = if object.deleting {
+                &[][..]
+            } else {
+                &object.finalizers[..]
+            };
+            for finalizer in foreign(finalizers) {
                 let what = finalized(finalizer, &object.address);
                 self.unseen(&[what]);
             }
@@ -1279,7 +1289,11 @@ impl Kubernetes {
                 };
                 let api = Api::<PersistentVolumeClaim>::namespaced(client, namespace);
                 Ok(match api.get_metadata_opt(name).await.map_err(classify)? {
-                    Some(found) if found.metadata.uid.as_deref() == Some(uid) => {
+                    // A claim being deleted goes whatever the plan does.
+                    Some(found)
+                        if found.metadata.uid.as_deref() == Some(uid)
+                            && found.metadata.deletion_timestamp.is_none() =>
+                    {
                         vec![Inside::at(key(
                             "",
                             "PersistentVolumeClaim",
@@ -1308,7 +1322,9 @@ impl Kubernetes {
                                 .as_ref()
                                 .is_some_and(|claim| claim.claim_name == manifest.name())
                         });
-                    let Some(uid) = pod.metadata.uid.as_deref().filter(|_| uses) else {
+                    // A pod being deleted goes whatever the plan does.
+                    let going = pod.metadata.deletion_timestamp.is_some();
+                    let Some(uid) = pod.metadata.uid.as_deref().filter(|_| uses && !going) else {
                         continue;
                     };
                     // What keeps the pod: itself, or what makes it again.
@@ -1869,6 +1885,7 @@ mod tests {
             volume: None,
             content: None,
             finalizers: Vec::new(),
+            deleting: false,
             resource: 0,
         }
     }
