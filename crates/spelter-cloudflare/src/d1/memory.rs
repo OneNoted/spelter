@@ -45,7 +45,7 @@ pub(super) enum Js {
     Number(f64),
     String(String),
     Array(Vec<Js>),
-    Object(BTreeMap<String, Js>),
+    Object(Vec<(String, Js)>),
 }
 
 fn js(value: ValueRef<'_>) -> Js {
@@ -118,16 +118,20 @@ impl<'de> de::Deserializer<'de> for Js {
         self.integer(visitor)
     }
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.integer(visitor)
+        self.unsigned(visitor)
     }
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.integer(visitor)
+        self.unsigned(visitor)
     }
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.integer(visitor)
+        self.unsigned(visitor)
     }
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        self.integer(visitor)
+        self.unsigned(visitor)
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        Err(self.unexpected(&visitor))
     }
 
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -142,7 +146,7 @@ impl<'de> de::Deserializer<'de> for Js {
     }
 
     serde::forward_to_deserialize_any! {
-        bool i128 u128 char bytes byte_buf unit unit_struct newtype_struct seq tuple
+        i128 u128 char bytes byte_buf unit unit_struct newtype_struct seq tuple
         tuple_struct map struct enum identifier ignored_any
     }
 }
@@ -158,6 +162,16 @@ impl Js {
             },
             other => de::Deserializer::deserialize_any(other, visitor),
         }
+    }
+
+    fn unsigned<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        if let Js::Number(n) = self
+            && let Some(n) = whole(n)
+            && n >= 0
+        {
+            return visitor.visit_u64(n as u64);
+        }
+        Err(self.unexpected(&visitor))
     }
 
     fn unexpected<'de, V: Visitor<'de>>(&self, visitor: &V) -> Error {
@@ -201,8 +215,15 @@ fn refused(error: rusqlite::Error) -> spelter::Error {
     };
     let message = match error {
         rusqlite::Error::SqlInputError {
-            error, msg, offset, ..
-        } => format!("{msg} at offset {offset}: {}", code(error.code)),
+            error,
+            msg,
+            offset,
+            sql,
+        } => {
+            let leading = sql.len() - sql.trim_start().len();
+            let offset = (offset as usize).saturating_sub(leading);
+            format!("{msg} at offset {offset}: {}", code(error.code))
+        }
         rusqlite::Error::SqliteFailure(error, Some(message)) => {
             match extended(error.extended_code.into()) {
                 Some(extended) => format!("{message}: {} (extended: {extended})", code(error.code)),
@@ -296,11 +317,20 @@ pub(super) fn query<T: DeserializeOwned>(
     params: &[Value],
 ) -> spelter::Result<Vec<T>> {
     let mut sets = each(connection, sql, params, |statement, params| {
-        let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
+        let mut columns = BTreeMap::new();
+        for (index, name) in statement.column_names().enumerate() {
+            columns.entry(name.to_owned()).or_insert((index, index)).1 = index;
+        }
+        let mut columns: Vec<_> = columns.into_iter().collect();
+        // https://tc39.es/ecma262/#sec-ordinaryownpropertykeys
+        columns.sort_by_key(|(name, (first, _))| {
+            let numeric = name.parse::<u32>().ok().filter(|n| n.to_string() == *name);
+            (numeric.unwrap_or(u32::MAX), *first)
+        });
         let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            let mut object = BTreeMap::new();
-            for (index, name) in names.iter().enumerate() {
-                object.insert(name.clone(), js(row.get_ref(index)?));
+            let mut object = Vec::with_capacity(columns.len());
+            for (name, (_, index)) in &columns {
+                object.push((name.clone(), js(row.get_ref(*index)?)));
             }
             Ok(Js::Object(object))
         })?;

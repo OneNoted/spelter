@@ -106,6 +106,11 @@ impl From<&Param> for d1::Value {
 pub enum Read {
     /// As JSON, whatever the columns.
     Json,
+    Columns,
+    Boolean,
+    Optional,
+    Blob,
+    Unsigned,
     /// The column `v` as an `i64`.
     Integer,
     /// The column `v` as an `f64`.
@@ -319,6 +324,32 @@ pub fn the_calls() -> Vec<Call> {
             vec![Param::Integer(9_007_199_254_740_993)],
             Read::Json,
         ),
+        query("SELECT ?1 AS v", vec![Param::Bool(false)], Read::Integer),
+        query("SELECT ?1 AS v", vec![Param::Bool(true)], Read::Integer),
+        query("SELECT FALSE AS v", vec![], Read::Boolean),
+        query("SELECT TRUE AS v", vec![], Read::Boolean),
+        query("SELECT NULL AS v", vec![], Read::Optional),
+        query("SELECT -42 AS v", vec![], Read::Optional),
+        query("SELECT -42 AS v", vec![], Read::Unsigned),
+        query("SELECT ?1 AS v", vec![Param::Integer(-42)], Read::Integer),
+        query("SELECT ?1 AS v", vec![Param::Real(-2.75)], Read::Real),
+        query("SELECT ?1 AS v", vec![Param::Text(s("42"))], Read::Integer),
+        query("SELECT '2.5' AS v", vec![], Read::Real),
+        query("SELECT ?1 AS v", vec![Param::Blob(vec![255,0,1])], Read::Blob),
+        query("SELECT ?1 AS v", vec![Param::Blob(vec![])], Read::Blob),
+        query("SELECT x'00ff' AS v", vec![], Read::Blob),
+        query("SELECT 9007199254740991 AS v", vec![], Read::Integer),
+        query("SELECT 9007199254740992 AS v", vec![], Read::Integer),
+        query("SELECT -9007199254740993 AS v", vec![], Read::Integer),
+        query("SELECT -9007199254740993 AS v", vec![], Read::Real),
+        query("SELECT 1 AS v, 2 AS v", vec![], Read::Json),
+        query("SELECT 4 AS z, 2 AS a, 1 AS z, 9 AS m", vec![], Read::Columns),
+        query("SELECT 1 AS z, 2 AS '5', 3 AS '2', 4 AS a", vec![], Read::Columns),
+        query("SELECT 1 AS v WHERE 0", vec![], Read::Json),
+        D1First(s("SELECT 2 AS v UNION ALL SELECT 1"), vec![], Read::Integer),
+        query("INSERT INTO t(id) VALUES (10),(11) RETURNING id", vec![], Read::Json),
+        query("UPDATE t SET n = -7 WHERE id = 10 RETURNING n AS v", vec![], Read::Integer),
+        query("DELETE FROM t WHERE id >= 10 RETURNING id", vec![], Read::Json),
         query("SELECT 9007199254740993 AS v", vec![], Read::Json),
         query("SELECT 9007199254740993 AS v", vec![], Read::Integer),
         query("SELECT 1.0 AS v", vec![], Read::Integer),
@@ -371,6 +402,19 @@ pub fn the_calls() -> Vec<Call> {
         sql("SELEC 1", vec![]),
         query("SELECT nope FROM t", vec![], Read::Json),
         sql("INSERT INTO t (id) VALUES (?1)", vec![]),
+        sql("CREATE TABLE u (n INTEGER UNIQUE NOT NULL CHECK(n > 0))", vec![]),
+        sql("INSERT INTO u VALUES (NULL)", vec![]),
+        sql("INSERT INTO u VALUES (0)", vec![]),
+        sql("INSERT INTO u VALUES (1),(1)", vec![]),
+        sql("INSERT INTO t(id) VALUES ('x')", vec![]),
+        sql("INSERT INTO u VALUES (0); INSERT INTO u VALUES (2); INSERT INTO u VALUES (3)", vec![]),
+        query("SELECT * FROM u", vec![], Read::Json),
+        sql("INSERT INTO u VALUES (4); INSERT INTO u VALUES (0); INSERT INTO u VALUES (5)", vec![]),
+        query("SELECT * FROM u", vec![], Read::Json),
+        sql("INSERT INTO u VALUES (6); INSERT INTO u VALUES (7); INSERT INTO u VALUES (0)", vec![]),
+        query("SELECT * FROM u", vec![], Read::Json),
+        sql("INSERT INTO u VALUES (8); SELEC 9; INSERT INTO u VALUES (10)", vec![]),
+        query("SELECT * FROM u", vec![], Read::Json),
         // A service binding: what the bound Worker answers.
         Fetch(s("GET"), s("/hello?x=1"), s("")),
         Fetch(s("POST"), s("/echo"), s("a body")),
@@ -426,15 +470,20 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
                     rows.query::<serde_json::Value>(sql, &params).await,
                     |rows| Answer::Json(rows.into()),
                 ),
-                Read::Integer => Answer::of(rows.query::<One<i64>>(sql, &params).await, |rows| {
-                    Answer::Json(rows.into_iter().map(|row| row.v).collect())
+                Read::Columns => Answer::of(rows.query::<Columns>(sql, &params).await, |rows| {
+                    Answer::Json(
+                        rows.into_iter()
+                            .map(|row| serde_json::Value::from(row.0))
+                            .collect(),
+                    )
                 }),
-                Read::Real => Answer::of(rows.query::<One<f64>>(sql, &params).await, |rows| {
-                    Answer::Json(rows.into_iter().map(|row| row.v).collect())
-                }),
-                Read::Text => Answer::of(rows.query::<One<String>>(sql, &params).await, |rows| {
-                    Answer::Json(rows.into_iter().map(|row| row.v).collect())
-                }),
+                Read::Integer => column::<i64>(rows, sql, &params).await,
+                Read::Unsigned => column::<u64>(rows, sql, &params).await,
+                Read::Optional => column::<Option<i64>>(rows, sql, &params).await,
+                Read::Boolean => column::<bool>(rows, sql, &params).await,
+                Read::Blob => column::<Vec<u8>>(rows, sql, &params).await,
+                Read::Real => column::<f64>(rows, sql, &params).await,
+                Read::Text => column::<String>(rows, sql, &params).await,
             }
         }
         D1First(sql, params, read) => {
@@ -480,6 +529,49 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
 #[derive(Deserialize)]
 struct One<T> {
     v: T,
+}
+
+async fn column<T: serde::de::DeserializeOwned + Serialize>(
+    rows: &d1::Sql<Rows>,
+    sql: &str,
+    params: &[d1::Value],
+) -> Answer {
+    Answer::of(rows.query::<One<T>>(sql, params).await, |rows| {
+        Answer::Json(
+            rows.into_iter()
+                .map(|row| serde_json::json!(row.v))
+                .collect(),
+        )
+    })
+}
+
+struct Columns(Vec<String>);
+
+impl<'de> Deserialize<'de> for Columns {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Names;
+        impl<'de> serde::de::Visitor<'de> for Names {
+            type Value = Columns;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("a row")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Columns, A::Error> {
+                let mut names = Vec::new();
+                while let Some((name, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                    names.push(name);
+                }
+                Ok(Columns(names))
+            }
+        }
+        deserializer.deserialize_map(Names)
+    }
 }
 
 /// Make every call, in order, and say what each answered.
