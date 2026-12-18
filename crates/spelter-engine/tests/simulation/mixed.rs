@@ -651,6 +651,29 @@ fn destroy_then_redeploy_checks_both_sources_of_adoption_and_all_removal_policie
             assert_eq!(world.trace.iter().filter(|&&e| e == "delete").count(), 1);
         }
     }
+
+    // A crash after reservation leaves the released object in place.
+    // Even Destroy must abandon the empty attempt, without deleting it.
+    machine.restore(&released, Some(1));
+    doc.resources[0].on_removal = OnRemoval::Destroy;
+    doc.resources[0].adopt = None;
+    engine.options.adopt = true;
+    assert!(block_on(machine.deploy_document(&engine, &doc, &ApproveAll)).is_err());
+    let crash = machine.snapshot();
+    assert!(machine.sim.world().dead);
+    assert!(crash.rows["Data"].current().attrs().is_none());
+    assert_eq!(crash.cloud, released.cloud);
+    machine.restore(&crash, None);
+    engine.options.adopt = false;
+    let err = block_on(machine.deploy_document(&engine, &doc, &ApproveAll))
+        .err()
+        .unwrap();
+    adoption_refused(&machine, &crash, err, "retry after reserving a release");
+    block_on(engine.destroy("sim", "sim", &ApproveAll)).unwrap();
+    let world = machine.sim.world();
+    assert!(world.touched.is_empty());
+    assert!(!world.trace.contains(&"delete"));
+    assert!(world.durable == released);
 }
 
 // Two identical clouds, both missing the consumer's row. Only a
