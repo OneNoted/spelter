@@ -474,6 +474,16 @@ def upgrade(previous, cli_binary):
     )
     print(result.stdout, flush=True)
     require("1 passed" in result.stdout, "The upgrade test did not run")
+    # Jobs: the queue's mapping, killed after each call that changes a
+    # function or the mapping.
+    result = subprocess.run(
+        ["cargo", "test", "--locked", "-p", "jobs", "--test", "upgrade", "--", "--ignored",
+         "--nocapture"],
+        env=dict(os.environ, SPELTER_PRE_ALIAS=str(tree)), check=True, stdout=subprocess.PIPE,
+        text=True,
+    )
+    print(result.stdout, flush=True)
+    require("1 passed" in result.stdout, "The Jobs upgrade test did not run")
 
     # Jobs: a queue's mapping and an invoke grant move to the alias too.
     stage = "upgrade_" + secrets.token_hex(4)
@@ -488,8 +498,8 @@ def upgrade(previous, cli_binary):
         plan = cli_binary("jobs", env, "plan", "--json")
         actions = {c["id"]: c["action"] for c in plan["changes"]}
         print(f"Upgrading jobs plans {actions}", flush=True)
-        require(actions.get("ConsumeSubscription") == "replace",
-                "The queue's mapping must be replaced by one on the alias")
+        require(actions.get("ConsumeSubscription") == "update",
+                "The queue's mapping must be moved to the alias in place")
         cli_binary("jobs", env, "deploy", "--yes")
         rows = cli_binary("jobs", env, "state", "export")["rows"]
         resources = {name: row["current"]["attrs"] for name, row in rows.items()}

@@ -43,6 +43,16 @@
 //! 3. `$LATEST` gets the new code, then (on the next pass, once Lambda has
 //!    taken it) the new configuration. Nobody calls `$LATEST`. A deploy
 //!    killed here leaves it half changed, and the next one finishes it.
+//!
+//!    A function deployed before aliases is the exception: its callers
+//!    reached `$LATEST`. Before anything here changes it, `$LATEST` is
+//!    published as it is, the alias is created on that version, and the
+//!    function's queue mappings are pointed at the alias, so they start
+//!    the earlier code with its earlier configuration until step 7. Only a
+//!    caller that names `$LATEST` itself, through the URL from before
+//!    aliases or an unqualified ARN, can still meet the new code with the
+//!    old configuration between the two calls, until step 8 removes that
+//!    URL and the same deploy moves those callers to the alias.
 //! 4. The function's log group is created if it does not exist, so that no
 //!    version callers can reach lacks one; see `ensure_log_group`.
 //! 5. `$LATEST` is published. The revision ID makes it publish exactly what
@@ -65,9 +75,11 @@
 //! 7. The alias moves to the new version, guarded by the alias's revision
 //!    ID, and its description says that the version it left drains until
 //!    now plus the wait. New invocations run the new version from here on.
-//!    For a function deployed before aliases, the alias is created, and
-//!    `$LATEST`, which its callers reached, is what drains, for the longer
-//!    of its old and new timeouts.
+//!    For a function deployed before aliases, the alias already points at
+//!    `$LATEST` as it was, published in step 3, and that version drains.
+//!    One whose `$LATEST` already was what the deploy wants gets its alias
+//!    here, and `$LATEST`, which its callers reached, drains, for the
+//!    longer of its old and new timeouts.
 //! 8. The URL is made, on the alias, if it is not there yet.
 //!
 //!    **Removal**: the URL of the alias if the function no longer has one,
@@ -257,6 +269,54 @@ pub(super) async fn publish(
         .set_timeout(published.timeout())
         .set_environment(published.environment().cloned())
         .build())
+}
+
+/// Point every queue mapping that starts `name` at `$LATEST` at the alias
+/// instead, `alias_arn`. Before aliases a function's mappings named it
+/// unqualified; Lambda takes a version or alias ARN as a mapping's
+/// function, and changes it in place
+/// (<https://docs.aws.amazon.com/lambda/latest/api/API_UpdateEventSourceMapping.html>).
+/// The mapping's own resource then finds it by its UUID and agrees.
+pub(super) async fn mappings_to_alias(
+    lambda: &aws_sdk_lambda::Client,
+    name: &str,
+    alias_arn: &str,
+) -> Result<()> {
+    let unqualified = format!(":function:{name}");
+    let mut pages = lambda
+        .list_event_source_mappings()
+        .function_name(name)
+        .into_paginator()
+        .send();
+    while let Some(page) = pages.next().await {
+        let page = page.map_err(|error| {
+            describe(&error).context(format!("listing the queue mappings of {name}"))
+        })?;
+        for mapping in page.event_source_mappings() {
+            let (Some(arn), Some(uuid)) = (mapping.function_arn(), mapping.uuid()) else {
+                continue;
+            };
+            if !arn.ends_with(&unqualified) {
+                continue;
+            }
+            lambda
+                .update_event_source_mapping()
+                .uuid(uuid)
+                .function_name(alias_arn)
+                .send()
+                .await
+                .map_err(|error| match code(&error) {
+                    // A mapping that is still changing state cannot be
+                    // updated yet.
+                    Some("ResourceInUseException") => Error::not_ready(format!(
+                        "the queue mapping {uuid} of {name} is changing state"
+                    )),
+                    _ => describe(&error)
+                        .context(format!("pointing the queue mapping {uuid} at {alias_arn}")),
+                })?;
+        }
+    }
+    Ok(())
 }
 
 /// Point the alias at `version`, creating it if `before` is `None`, and

@@ -1184,6 +1184,41 @@ where
         let code_sha256 = artifact.sha256_base64();
         let same_code = latest.code_sha256() == Some(code_sha256.as_str())
             && latest.architectures() == [architecture.clone()];
+        let same_configuration = latest.memory_size() == Some(memory)
+            && latest.timeout() == Some(timeout)
+            && latest.role() == Some(role_arn.as_str())
+            && latest.environment().and_then(|e| e.variables()) == Some(&env);
+
+        // 3a. Before aliases, callers reached `$LATEST`, which the two calls
+        // below change one after the other. Pin what they reach first:
+        // publish `$LATEST` as it is, point the new alias at it, and point
+        // every queue mapping that starts the function at the alias.
+        let before_aliases = request
+            .prior
+            .is_some_and(|prior| !prior.attrs.arn.ends_with(&format!(":{}", release::ALIAS)));
+        if before_aliases {
+            let alias_arn = format!(
+                "{}:{}",
+                latest.function_arn().unwrap_or_default(),
+                release::ALIAS
+            );
+            if !(same_code && same_configuration) && release::alias(&lambda, &name).await?.is_none()
+            {
+                let pinned = release::publish(
+                    &lambda,
+                    &name,
+                    &latest,
+                    latest.code_sha256().unwrap_or_default(),
+                )
+                .await?;
+                let version = pinned.version().unwrap_or_default();
+                release::point(&lambda, &name, None, version, None).await?;
+            }
+            if release::alias(&lambda, &name).await?.is_some() {
+                release::mappings_to_alias(&lambda, &name, &alias_arn).await?;
+            }
+        }
+
         if !same_code {
             lambda
                 .update_function_code()
@@ -1197,10 +1232,6 @@ where
                 "Lambda is taking the new code of function {name}"
             )));
         }
-        let same_configuration = latest.memory_size() == Some(memory)
-            && latest.timeout() == Some(timeout)
-            && latest.role() == Some(role_arn.as_str())
-            && latest.environment().and_then(|e| e.variables()) == Some(&env);
         if !same_configuration {
             lambda
                 .update_function_configuration()

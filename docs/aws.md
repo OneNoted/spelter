@@ -430,7 +430,7 @@ next to the code.
 2. The role's policy grows to what both versions need. Callers gain
    permissions and lose none, and statements no deploy wrote go.
 3. `$LATEST` gets the new code and then the new configuration. Nobody
-   calls `$LATEST`.
+   calls `$LATEST`, except during the upgrade described below.
 4. The function's log group is made, if it is missing, so that the new
    version has somewhere to write.
 5. `$LATEST` is published as a version. Versions callers cannot be on are
@@ -466,17 +466,30 @@ A rollback is an ordinary deploy of the earlier program; it publishes that
 code and configuration again as a new version.
 
 **Upgrading.** The first deploy after upgrading moves an existing function
-behind its alias. A function URL belongs to a qualifier, so the URL moves
-to the alias and changes, and the old URL stops working at step 8. The
-plan says so under the function. When a URL is removed, the plan says it
-is removed. A queue's mapping is replaced by one on the alias.
-`$LATEST`, which callers reached until then, drains like a version. During
-that one deploy, callers that still use the old URL or the old mapping
-reach `$LATEST` while it changes, as before. Lambda changes its code and
-its configuration in two calls, so if the same deploy also changes what
-the handler is given, such as a new variable, a caller can meet the new
-code with the old wiring between them, and that invocation fails to start.
-Upgrade with the bindings unchanged, then change them in the next deploy.
+behind its alias. Before it changes anything of the function, it publishes
+`$LATEST` as it is and points the new alias at that version, and points
+the function's queue mappings at the alias in place: from then on the
+mapping, and every caller that names the alias, start the earlier code
+with its earlier configuration until the alias moves to the new version.
+A function URL belongs to a qualifier, so the URL moves to the alias and
+changes, and the old URL stops working at step 8. The plan says so under
+the function. When a URL is removed, the plan says it is removed.
+
+One window is left, and only for callers that name `$LATEST` itself: a
+request to the URL from before aliases, and a function deployed by the
+earlier program that invokes this one by its unqualified ARN, until the
+same deploy moves that caller to the alias. Lambda changes `$LATEST`'s
+code and its configuration in two calls, and between them it runs the new
+code with the old configuration. If the deploy also changes what the
+handler is given, such as a new variable, an invocation in that window
+fails to start. It lasts from the code upload until Lambda has taken the
+new configuration, normally seconds; a deploy killed between the two calls
+leaves it open until the next deploy of the stage, which makes the second
+call first. Step 8 then removes the old URL, which ends it for good. The
+[upgrade test](../examples/notes/tests/upgrade.rs) kills the deploy after
+every call and finds the window after exactly that one;
+[its Jobs counterpart](../examples/jobs/tests/upgrade.rs) finds that the
+queue's mapping never starts a half-changed function.
 
 ## Lambda logs
 

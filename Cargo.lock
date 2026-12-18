@@ -2210,10 +2210,14 @@ name = "jobs"
 version = "0.1.0"
 dependencies = [
  "aws-config",
+ "aws-sdk-cloudwatchlogs",
  "aws-sdk-iam",
  "aws-sdk-lambda",
  "aws-sdk-s3",
  "aws-sdk-sqs",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
+ "base64 0.22.1",
  "serde",
  "spelter",
  "spelter-aws",

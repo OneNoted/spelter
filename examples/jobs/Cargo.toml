@@ -17,8 +17,12 @@ spelter-aws = { workspace = true, features = ["invoke", "sqs"] }
 [dev-dependencies]
 spelter-aws = { workspace = true, features = ["invoke", "sqs", "testing"] }
 aws-config = "1.14.0"
+aws-sdk-cloudwatchlogs = "1.169.0"
 aws-sdk-iam = "1.144.0"
 aws-sdk-lambda = "1.165.0"
 aws-sdk-s3 = "1.165.0"
 aws-sdk-sqs = "1.125.0"
+aws-smithy-http-client = { version = "1.6.0", default-features = false, features = ["default-client", "rustls-aws-lc"] }
+aws-smithy-runtime-api = { version = "1.22.3", features = ["client"] }
+base64 = "0.22.1"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "time"] }

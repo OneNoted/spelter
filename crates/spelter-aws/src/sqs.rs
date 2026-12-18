@@ -359,7 +359,8 @@ fn on() -> bool {
 pub struct Subscription {
     #[prop(required, immutable)]
     pub queue_arn: String,
-    #[prop(required, immutable)]
+    /// The function, by its alias ARN. Lambda changes it in place.
+    #[prop(required)]
     pub function_arn: String,
     /// The most messages one invocation is handed, from 1 through 10,000.
     /// Lambda's default is 10.

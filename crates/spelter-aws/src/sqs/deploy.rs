@@ -287,10 +287,42 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
     }
 }
 
+/// The mapping: by the UUID recorded for it, once there is one, so that a
+/// mapping whose function moved, as a function deployed before aliases
+/// moves its mappings to its alias, is still found; or else by its queue
+/// and function.
 async fn mapping(
     client: &aws_sdk_lambda::Client,
     props: &SubscriptionProps,
+    known: Option<&SubscriptionAttrs>,
 ) -> Result<Option<aws_sdk_lambda::types::EventSourceMappingConfiguration>> {
+    if let Some(known) = known {
+        return match client
+            .get_event_source_mapping()
+            .uuid(&known.uuid)
+            .send()
+            .await
+        {
+            Ok(found) => {
+                let found = aws_sdk_lambda::types::EventSourceMappingConfiguration::builder()
+                    .set_uuid(found.uuid)
+                    .set_event_source_arn(found.event_source_arn)
+                    .set_function_arn(found.function_arn)
+                    .set_state(found.state)
+                    .set_batch_size(found.batch_size)
+                    .set_maximum_batching_window_in_seconds(
+                        found.maximum_batching_window_in_seconds,
+                    )
+                    .set_scaling_config(found.scaling_config)
+                    .set_function_response_types(found.function_response_types)
+                    .set_event_source_mapping_arn(found.event_source_mapping_arn)
+                    .build();
+                Ok((found.event_source_arn() == Some(&props.queue_arn)).then_some(found))
+            }
+            Err(error) if is_missing(&error) => Ok(None),
+            Err(error) => Err(describe(&error)),
+        };
+    }
     let mut pages = client
         .list_event_source_mappings()
         .function_name(&props.function_arn)
@@ -452,7 +484,7 @@ impl Provider<Subscription> for Aws {
         request: Observe<'_, Subscription>,
     ) -> Result<Option<Found<SubscriptionAttrs>>> {
         let client = aws_sdk_lambda::Client::new(self.config().await);
-        let Some(m) = mapping(&client, request.props).await? else {
+        let Some(m) = mapping(&client, request.props, request.attrs).await? else {
             return Ok(None);
         };
         if polls(m.state()).is_none() {
@@ -478,7 +510,7 @@ impl Provider<Subscription> for Aws {
         let scaling = ScalingConfig::builder()
             .set_maximum_concurrency(props.max_concurrency.map(|limit| limit as i32))
             .build();
-        let uuid = if let Some(existing) = mapping(&client, props).await? {
+        let uuid = if let Some(existing) = mapping(&client, props, request.attrs).await? {
             let uuid = existing
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?
@@ -504,6 +536,9 @@ impl Provider<Subscription> for Aws {
             client
                 .update_event_source_mapping()
                 .uuid(&uuid)
+                // A mapping made before aliases named the function
+                // unqualified; it names the alias from here.
+                .function_name(&props.function_arn)
                 // Always say it: a mapping that an earlier local deploy
                 // turned off is turned on again by a live one.
                 .enabled(!self.local_delivery)
@@ -559,7 +594,7 @@ impl Provider<Subscription> for Aws {
 
     async fn delete(&self, request: Delete<'_, Subscription>) -> Result<()> {
         let client = aws_sdk_lambda::Client::new(self.config().await);
-        if let Some(existing) = mapping(&client, request.props).await? {
+        if let Some(existing) = mapping(&client, request.props, request.attrs).await? {
             let uuid = existing
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?;
