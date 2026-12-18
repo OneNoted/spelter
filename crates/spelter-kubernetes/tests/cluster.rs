@@ -1263,11 +1263,19 @@ async fn changes_that_would_delete_data_fail_the_plan_and_leave_the_object() -> 
     for (id, field) in [("data", "spec"), ("db", "spec"), ("frozen", "spec.size")] {
         let changed = app(Some(id));
         let error = changed.plan(&options).await.unwrap_err().to_string();
-        assert!(
-            error.contains(&format!("cannot change {field} in place"))
-                && error.contains("delete it yourself"),
-            "{error}"
-        );
+        if id == "db" {
+            assert!(
+                error.contains("cannot change volumeClaimTemplates in place")
+                    && error.contains("move the data before removing this one"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                error.contains(&format!("cannot change {field} in place"))
+                    && error.contains("delete it yourself"),
+                "{error}"
+            );
+        }
         assert!(changed.deploy(&options).await.is_err());
         assert_eq!(uids(), before, "{id} was touched");
     }

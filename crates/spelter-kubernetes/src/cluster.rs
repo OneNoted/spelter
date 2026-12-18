@@ -152,11 +152,12 @@ impl Kubernetes {
                     context: Some(context.clone()),
                     ..Default::default()
                 };
-                let config = Config::from_custom_kubeconfig(config, &options)
+                let mut config = Config::from_custom_kubeconfig(config, &options)
                     .await
                     .with_context(|| format!("opening Kubernetes context {context}"))?;
                 let destination = Self::endpoint(&config)?;
                 let requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                config.default_retry = false;
                 let client = kube::client::ClientBuilder::try_from(config)?
                     .with_layer(&Counted(requests.clone()))
                     .build();

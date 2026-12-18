@@ -388,7 +388,7 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     assert_eq!(
         error,
         format!(
-            "Namespace: this plan deletes core/Namespace/-/{ns}, which takes apps/StatefulSet/{ns}/db with it, and the plan keeps that object as db: it would call kept what it deletes. Deploy Namespace with .retain() first, or deploy db with .destroy() first, so that it goes too"
+            "Namespace: this plan deletes core/Namespace/-/{ns}, which takes apps/StatefulSet/{ns}/db with it, and the plan keeps that object as db. Deploy Namespace with .retain() first, or deploy db with .destroy() first, so that it goes too"
         )
     );
     // Removing the StatefulSet alone forgets it: no claim goes.
