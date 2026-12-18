@@ -256,7 +256,6 @@ pub enum Stop {
         /// The protected resource.
         by: String,
     },
-    /// It would wait for ever for an object that would still be there.
     Waits(spelter_core::Inside),
     /// It would delete an object that another stack holds.
     Held(spelter_core::Inside),
@@ -365,7 +364,9 @@ impl Line {
                     format!("only what is named goes with it, and {}", spared(what))
                 }
                 Gone::Acts(act) => {
-                    format!("its controller acts when it goes: {act}; what that does is not shown")
+                    format!(
+                        "deletion triggers {act}. What its controller then does is outside this plan"
+                    )
                 }
             },
             Line::OnRemoval(what) => match what {
@@ -379,7 +380,7 @@ impl Line {
                     spared(what)
                 ),
                 Gone::Acts(act) => format!(
-                    "removing it then, its controller acts as it goes: {act}; what that does is not shown"
+                    "removing it then triggers {act}. What its controller then does is outside this plan"
                 ),
             },
             Line::Stops(stop) => match stop {
@@ -404,7 +405,7 @@ impl Line {
                     format!("removing it then is refused: {by}: {}", protected("delete"))
                 }
                 Stop::Waits(object) => format!(
-                    "removing it then is refused: it would wait for ever for {}, which would still be there",
+                    "it cannot be deleted while {} is still there",
                     placed(object)
                 ),
                 Stop::Held(object) => format!(
@@ -740,15 +741,6 @@ impl Change {
                 line.push_str(&format!(" at {place}"));
             }
             text.push_str(&format!("    {line}\n"));
-        }
-        if !self.after.is_empty() {
-            text.push_str(&format!(
-                "    {}\n",
-                paint.dim(&format!(
-                    "deleted after {}, which let go of what it takes",
-                    self.after.join(", ")
-                ))
-            ));
         }
         // Each thing is said once, though several generations that go hold
         // the same: one sentence for what goes, under the removals. Many

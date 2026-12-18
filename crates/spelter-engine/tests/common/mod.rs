@@ -328,7 +328,11 @@ impl Provider for Cloud {
     }
 
     /// Whether each widget is still in the cloud.
-    fn exists<'a>(&'a self, addresses: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>>> {
+    fn exists<'a>(
+        &'a self,
+        _destination: Option<&'a str>,
+        addresses: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<bool>>> {
         Box::pin(async move {
             let cloud = self.state();
             Ok(addresses
@@ -437,15 +441,24 @@ impl Provider for Cloud {
                     Some(Tree::String(name)) => {
                         let cloud = self.state();
                         spelter_core::Contents {
+                            recheck: props.get("recheck") == Some(&Tree::Bool(true)),
                             objects: cloud
                                 .takes
                                 .get(name.as_str())
                                 .into_iter()
                                 .flatten()
                                 .filter_map(|taken| {
+                                    if !request.adopting && cloud.replaced.contains(name) {
+                                        return None;
+                                    }
                                     let widget = cloud.widgets.get(taken)?;
                                     Some(spelter_core::Inside {
                                         loses: widget.holds.clone(),
+                                        with: widget.with.clone(),
+                                        held: cloud.held.get(taken).cloned(),
+                                        acts: cloud.acts.get(taken).cloned().unwrap_or_default(),
+                                        destination: (props.get("far") == Some(&Tree::Bool(true)))
+                                            .then(|| "far".to_owned()),
                                         ..spelter_core::Inside::at(format!(
                                             "{}{taken}",
                                             cloud.namespace

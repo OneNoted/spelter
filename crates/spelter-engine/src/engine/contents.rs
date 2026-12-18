@@ -181,7 +181,7 @@ struct Decision {
     refusals: BTreeMap<usize, Vec<Refusal>>,
     /// The deletions that must be made before each, by index: each lets
     /// go of an object that this one takes, rather than take it too.
-    after: BTreeMap<usize, BTreeSet<usize>>,
+    after: BTreeMap<usize, BTreeSet<(usize, String)>>,
 }
 
 /// Of the deletions `among`, the one that takes something most directly:
@@ -363,7 +363,11 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
             }
             for &taker in object.by.iter().filter(|&&i| deleting[i].itself) {
                 if taker != release {
-                    decision.after.entry(taker).or_default().insert(release);
+                    decision
+                        .after
+                        .entry(taker)
+                        .or_default()
+                        .insert((release, at.1.clone()));
                 }
             }
         }
@@ -597,17 +601,57 @@ impl Engine<'_> {
         }
         for (index, refusals) in decision.refusals {
             let d = &deleting[index];
-            problems.extend(self.refused(&changes[d.change].id, d, refusals));
+            let change = &changes[d.change];
+            let mut errors = self.refused(&change.id, d, refusals);
+            if !d.itself {
+                let reasons: Vec<_> = change
+                    .lines
+                    .iter()
+                    .filter_map(|line| match line {
+                        Line::Note(reason) => Some(reason.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if !reasons.is_empty() {
+                    let mut cause = reasons.join(". ");
+                    let companions: Vec<_> = change
+                        .lines
+                        .iter()
+                        .filter_map(|line| match line {
+                            Line::Goes {
+                                generation,
+                                what: Gone::Object(object),
+                            } if generation == &d.generation => Some(address(object)),
+                            _ => None,
+                        })
+                        .collect();
+                    if !companions.is_empty() {
+                        cause.push_str(&format!(
+                            ". This also deletes {}",
+                            super::planning::list(&companions)
+                        ));
+                    }
+                    errors = errors
+                        .into_iter()
+                        .map(|error| error.context(cause.clone()))
+                        .collect();
+                }
+            }
+            problems.extend(errors);
         }
         for (index, first) in decision.after {
             let id = changes[deleting[index].change].id.clone();
-            let before: Vec<String> = first
-                .into_iter()
-                .map(|other| changes[deleting[other].change].id.clone())
-                .filter(|other| *other != id)
-                .collect();
+            for (other, address) in first {
+                let owner = changes[deleting[other].change].id.clone();
+                if owner != id {
+                    let change = &mut changes[deleting[index].change];
+                    change.after.push(owner.clone());
+                    change.lines.push(Line::Note(format!(
+                        "{address} can be deleted only after {owner} no longer owns it"
+                    )));
+                }
+            }
             let change = &mut changes[deleting[index].change];
-            change.after.extend(before);
             change.after.sort();
             change.after.dedup();
         }
@@ -825,9 +869,10 @@ impl Engine<'_> {
             let objects: Vec<String> = waits.iter().map(address).collect();
             errors.push(
                 Error::conflict(format!(
-                    "this plan deletes {}, which goes only once {} is gone, and this plan does not delete {}: the deletion would wait for ever. Delete what it waits for in the same plan, or keep {id}",
+                    "{} cannot be deleted while {} {} still there. Delete {} in the same plan, or keep {id}",
                     d.own,
                     super::planning::list(&objects),
+                    if objects.len() == 1 { "is" } else { "are" },
                     if objects.len() == 1 { "it" } else { "them" },
                 ))
                 .context(id.to_owned()),
@@ -853,7 +898,7 @@ impl Engine<'_> {
         };
         if !d.itself && *at == d.place() {
             return Error::conflict(format!(
-                "this plan updates {}, and the update has the service delete that object itself, which the plan {how} as {}: it would call kept what it deletes. {advice}",
+                "updating {} would delete the object this plan {how} as {}. {advice}",
                 d.own, keeper.id
             ))
             .context(container.to_owned());
@@ -864,7 +909,7 @@ impl Engine<'_> {
             format!("updates {}", d.own)
         };
         Error::conflict(format!(
-            "this plan {verb}, which takes {address} with it, and the plan {how} that object as {}: it would call kept what it deletes. {advice}",
+            "this plan {verb}, which takes {address} with it, and the plan {how} that object as {}. {advice}",
             keeper.id
         ))
         .context(container.to_owned())
