@@ -114,6 +114,114 @@ impl Allow {
     }
 }
 
+/// The names Spelter gives every Worker itself: which declaration it is,
+/// its stage, and which handler each queue's batches go to.
+pub(crate) const PROVIDER_NAMES: [&str; 3] = ["SPELTER_FUNCTION", "SPELTER_STAGE", QUEUES_VAR];
+
+/// Check every name a Worker is given, in one place: its bindings, its
+/// variables and its secrets, each as `(name, what it is)`, with the names
+/// Spelter gives it in the same set. A name must be one Cloudflare takes,
+/// may not start with `SPELTER_`, which Spelter keeps for its own, and may
+/// be used twice only for the same thing. A secret shares its name with
+/// nothing else.
+///
+/// The program's run calls it with what it knows of each binding, before
+/// anything is written, and the deploy again with what was resolved.
+pub(crate) fn check_names(
+    given: impl IntoIterator<Item = (String, serde_json::Value)>,
+) -> spelter::Result<()> {
+    let mut seen: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    let secret = |what: &serde_json::Value| what["type"] == crate::values::SECRET_TEXT;
+    let kind = |what: &serde_json::Value| {
+        if secret(what) {
+            "secret".to_owned()
+        } else if what["type"] == "plain_text" {
+            "variable".to_owned()
+        } else {
+            format!("{} binding", what["type"].as_str().unwrap_or("other"))
+        }
+    };
+    for (name, what) in given {
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err(spelter::Error::invalid(format!(
+                "invalid Worker binding name {name:?}"
+            )));
+        }
+        if name.starts_with("SPELTER_") {
+            let own = if PROVIDER_NAMES.contains(&name.as_str()) {
+                ", and the Worker's own variable has that name"
+            } else {
+                ""
+            };
+            return Err(spelter::Error::invalid(format!(
+                "the {} {name} has a name that starts with SPELTER_, which Spelter keeps for the Worker's own variables{own}; rename its declaration",
+                kind(&what)
+            )));
+        }
+        if let Some(previous) = seen.get(&name)
+            && *previous != what
+        {
+            let message = if secret(previous) || secret(&what) {
+                let other = if secret(previous) {
+                    kind(&what)
+                } else {
+                    kind(previous)
+                };
+                format!(
+                    "the secret {name} and a {other} have the same name; rename one of the declarations"
+                )
+            } else {
+                format!(
+                    "two capabilities need the binding {name} for different things; rename one of the declarations"
+                )
+            };
+            return Err(spelter::Error::invalid(message));
+        }
+        seen.insert(name, what);
+    }
+    Ok(())
+}
+
+/// [`check_names`] for what a Worker's provider was handed: its bindings,
+/// and its secrets by name.
+#[cfg(not(spelter_function))]
+pub(crate) fn check_given(allow: &[Allow], secrets: &Secrets) -> spelter::Result<()> {
+    let bindings = allow.iter().filter_map(|entry| match entry {
+        Allow::Binding(allowed) => Some((
+            allowed.name.clone(),
+            serde_json::to_value(&allowed.binding).unwrap_or_default(),
+        )),
+        Allow::Delivery(_) => None,
+    });
+    let secrets = secrets.keys().map(|name| {
+        (
+            name.clone(),
+            serde_json::json!({"type": crate::values::SECRET_TEXT}),
+        )
+    });
+    check_names(bindings.chain(secrets))
+}
+
+/// [`check_names`] for what a program declares for a Worker, as far as it
+/// knows each binding while it runs: a secret by its source, and a value a
+/// deploy supplies as `null`.
+pub(crate) fn check_known(
+    allow: &std::collections::BTreeMap<String, Vec<serde_json::Value>>,
+) -> spelter::Result<()> {
+    check_names(allow.values().flatten().filter_map(|statement| {
+        let name = statement.get("name")?.as_str()?.to_owned();
+        let mut what = statement.clone();
+        what.as_object_mut()?.remove("name");
+        if what["type"] == crate::values::SECRET_TEXT {
+            // The same secret declared twice is one binding; two sources
+            // under one name are not.
+            what = serde_json::json!({"type": crate::values::SECRET_TEXT, "source": what["text"]});
+        }
+        Some((name, what))
+    }))
+}
+
 /// The secrets a Worker is given, by binding name. Each is uploaded with
 /// the Worker as a `secret_text` binding and kept nowhere else.
 #[cfg(not(spelter_function))]
@@ -191,15 +299,7 @@ pub(crate) fn split(
         *items = kept;
     }
     let (allow, _) = spelter::allowed::<crate::worker::Worker>(&public)?;
-    for entry in &allow {
-        if let Allow::Binding(Allowed { name, .. }) = entry
-            && secrets.contains_key(name)
-        {
-            return Err(spelter::Error::invalid(format!(
-                "two capabilities need the binding {name} for different things; rename one of the declarations"
-            )));
-        }
-    }
+    check_given(&allow, &secrets)?;
     Ok((allow, secrets))
 }
 

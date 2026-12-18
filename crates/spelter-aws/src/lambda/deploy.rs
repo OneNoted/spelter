@@ -111,8 +111,10 @@ fn split_allowed(allowed: Vec<Allow>) -> Result<(Vec<Statement>, BTreeMap<String
     Ok((statements, variables))
 }
 
-/// The environment a function starts with: what `.env` sets and its
-/// declared variables, which may not share a name.
+/// The environment a function starts with: what `Function::env` sets and
+/// its declared variables, which may not share a name. The program's run
+/// refuses a clash it can see before anything is written; this refuses
+/// one whose values only the deploy knows.
 fn environment(
     set: &BTreeMap<String, String>,
     variables: BTreeMap<String, String>,
@@ -121,7 +123,7 @@ fn environment(
     for (variable, value) in variables {
         if env.contains_key(&variable) {
             return Err(Error::invalid(format!(
-                "the environment variable {variable} is set by `.env` and is a declared variable; keep one"
+                "the environment variable {variable} is set by Function::env and is a declared variable; keep one"
             )));
         }
         env.insert(variable, value);
@@ -1520,6 +1522,9 @@ mod tests {
         assert!(error.to_string().contains("different values"), "{error}");
         let set = std::collections::BTreeMap::from([("MAX_NOTE_BYTES".to_owned(), "1".to_owned())]);
         let error = environment(&set, variables).unwrap_err();
-        assert!(error.to_string().contains("set by `.env`"), "{error}");
+        assert!(
+            error.to_string().contains("set by Function::env"),
+            "{error}"
+        );
     }
 }

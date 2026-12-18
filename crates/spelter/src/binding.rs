@@ -320,6 +320,38 @@ impl Given {
         Ok(())
     }
 
+    /// Each field's permission statements as far as the program knows them
+    /// before anything is deployed. A value a deploy supplies is `null`, and
+    /// a named secret is `{"$secret": NAME}`, its source and never its value.
+    ///
+    /// A host checks here, while the program runs and so before anything
+    /// is written, what it would otherwise refuse only while applying, such
+    /// as two variables under one name.
+    pub fn known_allow(&self) -> BTreeMap<String, Vec<serde_json::Value>> {
+        use crate::value::Later;
+        self.by_field
+            .iter()
+            .map(|(field, grant)| {
+                let statements = grant
+                    .allow
+                    .iter()
+                    .map(|statement| {
+                        statement
+                            .map_leaves(&mut |leaf| match leaf {
+                                Later::Named(reader) => spelter_core::Tree::<()>::from(
+                                    serde_json::json!({"$secret": reader.name}),
+                                ),
+                                _ => spelter_core::Tree::Null,
+                            })
+                            .as_plain()
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                (field.clone(), statements)
+            })
+            .collect()
+    }
+
     /// The wiring of every capability, by field, where the program knows
     /// it without a deploy. A host whose wiring follows from types alone,
     /// such as a Worker whose bindings are named after what they reach,

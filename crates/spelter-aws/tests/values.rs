@@ -163,3 +163,147 @@ async fn a_variable_named_like_lambdas_own_is_refused() {
         "{error}"
     );
 }
+
+vars! {
+    /// Named like the search path the runtime reads.
+    pub Path: String = "/opt/bin";
+    /// Named like what the dynamic loader reads.
+    pub LdPreload: String = "/tmp/x.so";
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct PathDeps {
+    path: Var<Path>,
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct PreloadDeps {
+    preload: Var<LdPreload>,
+}
+
+async fn path(_: &PathDeps, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+async fn preload(_: &PreloadDeps, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+/// A variable named like one the runtime reads, which would change how the
+/// process runs, is refused as Lambda's own names are.
+#[tokio::test]
+async fn a_variable_named_like_one_the_runtime_reads_is_refused() {
+    let error = document(|cx| {
+        cx.add(lambda::Function::new("Path").handler(path));
+        Ok(())
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("the variable Path is the environment variable PATH, and the Lambda runtime reads PATH itself"),
+        "{error}"
+    );
+    let error = document(|cx| {
+        cx.add(lambda::Function::new("Preload").handler(preload));
+        Ok(())
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("LD_PRELOAD"), "{error}");
+}
+
+mod first {
+    spelter::vars! { pub Limit: u32 = 1; }
+}
+
+mod second {
+    spelter::vars! { pub Limit: u32 = 2; }
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct TwoLimits {
+    first: Var<first::Limit>,
+    second: Var<second::Limit>,
+}
+
+async fn limits(_: &TwoLimits, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+/// A clash of names is refused while the program runs, so a deploy writes
+/// nothing: not the bucket declared before the function, and no state.
+async fn refused_before_anything_is_written(function: fn(&Scope) -> Result<()>) -> String {
+    // Nothing listens here: a deploy that reached AWS would fail with a
+    // connection error instead.
+    let config = aws_config::SdkConfig::builder()
+        .endpoint_url("http://127.0.0.1:9")
+        .region(aws_config::Region::new("us-east-1"))
+        .behavior_version(aws_config::BehaviorVersion::latest())
+        .build();
+    let state = spelter::MemoryState::new();
+    let app = Stack::new("values")
+        .provide(spelter_aws::Aws::from_config(config))
+        .state(state.clone())
+        .program(move |cx| async move {
+            cx.add(spelter_aws::s3::Bucket::new("First"));
+            function(&cx)?;
+            Ok(Outputs::default())
+        });
+    let options = Options::stage("test");
+    let error = app.deploy(&options).await.err().unwrap().to_string();
+    assert!(
+        app.resources(&options).await.unwrap().is_empty(),
+        "the refused deploy recorded resources"
+    );
+    error
+}
+
+#[tokio::test]
+async fn two_variables_under_one_name_are_refused_before_anything_is_written() {
+    let error = refused_before_anything_is_written(|cx| {
+        cx.add(lambda::Function::new("Limits").handler(limits));
+        Ok(())
+    })
+    .await;
+    assert!(
+        error.contains("two fields set the environment variable LIMIT to different values"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_variable_function_env_also_sets_is_refused_before_anything_is_written() {
+    let error = refused_before_anything_is_written(|cx| {
+        cx.add(
+            lambda::Function::new("Api")
+                .handler(serve)
+                .env([("MAX_NOTE_BYTES", "1")]),
+        );
+        Ok(())
+    })
+    .await;
+    assert!(
+        error.contains(
+            "the environment variable MAX_NOTE_BYTES is set by Function::env and is a declared variable"
+        ),
+        "{error}"
+    );
+    let error = refused_before_anything_is_written(|cx| {
+        cx.add(
+            lambda::Function::new("Api")
+                .handler(serve)
+                .env([("AWS_REGION", "elsewhere")]),
+        );
+        Ok(())
+    })
+    .await;
+    assert!(
+        error.contains("Function::env sets AWS_REGION, and names that start with AWS_"),
+        "{error}"
+    );
+}

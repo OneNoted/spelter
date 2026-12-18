@@ -279,6 +279,9 @@ where
     options: E::Options,
     /// Days the function's log group keeps events.
     log_retention: Option<Input<u32>>,
+    /// The names [`Function::env`] sets, to check against the declared
+    /// variables while the program runs.
+    env_names: Vec<String>,
     event: PhantomData<fn(E) -> R>,
 }
 
@@ -297,6 +300,7 @@ impl Function {
             serve: None,
             options: (),
             log_retention: None,
+            env_names: Vec::new(),
             event: PhantomData,
         }
         .with_code()
@@ -328,6 +332,7 @@ impl Function {
             serve: Some(Arc::new(move |given: B| E::serve(given, respond.clone()))),
             options: E::Options::default(),
             log_retention: self.log_retention,
+            env_names: self.env_names,
             event: PhantomData,
         }
     }
@@ -442,14 +447,13 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
         mut self,
         variables: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        self.declaration.set(
-            "env",
-            Input::<BTreeMap<String, String>>::map(
-                variables
-                    .into_iter()
-                    .map(|(name, value)| (name, value.into_input())),
-            ),
-        );
+        let variables: Vec<(String, Input<String>)> = variables
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into_input()))
+            .collect();
+        self.env_names = variables.iter().map(|(name, _)| name.clone()).collect();
+        self.declaration
+            .set("env", Input::<BTreeMap<String, String>>::map(variables));
         self
     }
 
@@ -529,18 +533,25 @@ where
     }
 
     /// The handler's bindings, and beside them what the trigger needs.
+    ///
+    /// Every name the function's environment gets is checked here, while
+    /// the program runs, so that a clash is refused before anything is
+    /// written.
     fn given(&self, cx: &Scope) -> Result<Given> {
         let handler = Given::of::<Function, B>(cx)?;
         let trigger = E::grant(cx)?;
-        if trigger.is_empty() {
-            return Ok(handler);
-        }
-        let handler = if handler.is_single() {
-            handler.nest(HANDLER_FIELD)?
-        } else {
+        let given = if trigger.is_empty() {
             handler
+        } else {
+            let handler = if handler.is_single() {
+                handler.nest(HANDLER_FIELD)?
+            } else {
+                handler
+            };
+            handler.join(trigger.nest(EVENT_FIELD)?)?
         };
-        handler.join(trigger.nest(EVENT_FIELD)?)
+        check_environment(&given.known_allow(), &self.env_names)?;
+        Ok(given)
     }
 
     /// What starts the function, if it needs a resource for that, and the
@@ -587,9 +598,84 @@ pub(crate) fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<Str
 }
 
 /// Names a Lambda function's environment keeps for itself: AWS's own,
-/// Lambda's, and Spelter's. See
+/// Lambda's, and Spelter's. Lambda refuses its reserved names, such as
+/// `AWS_REGION`, `_HANDLER` and `LAMBDA_TASK_ROOT`, in a function's
+/// configuration; see "Reserved environment variables" in
 /// <https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime>.
 const RESERVED: [&str; 4] = ["AWS_", "LAMBDA_", "_", "SPELTER_"];
+
+/// Names the runtime reads that change how the process runs: Lambda's
+/// "Unreserved environment variables" on the same page, which a function
+/// may set on purpose but a declared variable must not take by accident,
+/// and every `LD_` variable, which the dynamic loader reads (`ld.so(8)`),
+/// such as `LD_PRELOAD`.
+const RUNTIME: [&str; 8] = [
+    "LANG",
+    "PATH",
+    "LD_LIBRARY_PATH",
+    "NODE_PATH",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "GEM_PATH",
+    "TZ",
+];
+
+/// Why a declared variable cannot have this environment variable's name,
+/// if it cannot.
+fn not_for_a_variable(name: &str) -> Option<String> {
+    if let Some(prefix) = RESERVED.iter().find(|prefix| name.starts_with(*prefix)) {
+        return Some(format!(
+            "names that start with {prefix} are Lambda's or Spelter's"
+        ));
+    }
+    if RUNTIME.contains(&name) || name.starts_with("LD_") {
+        return Some(format!(
+            "the Lambda runtime reads {name} itself, and it would change how the process runs"
+        ));
+    }
+    None
+}
+
+/// Refuse what would give a function's environment one name twice: two
+/// declared variables with different values, a variable that
+/// [`Function::env`] also sets, or a name in `Function::env` that Lambda
+/// or Spelter keeps. `allow` is what the program knows of each field's
+/// statements while it runs; a value a deploy supplies is not known yet,
+/// and the deploy checks it again.
+fn check_environment(
+    allow: &BTreeMap<String, Vec<serde_json::Value>>,
+    env: &[String],
+) -> Result<()> {
+    for name in env {
+        if let Some(prefix) = RESERVED.iter().find(|prefix| name.starts_with(*prefix)) {
+            return Err(Error::invalid(format!(
+                "Function::env sets {name}, and names that start with {prefix} are Lambda's or Spelter's; rename it"
+            )));
+        }
+    }
+    let mut variables: BTreeMap<&str, &serde_json::Value> = BTreeMap::new();
+    for statement in allow.values().flatten() {
+        let Some(name) = statement.get("variable").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let value = &statement["value"];
+        if env.iter().any(|set| set == name) {
+            return Err(Error::invalid(format!(
+                "the environment variable {name} is set by Function::env and is a declared variable; keep one"
+            )));
+        }
+        if let Some(known) = variables.insert(name, value)
+            && known != value
+            && !known.is_null()
+            && !value.is_null()
+        {
+            return Err(Error::invalid(format!(
+                "two fields set the environment variable {name} to different values; rename one of the declarations"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// A variable is an environment variable named after its declaration,
 /// which the plan shows with its text.
@@ -599,9 +685,9 @@ impl<V: Variable> Bindings<Function> for Var<V> {
 
     fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
         let name = Var::<V>::name();
-        if let Some(prefix) = RESERVED.iter().find(|prefix| name.starts_with(*prefix)) {
+        if let Some(why) = not_for_a_variable(&name) {
             return Err(Error::invalid(format!(
-                "the variable {} is the environment variable {name}, and names that start with {prefix} are Lambda's or Spelter's; rename the variable",
+                "the variable {} is the environment variable {name}, and {why}; rename the variable",
                 V::NAME
             )));
         }

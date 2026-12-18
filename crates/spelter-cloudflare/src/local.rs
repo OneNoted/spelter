@@ -40,6 +40,13 @@ pub(crate) fn worker_config(root: &Path, name: impl AsRef<Path>) -> PathBuf {
     root.join("workers").join(name).join("wrangler.json")
 }
 
+/// Where a Worker's `.dev.vars` is written before it is renamed into
+/// place. A crash between the two leaves it, holding the secrets, so every
+/// write and every delete removes it.
+fn dev_vars_temp(config: &Path) -> PathBuf {
+    dev_vars(config).with_extension("tmp")
+}
+
 /// Where local Wrangler reads a Worker's secrets: `.dev.vars` beside its
 /// configuration, as Wrangler 4 looks for it (`getVarsForDev`) and
 /// <https://developers.cloudflare.com/workers/configuration/secrets/#local-development-with-secrets>
@@ -59,6 +66,13 @@ fn dev_vars_body(secrets: &Secrets) -> Result<String> {
     let mut body = String::new();
     for (name, secret) in secrets {
         let value = secret.expose();
+        // The parser turns every `\r\n` and `\r` in the file into `\n`
+        // before it reads a line, quoted or not, so no quoting keeps one.
+        if value.contains('\r') {
+            return Err(Error::invalid(format!(
+                "the secret {name} holds a carriage return, which local Wrangler reads from a .dev.vars file as a line break; local development cannot give the Worker this value exactly"
+            )));
+        }
         let quote = ['\'', '`', '"']
             .into_iter()
             .find(|quote| {
@@ -77,9 +91,9 @@ fn dev_vars_body(secrets: &Secrets) -> Result<String> {
 
 /// What a Worker's `.dev.vars` should hold: what is on disk when it holds
 /// these secrets already, so that its digest stays the same, or else the
-/// secrets under a new random line. That line makes the digest of the
-/// file, which state keeps, useless for guessing a secret without the
-/// file itself.
+/// header, a new random line, and the secrets. The random line, the
+/// second, makes the digest of the file, which state keeps, useless for
+/// guessing a secret without the file itself.
 fn dev_vars_file(path: &Path, secrets: &Secrets) -> Result<Option<Vec<u8>>> {
     if secrets.is_empty() {
         return Ok(None);
@@ -240,22 +254,15 @@ impl StandIns {
 }
 
 /// The bindings, by name, with every name used once. Two fields that
-/// reach the same thing share a binding; two that reach different things
-/// under one name are refused.
+/// reach the same thing share a binding. Every name was checked with
+/// [`check_names`](crate::binding::check_names) when the provider split
+/// what it was handed.
 pub(crate) fn bindings(allow: Vec<Allow>) -> Result<(BTreeMap<String, Binding>, Vec<Delivery>)> {
     let mut bindings = BTreeMap::new();
     let mut deliveries = Vec::new();
     for entry in allow {
         match entry {
             Allow::Binding(Allowed { name, binding }) => {
-                if name.is_empty()
-                    || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    || name.starts_with("SPELTER_")
-                {
-                    return Err(Error::invalid(format!(
-                        "invalid Worker binding name {name:?}"
-                    )));
-                }
                 if let Some(previous) = bindings.insert(name.clone(), binding.clone())
                     && previous != binding
                 {
@@ -425,6 +432,9 @@ impl LocalWorker {
         if let Some((path, source)) = &self.entry {
             write_atomic(path, source.as_bytes())?;
         }
+        // A file left by a write that crashed holds secrets, and maybe
+        // ones the Worker is no longer given.
+        remove(&dev_vars_temp(&self.config))?;
         match &self.secrets {
             Some(secrets) => write_private(&dev_vars(&self.config), secrets)?,
             None => remove(&dev_vars(&self.config))?,
@@ -495,6 +505,7 @@ impl LocalWorker {
     pub(crate) fn delete(name: &str) -> Result<()> {
         let config = worker_config(&std::path::absolute(root())?, name);
         remove(&config.with_file_name("entry.js"))?;
+        remove(&dev_vars_temp(&config))?;
         remove(&dev_vars(&config))?;
         remove(&config)
     }
@@ -837,6 +848,253 @@ mod tests {
         let file = std::fs::read_to_string(&secrets).unwrap();
         assert!(file.ends_with("\nTOKEN='second-canary-9b2c'\n"), "{file}");
         assert!(!everything_on_disk().contains("canary"));
+    }
+
+    /// A module whose evidence names these bindings, under `dir`.
+    fn module_for(
+        dir: &std::path::Path,
+        name: &str,
+        contract: &spelter::BindingContract,
+    ) -> Artifact {
+        let module = dir.join(name);
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(module.join("index.js"), "export default {}").unwrap();
+        std::fs::write(
+            module.join("index_bg.wasm"),
+            crate::build::evidence(contract),
+        )
+        .unwrap();
+        Artifact::from_path(&module).unwrap()
+    }
+
+    async fn plain(_: &(), _: crate::worker::Request) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(""))
+    }
+
+    /// Deploy `program` locally under `dir` with `module`.
+    async fn deploy_local(
+        dir: &std::path::Path,
+        module: &Artifact,
+        program: fn(spelter::Scope) -> spelter::Result<()>,
+    ) -> spelter::Result<spelter::Deployment> {
+        let store = LocalState::new(dir.join("state"));
+        let app = Stack::new("inbox").program(move |cx| async move {
+            program(cx)?;
+            Ok(())
+        });
+        super::ROOT
+            .scope(
+                dir.to_path_buf(),
+                crate::build::PREBUILT.scope(
+                    module.clone(),
+                    app.deploy_dev("dev", crate::Cloudflare::local(), &store),
+                ),
+            )
+            .await
+    }
+
+    /// `.dev.vars` goes when the Worker stops declaring a secret and when
+    /// the Worker is deleted, and so does a file a crashed write left.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_secrets_file_goes_with_the_secret_and_with_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = module_for(
+            dir.path(),
+            "with",
+            &<ApiDeps as spelter::Bindings<Worker>>::CONTRACT,
+        );
+        let without = module_for(
+            dir.path(),
+            "without",
+            &<() as spelter::Bindings<Worker>>::CONTRACT,
+        );
+        let secret = |cx: spelter::Scope| {
+            cx.add(Worker::new("Api").handler(fetch));
+            Ok(())
+        };
+        let first = deploy_local(dir.path(), &with, secret).await.unwrap();
+        let config = std::path::PathBuf::from(
+            first.resources_of::<Worker<()>>().unwrap()["Api"]
+                .config
+                .clone()
+                .unwrap(),
+        );
+        let secrets = super::dev_vars(&config);
+        assert!(secrets.is_file(), "no {}", secrets.display());
+        // A write that crashed before its rename left its file.
+        let left = super::dev_vars_temp(&config);
+        std::fs::write(&left, "TOKEN='left-canary'\n").unwrap();
+
+        deploy_local(dir.path(), &without, |cx| {
+            cx.add(Worker::new("Api").handler(plain));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(config.is_file());
+        assert!(
+            !secrets.exists(),
+            "the Worker no longer has a secret, but its file is there"
+        );
+        assert!(!left.exists(), "a crashed write's file is still there");
+
+        deploy_local(dir.path(), &with, secret).await.unwrap();
+        assert!(secrets.is_file());
+        std::fs::write(&left, "TOKEN='left-canary'\n").unwrap();
+        deploy_local(dir.path(), &with, |_| Ok(())).await.unwrap();
+        assert!(!config.exists());
+        assert!(
+            !secrets.exists(),
+            "the Worker is deleted, but its secrets are there"
+        );
+        assert!(
+            !left.exists(),
+            "the Worker is deleted, but a crashed write's file is there"
+        );
+    }
+
+    /// The second line of `.dev.vars` is random, so its digest in state
+    /// says nothing about the secret; the same secrets keep the file.
+    #[test]
+    fn the_secrets_file_has_a_random_second_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".dev.vars");
+        let secrets =
+            super::Secrets::from([("TOKEN".to_owned(), spelter::Secret::new("value".to_owned()))]);
+        let first =
+            String::from_utf8(super::dev_vars_file(&path, &secrets).unwrap().unwrap()).unwrap();
+        let second =
+            String::from_utf8(super::dev_vars_file(&path, &secrets).unwrap().unwrap()).unwrap();
+        let salt = |file: &str| file.lines().nth(1).unwrap().to_owned();
+        assert_ne!(salt(&first), salt(&second), "the second line is not random");
+        let random = salt(&first);
+        assert!(
+            random.len() == 34
+                && random.starts_with("# ")
+                && random[2..].bytes().all(|b| b.is_ascii_hexdigit()),
+            "{random}"
+        );
+        std::fs::write(&path, &first).unwrap();
+        let kept = super::dev_vars_file(&path, &secrets).unwrap().unwrap();
+        assert_eq!(kept, first.as_bytes(), "the same secrets rewrote the file");
+    }
+
+    /// Wrangler's parser turns `\r` and `\r\n` into `\n` wherever they are.
+    #[test]
+    fn a_secret_with_a_carriage_return_is_refused_for_local_development() {
+        for value in ["a\rb", "a\r\nb", "a\r"] {
+            let error = super::dev_vars_body(&super::Secrets::from([(
+                "TOKEN".to_owned(),
+                spelter::Secret::new(value.to_owned()),
+            )]))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("carriage return"), "{error}");
+            assert!(!error.contains(value), "{error}");
+        }
+    }
+
+    struct SpelterFunction;
+    impl spelter::SecretSource for SpelterFunction {
+        const NAME: &'static str = "SPELTER_LOCAL_CLASH";
+        fn read() -> spelter::Result<spelter::Secret<String>> {
+            Ok(spelter::Secret::new("clash-canary".to_owned()))
+        }
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct SpelterNamed {
+        token: spelter::SecretValue<SpelterFunction>,
+    }
+
+    async fn spelter_named(
+        _: &SpelterNamed,
+        _: crate::worker::Request,
+    ) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(""))
+    }
+
+    mod clash {
+        spelter::vars! { pub Token: u32 = 3; }
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct SecretAndVariable {
+        token: spelter::SecretValue<Token>,
+        limit: spelter::Var<clash::Token>,
+    }
+
+    async fn secret_and_variable(
+        _: &SecretAndVariable,
+        _: crate::worker::Request,
+    ) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(""))
+    }
+
+    /// A secret named like a Worker's own variable, or like one of its
+    /// variables, is refused while the program runs: nothing is written.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_name_clash_is_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = module_for(
+            dir.path(),
+            "named",
+            &<SpelterNamed as spelter::Bindings<Worker>>::CONTRACT,
+        );
+        // The namespace does not depend on the Worker, so a deploy that
+        // got as far as applying would write it.
+        let error = deploy_local(dir.path(), &module, |cx| {
+            cx.add(crate::kv::Namespace::new("Notes"));
+            cx.add(Worker::new("Api").handler(spelter_named));
+            Ok(())
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("the secret SPELTER_FUNCTION has a name that starts with SPELTER_")
+                && error.contains("the Worker's own variable has that name"),
+            "{error}"
+        );
+        assert!(
+            !dir.path().join("workers").exists(),
+            "a refused Worker was written"
+        );
+        assert!(
+            !dir.path().join("local").exists(),
+            "a refused program wrote a resource"
+        );
+
+        let module = module_for(
+            dir.path(),
+            "both",
+            &<SecretAndVariable as spelter::Bindings<Worker>>::CONTRACT,
+        );
+        // The namespace does not depend on the Worker, so a deploy that
+        // got as far as applying would write it.
+        let error = deploy_local(dir.path(), &module, |cx| {
+            cx.add(crate::kv::Namespace::new("Notes"));
+            cx.add(Worker::new("Api").handler(secret_and_variable));
+            Ok(())
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("the secret TOKEN and a variable have the same name"),
+            "{error}"
+        );
+        assert!(
+            !dir.path().join("workers").exists(),
+            "a refused Worker was written"
+        );
+        assert!(
+            !dir.path().join("local").exists(),
+            "a refused program wrote a resource"
+        );
+        assert!(!error.contains("canary"));
     }
 
     fn walk(path: &std::path::Path) -> Vec<std::path::PathBuf> {

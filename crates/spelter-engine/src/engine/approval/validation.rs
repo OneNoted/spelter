@@ -96,11 +96,7 @@ impl SavedPlan {
                 || op.stack != document.stack
                 || op.stage != document.stage
                 || op.inputs != fingerprint(&pin.inputs)?
-                || pin
-                    .inputs
-                    .given
-                    .values()
-                    .any(|g| g.allow.as_plain().is_none())
+                || super::private_permission(resource, &pin.inputs).is_some()
                 || op.target.is_empty()
                 || op.permissions
                     != fingerprint(&AccessReport::new(resource, &pin.inputs, &pin.description))?

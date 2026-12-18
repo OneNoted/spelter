@@ -234,7 +234,7 @@ mod every_binding {
             let docs = account.indexes.keys().next().unwrap().clone();
             (
                 front.clone(),
-                script.metadata.clone(),
+                script.uploaded(),
                 json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs}),
             )
         };
@@ -1196,5 +1196,302 @@ mod recreated {
         let account = account.lock().unwrap();
         assert!(!account.buckets.contains_key("files"));
         assert_eq!(account.buckets.len(), 1000);
+    }
+}
+
+/// A deployed Worker's declared secret: uploaded with it, uploaded again
+/// when only its value changed, gone when the program stops declaring it,
+/// and a Worker given one can be saved as a plan. No plan, saved plan or
+/// state holds the value.
+mod secrets {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ROTATED: Mutex<String> = Mutex::new(String::new());
+    static SAVED: Mutex<String> = Mutex::new(String::new());
+
+    pub struct Rotated;
+    impl spelter::SecretSource for Rotated {
+        const NAME: &'static str = "SPELTER_DEPLOY_ROTATED";
+        fn read() -> spelter::Result<spelter::Secret<String>> {
+            Ok(spelter::Secret::new(ROTATED.lock().unwrap().clone()))
+        }
+    }
+
+    pub struct Saved;
+    impl spelter::SecretSource for Saved {
+        const NAME: &'static str = "SPELTER_DEPLOY_SAVED";
+        fn read() -> spelter::Result<spelter::Secret<String>> {
+            Ok(spelter::Secret::new(SAVED.lock().unwrap().clone()))
+        }
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct WithRotated {
+        token: spelter::SecretValue<Rotated>,
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct WithSaved {
+        token: spelter::SecretValue<Saved>,
+    }
+
+    async fn rotated(_: &WithRotated, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn saved(_: &WithSaved, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn without(_: &(), _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    fn module_for(contract: &spelter::BindingContract) -> (tempfile::TempDir, Artifact) {
+        let dir = module();
+        fs::write(
+            dir.path().join("index_bg.wasm"),
+            crate::build::evidence(contract),
+        )
+        .unwrap();
+        let artifact = Artifact::from_path(dir.path()).unwrap();
+        (dir, artifact)
+    }
+
+    fn all_files(path: &std::path::Path) -> String {
+        let mut all = String::new();
+        for entry in fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                all.push_str(&all_files(&path));
+            } else {
+                all.push_str(&String::from_utf8_lossy(&fs::read(&path).unwrap()));
+            }
+        }
+        all
+    }
+
+    /// The text of the secret `name` the Worker's last upload carried.
+    fn uploaded(account: &simulator::Account, name: &str) -> Option<String> {
+        let (_, script) = account.scripts.iter().next().unwrap();
+        script.secrets.get(name).cloned()
+    }
+
+    #[tokio::test]
+    async fn a_new_value_is_uploaded_and_a_secret_no_longer_declared_goes() {
+        let (server, account) = simulator::account().await;
+        let statedir = tempfile::tempdir().unwrap();
+        let state = spelter::LocalState::new(statedir.path().join("state"));
+        let (_with, with) = module_for(&<WithRotated as spelter::Bindings<Worker>>::CONTRACT);
+        let (_without, plain) = module_for(&<() as spelter::Bindings<Worker>>::CONTRACT);
+        let options = Options::stage("prod");
+        let step = |secret: bool| {
+            let app = Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(move |cx| async move {
+                    if secret {
+                        cx.add(Worker::new("Api").handler(rotated));
+                    } else {
+                        cx.add(Worker::new("Api").handler(without));
+                    }
+                    Ok(())
+                });
+            let module = if secret { with.clone() } else { plain.clone() };
+            let options = options.clone();
+            async move {
+                crate::build::PREBUILT
+                    .scope(module, async {
+                        let plan = app.plan(&options).await.unwrap();
+                        app.deploy(&options).await.unwrap();
+                        plan
+                    })
+                    .await
+            }
+        };
+        let canary_free = |plan: &spelter::Plan| {
+            assert!(!plan.to_string().contains("canary"), "{plan}");
+            assert!(
+                !all_files(statedir.path()).contains("canary"),
+                "state holds it"
+            );
+            let account = account.lock().unwrap();
+            let (_, script) = account.scripts.iter().next().unwrap();
+            assert!(!script.metadata.to_string().contains("canary"));
+        };
+
+        *ROTATED.lock().unwrap() = "canary-one-7d1e".into();
+        let plan = step(true).await;
+        canary_free(&plan);
+        assert_eq!(
+            uploaded(&account.lock().unwrap(), "ROTATED").as_deref(),
+            Some("canary-one-7d1e")
+        );
+
+        let uploads = || {
+            account
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .filter(|w| {
+                    w.starts_with("PUT")
+                        && w.contains("/workers/scripts/")
+                        && !w.contains("/schedules")
+                })
+                .count()
+        };
+        let before = uploads();
+        let plan = step(true).await;
+        assert!(plan.is_noop(), "{plan}");
+        assert_eq!(uploads(), before, "an unchanged Worker was uploaded");
+
+        // Only the value changed: the digest names the secret, not its
+        // value, so the upload is what the plan's change asks for.
+        *ROTATED.lock().unwrap() = "canary-two-91aa".into();
+        let plan = step(true).await;
+        assert!(!plan.is_noop(), "{plan}");
+        canary_free(&plan);
+        assert_eq!(
+            uploaded(&account.lock().unwrap(), "ROTATED").as_deref(),
+            Some("canary-two-91aa"),
+            "the new value was not uploaded"
+        );
+
+        step(false).await;
+        let account = account.lock().unwrap();
+        let (_, script) = account.scripts.iter().next().unwrap();
+        assert!(script.secrets.is_empty(), "{:?}", script.secrets.keys());
+        assert!(
+            !script.metadata["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["name"] == "ROTATED")
+        );
+    }
+
+    /// A binding whose text is a secret the program holds, not one named
+    /// by its source: nothing reads it again at apply, so an approval
+    /// cannot stand for it.
+    struct Held;
+
+    impl spelter::Bindings<Worker> for Held {
+        const CONTRACT: spelter::BindingContract = spelter::BindingContract::Label("secret");
+        type Wiring = String;
+
+        fn grant(_: &spelter::Scope) -> spelter::Result<spelter::Grant<Worker, String>> {
+            Ok(spelter::Grant::new("Test.Held", "HELD".to_owned()).allow(
+                crate::binding::Allow::binding(
+                    "HELD",
+                    crate::values::SECRET_TEXT,
+                    [(
+                        "text",
+                        spelter::Input::from(spelter::Secret::new("held-canary".to_owned()))
+                            .erase(),
+                    )],
+                ),
+            ))
+        }
+
+        async fn connect(_: String, _: &crate::worker::Env) -> spelter::Result<Self> {
+            Ok(Held)
+        }
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct WithHeld {
+        held: Held,
+    }
+
+    async fn held(_: &WithHeld, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_held_secret_in_a_binding_cannot_be_saved_as_a_plan() {
+        let (server, _account) = simulator::account().await;
+        let (_with, with) = module_for(&<WithHeld as spelter::Bindings<Worker>>::CONTRACT);
+        let app = Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(|cx| async move {
+                cx.add(Worker::new("Api").handler(held));
+                Ok(())
+            });
+        let Err(error) = crate::build::PREBUILT
+            .scope(with, app.save_plan(&Options::stage("prod")))
+            .await
+        else {
+            panic!("saved a plan whose permission holds a secret nothing reads again")
+        };
+        // The program refuses it before the approval's own check, which
+        // the engine's `only_a_named_secret_is_approved_in_a_permission`
+        // covers.
+        assert!(error.to_string().contains("Api"), "{error}");
+        assert!(!error.to_string().contains("canary"));
+    }
+
+    #[tokio::test]
+    async fn a_worker_given_a_secret_is_saved_as_a_plan_that_names_it() {
+        let (server, account) = simulator::account().await;
+        let (_with, with) = module_for(&<WithSaved as spelter::Bindings<Worker>>::CONTRACT);
+        let app = Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .provide_secret::<Saved>()
+            .state(MemoryState::new())
+            .program(|cx| async move {
+                cx.add(Worker::new("Api").handler(saved));
+                Ok(())
+            });
+        let options = Options::stage("prod");
+        *SAVED.lock().unwrap() = "canary-saved-31c0".into();
+        let review = crate::build::PREBUILT
+            .scope(with.clone(), app.save_plan(&options))
+            .await
+            .unwrap()
+            .1;
+        let text = serde_json::to_string(&review).unwrap();
+        assert!(!text.contains("canary"), "the saved plan holds the value");
+        let access = &review.permissions().unwrap().resources["Api"].access;
+        assert!(
+            access
+                .secrets
+                .iter()
+                .any(|s| s.name == "SPELTER_DEPLOY_SAVED"
+                    && s.pointer == "/given/token/allow/0/text"),
+            "{:?}",
+            access.secrets
+        );
+
+        // The value changed after the review: the apply refuses it and
+        // uploads nothing.
+        *SAVED.lock().unwrap() = "canary-changed-77e2".into();
+        let refused = crate::build::PREBUILT
+            .scope(
+                with.clone(),
+                app.apply_saved(&review, review.digest(), false),
+            )
+            .await;
+        let Err(error) = refused else {
+            panic!("applied a reviewed plan with a different secret")
+        };
+        assert!(!error.to_string().contains("canary"), "{error}");
+        assert!(account.lock().unwrap().scripts.is_empty());
+
+        *SAVED.lock().unwrap() = "canary-saved-31c0".into();
+        let (_, receipt) = crate::build::PREBUILT
+            .scope(with, app.apply_saved(&review, review.digest(), false))
+            .await
+            .unwrap();
+        assert!(!serde_json::to_string(&receipt).unwrap().contains("canary"));
+        assert_eq!(
+            uploaded(&account.lock().unwrap(), "SAVED").as_deref(),
+            Some("canary-saved-31c0")
+        );
     }
 }

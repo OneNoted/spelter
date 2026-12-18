@@ -683,6 +683,9 @@ where
     /// for each queue it consumes, the queue and how it is delivered.
     fn given(&self, cx: &Scope) -> spelter::Result<Given> {
         let handler = Given::of::<Worker, B>(cx)?;
+        // Every name the Worker is given, checked before anything is
+        // written. The deploy checks again with what it resolved.
+        crate::binding::check_known(&handler.known_allow())?;
         let mut deliveries = Given::default();
         for (index, consumption) in self.consumes.iter().enumerate() {
             if let Some(other) = self.consumes[..index]

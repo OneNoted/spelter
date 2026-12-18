@@ -70,6 +70,59 @@ pub struct AuthorizedEffect {
     pub delete_first: bool,
 }
 
+/// The field whose permission statements hold a private value that an
+/// approval cannot record, if one does.
+///
+/// A secret named by its source, such as the text of a Worker's secret
+/// binding, is not such a value: the approval records where it flows and a
+/// salted fingerprint, as it does for a named secret in props or wiring,
+/// and the apply reads it again and refuses a changed value. Anything else
+/// that is hidden, a value the program holds or a private attribute of
+/// another resource, cannot be shown to whoever approves, so it is refused.
+fn private_permission(resource: &spelter_core::Resource, inputs: &Inputs<Seal>) -> Option<String> {
+    use spelter_core::{Hole, SecretRef, Tree};
+    // Every pointer into a permission statement and whether each source
+    // that flows there is a named secret.
+    let mut named_only: BTreeMap<String, bool> = BTreeMap::new();
+    resource
+        .inputs
+        .to_tree()
+        .visit_sources(|source, pointer, _| {
+            let named = matches!(source, Hole::Secret(SecretRef::Named(_)));
+            let entry = named_only.entry(pointer.to_owned()).or_insert(true);
+            *entry &= named;
+        });
+    fn hidden(tree: &Tree<Seal>, pointer: &str, found: &mut Vec<String>) {
+        match tree {
+            Tree::Map(map) => {
+                for (key, child) in map {
+                    let key = key.replace('~', "~0").replace('/', "~1");
+                    hidden(child, &format!("{pointer}/{key}"), found);
+                }
+            }
+            Tree::List(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    hidden(child, &format!("{pointer}/{index}"), found);
+                }
+            }
+            Tree::Leaf(_) => found.push(pointer.to_owned()),
+            _ => {}
+        }
+    }
+    for (field, given) in &inputs.given {
+        let mut found = Vec::new();
+        let escaped = field.replace('~', "~0").replace('/', "~1");
+        hidden(&given.allow, &format!("/given/{escaped}/allow"), &mut found);
+        if found
+            .iter()
+            .any(|pointer| named_only.get(pointer) != Some(&true))
+        {
+            return Some(field.clone());
+        }
+    }
+    None
+}
+
 impl AuthorizedEffect {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write(
@@ -83,9 +136,9 @@ impl AuthorizedEffect {
     ) -> Result<(Self, spelter_core::Description)> {
         let target = provider.physical_key(identity, &inputs.props)?;
         let description = inspection::inspect(provider, inputs, &target, destination.as_deref());
-        if inputs.given.values().any(|g| g.allow.as_plain().is_none()) {
+        if let Some(field) = private_permission(resource, inputs) {
             return Err(Error::invalid(format!(
-                "{} has private permission statements. Only public permissions can be approved",
+                "{} has private permission statements in {field}. Only public permissions and named secrets can be approved",
                 resource.id
             )));
         }
@@ -717,3 +770,89 @@ impl Guard<'_> {
 mod proof;
 mod validation;
 use proof::prove;
+
+#[cfg(test)]
+mod permission_tests {
+    use std::collections::BTreeMap;
+
+    use spelter_core::{Given, Hole, Inputs, Ref, Resource, Seal, SecretRef, Tree};
+
+    use super::private_permission;
+
+    fn statement<L>(leaf: Tree<L>) -> Tree<L> {
+        Tree::List(vec![Tree::Map(BTreeMap::from([
+            ("name".to_owned(), Tree::from("TOKEN")),
+            ("text".to_owned(), leaf),
+        ]))])
+    }
+
+    fn field<L>(allow: Tree<L>) -> Given<L> {
+        Given {
+            capability: "Test.Secret".into(),
+            may: None,
+            on: Vec::new(),
+            allow,
+            wiring: Tree::from("TOKEN"),
+        }
+    }
+
+    /// A resource given one field whose statement's `text` is `hole`.
+    fn given(hole: Hole) -> (Resource, Inputs<Seal>) {
+        let resource = Resource {
+            id: "Api".into(),
+            kind: "Test.Host".into(),
+            on_removal: Default::default(),
+            protect: false,
+            adopt: None,
+            former: Vec::new(),
+            lookup: false,
+            provider: Default::default(),
+            inputs: Inputs {
+                props: Tree::map(),
+                given: BTreeMap::from([("token".to_owned(), field(statement(Tree::Leaf(hole))))]),
+            },
+        };
+        let sealed = Inputs {
+            props: Tree::map(),
+            given: BTreeMap::from([(
+                "token".to_owned(),
+                field(statement(Tree::Leaf(Seal::of(
+                    "salt",
+                    &serde_json::json!("x"),
+                )))),
+            )]),
+        };
+        (resource, sealed)
+    }
+
+    /// A secret named by its source may be in a permission an approval
+    /// records; a private attribute of another resource or a held secret
+    /// may not.
+    #[test]
+    fn only_a_named_secret_is_approved_in_a_permission() {
+        let (resource, sealed) = given(Hole::Secret(SecretRef::Named("TOKEN_SOURCE".into())));
+        assert_eq!(private_permission(&resource, &sealed), None);
+        let (resource, sealed) = given(Hole::Secret(SecretRef::Held(0)));
+        assert_eq!(
+            private_permission(&resource, &sealed).as_deref(),
+            Some("token")
+        );
+        let (resource, sealed) = given(Hole::Ref(Ref {
+            resource: "Key".into(),
+            path: vec!["private".into()],
+        }));
+        assert_eq!(
+            private_permission(&resource, &sealed).as_deref(),
+            Some("token")
+        );
+        let (resource, sealed) = given(Hole::Concat(vec![
+            Tree::from("Bearer "),
+            Tree::Leaf(Hole::Secret(SecretRef::Named("TOKEN_SOURCE".into()))),
+            Tree::Leaf(Hole::Secret(SecretRef::Held(0))),
+        ]));
+        assert_eq!(
+            private_permission(&resource, &sealed).as_deref(),
+            Some("token")
+        );
+    }
+}

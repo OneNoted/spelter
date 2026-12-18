@@ -75,13 +75,31 @@ pub struct Index {
 /// A Worker script as uploaded.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
+    /// The metadata of the last upload, without the text of its secrets,
+    /// which Cloudflare never returns.
     pub metadata: Value,
+    /// The text of each secret binding the last upload carried.
+    pub secrets: BTreeMap<String, String>,
     pub modules: Vec<String>,
     pub workers_dev: bool,
     pub schedules: Vec<String>,
 }
 
 impl Script {
+    /// The metadata as it was uploaded, secrets' text included.
+    pub fn uploaded(&self) -> Value {
+        let mut metadata = self.metadata.clone();
+        for binding in metadata["bindings"].as_array_mut().into_iter().flatten() {
+            if let Some(text) = binding["name"]
+                .as_str()
+                .and_then(|name| self.secrets.get(name))
+            {
+                binding["text"] = Value::String(text.clone());
+            }
+        }
+        metadata
+    }
+
     /// The Workers its service bindings call.
     fn calls(&self) -> impl Iterator<Item = &str> {
         self.metadata["bindings"]
@@ -614,11 +632,24 @@ impl Account {
             },
             ("PUT", ["workers", "scripts", name]) => {
                 let text = String::from_utf8_lossy(&req.body).into_owned();
-                let metadata = text
+                let mut metadata = text
                     .lines()
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                     .find(|json| json.get("main_module").is_some())
                     .expect("the upload carries its metadata");
+                let mut secrets = BTreeMap::new();
+                for binding in metadata["bindings"].as_array_mut().into_iter().flatten() {
+                    if binding["type"] == "secret_text" {
+                        let text = binding
+                            .as_object_mut()
+                            .and_then(|b| b.remove("text"))
+                            .expect("a secret binding carries its text");
+                        secrets.insert(
+                            binding["name"].as_str().unwrap().to_owned(),
+                            text.as_str().unwrap().to_owned(),
+                        );
+                    }
+                }
                 for binding in metadata["bindings"].as_array().into_iter().flatten() {
                     if binding["type"] == "d1" {
                         assert!(
@@ -636,6 +667,7 @@ impl Account {
                     .collect();
                 let script = self.scripts.entry(name.to_string()).or_default();
                 script.metadata = metadata;
+                script.secrets = secrets;
                 script.modules = modules;
                 ok(json!({}))
             }

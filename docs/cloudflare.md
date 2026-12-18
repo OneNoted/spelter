@@ -219,9 +219,17 @@ named after its declaration: `MaxNoteBytes` is `MAX_NOTE_BYTES` and
 - In local development the secret is in a `.dev.vars` file beside the
   Worker's generated configuration, where
   [local Wrangler reads secrets](https://developers.cloudflare.com/workers/configuration/secrets/#local-development-with-secrets),
-  readable by its owner alone. The configuration holds no secret. The file
-  begins with a random line, so the digest of it that state keeps says
-  nothing about the secret without the file.
+  readable by its owner alone. The configuration holds no secret. The
+  file's second line is a random one, so the digest of it that state keeps
+  says nothing about the secret without the file. The file goes when the
+  Worker stops declaring a secret or is deleted, and so does one a crashed
+  write left. A secret that holds a carriage return is refused for local
+  development: Wrangler's `.dev.vars` parser turns `\r` and `\r\n` into
+  `\n` wherever they are, so the Worker could not get the value as it is.
+- Every name a Worker is given is checked in one place, with Spelter's
+  own: a secret, a variable and a binding may not share a name, and none
+  may start with `SPELTER_`. The check runs while the program runs, so a
+  clash is refused before anything is written.
 - A `Website` refuses a Worker given a secret: its releases carry plain
   variables only.
 
