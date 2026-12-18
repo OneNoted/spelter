@@ -183,7 +183,7 @@ impl<D> Sql<D> {
     pub fn memory() -> Self {
         Sql {
             backend: Backend::Memory(std::sync::Arc::new(std::sync::Mutex::new(
-                rusqlite::Connection::open_in_memory().expect("SQLite opens a database in memory"),
+                memory::open().expect("SQLite opens a database with D1 limits"),
             ))),
             declared: PhantomData,
         }

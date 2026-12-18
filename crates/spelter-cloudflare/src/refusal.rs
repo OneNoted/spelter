@@ -21,11 +21,17 @@ fn detail(value: &JsValue) -> Option<String> {
         .or_else(|| value.as_f64().map(|n| n.to_string()))
         .or_else(|| value.as_bool().map(|b| b.to_string()))
         .or_else(|| property(value, "message")?.as_string())
+        .map(|mut text| {
+            if let Some(stack) = text.find("\n    at ") {
+                text.truncate(stack);
+            }
+            text
+        })
 }
 
 // https://developers.cloudflare.com/d1/observability/debug-d1/ describes
 // both message and cause. Read only diagnostic fields, never the stack.
-fn message(value: &JsValue) -> String {
+pub fn message(value: &JsValue) -> String {
     let mut text = detail(value).unwrap_or_default();
     for key in ["cause", "code"] {
         if let Some(extra) = property(value, key).and_then(|v| detail(&v))
@@ -39,9 +45,6 @@ fn message(value: &JsValue) -> String {
     }
     if text.is_empty() {
         return "the binding failed without a message".into();
-    }
-    if let Some(stack) = text.find("\n    at ") {
-        text.truncate(stack);
     }
     text
 }

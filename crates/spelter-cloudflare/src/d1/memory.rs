@@ -21,6 +21,17 @@ use serde::de::{self, DeserializeOwned, IntoDeserializer, Unexpected, Visitor};
 
 use super::Value;
 
+// https://developers.cloudflare.com/d1/platform/limits/
+pub(super) fn open() -> rusqlite::Result<rusqlite::Connection> {
+    use rusqlite::limits::Limit::*;
+    let connection = rusqlite::Connection::open_in_memory()?;
+    connection.set_limit(SQLITE_LIMIT_LENGTH, 2_000_000)?;
+    connection.set_limit(SQLITE_LIMIT_SQL_LENGTH, 100_000)?;
+    connection.set_limit(SQLITE_LIMIT_COLUMN, 100)?;
+    connection.set_limit(SQLITE_LIMIT_VARIABLE_NUMBER, 100)?;
+    Ok(connection)
+}
+
 /// The largest integer a JavaScript number holds exactly.
 const SAFE: f64 = 9_007_199_254_740_991.0;
 
@@ -285,6 +296,9 @@ fn each<T>(
         }
         Ok(results)
     })();
+    if result.is_err() && connection.is_autocommit() {
+        return result;
+    }
     let end = if result.is_ok() {
         "RELEASE spelter_call"
     } else {
@@ -324,7 +338,10 @@ pub(super) fn query<T: DeserializeOwned>(
         let mut columns: Vec<_> = columns.into_iter().collect();
         // https://tc39.es/ecma262/#sec-ordinaryownpropertykeys
         columns.sort_by_key(|(name, (first, _))| {
-            let numeric = name.parse::<u32>().ok().filter(|n| n.to_string() == *name);
+            let numeric = name
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n != u32::MAX && n.to_string() == *name);
             (numeric.unwrap_or(u32::MAX), *first)
         });
         let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {

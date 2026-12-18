@@ -23,6 +23,7 @@ use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 /// The calls' forms in memory.
 fn memory() -> CallsDeps {
     CallsDeps {
+        names: worker_parity::Names("$KV 東京".into()),
         store: kv::Store::memory(),
         files: r2::Objects::memory(),
         rows: d1::Sql::memory(),
@@ -35,19 +36,36 @@ fn memory() -> CallsDeps {
 // Local refusals give only a generic error. Check that whole message and
 // the size detail supplied in memory independently, including the batch
 // which the local runtime accepts above the documented limit.
-fn queue_limits(call: &Call) -> Option<(Answer, Answer)> {
+fn documented_limits(call: &Call) -> Option<(Answer, Answer)> {
     let refusal = |message: String| Answer::Refused {
         kind: "Other".into(),
         message,
     };
     let local = refusal("Unknown Internal Error (15000)".into());
+    // https://developers.cloudflare.com/d1/platform/limits/ counts the whole encoded row.
+    if let Call::D1Execute(sql, _) = call
+        && sql.starts_with("INSERT INTO wide ")
+    {
+        return Some((
+            Answer::Count(1),
+            refusal("D1_ERROR: string or blob too big: SQLITE_TOOBIG".into()),
+        ));
+    }
+    let size = match call {
+        Call::QueueSend(n) | Call::QueueSendBatch(1, n) => *n + 11,
+        Call::QueueSendText(text) if text.len() == 128000 => 128011,
+        _ => 0,
+    };
+    if size > 127900 {
+        let local = if size <= 128000 { Answer::Done } else { local };
+        return Some((
+            local,
+            refusal(format!(
+                "Queue send failed: reduce the {size}-byte JSON message to 127900 bytes. Memory reserves 100 of the 128000 bytes for internal metadata (15000)"
+            )),
+        ));
+    }
     let reason = match call {
-        Call::QueueSend(127990) | Call::QueueSendBatch(1, 127990) => {
-            "the message is 128001 bytes as JSON, over the 128000 a queue takes"
-        }
-        Call::QueueSend(200000) => {
-            "the message is 200011 bytes as JSON, over the 128000 a queue takes"
-        }
         Call::QueueSendBatch(101, 10) => "the batch holds 101 messages, over the 100 a batch takes",
         Call::QueueSendBatch(3, 100000) => {
             "the batch is 300033 bytes as JSON, over the 256000 a batch takes"
@@ -159,11 +177,15 @@ async fn every_capability_in_memory_answers_as_local_wrangler_does() {
         calls.iter().zip(live.iter().zip(&in_memory))
     {
         assert_eq!(label, name);
-        let same = if let Some((local, expected)) = queue_limits(call) {
-            if let Call::QueueSendBatch(count, size) = call
-                && local == Answer::Done
-            {
-                extras.extend(std::iter::repeat_n("x".repeat(*size), *count));
+        let same = if let Some((local, expected)) = documented_limits(call) {
+            if local == Answer::Done {
+                match call {
+                    Call::QueueSend(size) => extras.push("x".repeat(*size)),
+                    Call::QueueSendBatch(count, size) => {
+                        extras.extend(std::iter::repeat_n("x".repeat(*size), *count))
+                    }
+                    _ => unreachable!(),
+                }
             }
             deployed == &local && remembered == &expected
         } else {
@@ -235,6 +257,11 @@ async fn check_deliveries(
         );
         kept.extend(deliveries);
     }
+    let invalid = queues::Batch::<Letters>::new([worker_parity::Letter {
+        body: String::new(),
+    }]);
+    assert!(worker_parity::process(&invalid).await.unwrap().is_empty());
+    assert_eq!(invalid.retried(), ["0"]);
     let expected = ["fail", "retry"];
     let mut arrived = match arrivals {
         Some(recorded) => recorded,
@@ -242,7 +269,7 @@ async fn check_deliveries(
             let deadline = Instant::now() + Duration::from_secs(12);
             let all = loop {
                 let all: Vec<Delivery> = serde_json::from_slice(&get("/arrived")).unwrap();
-                if all.len() >= kept.len() + extras.len() + expected.len()
+                if all.len() >= kept.len() + extras.len() + expected.len() + 2
                     || Instant::now() > deadline
                 {
                     break all;
@@ -255,6 +282,9 @@ async fn check_deliveries(
             all
         }
     };
+    let malformed = arrived.iter().filter(|d| d.attempt == 0).count();
+    assert_eq!(malformed, 2, "one malformed message and its retry");
+    arrived.retain(|d| d.attempt != 0);
     for extra in extras {
         if let Some(index) = arrived
             .iter()
@@ -262,7 +292,7 @@ async fn check_deliveries(
         {
             arrived.remove(index);
         } else {
-            differences.push("missing local delivery above the documented batch limit".into());
+            differences.push("missing local delivery above the documented limit".into());
         }
     }
     let (first, later): (Vec<_>, Vec<_>) = arrived.iter().partition(|d| d.attempt == 1);

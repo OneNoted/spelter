@@ -153,7 +153,7 @@ then runs in an ordinary native test; see the tests in
 [Triage's test](../examples/triage/tests/route.rs). Lambda has the same
 forms under the same names; see [Testing handlers](aws.md#testing-handlers).
 
-What a form in memory answers is what the binding answers in a Worker.
+The reference for these tests is local Wrangler, with the documented exceptions below.
 The [parity Worker](../crates/spelter-cloudflare/parity/src/lib.rs) makes
 one fixed list of calls through KV, R2, a queue, D1 and a service binding,
 and its [differential test](../crates/spelter-cloudflare/parity/tests/differential.rs)
@@ -172,8 +172,10 @@ which limit was exceeded.
   ([KV](https://developers.cloudflare.com/kv/api/list-keys/),
   [R2](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/)).
 - [Queues](https://developers.cloudflare.com/queues/platform/limits/) take
-  messages of up to 128,000 bytes as JSON, in batches of 1 to 100 messages
-  totaling at most 256,000 bytes. The test compares bodies in order, then
+  up to 128,000 bytes per message including internal metadata. Memory
+  reserves 100 bytes for metadata, leaving 127,900 bytes for the JSON
+  of each message, including one sent in a batch. A batch takes 1 to
+  100 messages and up to 256,000 bytes of JSON in total. The test compares bodies in order, then
   checks which messages came back for a second attempt.
   [The first acknowledgement or retry wins](https://developers.cloudflare.com/queues/configuration/batching-retries/),
   even if the handler subsequently returns an error.
@@ -181,7 +183,11 @@ which limit was exceeded.
   passes numbers through JavaScript in both directions. The largest safe
   integer is 2^53 − 1. A whole number outside the safe range reads as an
   `f64` and may have lost precision. Duplicate column names keep the last
-  value at the first position. A multi-statement call binds parameters
+  value at the first position. [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+  apply to each statement. SQLite in memory limits parameters to 100,
+  statement text to 100,000 bytes, a string, BLOB or stored row to
+  2,000,000 bytes, and tables and results to 100 columns.
+  A multi-statement call binds parameters
   only on its last statement and rolls back all writes on failure.
 - A service binding rejects a GET or HEAD request with a body. HEAD
   responses keep the status and headers and have no body. A handler
@@ -273,11 +279,13 @@ named after its declaration: `MaxNoteBytes` is `MAX_NOTE_BYTES` and
   may start with `SPELTER_`. Two bindings under one name are compared by
   what each is declared from, not by a value a deploy supplies, so two KV
   namespaces, or two secrets from different sources, under one name are
-  refused too. A name is a JavaScript identifier, as
-  [Cloudflare asks](https://developers.cloudflare.com/kv/concepts/kv-bindings/):
-  it starts with a letter or an underscore, and Spelter takes letters,
-  digits and underscores only. The check runs while the program runs, so
-  a clash is refused before anything is written.
+  refused too. Held secrets with equal values share a binding. The
+  declaration compares them in memory and assigns each distinct value a
+  number for that check. Only the number appears in the comparison.
+  [Binding names](https://developers.cloudflare.com/kv/concepts/kv-bindings/)
+  follow JavaScript identifier syntax, including `$`, `_` and Unicode
+  letters. A digit may follow the first character. The deployer checks
+  names before writing anything.
 - A `Website` given a secret does not compile: its releases carry plain
   variables and Workers AI only, which `spelter_cloudflare::CarriedByARelease`
   names, and the compiler names the field that breaks it.
@@ -401,6 +409,11 @@ next deploy refuses it and says to run it again with `--adopt`. A resource
 records its account, and one deployed in another account is refused rather
 than left behind.
 
+A queue consumer is identified by its recorded consumer ID. If someone
+replaces it, even with one that delivers to the same script, the plan
+requires `--adopt` to take it over. Deleting the old consumer leaves the
+replacement in place.
+
 The upload metadata matches what `wrangler deploy --dry-run` sends for every
 binding kind; [the comparison](../crates/spelter-cloudflare/src/remote/deploy_tests.rs)
 runs in `scripts/check edge`.
@@ -504,14 +517,22 @@ below needs a check against a live account, with a token limited to it.
   - Wrangler accepts four 64,001-byte messages in a batch. Memory rejects
     those 256,004 bytes under the [decimal KB limit](https://developers.cloudflare.com/queues/platform/limits/).
     Wrangler accepts an individual message of exactly 128,000 bytes and
-    a batch of exactly 256,000 bytes. Production may count up to about
-    100 bytes of internal metadata. Wrangler reports `Unknown Internal Error (15000)`
+    a batch of exactly 256,000 bytes. Check how much of the per-message
+    limit production uses for metadata near the 127,900-byte cutoff. Wrangler reports `Unknown Internal Error (15000)`
     on larger sends and rejects an empty batch.
   - The local consumer receives first attempts in send order. Cloudflare
     [only promises best-effort ordering](https://developers.cloudflare.com/queues/configuration/javascript-apis/).
   - KV applies its key byte limit to a list prefix, but accepts empty and
     dot prefixes. R2 accepts empty and dot keys and a prefix longer than
     its key limit.
+  - Wrangler accepts two 1,000,000-byte BLOBs in one row. The encoded
+    row includes a header, so memory refuses it. Verify all four
+    [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+    in production, including the boundary and the refusal text.
+  - Local Wrangler served bindings named `$KV` and `東京`. Verify those
+    names in production. The deployer uses [Unicode XID](https://www.unicode.org/reports/tr31/)
+    plus JavaScript's extra characters. It can refuse a small set of
+    JavaScript ID characters whose normalization breaks identifier syntax.
   - D1 stores bound whole numbers as `REAL` without column affinity.
     [Its type table](https://developers.cloudflare.com/d1/worker-api/#type-conversion)
     allows `REAL` or `INTEGER`. Check multi-statement rollback, offsets
