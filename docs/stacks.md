@@ -437,6 +437,7 @@ Rotation cannot protect old copies retroactively.
 | KMS binds generated and rewrapped keys to both names. SDK request and response diagnostics redact the key. | `kms_binds_both_paths_to_the_stage`, `kms_diagnostics_redact_key_bytes` |
 | The CLI shows wrapping metadata and rotates passphrases without printing key material. Failed source changes leave the old stage readable. | `state_commands_show_only_metadata_and_rotate_passphrases`, `a_failed_source_change_preserves_the_old_key_and_redacts_errors` |
 | After any interrupted local rotation the old or new stage opens. Rewrapping preserves rows and outputs. Data-key rotation changes both and preserves the generated secret. | `rotation_recovers_at_every_file_write` |
+| PostgreSQL rolls back both operations if any write fails. | `rotation_rolls_back_after_each_postgres_write` |
 | All four stores preserve key records through row replacement and reject superseded writers. | [Shared fencing checks](../crates/spelter-core/src/state/fencing.rs) on files, memory, PostgreSQL and D1's SQL on SQLite |
 | Supplied and generated values stay out of public plans, approvals, state, receipts, errors and debug output on the tested paths. | [Encryption tests](../crates/spelter/tests/encrypted.rs), [provider conformance](../crates/spelter/src/testing.rs) |
 

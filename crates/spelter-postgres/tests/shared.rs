@@ -88,3 +88,96 @@ async fn writes_fail_after_losing_the_advisory_lock() {
     let stack = format!("fencing-{}", std::process::id());
     fencing::check(&store, &stack, "test", disconnect(&config, &stack, "test")).await;
 }
+
+#[tokio::test]
+#[ignore = "scripts/check postgres"]
+async fn rotation_rolls_back_after_each_postgres_write() {
+    use spelter::{LocalKey, Secret};
+
+    let mut config = Config::new();
+    config
+        .host_path(std::env::var_os("SPELTER_TEST_PG_SOCKET").unwrap())
+        .dbname("postgres");
+    let (control, connection) = config.connect(NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let store = PostgresState::connect(config, NoTls).await.unwrap();
+    let app = |key| {
+        Stack::new("rotation")
+            .state(store.clone())
+            .state_key(Secret::new([key; 32]))
+            .program(|cx| async move {
+                let value = cx.action("Once", 42u32, |value: u32| async move { Ok(value + 1) });
+                Ok(outputs! { value: value, token: Secret::new("postgres-canary".to_string()) })
+            })
+    };
+    let options = Options::stage("test");
+    app(1).deploy(&options).await.unwrap();
+    let before = app(1).export_state(&options).await.unwrap();
+    // Fail *after* each statement has affected its row. Only this test's
+    // stack trips the trigger on the private server shared by these tests.
+    control
+        .batch_execute(
+            "CREATE FUNCTION interrupt_rotation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF coalesce(NEW.stack, OLD.stack) = 'rotation' AND
+                   TG_OP || '/' || coalesce(NEW.id, OLD.id) = TG_ARGV[0] THEN
+                    RAISE EXCEPTION 'interrupted rotation';
+                END IF;
+                RETURN NULL;
+            END $$;",
+        )
+        .await
+        .unwrap();
+    for point in [
+        "UPDATE/$key",
+        "DELETE/$key",
+        "DELETE/",
+        "DELETE/Once",
+        "INSERT/$key",
+        "INSERT/",
+        "INSERT/Once",
+    ] {
+        control
+            .batch_execute(&format!(
+                "CREATE TRIGGER interrupt AFTER INSERT OR UPDATE OR DELETE ON spelter_state
+                 FOR EACH ROW EXECUTE FUNCTION interrupt_rotation('{point}');"
+            ))
+            .await
+            .unwrap();
+        let result = if point == "UPDATE/$key" {
+            app(1).rewrap_state(&options, &LocalKey::raw([2; 32])).await
+        } else {
+            app(1).rotate_state_key(&options).await
+        };
+        control
+            .batch_execute("DROP TRIGGER interrupt ON spelter_state")
+            .await
+            .unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("interrupted rotation"),
+            "{point}"
+        );
+        assert_eq!(
+            app(1).export_state(&options).await.unwrap(),
+            before,
+            "{point}"
+        );
+    }
+    app(1)
+        .rewrap_state(&options, &LocalKey::raw([2; 32]))
+        .await
+        .unwrap();
+    let rewrapped = app(2).export_state(&options).await.unwrap();
+    assert_eq!(rewrapped.rows, before.rows);
+    assert_eq!(rewrapped.outputs, before.outputs);
+    assert_ne!(rewrapped.key, before.key);
+    app(2).rotate_state_key(&options).await.unwrap();
+    let after = app(2).export_state(&options).await.unwrap();
+    assert_ne!(after.outputs, before.outputs);
+    assert_ne!(after.key, rewrapped.key);
+    assert!(!format!("{after:?}").contains("postgres-canary"));
+    assert!(app(2).plan(&options).await.unwrap().is_noop());
+}
