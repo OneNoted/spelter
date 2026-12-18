@@ -150,7 +150,8 @@ def check(base):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("SPELTER_", "CLOUDFLARE_", "CF_", "CARGO_TARGET_", "CARGO_BUILD_BUILD_DIR"))}
     env.update(CARGO_NET_OFFLINE="true", CARGO_PROFILE_DEV_DEBUG="0")
-    cli = ROOT / "target/debug/cargo-spelter"
+    # The build directory can be moved with CARGO_TARGET_DIR.
+    cli = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug/cargo-spelter"
     app = base / "support-desk"
     subprocess.run([cli, "new", "worker", app.name, "--ai", "--sdk", "bundled"],
                    cwd=base, env=env, check=True)

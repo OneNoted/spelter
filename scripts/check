@@ -13,6 +13,11 @@ from local_services import handle_cancellation, run_suite
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def built():
+    """Where Cargo puts debug binaries: the build directory can be moved."""
+    return (ROOT / os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug"
+
+
 def run(*command, env=None):
     print("+", *command, flush=True)
     run_suite(command, cwd=ROOT, env=env)
@@ -81,7 +86,7 @@ def aws():
     run("scripts/aws-local", "--stage", "preview_42", "--check")
     run("cargo", "build", "--locked", "-p", "cargo-spelter")
     run("python3", "scripts/test_aws_reload.py",
-        env=dict(os.environ, PATH=str(ROOT / "target/debug") + os.pathsep + os.environ["PATH"]))
+        env=dict(os.environ, PATH=str(built()) + os.pathsep + os.environ["PATH"]))
 
 
 def packages():
