@@ -20,6 +20,13 @@ pub(crate) fn tags(id: Identity<'_>) -> impl Iterator<Item = (String, String)> {
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
 }
 
+/// Whether an object's tags say this stack's stage made it: the evidence
+/// one resource has of an object another resource of the same stage made,
+/// whose instance it cannot know, as a function has of its queue mappings.
+pub(crate) fn made_by_stage<'a>(id: Identity<'_>, tag: impl Fn(&str) -> Option<&'a str>) -> bool {
+    tag(STACK) == Some(id.stack) && tag(STAGE) == Some(id.stage) && tag(INSTANCE).is_some()
+}
+
 /// Buckets and queues deployed before the instance tag was added had
 /// three logical labels. Honor those only with a recorded generation.
 /// A matching logical name must never override a different instance.

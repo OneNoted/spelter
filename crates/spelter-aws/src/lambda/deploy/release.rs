@@ -41,18 +41,22 @@
 //!    **Removal**: statements in the policy that are not in the shape this
 //!    provider writes. No deploy wrote them, so no version needs them.
 //! 3. `$LATEST` gets the new code, then (on the next pass, once Lambda has
-//!    taken it) the new configuration. Nobody calls `$LATEST`. A deploy
-//!    killed here leaves it half changed, and the next one finishes it.
+//!    taken it) the new configuration. Nothing the stack declares calls
+//!    `$LATEST`. A deploy killed here leaves it half changed, and the next
+//!    one finishes it.
 //!
 //!    A function deployed before aliases is the exception: its callers
 //!    reached `$LATEST`. Before anything here changes it, `$LATEST` is
 //!    published as it is, the alias is created on that version, and the
-//!    function's queue mappings are pointed at the alias, so they start
-//!    the earlier code with its earlier configuration until step 7. Only a
-//!    caller that names `$LATEST` itself, through the URL from before
-//!    aliases or an unqualified ARN, can still meet the new code with the
-//!    old configuration between the two calls, until step 8 removes that
-//!    URL and the same deploy moves those callers to the alias.
+//!    function's queue mappings that this stage made, by their tags, are
+//!    pointed at the alias, so they start the earlier code with its
+//!    earlier configuration until step 7. Any caller that names `$LATEST`
+//!    itself can still meet the new code with the old configuration
+//!    between the two calls, on every deploy: the URL from before aliases
+//!    until step 8 removes it, a function of the earlier program until the
+//!    same deploy moves it to the alias, and whatever outside the stack
+//!    invokes the function unqualified, such as a mapping someone made by
+//!    hand, which is left as it is and which the plan names.
 //! 4. The function's log group is created if it does not exist, so that no
 //!    version callers can reach lacks one; see `ensure_log_group`.
 //! 5. `$LATEST` is published. The revision ID makes it publish exactly what
@@ -271,27 +275,46 @@ pub(super) async fn publish(
         .build())
 }
 
-/// Point every queue mapping that starts `name` at `$LATEST` at the alias
-/// instead, `alias_arn`. Before aliases a function's mappings named it
-/// unqualified; Lambda takes a version or alias ARN as a mapping's
-/// function, and changes it in place
-/// (<https://docs.aws.amazon.com/lambda/latest/api/API_UpdateEventSourceMapping.html>).
-/// The mapping's own resource then finds it by its UUID and agrees.
-pub(super) async fn mappings_to_alias(
+/// An event source mapping that starts a function at `$LATEST`: it names
+/// the function unqualified.
+pub(super) struct OnLatest {
+    pub uuid: String,
+    /// The ARN of what it reads, a queue or a stream.
+    pub source: String,
+    /// Whether this stack's stage made it, by its tags: only such a mapping
+    /// is moved to the alias.
+    pub ours: bool,
+}
+
+/// Every mapping that starts `name` at `$LATEST`.
+///
+/// One is this stack's by evidence only: the `spelter:stack` and
+/// `spelter:stage` tags of this stage, beside an instance tag, which every
+/// mapping a subscription of this provider makes carries. The function
+/// cannot know its subscription's instance; that subscription checks its
+/// own when it next updates the mapping. A mapping someone made by hand or
+/// with another tool, of a queue or a stream, is not this stack's.
+pub(super) async fn on_latest(
     lambda: &aws_sdk_lambda::Client,
+    identity: spelter::Identity<'_>,
     name: &str,
-    alias_arn: &str,
-) -> Result<()> {
+) -> Result<Vec<OnLatest>> {
     let unqualified = format!(":function:{name}");
     let mut pages = lambda
         .list_event_source_mappings()
         .function_name(name)
         .into_paginator()
         .send();
+    let mut found = Vec::new();
     while let Some(page) = pages.next().await {
-        let page = page.map_err(|error| {
-            describe(&error).context(format!("listing the queue mappings of {name}"))
-        })?;
+        let page = match page {
+            Ok(page) => page,
+            Err(error) if is_missing(&error) => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(describe(&error)
+                    .context(format!("listing the event source mappings of {name}")));
+            }
+        };
         for mapping in page.event_source_mappings() {
             let (Some(arn), Some(uuid)) = (mapping.function_arn(), mapping.uuid()) else {
                 continue;
@@ -299,22 +322,74 @@ pub(super) async fn mappings_to_alias(
             if !arn.ends_with(&unqualified) {
                 continue;
             }
-            lambda
-                .update_event_source_mapping()
-                .uuid(uuid)
-                .function_name(alias_arn)
-                .send()
-                .await
-                .map_err(|error| match code(&error) {
-                    // A mapping that is still changing state cannot be
-                    // updated yet.
-                    Some("ResourceInUseException") => Error::not_ready(format!(
-                        "the queue mapping {uuid} of {name} is changing state"
-                    )),
-                    _ => describe(&error)
-                        .context(format!("pointing the queue mapping {uuid} at {alias_arn}")),
-                })?;
+            let ours = match mapping.event_source_mapping_arn() {
+                Some(mapping_arn) => {
+                    let tags = lambda
+                        .list_tags()
+                        .resource(mapping_arn)
+                        .send()
+                        .await
+                        .map_err(|error| {
+                            describe(&error)
+                                .context(format!("reading the tags of the mapping {uuid}"))
+                        })?;
+                    crate::ownership::made_by_stage(identity, |key| {
+                        tags.tags()?.get(key).map(String::as_str)
+                    })
+                }
+                None => false,
+            };
+            found.push(OnLatest {
+                uuid: uuid.to_owned(),
+                source: mapping.event_source_arn().unwrap_or_default().to_owned(),
+                ours,
+            });
         }
+    }
+    Ok(found)
+}
+
+/// What a plan says of a mapping that starts the function at `$LATEST`
+/// and is not this stack's: it is left as it is, and what that means.
+pub(super) fn left_on_latest(mapping: &OnLatest, alias_arn: &str) -> String {
+    format!(
+        "the event source mapping {} from {} is not this stack's, so it is left starting $LATEST; a deploy changes $LATEST's code and then its configuration, and between the two it can start the new code with the old configuration. Point it at {alias_arn} to have it start what callers reach",
+        mapping.uuid, mapping.source
+    )
+}
+
+/// Point every mapping of this stack that starts `name` at `$LATEST` at
+/// the alias instead, `alias_arn`, and leave every other one as it is.
+/// Before aliases a function's mappings named it unqualified; Lambda takes
+/// a version or alias ARN as a mapping's function, and changes it in place
+/// (<https://docs.aws.amazon.com/lambda/latest/api/API_UpdateEventSourceMapping.html>).
+/// The mapping's own resource then finds it by its UUID and agrees.
+pub(super) async fn mappings_to_alias(
+    lambda: &aws_sdk_lambda::Client,
+    identity: spelter::Identity<'_>,
+    name: &str,
+    alias_arn: &str,
+) -> Result<()> {
+    for mapping in on_latest(lambda, identity, name).await? {
+        if !mapping.ours {
+            continue;
+        }
+        let uuid = &mapping.uuid;
+        lambda
+            .update_event_source_mapping()
+            .uuid(uuid)
+            .function_name(alias_arn)
+            .send()
+            .await
+            .map_err(|error| match code(&error) {
+                // A mapping that is still changing state cannot be
+                // updated yet.
+                Some("ResourceInUseException") => Error::not_ready(format!(
+                    "the queue mapping {uuid} of {name} is changing state"
+                )),
+                _ => describe(&error)
+                    .context(format!("pointing the queue mapping {uuid} at {alias_arn}")),
+            })?;
     }
     Ok(())
 }

@@ -1017,7 +1017,7 @@ where
             if request.changes.given() {
                 forecast = forecast.unknown(|function| &function.secrets_parameter);
             }
-            if let Some(note) = request.props.and_then(|props| {
+            if let Some(props) = request.props {
                 let differs =
                     |prop: &str| request.changes.prop(prop) || request.changes.unknown(prop);
                 let memory = props.memory.unwrap_or(DEFAULT_MEMORY);
@@ -1027,9 +1027,21 @@ where
                     || VERSIONED.iter().any(|prop| differs(prop))
                     || resized(differs("memory"), memory, prior.attrs.memory)
                     || resized(differs("timeout"), timeout, prior.attrs.timeout);
-                cut_short(moves, prior.attrs.timeout, props.finish_old_invocations)
-            }) {
-                forecast = forecast.note(note);
+                if let Some(note) =
+                    cut_short(moves, prior.attrs.timeout, props.finish_old_invocations)
+                {
+                    forecast = forecast.note(note);
+                }
+                // A deploy that changes `$LATEST` moves this stack's
+                // mappings off it, the first time, and leaves the others.
+                if moves {
+                    let lambda = aws_sdk_lambda::Client::new(self.config().await);
+                    for mapping in release::on_latest(&lambda, request.identity, &name).await? {
+                        if !mapping.ours {
+                            forecast = forecast.note(release::left_on_latest(&mapping, &arn));
+                        }
+                    }
+                }
             }
         }
         forecast = forecast
@@ -1215,7 +1227,7 @@ where
                 release::point(&lambda, &name, None, version, None).await?;
             }
             if release::alias(&lambda, &name).await?.is_some() {
-                release::mappings_to_alias(&lambda, &name, &alias_arn).await?;
+                release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn).await?;
             }
         }
 

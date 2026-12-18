@@ -235,3 +235,152 @@ async fn upgrade() -> Result<()> {
     );
     Ok(())
 }
+
+/// A queue and its mapping to `consumer`, made by hand, unqualified, as a
+/// person or another tool makes one: with `tags`, or none.
+async fn mapping_by_hand(
+    config: &aws_config::SdkConfig,
+    queue: &str,
+    consumer: &str,
+    tags: &[(&str, &str)],
+) -> Result<(String, String)> {
+    let sqs = aws_sdk_sqs::Client::new(config);
+    let url = sqs
+        .create_queue()
+        .queue_name(queue)
+        .attributes(
+            aws_sdk_sqs::types::QueueAttributeName::VisibilityTimeout,
+            "300",
+        )
+        .send()
+        .await?
+        .queue_url()
+        .unwrap()
+        .to_owned();
+    let arn = sqs
+        .get_queue_attributes()
+        .queue_url(&url)
+        .attribute_names(aws_sdk_sqs::types::QueueAttributeName::QueueArn)
+        .send()
+        .await?
+        .attributes()
+        .unwrap()[&aws_sdk_sqs::types::QueueAttributeName::QueueArn]
+        .clone();
+    let mut create = aws_sdk_lambda::Client::new(config)
+        .create_event_source_mapping()
+        .event_source_arn(arn)
+        .function_name(consumer)
+        .enabled(false);
+    for (key, value) in tags {
+        create = create.tags(*key, *value);
+    }
+    let uuid = create.send().await?.uuid().unwrap().to_owned();
+    Ok((url, uuid))
+}
+
+#[tokio::test]
+#[ignore = "scripts/verify-aws --emulator"]
+async fn a_mapping_the_stack_did_not_make_is_left_where_it_points_and_named() -> Result<()> {
+    lambda::testing::with_local_bootstrap(left_alone()).await?
+}
+
+/// The upgrade moves the queue's mapping that this stage made to the alias,
+/// and leaves one made by hand and one another stage made starting
+/// `$LATEST`; its plan names both and says what that means for them.
+async fn left_alone() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let lambda_client = aws_sdk_lambda::Client::new(&config);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos()
+        % 1_000_000;
+    let stage = format!("upl_{nanos}");
+    let options = Options::stage(&stage);
+    deploy_earlier(&stage);
+    let prefix = format!("jobs-Consume-{}-", stage.replace('_', "-"));
+    let consumer = kill::function_named(&lambda_client, &prefix)
+        .await?
+        .expect("the earlier program deployed the consumer");
+    let ours = lambda_client
+        .list_event_source_mappings()
+        .function_name(&consumer)
+        .send()
+        .await?
+        .event_source_mappings()[0]
+        .uuid()
+        .unwrap()
+        .to_owned();
+    // Lambda checks that the role may read a queue before it maps it. The
+    // role is named as the function is.
+    let iam = aws_sdk_iam::Client::new(&config);
+    iam.put_role_policy()
+        .role_name(&consumer)
+        .policy_name("by-hand")
+        .policy_document(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:ReceiveMessage","sqs:DeleteMessage","sqs:GetQueueAttributes"],"Resource":"*"}]}"#,
+        )
+        .send()
+        .await?;
+    let (hand_queue, by_hand) =
+        mapping_by_hand(&config, &format!("by-hand-{nanos}"), &consumer, &[]).await?;
+    let (other_queue, by_other_stage) = mapping_by_hand(
+        &config,
+        &format!("other-stage-{nanos}"),
+        &consumer,
+        &[
+            ("spelter:stack", "jobs"),
+            ("spelter:stage", "elsewhere"),
+            ("spelter:id", "ConsumeSubscription"),
+            ("spelter:instance", "0123456789abcdef"),
+        ],
+    )
+    .await?;
+
+    let plan = now(config.clone()).plan(&options).await?.to_string();
+    for uuid in [&by_hand, &by_other_stage] {
+        assert!(
+            plan.contains(&format!(
+                "the event source mapping {uuid} from arn:aws:sqs:"
+            )) && plan.contains("is not this stack's, so it is left starting $LATEST"),
+            "the plan does not name the mapping {uuid} it leaves:\n{plan}"
+        );
+    }
+    assert!(!plan.contains(&format!("mapping {ours} ")), "{plan}");
+    now(config.clone()).deploy(&options).await?;
+
+    let target = async |uuid: &str| -> Result<String> {
+        Ok(lambda_client
+            .get_event_source_mapping()
+            .uuid(uuid)
+            .send()
+            .await?
+            .function_arn()
+            .unwrap()
+            .to_owned())
+    };
+    assert!(target(&ours).await?.ends_with(":live"));
+    for uuid in [&by_hand, &by_other_stage] {
+        let arn = target(uuid).await?;
+        assert!(
+            arn.ends_with(&format!(":function:{consumer}")),
+            "the upgrade moved the mapping {uuid}, which is not the stack's, to {arn}"
+        );
+    }
+
+    iam.delete_role_policy()
+        .role_name(&consumer)
+        .policy_name("by-hand")
+        .send()
+        .await?;
+    now(config.clone()).destroy(&options).await?;
+    let sqs = aws_sdk_sqs::Client::new(&config);
+    for (uuid, url) in [(by_hand, hand_queue), (by_other_stage, other_queue)] {
+        lambda_client
+            .delete_event_source_mapping()
+            .uuid(uuid)
+            .send()
+            .await?;
+        sqs.delete_queue().queue_url(url).send().await?;
+    }
+    Ok(())
+}

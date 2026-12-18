@@ -33,17 +33,19 @@ async fn owns_queue(
     }))
 }
 
+/// Whether `current` is this subscription's mapping: the one state
+/// recorded, or one that carries this instance's tags. A mapping found in
+/// place of a recorded one that is gone is this subscription's only by its
+/// tags, never because it joins the same queue and function.
 async fn owns_mapping(
     client: &aws_sdk_lambda::Client,
     current: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
     id: Identity<'_>,
     known: Option<&SubscriptionAttrs>,
 ) -> Result<bool> {
-    if known.is_some_and(|old| Some(old.uuid.as_str()) != current.uuid()) {
-        return Ok(false);
-    }
+    let recorded = known.is_some_and(|old| Some(old.uuid.as_str()) == current.uuid());
     let Some(arn) = current.event_source_mapping_arn() else {
-        return Ok(known.is_some());
+        return Ok(recorded);
     };
     let resp = client
         .list_tags()
@@ -51,7 +53,7 @@ async fn owns_mapping(
         .send()
         .await
         .map_err(|e| describe(&e))?;
-    Ok(crate::ownership::owns(id, known.is_some(), |key| {
+    Ok(crate::ownership::owns(id, recorded, |key| {
         resp.tags()?.get(key).map(String::as_str)
     }))
 }
@@ -289,56 +291,98 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
 
 /// The mapping: by the UUID recorded for it, once there is one, so that a
 /// mapping whose function moved, as a function deployed before aliases
-/// moves its mappings to its alias, is still found; or else by its queue
-/// and function.
+/// moves its mappings to its alias, is still found. Without a record, or
+/// when the recorded one is gone, a mapping of the queue to the function,
+/// by its alias or unqualified: this instance's, by its tags, if there is
+/// one, and otherwise any other, which [`owns_mapping`] then refuses.
 async fn mapping(
     client: &aws_sdk_lambda::Client,
+    id: Identity<'_>,
     props: &SubscriptionProps,
     known: Option<&SubscriptionAttrs>,
 ) -> Result<Option<aws_sdk_lambda::types::EventSourceMappingConfiguration>> {
     if let Some(known) = known {
-        return match client
+        match client
             .get_event_source_mapping()
             .uuid(&known.uuid)
             .send()
             .await
         {
-            Ok(found) => {
-                let found = aws_sdk_lambda::types::EventSourceMappingConfiguration::builder()
-                    .set_uuid(found.uuid)
-                    .set_event_source_arn(found.event_source_arn)
-                    .set_function_arn(found.function_arn)
-                    .set_state(found.state)
-                    .set_batch_size(found.batch_size)
-                    .set_maximum_batching_window_in_seconds(
-                        found.maximum_batching_window_in_seconds,
-                    )
-                    .set_scaling_config(found.scaling_config)
-                    .set_function_response_types(found.function_response_types)
-                    .set_event_source_mapping_arn(found.event_source_mapping_arn)
-                    .build();
-                Ok((found.event_source_arn() == Some(&props.queue_arn)).then_some(found))
+            Ok(found) if found.event_source_arn() == Some(&props.queue_arn) => {
+                return Ok(Some(
+                    aws_sdk_lambda::types::EventSourceMappingConfiguration::builder()
+                        .set_uuid(found.uuid)
+                        .set_event_source_arn(found.event_source_arn)
+                        .set_function_arn(found.function_arn)
+                        .set_state(found.state)
+                        .set_batch_size(found.batch_size)
+                        .set_maximum_batching_window_in_seconds(
+                            found.maximum_batching_window_in_seconds,
+                        )
+                        .set_scaling_config(found.scaling_config)
+                        .set_function_response_types(found.function_response_types)
+                        .set_event_source_mapping_arn(found.event_source_mapping_arn)
+                        .build(),
+                ));
             }
-            Err(error) if is_missing(&error) => Ok(None),
-            Err(error) => Err(describe(&error)),
-        };
+            Ok(_) => {}
+            Err(error) if is_missing(&error) => {}
+            Err(error) => return Err(describe(&error)),
+        }
     }
+    // The function as a mapping made before aliases names it.
+    let unqualified = props
+        .function_arn
+        .strip_suffix(&format!(":{}", crate::lambda::ALIAS))
+        .unwrap_or(&props.function_arn);
     let mut pages = client
         .list_event_source_mappings()
-        .function_name(&props.function_arn)
         .event_source_arn(&props.queue_arn)
         .into_paginator()
         .send();
+    let mut found = Vec::new();
     while let Some(page) = pages.next().await {
         let page = page.map_err(|e| describe(&e))?;
-        if let Some(m) = page.event_source_mappings().iter().find(|m| {
-            m.event_source_arn() == Some(&props.queue_arn)
-                && m.function_arn() == Some(&props.function_arn)
-        }) {
-            return Ok(Some(m.clone()));
+        found.extend(
+            page.event_source_mappings()
+                .iter()
+                .filter(|m| {
+                    m.event_source_arn() == Some(&props.queue_arn)
+                        && m.function_arn()
+                            .is_some_and(|f| f == props.function_arn || f == unqualified)
+                })
+                .cloned(),
+        );
+    }
+    for candidate in &found {
+        if owns_mapping(client, candidate, id, None).await? {
+            return Ok(Some(candidate.clone()));
         }
     }
-    Ok(None)
+    Ok(found.into_iter().next())
+}
+
+/// The refusal to touch a mapping that is not this subscription's, with
+/// the way on.
+fn not_ours(
+    found: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
+    id: Identity<'_>,
+    known: Option<&SubscriptionAttrs>,
+) -> Error {
+    let id = id.id;
+    let uuid = found.uuid().unwrap_or_default();
+    let what = format!(
+        "the event source mapping {uuid} from {} to {} is not this stack's",
+        found.event_source_arn().unwrap_or_default(),
+        found.function_arn().unwrap_or_default(),
+    );
+    Error::conflict(match known {
+        Some(old) if old.uuid != uuid => format!(
+            "the queue subscription's mapping {} is gone, and {what}. Delete it, or forget the subscription with `cargo spelter state delete {id}` and deploy with --adopt to take it over",
+            old.uuid
+        ),
+        _ => format!("the queue subscription changed ownership: {what}"),
+    })
 }
 
 /// Where the rules below come from.
@@ -484,7 +528,8 @@ impl Provider<Subscription> for Aws {
         request: Observe<'_, Subscription>,
     ) -> Result<Option<Found<SubscriptionAttrs>>> {
         let client = aws_sdk_lambda::Client::new(self.config().await);
-        let Some(m) = mapping(&client, request.props, request.attrs).await? else {
+        let Some(m) = mapping(&client, request.identity, request.props, request.attrs).await?
+        else {
             return Ok(None);
         };
         if polls(m.state()).is_none() {
@@ -510,7 +555,9 @@ impl Provider<Subscription> for Aws {
         let scaling = ScalingConfig::builder()
             .set_maximum_concurrency(props.max_concurrency.map(|limit| limit as i32))
             .build();
-        let uuid = if let Some(existing) = mapping(&client, props, request.attrs).await? {
+        let uuid = if let Some(existing) =
+            mapping(&client, request.identity, props, request.attrs).await?
+        {
             let uuid = existing
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?
@@ -522,7 +569,7 @@ impl Provider<Subscription> for Aws {
                     ));
                 }
             } else if !owns_mapping(&client, &existing, request.identity, request.attrs).await? {
-                return Err(Error::conflict("the queue subscription changed ownership"));
+                return Err(not_ours(&existing, request.identity, request.attrs));
             }
             if let Some(arn) = existing.event_source_mapping_arn() {
                 client
@@ -559,11 +606,9 @@ impl Provider<Subscription> for Aws {
                 })?;
             uuid
         } else {
-            if request.prior.is_some() {
-                return Err(Error::conflict(
-                    "the queue subscription disappeared during update",
-                ));
-            }
+            // Nothing of the queue's reaches the function: make it, also
+            // when the recorded mapping is gone, as a missing object is
+            // made again.
             client
                 .create_event_source_mapping()
                 .event_source_arn(&props.queue_arn)
@@ -594,12 +639,14 @@ impl Provider<Subscription> for Aws {
 
     async fn delete(&self, request: Delete<'_, Subscription>) -> Result<()> {
         let client = aws_sdk_lambda::Client::new(self.config().await);
-        if let Some(existing) = mapping(&client, request.props, request.attrs).await? {
+        if let Some(existing) =
+            mapping(&client, request.identity, request.props, request.attrs).await?
+        {
             let uuid = existing
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?;
             if !owns_mapping(&client, &existing, request.identity, request.attrs).await? {
-                return Err(Error::conflict("the queue subscription changed ownership"));
+                return Err(not_ours(&existing, request.identity, request.attrs));
             }
             if existing.state() == Some("Deleting") {
                 return Err(Error::not_ready("waiting for Lambda to detach the queue"));

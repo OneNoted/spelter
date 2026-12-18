@@ -794,3 +794,175 @@ mod conformance {
         check_approvals(fixture).await
     }
 }
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_recorded_mapping_that_is_gone_is_found_by_its_tags_made_again_or_refused() {
+    with_local_bootstrap(gone()).await.unwrap();
+}
+
+/// Delete a mapping and wait until Lambda has.
+async fn delete_mapping(lambda: &aws_sdk_lambda::Client, uuid: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // One still being created or enabled cannot be deleted yet.
+    while let Err(error) = lambda.delete_event_source_mapping().uuid(uuid).send().await {
+        assert!(
+            error
+                .as_service_error()
+                .is_some_and(|e| e.is_resource_in_use_exception())
+                && tokio::time::Instant::now() < deadline,
+            "{error:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while lambda
+        .get_event_source_mapping()
+        .uuid(uuid)
+        .send()
+        .await
+        .is_ok()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "{uuid} stayed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The mapping state recorded is deleted behind the stack's back. The next
+/// deploy that updates the subscription takes the queue's mapping to the
+/// consumer that carries this subscription's tags, makes one when there is
+/// none, and refuses one that carries none, leaving it as it is.
+async fn gone() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let client = aws_sdk_lambda::Client::new(&config);
+    let state = MemoryState::new();
+    let options = Options::stage("gone");
+    let app = |batch: u32| {
+        Stack::new("jobs")
+            .state(state.clone())
+            .program(move |cx| async move {
+                let queue = cx.add(jobs::Jobs);
+                cx.add(
+                    lambda::Function::new("Consume")
+                        .handler(drain)
+                        .batch_size(batch),
+                );
+                Ok(spelter::outputs! { arn: queue.arn })
+            })
+    };
+    let deployment = app(5).deploy(&options).await.unwrap();
+    let queue: String = deployment.output("arn").unwrap();
+    let recorded = |deployment: &spelter::Deployment| {
+        deployment.resources["ConsumeSubscription"]["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = recorded(&deployment);
+    let alias = deployment.resources["Consume"]["arn"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mapping = client
+        .get_event_source_mapping()
+        .uuid(&first)
+        .send()
+        .await
+        .unwrap();
+    let tags = client
+        .list_tags()
+        .resource(mapping.event_source_mapping_arn().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .tags()
+        .cloned()
+        .unwrap();
+    let by_hand = async |tags: &std::collections::HashMap<String, String>| {
+        client
+            .create_event_source_mapping()
+            .event_source_arn(&queue)
+            .function_name(&alias)
+            .set_tags(Some(tags.clone()))
+            .send()
+            .await
+            .unwrap()
+            .uuid()
+            .unwrap()
+            .to_owned()
+    };
+    let on_queue = async || {
+        client
+            .list_event_source_mappings()
+            .event_source_arn(&queue)
+            .send()
+            .await
+            .unwrap()
+            .event_source_mappings()
+            .iter()
+            .map(|m| m.uuid().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // One with the subscription's tags takes the place of the one recorded.
+    delete_mapping(&client, &first).await;
+    let tagged = by_hand(&tags).await;
+    let deployment = app(6).deploy(&options).await.unwrap();
+    assert_eq!(recorded(&deployment), tagged);
+    assert_eq!(on_queue().await, std::slice::from_ref(&tagged));
+    assert!(app(6).plan(&options).await.unwrap().is_noop());
+
+    // With none, it is made again.
+    delete_mapping(&client, &tagged).await;
+    let deployment = app(7).deploy(&options).await.unwrap();
+    let made = recorded(&deployment);
+    assert_ne!(made, tagged);
+    assert_eq!(on_queue().await, std::slice::from_ref(&made));
+    let batch = client
+        .get_event_source_mapping()
+        .uuid(&made)
+        .send()
+        .await
+        .unwrap()
+        .batch_size();
+    assert_eq!(batch, Some(7));
+    assert!(app(7).plan(&options).await.unwrap().is_noop());
+
+    // One without this instance's tag is not this subscription's, even
+    // with the stack's, stage's and ID's, as an earlier version wrote
+    // them: refused, and left alone.
+    delete_mapping(&client, &made).await;
+    let mut labels = tags.clone();
+    labels.remove("spelter:instance");
+    let foreign = by_hand(&labels).await;
+    let error = app(8).deploy(&options).await.unwrap_err().to_string();
+    assert!(
+        error.contains("ConsumeSubscription: the recorded object is now owned by another party"),
+        "{error}"
+    );
+    let left = client
+        .get_event_source_mapping()
+        .uuid(&foreign)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(left.batch_size(), Some(10));
+    // Taken over once the stack forgets the mapping it recorded, and only
+    // when the deploy is told to.
+    app(8)
+        .forget_state(&options, "ConsumeSubscription")
+        .await
+        .unwrap();
+    let error = app(8).deploy(&options).await.unwrap_err().to_string();
+    assert!(error.contains("adopt"), "{error}");
+    let adopting = Options {
+        adopt: true,
+        ..options.clone()
+    };
+    let deployment = app(8).deploy(&adopting).await.unwrap();
+    assert_eq!(recorded(&deployment), foreign);
+    assert_eq!(on_queue().await, std::slice::from_ref(&foreign));
+    assert!(app(8).plan(&options).await.unwrap().is_noop());
+    app(8).destroy(&options).await.unwrap();
+    assert!(on_queue().await.is_empty());
+}

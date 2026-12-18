@@ -429,8 +429,9 @@ next to the code.
    still start with the version theirs names.
 2. The role's policy grows to what both versions need. Callers gain
    permissions and lose none, and statements no deploy wrote go.
-3. `$LATEST` gets the new code and then the new configuration. Nobody
-   calls `$LATEST`, except during the upgrade described below.
+3. `$LATEST` gets the new code and then the new configuration. Nothing
+   in the stack calls `$LATEST`; see [What still reaches `$LATEST`](#what-still-reaches-latest)
+   for what outside it may.
 4. The function's log group is made, if it is missing, so that the new
    version has somewhere to write.
 5. `$LATEST` is published as a version. Versions callers cannot be on are
@@ -468,28 +469,63 @@ code and configuration again as a new version.
 **Upgrading.** The first deploy after upgrading moves an existing function
 behind its alias. Before it changes anything of the function, it publishes
 `$LATEST` as it is and points the new alias at that version, and points
-the function's queue mappings at the alias in place: from then on the
-mapping, and every caller that names the alias, start the earlier code
-with its earlier configuration until the alias moves to the new version.
-A function URL belongs to a qualifier, so the URL moves to the alias and
+the function's queue mappings that this stage made at the alias in place:
+from then on the mapping, and every caller that names the alias, start the
+earlier code with its earlier configuration until the alias moves to the
+new version. A mapping is this stage's by its tags, `spelter:stack` and
+`spelter:stage` of this stage beside a `spelter:instance`, which every
+mapping Spelter makes carries; never because it starts the function. A
+mapping someone made by hand or with another tool, of a queue, a stream or
+a table, is left as it is, and the plan names it under the function: "the
+event source mapping UUID from ARN is not this stack's, so it is left
+starting $LATEST", with what that means and the alias to point it at. A
+function URL belongs to a qualifier, so the URL moves to the alias and
 changes, and the old URL stops working at step 8. The plan says so under
 the function. When a URL is removed, the plan says it is removed.
 
-One window is left, and only for callers that name `$LATEST` itself: a
-request to the URL from before aliases, and a function deployed by the
-earlier program that invokes this one by its unqualified ARN, until the
-same deploy moves that caller to the alias. Lambda changes `$LATEST`'s
-code and its configuration in two calls, and between them it runs the new
-code with the old configuration. If the deploy also changes what the
-handler is given, such as a new variable, an invocation in that window
-fails to start. It lasts from the code upload until Lambda has taken the
-new configuration, normally seconds; a deploy killed between the two calls
-leaves it open until the next deploy of the stage, which makes the second
-call first. Step 8 then removes the old URL, which ends it for good. The
-[upgrade test](../examples/notes/tests/upgrade.rs) kills the deploy after
-every call and finds the window after exactly that one;
+The [upgrade test](../examples/notes/tests/upgrade.rs) kills the deploy
+after every call and finds the window below after exactly the code upload;
 [its Jobs counterpart](../examples/jobs/tests/upgrade.rs) finds that the
-queue's mapping never starts a half-changed function.
+queue's mapping never starts a half-changed function, and that a mapping
+made by hand, and one another stage made, still start `$LATEST` after the
+upgrade and are named in its plan.
+
+A recorded queue mapping that someone deleted is looked for again on the
+next deploy that updates it: a mapping of the queue to the function, by
+its alias or unqualified, is the subscription's only if it carries the
+subscription's own instance tag, and then it is taken. With none, a new
+one is made. Any other is refused, and left as it is: delete it, or forget
+the subscription with `cargo spelter state delete ConsumeSubscription` and
+deploy with `--adopt` to take it over.
+
+### What still reaches `$LATEST`
+
+Lambda changes `$LATEST`'s code and its configuration in two calls, and
+between them it runs the new code with the old configuration. If the
+deploy also changes what the handler is given, such as a new variable, an
+invocation in that window fails to start. It lasts from the code upload
+until Lambda has taken the new configuration, normally seconds; a deploy
+killed between the two calls leaves it open until the next deploy of the
+stage, which makes the second call first.
+
+Step 3 makes those two calls on every deploy that changes the function,
+not only during the upgrade. Nothing the stack declares reaches
+`$LATEST`. Anything else that invokes the function by its unqualified name
+or ARN does, on every such deploy:
+
+- a request to the URL from before aliases, until step 8 of the upgrade
+  removes it;
+- a function deployed by the earlier program that invokes this one
+  unqualified, until the same deploy moves that caller to the alias;
+- another stack, an event source mapping, a rule or a notification someone
+  made by hand or with another tool, the command line, and any program
+  that calls `Invoke` with the bare function name. The plan names each
+  event source mapping of the function that is not the stack's; it cannot
+  see the others.
+
+Such a caller should invoke the alias: the function's `arn` output, which
+ends in `:live`, or the function name with the qualifier `live`. That
+starts one published version, whole, and is what a deploy moves.
 
 ## Lambda logs
 

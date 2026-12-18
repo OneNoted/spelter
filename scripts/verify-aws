@@ -483,7 +483,7 @@ def upgrade(previous, cli_binary):
         text=True,
     )
     print(result.stdout, flush=True)
-    require("1 passed" in result.stdout, "The Jobs upgrade test did not run")
+    require("2 passed" in result.stdout, "The Jobs upgrade tests did not run")
 
     # Jobs: a queue's mapping and an invoke grant move to the alias too.
     stage = "upgrade_" + secrets.token_hex(4)
