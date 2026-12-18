@@ -1031,63 +1031,35 @@ impl Going {
         self.contents(contents).await
     }
 
-    /// The volumes that deleting their claims deletes: those whose reclaim
-    /// policy is Delete, or Recycle, which scrubs them. A volume goes only
-    /// with its claim, and holds the data: it says the loss, and the claim
-    /// does not. One whose read is forbidden could not be looked into.
-    async fn volumes(&mut self, volumes: Vec<(String, String)>) -> Result<()> {
-        let api = Api::<PersistentVolume>::all(self.client.clone());
-        let reads = volumes.iter().map(|(volume, _)| api.get_opt(volume));
-        for ((volume, claim), found) in volumes.iter().zip(join_all(reads).await) {
-            match found {
-                Ok(Some(found)) => {
-                    let policy = found
-                        .spec
-                        .as_ref()
-                        .and_then(|spec| spec.persistent_volume_reclaim_policy.as_deref());
-                    let Some(loses) = reclaimed(policy) else {
-                        continue;
-                    };
-                    let meta = &found.metadata;
-                    self.add(Inside {
-                        address: key("", "PersistentVolume", None, volume),
-                        destination: None,
-                        loses: Some(loses.into()),
-                        with: vec![claim.clone()],
-                        kind: Some(kind_of("", "PersistentVolume")),
-                        held: held(
-                            meta.annotations
-                                .as_ref()
-                                .and_then(|annotations| annotations.get(STACK))
-                                .map(String::as_str),
-                            &self.stack,
-                        ),
-                        acts: acting(
-                            meta.finalizers.as_deref().unwrap_or_default(),
-                            meta.deletion_timestamp.is_some(),
-                        ),
-                    });
-                }
-                Ok(None) => {}
-                Err(kube::Error::Api(status)) if status.code == 403 => {
-                    self.unseen.push(Unseen {
-                        what: format!("the PersistentVolume {volume} bound to {claim}"),
-                        why: "this identity may not read it".into(),
-                    });
-                }
-                Err(error) => return Err(classify(error)),
-            }
+    fn object(&self, group: &str, kind: &str, meta: &ObjectMeta) -> Inside {
+        Inside {
+            kind: Some(kind_of(group, kind)),
+            held: held(
+                meta.annotations
+                    .as_ref()
+                    .and_then(|a| a.get(STACK))
+                    .map(String::as_str),
+                &self.stack,
+            ),
+            acts: acting(
+                meta.finalizers.as_deref().unwrap_or_default(),
+                meta.deletion_timestamp.is_some(),
+            ),
+            ..Inside::at(key(
+                group,
+                kind,
+                meta.namespace.as_deref(),
+                meta.name.as_deref().unwrap_or_default(),
+            ))
         }
-        Ok(())
     }
 
-    /// The contents that deleting their snapshots deletes: those whose
-    /// deletion policy is Delete. The content holds what the snapshot
-    /// took, and says the loss.
+    async fn volumes(&mut self, volumes: Vec<(String, String)>) -> Result<()> {
+        self.storage(ApiResource::erase::<PersistentVolume>(&()), volumes)
+            .await
+    }
+
     async fn contents(&mut self, contents: Vec<(String, String)>) -> Result<()> {
-        if contents.is_empty() {
-            return Ok(());
-        }
         let resource = ApiResource {
             group: SNAPSHOTS.into(),
             version: "v1".into(),
@@ -1095,35 +1067,40 @@ impl Going {
             kind: "VolumeSnapshotContent".into(),
             plural: "volumesnapshotcontents".into(),
         };
+        self.storage(resource, contents).await
+    }
+
+    async fn storage(
+        &mut self,
+        resource: ApiResource,
+        bindings: Vec<(String, String)>,
+    ) -> Result<()> {
         let api = Api::<DynamicObject>::all_with(self.client.clone(), &resource);
-        let reads = contents.iter().map(|(content, _)| api.get_opt(content));
-        for ((content, snapshot), found) in contents.iter().zip(join_all(reads).await) {
+        let reads = bindings.iter().map(|(name, _)| api.get_opt(name));
+        let volume = resource.group.is_empty();
+        for ((name, owner), found) in bindings.iter().zip(join_all(reads).await) {
             match found {
-                Ok(Some(found)) if found.data["spec"]["deletionPolicy"] == "Delete" => {
-                    let meta = &found.metadata;
-                    self.add(Inside {
-                        address: key(SNAPSHOTS, "VolumeSnapshotContent", None, content),
-                        destination: None,
-                        loses: Some("the snapshot it holds".into()),
-                        with: vec![snapshot.clone()],
-                        kind: Some(kind_of(SNAPSHOTS, "VolumeSnapshotContent")),
-                        held: held(
-                            meta.annotations
-                                .as_ref()
-                                .and_then(|annotations| annotations.get(STACK))
-                                .map(String::as_str),
-                            &self.stack,
-                        ),
-                        acts: acting(
-                            meta.finalizers.as_deref().unwrap_or_default(),
-                            meta.deletion_timestamp.is_some(),
-                        ),
-                    });
+                Ok(Some(found)) => {
+                    let spec = &found.data["spec"];
+                    let loses = if volume {
+                        reclaimed(spec["persistentVolumeReclaimPolicy"].as_str())
+                    } else {
+                        (spec["deletionPolicy"] == "Delete").then_some("the snapshot it holds")
+                    };
+                    if let Some(loses) = loses {
+                        self.add(Inside {
+                            loses: Some(loses.into()),
+                            with: vec![owner.clone()],
+                            ..self.object(&resource.group, &resource.kind, &found.metadata)
+                        });
+                    }
                 }
-                Ok(_) => {}
-                Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404) => {
+                Ok(None) => {}
+                Err(kube::Error::Api(status))
+                    if status.code == 403 || (!volume && status.code == 404) =>
+                {
                     self.unseen.push(Unseen {
-                        what: format!("the VolumeSnapshotContent {content} bound to {snapshot}"),
+                        what: format!("the {} {name} bound to {owner}", resource.kind),
                         why: "this identity may not read it".into(),
                     });
                 }
@@ -1197,26 +1174,7 @@ impl Going {
         for object in &list {
             let meta = &object.metadata;
             let namespace = meta.namespace.as_deref().filter(|_| namespaced);
-            let name = meta.name.as_deref().unwrap_or_default();
-            let address = key(group, kind, namespace, name);
-            self.add(Inside {
-                address,
-                destination: None,
-                loses: None,
-                with: Vec::new(),
-                kind: Some(kind_of(group, kind)),
-                held: held(
-                    meta.annotations
-                        .as_ref()
-                        .and_then(|annotations| annotations.get(STACK))
-                        .map(String::as_str),
-                    &self.stack,
-                ),
-                acts: acting(
-                    meta.finalizers.as_deref().unwrap_or_default(),
-                    meta.deletion_timestamp.is_some(),
-                ),
-            });
+            self.add(self.object(group, kind, meta));
             if let (Some(namespace), Some(uid)) = (namespace, &meta.uid) {
                 roots
                     .entry(namespace.to_owned())

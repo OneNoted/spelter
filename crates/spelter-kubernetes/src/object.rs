@@ -185,18 +185,11 @@ fn changes_only_pod_management(prior: &Manifest, manifest: &Manifest) -> bool {
         return false;
     }
     let mut before = prior.as_json()["spec"].clone();
-    let after = &manifest.as_json()["spec"];
-    if before["podManagementPolicy"] == after["podManagementPolicy"] {
+    let mut after = manifest.as_json()["spec"].clone();
+    let (Some(before), Some(after)) = (before.as_object_mut(), after.as_object_mut()) else {
         return false;
-    }
-    if after["podManagementPolicy"].is_null() {
-        if let Some(fields) = before.as_object_mut() {
-            fields.remove("podManagementPolicy");
-        }
-    } else {
-        before["podManagementPolicy"] = after["podManagementPolicy"].clone();
-    }
-    before == *after
+    };
+    before.remove("podManagementPolicy") != after.remove("podManagementPolicy") && before == after
 }
 
 fn recreatable(manifest: &Manifest, live: &Value, cause: &StatusCause) -> bool {
@@ -1436,58 +1429,56 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 secrets.as_deref(),
             )
             .await?;
-            let submitted = match submitted {
-                Ok(after) => {
-                    dry = Some(after);
-                    Ok(())
-                }
-                Err(status) => Err(status),
-            };
-            if let Err(status) = submitted {
-                let live = serde_json::to_value(&current)?;
-                let causes: Vec<_> = status.details.iter().flat_map(|d| &d.causes).collect();
-                if let Some(prior) = req.prior
-                    && !causes.is_empty()
-                    && changes_only_pod_management(&prior.props.manifest, manifest)
-                    && causes
-                        .iter()
-                        .all(|cause| cause.field == "spec" && cause.reason == "FieldValueForbidden")
-                {
-                    let claims = if live["spec"]["persistentVolumeClaimRetentionPolicy"]["whenDeleted"]
-                        == "Delete"
+            match submitted {
+                Ok(after) => dry = Some(after),
+                Err(status) => {
+                    let live = serde_json::to_value(&current)?;
+                    let causes: Vec<_> = status.details.iter().flat_map(|d| &d.causes).collect();
+                    if let Some(prior) = req.prior
+                        && !causes.is_empty()
+                        && changes_only_pod_management(&prior.props.manifest, manifest)
+                        && causes.iter().all(|cause| {
+                            cause.field == "spec" && cause.reason == "FieldValueForbidden"
+                        })
                     {
-                        "Its whenDeleted policy deletes its claims and any volumes reclaimed with them."
-                    } else {
-                        "Its whenDeleted policy keeps its claims."
-                    };
-                    return Ok(Forecast::<R>::replace_delete_first().know(|out| &out.name, &name)
+                        let claims = if live["spec"]["persistentVolumeClaimRetentionPolicy"]["whenDeleted"]
+                            == "Delete"
+                        {
+                            "Its whenDeleted policy deletes its claims and any volumes reclaimed with them."
+                        } else {
+                            "Its whenDeleted policy keeps its claims."
+                        };
+                        return Ok(Forecast::<R>::replace_delete_first().know(|out| &out.name, &name)
                         .note("Kubernetes sets podManagementPolicy only when it creates a StatefulSet.")
                         .note(claims));
+                    }
+                    if req.prior.is_some()
+                        && !causes.is_empty()
+                        && causes
+                            .iter()
+                            .all(|cause| recreatable(manifest, &live, cause))
+                    {
+                        // The plan's changed props name the fields. The same name
+                        // cannot exist twice, so the old object goes first.
+                        return Ok(
+                            Forecast::<R>::replace_delete_first().know(|out| &out.name, &name)
+                        );
+                    }
+                    if let Some(prior) = req.prior
+                        && (manifest.group_version().0, manifest.kind()) == ("apps", "StatefulSet")
+                        && prior.props.manifest.as_json()["spec"]["volumeClaimTemplates"]
+                            != manifest.as_json()["spec"]["volumeClaimTemplates"]
+                        && causes.iter().any(|cause| {
+                            cause.field == "spec" && cause.reason == "FieldValueForbidden"
+                        })
+                    {
+                        return Err(Error::conflict(format!(
+                            "{} cannot change volumeClaimTemplates in place. Replacing the StatefulSet can detach or delete existing claims and their data. Declare a new StatefulSet and move the data before removing this one",
+                            manifest.key()
+                        )));
+                    }
+                    return Err(refused(&api, manifest, req.identity.into(), &status).await?);
                 }
-                if req.prior.is_some()
-                    && !causes.is_empty()
-                    && causes
-                        .iter()
-                        .all(|cause| recreatable(manifest, &live, cause))
-                {
-                    // The plan's changed props name the fields. The same name
-                    // cannot exist twice, so the old object goes first.
-                    return Ok(Forecast::<R>::replace_delete_first().know(|out| &out.name, &name));
-                }
-                if let Some(prior) = req.prior
-                    && (manifest.group_version().0, manifest.kind()) == ("apps", "StatefulSet")
-                    && prior.props.manifest.as_json()["spec"]["volumeClaimTemplates"]
-                        != manifest.as_json()["spec"]["volumeClaimTemplates"]
-                    && causes
-                        .iter()
-                        .any(|cause| cause.field == "spec" && cause.reason == "FieldValueForbidden")
-                {
-                    return Err(Error::conflict(format!(
-                        "{} cannot change volumeClaimTemplates in place. Replacing the StatefulSet can detach or delete existing claims and their data. Declare a new StatefulSet and move the data before removing this one",
-                        manifest.key()
-                    )));
-                }
-                return Err(refused(&api, manifest, req.identity.into(), &status).await?);
             }
         }
         let mut forecast = req.forecast().know(|out| &out.name, &name);
