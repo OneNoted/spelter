@@ -168,7 +168,8 @@ impl CargoWorkspace {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .kill_on_drop(true)
-                .output()
+                .spawn()?
+                .wait_with_output()
                 .await?;
             if !output.status.success() {
                 return Err(Error::msg(format!(
@@ -214,7 +215,8 @@ impl CargoWorkspace {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
-            .output()
+            .spawn()?
+            .wait_with_output()
             .await?;
         if !output.status.success() {
             return Err(Error::msg(format!(
