@@ -376,7 +376,9 @@ impl Engine<'_> {
             Some(r)
                 if !row.is_some_and(|row| {
                     row.current().instance() == r.instance
-                        && (!interrupted(row) || row.current().provider() != &resource.provider)
+                        && (!interrupted(row)
+                            || provider.generates_secrets()
+                            || row.current().provider() != &resource.provider)
                 }) =>
             {
                 r.instance.clone()

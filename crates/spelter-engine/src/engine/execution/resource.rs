@@ -354,6 +354,11 @@ impl Engine<'_> {
                     &generations,
                 )
                 .await?;
+            if provider.generates_secrets() && target.instance != decided.instance {
+                return Err(Error::conflict(
+                    "the credential to retire changed after planning. Run cargo spelter plan again",
+                ));
+            }
             let key = provider.physical_key(identity(&target.instance), &sealed.props)?;
             rows.claims.borrow_mut().claim(
                 &resource.kind,

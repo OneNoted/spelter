@@ -937,6 +937,7 @@ impl<'e> Engine<'e> {
         // to use. Its credentials of ownership are not the candidate's.
         let mut retiring = None;
         let mut recreating = false;
+        let mut resumed = None;
         let mut attrs = None;
         if let Some(row) = row {
             let current = Identity {
@@ -950,6 +951,34 @@ impl<'e> Engine<'e> {
             } else {
                 String::new()
             };
+            let mut resume = same_mode
+                && interrupted(row)
+                && provider.physical_key(current, props)? == current_key;
+            if resume && provider.generates_secrets() {
+                if row.current().attrs().is_some() {
+                    resume = false;
+                } else {
+                    let found = self
+                        .patiently(current.id, || {
+                            provider.observe(Observe {
+                                identity: current,
+                                props: &row.current().inputs().props,
+                                attrs: None,
+                            })
+                        })
+                        .await?;
+                    if found.as_ref().is_some_and(Observed::is_ours) {
+                        resume = false;
+                    } else {
+                        resumed = Some(found);
+                    }
+                }
+                if !resume && candidate.instance == current.instance {
+                    return Err(Error::conflict(
+                        "the generator has already issued a credential. Plan again to retire it",
+                    ));
+                }
+            }
             if same_mode && !interrupted(row) && candidate.instance == current.instance {
                 if provider.physical_key(candidate, props)? != current_key {
                     return Err(Error::conflict(
@@ -957,10 +986,7 @@ impl<'e> Engine<'e> {
                     ));
                 }
                 recreating = true;
-            } else if same_mode
-                && interrupted(row)
-                && provider.physical_key(current, props)? == current_key
-            {
+            } else if resume {
                 identity = current;
                 attrs = row.current().attrs();
                 for old in row
@@ -1013,6 +1039,11 @@ impl<'e> Engine<'e> {
                         ..candidate
                     };
                     if provider.physical_key(previous, old.props())? == key {
+                        if provider.generates_secrets() {
+                            return Err(Error::conflict(
+                                "a retired credential still uses this address. Finish cleanup with the previous declaration or choose a different address and run cargo spelter plan",
+                            ));
+                        }
                         identity = previous;
                         attrs = old.attrs();
                         break;
@@ -1025,9 +1056,13 @@ impl<'e> Engine<'e> {
             props,
             attrs,
         });
-        let observed = self
-            .patiently(identity.id, || provider.observe(probe))
-            .await?;
+        let observed = match resumed.filter(|_| retiring.is_none()) {
+            Some(found) => found,
+            None => {
+                self.patiently(identity.id, || provider.observe(probe))
+                    .await?
+            }
+        };
         if recreating && observed.as_ref().is_some_and(|found| found.is_ours()) {
             return Err(Error::conflict("the missing object reappeared. Plan again"));
         }

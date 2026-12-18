@@ -2063,3 +2063,171 @@ async fn recover_consumer(yes: bool) -> Result<()> {
     assert!(app.plan(&opts).await?.is_noop());
     Ok(())
 }
+
+#[derive(Default, Clone)]
+struct Keyring(std::sync::Arc<std::sync::Mutex<Credentials>>);
+
+#[derive(Default)]
+struct Credentials {
+    live: Vec<(String, String)>,
+    issued: usize,
+    fail_delete: bool,
+    lose_reply: bool,
+    hide: bool,
+}
+
+#[spelter::attrs]
+struct Credential {
+    owner: String,
+    password: Secret,
+}
+
+#[spelter::resource("Test.Credential", attrs=Credential, provider=Keyring)]
+struct AccountKey {
+    #[prop(immutable)]
+    revision: u32,
+}
+
+spelter::manages!(Keyring: AccountKey);
+
+impl Provider<AccountKey> for Keyring {
+    async fn observe(
+        &self,
+        req: Observe<'_, AccountKey>,
+    ) -> Result<Option<Found<PublicCredential>>> {
+        let keys = self.0.lock().unwrap();
+        Ok(
+            (!keys.hide && keys.live.iter().any(|(i, _)| i == req.identity.instance)).then(|| {
+                Found::ours(PublicCredential {
+                    owner: req.identity.instance.to_owned(),
+                })
+            }),
+        )
+    }
+
+    async fn apply(&self, req: Apply<'_, AccountKey>) -> Result<Credential> {
+        let mut keys = self.0.lock().unwrap();
+        let owner = req.identity.instance.to_owned();
+        let password = if let Some(prior) = req.prior {
+            prior.attrs.password.clone()
+        } else {
+            keys.issued += 1;
+            let value = format!("issued-{}-{}", req.props.revision, keys.issued);
+            keys.live.push((owner.clone(), value.clone()));
+            if std::mem::take(&mut keys.lose_reply) {
+                bail!("lost create reply")
+            }
+            Secret::new(value)
+        };
+        Ok(Credential { owner, password })
+    }
+
+    async fn delete(&self, req: Delete<'_, AccountKey>) -> Result<()> {
+        let mut keys = self.0.lock().unwrap();
+        if keys.fail_delete {
+            bail!("interrupted deletion")
+        }
+        keys.live
+            .retain(|(instance, _)| instance != req.identity.instance);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn every_resumed_generator_retires_each_credential_it_previously_issued() -> Result<()> {
+    use spelter::serde_json::{Value, from_slice, json, to_vec};
+    for case in [
+        "edited",
+        "interrupted",
+        "confirmed",
+        "create",
+        "replace",
+        "unconfirmed deletion",
+    ] {
+        let keys = Keyring::default();
+        let root = tempfile::tempdir()?;
+        let cloud = Cloud::default();
+        let opts = options();
+        let app = |revision: Option<u32>| {
+            Stack::new("vault")
+                .state(LocalState::new(root.path()))
+                .state_key(Secret::new([2; 32]))
+                .provide(keys.clone())
+                .provide(cloud.clone())
+                .program(move |cx| async move {
+                    if let Some(n) = revision {
+                        let key = cx.add(AccountKey::new("Key").revision(n));
+                        cx.add(Widget::new("Client").name("db").token(&key.password));
+                    }
+                    Ok(())
+                })
+        };
+        let target = app(Some(2));
+        if case == "replace" {
+            app(Some(1)).deploy(&opts).await?;
+        }
+        if matches!(case, "create" | "replace" | "unconfirmed deletion") {
+            keys.0.lock().unwrap().lose_reply = true;
+            assert!(
+                target
+                    .deploy(&opts)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lost create reply")
+            );
+        } else {
+            target.deploy(&opts).await?;
+        }
+        if matches!(case, "edited" | "confirmed") {
+            let path = root.path().join("vault/unit/resources/Key.json");
+            let mut row: Value = from_slice(&fs::read(&path)?)?;
+            row["status"] = json!({"pending":"delete"});
+            fs::write(&path, to_vec(&row)?)?;
+            keys.0.lock().unwrap().hide = case == "confirmed";
+        }
+        if matches!(case, "interrupted" | "unconfirmed deletion") {
+            keys.0.lock().unwrap().fail_delete = true;
+            let error = app(None).deploy(&opts).await.unwrap_err();
+            assert!(
+                error.to_string().contains("interrupted deletion"),
+                "{error}"
+            );
+            keys.0.lock().unwrap().fail_delete = false;
+        }
+        let previous = keys.0.lock().unwrap().live.clone();
+        let plan = target.plan(&opts).await?;
+        let change = plan.change("Key").unwrap();
+        assert_eq!(
+            change
+                .render(false)
+                .matches("Generate a new secret.")
+                .count(),
+            1
+        );
+        assert_eq!(change.removals.len(), previous.len(), "{case}: {plan}");
+        for (old, _) in &previous {
+            assert!(
+                change
+                    .removals
+                    .iter()
+                    .any(|removal| &removal.instance == old
+                        && removal.disposition == spelter_engine::Disposition::AfterDeployment)
+            );
+        }
+        target.deploy(&opts).await?;
+        keys.0.lock().unwrap().hide = false;
+        let live = keys.0.lock().unwrap().live.clone();
+        assert_eq!(live.len(), 1, "{case}");
+        assert!(!previous.iter().any(|(old, _)| old == &live[0].0));
+        assert_eq!(cloud.get("db").unwrap().token.as_ref(), Some(&live[0].1));
+        assert_eq!(
+            target.export_state(&opts).await?.rows["Key"]
+                .current()
+                .instance(),
+            live[0].0
+        );
+        assert!(target.plan(&opts).await?.is_noop(), "{case}");
+    }
+    Ok(())
+}
