@@ -283,15 +283,23 @@ async fn last_lines(pods: &Api<Pod>, pod: &str, status: &ContainerStatus, curren
         ..Default::default()
     };
     let output = if current {
-        // Give containerd a moment to flush the terminated container's final
-        // stderr lines, and check whether kubelet has already restarted it.
+        // Give containerd a moment to flush the stopped container's last
+        // lines. Then read the current run, and only afterwards look for a
+        // restart: if kubelet started the container again at any point up
+        // to that look, what was read may be the new run's, and the run
+        // that stopped is now the previous one. Looking first would leave a
+        // moment after it in which a restart goes unseen.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let output = pods.logs(pod, &read(false)).await.unwrap_or_default();
         let restarted = pods.get(pod).await.ok().and_then(|pod| {
             let statuses = pod.status?.container_statuses?;
             statuses.into_iter().find(|now| now.name == status.name)
         });
-        let previous = restarted.is_some_and(|now| now.restart_count > status.restart_count);
-        pods.logs(pod, &read(previous)).await.unwrap_or_default()
+        if restarted.is_some_and(|now| now.restart_count > status.restart_count) {
+            pods.logs(pod, &read(true)).await.unwrap_or_default()
+        } else {
+            output
+        }
     } else {
         pods.logs(pod, &read(true)).await.unwrap_or_default()
     };

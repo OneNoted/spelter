@@ -188,7 +188,10 @@ and Wrangler.
 The module is the program's own binary, compiled for `wasm32-unknown-unknown`
 with `--cfg spelter_function`, which leaves the deployer out, and processed
 by the wasm-bindgen library pinned to the version the module links. No
-`worker-build` or wasm-bindgen CLI is installed. wasm-bindgen runs one start
+`worker-build` or wasm-bindgen CLI is needed. Where a `wasm-bindgen` of
+exactly that version is installed, `dev` uses it for the local module,
+because it runs faster; a module that is uploaded or written out is always
+made by the library, so it is the same wherever it is built. wasm-bindgen runs one start
 function and workers-rs has one, so the module calls the program's `main` on
 its first event; `main` returns the `App` and keeps it. The stack program then
 runs with scope methods that declare nothing, as the Worker named by its
@@ -202,6 +205,12 @@ checks the built module against what the deployer declared before anything
 is uploaded or served. A module built with the deployer inside is refused.
 Everything the program links must build for `wasm32-unknown-unknown`; when a
 dependency does not, the build names it.
+
+Cargo takes compiler flags from one place. Spelter passes its flag for the
+`wasm32-unknown-unknown` target, so flags under `[target.wasm32-unknown-unknown]`
+or a matching `[target.'cfg(...)']` in a Cargo config, and `RUSTFLAGS`, reach
+the module's build with it. Flags under `[build] rustflags` do not: put what
+the Worker needs under the target.
 
 The stack program also runs when a Worker starts, to find its handlers, so
 its body should only declare. A program that reads a file or calls a

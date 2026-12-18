@@ -35,6 +35,10 @@ spelter-cli.workspace = true
 spelter-engine.workspace = true
 tokio = { version = "1.54.1", features = ["time", "sync", "process"] }
 
+# To stop a build with the compilers it started.
+[target.'cfg(all(unix, not(spelter_function)))'.dependencies]
+rustix = { version = "1.1.6", features = ["process"] }
+
 [dev-dependencies]
 trybuild = "1.0.127"
 

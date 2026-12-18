@@ -457,6 +457,18 @@ def starter(env, root):
     run(env, "cargo", "spelter", "deploy", "--stage", STAGE, "--yes", cwd=app)
     check("Updated greeting")
     assert all(c["action"] == "noop" for c in read("plan")["changes"])
+
+    # A dev session deploys into its cluster and destroys what it deployed,
+    # so it reuses only a cluster made for that. This one was made by the
+    # test: the session refuses it and leaves what is deployed alone.
+    made_here = env["SPELTER_TEST_CLUSTER"].removeprefix("kind-")
+    refused = subprocess.run(["cargo", "spelter", "dev", "--stage", STAGE], cwd=app,
+                             env=dict(env, SPELTER_DEV_CLUSTER=made_here),
+                             text=True, capture_output=True, timeout=900)
+    assert refused.returncode and "was not made by cargo spelter dev" in refused.stderr, refused.stderr[-2000:]
+    assert output(env, "kubectl", "get", "namespace", namespace, "--ignore-not-found", "-o", "name")
+    check("Updated greeting")
+    print("A dev session refused to reuse a cluster it did not make.", flush=True)
     run(env, "cargo", "spelter", "destroy", "--stage", STAGE, "--yes", cwd=app)
     assert not output(env, "kubectl", "get", "namespace", namespace, "--ignore-not-found", "-o", "name")
     print("The bundled starter served its initial and edited greeting and tore down cleanly.", flush=True)

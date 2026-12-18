@@ -127,6 +127,29 @@ impl Session {
             .eq(configs.iter().map(|p| worker_name(Path::new(p))))
     }
 
+    /// What Wrangler has now, to put back with [`Session::restore`].
+    fn served(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(self
+            .files
+            .iter()
+            .map(|file| std::fs::read(file.path()))
+            .collect::<std::io::Result<_>>()?)
+    }
+
+    /// Hand Wrangler back what [`Session::served`] read.
+    fn restore(&mut self, served: Vec<Vec<u8>>) -> Result<()> {
+        for (file, mut bytes) in self.files.iter_mut().zip(served).rev() {
+            let now = std::fs::read(file.path())?;
+            if now.trim_ascii_end() == bytes.trim_ascii_end() {
+                continue;
+            }
+            bytes.resize(bytes.len().max(now.len()), b' ');
+            file.rewind()?;
+            file.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+
     /// Hand Wrangler the configs that differ from what it has. True if
     /// any did.
     fn reload(&mut self, configs: &[String]) -> Result<bool> {
@@ -290,29 +313,80 @@ pub(super) async fn serve(
                         // binding the new handlers ask for is then one that
                         // program declares.
                         let handlers_only = snapshot.is_handler_only(&changed);
-                        let mut early_served = false;
-                        let early = async {
-                            let module =
-                                crate::build::build_local_module(&workspace, reloads.path()).await?;
-                            if handlers_only && let Some(exe) = &last_exe {
-                                let mut cmd = prepare_exe(exe, Some(&module.path));
-                                cmd.stderr(Stdio::null());
-                                if let Ok(configs) = prepare(&mut cmd).await
-                                    && session.same_workers(&configs)
+                        // Set once the native build has failed: nothing of
+                        // the edit is served after that.
+                        let native_failed = std::cell::Cell::new(false);
+                        let (built, before) = {
+                            // The module, and what was being served before
+                            // it if it was served early: put back if the
+                            // edit turns out not to build.
+                            let early = async {
+                                let module =
+                                    crate::build::build_local_module(&workspace, reloads.path())
+                                        .await?;
+                                let mut before = None;
+                                if handlers_only
+                                    && !native_failed.get()
+                                    && let Some(exe) = &last_exe
                                 {
-                                    session.reload(&configs)?;
-                                    last_module = Some(module.path.clone());
-                                    early_served = true;
+                                    let mut cmd = prepare_exe(exe, Some(&module.path));
+                                    cmd.stderr(Stdio::null());
+                                    if let Ok(configs) = prepare(&mut cmd).await
+                                        && session.same_workers(&configs)
+                                        && !native_failed.get()
+                                    {
+                                        let served = session.served()?;
+                                        session.reload(&configs)?;
+                                        before = Some(served);
+                                    }
                                 }
-                            }
-                            Ok::<_, Error>(module)
+                                Ok::<_, crate::build::Unbuilt>((module, before))
+                            };
+                            let native = workspace.compile_stack(build_tool);
+                            tokio::pin!(native, early);
+                            // Both builds read the same source, so a mistake
+                            // in it is one in both. The native build prints
+                            // as it goes. What the module's build found is
+                            // printed only if the native build found
+                            // nothing, so each error is shown once.
+                            let outcome = tokio::select! {
+                                exe = &mut native => match exe {
+                                    Ok(exe) => match early.await {
+                                        Ok((module, before)) => (Ok((exe, module)), before),
+                                        Err(unbuilt) => {
+                                            eprint!("{}", unbuilt.said);
+                                            (Err(unbuilt.error), None)
+                                        }
+                                    },
+                                    Err(error) => {
+                                        native_failed.set(true);
+                                        // Let the module's build end, so
+                                        // that what it may already have
+                                        // served is known and put back.
+                                        let before = early.await.ok().and_then(|(_, before)| before);
+                                        (Err(error), before)
+                                    }
+                                },
+                                module = &mut early => match module {
+                                    Ok((module, before)) => {
+                                        (native.await.map(|exe| (exe, module)), before)
+                                    }
+                                    Err(unbuilt) => match native.await {
+                                        Ok(_) => {
+                                            eprint!("{}", unbuilt.said);
+                                            (Err(unbuilt.error), None)
+                                        }
+                                        Err(error) => (Err(error), None),
+                                    },
+                                },
+                            };
+                            outcome
                         };
                         // The program as it is now has the last word. The
                         // guess above reads source text and can be wrong;
                         // what this says replaces what was served wherever
                         // the two differ.
-                        let built = tokio::try_join!(workspace.compile_stack(build_tool), early);
-                        match built {
+                        let prepared = match built {
                             Ok((exe, module)) => {
                                 let exe = keep(&exe);
                                 let mut cmd = prepare_exe(&exe, Some(&module.path));
@@ -326,11 +400,24 @@ pub(super) async fn serve(
                                     last_module = Some(module.path);
                                     snapshot.refresh(workspace.package_roots());
                                 }
-                                served_early = early_served;
                                 prepared
                             }
                             Err(error) => Err(error),
+                        };
+                        match (&prepared, before) {
+                            (Ok(_), Some(_)) => served_early = true,
+                            // The edit does not build, or its program is
+                            // refused, though its handlers were served: an
+                            // edit is taken whole or not at all.
+                            (Err(_), Some(served)) => {
+                                session.restore(served)?;
+                                eprintln!(
+                                    "Went back to the last version that built: this edit's handlers were being served, and its program does not build."
+                                );
+                            }
+                            (_, None) => {}
                         }
+                        prepared
                     };
                     let next = match next {
                         Ok(next) => next,

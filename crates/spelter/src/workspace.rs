@@ -14,6 +14,58 @@ use serde::Deserialize;
 /// Compile the workload without the deployment engine, CLI or provider clients.
 pub const RUNTIME_FLAGS: [&str; 2] = ["--cfg", "spelter_function"];
 
+/// A build, run so that stopping it stops everything it started.
+///
+/// A build is a tree of processes: a launcher, cargo, and under cargo the
+/// compilers. Killing the first alone leaves the rest running, holding the
+/// build directory's lock and writing to a closed pipe. So a build runs in
+/// a process group of its own, and the whole group is killed if the
+/// future that waits for it is dropped.
+pub struct Build {
+    child: Option<tokio::process::Child>,
+    /// The group to kill if the wait is abandoned: the build's own ID,
+    /// from when it starts until it has been waited for.
+    group: Option<u32>,
+}
+
+impl Build {
+    /// Start `command` as a build. Set its pipes first.
+    pub fn start(mut command: tokio::process::Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        command.process_group(0);
+        command.kill_on_drop(true);
+        let child = command.spawn()?;
+        Ok(Self {
+            group: child.id(),
+            child: Some(child),
+        })
+    }
+
+    /// Wait for the build to end and collect what it wrote to its pipes.
+    pub async fn output(mut self) -> std::io::Result<std::process::Output> {
+        let child = self.child.take().expect("a build is waited for once");
+        let output = child.wait_with_output().await?;
+        // It has ended and been waited for: nothing of it is left to kill,
+        // and its number may be given to another process.
+        self.group = None;
+        Ok(output)
+    }
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        // Still set only if the wait was abandoned. The process has not
+        // been waited for, so its number is still its own.
+        #[cfg(unix)]
+        if let Some(group) = self
+            .group
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 /// The packages and binary targets in one locked Cargo workspace.
 #[derive(Deserialize)]
 pub struct CargoWorkspace {
@@ -156,21 +208,18 @@ impl CargoWorkspace {
     }
 
     /// Compile the running stack binary without executing it, returning the
-    /// path of the built executable. Runs with `kill_on_drop(true)` so a
-    /// concurrent target build can run beside it and cancel cleanly on error.
+    /// path of the built executable. It runs as a [`Build`], so a target
+    /// build can run beside it, and dropping this future stops it whole.
     pub async fn compile_stack(&self, tool: impl Fn(&OsStr) -> Command) -> Result<PathBuf> {
         if let Some(launcher) = env::var_os("SPELTER_CARGO_LAUNCHER") {
             let mut command = tokio::process::Command::from(tool(&launcher));
-            let output = command
+            command
                 .arg("dev")
                 .env("SPELTER_BUILD_ONLY", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .kill_on_drop(true)
-                .spawn()?
-                .wait_with_output()
-                .await?;
+                .stderr(Stdio::inherit());
+            let output = Build::start(command)?.output().await?;
             if !output.status.success() {
                 return Err(Error::msg(format!(
                     "local build exited with {}",
@@ -210,14 +259,12 @@ impl CargoWorkspace {
         for feature in &target.features {
             cargo.arg("--features").arg(feature);
         }
-        let output = tokio::process::Command::from(cargo)
+        let mut command = tokio::process::Command::from(cargo);
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?
-            .wait_with_output()
-            .await?;
+            .stderr(Stdio::inherit());
+        let output = Build::start(command)?.output().await?;
         if !output.status.success() {
             return Err(Error::msg(format!(
                 "local build exited with {}",

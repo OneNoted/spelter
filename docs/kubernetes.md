@@ -70,6 +70,22 @@ Stop with Ctrl-C to remove the cluster. A hard kill can leave a cluster
 named `spelter-dev-…`. Check its exact name with `kind get clusters`
 before cleaning it up.
 
+Making the cluster is most of a start. `SPELTER_DEV_CLUSTER=NAME` keeps
+one kind cluster of that name between sessions: the first session makes
+it, each session destroys what it deployed when it stops, and the cluster
+stays. A session reuses only a cluster that `cargo spelter dev` made, and
+refuses any other of that name. It never deletes what it cannot show to be
+its own: a namespace someone else made under a name the stack declares is
+refused like anything else that exists already. A session that was killed
+leaves its objects in the cluster, and the next one is refused for the same
+reason; delete the cluster with `kind delete cluster --name NAME` and start
+again. Two sessions of one stack and stage must not share a cluster.
+
+The URL `dev` prints stays the same across rollouts. A request that arrives
+while a pod is being replaced may be cut off; a GET, HEAD or OPTIONS is then
+sent again to the new pod, and any other request is not, since sending it
+twice could do its work twice.
+
 `dev NAME` selects a Service by name or logical ID. Without a name, Spelter
 uses the `service` stack output or the only Service. `dev -- COMMAND` runs a
 test with `SPELTER_URL`, `KUBECONFIG`, `SPELTER_KUBE_CONTEXT` and

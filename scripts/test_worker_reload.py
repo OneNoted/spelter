@@ -188,6 +188,21 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                                .replace("Ok(Response::ok(site.enabled.to_string()))",
                                         'Ok(Response::ok(format!("edited {}", *site.enabled)))'))
             transition(b"true", b"edited true")
+            # An edit to a handler alone that builds for the Worker and not
+            # for this machine. Its module can be ready, and served, before
+            # the native build fails. An edit is taken whole or not at all:
+            # the session ends up on the last version that built.
+            said = len(log.read_text())
+            handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true")
+                               .replace("Ok(Response::ok(site.enabled.to_string()))",
+                                        'let pages = core::arch::wasm32::memory_size(0);\n'
+                                        '    Ok(Response::ok(format!("pages {pages}")))'))
+            wait(lambda: "Local build failed" in log.read_text()[said:])
+            for _ in range(20):
+                if get() != b"edited true":
+                    raise SystemExit("An edit whose program does not build is being served.\n"
+                                     + log.read_text()[-1500:])
+                time.sleep(0.05)
             # Switch only the handler, then return to a previously served digest.
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true"))
             transition(b"edited true", b"true")

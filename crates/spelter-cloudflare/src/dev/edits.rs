@@ -127,6 +127,15 @@ pub(super) fn handler_only_diff(old: &str, new: &str) -> bool {
         if old_body.contains("#[cfg") || new_body.contains("#[cfg") {
             return false;
         }
+        // A handler's body that holds anything but statements can change
+        // what the program declares without being called: an attribute, an
+        // item, a macro definition, an included file. A test block is not
+        // compiled into the program at all.
+        if ob.handler_name.is_some()
+            && (more_than_statements(old_body) || more_than_statements(new_body))
+        {
+            return false;
+        }
         // If a handler is called directly from non-test code (e.g. stack()),
         // its body can affect declarations.
         if let Some(name) = &ob.handler_name
@@ -136,6 +145,31 @@ pub(super) fn handler_only_diff(old: &str, new: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether a function body holds, as far as its text shows, anything
+/// that is not a plain statement: an attribute, an item, a macro
+/// definition or an included file. An item or attribute is looked for
+/// where one is written, at the start of a line, so that a word in a
+/// string in the middle of one does not count. It errs towards yes, which
+/// costs only a slower reload.
+fn more_than_statements(body: &str) -> bool {
+    const MACROS: [&str; 4] = ["macro_rules!", "include!", "include_str!", "include_bytes!"];
+    const ITEMS: [&str; 12] = [
+        "use", "fn", "async fn", "impl", "struct", "enum", "trait", "static", "const", "mod",
+        "type", "extern",
+    ];
+    MACROS.iter().any(|name| body.contains(name))
+        || body.lines().any(|line| {
+            let line = line.trim_start();
+            let line = line.strip_prefix("pub ").map_or(line, str::trim_start);
+            line.starts_with("#[")
+                || line.starts_with("#![")
+                || ITEMS.iter().any(|item| {
+                    line.strip_prefix(item)
+                        .is_some_and(|rest| rest.starts_with([' ', '\t', '<']))
+                })
+        })
 }
 
 fn skeleton(source: &str, blocks: &[Block]) -> String {
@@ -149,8 +183,9 @@ fn skeleton(source: &str, blocks: &[Block]) -> String {
     out
 }
 
-/// True if `skeleton` contains a bare call `name(` not preceded by `.`, `:`,
-/// or an identifier character, and not part of `fn name(`.
+/// True if `skeleton` contains a call `name(`, bare or through a path such
+/// as `self::name(`: not a method call, not part of a longer name, and not
+/// the definition `fn name(`.
 fn has_direct_call(skeleton: &str, name: &str) -> bool {
     let bytes = skeleton.as_bytes();
     let needle = format!("{name}(");
@@ -168,7 +203,7 @@ fn has_direct_call(skeleton: &str, name: &str) -> bool {
             continue;
         }
         let prev = pos.checked_sub(1).map(|i| bytes[i]);
-        if matches!(prev, Some(b'.' | b':')) || prev.is_some_and(|b| is_ident(b as char)) {
+        if prev == Some(b'.') || prev.is_some_and(|b| is_ident(b as char)) {
             continue;
         }
         return true;
@@ -543,5 +578,94 @@ mod tests {
         let helper = "async fn helper(_: &(), _: Request) -> Result<Response> { Ok(Response::ok(\"a\")) }\nasync fn stack(cx: Scope) { helper(&(), Request::get(\"/\")).await; }\n";
         let edited_helper = helper.replace("\"a\"", "\"b\"");
         assert!(!handler_only_diff(helper, &edited_helper));
+    }
+
+    /// The cases a review got past the scan. Each changes what the program
+    /// declares, or may, and must not be taken for an edit to handler code.
+    #[test]
+    fn what_a_body_holds_beyond_statements_and_calls_through_a_path_rebuild_first() {
+        let handler = |body: &str| {
+            format!("async fn fetch(_: &(), _: Request) -> Result<Response> {{ {body} }}")
+        };
+        let plain = handler("Ok(Response::ok(\"a\"))");
+        assert!(handler_only_diff(
+            &plain,
+            &handler("Ok(Response::ok(\"b\"))")
+        ));
+        for body in [
+            "#![cfg(feature = \"x\")] Ok(Response::ok(\"a\"))",
+            "impl Default for Settings { fn default() -> Self { Settings } } Ok(Response::ok(\"a\"))",
+            "#[macro_export] macro_rules! site { () => {} } Ok(Response::ok(\"a\"))",
+            "macro_rules! site { () => {} } Ok(Response::ok(\"a\"))",
+            "static COUNT: u8 = 0; Ok(Response::ok(\"a\"))",
+            "let page = include_str!(\"page.html\"); Ok(Response::ok(page))",
+            "fn helper() {} Ok(Response::ok(\"a\"))",
+        ] {
+            assert!(!handler_only_diff(&plain, &handler(body)), "{body}");
+            assert!(!handler_only_diff(&handler(body), &plain), "{body}");
+        }
+
+        // A function with a handler's shape that the program calls through
+        // a path builds what the program declares.
+        let called = |limit: u8| {
+            format!(
+                "async fn site(cx: &Scope, limits: RequestLimits) -> Result<()> {{ cx.limit({limit}); Ok(()) }}\n\
+                 async fn stack(cx: Scope) -> Result<()> {{ self::site(&cx, RequestLimits).await }}"
+            )
+        };
+        assert!(!handler_only_diff(&called(1), &called(2)));
+    }
+
+    /// Not every `async fn` is a handler: only one whose second parameter
+    /// is an event a Worker receives. The entry points never are.
+    #[test]
+    fn only_a_function_that_takes_a_worker_event_is_a_handler() {
+        let edit = |header: &str, a: &str, b: &str| {
+            handler_only_diff(
+                &format!("{header} {{ {a} }}"),
+                &format!("{header} {{ {b} }}"),
+            )
+        };
+        assert!(edit(
+            "async fn fetch(_: &(), _: Request) -> R",
+            "one()",
+            "two()"
+        ));
+        assert!(edit(
+            "async fn consume(_: &(), _: Batch<Jobs>) -> R",
+            "one()",
+            "two()"
+        ));
+        assert!(!edit(
+            "async fn build(cx: &Scope, name: String) -> R",
+            "one()",
+            "two()"
+        ));
+        assert!(!edit("async fn helper(cx: &Scope) -> R", "one()", "two()"));
+        assert!(!edit("fn fetch(_: &(), _: Request) -> R", "one()", "two()"));
+        assert!(!edit(
+            "async fn stack(cx: Scope, _: Request) -> R",
+            "one()",
+            "two()"
+        ));
+        assert!(!edit(
+            "async fn main(cx: Scope, _: Request) -> R",
+            "one()",
+            "two()"
+        ));
+    }
+
+    /// The same blocks must be there before and after, under the same
+    /// names: an edit that adds, removes or renames a handler is not one
+    /// to a handler's body.
+    #[test]
+    fn a_handler_added_removed_or_renamed_rebuilds_first() {
+        let one = "async fn fetch(_: &(), _: Request) -> R { one() }";
+        let two = "async fn fetch(_: &(), _: Request) -> R { one() }\n\
+                   async fn other(_: &(), _: Request) -> R { one() }";
+        let renamed = "async fn serve(_: &(), _: Request) -> R { two() }";
+        assert!(!handler_only_diff(one, two));
+        assert!(!handler_only_diff(two, one));
+        assert!(!handler_only_diff(one, renamed));
     }
 }

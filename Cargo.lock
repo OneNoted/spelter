@@ -3840,6 +3840,7 @@ dependencies = [
  "jiff",
  "notify",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "spelter-cli",

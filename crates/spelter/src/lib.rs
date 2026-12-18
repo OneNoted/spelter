@@ -57,7 +57,7 @@ mod cli;
 #[cfg(not(spelter_function))]
 mod workspace;
 #[cfg(not(spelter_function))]
-pub use workspace::{CargoWorkspace, RUNTIME_FLAGS, SourceChanges};
+pub use workspace::{Build, CargoWorkspace, RUNTIME_FLAGS, SourceChanges};
 #[cfg(not(spelter_function))]
 mod collect;
 mod command;

@@ -125,12 +125,15 @@ fn worker_bin() -> Result<String> {
 pub(crate) async fn build_local_module(
     workspace: &spelter::CargoWorkspace,
     cache: &Path,
-) -> Result<Artifact> {
+) -> std::result::Result<Artifact, Unbuilt> {
     let manifest_dir = manifest_dir()?;
     let bin = worker_bin()?;
     let wasm = compile_async(workspace, &manifest_dir, &bin).await?;
     let cache = cache.to_path_buf();
-    tokio::task::spawn_blocking(move || package(&wasm, &cache, true)).await?
+    let packaged = tokio::task::spawn_blocking(move || package(&wasm, &cache, true))
+        .await
+        .map_err(Error::from)?;
+    Ok(packaged?)
 }
 
 /// The Cargo workspace of the package, as `cargo metadata` reports it.
@@ -225,8 +228,13 @@ fn compile_command(
         "--target",
         "wasm32-unknown-unknown",
         // Diagnostics come as JSON, so a failure can name the crate; each
-        // is printed as the compiler rendered it.
-        "--message-format=json-diagnostic-rendered-ansi",
+        // is printed as the compiler rendered it, in colour only where
+        // colour will be shown.
+        if colour() {
+            "--message-format=json-diagnostic-rendered-ansi"
+        } else {
+            "--message-format=json"
+        },
     ]);
     if !local {
         command.arg("--release");
@@ -255,9 +263,36 @@ fn compile_command(
     command
 }
 
-fn parse_compile_output(bin: &str, output: &std::process::Output) -> Result<PathBuf> {
+/// Whether diagnostics should carry colour: the terminal shows it and the
+/// user has not asked for none (<https://no-color.org>).
+fn colour() -> bool {
+    use std::io::IsTerminal;
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+}
+
+/// A module that did not build: what the compiler said, not yet printed,
+/// and the error. Local dev builds the native program beside the module
+/// from the same source, and the native build prints as it goes, so what
+/// both would say is printed once.
+pub(crate) struct Unbuilt {
+    pub said: String,
+    pub error: Error,
+}
+
+impl From<Error> for Unbuilt {
+    fn from(error: Error) -> Self {
+        Unbuilt {
+            said: String::new(),
+            error,
+        }
+    }
+}
+
+/// The module Cargo built, and everything the compiler said on the way.
+fn parse_compile_output(bin: &str, output: &std::process::Output) -> (Result<PathBuf>, String) {
     let mut module = None;
     let mut failed = Vec::new();
+    let mut said = String::new();
     for line in output
         .stdout
         .split(|b| *b == b'\n')
@@ -270,7 +305,7 @@ fn parse_compile_output(bin: &str, output: &std::process::Output) -> Result<Path
             && let Some(diagnostic) = &message.message
         {
             if let Some(rendered) = &diagnostic.rendered {
-                eprint!("{rendered}");
+                said.push_str(rendered);
             }
             if diagnostic.level == "error"
                 && let Some(target) = &message.target
@@ -291,9 +326,11 @@ fn parse_compile_output(bin: &str, output: &std::process::Output) -> Result<Path
         }
     }
     if !output.status.success() {
-        return Err(Error::msg(failure(bin, &failed)));
+        return (Err(Error::msg(failure(bin, &failed))), said);
     }
-    module.ok_or_else(|| Error::msg(format!("Cargo did not report a module for `{bin}`")))
+    let module =
+        module.ok_or_else(|| Error::msg(format!("Cargo did not report a module for `{bin}`")));
+    (module, said)
 }
 
 /// Compile `bin` for WebAssembly and return the path of the module.
@@ -308,24 +345,25 @@ fn compile(
         .context("running cargo")?
         .wait_with_output()
         .context("waiting for cargo")?;
-    parse_compile_output(bin, &output)
+    let (module, said) = parse_compile_output(bin, &output);
+    eprint!("{said}");
+    module
 }
 
 async fn compile_async(
     workspace: &spelter::CargoWorkspace,
     manifest_dir: &Path,
     bin: &str,
-) -> Result<PathBuf> {
-    let mut command =
+) -> std::result::Result<PathBuf, Unbuilt> {
+    let command =
         tokio::process::Command::from(compile_command(workspace, manifest_dir, bin, true));
-    let output = command
-        .kill_on_drop(true)
-        .spawn()
+    let output = spelter::Build::start(command)
         .context("running cargo")?
-        .wait_with_output()
+        .output()
         .await
         .context("waiting for cargo")?;
-    parse_compile_output(bin, &output)
+    let (module, said) = parse_compile_output(bin, &output);
+    module.map_err(|error| Unbuilt { said, error })
 }
 
 fn is_ci() -> bool {
@@ -380,9 +418,9 @@ fn carries_the_deployer(module: &[u8]) -> bool {
     module.windows(needle.len()).any(|window| window == needle)
 }
 
-/// The matching `wasm-bindgen` CLI on `PATH`, if installed. It runs compiled
-/// with optimizations, whereas the in-process library runs at the stack's
-/// own dev optimization level.
+/// The matching `wasm-bindgen` CLI on `PATH`, if installed, for local
+/// modules. It runs compiled with optimizations, whereas the in-process
+/// library runs at the stack's own dev optimization level.
 fn bindgen_cli() -> Option<&'static Path> {
     static CLI: OnceLock<Option<PathBuf>> = OnceLock::new();
     CLI.get_or_init(|| {
@@ -481,7 +519,7 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
     let bytes = fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
     if carries_the_deployer(&bytes) {
         return Err(Error::msg(format!(
-            "{} was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only: if you set `target.wasm32-unknown-unknown.rustflags`, add the flag there",
+            "{} was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only, and something set them elsewhere after Spelter did: check `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` and any cargo wrapper for the wasm32 build",
             wasm.display(),
             spelter::RUNTIME_FLAGS.join(" ")
         )));
@@ -489,10 +527,14 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
     fs::create_dir_all(cache)?;
     let staging = tempfile::tempdir_in(cache)?;
     let dir = staging.path();
-    if let Some(cli) = bindgen_cli() {
-        package_with_cli(cli, wasm, dir, local)?;
-    } else {
-        package_in_process(bytes, dir, local)?;
+    // A module that is uploaded, pinned or written out must not depend on
+    // what happens to be installed: the tool writes the same Wasm as the
+    // library and lays its JavaScript out differently, which changes the
+    // module's digest. Only a local module, which nothing records, takes
+    // the faster tool.
+    match bindgen_cli().filter(|_| local) {
+        Some(cli) => package_with_cli(cli, wasm, dir, local)?,
+        None => package_in_process(bytes, dir, local)?,
     }
     fs::write(dir.join("index.js"), include_str!("build/entry.mjs"))?;
     pin(staging, cache)

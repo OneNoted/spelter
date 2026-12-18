@@ -56,28 +56,10 @@ fn reusable_cluster_name() -> Result<Option<String>> {
     Ok(Some(name))
 }
 
-fn declared_namespaces(doc: &Document) -> Vec<String> {
-    let mut namespaces = Vec::new();
-    for resource in &doc.resources {
-        if resource.kind != "Kubernetes.Object" {
-            continue;
-        }
-        let Some(object) = resource
-            .inputs
-            .props
-            .get("manifest")
-            .and_then(|tree| tree.as_plain())
-        else {
-            continue;
-        };
-        if object["kind"] == "Namespace"
-            && let Some(name) = object["metadata"]["name"].as_str()
-        {
-            namespaces.push(name.to_owned());
-        }
-    }
-    namespaces
-}
+/// The ConfigMap, in `kube-system`, that says `cargo spelter dev` made a
+/// cluster. A dev session deploys into a cluster and destroys what it
+/// deployed, so it reuses only a cluster made for that.
+const MADE_BY_DEV: &str = "spelter-dev-cluster";
 
 impl Cluster {
     fn new(kind: Kind) -> Result<Self> {
@@ -132,7 +114,7 @@ impl Cluster {
             .any(|line| line.trim() == self.name))
     }
 
-    async fn start(&mut self, doc: &Document) -> Result<()> {
+    async fn start(&mut self) -> Result<()> {
         let kind = self.provider.kind()?;
         let mut reused = false;
         if self.reusable && self.exists(&kind).await? {
@@ -173,43 +155,21 @@ impl Cluster {
                     self.name
                 );
             }
-            // If an earlier session was killed without cleanup, wipe any
-            // stage namespaces this stack declares before redeploying so
-            // leftover pods, Secrets, PVCs or Jobs cannot leak into this run.
-            for namespace in declared_namespaces(doc) {
-                let exists = Command::new("kubectl")
-                    .env("KUBECONFIG", &self.config)
-                    .args(["--context", &self.context, "get", "namespace", &namespace])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .status()
-                    .await
-                    .is_ok_and(|s| s.success());
-                if exists {
-                    let deleted = Command::new("kubectl")
-                        .env("KUBECONFIG", &self.config)
-                        .args([
-                            "--context",
-                            &self.context,
-                            "delete",
-                            "namespace",
-                            &namespace,
-                            "--ignore-not-found=true",
-                            "--wait=true",
-                        ])
-                        .stdout(Stdio::null())
-                        .kill_on_drop(true)
-                        .status()
-                        .await
-                        .with_context(|| format!("clearing leftover namespace {namespace}"))?;
-                    if !deleted.success() {
-                        bail!(
-                            "could not clear leftover namespace {namespace} in {}",
-                            self.name
-                        );
-                    }
-                }
+            let ours = Command::new("kubectl")
+                .env("KUBECONFIG", &self.config)
+                .args(["--context", &self.context, "--namespace", "kube-system"])
+                .args(["get", "configmap", MADE_BY_DEV])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status()
+                .await
+                .is_ok_and(|status| status.success());
+            if !ours {
+                bail!(
+                    "kind cluster {name} was not made by cargo spelter dev, so it is not used: a dev session deploys into its cluster and destroys what it deployed. Give SPELTER_DEV_CLUSTER another name, or delete the cluster with `kind delete cluster --name {name}`",
+                    name = self.name
+                );
             }
             eprintln!("Reusing kind cluster {}", self.name);
             reused = true;
@@ -241,6 +201,20 @@ impl Cluster {
                 .success()
             {
                 bail!("kind could not start {}", self.name);
+            }
+            if self.reusable {
+                let marked = Command::new("kubectl")
+                    .env("KUBECONFIG", &self.config)
+                    .args(["--context", &self.context, "--namespace", "kube-system"])
+                    .args(["create", "configmap", MADE_BY_DEV])
+                    .stdout(Stdio::null())
+                    .kill_on_drop(true)
+                    .status()
+                    .await
+                    .context("marking the cluster as made by cargo spelter dev")?;
+                if !marked.success() {
+                    bail!("could not mark kind cluster {} as a dev cluster", self.name);
+                }
             }
         }
         self.provider.kind_cluster().await?;
@@ -420,8 +394,14 @@ impl Service {
     }
 }
 
-/// Keep the user's loopback port open across rollouts while `kubectl port-forward`
-/// reconnects to newly rolled pods on ephemeral backend ports.
+/// Keep the user's loopback port open across rollouts while `kubectl
+/// port-forward` is replaced by one to the newly rolled pods.
+///
+/// Between a pod stopping and the switch to the forward for its
+/// replacement, a connection through the old forward is closed without an
+/// answer. A request is sent again after the switch only if that can do
+/// no harm: see [`repeatable`]. Everything else is passed through as it
+/// comes, in both directions at once.
 struct ForwardProxy {
     port: u16,
     upstream: tokio::sync::watch::Sender<(u64, std::net::SocketAddr)>,
@@ -462,63 +442,88 @@ impl Drop for ForwardProxy {
     }
 }
 
+/// Whether what a client sent first is a whole request that may be sent a
+/// second time: a GET, HEAD or OPTIONS whose headers are complete and end
+/// what was sent. A request with a body, one still arriving, or one that
+/// changes something is sent once.
+fn repeatable(sent: &[u8]) -> bool {
+    [&b"GET "[..], b"HEAD ", b"OPTIONS "]
+        .iter()
+        .any(|method| sent.starts_with(method))
+        && sent.ends_with(b"\r\n\r\n")
+        && sent.windows(4).filter(|w| w == b"\r\n\r\n").count() == 1
+}
+
+/// Wait for the forward to be switched away from `generation`, for at
+/// most two seconds.
+async fn switched(
+    rx: &mut tokio::sync::watch::Receiver<(u64, std::net::SocketAddr)>,
+    generation: u64,
+) -> bool {
+    let changed = timeout(Duration::from_secs(2), async {
+        while rx.borrow().0 == generation {
+            if rx.changed().await.is_err() {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    matches!(changed, Ok(true))
+}
+
 async fn proxy_connection(
     mut client: tokio::net::TcpStream,
     mut rx: tokio::sync::watch::Receiver<(u64, std::net::SocketAddr)>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut initial = vec![0u8; 16 * 1024];
-    let first_len = match timeout(Duration::from_millis(50), client.read(&mut initial)).await {
+    // What the client sends first, if it sends at once. A protocol where
+    // the server speaks first sends nothing here.
+    let mut sent = vec![0u8; 16 * 1024];
+    let length = match timeout(Duration::from_millis(50), client.read(&mut sent)).await {
         Ok(Ok(0)) | Ok(Err(_)) => return,
-        Ok(Ok(n)) => Some(n),
-        Err(_) => None,
+        Ok(Ok(length)) => length,
+        Err(_) => 0,
     };
-    let Some(first_len) = first_len else {
-        let addr = rx.borrow().1;
-        if let Ok(mut backend) = tokio::net::TcpStream::connect(addr).await {
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
-        }
-        return;
-    };
-    let initial = &initial[..first_len];
+    sent.truncate(length);
+    let again = repeatable(&sent);
     let mut reply = vec![0u8; 16 * 1024];
     for attempt in 0..2 {
         let (generation, addr) = *rx.borrow_and_update();
-        let mut connected = tokio::net::TcpStream::connect(addr).await.ok();
-        let response_len = if let Some(backend) = connected.as_mut() {
-            if backend.write_all(initial).await.is_ok() {
-                match backend.read(&mut reply).await {
-                    Ok(n) if n > 0 => Some(n),
-                    _ => None,
-                }
-            } else {
-                None
+        let last = attempt == 1;
+        // A connection that is refused has taken nothing: any request may
+        // go to the next forward.
+        let Ok(mut backend) = tokio::net::TcpStream::connect(addr).await else {
+            if last || !switched(&mut rx, generation).await {
+                return;
             }
-        } else {
-            None
+            continue;
         };
-        if let (Some(mut backend), Some(n)) = (connected, response_len) {
-            if client.write_all(&reply[..n]).await.is_ok() {
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+        if backend.write_all(&sent).await.is_err() {
+            if last || !again || !switched(&mut rx, generation).await {
+                return;
             }
-            return;
+            continue;
         }
-        if attempt == 0 {
-            // The previous pod may have stopped accepting on SIGTERM right
-            // before the rollout switched port-forward to the replacement pod.
-            let changed = timeout(Duration::from_secs(2), async {
-                while rx.borrow().0 == generation {
-                    if rx.changed().await.is_err() {
-                        return false;
+        if again {
+            // The old pod may have stopped just before the rollout switched
+            // the forward: it then closes without a byte. Only a request
+            // that may be sent twice waits to see.
+            match backend.read(&mut reply).await {
+                Ok(length) if length > 0 => {
+                    if client.write_all(&reply[..length]).await.is_err() {
+                        return;
                     }
                 }
-                true
-            })
-            .await;
-            if matches!(changed, Ok(true)) {
-                continue;
+                _ => {
+                    if last || !switched(&mut rx, generation).await {
+                        return;
+                    }
+                    continue;
+                }
             }
         }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
         return;
     }
 }
@@ -596,8 +601,19 @@ async fn session(
         _ => (None, 0),
     };
     let mut service = Service::find(&doc, function)?;
-    cluster.start(&doc).await?;
-    cluster.deploy(app, stage, doc).await?;
+    cluster.start().await?;
+    cluster.deploy(app, stage, doc).await.map_err(|error| {
+        if !cluster.reusable {
+            return error;
+        }
+        // Nothing here deletes what it cannot show to be this session's.
+        // What an earlier session left, killed before it could clean up,
+        // is refused like anything else that exists already.
+        error.context(format!(
+            "deploying into the reused kind cluster {name}. If a dev session that was killed left objects there, delete the cluster with `kind delete cluster --name {name}` and start again",
+            name = cluster.name
+        ))
+    })?;
     if let DevTarget::Command { program, args } = target {
         let (mut forward, port) = service.forward(cluster, port, true).await?;
         let mut command = Command::new(program);
@@ -683,4 +699,195 @@ async fn run(app: &App, dev: Dev) -> Result<()> {
         cluster.remove()?;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn only_a_whole_request_that_changes_nothing_may_be_sent_twice() {
+        assert!(repeatable(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n"));
+        assert!(repeatable(b"HEAD /a HTTP/1.1\r\n\r\n"));
+        assert!(repeatable(b"OPTIONS * HTTP/1.1\r\n\r\n"));
+        // It changes something.
+        assert!(!repeatable(b"POST / HTTP/1.1\r\ncontent-length: 0\r\n\r\n"));
+        assert!(!repeatable(b"DELETE /a HTTP/1.1\r\n\r\n"));
+        // Its headers are still arriving, or more follows them.
+        assert!(!repeatable(b"GET / HTTP/1.1\r\nhost: x\r\n"));
+        assert!(!repeatable(
+            b"GET / HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n"
+        ));
+        assert!(!repeatable(b"GET / HTTP/1.1\r\n\r\nbody"));
+        // The server speaks first.
+        assert!(!repeatable(b""));
+    }
+
+    /// A backend that reads a request with a `content-length` body and
+    /// answers with the number of body bytes it read.
+    async fn counting(listener: TcpListener, requests: Arc<AtomicUsize>) {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let (head, length) = loop {
+                    let Ok(n) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    received.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&received[..end]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (end + 4, length);
+                    }
+                };
+                while received.len() < head + length {
+                    let Ok(n) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    received.extend_from_slice(&buffer[..n]);
+                }
+                requests.fetch_add(1, Ordering::SeqCst);
+                let body = length.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    }
+
+    /// A backend as a forward to a pod that has stopped: it takes the
+    /// request and closes without a byte.
+    async fn gone(listener: TcpListener, requests: Arc<AtomicUsize>) {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 8192];
+                if stream.read(&mut buffer).await.is_ok_and(|n| n > 0) {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    }
+
+    async fn listen() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    async fn ask(port: u16, request: Vec<u8>) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream.write_all(&request).await.unwrap();
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply).await;
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_body_larger_than_the_first_read_is_passed_through_as_it_comes() {
+        let (listener, backend) = listen().await;
+        let served = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(counting(listener, served.clone()));
+        let proxy = ForwardProxy::bind(0, backend).await.unwrap();
+        let body = vec![b'x'; 200 * 1024];
+        let mut request = format!(
+            "POST /len HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&body);
+        let reply = timeout(Duration::from_secs(10), ask(proxy.port, request))
+            .await
+            .expect("the proxy waited for an answer before passing the body on");
+        assert!(reply.ends_with("204800"), "{reply}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_get_cut_off_by_a_stopped_pod_is_answered_after_the_switch() {
+        let (old, old_port) = listen().await;
+        let (new, new_port) = listen().await;
+        let (lost, served) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        tokio::spawn(gone(old, lost.clone()));
+        tokio::spawn(counting(new, served.clone()));
+        let proxy = ForwardProxy::bind(0, old_port).await.unwrap();
+        let port = proxy.port;
+        let asked = tokio::spawn(ask(port, b"GET / HTTP/1.1\r\nhost: x\r\n\r\n".to_vec()));
+        while lost.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        proxy.switch(new_port);
+        let reply = timeout(Duration::from_secs(10), asked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_post_cut_off_by_a_stopped_pod_is_never_sent_to_another() {
+        let (old, old_port) = listen().await;
+        let (new, new_port) = listen().await;
+        let (lost, served) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        tokio::spawn(gone(old, lost.clone()));
+        tokio::spawn(counting(new, served.clone()));
+        let proxy = ForwardProxy::bind(0, old_port).await.unwrap();
+        let port = proxy.port;
+        let request = b"POST /pay HTTP/1.1\r\ncontent-length: 2\r\n\r\nok".to_vec();
+        let asked = tokio::spawn(ask(port, request));
+        while lost.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        proxy.switch(new_port);
+        let reply = timeout(Duration::from_secs(10), asked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.is_empty(), "{reply}");
+        assert_eq!(
+            served.load(Ordering::SeqCst),
+            0,
+            "the request was sent twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_refused_takes_nothing_so_any_request_waits_for_the_switch() {
+        let (closed, closed_port) = listen().await;
+        drop(closed);
+        let (new, new_port) = listen().await;
+        let served = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(counting(new, served.clone()));
+        let proxy = ForwardProxy::bind(0, closed_port).await.unwrap();
+        let port = proxy.port;
+        let request = b"POST /pay HTTP/1.1\r\ncontent-length: 2\r\n\r\nok".to_vec();
+        let asked = tokio::spawn(ask(port, request));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        proxy.switch(new_port);
+        let reply = timeout(Duration::from_secs(10), asked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+    }
 }

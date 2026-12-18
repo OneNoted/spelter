@@ -219,11 +219,17 @@ concurrent host load (21.15–25.69). Single fresh runs of `links` dropped from
   `periodSeconds: 1` and `minReadySeconds: 0` strictly in `Phase::Dev` saved
   ~3.5–4 s per starter rollout and ~7–8 s on `links`; keeping the user's
   loopback port open behind a local TCP proxy while swapping `kubectl
-  port-forward` eliminated all 9/9 failed edit polls.
+  port-forward` eliminated all 9/9 failed edit polls. The proxy passes
+  bytes both ways as they come and sends again only a GET, HEAD or OPTIONS
+  that a stopping pod cut off; as first written it held back a request's
+  body until the pod answered, which hung any larger than 16 KiB.
 - **Opt-in reusable kind cluster (`SPELTER_DEV_CLUSTER`)**: skipping
   `kind create cluster` (~34.6 s) while destroying stack resources on exit
-  and clearing stale declared namespaces on startup cut Kubernetes warm starts
-  from 42.185 s to 3.118 s (-39.1 s).
+  cut Kubernetes warm starts from 42.185 s to 3.118 s (-39.1 s). As first
+  written it also deleted, at startup, every namespace the stack declares
+  by name; a review showed that takes other people's namespaces, and it was
+  removed. A session now reuses only a cluster `cargo spelter dev` made and
+  deletes nothing it cannot show to be its own.
 - **Progress output on stderr**: omitting `--quiet` for non-`--json` native
   and target builds eliminated the 20–60 s silent startup window without
   altering `--json` streams.
