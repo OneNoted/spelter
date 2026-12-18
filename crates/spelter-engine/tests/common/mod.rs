@@ -81,6 +81,14 @@ pub struct CloudState {
     pub held: BTreeMap<String, String>,
     /// The controllers that act on a widget as it goes, by its name.
     pub acts: BTreeMap<String, Vec<String>>,
+    /// What a write of a widget takes that could not be looked into, by
+    /// its name.
+    pub takes_unseen: BTreeMap<String, Vec<String>>,
+    /// What deleting a widget loses of its own, reported with what goes,
+    /// by its name.
+    pub own_loss: BTreeMap<String, String>,
+    /// Every deletion asked what goes with it: the widget and the reason.
+    pub reasons: Vec<(String, spelter_core::DeleteReason)>,
 }
 
 /// The pretend cloud, and the provider of everything in it.
@@ -252,6 +260,15 @@ impl Provider for Cloud {
             let mut contents = spelter_core::Contents::default();
             self.state().asked += 1;
             let own = name_of(props, &target.identity);
+            self.state().reasons.push((own.clone(), target.reason));
+            let loss = self.state().own_loss.get(&own).cloned();
+            if let Some(loses) = loss {
+                let namespace = self.state().namespace.clone();
+                contents.objects.push(spelter_core::Inside {
+                    loses: Some(loses),
+                    ..spelter_core::Inside::at(format!("{namespace}{own}"))
+                });
+            }
             {
                 let cloud = self.state();
                 contents.waits = cloud
@@ -270,24 +287,25 @@ impl Provider for Cloud {
             let prefix = format!("{own}/");
             let cloud = self.state();
             let extra = cloud.extra.get(&own).cloned().unwrap_or_default();
-            contents.objects = cloud
-                .widgets
-                .iter()
-                .filter(|(name, _)| name.starts_with(&prefix) || extra.contains(name))
-                .map(|(name, widget)| spelter_core::Inside {
-                    address: format!("{}{name}", cloud.namespace),
-                    destination: far.then(|| "far".to_owned()),
-                    loses: widget.holds.clone(),
-                    with: widget
-                        .with
-                        .iter()
-                        .map(|with| format!("{}{with}", cloud.namespace))
-                        .collect(),
-                    kind: widget.kind.clone(),
-                    held: cloud.held.get(name).cloned(),
-                    acts: cloud.acts.get(name).cloned().unwrap_or_default(),
-                })
-                .collect();
+            contents.objects.extend(
+                cloud
+                    .widgets
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(&prefix) || extra.contains(name))
+                    .map(|(name, widget)| spelter_core::Inside {
+                        address: format!("{}{name}", cloud.namespace),
+                        destination: far.then(|| "far".to_owned()),
+                        loses: widget.holds.clone(),
+                        with: widget
+                            .with
+                            .iter()
+                            .map(|with| format!("{}{with}", cloud.namespace))
+                            .collect(),
+                        kind: widget.kind.clone(),
+                        held: cloud.held.get(name).cloned(),
+                        acts: cloud.acts.get(name).cloned().unwrap_or_default(),
+                    }),
+            );
             contents.spared = text(props.get("spared"))
                 .map(|what| spelter_core::Unseen {
                     what,
@@ -412,10 +430,11 @@ impl Provider for Cloud {
                     Some(Tree::String(note)) => vec![note.clone()],
                     _ => Vec::new(),
                 },
-                // An update of a widget the cloud says takes others with it
-                // reports those that are there.
-                takes: match (request.prior, props.get("name")) {
-                    (Some(_), Some(Tree::String(name))) => {
+                // A write of a widget the cloud says takes others with it
+                // reports those that are there, and what it could not look
+                // into.
+                takes: match props.get("name") {
+                    Some(Tree::String(name)) => {
                         let cloud = self.state();
                         spelter_core::Contents {
                             objects: cloud
@@ -432,6 +451,16 @@ impl Provider for Cloud {
                                             cloud.namespace
                                         ))
                                     })
+                                })
+                                .collect(),
+                            unseen: cloud
+                                .takes_unseen
+                                .get(name.as_str())
+                                .into_iter()
+                                .flatten()
+                                .map(|what| spelter_core::Unseen {
+                                    what: what.clone(),
+                                    why: "this identity may not list them".into(),
                                 })
                                 .collect(),
                             ..Default::default()
@@ -471,11 +500,9 @@ impl Provider for Cloud {
             }
             let props = &request.inputs.props;
             let name = name_of(props, &request.identity);
-            if request.prior.is_some() {
-                // An update deletes what the cloud says it takes.
-                for taken in cloud.takes.get(&name).cloned().unwrap_or_default() {
-                    cloud.widgets.remove(&taken);
-                }
+            // A write deletes what the cloud says it takes.
+            for taken in cloud.takes.get(&name).cloned().unwrap_or_default() {
+                cloud.widgets.remove(&taken);
             }
             let token = match props.get("token") {
                 Some(Tree::Leaf(hidden)) => hidden.expose().as_str().map(str::to_string),

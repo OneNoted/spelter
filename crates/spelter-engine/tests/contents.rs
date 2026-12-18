@@ -998,3 +998,380 @@ fn many_objects_of_one_kind_are_counted() {
     let json = serde_json::to_value(&plan).unwrap();
     assert_eq!(json.to_string().matches("\"address\":\"box/s").count(), 9);
 }
+
+/// A deletion that lets go of an object another deletion takes goes
+/// first: the object goes only once both are gone, and the one that takes
+/// it can only take it last. Here the box takes box/shared, which the
+/// other widget also holds but does not take with it, so the other goes
+/// first, and the plan says so.
+#[test]
+fn a_deletion_that_lets_go_goes_first() {
+    let world = World::new();
+    let boxed = with(container("Box", "box"), "destroy");
+    let other = with(widget("Other", json!({"name": "other"})), "destroy");
+    world.deploy(&document(json!([boxed, other]))).unwrap();
+    stray(&world, "box/shared", None);
+    world
+        .cloud
+        .state()
+        .widgets
+        .get_mut("box/shared")
+        .unwrap()
+        .with = vec!["other".into()];
+    let plan = destroy_plan(&world).unwrap();
+    let change = plan.change("Box").unwrap();
+    assert_eq!(change.after, ["Other"]);
+    assert!(
+        plan.to_string()
+            .contains("this also deletes box/shared, not declared by this stack"),
+        "{plan}"
+    );
+    world.cloud.clear_log();
+    world.destroy("unit").unwrap();
+    let log = world.cloud.log();
+    let at = |id: &str| log.iter().position(|line| *line == format!("delete {id}"));
+    assert!(at("Other") < at("Box"), "{log:?}");
+    assert!(world.cloud.names().is_empty(), "{:?}", world.cloud.names());
+}
+
+/// An object another stack holds is never deleted with this one's, with
+/// the program's word or without, and a later destroy is said to be
+/// refused for it.
+#[test]
+fn what_another_stack_holds_is_never_taken() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([with(container("Box", "box"), "destroy")])))
+        .unwrap();
+    stray(&world, "box/theirs", None);
+    world
+        .cloud
+        .state()
+        .held
+        .insert("box/theirs".into(), "stack shop, stage prod".into());
+    assert_eq!(
+        said(destroy_plan(&world)),
+        "Box: this plan deletes box, which takes box/theirs with it, and that object is held by stack shop, stage prod: Spelter deletes nothing another stack holds, with the program's word or without. Delete it from that stack first, or keep box"
+    );
+    assert!(world.cloud.get("box/theirs").is_some());
+    let foretold = foretold(
+        &World::on(world.cloud.clone(), world.state.clone()),
+        &document(json!([with(container("Box", "box"), "destroy")])),
+        "Box",
+    );
+    assert!(foretold.is_empty(), "{foretold:?}");
+}
+
+/// What acts on a declared object as it goes is named under its removal
+/// and refuses nothing; what acts on an object that goes along with
+/// another could not be looked into, and needs the word on a deletion
+/// that takes it. The word on the inner object covers what is said about
+/// it when the plan deletes it itself.
+#[test]
+fn a_controller_that_acts_is_named_on_its_own_object_and_unseen_on_another() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([container("Box", "box")])))
+        .unwrap();
+    world
+        .cloud
+        .state()
+        .acts
+        .insert("box".into(), vec!["finalizer example.org/drop".into()]);
+    let plan = said(world.plan(&document(json!([]))));
+    assert!(
+        plan.contains(
+            "its controller acts when it goes: finalizer example.org/drop; what that does is not shown"
+        ),
+        "{plan}"
+    );
+    world.cloud.state().acts.clear();
+
+    stray(&world, "box/inner", None);
+    world.cloud.state().acts.insert(
+        "box/inner".into(),
+        vec!["finalizer example.org/drop".into()],
+    );
+    assert_eq!(
+        said(world.plan(&document(json!([])))),
+        "Box: this plan deletes box, which takes with it what could not be looked into: what the controller of finalizer example.org/drop does when box/inner goes (a controller acts on the object as it goes, and no plan can see what that does). Declare Box again, saying on it that it may be deleted with whatever it holds or that it is kept, and deploy that first: a removal reads that choice from state"
+    );
+    // Declared and deleted by the plan itself, with the word on it: its
+    // own removal names the controller, and the box needs no word for it.
+    let inner = with(widget("Inner", json!({"name": "box/inner"})), "destroy");
+    let world = World::new();
+    world
+        .deploy(&document(json!([container("Box", "box"), inner])))
+        .unwrap();
+    world.cloud.state().acts.insert(
+        "box/inner".into(),
+        vec!["finalizer example.org/drop".into()],
+    );
+    let plan = said(destroy_plan(&world));
+    assert!(
+        plan.contains("- Inner (Test.Widget)")
+            && plan.contains(
+                "its controller acts when it goes: finalizer example.org/drop; what that does is not shown"
+            )
+            && !plan.contains("could not be looked into"),
+        "{plan}"
+    );
+}
+
+/// A deletion's own object may report a loss of its own, decided like any
+/// other: refused without the word, said with it.
+#[test]
+fn a_deletion_that_loses_data_of_its_own_needs_the_word() {
+    let world = World::new();
+    let disk = |word: Option<&str>| {
+        let disk = widget("Disk", json!({"name": "disk"}));
+        document(json!([match word {
+            Some(word) => with(disk, word),
+            None => disk,
+        }]))
+    };
+    world.deploy(&disk(None)).unwrap();
+    world
+        .cloud
+        .state()
+        .own_loss
+        .insert("disk".into(), "the data in it".into());
+    assert_eq!(
+        said(world.plan(&document(json!([])))),
+        "Disk: this plan deletes disk, which takes with it the data in it. Declare Disk again, saying on it that it may be deleted with whatever it holds or that it is kept, and deploy that first: a removal reads that choice from state"
+    );
+    world.deploy(&disk(Some("destroy"))).unwrap();
+    let plan = said(world.plan(&document(json!([]))));
+    assert!(
+        plan.contains("    this also deletes the data in it\n"),
+        "{plan}"
+    );
+    world.deploy(&document(json!([]))).unwrap();
+    assert!(world.cloud.get("disk").is_none());
+}
+
+/// Less than the plan showed means gone already, and nothing else: an
+/// object the plan named that the deletion no longer takes, and that is
+/// still there, stops it, in a saved plan and in a deploy.
+#[test]
+fn less_than_the_plan_showed_is_refused_unless_gone() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([container("Box", "box")])))
+        .unwrap();
+    stray(&world, "loose", None);
+    world
+        .cloud
+        .state()
+        .extra
+        .insert("box".into(), vec!["loose".into()]);
+    let empty = Document::read(&destroyed()).unwrap();
+    let mut engine = world.engine();
+    engine.options.destroying = true;
+    let (_, saved) = block_on(engine.save(&empty)).unwrap();
+    let plan = destroy_plan(&world).unwrap();
+    world.cloud.state().extra.clear();
+    let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "Box would now leave loose, which the review showed going with it. Plan again"
+    );
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "deleting box would now leave loose, which the plan showed going with it. Plan again"
+        ),
+        "{error}"
+    );
+    assert!(world.cloud.get("box").is_some() && world.cloud.get("loose").is_some());
+}
+
+/// The check just before a deletion refuses an object that appeared since
+/// the plan, when it would go: that is, when everything it goes with goes,
+/// as the plan showed. One that something staying holds back stays, and
+/// is not refused.
+#[test]
+fn an_object_with_several_holders_that_appears_is_refused_only_if_it_goes() {
+    for (holder, refused) in [("other", true), ("keeper", false)] {
+        let world = World::new();
+        let boxed = with(container("Box", "box"), "destroy");
+        let other = with(widget("Other", json!({"name": "other"})), "destroy");
+        world.deploy(&document(json!([boxed, other]))).unwrap();
+        stray(&world, "keeper", None);
+        let plan = destroy_plan(&world).unwrap();
+        stray(&world, "box/late", None);
+        world
+            .cloud
+            .state()
+            .widgets
+            .get_mut("box/late")
+            .unwrap()
+            .with = vec![holder.into()];
+        let result = block_on(world.engine().apply(plan, &ApproveAll));
+        assert_eq!(result.is_err(), refused, "{holder}: {result:?}");
+        if refused {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("would now also delete box/late, which the plan did not show"),
+            );
+        }
+    }
+}
+
+/// What an update takes at a destination of its own is shown there, and
+/// the check just before the update finds it there.
+#[test]
+fn what_an_update_takes_is_shown_at_its_destination() {
+    let mut world = World::new();
+    world.providers.insert(
+        "Test.Far",
+        Some("test-cloud"),
+        Arc::new(Far(world.cloud.clone())),
+    );
+    let set = |size: u64| {
+        document(json!([with(
+            json!({"id": "Set", "type": "Test.Far", "props": {"name": "set", "size": size}}),
+            "destroy"
+        )]))
+    };
+    world.deploy(&set(2)).unwrap();
+    stray(&world, "set-claim-1", None);
+    world
+        .cloud
+        .state()
+        .takes
+        .insert("set".into(), vec!["set-claim-1".into()]);
+    let plan = world.plan(&set(1)).unwrap();
+    let change = plan.change("Set").unwrap();
+    assert_eq!(change.destination.as_deref(), Some("far"));
+    assert!(
+        plan.to_string()
+            .contains("this also deletes set-claim-1, not declared by this stack"),
+        "{plan}"
+    );
+    block_on(world.engine().apply(plan, &ApproveAll)).unwrap();
+    assert!(world.cloud.get("set-claim-1").is_none());
+}
+
+/// What holds data is said, never counted away with others of its kind.
+#[test]
+fn data_is_never_counted() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([with(container("Box", "box"), "destroy")])))
+        .unwrap();
+    for i in 0..7 {
+        let name = format!("box/v{i}");
+        stray(&world, &name, Some("the data in it"));
+        world.cloud.state().widgets.get_mut(&name).unwrap().kind =
+            Some("core/PersistentVolume".into());
+    }
+    let text = destroy_plan(&world).unwrap().to_string();
+    assert_eq!(text.matches("this also deletes box/v").count(), 7, "{text}");
+    assert!(!text.contains("more core/PersistentVolume"), "{text}");
+}
+
+/// An update that takes only what could not be looked into needs the word
+/// as one that takes an object does.
+#[test]
+fn an_update_that_takes_only_what_could_not_be_looked_into_needs_the_word() {
+    let world = World::new();
+    let set = |size: u64, word: Option<&str>| {
+        let set = widget("Set", json!({"name": "set", "size": size}));
+        document(json!([match word {
+            Some(word) => with(set, word),
+            None => set,
+        }]))
+    };
+    world.deploy(&set(2, None)).unwrap();
+    world
+        .cloud
+        .state()
+        .takes_unseen
+        .insert("set".into(), vec!["the widgets in set/locked".into()]);
+    assert_eq!(
+        said(world.plan(&set(1, None))),
+        "Set: this plan updates set, which takes with it what could not be looked into: the widgets in set/locked (this identity may not list them). Say on Set that its update may delete what goes with it, or change the update so that it keeps it"
+    );
+    let plan = said(world.plan(&set(1, Some("destroy"))));
+    assert!(
+        plan.contains("this also deletes what could not be looked into: the widgets in set/locked"),
+        "{plan}"
+    );
+}
+
+/// The provider is told why a replaced object goes: one that makes way
+/// for its replacement goes first, and another goes once the replacement
+/// is in place.
+#[test]
+fn a_replacement_tells_the_provider_why_the_old_object_goes() {
+    for (first, reason) in [
+        (true, spelter_core::DeleteReason::MakingWay),
+        (false, spelter_core::DeleteReason::Replaced),
+    ] {
+        let world = World::new();
+        world
+            .deploy(&document(json!([widget("Thing", json!({"name": "one"}))])))
+            .unwrap();
+        world.cloud.state().delete_first = first;
+        world.cloud.state().reasons.clear();
+        world
+            .plan(&document(json!([widget("Thing", json!({"name": "two"}))])))
+            .unwrap();
+        assert_eq!(
+            world.cloud.state().reasons,
+            [("one".to_owned(), reason)],
+            "delete first: {first}"
+        );
+    }
+}
+
+/// A create can take too: a write that has the service delete something,
+/// such as an autoscaler's bound, is decided by the tiers like an update,
+/// and asked again just before it is made.
+#[test]
+fn a_create_that_takes_is_decided_as_an_update() {
+    let world = World::new();
+    stray(&world, "set-claim-1", Some("the data in it"));
+    world
+        .cloud
+        .state()
+        .takes
+        .insert("scaler".into(), vec!["set-claim-1".into()]);
+    let scaler = widget("Scaler", json!({"name": "scaler"}));
+    let refused = said(world.plan(&document(json!([scaler.clone()]))));
+    assert!(
+        refused.starts_with(
+            "Scaler: this plan updates scaler, which takes with it set-claim-1 (the data in it)"
+        ),
+        "{refused}"
+    );
+    let plan = world
+        .plan(&document(json!([with(scaler.clone(), "destroy")])))
+        .unwrap();
+    assert!(
+        plan.to_string().contains(
+            "this also deletes set-claim-1, not declared by this stack, and the data in it"
+        ),
+        "{plan}"
+    );
+    stray(&world, "set-claim-2", None);
+    world.cloud.state().takes.insert(
+        "scaler".into(),
+        vec!["set-claim-1".into(), "set-claim-2".into()],
+    );
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("would now also delete set-claim-2, which the plan did not show"),
+        "{error}"
+    );
+    assert!(world.cloud.get("scaler").is_none() && world.cloud.get("set-claim-1").is_some());
+}
