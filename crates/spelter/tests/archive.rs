@@ -36,6 +36,7 @@ async fn state_moves_between_stores_with_outputs_and_no_provider_writes() {
     let mut invalid = archive.clone();
     invalid.format = spelter_core::ArchiveFormat::Plain(2);
     assert!(app.import_state(&opts, &invalid).await.is_err());
+    assert!(app.export_state(&opts).await.unwrap().is_empty());
     app.import_state(&opts, &archive).await.unwrap();
     app.import_state(&opts, &archive).await.unwrap();
     assert_eq!(archive, app.export_state(&opts).await.unwrap());

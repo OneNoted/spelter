@@ -1090,6 +1090,9 @@ async fn every_install_checks_the_source_before_publishing() -> Result<()> {
     let good = app(slot(1, 0, false));
     assert!(app(slot(1, 0, true)).deploy(&opts).await.is_err());
     assert!(good.state_protection(&opts).await?.is_none());
+    // Explicit conversion checks the projected archive once more before publication.
+    assert!(app(slot(1, 2, false)).protect_state(&opts).await.is_err());
+    assert!(good.state_protection(&opts).await?.is_none());
     good.deploy(&opts).await?;
     let before = good.export_state(&opts).await?;
     assert!(good.rewrap_state(&opts, &slot(1, 0, true)).await.is_err());
