@@ -364,6 +364,19 @@ impl Scope {
         }
     }
 
+    /// The removal policy a resource gets when it is added to this scope:
+    /// its own choice, else whichever of the scope's and its type's
+    /// [`default_removal`](Resource::default_removal) keeps more. A
+    /// declaration that must know what will be kept asks here, so that it
+    /// and [`Scope::add`] agree.
+    pub fn removal_of<R: Resource>(&self, resource: &R) -> RemovalPolicy {
+        resource
+            .declaration()
+            .removal
+            .or_else(|| stronger(self.removal, resource.default_removal()))
+            .unwrap_or_default()
+    }
+
     /// Override the deploy's adoption flag for this scope and its children.
     /// Individual resource declarations take precedence.
     #[must_use]

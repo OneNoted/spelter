@@ -109,21 +109,6 @@ struct Removal {
     kept: Vec<(String, &'static str)>,
 }
 
-/// The policy a resource is added with: its own choice, else whichever of
-/// its scope's and its type's keeps more, as `Scope::add` decides it.
-fn effective(
-    own: Option<RemovalPolicy>,
-    scope: RemovalPolicy,
-    default: RemovalPolicy,
-) -> RemovalPolicy {
-    use RemovalPolicy::{Destroy, Protect, Retain};
-    own.unwrap_or(match (scope, default) {
-        (Protect, _) | (_, Protect) => Protect,
-        (Retain, _) | (_, Retain) => Retain,
-        (Destroy, Destroy) => Destroy,
-    })
-}
-
 impl Namespace {
     /// Borrow an existing namespace. Spelter manages only the objects
     /// that you add inside it.
@@ -218,19 +203,20 @@ impl Namespace {
         self
     }
 
-    /// Note something declared in this namespace with its own policy, if it
-    /// chose one, and its type's default.
-    fn note(&self, id: &str, own: Option<RemovalPolicy>, default: RemovalPolicy) {
-        if effective(own, self.cx.removal_policy(), default) == RemovalPolicy::Destroy {
+    /// Note something declared in this namespace that will be kept, with
+    /// the policy it is added with, as `Scope::add` decides it.
+    pub(crate) fn note<R: Resource>(&self, resource: &R) {
+        if self.cx.removal_of(resource) == RemovalPolicy::Destroy {
             return;
         }
-        let why = match own {
+        let why = match resource.declaration().removal() {
             Some(RemovalPolicy::Protect) => "protected",
             Some(_) => "retained",
-            None if default != RemovalPolicy::Destroy => "holds data",
+            None if resource.default_removal() != RemovalPolicy::Destroy => "holds data",
             None => "kept by its scope",
         };
-        self.removal.lock().unwrap().kept.push((id.to_owned(), why));
+        let id = resource.declaration().id().to_owned();
+        self.removal.lock().unwrap().kept.push((id, why));
     }
 
     /// An object declared in this namespace. In a namespace declared to go,
@@ -243,15 +229,8 @@ impl Namespace {
             }
             _ => object,
         };
-        let own = object.declaration().removal();
-        self.note(object.declaration().id(), own, object.default_removal());
+        self.note(&object);
         object
-    }
-
-    /// A workload declared in this namespace, with its own policy if it
-    /// chose one. What goes with it follows it.
-    pub(crate) fn note_workload(&self, id: &str, own: Option<RemovalPolicy>) {
-        self.note(id, own, RemovalPolicy::Destroy);
     }
 
     /// Give each stage a dedicated namespace. Preserve case and separators

@@ -899,7 +899,7 @@ impl Namespace {
         let mut workload = workload.renamed_from(format!("{id}/Workload"));
         // What is completed at the settle step keeps this source location.
         let scope = at_caller(&self.cx);
-        self.note_workload(&id, Resource::declaration(&workload).removal());
+        self.note(&workload);
         let (rust, port, ready) = (workload.rust(), workload.port(), workload.reports_ready());
         let first = workload.runs_first();
         let given = W::grants(&self.cx);
