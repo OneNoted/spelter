@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
-use spelter_cloudflare::worker::{Method, Request, Response, Service, Worker};
+use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2};
 
 /// What the queue carries.
@@ -430,6 +430,13 @@ pub fn the_calls() -> Vec<Call> {
         Fetch(s("POST"), s("/echo"), s("a body")),
         Fetch(s("GET"), s("https://elsewhere.example/full"), s("")),
         Fetch(s("GET"), s("/status"), s("")),
+        Fetch(s("PUT"), s("/created"), s("milk")),
+        Fetch(s("PATCH"), s("/echo?x=1&x=2"), s("a\0é")),
+        Fetch(s("POST"), s("/binary"), s("")),
+        Fetch(s("DELETE"), s("/gone"), s("")),
+        Fetch(s("OPTIONS"), s("/echo"), s("")),
+        Fetch(s("HEAD"), s("/echo"), s("")),
+        Fetch(s("GET"), s("/echo"), s("unexpected")),
         Fetch(s("GET"), s("/fail"), s("")),
     ]);
     calls
@@ -521,7 +528,10 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
         }
         Fetch(method, uri, body) => {
             let method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET);
-            let request = Request::new(method, uri, body.clone());
+            let mut request = Request::new(method, uri, body.clone());
+            request
+                .headers_mut()
+                .insert("x-probe", "a,b".parse().unwrap());
             match deps.echo.fetch(request).await {
                 Ok(response) => {
                     let status = response.status().as_u16();
@@ -530,12 +540,17 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
                         .get("content-type")
                         .and_then(|value| value.to_str().ok())
                         .map(str::to_owned);
-                    let body = response.text_body().await;
+                    let header = response
+                        .headers()
+                        .get("x-reply")
+                        .map(|v| v.as_bytes().to_vec());
+                    let body = response.into_inner().into_body().bytes().await;
                     Answer::of(body, |body| {
                         Answer::Json(serde_json::json!({
                             "status": status,
                             "content_type": content_type,
-                            "body": body,
+                            "header": header,
+                            "body": body.as_ref(),
                         }))
                     })
                 }
@@ -687,6 +702,16 @@ async fn receive(deps: &CallsDeps, batch: queues::Batch<Letters>) -> Result<()> 
 /// of its own, or an error.
 pub async fn echo(_: &(), request: Request) -> Result<Response> {
     match request.path() {
+        "/created" => {
+            let header = request.headers().get("x-probe").cloned();
+            let mut response = Response::text(StatusCode::CREATED, request.text().await?);
+            if let Some(value) = header {
+                response.headers_mut().insert("x-reply", value);
+            }
+            Ok(response)
+        }
+        "/gone" => Ok(Response::new(StatusCode::NO_CONTENT, "")),
+        "/binary" => Ok(Response::new(StatusCode::OK, vec![0, 255, 1])),
         "/status" => Ok(Response::error("a teapot", 418)),
         "/fail" => Err(spelter::Error::not_found("nothing at /fail")),
         _ => {

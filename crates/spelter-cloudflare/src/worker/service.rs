@@ -165,12 +165,27 @@ impl<W> Service<W> {
             // it: 500, `INTERNAL SERVER ERROR`, no content type. The
             // error itself stays in the bound Worker.
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Target::Answering(answer) => Ok(answer(request).await.unwrap_or_else(|_| {
-                Response::new(
-                    http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL SERVER ERROR",
-                )
-            })),
+            Target::Answering(answer) => {
+                use http_body::Body as _;
+                let head = request.method() == http::Method::HEAD;
+                if (head || request.method() == http::Method::GET)
+                    && !request.body().is_end_stream()
+                {
+                    return Err(spelter::Error::msg(
+                        "Request with a GET or HEAD method cannot have a body.",
+                    ));
+                }
+                let mut response = answer(request).await.unwrap_or_else(|_| {
+                    Response::new(
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "INTERNAL SERVER ERROR",
+                    )
+                });
+                if head {
+                    *response.body_mut() = Body::empty();
+                }
+                Ok(response)
+            }
         }
     }
 }
