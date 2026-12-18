@@ -1556,6 +1556,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                     self.orphan_safe(&BTreeSet::from([uid.clone()]), &manifest.key())
                         .await?;
                 }
+                if definition {
+                    self.definition_safe(manifest.name(), &manifest.as_json()["spec"])
+                        .await?;
+                }
                 let revision = if definition {
                     orphaning(&api, &object).await?
                 } else {

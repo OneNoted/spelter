@@ -1969,19 +1969,10 @@ impl Kubernetes {
             Err(kube::Error::Api(status)) if status.code == 403 => return Ok(()),
             Err(error) => return Err(classify(error)),
         };
-        let now = k8s_openapi::jiff::Timestamp::now();
         for definition in definitions {
-            let established = definition.status.as_ref().and_then(|status| {
-                status.conditions.iter().flatten().find(|condition| {
-                    condition.type_ == "Established" && condition.status == "True"
-                })
-            });
-            let Some(since) =
-                established.and_then(|condition| condition.last_transition_time.clone())
-            else {
+            let Some(age) = established_age(&definition) else {
                 continue;
             };
-            let age = now.duration_since(since.0).as_secs().max(0) as u64;
             if age >= UNWATCHED.as_secs() {
                 continue;
             }
@@ -2028,6 +2019,40 @@ impl Kubernetes {
         Ok(())
     }
 
+    /// Wait, while the definition `name` was served less than
+    /// [`UNWATCHED`] ago and has custom resources, before it is deleted:
+    /// its custom resources go with it, but what they own goes only with
+    /// them once the garbage collector watches their kind, and a kind that
+    /// stops being served first is never watched, so what they own would
+    /// stay for good.
+    pub(crate) async fn definition_safe(&self, name: &str, spec: &serde_json::Value) -> Result<()> {
+        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+        let client = self.session().await?.client.clone();
+        let Some(definition) = Api::<CustomResourceDefinition>::all(client.clone())
+            .get_opt(name)
+            .await
+            .map_err(classify)?
+        else {
+            return Ok(());
+        };
+        let Some(age) = established_age(&definition) else {
+            return Ok(());
+        };
+        if age >= UNWATCHED.as_secs() {
+            return Ok(());
+        }
+        let mut found = Going::new(self, String::new()).await?;
+        found.definition(self, spec).await?;
+        if found.objects.is_empty() && found.unseen.is_empty() {
+            return Ok(());
+        }
+        Err(Error::not_ready(format!(
+            "deleting {name} waits {}s more: the garbage collector starts to watch a kind up to {}s after it is served, and deletes what a custom resource owns only once it does",
+            UNWATCHED.as_secs() - age,
+            UNWATCHED.as_secs(),
+        )))
+    }
+
     /// Whether each object at `addresses`, as [`key`] gives them, is still
     /// there and not being deleted. A kind the server no longer serves has
     /// no objects; one that may not be read may still be there.
@@ -2068,6 +2093,23 @@ impl Kubernetes {
         }
         Ok(there)
     }
+}
+
+/// How many seconds ago a definition was established, by the API server's
+/// clock as its condition says it and this machine's now.
+fn established_age(
+    definition: &k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition,
+) -> Option<u64> {
+    let established = definition
+        .status
+        .as_ref()?
+        .conditions
+        .iter()
+        .flatten()
+        .find(|condition| condition.type_ == "Established" && condition.status == "True")?;
+    let since = established.last_transition_time.clone()?;
+    let now = k8s_openapi::jiff::Timestamp::now();
+    Some(now.duration_since(since.0).as_secs().max(0) as u64)
 }
 
 /// The UID of `live`, if there is one.
@@ -2643,6 +2685,148 @@ mod tests {
             conditions(&read, at("shared"), &outside, &BTreeSet::new()),
             ["core/Deployment/shop/web", "core/Thing/-/elsewhere"]
         );
+    }
+
+    /// What Kubernetes puts in every namespace, and an owner that may be
+    /// there unseen, keep what they own: each is a condition, never
+    /// passed through. What is being deleted already is none, and nor is
+    /// what the deletion itself takes.
+    #[test]
+    fn some_owners_keep_what_they_own() {
+        let mut read = shop();
+        let mut account = listed_object("default", "ServiceAccount", &[], true);
+        account.everywhere = true;
+        let mut leaving = listed_object("leaving", "ConfigMap", &[], false);
+        leaving.deleting = true;
+        leaving.unnamed = true;
+        read.objects.extend([
+            account,
+            leaving,
+            listed_object("parent", "ConfigMap", &[], false),
+            listed_object("both", "Secret", &["parent", "default", "leaving"], false),
+            listed_object("hidden", "Secret", &["parent", "widget"], false),
+        ]);
+        let at = |name: &str| read.objects.iter().find(|o| o.name == name).unwrap();
+        let none = HashMap::new();
+        assert_eq!(
+            conditions(&read, at("both"), &none, &BTreeSet::new()),
+            [
+                "core/ConfigMap/shop/parent",
+                "core/ServiceAccount/shop/default"
+            ]
+        );
+        let parent = BTreeSet::from(["parent-uid".to_owned()]);
+        assert_eq!(
+            conditions(&read, at("both"), &none, &parent),
+            ["core/ServiceAccount/shop/default"]
+        );
+        let unseen = HashMap::from([(
+            "widget-uid".to_owned(),
+            Outside::Stays("x.example/Widget/shop/widget".to_owned()),
+        )]);
+        assert_eq!(
+            conditions(&read, at("hidden"), &unseen, &parent),
+            ["x.example/Widget/shop/widget"]
+        );
+        read.refused
+            .insert(("x.example".to_owned(), "Widget".to_owned()));
+        read.kinds.push(ApiResource {
+            group: String::new(),
+            version: "v1".into(),
+            api_version: "v1".into(),
+            kind: "ConfigMap".into(),
+            plural: "configmaps".into(),
+        });
+        assert!(read.unseen_owner("x.example", "Widget"));
+        assert!(read.unseen_owner("y.example", "Gadget"));
+        assert!(!read.unseen_owner("", "ConfigMap"));
+    }
+
+    /// What a Service's and a ServiceAccount's controllers delete by name
+    /// is kept apart from what owner references lead to, so that it goes
+    /// whatever else owns it.
+    #[test]
+    fn what_controllers_delete_by_name_is_apart() {
+        let mut read = shop();
+        read.objects.extend([
+            listed_object("db", "Endpoints", &["keep"], false),
+            listed_object("builder-token", "Secret", &["keep"], false),
+            listed_object("token-note", "ConfigMap", &["builder-token"], false),
+        ]);
+        let service = Taken::of(&read, ("", "Service", "db", "db-svc-uid"), &[], false);
+        assert_eq!(
+            service
+                .by_name
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect::<Vec<_>>(),
+            ["db"]
+        );
+        assert!(service.found.is_empty());
+        let tokens = ["builder-token-uid".to_owned()];
+        let account = Taken::of(
+            &read,
+            ("", "ServiceAccount", "builder", "builder-uid"),
+            &tokens,
+            false,
+        );
+        let names = |list: &[&Listed]| list.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&account.by_name), ["builder-token"]);
+        assert_eq!(names(&account.found), ["token-note"]);
+    }
+
+    /// Another stack's marks name it; this stack's do not.
+    #[test]
+    fn only_another_stacks_marks_hold() {
+        assert_eq!(held(Some("shop/prod"), "shop/prod"), None);
+        assert_eq!(held(None, "shop/prod"), None);
+        assert_eq!(
+            held(Some("orders/prod"), "shop/prod").as_deref(),
+            Some("stack orders, stage prod")
+        );
+        assert_eq!(
+            held(Some("shop/test"), "shop/prod").as_deref(),
+            Some("stack shop, stage test")
+        );
+    }
+
+    /// A volume holds data when its reclaim policy deletes or scrubs it;
+    /// a volume made by hand says nothing and is retained.
+    #[test]
+    fn a_volume_loses_data_by_its_reclaim_policy() {
+        assert_eq!(reclaimed(Some("Delete")), Some("the data in it"));
+        assert!(reclaimed(Some("Recycle")).is_some_and(|loss| loss.contains("Recycle")));
+        assert_eq!(reclaimed(Some("Retain")), None);
+        assert_eq!(reclaimed(None), None);
+    }
+
+    /// Only a finalizer no part of Kubernetes sets acts, and not on what is
+    /// being deleted already.
+    #[test]
+    fn only_foreign_finalizers_act() {
+        let finalizers = [
+            "kubernetes.io/pvc-protection".to_owned(),
+            "ingress.k8s.aws/resources".to_owned(),
+        ];
+        assert_eq!(
+            acting(&finalizers, false),
+            ["finalizer ingress.k8s.aws/resources"]
+        );
+        assert!(acting(&finalizers, true).is_empty());
+    }
+
+    /// Two pod templates are the same as the server stores them: an empty
+    /// list or map, or a null, is the same as none, and any value differs.
+    #[test]
+    fn templates_compare_as_stored() {
+        let a = serde_json::json!({"metadata":{"labels":{"app":"web"},"annotations":{}},
+            "spec":{"containers":[{"name":"c","image":"x","env":[]}]}});
+        let b = serde_json::json!({"metadata":{"labels":{"app":"web"}},
+            "spec":{"containers":[{"name":"c","image":"x","args":null}]}});
+        assert!(same_template(&a, &b));
+        let c = serde_json::json!({"metadata":{"labels":{"app":"web"}},
+            "spec":{"containers":[{"name":"c","image":"y"}]}});
+        assert!(!same_template(&a, &c));
     }
 
     /// A rolling Deployment that makes way for its replacement takes only
