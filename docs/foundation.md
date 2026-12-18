@@ -686,8 +686,9 @@ rules remain untested across a process boundary.
    time.
 8. **Secrets.** State fingerprints supplied inputs and stack outputs.
    Missing secrets are reported together before apply. Generated private
-   attributes use a separate authenticated record per generation. The
-   [state key](../crates/spelter-engine/src/encrypted.rs) stays outside the store.
+   attributes use a separate authenticated record per generation. A protected
+   stage stores a [wrapped data key](stacks.md#protecting-a-stage). The
+   wrapping credential stays outside the store.
 
 One place a provider still reads a message: AWS reports a role that Lambda
 cannot assume yet with the same code as every invalid parameter. The Lambda

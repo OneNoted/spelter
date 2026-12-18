@@ -358,44 +358,83 @@ key are part of the declaration. The credential stays in the cluster.
 
 ### Protecting a stage
 
-Choose one source on the stack. Use a separate, strong credential for
-wrapping. Keep it outside the repository, state store and saved plans.
+Use **this version or newer on every deployer**, including CI, before
+protecting a stage. Update the state Worker too if you use it. Keep the
+wrapping credential outside the repository, state store and saved plans.
+Choose one source on the stack.
 
 ```rust
 let stack = Stack::new("shop").state_passphrase_env("STATE_PASSPHRASE");
 ```
 
-The other choices are `.state_passphrase::<MySecretSource>()`,
+Other choices are `.state_passphrase::<MySecretSource>()`,
 `.state_key(Secret::new(random_32_bytes))`, and `.key_source(source)`
-for [AWS KMS](aws.md#stage-keys-in-aws-kms) or a custom
-[`KeySource`](../crates/spelter-core/src/key.rs). Its public `id` identifies
-the source. Its asynchronous `generate`, `wrap` and `unwrap` authenticate
-the stack and stage. Return only public parameters and ciphertext as the
-payload. Spelter discards source errors that might contain private values.
+for [AWS KMS](aws.md#stage-keys-in-aws-kms) or a trusted
+[`KeySource`](../crates/spelter-core/src/key.rs). Give a custom source a
+stable public ID. Authenticate both names in `generate`, `wrap` and `unwrap`.
+Generate an independent random 256-bit key each time. Return only public
+parameters and ciphertext in the payload. The default `public_error`
+discards source diagnostics. Override it only with sanitized messages.
+
+A new stage uses the configured source from its first write. The first
+plan prepares an envelope without installing it. A saved first plan
+carries that envelope. If an existing stage has fingerprints or private
+attributes and no envelope, stop other deployers and check its history.
+
+- **Never protected.** Back up the entire stage. Check its contents against
+  a trusted copy before converting it. For state written with a raw key by
+  337c41f, configure the original `Stack::state_key`. Run the following
+  command once, then make a new plan. This operation holds the stage lock
+  and converts current and retired inputs, outputs and generated attributes
+  without deploying resources. It cannot establish the authenticity of
+  old fingerprints.
+- **Previously protected or uncertain.** Restore the complete stage,
+  including its key record, from a trusted backup. Do not initialize a
+  replacement key. If an older deployer wrote readable fingerprints beside
+  a key, stop it, restore a protected backup and rotate the exposed secrets.
+  Check the restored state against the deployed resources before resuming.
+
+```sh
+cargo spelter state protect --stage prod
+```
 
 Declare provider-generated values as direct `Secret<T>` or
-`Option<Secret<T>>` fields of a `#[spelter::attrs]` struct. The trusted
-engine decrypts prior values during planning for downstream inputs.
-The provider's [planning view](providers.md#observe-objects-that-produce-a-credential)
+`Option<Secret<T>>` fields of a `#[spelter::attrs]` struct. The engine
+decrypts prior values during planning for downstream inputs. The provider's
+[planning view](providers.md#observe-objects-that-produce-a-credential)
 contains only public fields.
 
-Like [Alchemy's client-side encryption](https://alchemy.run/state-store/),
-Spelter keeps one random 256-bit data key per stage. A first plan prepares a
-key without writing state. A saved approval carries the envelope so its apply
-can install that same key. The stage record contains `source`, `wrapped_at`
-(Unix seconds) and `payload`. Local sources wrap with AES-256-GCM. A passphrase
-uses [Argon2id v19](https://www.rfc-editor.org/rfc/rfc9106.html#section-4)
-with 64 MiB, three passes, four lanes, a fresh 16-byte salt and a 32-byte
-result. The envelope stores that profile and salt. Unknown profiles fail
-before allocation.
+### Stored format
 
-HKDF-SHA256 derives separate keys for generated attributes and fingerprints.
-An attribute record is byte 2, a 12-byte random nonce and AES-256-GCM
-ciphertext with its tag. Rotate each GCM key before 2³² encryptions,
-including across machines and retries. A `v2:` seal is base64 of
-[AES-256-SIV](https://www.rfc-editor.org/rfc/rfc5297#section-4) protecting
-the entire salted v1 fingerprint. This lets Spelter rotate even a retired
-object's fingerprint without storing or requesting its original secret.
+An unprotected archive has numeric format `1`. A protected archive has
+format `"protected-v2"` and a `key` with public `source`, `wrapped_at`
+(Unix seconds) and `payload`. D1 stores this archive. PostgreSQL reserves
+the row `$key`. Local state keeps `key.json` and a version marker
+`resources/$format.json`. Back up the directory as a unit under the lock,
+or use state export. Copying individual files during a write can mix
+generations.
+
+Local wrapping uses AES-256-GCM. A passphrase uses
+[Argon2id v19](https://www.rfc-editor.org/rfc/rfc9106.html#section-4)
+with 64 MiB, three passes, four lanes, a fresh 16-byte salt and a 32-byte
+result. The envelope authenticates the source, stack, stage and derivation
+parameters. [HKDF-SHA256](https://www.rfc-editor.org/rfc/rfc5869#section-3.2)
+derives separate working keys for attributes and fingerprints.
+
+A generated attribute record starts with byte 2, followed by a random
+12-byte nonce and AES-256-GCM ciphertext with its tag. Associated data
+binds the version, stack, stage and generation instance. The OS supplies
+each nonce. Tests can check individual draws and repeated encryptions.
+They cannot prove future uniqueness. Track use across processes, machines,
+plans and retries. Rotate each GCM key before [2³² encryptions](https://doi.org/10.6028/NIST.SP.800-38D),
+including a raw wrapping key shared across stages. Spelter has no counter.
+
+A `v2:` seal is base64 of [AES-256-SIV](https://www.rfc-editor.org/rfc/rfc5297#section-4)
+ciphertext over the salted v1 fingerprint. Its associated data includes
+stack, stage, generation instance and the input path. Map keys and list
+indices are distinct. Stack outputs and saved source pins have separate
+domains. Rotation can re-encrypt retired fingerprints without the original
+secret. A logical rename preserves the instance.
 
 ### Inspecting and rotating keys
 
@@ -405,48 +444,67 @@ cargo spelter state rewrap --stage prod --passphrase-env NEXT_STATE_PASSPHRASE
 cargo spelter state rotate-key --stage prod
 ```
 
-The first command prints the recorded source and UTC wrapping time or
-`null` if there is no envelope. It needs no credentials for the key source.
-The time is descriptive store metadata. Each rotation asks for confirmation
-unless given `--yes`.
+The first command prints the source and UTC wrapping time or `null` if
+no envelope is recorded. It needs no key credentials. The time is
+descriptive metadata. Key changes ask for confirmation unless given `--yes`.
 
 Run `rewrap` with the old source configured. Specify the **name** of an
-environment variable or configure `.next_key_source(new_source)` for that
-command. It checks that the new source can recover the same data key and
-changes only the envelope. Switch the program to the new source before
-running another command. To replace the data key as well, run `rotate-key`
-with the current source. It replaces the envelope, encrypted attributes
-and fingerprints together. Make a fresh plan after either operation.
-An old envelope can still unlock the same data key after a rewrap. Replace
-the data key too if access to an old envelope is a concern.
+environment variable or configure `.next_key_source(new_source)`. Switch
+to the new source before the next operation. The old envelope can still
+unlock the same data key. Run `rotate-key` with the current source to
+replace that key and re-encrypt the private records. Make a fresh plan
+after either operation.
 
-Both commands hold the stage lock. After interruption, try opening the
-stage with the new source, then the old one. A stale remote lock may first
-need [manual recovery](../state-worker/README.md#failure-and-recovery). Keep old sources for backups that still
-require them. Losing the last working source loses access to the stage.
-Rotation cannot protect old copies retroactively.
+Both commands hold the stage lock. After interruption, try opening with
+the new source, then the old one. A stale remote lock may need
+[manual recovery](../state-worker/README.md#failure-and-recovery).
+A published local `restore.json` is the committed stage. Readers use it
+until the next writer finishes installing its files. If it is damaged,
+preserve the directory and restore a complete backup. Deleting the journal
+can leave a mixture of two stages. Keep the sources needed for backups.
 
 ### What the tests check
 
 | Guarantee | Test |
 | --- | --- |
-| Only an unkeyed stage or saved plan lets a reader directly confirm a supplied-secret guess. Enabling protection upgrades existing fingerprints on deploy without reporting a secret change. A missing or mismatched source stops planning. | `only_unkeyed_state_and_approvals_accept_a_guess` |
-| The original raw key opens a 337c41f snapshot. Planning leaves it alone, deployment upgrades it and migration preserves the envelope. | `raw_337c41f_upgrades_on_deploy_and_survives_migration` |
-| A copied envelope fails under another stack or stage. Substituting a generation's instance or tampering with ciphertext fails authentication. A logical rename preserves the instance. | `copied_envelopes_and_attributes_fail_authentication`, `a_copied_state_restores_generated_secrets_and_authenticates_the_record` |
-| Raw and passphrase sources generate fresh keys. The fingerprint and attribute keys are separate. | `local_sources_bind_the_stage_and_keep_the_two_keys_separate` |
-| KMS binds generated and rewrapped keys to both names. SDK request and response diagnostics redact the key. | `kms_binds_both_paths_to_the_stage`, `kms_diagnostics_redact_key_bytes` |
-| The CLI shows wrapping metadata and rotates passphrases without printing key material. Failed source changes leave the old stage readable. | `state_commands_show_only_metadata_and_rotate_passphrases`, `a_failed_source_change_preserves_the_old_key_and_redacts_errors` |
-| After any interrupted local rotation the old or new stage opens. Rewrapping preserves rows and outputs. Data-key rotation changes both and preserves the generated secret. | `rotation_recovers_at_every_file_write` |
-| PostgreSQL rolls back both operations if any write fails. | `rotation_rolls_back_after_each_postgres_write` |
-| All four stores preserve key records through row replacement and reject superseded writers. | [Shared fencing checks](../crates/spelter-core/src/state/fencing.rs) on files, memory, PostgreSQL and D1's SQL on SQLite |
-| Supplied and generated values stay out of public plans, approvals, state, receipts, errors and debug output on the tested paths. | [Encryption tests](../crates/spelter/tests/encrypted.rs), [provider conformance](../crates/spelter/src/testing.rs) |
+| The protected wire format rejects a missing key and blocks the old numeric archive parser and local row reader, even without resources. | `protected_format_blocks_old_readers_even_without_rows`, `copied_envelopes_and_attributes_fail_authentication` |
+| The tested unkeyed fingerprints permit offline comparisons. Conversion requires an explicit full-stage operation and keeps unchanged inputs unchanged in the plan. | `only_unkeyed_state_and_approvals_accept_a_guess` |
+| Only explicit protection with the original raw key converts the 337c41f fixture. Migration preserves the result. | `raw_337c41f_requires_explicit_protection_and_survives_migration` |
+| Lost key records, old fingerprints and legacy ciphertext stop the tested operations. A committed conversion survives interrupted installation. | `lost_keys_and_old_writes_stop_before_provider_calls` |
+| Drift, repair and export authenticate output seals even on an empty resource list. | `drift_and_export_authenticate_outputs_even_without_rows` |
+| Saved first deploys install the reviewed envelope. Changing the reviewed key or installation state fails the corresponding approval check. | `a_saved_unkeyed_first_deploy_cannot_install_a_source`, `approval_and_in_memory_apply_check_the_exact_key_transition` |
+| Replacement and retirement preserve readable fingerprints. Substitution across rows or output paths fails. | `seals_follow_replacements_and_refuse_other_rows_or_paths` |
+| Reusing a data key in a different stack or stage changes both working keys. Fingerprint domains and typed paths are authenticated. | `working_keys_and_fingerprint_addresses_separate_domains` |
+| Local sources generate distinct test keys. Copied envelopes and changed attribute instances fail authentication. A rename retains the private value. | `local_sources_bind_the_stage_and_keep_the_two_keys_separate`, `copied_envelopes_and_attributes_fail_authentication`, `a_copied_state_restores_generated_secrets_and_authenticates_the_record` |
+| Empty passphrases and unrecognized profiles are refused. Local wrapping authenticates the complete profile and source. | `only_the_published_profile_and_nonempty_passphrases_are_accepted`, `envelope_authenticates_the_source_and_the_complete_profile` |
+| Two encryptions of the same bytes use distinct nonces from the OS random source. | `repeated_gcm_writes_use_fresh_os_nonces` |
+| A source that cannot reopen its generated or rewrapped key, a repeated rotation key and a failed final verification prevent publication. | `every_install_checks_the_source_before_publishing` |
+| The CLI reports wrapping metadata and rotates passphrases without printing the test credentials. Failed custom source diagnostics are redacted. | `state_commands_show_only_metadata_and_rotate_passphrases`, `a_failed_source_change_preserves_the_old_key_and_redacts_errors` |
+| Rewrap preserves rows and outputs. Data-key rotation changes both. Each tested local write interruption leaves the old or committed stage readable. A damaged journal names the recovery path. | `rotation_recovers_at_every_file_write`, `a_damaged_restore_journal_names_the_file_and_recovery` |
+| PostgreSQL rolls back either rotation at every injected statement failure. | `rotation_rolls_back_after_each_postgres_write` |
+| The four stores preserve envelopes across row replacement and reject superseded writers in the shared checks. | [Fencing suite](../crates/spelter-core/src/state/fencing.rs), including `d1_fences_envelopes_and_replaces_the_complete_stage` on SQLite |
+| Loopback KMS checks both context names, rejects wrong keys and Regions, distinguishes disabled and pending keys, and retries throttling and service errors without displaying response bodies. | `kms_binds_both_paths_to_the_stage`, `kms_distinguishes_wrong_key_region_disabled_and_pending_deletion`, `kms_retries_temporary_failures_and_only_reports_public_codes` |
 
-This protects stored secrets. It does not protect deployer memory, a
-provider that receives the value, a compromised key source, or a program
-that explicitly exposes or logs a value. A weak wrapping passphrase can
-itself be guessed offline. Public attributes, names, access reports and
-ownership records remain visible. Trust the state store and import only
-trusted archives. Encryption cannot detect rollback of a complete snapshot.
+### What protection leaves exposed
+
+- A reader sees resource and secret names, locations, public attributes,
+  dependencies, permissions, ownership, lifecycle, source ID, wrapping
+  time, derivation parameters and ciphertext sizes. Sizes reveal the
+  serialized length of generated values. Comparing successive states for
+  the same input under the same key can reveal whether it changed.
+- Trust the store and import only trusted archives. There is no signature
+  over the entire stage or freshness check. A writer can delete data,
+  alter public records, restore an entire snapshot or replay an earlier
+  version of the same record under the same data key. A writer who replaces
+  all evidence of protection can make state look new or unprotected.
+- Old backups and saved plans retain their original exposure. An attacker
+  can guess weak passphrases offline. Losing every usable envelope or
+  wrapping credential loses access. Rewrapping cannot revoke old copies.
+- This does not protect deployer memory, swap, dumps, a compromised key
+  service, a provider that receives a value or a program that exposes or
+  logs it. Data keys and selected working buffers are cleared on drop and
+  available library cleanup features are enabled. That narrows a window.
+  It promises nothing about other copies or process termination.
 
 ## Evolving a deployed stack
 

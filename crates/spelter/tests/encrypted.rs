@@ -517,6 +517,8 @@ async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
     assert!(protected.drift(&opts).await.is_err());
     assert!(protected.export_state(&opts).await.is_err());
     assert_eq!(plain.export_state(&opts).await?, old);
+    let partial = spelter::Options::stage("unit").include("Site");
+    assert!(protected.protect_state(&partial).await.is_err());
     let held = state.lock("app", "unit").await?;
     assert!(protected.protect_state(&opts).await.is_err());
     drop(held);
@@ -1097,8 +1099,13 @@ async fn a_saved_unkeyed_first_deploy_cannot_install_a_source() -> Result<()> {
         .program(|_| async { Ok(()) });
     let opts = options();
     let (_, saved) = plain.save_plan(&opts).await?;
+    let unopened = stack()
+        .key_source(spelter::LocalKey::passphrase(|| {
+            panic!("must refuse before calling the source")
+        }))
+        .program(|_| async { Ok(()) });
     assert!(
-        protected
+        unopened
             .apply_saved(&saved, saved.digest(), false)
             .await
             .is_err()

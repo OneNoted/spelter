@@ -268,7 +268,7 @@ impl Runtime {
         let data = &old
             .keys
             .as_ref()
-            .ok_or_else(|| StateArchive::missing_key())?
+            .ok_or_else(StateArchive::missing_key)?
             .data;
         let (stack, stage) = (&archive.stack, &archive.stage);
         if let Some(source) = destination {
