@@ -111,6 +111,24 @@ fn split_allowed(allowed: Vec<Allow>) -> Result<(Vec<Statement>, BTreeMap<String
     Ok((statements, variables))
 }
 
+/// The environment a function starts with: what `.env` sets and its
+/// declared variables, which may not share a name.
+fn environment(
+    set: &BTreeMap<String, String>,
+    variables: BTreeMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    let mut env: HashMap<String, String> = set.clone().into_iter().collect();
+    for (variable, value) in variables {
+        if env.contains_key(&variable) {
+            return Err(Error::invalid(format!(
+                "the environment variable {variable} is set by `.env` and is a declared variable; keep one"
+            )));
+        }
+        env.insert(variable, value);
+    }
+    Ok(env)
+}
+
 fn logging_policy(partition: &str, region: &str, account: &str, function: &str) -> Statement {
     Statement {
         effect: crate::iam::Effect::Allow,
@@ -1062,15 +1080,7 @@ where
                 }
             }
         }
-        let mut env: HashMap<String, String> = props.env.clone().into_iter().collect();
-        for (variable, value) in variables {
-            if env.contains_key(&variable) {
-                return Err(Error::invalid(format!(
-                    "the environment variable {variable} is set by `.env` and is a declared variable; keep one"
-                )));
-            }
-            env.insert(variable, value);
-        }
+        let mut env = environment(&props.env, variables)?;
         env.insert(WIRING_ENV.to_string(), serde_json::to_string(&plain)?);
         // These tell the program, started by Lambda, which function it is.
         env.insert(FUNCTION_ENV.to_string(), request.identity.id.to_string());
@@ -1480,5 +1490,36 @@ mod tests {
         let failed = ready(&function(State::Active, UpdateFailed)).unwrap_err();
         assert_ne!(failed.kind(), ErrorKind::NotReady);
         assert!(failed.to_string().contains("the zip is broken"), "{failed}");
+    }
+
+    /// A function starts with its declared variables beside what `.env`
+    /// sets, and two settings of one name are refused, whoever set them.
+    #[test]
+    fn declared_variables_join_the_environment_once() {
+        use super::{Allow, environment, split_allowed};
+        let variable = |name: &str, value: &str| Allow::Variable {
+            variable: name.into(),
+            value: value.into(),
+        };
+        let (statements, variables) = split_allowed(vec![
+            variable("MAX_NOTE_BYTES", "4096"),
+            Allow::Statement(reads(0..1).remove(0)),
+            variable("MAX_NOTE_BYTES", "4096"),
+        ])
+        .unwrap();
+        assert_eq!(statements.len(), 1);
+        let set = std::collections::BTreeMap::from([("RUST_LOG".to_owned(), "info".to_owned())]);
+        let env = environment(&set, variables.clone()).unwrap();
+        assert_eq!(env["MAX_NOTE_BYTES"], "4096");
+        assert_eq!(env["RUST_LOG"], "info");
+        let error = split_allowed(vec![
+            variable("MAX_NOTE_BYTES", "4096"),
+            variable("MAX_NOTE_BYTES", "1"),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("different values"), "{error}");
+        let set = std::collections::BTreeMap::from([("MAX_NOTE_BYTES".to_owned(), "1".to_owned())]);
+        let error = environment(&set, variables).unwrap_err();
+        assert!(error.to_string().contains("set by `.env`"), "{error}");
     }
 }

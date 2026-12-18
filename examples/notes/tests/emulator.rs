@@ -487,17 +487,23 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
     // function it is and what a deploy would have wired to each field of
     // `Api`. The secret is not in its environment; it fetches it.
     let local = LocalLambda::start().await.unwrap();
-    let mut function = tokio::process::Command::new(
-        std::env::var_os("SPELTER_TEST_BOOTSTRAP")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_notes").into()),
-    )
-    .envs(local.env("Api", "test"))
-    .envs(local.wiring(&json!({ "read": bucket, "write": bucket })))
-    .envs(local.secret_wiring(&parameter, pinned))
-    .env_remove("NOTES_WRITE_TOKEN")
-    .kill_on_drop(true)
-    .spawn()
-    .unwrap();
+    let mut function =
+        tokio::process::Command::new(
+            std::env::var_os("SPELTER_TEST_BOOTSTRAP")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_notes").into()),
+        )
+        .envs(local.env("Api", "test"))
+        .envs(local.wiring(
+            &json!({ "read": bucket, "write": bucket, "max_note_bytes": "MAX_NOTE_BYTES" }),
+        ))
+        .envs(local.secret_wiring(&parameter, pinned))
+        // What Lambda sets for the declared variable, smaller than declared
+        // so that the code shows it read this one.
+        .env("MAX_NOTE_BYTES", "16")
+        .env_remove("NOTES_WRITE_TOKEN")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
 
     let exchange = async {
         let refused = local.http("PUT", "/shopping", "milk").await.unwrap();
@@ -524,6 +530,15 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
 
         let read = local.http("GET", "/shopping", "").await.unwrap();
         assert_eq!((read.status, read.text().as_str()), (200, "milk, eggs"));
+
+        let long = local
+            .http_with_headers("PUT", "/shopping", &right, "milk, eggs and bread")
+            .await
+            .unwrap();
+        assert_eq!(
+            (long.status, long.text().as_str()),
+            (413, "a note is at most 16 bytes\n")
+        );
 
         let missing = local.http("GET", "/nothing", "").await.unwrap();
         assert_eq!(
@@ -688,6 +703,122 @@ async fn rotate_secret() {
 
     app.destroy(&options).await.unwrap();
     assert!(ssm.get_parameter().name(&parameter).send().await.is_err());
+}
+
+static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+vars! {
+    /// A variable whose value the test controls, standing in for one a
+    /// program changes between two deploys.
+    Limit: usize = |_stack| LIMIT.load(std::sync::atomic::Ordering::SeqCst);
+}
+
+static CHANGING: Mutex<String> = Mutex::new(String::new());
+
+/// A secret whose value the test controls.
+struct Changing;
+
+impl SecretSource for Changing {
+    const NAME: &'static str = "CHANGING_SECRET";
+
+    fn read() -> Result<Secret<String>> {
+        Ok(Secret::new(CHANGING.lock().unwrap().clone()))
+    }
+}
+
+#[derive(Bindings)]
+struct LimitsDeps {
+    limit: Var<Limit>,
+    secret: SecretValue<Changing>,
+}
+
+async fn limits(deps: &LimitsDeps, _: Value) -> spelter::Result<Value> {
+    Ok(json!([*deps.limit, deps.secret.expose()]))
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_changed_variable_and_secret_are_planned_and_reach_the_code() -> Result<()> {
+    with_local_bootstrap(change_values()).await
+}
+
+/// A deployed function gets its variable as an environment variable and its
+/// secret from its parameter, and a cold start of the deployed version
+/// reads both. A new value of either is an update that the plan shows, the
+/// variable with its value and the secret by name alone, and a cold start
+/// after the deploy reads the new values.
+async fn change_values() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let lambda_client = aws_sdk_lambda::Client::new(&config);
+    LIMIT.store(4096, std::sync::atomic::Ordering::SeqCst);
+    *CHANGING.lock().unwrap() = "first secret".to_string();
+
+    let stack = unique("notes-values");
+    let app = Stack::new(stack.as_str())
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            let function = cx.add(Function::new("Limits").handler(limits));
+            Ok(outputs! { function: function.name })
+        });
+    let options = Options::stage("test");
+    let deployment = app.deploy(&options).await.unwrap();
+    let function: String = deployment.output("function").unwrap();
+
+    let environment = || async {
+        let live = lambda_client
+            .get_function_configuration()
+            .function_name(&function)
+            .qualifier("live")
+            .send()
+            .await
+            .unwrap();
+        live.environment()
+            .and_then(|env| env.variables())
+            .unwrap()
+            .clone()
+    };
+    let started = || async {
+        let deps: LimitsDeps = lambda::testing::cold_start(&config, &environment().await)
+            .await
+            .unwrap();
+        (*deps.limit, deps.secret.expose().clone())
+    };
+    let env = environment().await;
+    assert_eq!(env["LIMIT"], "4096");
+    assert!(!env.values().any(|value| value.contains("first secret")));
+    assert_eq!(started().await, (4096, "first secret".to_string()));
+    assert!(app.plan(&options).await.unwrap().is_noop());
+
+    LIMIT.store(8192, std::sync::atomic::Ordering::SeqCst);
+    *CHANGING.lock().unwrap() = "second secret".to_string();
+    let plan = app.plan(&options).await.unwrap();
+    let rendered = plan.to_string();
+    assert_eq!(
+        plan.change("Limits").unwrap().action,
+        Action::Update,
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("~ is given a different limit (AWS.Lambda.Variable)")
+            && rendered.contains(r#"[{"value":"8192","variable":"LIMIT"}]"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("~ is given a different secret (AWS.Lambda.Secret)"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("second secret"), "{rendered}");
+
+    app.deploy(&options).await.unwrap();
+    assert_eq!(environment().await["LIMIT"], "8192");
+    assert_eq!(started().await, (8192, "second secret".to_string()));
+    let recorded = everything_recorded(&app, &options).await;
+    assert!(
+        !recorded.contains("first secret") && !recorded.contains("second secret"),
+        "{recorded}"
+    );
+    assert!(app.plan(&options).await.unwrap().is_noop());
+    app.destroy(&options).await.unwrap();
 }
 
 #[tokio::test]
