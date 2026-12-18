@@ -75,6 +75,7 @@ pub struct CloudState {
     pub waits: BTreeMap<String, Vec<String>>,
     /// The destination the cloud reports, if any.
     pub destination: Option<String>,
+    pub replaced: std::collections::BTreeSet<String>,
 }
 
 /// The pretend cloud, and the provider of everything in it.
@@ -122,6 +123,11 @@ impl Cloud {
                 kind: None,
             },
         );
+    }
+
+    pub fn replace_by_hand(&self, name: &str) {
+        self.insert_foreign(name);
+        self.state().replaced.insert(name.to_owned());
     }
 
     /// An object an earlier deploy of the stack `stack` kept when it let
@@ -299,6 +305,9 @@ impl Provider for Cloud {
         Box::pin(async move {
             let name = name_of(request.props, &request.identity);
             let cloud = self.state();
+            if request.attrs.is_some() && cloud.replaced.contains(&name) {
+                return Ok(None);
+            }
             Ok(cloud.widgets.get(&name).map(|live| Observed {
                 attrs: attrs(&name, live.size),
                 holder: holder(live, &request.identity),
@@ -480,6 +489,7 @@ impl Provider for Cloud {
                 Some(live) if *live != desired => cloud.log.push(format!("update {id}")),
                 Some(_) => cloud.log.push(format!("observe {id}")),
             }
+            cloud.replaced.remove(&name);
             cloud.widgets.insert(name.clone(), desired);
             Ok(Tree::from(attrs(&name, size)))
         })
@@ -490,6 +500,9 @@ impl Provider for Cloud {
             let name = name_of(request.props, &request.identity);
             let mut cloud = self.state();
             cloud.log.push(format!("delete {}", request.identity.id));
+            if request.attrs.is_some() && cloud.replaced.contains(&name) {
+                return Ok(());
+            }
             cloud.widgets.remove(&name);
             if request.props.get("container") == Some(&Tree::Bool(true)) {
                 // What is in it goes, each once all it goes with is gone.

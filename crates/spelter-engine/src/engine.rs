@@ -1022,7 +1022,7 @@ impl<'e> Engine<'e> {
         let observed = self
             .patiently(identity.id, || provider.observe(probe))
             .await?;
-        if recreating && observed.is_some() {
+        if recreating && observed.as_ref().is_some_and(|found| found.is_ours()) {
             return Err(Error::conflict("the missing object reappeared. Plan again"));
         }
         if let Some(found) = observed.as_ref().filter(|found| !found.is_ours()) {
@@ -1031,7 +1031,14 @@ impl<'e> Engine<'e> {
                     "the generation to delete no longer owns its target",
                 ));
             }
-            self.may_take(resource, &found.holder, generations)?;
+            let taken = self.may_take(resource, &found.holder, generations);
+            if recreating {
+                taken.map_err(|error| {
+                    error.context("its recorded object is gone and another is in its place")
+                })?;
+            } else {
+                taken?;
+            }
         }
         Ok(Target {
             instance: identity.instance.to_owned(),

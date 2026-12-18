@@ -766,6 +766,65 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
 }
 
 #[test]
+fn a_recorded_object_that_is_gone_is_made_again_only_over_nothing_or_with_adopt() {
+    let mut world = World::new();
+    let app = |size: u64| document(json!([widget("Main", json!({ "size": size }))]));
+    world.deploy(&app(3)).unwrap();
+    let name = world.cloud.names()[0].clone();
+    world.cloud.replace_by_hand(&name);
+    world.cloud.clear_log();
+
+    for attempt in [
+        world.plan(&app(4)).map(|_| ()),
+        world.deploy(&app(4)).map(|_| ()),
+    ] {
+        assert_eq!(
+            attempt.unwrap_err().to_string(),
+            "Main: its recorded object is gone and another is in its place: it already exists and was not created by this stack; deploy allowing adoption to take it over"
+        );
+    }
+    assert_eq!(world.cloud.get(&name).unwrap().owner, None);
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+
+    world.options.adopt = true;
+    let plan = world.plan(&app(4)).unwrap();
+    let change = plan.change("Main").unwrap();
+    assert_eq!(change.action, Action::Create);
+    assert!(change.adopting);
+    assert!(
+        plan.to_string()
+            .contains("Main (Test.Widget) adopting an existing target"),
+        "{plan}"
+    );
+    world.deploy(&app(4)).unwrap();
+    let taken = world.cloud.get(&name).unwrap();
+    assert_eq!(taken.owner.as_deref(), Some("test"));
+    assert_eq!(taken.size, 4);
+    world.options.adopt = false;
+    assert!(world.plan(&app(4)).unwrap().is_noop());
+}
+
+#[test]
+fn removing_a_resource_whose_recorded_object_is_gone_leaves_what_stands_in_its_place() {
+    for destroy in [false, true] {
+        let world = World::new();
+        let app = document(json!([widget("Main", json!({ "size": 3 }))]));
+        world.deploy(&app).unwrap();
+        let name = world.cloud.names()[0].clone();
+        world.cloud.replace_by_hand(&name);
+        world.cloud.clear_log();
+
+        if destroy {
+            world.destroy("unit").unwrap();
+        } else {
+            world.deploy(&document(json!([]))).unwrap();
+        }
+        assert!(world.row("Main").is_none());
+        assert_eq!(world.cloud.get(&name).unwrap().owner, None);
+    }
+}
+
+#[test]
 fn an_object_this_stack_kept_is_taken_back_only_with_adopt_and_the_refusal_says_why() {
     let mut world = World::new();
     world.cloud.insert_released("kept-widget", "test");

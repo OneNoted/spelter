@@ -286,6 +286,26 @@ impl Engine<'_> {
                     .settle(current, provider, row, &veiled, resource, checked)
                     .await?;
                 if result.action != Action::Replace {
+                    let mut adopting = false;
+                    if result.action == Action::Create
+                        && let Some(props) = settled(&veiled.props)
+                    {
+                        let target = self
+                            .target(
+                                provider,
+                                current,
+                                resource,
+                                &props,
+                                Some(row),
+                                false,
+                                generations,
+                            )
+                            .await?;
+                        if target.observed.is_some() {
+                            adopting = true;
+                            result.attrs = self.foresee(current, provider, &veiled, true).await?;
+                        }
+                    }
                     // Only an update takes anything with it.
                     let takes = std::mem::take(&mut result.diff.takes);
                     return Ok(Planned {
@@ -299,12 +319,15 @@ impl Engine<'_> {
                                 Default::default()
                             },
                         },
-                        change: change(
-                            result.action,
-                            result.conditional,
-                            result.diff,
-                            row.retired().len(),
-                        ),
+                        change: Change {
+                            adopting,
+                            ..change(
+                                result.action,
+                                result.conditional,
+                                result.diff,
+                                row.retired().len(),
+                            )
+                        },
                         attrs: result.attrs,
                     });
                 }
