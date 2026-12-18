@@ -459,9 +459,6 @@ struct Listed {
     /// It is being deleted already: its controller acts whatever a plan
     /// does.
     deleting: bool,
-    /// What Kubernetes puts in every namespace: it goes only with the
-    /// namespace.
-    everywhere: bool,
     /// The stack and stage its annotations name, as `stack/stage`.
     marks: Option<String>,
     /// Its kind, as discovery serves it.
@@ -753,7 +750,6 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
                     .collect(),
                 unnamed: row.is_some() || meta.deletion_timestamp.is_some(),
                 deleting: meta.deletion_timestamp.is_some(),
-                everywhere: row.is_some_and(|row| matches!(row.when, When::Named(_))),
                 marks: meta
                     .annotations
                     .as_ref()
@@ -850,11 +846,11 @@ impl Namespaced {
 
 /// Whether what names `owner` goes with what owns it: an owner that is not
 /// named, that a controller made and the garbage collector takes with its
-/// own owners. What Kubernetes puts in every namespace goes only with the
-/// namespace, and one that names no owner goes by its controller's own
-/// rule, so both are conditions themselves.
+/// own owners. One that names no owner, such as what Kubernetes puts in
+/// every namespace, goes by its own controller's rule, only with the
+/// namespace, and is a condition itself.
 fn passes(owner: &Listed) -> bool {
-    owner.unnamed && !owner.everywhere && !owner.deleting && !owner.owners.is_empty()
+    owner.unnamed && !owner.deleting && !owner.owners.is_empty()
 }
 
 /// An owner that this read did not find, as the cluster has it now.
@@ -2602,7 +2598,6 @@ mod tests {
             content: None,
             finalizers: Vec::new(),
             deleting: false,
-            everywhere: false,
             marks: None,
             resource: 0,
         }
@@ -2694,8 +2689,7 @@ mod tests {
     #[test]
     fn some_owners_keep_what_they_own() {
         let mut read = shop();
-        let mut account = listed_object("default", "ServiceAccount", &[], true);
-        account.everywhere = true;
+        let account = listed_object("default", "ServiceAccount", &[], true);
         let mut leaving = listed_object("leaving", "ConfigMap", &[], false);
         leaving.deleting = true;
         leaving.unnamed = true;
@@ -2728,18 +2722,29 @@ mod tests {
             conditions(&read, at("hidden"), &unseen, &parent),
             ["x.example/Widget/shop/widget"]
         );
+        let kind = |group: &str, kind: &str| ApiResource {
+            group: group.into(),
+            version: "v1".into(),
+            api_version: api_version(group, "v1"),
+            kind: kind.into(),
+            plural: format!("{}s", kind.to_lowercase()),
+        };
+        read.kinds.extend([
+            kind("", "ConfigMap"),
+            kind("x.example", "Widget"),
+            kind("z.example", "Thing"),
+        ]);
+        // Served and listed in full: an owner not found is gone.
+        assert!(!read.unseen_owner("", "ConfigMap"));
+        assert!(!read.unseen_owner("x.example", "Widget"));
+        // Its list was refused, its group's discovery is stale, or it is
+        // not served: it may be there.
         read.refused
             .insert(("x.example".to_owned(), "Widget".to_owned()));
-        read.kinds.push(ApiResource {
-            group: String::new(),
-            version: "v1".into(),
-            api_version: "v1".into(),
-            kind: "ConfigMap".into(),
-            plural: "configmaps".into(),
-        });
+        read.stale.insert("z.example".to_owned());
         assert!(read.unseen_owner("x.example", "Widget"));
+        assert!(read.unseen_owner("z.example", "Thing"));
         assert!(read.unseen_owner("y.example", "Gadget"));
-        assert!(!read.unseen_owner("", "ConfigMap"));
     }
 
     /// What a Service's and a ServiceAccount's controllers delete by name

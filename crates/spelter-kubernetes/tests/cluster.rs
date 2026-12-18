@@ -2159,7 +2159,8 @@ async fn refused_and_nothing_goes(app: &spelter::App, ns: &str, objects: &[&str]
 
 /// Finding A, first route: a claim the program stops declaring is kept,
 /// and the namespace no longer knows of it. Destroying the stage would
-/// take it with the namespace: the plan is refused, naming both.
+/// take it with the namespace, and its volume with its data: the plan is
+/// refused, naming both.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_claim_no_longer_declared_does_not_go_with_its_namespace() -> Result<()> {
@@ -2193,10 +2194,13 @@ async fn a_claim_no_longer_declared_does_not_go_with_its_namespace() -> Result<(
         "{shown}"
     );
     without.deploy(&options).await?;
+    // The claim's data is in the volume it is bound to, which the
+    // namespace's deletion would delete with it.
+    let volume = bind(&ns, "data");
     let error = refused_and_nothing_goes(&without, &ns, &["pvc/data", "cm/page"]).await;
     for words in [
         "Namespace".to_owned(),
-        format!("core/PersistentVolumeClaim/{ns}/data"),
+        format!("core/PersistentVolume/-/{volume} (the data in it)"),
         ".destroy()".to_owned(),
         ".retain()".to_owned(),
     ] {
@@ -2328,10 +2332,25 @@ async fn a_stateful_set_claim_goes_with_its_namespace_only_when_it_is_declared_t
     };
     let kept = app(false);
     kept.deploy(&options).await?;
-    wait_for("the StatefulSet's claim", || present(&ns, "pvc/files-db-0"));
+    let bound = || {
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "pvc",
+            "files-db-0",
+            "--ignore-not-found",
+            "-o",
+            "jsonpath={.spec.volumeName}",
+        ])
+    };
+    wait_for("the StatefulSet's claim to be bound", || {
+        !bound().is_empty()
+    });
     let address = format!("core/PersistentVolumeClaim/{ns}/files-db-0");
+    let volume = format!("core/PersistentVolume/-/{} (the data in it)", bound());
     let error = refused_and_nothing_goes(&kept, &ns, &["pvc/files-db-0", "statefulset/db"]).await;
-    for words in [&address, "Namespace", ".destroy()", ".retain()"] {
+    for words in [volume.as_str(), "Namespace", ".destroy()", ".retain()"] {
         assert!(error.contains(words), "{words}: {error}");
     }
 

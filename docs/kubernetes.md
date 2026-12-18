@@ -440,8 +440,11 @@ deletes it later for a dangling owner. So before every `Orphan` deletion,
 while a definition was established less than 65 seconds ago and one of its
 objects names what goes as owner, or cannot be listed, Spelter waits, and
 the deploy says so: `waiting: deleting core/Namespace/-/shop with Orphan
-waits 41s more: ...`. A deployer that may not list definitions cannot
-tell, and does not wait.
+waits 41s more: ...`. A definition that young waits too before it is
+deleted, when it has custom resources: they go with it, and what they own
+goes with them only once the garbage collector watches their kind, which
+it never does once the kind is gone. A deployer that may not list
+definitions cannot tell, and does not wait.
 
 A write can delete too, and its plan says so under the write as a
 deletion's does, decided by the four tiers with the program's current
