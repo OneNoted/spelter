@@ -55,6 +55,8 @@ mod build;
 mod compile;
 #[cfg(not(spelter_function))]
 mod deploy;
+#[cfg(not(spelter_function))]
+pub(crate) use deploy::log_group_name;
 mod function;
 #[cfg(feature = "invoke")]
 mod invoke;

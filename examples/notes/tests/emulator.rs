@@ -92,8 +92,8 @@ async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_confi
     let client = Client::new(config);
     let group = format!("/aws/lambda/{function}");
     let options = Options::stage("test").include("Api");
-    // The deploy made the group, tagged as the function's, with Lambda's
-    // own retention: none.
+    // The group is a resource of its own, declared with the function and
+    // tagged as its own, with Lambda's own retention: none.
     let groups = client
         .describe_log_groups()
         .log_group_name_prefix(&group)
@@ -210,7 +210,13 @@ async fn binding_lifecycle() {
     let options = Options::stage("test");
 
     let plan = app.plan(&options).await.unwrap();
-    assert_eq!(plan.count(Action::Create), 2, "{plan}");
+    assert_eq!(plan.count(Action::Create), 3, "{plan}");
+    // The function's log group is in the plan, as a resource of its own.
+    let logs = plan
+        .change("ApiLogs")
+        .expect("the plan shows the log group");
+    assert_eq!(logs.kind, "AWS.Logs.LogGroup");
+    assert_eq!(logs.action, Action::Create);
 
     let deployment = app.deploy(&options).await.unwrap();
     let aws = spelter_aws::Aws::from_config(config.clone());
@@ -1421,8 +1427,8 @@ async fn a_function_deployed_with_the_managed_logging_policy_moves_off_it_and_lo
 /// `AWSLambdaBasicExecutionRole`, no logging statement of its own, and a
 /// log group Lambda made, untagged. Its next deploy gives it its own
 /// statement first and only then detaches the managed policy, so at no
-/// moment may it not log. The group, which spelter did not make, stays
-/// and stays unchanged.
+/// moment may it not log. The group, named after the function's generated
+/// name, is the function's: it is tagged, and it goes with the function.
 async fn move_off_managed_logging() -> Result<()> {
     let config = spelter_aws::emulator::config().await?;
     let iam = aws_sdk_iam::Client::new(&config);
@@ -1513,8 +1519,8 @@ async fn move_off_managed_logging() -> Result<()> {
         }
     }
 
-    // The group Lambda made is written to, never taken: no tag, and it
-    // outlives the function.
+    // The group made by hand, untagged, is the function's own by its name:
+    // nothing refused it, and it goes with the function.
     let arn = format!(
         "{}:log-group:{group}",
         deployed_role_arn_prefix(&iam, &role).await?
@@ -1531,11 +1537,7 @@ async fn move_off_managed_logging() -> Result<()> {
         .log_group_name_prefix(&group)
         .send()
         .await?;
-    assert_eq!(left.log_groups().len(), 1);
-    logs.delete_log_group()
-        .log_group_name(&group)
-        .send()
-        .await?;
+    assert!(left.log_groups().is_empty(), "{left:?}");
     Ok(())
 }
 

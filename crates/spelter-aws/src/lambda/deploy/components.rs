@@ -1,6 +1,8 @@
-//! A function owns four separately addressable resources. Check all four
-//! before touching any of them, including when a partial deploy left no
-//! function. In particular, never open a parameter by name to infer ownership.
+//! A function owns three separately addressable resources: itself, its
+//! role and its secrets parameter. Check all three before touching any of
+//! them, including when a partial deploy left no function. In particular,
+//! never open a parameter by name to infer ownership. Its log group is a
+//! resource of its own, `logs::Group`.
 
 use super::{
     Aws, Error, Identity, Result, code, describe, function_name, is_missing, secrets_parameter,
@@ -13,26 +15,11 @@ pub(super) struct Components {
     pub function: Option<FunctionConfiguration>,
     pub role: Option<String>,
     pub parameter: bool,
-    pub log_group: LogGroup,
 }
 
-/// The function's log group, `/aws/lambda/NAME`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LogGroup {
-    /// There is none yet. The provider creates it, so the function needs
-    /// no right to create log groups.
-    Missing,
-    /// This instance created it: it goes when the function goes.
-    Owned,
-    /// It was there before, untagged, as Lambda made it for a function
-    /// deployed before spelter created log groups. The function writes to
-    /// it; spelter never changes or deletes it, since a name alone is no
-    /// evidence of ownership.
-    Found,
-}
-
-/// The name of a function's log group.
-pub(super) fn log_group_name(function: &str) -> String {
+/// The name of a function's log group: Lambda's default, which the
+/// function's role may write to.
+pub(crate) fn log_group_name(function: &str) -> String {
     format!("/aws/lambda/{function}")
 }
 
@@ -40,17 +27,15 @@ impl Components {
     pub async fn read(aws: &Aws, id: Identity<'_>) -> Result<Self> {
         let config = aws.config().await;
         let name = function_name(&id);
-        let (function, role, parameter, log_group) = tokio::try_join!(
+        let (function, role, parameter) = tokio::try_join!(
             function(config, &name, id.instance),
             role(config, &name, id.instance),
             parameter(config, &name, id.instance),
-            log_group(config, &name, id.instance),
         )?;
         Ok(Self {
             function,
             role,
             parameter,
-            log_group,
         })
     }
 }
@@ -139,41 +124,4 @@ async fn parameter(config: &aws_config::SdkConfig, name: &str, instance: &str) -
         return Err(conflict("parameter", &parameter));
     }
     Ok(true)
-}
-
-async fn log_group(config: &aws_config::SdkConfig, name: &str, instance: &str) -> Result<LogGroup> {
-    let logs = aws_sdk_cloudwatchlogs::Client::new(config);
-    let group = log_group_name(name);
-    let found = logs
-        .describe_log_groups()
-        .log_group_name_prefix(&group)
-        .send()
-        .await
-        .map_err(|error| describe(&error).context(format!("looking up log group {group}")))?;
-    let Some(arn) = found
-        .log_groups()
-        .iter()
-        .find(|g| g.log_group_name() == Some(group.as_str()))
-        .map(|g| {
-            // Older answers give only the ARN with `:*`, which names the
-            // group's streams.
-            g.log_group_arn()
-                .map(str::to_owned)
-                .or_else(|| g.arn().map(|arn| arn.trim_end_matches(":*").to_owned()))
-        })
-    else {
-        return Ok(LogGroup::Missing);
-    };
-    let arn = arn.ok_or_else(|| Error::invalid("CloudWatch Logs omitted a log group's ARN"))?;
-    let tags = logs
-        .list_tags_for_resource()
-        .resource_arn(&arn)
-        .send()
-        .await
-        .map_err(|error| describe(&error).context(format!("checking ownership of {group}")))?;
-    match tags.tags().and_then(|tags| tags.get(INSTANCE)) {
-        None => Ok(LogGroup::Found),
-        Some(owner) if owner == instance => Ok(LogGroup::Owned),
-        Some(_) => Err(conflict("log group", &group)),
-    }
 }

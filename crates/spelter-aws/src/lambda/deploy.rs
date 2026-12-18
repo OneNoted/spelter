@@ -7,10 +7,11 @@ mod components;
 mod logs;
 mod release;
 
+pub(crate) use components::log_group_name;
 pub(crate) use release::ALIAS;
 
 use crate::ownership::INSTANCE;
-use components::{Components, LogGroup};
+use components::Components;
 use std::collections::{BTreeMap, HashMap};
 
 use aws_sdk_lambda::primitives::Blob;
@@ -65,8 +66,8 @@ fn basic_execution_role(partition: &str) -> String {
 }
 
 /// The function may write to its own log group and no other. It cannot
-/// create one: the provider does, so a group deleted by hand is not
-/// silently recreated without its tag. See
+/// create one: the group is a resource of its own, which a plan shows and
+/// drift finds missing, not something Lambda makes again unseen. See
 /// <https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs.html>.
 fn logging_policy(partition: &str, region: &str, account: &str, function: &str) -> Statement {
     Statement {
@@ -82,30 +83,26 @@ fn logging_policy(partition: &str, region: &str, account: &str, function: &str) 
     }
 }
 
-/// Create the function's log group if it has none, tagged as this
-/// instance's.
-async fn ensure_log_group(
-    logs: &aws_sdk_cloudwatchlogs::Client,
-    function: &str,
-    instance: &str,
-    present: LogGroup,
-) -> Result<()> {
-    if present != LogGroup::Missing {
+/// Create the function's log group if it has none, before any version of
+/// the function can be reached, so that none runs without a group to
+/// write to.
+///
+/// The group is a resource of its own, [`logs::Group`](crate::logs::Group),
+/// which the function declares as a companion and which owns the group by
+/// its name. A companion is ordered after the resource it goes with, and
+/// the group's name is made from the function's, so on a first deploy, or
+/// on the first after upgrading, the group would come only after callers
+/// could reach the function. This makes it first; the companion then
+/// manages it like any group of its own. It goes once the SDK can order a
+/// companion before its parent.
+async fn ensure_log_group(logs: &aws_sdk_cloudwatchlogs::Client, function: &str) -> Result<()> {
+    let group = log_group_name(function);
+    if crate::logs::find(logs, &group).await?.is_some() {
         return Ok(());
     }
-    let group = components::log_group_name(function);
-    match logs
-        .create_log_group()
-        .log_group_name(&group)
-        .tags(INSTANCE, instance)
-        .send()
-        .await
-    {
+    match logs.create_log_group().log_group_name(&group).send().await {
         Ok(_) => Ok(()),
-        // Made since it was looked up: check whose it is again.
-        Err(error) if code(&error) == Some("ResourceAlreadyExistsException") => Err(
-            Error::not_ready(format!("log group {group} appeared while it was created")),
-        ),
+        Err(error) if code(&error) == Some("ResourceAlreadyExistsException") => Ok(()),
         Err(error) => Err(describe(&error).context(format!("creating log group {group}"))),
     }
 }
@@ -945,7 +942,6 @@ where
             foreign: false,
         };
         sync_policy(&iam, &name, &widened.statements, &granted).await?;
-        ensure_log_group(&logs, &name, request.identity.instance, parts.log_group).await?;
 
         let memory = props.memory.unwrap_or(256) as i32;
         let timeout = props.timeout.unwrap_or(10) as i32;
@@ -1017,6 +1013,9 @@ where
                 "Lambda is taking the new configuration of function {name}"
             )));
         }
+
+        // No version callers can reach is without a log group.
+        ensure_log_group(&logs, &name).await?;
 
         // Callers reach the new code and configuration together.
         let released = release::release(&lambda, &name, &latest, &code_sha256).await?;
@@ -1091,23 +1090,7 @@ where
         if parts.parameter {
             delete_secrets(&ssm, name).await?;
         }
-        // The function is gone, so nothing writes to its log group, and its
-        // role never could create another.
-        if parts.log_group == LogGroup::Owned {
-            let group = components::log_group_name(name);
-            match aws_sdk_cloudwatchlogs::Client::new(config)
-                .delete_log_group()
-                .log_group_name(&group)
-                .send()
-                .await
-            {
-                Ok(_) => {}
-                Err(error) if is_missing(&error) => {}
-                Err(error) => {
-                    return Err(describe(&error).context(format!("deleting log group {group}")));
-                }
-            }
-        }
+        // The log group is a resource of its own, deleted as one.
         if parts.role.is_none() {
             return Ok(());
         }

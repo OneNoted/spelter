@@ -10,6 +10,8 @@
 //!   `sqs::Subscription`, with the `sqs` feature
 //! - [`lambda::Function`], a Lambda function whose code is your Rust
 //!   program. The event its handler takes chooses what starts it
+//! - [`logs::Group`], a CloudWatch Logs log group. Every function declares
+//!   its own
 //!
 //! Bindings, which give a function one capability on one resource:
 //!
@@ -56,6 +58,7 @@ mod aws;
 pub mod emulator;
 pub mod iam;
 pub mod lambda;
+pub mod logs;
 #[cfg(not(spelter_function))]
 mod ownership;
 pub mod s3;
@@ -67,6 +70,6 @@ pub use aws::Aws;
 pub use aws::DeploymentClient;
 
 #[cfg(feature = "sqs")]
-spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, sqs::Queue<()>, sqs::Subscription);
+spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group, sqs::Queue<()>, sqs::Subscription);
 #[cfg(not(feature = "sqs"))]
-spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>);
+spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group);

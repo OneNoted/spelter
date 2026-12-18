@@ -74,8 +74,12 @@ async fn each_copy_of_notes_uses_its_own_bucket() {
             api.upstream().into_iter().collect::<Vec<_>>(),
             [format!("{tenant}/Notes")]
         );
+        // Each function's log group is in its scope.
+        let logs = doc.resource(&format!("{tenant}/ApiLogs")).unwrap();
+        assert_eq!(logs.kind, "AWS.Logs.LogGroup");
     }
-    assert_eq!(doc.resources.len(), 4);
+    // Two buckets, two functions and their two log groups.
+    assert_eq!(doc.resources.len(), 6);
 }
 
 #[tokio::test]
@@ -100,7 +104,8 @@ async fn sharing_a_bucket_is_explicit_and_does_not_affect_siblings() {
         assert_eq!(api.upstream().into_iter().collect::<Vec<_>>(), [bucket]);
         assert_eq!(api.inputs.given["write"].on, [bucket]);
     }
-    assert_eq!(doc.resources.len(), 5);
+    // Two buckets, three functions and their three log groups.
+    assert_eq!(doc.resources.len(), 8);
 }
 
 #[tokio::test]
@@ -113,7 +118,8 @@ async fn explicit_sharing_preserves_the_original_root_bucket_and_its_grants() {
         Ok(())
     });
     let doc = app.document(&Options::stage("test")).await.unwrap();
-    assert_eq!(doc.resources.len(), 3);
+    // One bucket, two functions and their two log groups.
+    assert_eq!(doc.resources.len(), 5);
     assert_eq!(doc.resource("Notes").unwrap().kind, "AWS.S3.Bucket");
     for id in ["Alice/Api", "Bob/Api"] {
         let api = doc.resource(id).unwrap();

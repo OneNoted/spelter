@@ -116,7 +116,8 @@ async fn a_function_the_program_only_names_answers() {
         .await
         .unwrap();
     let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, ["Echo", "Call"]);
+    // Each function brings its log group.
+    assert_eq!(ids, ["Echo", "Call", "CallLogs", "EchoLogs"]);
 
     let local = LocalLambda::start().await.unwrap();
     let mut handler = tokio::process::Command::new(std::env::current_exe().unwrap())

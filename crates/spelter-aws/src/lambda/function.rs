@@ -247,6 +247,8 @@ where
     serve: Option<ServeFn<B>>,
     /// What the program said about how the event reaches the function.
     options: E::Options,
+    /// Days the function's log group keeps events.
+    log_retention: Option<Input<u32>>,
     event: PhantomData<fn(E) -> R>,
 }
 
@@ -264,6 +266,7 @@ impl Function {
             architecture: Architecture::default(),
             serve: None,
             options: (),
+            log_retention: None,
             event: PhantomData,
         }
         .with_code()
@@ -294,6 +297,7 @@ impl Function {
             architecture: self.architecture,
             serve: Some(Arc::new(move |given: B| E::serve(given, respond.clone()))),
             options: E::Options::default(),
+            log_retention: self.log_retention,
             event: PhantomData,
         }
     }
@@ -352,6 +356,19 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
     /// The longest one invocation may run, in seconds. Defaults to 10.
     pub fn timeout(mut self, seconds: impl Into<Input<u32>>) -> Self {
         self.declaration.set("timeout", seconds);
+        self
+    }
+
+    /// Keep the function's log events for this many days: one of 1, 3, 5,
+    /// 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827,
+    /// 2192, 2557, 2922, 3288 or 3653, the values CloudWatch Logs accepts.
+    /// Without it they are kept for ever.
+    ///
+    /// The log group is a resource declared with the function, with the
+    /// function's ID followed by `Logs`. It goes, with its history, when
+    /// the function goes.
+    pub fn log_retention(mut self, days: impl Into<Input<u32>>) -> Self {
+        self.log_retention = Some(days.into());
         self
     }
 
@@ -471,8 +488,20 @@ where
         handler.join(trigger.nest(EVENT_FIELD)?)
     }
 
+    /// What starts the function, if it needs a resource for that, and the
+    /// function's log group.
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
         E::companions(cx, this, &self.options);
+        let id = this.id().rsplit('/').next().unwrap_or_default();
+        let mut group = crate::logs::Group::new(
+            format!("{id}Logs"),
+            spelter::interpolate!("/aws/lambda/{}", this.name),
+        )
+        .function(&this.name);
+        if let Some(days) = &self.log_retention {
+            group = group.retention(days.clone());
+        }
+        cx.add(group);
     }
 
     fn run(self) -> Option<Run> {

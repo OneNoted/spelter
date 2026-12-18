@@ -86,19 +86,26 @@ async fn a_consumer_is_granted_its_queue_beside_its_bindings_and_declares_its_ma
         ["Consume", "Jobs"]
     );
     // Nothing adds the archive, so it is declared at the root, before the
-    // consumer that writes to it.
+    // consumer that writes to it. Each function brings its log group,
+    // named after it, so deployed after it.
     let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
             "Jobs",
             "Publish",
+            "PublishLogs",
             "Submit",
+            "SubmitLogs",
             "Archive",
             "Consume",
-            "ConsumeSubscription"
+            "ConsumeSubscription",
+            "ConsumeLogs"
         ]
     );
+    let logs = doc.resource("ConsumeLogs").unwrap();
+    assert_eq!(logs.kind, "AWS.Logs.LogGroup");
+    assert_eq!(logs.upstream().into_iter().collect::<Vec<_>>(), ["Consume"]);
 }
 
 /// A consumer whose bindings are one capability keeps it beside the queue.
