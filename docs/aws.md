@@ -63,19 +63,29 @@ field; a secret is declared once with `spelter::secret!` and read through a
 - A function gets a variable as an environment variable named after its
   declaration, `MAX_NOTE_BYTES` for `MaxNoteBytes`. The plan and the
   permission report show its value, and a new value is an update of the
-  function. A name that starts with `AWS_`, `LAMBDA_`, `_` or `SPELTER_` is
-  refused when the program runs, since
-  [Lambda and Spelter set those](https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime).
-  A variable grants the function nothing, and the Lean policy reads it
-  that way.
+  function. When the program runs, Spelter refuses a name
+  [Lambda reserves](https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime),
+  such as `AWS_REGION` or `_HANDLER` (the names, not their prefixes:
+  AWS lets a function set `AWS_XRAY_CONTEXT_MISSING`), a name that starts
+  with `SPELTER_`, and one Lambda does not take, which starts with a
+  letter and holds letters, digits and underscores. A declared variable
+  also may not take a name the function's process reads, because it would
+  change how the function runs without saying so: Lambda's unreserved
+  runtime names (`PATH`, `LANG`, `TZ`, ...), anything starting `AWS_`,
+  which the AWS SDK and X-Ray read, `LD_`, `RUST_` (`RUST_LOG`,
+  `RUST_BACKTRACE`), `SSL_CERT_FILE` and `SSL_CERT_DIR`, the proxy
+  variables, `TOKIO_WORKER_THREADS` and `HOME`. The refusal names
+  `Function::env` as the place for one that is meant. A variable grants
+  the function nothing, and the Lean policy reads it that way.
 - A secret is read from the deployer's environment or `.env` when the stack
   is deployed. It goes into an encrypted Parameter Store parameter, which
   the role may read and the function reads once per cold start; see
   [What gets deployed](#what-gets-deployed). A new value is an update that
   the plan shows as "is given a different secret", never with the value.
 - `lambda::Function::env` stays for a library that reads its own
-  environment variable, such as `RUST_LOG`. Spelter refuses a name that
-  `.env` sets and a variable also uses.
+  environment variable, such as `RUST_LOG` or an `AWS_XRAY_` setting. It
+  takes any name Lambda takes and does not reserve. Spelter refuses a name
+  that `.env` sets and a variable also uses.
 
 ### Testing handlers
 

@@ -159,7 +159,7 @@ async fn a_variable_named_like_lambdas_own_is_refused() {
     .unwrap_err()
     .to_string();
     assert!(
-        error.contains("the variable AwsRegion is the environment variable AWS_REGION, and names that start with AWS_ are Lambda's or Spelter's"),
+        error.contains("the variable AwsRegion is the environment variable AWS_REGION, and Lambda reserves AWS_REGION and sets it itself"),
         "{error}"
     );
 }
@@ -203,7 +203,7 @@ async fn a_variable_named_like_one_the_runtime_reads_is_refused() {
     .unwrap_err()
     .to_string();
     assert!(
-        error.contains("the variable Path is the environment variable PATH, and the Lambda runtime reads PATH itself"),
+        error.contains("the variable Path is the environment variable PATH, and the function's process reads PATH itself, so it would change how the function runs. Set it with Function::env if that is meant"),
         "{error}"
     );
     let error = document(|cx| {
@@ -214,6 +214,199 @@ async fn a_variable_named_like_one_the_runtime_reads_is_refused() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("LD_PRELOAD"), "{error}");
+}
+
+vars! {
+    /// Named like the logging filter a Rust binary reads.
+    pub RustLog: String = "debug";
+    /// Named like where TLS finds the certificates it trusts.
+    pub SslCertFile: String = "/tmp/ca.pem";
+    /// Named like an X-Ray setting, which the SDK reads.
+    pub AwsXrayContextMissing: String = "IGNORE_ERROR";
+    /// Starts like two of Lambda's names, and is none of them.
+    pub LambdaStage: String = "blue";
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct RustLogDeps {
+    value: Var<RustLog>,
+}
+
+async fn rust_log(_: &RustLogDeps, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct CertDeps {
+    value: Var<SslCertFile>,
+}
+
+async fn cert(_: &CertDeps, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct XrayDeps {
+    value: Var<AwsXrayContextMissing>,
+}
+
+async fn xray(_: &XrayDeps, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+#[derive(Bindings)]
+#[allow(dead_code)]
+pub struct StageDeps {
+    value: Var<LambdaStage>,
+}
+
+async fn stage(_: &StageDeps, _: String) -> Result<String> {
+    Ok(String::new())
+}
+
+/// A declared variable that a Rust binary, the AWS SDK or X-Ray reads
+/// would change logging, trust or tracing without saying so; the refusal
+/// names `Function::env` as the place for it. A name that only starts as
+/// Lambda's do is the program's.
+#[tokio::test]
+async fn a_variable_the_process_reads_is_refused_and_function_env_is_named() {
+    for (function, name) in [
+        (
+            (|cx: Scope| {
+                cx.add(lambda::Function::new("Log").handler(rust_log));
+                Ok(())
+            }) as fn(Scope) -> Result<()>,
+            "RUST_LOG",
+        ),
+        (
+            |cx| {
+                cx.add(lambda::Function::new("Cert").handler(cert));
+                Ok(())
+            },
+            "SSL_CERT_FILE",
+        ),
+        (
+            |cx| {
+                cx.add(lambda::Function::new("Xray").handler(xray));
+                Ok(())
+            },
+            "AWS_XRAY_CONTEXT_MISSING",
+        ),
+    ] {
+        let error = document(function).await.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "is the environment variable {name}, and the function's process reads {name} itself, so it would change how the function runs. Set it with Function::env if that is meant"
+            )),
+            "{error}"
+        );
+    }
+    let document = document(|cx| {
+        cx.add(lambda::Function::new("Stage").handler(stage));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        given(&document, "Stage")["value"]["allow"][0]["variable"],
+        "LAMBDA_STAGE"
+    );
+}
+
+/// `Function::env` may set what AWS does not reserve, such as an X-Ray
+/// setting or a logging filter, and nothing Lambda reserves, Spelter
+/// keeps, or Lambda does not take as a name.
+#[tokio::test]
+async fn function_env_takes_what_aws_does_not_reserve() {
+    let set = |name: &'static str| async move {
+        document(match name {
+            "AWS_XRAY_CONTEXT_MISSING" => |cx| {
+                cx.add(
+                    lambda::Function::new("Api")
+                        .handler(serve)
+                        .env([("AWS_XRAY_CONTEXT_MISSING", "IGNORE_ERROR")]),
+                );
+                Ok(())
+            },
+            "RUST_LOG" => |cx| {
+                cx.add(
+                    lambda::Function::new("Api")
+                        .handler(serve)
+                        .env([("RUST_LOG", "debug")]),
+                );
+                Ok(())
+            },
+            "AWS_LAMBDA_RUNTIME_API" => |cx| {
+                cx.add(
+                    lambda::Function::new("Api")
+                        .handler(serve)
+                        .env([("AWS_LAMBDA_RUNTIME_API", "127.0.0.1:1")]),
+                );
+                Ok(())
+            },
+            "SPELTER_STAGE" => |cx| {
+                cx.add(
+                    lambda::Function::new("Api")
+                        .handler(serve)
+                        .env([("SPELTER_STAGE", "x")]),
+                );
+                Ok(())
+            },
+            "1ST" => |cx| {
+                cx.add(
+                    lambda::Function::new("Api")
+                        .handler(serve)
+                        .env([("1ST", "x")]),
+                );
+                Ok(())
+            },
+            "A-B" => |cx| {
+                cx.add(
+                    lambda::Function::new("Api")
+                        .handler(serve)
+                        .env([("A-B", "x")]),
+                );
+                Ok(())
+            },
+            _ => |cx| {
+                cx.add(
+                    lambda::Function::new("Api")
+                        .handler(serve)
+                        .env([("X", "x")]),
+                );
+                Ok(())
+            },
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    };
+    set("AWS_XRAY_CONTEXT_MISSING").await.unwrap();
+    set("RUST_LOG").await.unwrap();
+    let refused = set("AWS_LAMBDA_RUNTIME_API").await.unwrap_err();
+    assert!(
+        refused.contains(
+            "Function::env sets AWS_LAMBDA_RUNTIME_API, and Lambda reserves AWS_LAMBDA_RUNTIME_API"
+        ),
+        "{refused}"
+    );
+    let refused = set("SPELTER_STAGE").await.unwrap_err();
+    assert!(
+        refused.contains("names that start with SPELTER_ are Spelter's"),
+        "{refused}"
+    );
+    for name in ["1ST", "A-B", "X"] {
+        let refused = set(name).await.unwrap_err();
+        assert!(
+            refused.contains(&format!(
+                "Function::env sets {name}, and Lambda takes a name that starts with a letter"
+            )),
+            "{refused}"
+        );
+    }
 }
 
 mod first {
@@ -303,7 +496,7 @@ async fn a_variable_function_env_also_sets_is_refused_before_anything_is_written
     })
     .await;
     assert!(
-        error.contains("Function::env sets AWS_REGION, and names that start with AWS_"),
+        error.contains("Function::env sets AWS_REGION, and Lambda reserves AWS_REGION"),
         "{error}"
     );
 }

@@ -597,43 +597,106 @@ pub(crate) fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<Str
     wiring
 }
 
-/// Names a Lambda function's environment keeps for itself: AWS's own,
-/// Lambda's, and Spelter's. Lambda refuses its reserved names, such as
-/// `AWS_REGION`, `_HANDLER` and `LAMBDA_TASK_ROOT`, in a function's
-/// configuration; see "Reserved environment variables" in
-/// <https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime>.
-const RESERVED: [&str; 4] = ["AWS_", "LAMBDA_", "_", "SPELTER_"];
+/// Where Lambda's names come from.
+const ENVIRONMENT_VARIABLES: &str =
+    "https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html";
 
-/// Names the runtime reads that change how the process runs: Lambda's
-/// "Unreserved environment variables" on the same page, which a function
-/// may set on purpose but a declared variable must not take by accident,
-/// and every `LD_` variable, which the dynamic loader reads (`ld.so(8)`),
-/// such as `LD_PRELOAD`.
-const RUNTIME: [&str; 8] = [
+/// The names Lambda reserves, which a function's configuration cannot set:
+/// "Reserved environment variables" in
+/// <https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime>.
+/// AWS reserves these names, not the prefixes they share: it lists
+/// `AWS_XRAY_DAEMON_ADDRESS`, for one, among those a function may set.
+const LAMBDA_RESERVED: [&str; 21] = [
+    "_HANDLER",
+    "_X_AMZN_TRACE_ID",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "AWS_EXECUTION_ENV",
+    "AWS_LAMBDA_FUNCTION_NAME",
+    "AWS_LAMBDA_FUNCTION_MEMORY_SIZE",
+    "AWS_LAMBDA_FUNCTION_VERSION",
+    "AWS_LAMBDA_INITIALIZATION_TYPE",
+    "AWS_LAMBDA_LOG_GROUP_NAME",
+    "AWS_LAMBDA_LOG_STREAM_NAME",
+    "AWS_ACCESS_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_LAMBDA_RUNTIME_API",
+    "LAMBDA_TASK_ROOT",
+    "LAMBDA_RUNTIME_DIR",
+    "AWS_LAMBDA_MAX_CONCURRENCY",
+    "AWS_LAMBDA_METADATA_API",
+    "AWS_LAMBDA_METADATA_TOKEN",
+];
+
+/// Names the process reads that change how it runs, which a function may
+/// set on purpose with [`Function::env`] but a declared variable must not
+/// take by accident: Lambda's "Unreserved environment variables" on the
+/// same page, and what a Rust binary itself reads: the standard library's
+/// backtraces and stack size, the usual logging filter, where TLS finds
+/// its trusted certificates, the proxy every HTTP client honours, and
+/// Tokio's worker threads.
+const RUNTIME: [&str; 15] = [
     "LANG",
     "PATH",
-    "LD_LIBRARY_PATH",
     "NODE_PATH",
     "NODE_OPTIONS",
     "PYTHONPATH",
     "GEM_PATH",
     "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "TOKIO_WORKER_THREADS",
+    "HOME",
 ];
 
+/// Prefixes of names something in the process reads: the AWS SDK and
+/// Lambda's runtime read `AWS_` (an endpoint, a profile, a certificate
+/// bundle, X-Ray), the dynamic loader `LD_` (`ld.so(8)`), and the standard
+/// library and logging crates `RUST_`.
+const RUNTIME_PREFIXES: [&str; 3] = ["AWS_", "LD_", "RUST_"];
+
+/// Why no environment variable of a function can have this name: Spelter
+/// keeps it, Lambda reserves it, or Lambda does not take it as a name,
+/// which starts with a letter and holds letters, digits and underscores,
+/// at least two characters.
+fn not_for_a_function(name: &str) -> Option<String> {
+    if name.starts_with("SPELTER_") {
+        return Some("names that start with SPELTER_ are Spelter's".to_owned());
+    }
+    if LAMBDA_RESERVED.contains(&name) {
+        return Some(format!(
+            "Lambda reserves {name} and sets it itself ({ENVIRONMENT_VARIABLES}#configuration-envvars-runtime)"
+        ));
+    }
+    let mut chars = name.chars();
+    let shaped = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name.len() >= 2
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (!shaped).then(|| {
+        format!(
+            "Lambda takes a name that starts with a letter and holds only letters, digits and underscores, at least two characters ({ENVIRONMENT_VARIABLES})"
+        )
+    })
+}
+
 /// Why a declared variable cannot have this environment variable's name,
-/// if it cannot.
+/// if it cannot: no function can, or the process reads it.
 fn not_for_a_variable(name: &str) -> Option<String> {
-    if let Some(prefix) = RESERVED.iter().find(|prefix| name.starts_with(*prefix)) {
-        return Some(format!(
-            "names that start with {prefix} are Lambda's or Spelter's"
-        ));
+    if let Some(why) = not_for_a_function(name) {
+        return Some(why);
     }
-    if RUNTIME.contains(&name) || name.starts_with("LD_") {
-        return Some(format!(
-            "the Lambda runtime reads {name} itself, and it would change how the process runs"
-        ));
-    }
-    None
+    let prefix = RUNTIME_PREFIXES.iter().find(|p| name.starts_with(*p));
+    (RUNTIME.contains(&name) || prefix.is_some()).then(|| {
+        format!(
+            "the function's process reads {name} itself, so it would change how the function runs. Set it with Function::env if that is meant"
+        )
+    })
 }
 
 /// Refuse what would give a function's environment one name twice: two
@@ -647,9 +710,9 @@ fn check_environment(
     env: &[String],
 ) -> Result<()> {
     for name in env {
-        if let Some(prefix) = RESERVED.iter().find(|prefix| name.starts_with(*prefix)) {
+        if let Some(why) = not_for_a_function(name) {
             return Err(Error::invalid(format!(
-                "Function::env sets {name}, and names that start with {prefix} are Lambda's or Spelter's; rename it"
+                "Function::env sets {name}, and {why}; rename it"
             )));
         }
     }
