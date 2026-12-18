@@ -149,6 +149,18 @@ pub struct Planning<'a, R: Resource> {
     pub(crate) grants: PlannedGrants<'a>,
 }
 
+impl<R: Resource> std::fmt::Debug for Planning<'_, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planning")
+            .field("protected", &self.protected)
+            .field("adopting", &self.adopting)
+            .field("identity", &self.identity)
+            .field("changes", self.changes)
+            .field("grants", &self.grants)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a, R: Resource> Planning<'a, R> {
     pub fn given(&self) -> PlannedGrants<'a> {
         self.grants

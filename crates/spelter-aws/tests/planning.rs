@@ -40,7 +40,8 @@ impl Provider<Probe> for Platform {
     }
     async fn plan(&self, request: Planning<'_, Probe>) -> Result<Forecast<Probe>> {
         let grants = request.given();
-        let debug = format!("{grants:?}");
+        let debug = format!("{request:?}");
+        assert!(debug.contains("grants"));
         assert!(!debug.contains(CANARY));
         let (current, prior) = grants;
         let grant = current.values().next().unwrap();
