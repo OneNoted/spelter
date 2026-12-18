@@ -461,24 +461,45 @@ mod consumers {
         assert_eq!(consumer.settings["max_retries"], 5);
     }
 
+    /// Two Workers on one queue are refused when the program has run,
+    /// naming both and the queue. No module is given, so the plan would
+    /// fail otherwise once it started to build.
     #[tokio::test]
-    async fn two_workers_that_consume_one_queue_are_refused_while_planning() {
+    async fn two_workers_that_consume_one_queue_are_refused_before_anything_is_built() {
         let (server, account) = simulator::account().await;
-        let error = prebuilt(
-            app(&server, &MemoryState::new(), |cx| {
-                cx.add(Worker::new("Api").handler(jobs));
-                cx.add(Worker::new("Audit").handler(jobs));
-            })
-            .plan(&Options::stage("prod")),
-        )
+        let error = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(jobs));
+            cx.add(Worker::new("Audit").handler(jobs));
+        })
+        .plan(&Options::stage("prod"))
         .await
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("ApiJobsConsumer") && error.contains("AuditJobsConsumer"),
+            error.contains("the Workers Api and Audit both have a handler for the queue Jobs"),
             "{error}"
         );
-        assert!(account.lock().unwrap().writes.is_empty());
+        assert!(
+            error.contains("give Audit's `.consumer_renamed_from(\"Api\")`"),
+            "{error}"
+        );
+        assert!(!error.contains("claim the same physical object"), "{error}");
+
+        // Named from two scopes, the queue is still one.
+        let error = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(jobs));
+            cx.scope("team").add(Worker::new("Audit").handler(jobs));
+        })
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("the Workers Api and team/Audit both have a handler for the queue Jobs"),
+            "{error}"
+        );
+        let account = account.lock().unwrap();
+        assert!(account.writes.is_empty() && account.queues.is_empty());
     }
 
     #[tokio::test]
@@ -497,6 +518,50 @@ mod consumers {
             error.contains("batch_size") && error.contains("1 through 100"),
             "{error}"
         );
+    }
+
+    /// A Worker renamed without `renamed_from` finds its queue delivering
+    /// to the Worker it was: the plan says which Worker of the stack that
+    /// is and what to write, with or without --adopt, and changes nothing.
+    #[tokio::test]
+    async fn a_queue_held_by_another_worker_of_the_stack_says_which_and_what_to_write() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Old").handler(jobs));
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        let before = account.lock().unwrap().writes.len();
+        let renamed = || {
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("New").handler(jobs));
+            })
+        };
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        for options in [&options, &adopting] {
+            let error = prebuilt(renamed().plan(options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("NewJobsConsumer: the queue "), "{error}");
+            assert!(
+                error.contains("delivers to Old, a Worker of this stack"),
+                "{error}"
+            );
+            assert!(error.contains("`.renamed_from(\"Old\")`"), "{error}");
+            assert!(
+                error.contains("`.consumer_renamed_from(\"Old\")`"),
+                "{error}"
+            );
+            assert!(!error.contains("--adopt"), "{error}");
+        }
+        assert_eq!(account.lock().unwrap().writes.len(), before);
     }
 
     /// A renamed Worker keeps its consumer, and a Worker that takes the
@@ -575,7 +640,7 @@ mod consumers {
                     Worker::new("Next")
                         .handler(jobs)
                         .batch_size(5)
-                        .consumer_renamed_from("NewJobsConsumer"),
+                        .consumer_renamed_from("New"),
                 );
             })
             .deploy(&options),

@@ -10,7 +10,9 @@
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter::{Apply, Delete, Error, Forecast, Found, Observe, Planning, Result};
+use spelter::{
+    Apply, Delete, Error, ErrorKind, Forecast, Found, Identity, Observe, Planning, Result,
+};
 
 use super::Cloudflare;
 use super::api::Api;
@@ -64,6 +66,72 @@ async fn worker_consumer(
     Ok(all
         .into_iter()
         .find(|consumer| consumer.kind.as_deref().is_none_or(|kind| kind == "worker")))
+}
+
+/// The ID of the Worker of this stack and stage whose script is `script`,
+/// if it is one: its name begins with the stack's, Spelter tagged it, and
+/// the plain variables Spelter gives every Worker say this stage and
+/// which Worker it is. Only a refusal's wording rests on it.
+async fn stack_worker(
+    api: &Api,
+    account: &str,
+    script: &str,
+    identity: Identity<'_>,
+) -> Result<Option<String>> {
+    let stack: String = identity
+        .stack
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if !script.starts_with(&format!("{stack}-")) {
+        return Ok(None);
+    }
+    let path = format!("/accounts/{account}/workers/workers/{script}");
+    let worker: Value = match api.get(&path).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let tagged = worker["tags"].as_array().is_some_and(|tags| {
+        tags.iter().any(|tag| {
+            tag.as_str()
+                .is_some_and(|tag| tag.starts_with("spelter-owner-"))
+        })
+    });
+    if !tagged {
+        return Ok(None);
+    }
+    let version: Value = api.get(&format!("{path}/versions/latest")).await?;
+    let text = |name: &str| {
+        version["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|binding| binding["name"] == name && binding["type"] == "plain_text")
+            .and_then(|binding| binding["text"].as_str())
+    };
+    if text("SPELTER_STAGE") != Some(identity.stage) {
+        return Ok(None);
+    }
+    Ok(text("SPELTER_FUNCTION").map(str::to_owned))
+}
+
+/// The refusal of a new consumer whose queue already delivers to the
+/// Worker `worker` of this stack.
+fn held_by(queue: &str, worker: &str) -> Error {
+    let named = if worker.contains('/') {
+        format!("/{worker}")
+    } else {
+        worker.to_owned()
+    };
+    Error::conflict(format!(
+        "the queue {queue} delivers to {worker}, a Worker of this stack, and a queue delivers to one Worker. If this consumer's Worker is {worker} renamed, write `.renamed_from(\"{named}\")` on it; if it takes the queue over from {worker}, give its handler for the queue `.consumer_renamed_from(\"{named}\")`"
+    ))
 }
 
 fn attrs(account: &str, queue: &QueueRecord, consumer: &ConsumerRecord) -> ConsumerAttrs {
@@ -141,15 +209,21 @@ impl Cloudflare {
         };
         let found = attrs(&account, &queue, &consumer);
         let recorded = request.attrs.and_then(|a| a.consumer_id.as_ref());
-        Ok(Some(
-            if consumer.script_name.as_deref() == Some(request.props.script.as_str())
-                || recorded == Some(&consumer.consumer_id)
-            {
-                Found::Owned(found)
-            } else {
-                Found::Unowned(found)
-            },
-        ))
+        if consumer.script_name.as_deref() == Some(request.props.script.as_str())
+            || recorded == Some(&consumer.consumer_id)
+        {
+            return Ok(Some(Found::Owned(found)));
+        }
+        // A consumer this resource never recorded, that delivers to another
+        // Worker of this stack: adopting it would leave two resources with
+        // one consumer, so say what the program means instead.
+        if request.attrs.is_none()
+            && let Some(script) = &consumer.script_name
+            && let Some(worker) = stack_worker(api, &account, script, request.identity).await?
+        {
+            return Err(held_by(&request.props.queue, &worker));
+        }
+        Ok(Some(Found::Unowned(found)))
     }
 
     pub(crate) async fn consumer_apply(

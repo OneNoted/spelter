@@ -96,12 +96,14 @@ to 60), `.max_retries(n)` (0 to 100), `.retry_delay(seconds)`,
 `.max_concurrency(n)` (1 to 250) and `.dead_letter_queue::<D>()` set how
 that queue is delivered, with the ranges Cloudflare's API takes.
 
-A queue has one consumer. Two Workers that consume one queue are refused
-when the stack is planned: their consumers claim the same queue. A renamed
-Worker keeps its consumer. A Worker that takes a queue over from another
-names the consumer it had, `.consumer_renamed_from("OldChangesConsumer")`,
-and the consumer is moved to the new script in place, so the queue always
-delivers.
+A queue has one consumer. A program in which two Workers consume one
+queue fails as soon as it has run, before anything is built, and names
+both Workers and the queue. A renamed Worker keeps its consumer. A Worker
+that takes a queue over from another names that Worker on its handler for
+the queue, `.consumer_renamed_from("Old")`, and the consumer is moved to
+the new script in place, so the queue always delivers. A deploy that finds
+the queue delivering to another Worker of the stack says which, and which
+of the two to write.
 
 ## Testing handlers
 

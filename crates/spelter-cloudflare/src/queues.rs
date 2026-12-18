@@ -319,12 +319,13 @@ pub struct ConsumerAttrs {
 /// for the queue declares it beside itself, as `ApiChangesConsumer` for
 /// the Worker `Api` and the queue `Changes`; it is never declared by hand.
 ///
-/// A queue has at most one consumer. Two Workers that consume one queue
-/// are refused when the stack is planned, because their consumers claim
-/// the same queue. To move a queue to another Worker without a moment in
-/// which nothing consumes it, rename the Worker with `renamed_from`, or
-/// give the new Worker `.consumer_renamed_from("OldChangesConsumer")`:
-/// the consumer is then changed in place to deliver to the new script.
+/// A queue has at most one consumer. A program in which two Workers
+/// consume one queue fails when it has finished, before anything is
+/// planned or built, and says which. To move a queue to another Worker
+/// without a moment in which nothing consumes it, rename the Worker with
+/// `renamed_from`, or give the new Worker's handler for the queue
+/// `.consumer_renamed_from("Old")`, naming the Worker that had it: the
+/// consumer is then changed in place to deliver to the new script.
 #[spelter::resource("Cloudflare.Queue.Consumer", attrs = ConsumerAttrs, provider = crate::Cloudflare)]
 pub struct Consumer {
     /// The name of the queue. Changing it replaces the consumer.
@@ -384,7 +385,7 @@ pub(crate) struct Settings {
     max_concurrency: Option<u32>,
     /// The dead-letter queue's name, once the program settles its type.
     dead_letter: Option<DeadLetter>,
-    /// IDs its consumer had before.
+    /// The Workers that consumed the queue before, by ID.
     former: Vec<String>,
 }
 
@@ -437,7 +438,7 @@ pub(crate) struct Consumption {
     pub(crate) queue_type: &'static str,
     pub(crate) settings: Settings,
     grant: fn(&Scope, &Consumption) -> spelter::Result<Given>,
-    declare: fn(&Scope, &str, &spelter::Output<String>, &Consumption),
+    declare: fn(&Scope, &str, &str, &spelter::Output<String>, &Consumption),
 }
 
 impl Consumption {
@@ -447,10 +448,16 @@ impl Consumption {
         (self.grant)(cx, self)
     }
 
-    /// Declare the consumer of the queue beside the Worker `worker`, whose
-    /// script is `script`.
-    pub(crate) fn declare(&self, cx: &Scope, worker: &str, script: &spelter::Output<String>) {
-        (self.declare)(cx, worker, script, self)
+    /// Declare the consumer of the queue beside the Worker whose ID is
+    /// `worker`, `name` in its scope, and whose script is `script`.
+    pub(crate) fn declare(
+        &self,
+        cx: &Scope,
+        worker: &str,
+        name: &str,
+        script: &spelter::Output<String>,
+    ) {
+        (self.declare)(cx, worker, name, script, self)
     }
 }
 
@@ -476,9 +483,22 @@ where
     )
 }
 
+/// The refusal of a program in which two Workers consume one queue.
+fn consumed_twice(first: &str, second: &str, queue: &str) -> String {
+    let from = if first.contains('/') {
+        format!("/{first}")
+    } else {
+        first.to_owned()
+    };
+    format!(
+        "the Workers {first} and {second} both have a handler for the queue {queue}, and a queue delivers to one Worker. Keep the handler on one of them; to move the queue from {first} to {second} without a moment in which nothing consumes it, remove {first}'s handler and give {second}'s `.consumer_renamed_from(\"{from}\")`"
+    )
+}
+
 fn declare_consumer<Q, T>(
     cx: &Scope,
     worker: &str,
+    name: &str,
     script: &spelter::Output<String>,
     consumption: &Consumption,
 ) where
@@ -486,12 +506,10 @@ fn declare_consumer<Q, T>(
     T: 'static,
 {
     let queue = cx.resolve::<Q>();
+    cx.claim_alone(&queue, worker, consumed_twice);
     let settings = &consumption.settings;
-    let mut consumer = Consumer::new(
-        format!("{worker}{}Consumer", consumption.name),
-        &queue.name,
-        script,
-    );
+    let suffix = format!("{}Consumer", consumption.name);
+    let mut consumer = Consumer::new(format!("{name}{suffix}"), &queue.name, script);
     if let Some(value) = settings.batch_size {
         consumer = consumer.batch_size(value);
     }
@@ -511,7 +529,7 @@ fn declare_consumer<Q, T>(
         consumer = consumer.dead_letter_queue(dead_letter(cx));
     }
     for previous in &settings.former {
-        consumer = consumer.renamed_from(previous.clone());
+        consumer = consumer.renamed_from(format!("{previous}{suffix}"));
     }
     cx.add(consumer);
 }
@@ -581,16 +599,15 @@ where
         self
     }
 
-    /// Claim the state of this queue's consumer under an ID it had before,
-    /// relative to the Worker's scope; a leading slash starts at the root
-    /// of the stack. Call it repeatedly with the most recent ID first.
+    /// Take over this queue's consumer from the Worker that consumed the
+    /// queue before, by that Worker's ID, relative to this Worker's scope;
+    /// a leading slash starts at the root of the stack. Call it repeatedly
+    /// with the most recent Worker first.
     ///
-    /// The consumer's ID is the Worker's ID, the queue's name and
-    /// `Consumer`, as in `ApiChangesConsumer`. Renaming the Worker renames
-    /// it without this. When another Worker takes over the queue, say the
-    /// consumer it had, `OldChangesConsumer`: the consumer then delivers to
-    /// this Worker from the moment it is deployed, and the queue is never
-    /// without one.
+    /// The consumer then delivers to this Worker from the moment it is
+    /// deployed, and the queue is never without one. Renaming a Worker
+    /// keeps its consumers without this; it is for another Worker taking
+    /// the queue over.
     pub fn consumer_renamed_from(mut self, previous: impl Into<String>) -> Self {
         self.settings().former.push(previous.into());
         self

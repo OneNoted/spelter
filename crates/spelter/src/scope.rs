@@ -49,6 +49,9 @@ struct Shared {
     declared: Mutex<Declared>,
     /// What the program added and named, to settle once it has finished.
     targets: Mutex<Targets>,
+    /// Resources claimed for one holder alone, checked once they settle.
+    #[cfg(not(spelter_function))]
+    alone: Mutex<Vec<Alone>>,
     #[cfg(not(spelter_function))]
     registry: Mutex<Registry>,
 }
@@ -173,6 +176,15 @@ impl Parent {
     }
 }
 
+/// A resource that `holder` claims for itself alone; see
+/// [`Scope::claim_alone`].
+#[cfg(not(spelter_function))]
+struct Alone {
+    target: String,
+    holder: String,
+    refusal: fn(&str, &str, &str) -> String,
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -194,6 +206,8 @@ impl Scope {
                 #[cfg(not(spelter_function))]
                 declared: Mutex::new(Declared::default()),
                 targets: Mutex::new(Targets::default()),
+                #[cfg(not(spelter_function))]
+                alone: Mutex::new(Vec::new()),
                 #[cfg(not(spelter_function))]
                 registry: Mutex::new(Registry::default()),
             }),
@@ -685,6 +699,7 @@ impl Scope {
         outputs: Vec<(String, Pending)>,
     ) -> spelter_core::Result<Collected> {
         let targets = self.settle();
+        self.check_alone(&targets);
         let (document, kept) = locked(&self.shared.declared).finish(
             &self.shared.info.name,
             &self.shared.info.stage,
@@ -760,6 +775,49 @@ impl Scope {
             settled.insert(Targets::placeholder(next - 1), id);
         }
         settled
+    }
+
+    /// Claim `target` for the resource `holder` alone. Some resources can
+    /// serve only one other, such as a queue, which delivers to one
+    /// Worker. When the program has finished and `target` has settled on a
+    /// resource, a second holder of that resource makes the program fail
+    /// with `refusal(first holder, second holder, target)`, given their
+    /// IDs, before anything is planned or built. Claiming it again for the
+    /// same holder changes nothing.
+    // A program built to run as a function checks nothing.
+    #[cfg_attr(spelter_function, allow(unused_variables))]
+    pub fn claim_alone<R: Resource, S>(
+        &self,
+        target: &Handle<R, S>,
+        holder: &str,
+        refusal: fn(&str, &str, &str) -> String,
+    ) {
+        #[cfg(not(spelter_function))]
+        locked(&self.shared.alone).push(Alone {
+            target: target.key().to_owned(),
+            holder: holder.to_owned(),
+            refusal,
+        });
+    }
+
+    /// Refuse a resource claimed alone by two holders, now that every
+    /// target has settled.
+    #[cfg(not(spelter_function))]
+    fn check_alone(&self, settled: &std::collections::HashMap<String, String>) {
+        let mut holders: BTreeMap<String, String> = BTreeMap::new();
+        let claims = std::mem::take(&mut *locked(&self.shared.alone));
+        for claim in claims {
+            let target = settled.get(&claim.target).unwrap_or(&claim.target);
+            match holders.get(target) {
+                Some(first) if *first != claim.holder => {
+                    self.refuse((claim.refusal)(first, &claim.holder, target));
+                }
+                Some(_) => {}
+                None => {
+                    holders.insert(target.clone(), claim.holder);
+                }
+            }
+        }
     }
 
     /// Record a mistake in the program, for the deployer to report. A

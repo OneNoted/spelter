@@ -602,8 +602,21 @@ impl Account {
                 Some(_) => ok(json!({"id": id, "number": 1, "metadata": {"source": "api"}, "resources": {}})),
                 None => fail(404, 10007),
             },
+            // The Workers API: a Worker, and the version it last uploaded.
+            ("GET", ["workers", "workers", name]) => match self.scripts.get(*name) {
+                Some(script) => ok(json!({
+                    "id": format!("{:0>32}", name.len()), "name": name,
+                    "tags": script.metadata.get("tags").cloned().unwrap_or(json!([])),
+                    "subdomain": {"enabled": script.workers_dev, "previews_enabled": false},
+                    "created_on": "2026-12-17T00:00:00Z", "updated_on": "2026-12-17T00:00:00Z",
+                })),
+                None => fail(404, 10007),
+            },
             ("GET", ["workers", "workers", name, "versions", id]) => match self.scripts.get(*name) {
-                Some(script) => ok(json!({"id": id, "number": 1, "annotations": script.metadata["annotations"]})),
+                Some(script) => ok(json!({
+                    "id": id, "number": 1, "annotations": script.metadata["annotations"],
+                    "bindings": script.metadata["bindings"],
+                })),
                 None => fail(404, 10007),
             },
             ("GET" | "POST", ["workers", "scripts", name, "subdomain"]) => {

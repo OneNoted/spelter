@@ -744,7 +744,7 @@ where
             ));
         }
         for consumption in &self.consumes {
-            consumption.declare(cx, id, &this.name);
+            consumption.declare(cx, this.id(), id, &this.name);
         }
         // Inside the running Worker, the wiring follows from the same
         // declarations: every binding is named after what it reaches.
