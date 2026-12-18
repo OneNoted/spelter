@@ -150,7 +150,9 @@ mod tests {
             );
             // The same words only where nothing is to be written.
             if rust(advice) == plain {
-                assert!(!plain.contains("say") && !plain.contains("kept"), "{plain}");
+                for written in ["say", "kept", "protection", "adoption", "state"] {
+                    assert!(!plain.contains(written), "{plain}");
+                }
             }
         }
     }

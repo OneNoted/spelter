@@ -878,23 +878,24 @@ mod tests {
     }
 
     /// What a deletion takes is found through any number of links, and
-    /// through what is not named; the root itself and what only another
-    /// object owns are not.
+    /// through what is not named, in whatever order a namespace lists its
+    /// objects: here each one comes before what owns it. The root itself
+    /// and what only another object owns are not found.
     #[test]
     fn owner_references_are_followed_through_every_link() {
         let read = Namespaced {
             objects: vec![
-                listed_object("web", "Deployment", &[], false),
-                listed_object("web-1", "ReplicaSet", &["web"], true),
-                listed_object("web-1-a", "Pod", &["web-1"], true),
+                listed_object("note-copy", "ConfigMap", &["note"], false),
+                listed_object("note", "Secret", &["web-1-a"], false),
                 listed_object(
                     "web-1-a-scratch",
                     "PersistentVolumeClaim",
                     &["web-1-a"],
                     true,
                 ),
-                listed_object("note", "Secret", &["web-1-a"], false),
-                listed_object("note-copy", "ConfigMap", &["note"], false),
+                listed_object("web-1-a", "Pod", &["web-1"], true),
+                listed_object("web-1", "ReplicaSet", &["web"], true),
+                listed_object("web", "Deployment", &[], false),
                 listed_object("other", "Secret", &["elsewhere"], false),
                 listed_object("shared", "Secret", &["elsewhere", "web"], false),
             ],
@@ -908,11 +909,11 @@ mod tests {
         assert_eq!(
             found,
             [
-                "web-1-uid",
-                "web-1-a-uid",
-                "web-1-a-scratch-uid",
-                "note-uid",
                 "note-copy-uid",
+                "note-uid",
+                "web-1-a-scratch-uid",
+                "web-1-a-uid",
+                "web-1-uid",
                 "shared-uid"
             ]
         );
