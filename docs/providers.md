@@ -80,15 +80,33 @@ saving the reply.
 | `destination` | Return a stable public account, region or cluster identity. Return `None` only when the physical key already identifies the destination. |
 | `physical_key` | Return the exact address used by every operation. Apply the same naming and normalization rules. Use a public value. Saved plans require a concrete key beyond the default instance ID. |
 | `describe` | Project access and artifact digests without I/O. Support symbolic inputs. `Description::bindings_only()` explicitly reports no additional grants. The default is unreported and fails permission policy checks. |
-| `observe` | Locate the object using identity and props, even without attributes. Distinguish missing, owned and unowned. Use an immutable service ID or ownership marker. |
+| `observe` | Locate the object using identity and props, even without attributes. Distinguish missing, owned and unowned. Use an immutable service ID or ownership marker. Say only what the object shows; Spelter decides the rest from its state. |
 | `plan` | Validate without durable writes. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. |
 | `apply` | Recheck the target and ownership, including on retries. Use service preconditions or atomic creation. Read private input only through `request.secrets` or private wiring. Return the confirmed attributes. |
 | `delete` | Use the recorded address and guard against another owner's replacement. An already missing object is a successful deletion. |
+| `holds` | Say what deleting the object destroys along with it, from the props alone, in words that finish "this also deletes ...". A plan prints it wherever it deletes or replaces the object. |
+| `contents` | Say which other objects are deleted with this one, by physical address, such as what is in a namespace. Read the service; never write. Refuse a deletion that would take objects the stack does not declare, unless the program said they may go. The default answers with `holds`. |
 | `list` | Enumerate visible objects across all pages when supported. |
 
 `Error::not_ready` requests a retry. Return a conflict for a failed
 ownership check. Only `request.adopting` authorizes taking ownership of
-an unowned object. Verify its immutable identity before transfer. When
+an unowned object. Verify its immutable identity before transfer.
+
+`observe` answers `Found::Owned` or `Found::Unowned` when all the provider
+can tell is "mine or not". When the object shows more, answer
+`Found::Held` with a [`Holder`](../crates/spelter-core/src/provider.rs):
+
+- `Holder::Generation(instance)` when another instance of this stack and
+  stage wrote it, on evidence a person cannot copy onto another object.
+  Spelter then looks in its state. If the instance belongs to another
+  resource, the plan is refused and names it. If no resource has it, the
+  stack let the object go earlier, and `--adopt` takes it back.
+- `Holder::Claimed(words)` when someone holds it who must not be
+  displaced, such as another stack. The plan is refused with `--adopt` or
+  without. The words finish "it is held by ...".
+
+Every such refusal happens while planning, before anything is written.
+When
 `request.prior` is present, a missing object requires a new plan.
 Respect `request.protected` for destructive updates.
 When replacement needs the same name, return `Forecast::replace_delete_first()`.

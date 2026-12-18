@@ -298,10 +298,13 @@ invocation logging off. Keep secrets and personal data out of log messages.
 
 ## Not yet verified on Cloudflare
 
-Nothing in this guide has run against a Cloudflare account. The calls that
-create KV namespaces, queues, R2 buckets, D1 databases and Vectorize
-indexes, upload Worker scripts, attach domains and set queue consumers
-have met only a [simulated account](../crates/spelter-cloudflare/src/remote/simulator.rs),
+Nothing in this guide has run against a Cloudflare account as it is
+now. An earlier version of the provider deployed one live site,
+[Sharing](testing.md), through the `Website` layer, before Workers were
+declared as this guide shows. The calls that create KV namespaces, queues,
+R2 buckets, D1 databases and Vectorize indexes, upload Worker scripts,
+attach domains and set queue consumers have met only a
+[simulated account](../crates/spelter-cloudflare/src/remote/simulator.rs),
 built from Cloudflare's API reference. The Workers AI, AI Search and
 Vectorize clients have met only recorded calls and `workerd`. Each item
 below needs a check against a live account, with a token limited to it.

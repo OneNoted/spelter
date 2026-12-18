@@ -169,11 +169,11 @@ engine's identity, and 1,128 with regional names, where things are also let
 go by retaining them as they move, 32 times, and moved back to where one
 was let go, 14 times. Each move back is refused without `--adopt` before
 anything is written, and with it converges from every crash point. The
-pretend cloud says an object is owned only by the instance that made it,
-and released when the same resource let it go. The Lean model of recovery
-refuses any target that holds a released object, even with adoption, which
-the engine allows, so those deploys are left out of what the proof
-replays.
+pretend cloud says which instance an object carries, and the engine
+decides from its state whether the stack let it go. The Lean model of
+recovery refuses any target that holds a released object, even with
+adoption, which the engine allows, so those deploys are left out of what
+the proof replays. The engine is right, and the model is to follow it.
 
 The check can fail. Three deliberate breakages of the engine were each
 caught: an update not recorded before it is applied (179 to 408 findings
