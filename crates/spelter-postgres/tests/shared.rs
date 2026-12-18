@@ -181,3 +181,45 @@ async fn rotation_rolls_back_after_each_postgres_write() {
     assert!(!format!("{after:?}").contains("postgres-canary"));
     assert!(app(2).plan(&options).await.unwrap().is_noop());
 }
+
+#[tokio::test]
+#[ignore = "scripts/check postgres"]
+async fn postgres_requires_a_versioned_key_even_without_resources() {
+    let mut config = Config::new();
+    config
+        .host_path(std::env::var_os("SPELTER_TEST_PG_SOCKET").unwrap())
+        .dbname("postgres");
+    let (control, connection) = config.connect(NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let store = PostgresState::connect(config, NoTls).await.unwrap();
+    let app = Stack::new("marker")
+        .state(store.clone())
+        .state_key(spelter::Secret::new([2; 32]))
+        .program(|_| async { Ok(()) });
+    let opts = Options::stage("test");
+    app.deploy(&opts).await.unwrap();
+    let row = control
+        .query_one(
+            "SELECT payload FROM spelter_state WHERE stack='marker' AND stage='test' AND id='$key'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        row.try_get::<_, tokio_postgres::types::Json<spelter::WrappedKey>>(0)
+            .is_err()
+    );
+    for sql in [
+        "UPDATE spelter_state SET payload=jsonb_set(payload,'{0}','1') WHERE stack='marker' AND id='$key'",
+        "UPDATE spelter_state SET payload=payload->1 WHERE stack='marker' AND id='$key'",
+    ] {
+        control.execute(sql, &[]).await.unwrap();
+        assert!(
+            app.plan(&opts)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("stage key format")
+        );
+    }
+}

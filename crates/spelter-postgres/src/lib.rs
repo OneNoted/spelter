@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use spelter_core::{
-    BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore, WrappedKey,
+    ArchiveFormat, BoxFuture, Error, Lock, Result, Row, Sealed, StateArchive, StateStore,
+    WrappedKey,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::{Client, Socket, tls::MakeTlsConnect, types::Json};
@@ -136,9 +137,17 @@ impl Guard {
                 return Err(Error::conflict("the destination stage already has state"));
             }
             if let Some(key) = &archive.key {
-                tx.execute(WRITE, &[stack, stage, &"$key", &Json(key)])
-                    .await
-                    .map_err(db)?;
+                tx.execute(
+                    WRITE,
+                    &[
+                        stack,
+                        stage,
+                        &"$key",
+                        &Json((ArchiveFormat::Protected, key)),
+                    ],
+                )
+                .await
+                .map_err(db)?;
             }
             if let Some(outputs) = &archive.outputs {
                 tx.execute(WRITE, &[stack, stage, &"", &Json(outputs)])
@@ -177,7 +186,14 @@ impl StateStore for PostgresState {
                 )
                 .await
                 .map_err(db)?
-                .map(|r| r.try_get::<_, Json<WrappedKey>>(0).map(|j| j.0).map_err(db))
+                .map(|r| {
+                    // A standalone envelope must also fence older deployers
+                    // when the stage has no private values or rows yet.
+                    match r.try_get::<_, Json<(ArchiveFormat, WrappedKey)>>(0) {
+                        Ok(Json((ArchiveFormat::Protected, key))) => Ok(key),
+                        _ => Err(Error::invalid("unsupported PostgreSQL stage key format. Check the deployer version or restore a complete backup")),
+                    }
+                })
                 .transpose()
         })
     }
@@ -258,7 +274,15 @@ impl spelter_core::StateWriter for Guard {
             self.session
                 .lock()
                 .await
-                .execute(WRITE, &[&self.stack, &self.stage, &"$key", &Json(key)])
+                .execute(
+                    WRITE,
+                    &[
+                        &self.stack,
+                        &self.stage,
+                        &"$key",
+                        &Json((ArchiveFormat::Protected, key)),
+                    ],
+                )
                 .await
                 .map_err(db)?;
             Ok(())
