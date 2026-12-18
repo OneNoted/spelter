@@ -622,13 +622,12 @@ async fn session(
         return Ok(());
     }
 
-    let (mut forward, backend_port) = service.forward(cluster, 0, false).await?;
-    let proxy = ForwardProxy::bind(port, backend_port).await?;
-    eprintln!("{} at http://127.0.0.1:{}", service.name, proxy.port);
-
     let sources = CargoWorkspace::discover(std::process::Command::new("cargo")).await?;
     let mut changes = sources.changes()?;
     let bin_name = current_binary_name();
+    let (mut forward, backend_port) = service.forward(cluster, 0, false).await?;
+    let proxy = ForwardProxy::bind(port, backend_port).await?;
+    eprintln!("{} at http://127.0.0.1:{}", service.name, proxy.port);
     let mut logs = service.logs(cluster)?;
     loop {
         tokio::select! {
