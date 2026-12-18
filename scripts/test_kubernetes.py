@@ -516,6 +516,7 @@ def check(root):
         with tempfile.TemporaryDirectory(prefix="starter-", dir=root) as work:
             starter(env, Path(work))
         links(env, root, target / "debug/links")
+        run(env, *test, "deletion_checks", "--", "--ignored", "--test-threads=1")
     run_suite([sys.executable, ROOT / "scripts/test_links_reload.py"], cwd=ROOT, env=env)
 
 
