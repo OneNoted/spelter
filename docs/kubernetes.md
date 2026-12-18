@@ -73,7 +73,10 @@ before cleaning it up.
 Making the cluster is most of a start. `SPELTER_DEV_CLUSTER=NAME` keeps
 one kind cluster of that name between sessions: the first session makes
 it, each session destroys what it deployed when it stops, and the cluster
-stays. A session reuses only a cluster that `cargo spelter dev` made, and
+stays. A dev session is disposable by definition, so everything it
+declares is declared with `.destroy()`, kept or protected or not, on every
+host: its stage goes when the session ends, with whatever someone put in
+its namespace meanwhile. A session reuses only a cluster that `cargo spelter dev` made, and
 refuses any other of that name. It never deletes what it cannot show to be
 its own: a namespace someone else made under a name the stack declares is
 refused like anything else that exists already. A session that was killed
@@ -349,61 +352,76 @@ not automatically have a readiness or permissions model.
 
 ### What holds data
 
-Deleting some objects loses what cannot be recreated, and Kubernetes
-deletes some objects along with others: everything in a namespace, every
-custom resource of a definition, a StatefulSet's claims when its
-`persistentVolumeClaimRetentionPolicy.whenDeleted` is `Delete`, the claims
-whose owner references lead to an object, and a claim's volume when its
-reclaim policy is `Delete`.
+What a plan shows is exactly what the deploy deletes: every object that
+goes is named once, under the deletion that takes it most directly, and
+nothing else goes. A plan that deletes an object reads from the cluster
+what Kubernetes deletes along with it:
 
-A PersistentVolumeClaim, a PersistentVolume, a StatefulSet, a
-CustomResourceDefinition and any object a chart marks
-`helm.sh/resource-policy: keep` are retained when they are removed from the
-program or their stage is destroyed: Spelter forgets them and leaves them
-in the cluster. A dedicated namespace is kept when something declared in
-it is kept, by default or by the program's choice, and goes with its stage
-otherwise. A scope's policy only makes this stronger: a protecting scope
-protects them, and a destroying scope does not destroy them.
+- A namespace takes everything in it, owned or not.
+- A namespaced object takes every object in its namespace whose owner
+  references lead to it, of every kind that can be listed, through any
+  number of links: a Secret made by hand that names a declared ConfigMap
+  as owner, a claim a pod owns, a ConfigMap that Secret owns.
+- A CustomResourceDefinition takes its custom resources everywhere, and
+  what they take.
+- Any other cluster-scoped object takes nothing. What names it as owner
+  can be in any namespace, and a plan does not read them all, so Spelter
+  deletes it with `propagationPolicy: Orphan`: Kubernetes drops the owner
+  reference from what named it and leaves that.
+- A claim that goes takes its volume when the volume's reclaim policy is
+  Delete.
 
-A plan that deletes an object reads from the cluster what goes with it,
-and then:
+An object with several owners is named with each deletion that leads to
+it, though Kubernetes deletes it only once the last owner goes.
 
-| Case | What the plan does |
-| --- | --- |
-| A claim, volume, StatefulSet or definition is first declared | Says `retained on removal` |
-| It is removed, or its stage destroyed | Forgets it and leaves it: `- data retained` |
-| `.destroy()` on it, and it is removed | Deletes it and says what it loses: `this also deletes the data in its volume` |
-| A dedicated namespace with something kept in it, and the stage is destroyed | Keeps the namespace and what is in it |
-| A dedicated namespace that holds only what the stack declares and lets go | Deletes it, with what is in it |
-| What a deletion takes is an object the plan keeps, forgets or declares: a claim in a namespace, a custom resource of a definition, a claim of a StatefulSet that deletes them, a volume of a claim | Refused, naming both. Nothing goes |
-| What a deletion takes is an object the stack does not declare: a Secret made by hand, a StatefulSet's claim, a custom resource, a claim an object owns, a claim's volume | Refused, naming each, unless the program said `.destroy()` on what is deleted. Then it names each: `this also deletes core/Secret/shop/token, not declared by this stack` |
-| The deployer may not list a kind of object in a namespace that goes | Refused, saying what could not be read, unless `.destroy()`. Then: `this also deletes whatever is in what could not be read: ...` |
-| A plan turns retention off, or says `.destroy()`, on what exists | Refuses nothing, and says what a later removal will take, `removing it then also deletes ...`, or that it will be refused and why, `removing it then is refused: ...` |
+Then, for each object found, the plan decides in four tiers:
 
-`.destroy()` on an object, a plain `Object` included, is the program's
-word that it may be deleted with whatever it holds, including what the
-stack never declared. On a dedicated namespace say it when the namespace
-is created, before anything is added to it: what holds data in it then
-goes too, and something in it that is kept by its own choice or its
-scope's is refused, naming both. Only the program's word on the object
-itself counts. State records it, and a destroy of the stage reads state,
-so deploy it before destroying. `.retain()` keeps the object instead. A
-chart's objects take Helm's policy. Delete a retained object yourself
-once its data may go.
+| Tier | Case | What the plan does |
+| --- | --- | --- |
+| 1 | The plan keeps it: declares it, retains or forgets it, or a partial deploy leaves it alone. A claim the program keeps in a namespace it deletes; a custom resource kept by a definition it deletes; a claim kept by a StatefulSet whose policy deletes its claims; a volume kept by a claim that goes | Refused, naming both, whatever the program said. Nothing goes |
+| 2 | It holds data: a PersistentVolumeClaim, or a PersistentVolume its claim's deletion deletes. No deletion in the plan that takes it carries the program's word | Refused, naming each with what it loses: `core/PersistentVolumeClaim/shop/files-db-0 (the data in its volume)` |
+| 2 | The same, and a deletion that takes it carries the word | Named: `this also deletes core/PersistentVolumeClaim/shop/files-db-0, not declared by this stack, and the data in its volume` |
+| 3 | Something could not be looked into: a kind the deployer may not list, or an API group whose service is not available, so that its discovery is stale. The deletion does not carry the word, nor goes with one that does | Refused, saying what and why: `what could not be looked into: the Widget objects (widgets.example.org) in namespace shop (this identity may not list them)` |
+| 3 | The same, with the word | Named: `this also deletes what could not be looked into: ...` |
+| 4 | Anything else the stack does not hold: a Secret, a StatefulSet or a custom resource made by hand, a mesh's certificate, a NetworkPolicy, a ResourceQuota, a LimitRange, a RoleBinding | Named, not refused: `this also deletes core/Secret/shop/token, not declared by this stack`. Approving the plan is the consent |
+| — | What a controller makes for a workload by itself, and what Kubernetes puts in every namespace: pods and ReplicaSets and Jobs a controller made, ControllerRevisions, EndpointSlices and Endpoints, events, leases, the `default` ServiceAccount, the `kube-root-ca.crt` ConfigMap, and a claim a pod's generic ephemeral volume made, with its volume | Not named. An ephemeral volume is scratch by definition, and a rollout deletes it without asking too |
+| — | What the stack declares and the same plan deletes | Its own change, not named again |
+| — | A plan turns retention off, or says `.destroy()`, on what exists | Refuses nothing, and says what the later removal will do, as a destroy of the stage would: `removing it then also deletes ...`, or `removing it then is refused without the program's word: ...`. What this plan deletes itself is gone by then, and the word another resource will carry at that destroy counts |
 
-What Kubernetes makes by itself in every namespace is not named: events,
-Endpoints and EndpointSlices, Leases, ControllerRevisions, the `default`
-ServiceAccount, the `kube-root-ca.crt` ConfigMap, service account tokens
-and metrics. Nor is an object that another object in the namespace owns,
-which goes with that one, except a claim, which is always named since it
-holds the data. A saved plan applies only if its deletions take what the
-review showed, and a deploy asks again just before it deletes.
+Only a claim and the volume it takes hold data here. A StatefulSet, a
+CustomResourceDefinition and a namespace hold none of their own: what
+goes with them is named, and what holds data among it refuses.
 
-Reading a namespace takes the namespace, its claims, two discovery calls
-and one list for each kind that can be in it, made at once, and one call
-for each bound claim's volume: 31 calls on a kind cluster of Kubernetes
-1.36, where it added 8 ms to a plan (the median of ten). Spelter reads it
-only for a plan that deletes the namespace or changes its removal.
+The program's word is `.destroy()` on the object that is deleted, a plain
+`Object` included, recorded in state, so a removal and a destroy of the
+stage read it there; deploy it before destroying. For a replacement the
+program still declares the object, and what it says now counts. A
+namespace's `.destroy()` speaks for the namespace alone: what is declared
+in it keeps its own removal policy. A PersistentVolumeClaim, a
+PersistentVolume, a StatefulSet, a CustomResourceDefinition and any object
+a chart marks `helm.sh/resource-policy: keep` are retained when they are
+removed from the program or their stage is destroyed, unless the program
+says `.destroy()` on them; a dedicated namespace is kept when something
+kept is declared in it. A scope's policy only makes this stronger: a
+protecting scope protects them, and a destroying scope does not destroy
+them. `.retain()` keeps an object. A chart's objects take Helm's policy.
+Delete a retained object yourself once its data may go. A refusal says
+what to write, for the deletion it is: a replacement that takes the old
+object's place cannot keep it, and is not told to.
+
+A saved plan applies only if its deletions take what the review showed,
+and a deploy asks again just before it deletes. What could not be looked
+into is compared by what it is, not by the reason a read gave.
+
+Reading a namespace takes two discovery calls, the namespace's claims and
+one list for each other kind that can be in it, made at once, and one call
+for each volume a claim that goes is bound to: 29 calls on a kind cluster
+of Kubernetes 1.36.4. Every deletion in one namespace that a plan asks
+about shares one read: destroying a stage of one ConfigMap in a dedicated
+namespace made 33 requests and took 14 to 21 ms to plan, and a stage of
+twelve made 55 and took 25 to 31 ms, two more requests for each further
+deletion (the median of five; an unchanged plan of the same stage took
+4 to 9 ms). The check just before a deletion reads the namespace again.
 
 An ID names one object. Changing the name, namespace, kind or API group
 of an object that holds data under its ID is refused, a namespace

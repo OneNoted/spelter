@@ -219,12 +219,18 @@ cx.add(
 - `.retain()` leaves the physical object behind when the stack forgets it.
   `.destroy()` selects deletion, and is also the program's word that the
   object may go with whatever the service deletes along with it, such as
-  what is in a Kubernetes namespace, including what the stack never
-  declared. Without it such a deletion is refused. Only the word on the
-  resource itself counts: a scope's policy or a type's default does not.
-  State records it, so a destroy of the stage knows it once it is
-  deployed. `.protect_if(false)` preserves the previous choice, and
-  `.retain_if(false)` is `.destroy()`.
+  what is in a Kubernetes namespace, including data the stack never
+  declared. A plan names every object that goes with a deletion. It
+  refuses one the plan keeps, always; one that holds data, or what could
+  not be looked into, unless a deletion that takes it carries the word;
+  and nothing else. Only the word on the resource itself counts: a
+  scope's policy, a type's default or a containing namespace's word does
+  not. State records it, so a removal or a destroy of the stage knows it
+  once it is deployed; a replacement goes by what the program says now.
+  `.protect_if(false)` preserves the previous choice, and
+  `.retain_if(false)` is `.destroy()`. A dev session is disposable: there
+  every resource is declared with the word and without protection, so the
+  session's cleanup deletes its stage with whatever is in it.
 - `.adopt()` allows a takeover for this resource. A known target is checked
   during planning and again before creation or replacement. If a name only
   resolves during deployment, its dependencies may already have run.

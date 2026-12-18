@@ -125,34 +125,51 @@ names with matching generations.
 
 Some services delete other objects along with one: a Kubernetes namespace
 takes everything in it, a definition its custom resources, a claim its
-volume. A provider reports this in `contents`, and the engine decides.
+volume. A provider reports this, and the engine decides. The guarantee is
+that what a plan shows is exactly what the deploy deletes.
 
-- List every object the service deletes along with this one that someone
-  could miss, each by its physical address in exactly the form that
-  object's own `physical_key` has. Make both with one function. Add what
-  each loses of its own, as `holds` says it.
-- Leave out what the service made by itself and what merely follows from
-  an object listed.
-- Put what could not be looked into, such as a kind whose list was
-  forbidden, in `unseen`, in words. Do not fail the plan for it.
-- Answer in the same order every time. A saved plan is applied only if
-  what goes reads as its review showed it.
+- `holds` says what deleting the object destroys of its own, from its
+  props alone, in a few words that finish "this also deletes ...": "the
+  data in its volume".
+- `contents` returns a `Contents`: every other object the service deletes
+  along with this one, each once, as an `Inside`, and what could not be
+  looked into, as an `Unseen`. Core and the SDK name it the same.
+- An `Inside` has the object's physical address, in exactly the form its
+  own `physical_key` gives, and its `destination` when that is not the
+  deleted object's. Make both with one function. Its `loses` says what it
+  holds of its own, which marks it as holding data: deleting it then needs
+  the program's word. Keep that narrow, or the word is said by habit.
+- Leave out what the service made for the object by itself and nobody
+  would miss, such as a deployment's pods. Name everything else, owned or
+  not, through any number of links.
+- An `Unseen` has `what`, an identity that reads the same every time for
+  the same thing, such as a kind or an API group, never an error message,
+  and `why`. A saved plan and the check just before a deletion compare
+  `what` alone. Report a refusal that will stand, such as a forbidden
+  list, as unseen. A read that failed for a while is an error: return it,
+  and the plan fails and can be tried again.
+- Answer in the same order every time. The engine asks for every deletion
+  of a plan at once, so a provider can serve several from one read; it
+  asks again, alone, just before a deletion.
 
-Spelter matches each address exactly at the destination. An object the
-plan keeps, declares or forgets refuses the deletion, naming both. An
-object no resource of the stack holds, or what could not be read, goes
-only when the program said on the resource itself that it may go with
-whatever it holds: `.destroy()` in the Rust SDK, recorded in state as the
-resource's removal choice, so a destroy of the stage knows it. A scope's
-policy or a type's default is not that word. Without it the plan is
-refused, with what to write. With it, the plan names each object. A plan
-that only changes the choice says what a later removal will take, or that
-it will be refused, and refuses nothing. Just before it deletes, Spelter
-asks again, and a deletion takes only what the review showed.
+Spelter matches each object at its own destination, or the destination of
+what it goes with, and decides in four tiers. An object the plan keeps,
+declares or forgets refuses the deletion, naming both. One that holds data
+goes only if a deletion in the plan that takes it carries the program's
+word on its resource: `.destroy()` in the Rust SDK, recorded in state as
+the resource's removal choice. What could not be looked into goes only
+with the word on the deletion that reports it, or on one it goes with.
+Anything else is named under the change and goes: approving the plan is
+the consent. For a replacement the program's current word counts, since
+it still declares the resource; for a removal and a stage destroy, the
+word state recorded. A scope's policy or a type's default is not that
+word. A plan that only changes the choice says what a later removal will
+take, or that it will be refused, and refuses nothing.
 
 Errors and words a provider returns are read by programs in every
 language. Say what to do, never a language's syntax, such as a Rust
-method.
+method. The engine's own refusals carry what to write as data, and each
+SDK words it in its language.
 
 ### Observe objects that produce a credential
 
