@@ -849,11 +849,14 @@ impl<'e> Engine<'e> {
         // (UID, URL, etc.) cannot be used to forecast this attempt. Still let
         // the provider request a replacement for a change of identity.
         if absent && !matches!(planned.effect, Effect::Replace { .. }) {
+            let forecast = self.foresee(identity, provider, veiled, false).await?;
+            diff.notes = forecast.notes;
+            diff.takes = forecast.takes;
             return Ok(Settled {
                 action: Action::Create,
                 conditional: false,
                 delete_first: false,
-                attrs: self.foresee(identity, provider, veiled, false).await?.attrs,
+                attrs: forecast.attrs,
                 diff,
             });
         }

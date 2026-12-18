@@ -1658,3 +1658,22 @@ fn a_local_absence_never_proves_a_remote_object_gone() {
         );
     }
 }
+
+#[test]
+fn replacing_a_missing_object_carries_the_create_forecast() {
+    let mut world = World::new();
+    world.options.force = true;
+    let task = document(json!([widget(
+        "Task",
+        json!({"name":"task","creationNote":"expires after completion"})
+    )]));
+    world.deploy(&task).unwrap();
+    world.cloud.state().widgets.remove("task");
+    let plan = world.plan(&task).unwrap();
+    let change = plan.change("Task").unwrap();
+    assert_eq!(change.action, Action::Create);
+    assert_eq!(
+        change.lines,
+        [Line::Note("expires after completion".into())]
+    );
+}

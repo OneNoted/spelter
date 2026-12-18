@@ -431,7 +431,13 @@ impl Provider for Cloud {
                     ("size".to_string(), size),
                 ])),
                 // A widget can say something about a change to it.
-                notes: match props.get("note") {
+                notes: match props.get("note").or_else(|| {
+                    if request.prior.is_none() {
+                        props.get("creationNote")
+                    } else {
+                        None
+                    }
+                }) {
                     Some(Tree::String(note)) => vec![note.clone()],
                     _ => Vec::new(),
                 },
