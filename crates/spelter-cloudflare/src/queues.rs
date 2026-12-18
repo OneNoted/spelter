@@ -769,7 +769,7 @@ where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
     T: 'static,
 {
-    type Slot = slot::Queue<Q>;
+    type Slot = slot::Batches<Q>;
     type Out = ();
 
     fn attach<B: 'static>(worker: &mut Worker<B>, respond: worker::Respond<B, Self, ()>) {

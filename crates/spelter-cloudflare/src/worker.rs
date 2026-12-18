@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use spelter::futures::future::LocalBoxFuture;
+use spelter::key::{False, Holds, Keyed};
 use spelter::prelude::*;
 use spelter::{Bindings, Data, Declaration, Given, Host, Run};
 
@@ -166,15 +167,9 @@ pub mod slot {
     /// HTTP requests.
     pub struct Fetch;
     /// Batches from the queue `Q`.
-    pub struct Queue<Q>(PhantomData<fn() -> Q>);
+    pub struct Batches<Q>(PhantomData<fn() -> Q>);
     /// A schedule.
     pub struct Schedule;
-
-    /// Where a queue is in a [`Draft`](super::Draft)'s list: its head.
-    pub struct Here;
-    /// Where a queue is in a [`Draft`](super::Draft)'s list: in its tail,
-    /// at `I`.
-    pub struct There<I>(PhantomData<fn() -> I>);
 }
 
 // `new` gives the builder a Worker becomes once it has a handler, as
@@ -291,20 +286,23 @@ impl Answer<Request> for Response {
 }
 
 /// A [`Draft`] that can take a handler for `Slot`: one that does not have
-/// one yet. `I` is where a queue's handler goes; the compiler works it out.
+/// one yet.
 #[diagnostic::on_unimplemented(
     message = "this Worker already has a handler for `{Slot}`",
     label = "a second handler for the same kind of event",
-    note = "a Worker has one handler per type of event; route inside that handler instead"
+    note = "a Worker has one handler per type of event, and one per queue; route inside that handler instead"
 )]
-pub trait Fill<Slot, I> {
+pub trait Fill<Slot> {
     /// The draft once it has the handler.
     type Then;
     #[doc(hidden)]
     fn fill(self) -> Self::Then;
 }
 
-impl<B, Q, S> Fill<slot::Fetch, ()> for Draft<B, slot::Free, Q, S> {
+// Each implementation stays out of the compiler's suggestions, so that a
+// second handler is told only that the Worker has one.
+#[diagnostic::do_not_recommend]
+impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Free, Q, S> {
     type Then = Draft<B, slot::Taken, Q, S>;
     fn fill(self) -> Self::Then {
         Draft {
@@ -314,7 +312,8 @@ impl<B, Q, S> Fill<slot::Fetch, ()> for Draft<B, slot::Free, Q, S> {
     }
 }
 
-impl<B, F, Q> Fill<slot::Schedule, ()> for Draft<B, F, Q, slot::Free> {
+#[diagnostic::do_not_recommend]
+impl<B, F, Q> Fill<slot::Schedule> for Draft<B, F, Q, slot::Free> {
     type Then = Draft<B, F, Q, slot::Taken>;
     fn fill(self) -> Self::Then {
         Draft {
@@ -324,13 +323,15 @@ impl<B, F, Q> Fill<slot::Schedule, ()> for Draft<B, F, Q, slot::Free> {
     }
 }
 
-/// A queue's handler joins the list. The queue must then be in the list
-/// exactly once: a second handler for it leaves the compiler two places
-/// to find it, and it refuses the program (E0283, "type annotations
-/// needed", naming `OnlyOnce`).
-impl<B, F, Q, S, Queue, I> Fill<slot::Queue<Queue>, I> for Draft<B, F, Q, S>
+/// A queue's handler joins the list, unless the list holds the queue
+/// already: the compiler compares the keys `declare!` gives each queue,
+/// and a second handler for one queue is refused with [`Fill`]'s message.
+#[diagnostic::do_not_recommend]
+impl<B, F, Q, S, Queue> Fill<slot::Batches<Queue>> for Draft<B, F, Q, S>
 where
-    (Queue, Q): OnlyOnce<Queue, I>,
+    Queue: Keyed,
+    Q: Holds<Queue>,
+    <Q as Holds<Queue>>::Out: NewQueue<Queue>,
 {
     type Then = Draft<B, F, (Queue, Q), S>;
     fn fill(self) -> Self::Then {
@@ -341,19 +342,11 @@ where
     }
 }
 
-/// A list of queues in which `Queue` is at exactly one place, `I`.
-///
-/// When `Queue` is in the list twice, both places answer and the compiler
-/// cannot choose: a Worker with two handlers for one queue does not
-/// compile.
-pub trait OnlyOnce<Queue, I> {}
+/// Holds for a queue the Worker has no handler for yet: the list of its
+/// queues does not hold the queue's key.
+pub trait NewQueue<Queue> {}
 
-impl<Queue, Rest> OnlyOnce<Queue, slot::Here> for (Queue, Rest) {}
-
-impl<Queue, Head, Rest, I> OnlyOnce<Queue, slot::There<I>> for (Head, Rest) where
-    Rest: OnlyOnce<Queue, I>
-{
-}
+impl<Queue> NewQueue<Queue> for False {}
 
 /// A set of handler kinds with at least one handler: what a Worker needs
 /// to be declared.
@@ -373,10 +366,10 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
     /// the Worker is given and whose second is the event. The event
     /// chooses the trigger; see [`Trigger`]. What the handler may return
     /// depends on it; see [`Answer`].
-    pub fn handler<E, H, O, I>(self, handler: H) -> <Self as Fill<E::Slot, I>>::Then
+    pub fn handler<E, H, O>(self, handler: H) -> <Self as Fill<E::Slot>>::Then
     where
         E: Trigger,
-        Self: Fill<E::Slot, I>,
+        Self: Fill<E::Slot>,
         H: for<'a> Handler<'a, B, E, Reply = O> + Send + Sync + 'static,
         O: Answer<E> + 'static,
     {

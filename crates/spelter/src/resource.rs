@@ -412,6 +412,10 @@ macro_rules! declare {
         #[derive(Clone, Copy, Debug, Default)]
         $vis struct $name;
 
+        impl $crate::key::Keyed for $name {
+            type Key = $crate::__declaration_key!($name);
+        }
+
         impl $crate::Declare for $name {
             type Resource = $resource;
             const NAME: &'static str = ::core::stringify!($name);

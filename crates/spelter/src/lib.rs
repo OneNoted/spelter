@@ -69,6 +69,8 @@ pub use contributions::{
     DevService, DevTarget, ProviderBuild, ProviderCommand, StateBackend, login_environment,
     profile, profile_for,
 };
+#[doc(hidden)]
+pub mod key;
 mod macros;
 mod provider;
 mod reference;
@@ -134,6 +136,8 @@ pub use spelter_engine::{
 #[cfg(not(spelter_function))]
 pub use stack::{Deployment, TestStack};
 
+#[doc(hidden)]
+pub use spelter_macros::__declaration_key;
 pub use spelter_macros::{Bindings, attrs, resource};
 
 /// Wait for Ctrl-C or, on Unix, the termination request sent by a container

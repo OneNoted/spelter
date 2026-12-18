@@ -719,3 +719,27 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         }
     })
 }
+
+/// The key `declare!` gives a declared type: the 64-bit FNV-1a hash of its
+/// name as a list of `::spelter::key::B0` and `B1`, lowest bit first. See
+/// `spelter::key`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __declaration_key(input: TokenStream) -> TokenStream {
+    let name = parse_macro_input!(input as Ident).to_string();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut key = quote!(());
+    for bit in (0..64).rev() {
+        let bit = if hash >> bit & 1 == 1 {
+            quote!(::spelter::key::B1)
+        } else {
+            quote!(::spelter::key::B0)
+        };
+        key = quote!((#bit, #key));
+    }
+    key.into()
+}
