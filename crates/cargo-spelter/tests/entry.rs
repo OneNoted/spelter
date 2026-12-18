@@ -54,7 +54,7 @@ fn a_package_whose_main_is_the_stack_builds_only_its_host_binary() {
             r#"test -z "$CLOUDFLARE_API_TOKEN$KUBECONFIG$MY_ARBITRARY_APPLICATION_SECRET" || exit 1
 case "$*" in
     check*wasm32-unknown-unknown*)
-        case "$CARGO_ENCODED_RUSTFLAGS" in *spelter_function*) ;; *) exit 1 ;; esac
+        case "$CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS$CARGO_ENCODED_RUSTFLAGS" in *spelter_function*) ;; *) exit 1 ;; esac
         echo "wasm check" >> builds
         if test -f broken; then echo 'wasm-only error' >&2; exit 1; fi ;;
     check*host-tuple*) echo "native check" >> builds ;;
