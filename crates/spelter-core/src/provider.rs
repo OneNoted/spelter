@@ -286,6 +286,8 @@ impl Planned {
 /// Make a resource match its inputs.
 #[derive(Clone, Copy, Debug)]
 pub struct Apply<'a> {
+    /// Fingerprints the engine compared, including keyed secret inputs.
+    pub sealed: &'a Inputs<Seal>,
     /// The engine observed an unowned target and the user explicitly
     /// allowed taking it over. Check that the observed object is unchanged.
     pub adopting: bool,

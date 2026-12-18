@@ -342,6 +342,14 @@ async fn a_store_without_migration_support_never_copies_state() {
 
     struct ExportOnly(MemoryState);
     impl StateStore for ExportOnly {
+        fn wrapped_key<'a>(
+            &'a self,
+            stack: &'a str,
+            stage: &'a str,
+        ) -> BoxFuture<'a, Result<Option<spelter_core::WrappedKey>>> {
+            self.0.wrapped_key(stack, stage)
+        }
+
         fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
             Box::pin(
                 async move { Ok(Box::new(ExportWriter(self.0.lock(stack, stage).await?)) as Lock) },

@@ -15,7 +15,11 @@ type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
 /// How the engine waits and where it gets random bytes.
 #[derive(Clone)]
 pub struct Runtime {
-    pub(crate) key: Option<Arc<ring::aead::LessSafeKey>>,
+    pub(crate) source: Option<Arc<dyn spelter_core::KeySource>>,
+    pub(crate) legacy: Option<Arc<ring::aead::LessSafeKey>>,
+    pub(crate) keys: Option<Arc<crate::keys::Keys>>,
+    pub(crate) record: Option<spelter_core::WrappedKey>,
+    pub(crate) installing: bool,
     sleep: Arc<Sleep>,
     entropy: Arc<Entropy>,
 }
@@ -24,7 +28,11 @@ impl Runtime {
     /// Wait with `sleep`, and take random bytes from the operating system.
     pub fn new(sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
         Runtime {
-            key: None,
+            source: None,
+            legacy: None,
+            keys: None,
+            record: None,
+            installing: false,
             sleep: Arc::new(sleep),
             entropy: Arc::new(|bytes| {
                 getrandom::fill(bytes)
@@ -36,7 +44,15 @@ impl Runtime {
     /// Enable authenticated storage for generated secret attributes. Use
     /// the same independent random key for every deploy of this state.
     pub fn state_key(mut self, bytes: [u8; 32]) -> Self {
-        self.key = Some(Arc::new(crate::encrypted::key(bytes)));
+        self.source = Some(Arc::new(crate::LocalKey::raw(bytes)));
+        self.legacy = Some(Arc::new(crate::keys::aes(&bytes)));
+        self
+    }
+
+    /// Use a client-side stage key service.
+    pub fn key_source(mut self, source: Arc<dyn spelter_core::KeySource>) -> Self {
+        self.source = Some(source);
+        self.legacy = None;
         self
     }
 

@@ -375,6 +375,7 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
         Stack::new("conformance")
             .provide(client.provider())
             .provide_secret::<Canary>()
+            .state_key(Secret::new([42; 32]))
             .state(state.clone())
             .program(move |cx| {
                 let client = client.clone();
@@ -519,6 +520,14 @@ impl Interrupt {
 }
 
 impl StateStore for Interrupt {
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<crate::WrappedKey>>> {
+        self.inner.wrapped_key(stack, stage)
+    }
+
     fn address(&self) -> Result<String> {
         self.inner.address()
     }
@@ -555,6 +564,13 @@ struct InterruptWriter {
     store: Interrupt,
 }
 impl spelter_core::StateWriter for InterruptWriter {
+    fn put_key<'a>(&'a self, key: &'a crate::WrappedKey) -> BoxFuture<'a, Result<()>> {
+        self.inner.put_key(key)
+    }
+    fn replace_stage<'a>(&'a self, archive: &'a crate::StateArchive) -> BoxFuture<'a, Result<()>> {
+        self.inner.replace_stage(archive)
+    }
+
     fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if row.status() == Status::Live {

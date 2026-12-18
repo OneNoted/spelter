@@ -45,12 +45,14 @@ pub(crate) fn seal(value: &Partial, prior: Option<&Sealed>, runtime: &Runtime) -
         Tree::Leaf(Opaque::Unknown) => Tree::Leaf(Veil::Unknown),
         Tree::Leaf(Opaque::Secret(hidden)) => {
             let reused = match prior {
-                Some(Tree::Leaf(seal)) if seal.matches(hidden.expose()) => Some(seal.clone()),
+                Some(Tree::Leaf(seal)) if runtime.matches(seal, hidden.expose())? => {
+                    Some(seal.clone())
+                }
                 _ => None,
             };
             let seal = match reused {
                 Some(seal) => seal,
-                None => Seal::of(&runtime.random_hex(16)?, hidden.expose()),
+                None => runtime.fingerprint(hidden.expose())?,
             };
             Tree::Leaf(Veil::Seal(seal))
         }

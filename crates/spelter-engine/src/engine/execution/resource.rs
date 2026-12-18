@@ -410,6 +410,7 @@ impl Engine<'_> {
                         delete_first,
                         &sealed,
                         Apply {
+                            sealed: &sealed,
                             adopting,
                             protected: resource.protect,
                             previous: None,
@@ -505,6 +506,7 @@ impl Engine<'_> {
                             false,
                             &sealed,
                             Apply {
+                                sealed: &sealed,
                                 adopting: false,
                                 protected: row.protect() || resource.protect,
                                 previous: previous.as_ref(),

@@ -490,15 +490,30 @@ impl Engine<'_> {
                 checkpoint = true;
             }
         }
-        if checkpoint {
-            if let Some(guard) = guard {
-                for row in initial
-                    .values_mut()
-                    .filter(|row| selection.as_ref().is_none_or(|s| s.contains(row.id())))
-                {
-                    guard.checkpoint(row)?;
-                }
+        if checkpoint && let Some(guard) = guard {
+            for row in initial.values_mut().filter(|row| {
+                self.runtime.installing || selection.as_ref().is_none_or(|s| s.contains(row.id()))
+            }) {
+                guard.checkpoint(row)?;
             }
+        }
+        // Never install a key beside legacy ciphertext or readable v1
+        // fingerprints, even if the deploy is interrupted before its first call.
+        if self.runtime.installing && !work.repair {
+            let key = work.key.ok_or_else(crate::keys::invalid)?;
+            if checkpoint || work.upgraded_outputs.is_some() {
+                writer
+                    .replace_stage(&spelter_core::StateArchive {
+                        rows: initial.clone(),
+                        outputs: work.upgraded_outputs,
+                        key: Some(key),
+                        ..spelter_core::StateArchive::empty(&stack, &stage)
+                    })
+                    .await?;
+            } else {
+                writer.put_key(&key).await?;
+            }
+        } else if checkpoint {
             writer.replace_rows(&initial).await?;
         }
         let rows = Rows {

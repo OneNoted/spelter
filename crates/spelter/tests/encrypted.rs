@@ -450,3 +450,333 @@ async fn a_secret_exposed_into_a_plain_prop_is_refused_by_name() {
     );
     assert!(!error.contains("hunter2"));
 }
+
+const SUPPLIED: &str = "short-guessable-test-token";
+struct Token;
+impl spelter::SecretSource for Token {
+    const NAME: &'static str = "TEST_CREDENTIAL";
+    fn read() -> Result<Secret> {
+        Ok(Secret::new(SUPPLIED.into()))
+    }
+}
+
+fn supplied(stack: Stack, cloud: &Cloud) -> App {
+    stack
+        .provide(cloud.clone())
+        .provide_secret::<Token>()
+        .program(|cx| async move {
+            cx.add(Widget::new("Site").name("demo").token(Token));
+            Ok(())
+        })
+}
+
+fn check_seals(value: &spelter::serde_json::Value, protected: bool) -> usize {
+    use spelter::serde_json::{Value, json};
+    use spelter_core::{Seal, Written};
+    match value {
+        Value::Object(map) if map.contains_key("$sealed") => {
+            let seal = Seal::read("$sealed", &map["$sealed"]).unwrap();
+            assert_eq!(seal.encoded().starts_with("v2:"), protected);
+            // Try the exact low-entropy value and alternatives using everything
+            // available to an unkeyed reader. The control demonstrates the risk.
+            let guesses = ["x", SUPPLIED, "y"];
+            let found = guesses
+                .iter()
+                .find(|guess| seal.matches(&json!(guess)))
+                .copied();
+            assert_eq!(found, (!protected).then_some(SUPPLIED));
+            1
+        }
+        Value::Object(map) => map.values().map(|v| check_seals(v, protected)).sum(),
+        Value::Array(items) => items.iter().map(|v| check_seals(v, protected)).sum(),
+        _ => 0,
+    }
+}
+
+#[tokio::test]
+async fn only_unkeyed_state_and_approvals_accept_a_guess() -> Result<()> {
+    use spelter::serde_json::to_value;
+    let state = spelter::MemoryState::new();
+    let cloud = Cloud::default();
+    let stack = || Stack::new("app").state(state.clone());
+    let plain = supplied(stack(), &cloud);
+    let opts = options();
+    let (_, review) = plain.save_plan(&opts).await?;
+    assert!(check_seals(&to_value(&review)?, false) >= 2);
+    plain.apply_saved(&review, review.digest(), false).await?;
+    let old = plain.export_state(&opts).await?;
+    assert!(old.key.is_none());
+    assert_eq!(check_seals(&to_value(&old)?, false), 1);
+
+    let protected = supplied(stack().state_key(Secret::new([9; 32])), &cloud);
+    cloud.clear_log();
+    assert!(protected.plan(&opts).await?.is_noop());
+    let (plan, saved) = protected.save_plan(&opts).await?;
+    assert!(plan.is_noop(), "{plan}");
+    assert_eq!(plain.export_state(&opts).await?, old);
+    assert!(check_seals(&to_value(&saved)?, true) >= 2);
+    let saved = spelter::SavedPlan::read(to_value(&saved)?)?;
+    let (deployment, receipt) = protected.apply_saved(&saved, saved.digest(), false).await?;
+    assert!(cloud.log().is_empty());
+    let archive = protected.export_state(&opts).await?;
+    assert_eq!(check_seals(&to_value(&archive)?, true), 1);
+    let report = format!(
+        "{plan} {plan:?} {saved:?} {deployment:?} {receipt:?} {archive:?} {} {} {} {}",
+        to_value(&plan)?,
+        to_value(&saved)?,
+        to_value(&receipt)?,
+        to_value(&archive)?
+    );
+    assert!(!report.contains(SUPPLIED));
+    assert!(!report.contains("v1:"));
+    assert!(protected.plan(&opts).await?.is_noop());
+    let err = plain.plan(&opts).await.unwrap_err();
+    assert!(err.to_string().contains("Stack::key_source"));
+    assert!(!format!("{err:?}").contains(SUPPLIED));
+    let wrong = supplied(stack().state_passphrase::<Token>(), &cloud);
+    let err = wrong.plan(&opts).await.unwrap_err().to_string();
+    assert!(err.contains("raw") && err.contains("passphrase") && !err.contains(SUPPLIED));
+    let (_, stale) = protected.save_plan(&opts).await?;
+    protected.rotate_state_key(&opts).await?;
+    assert!(
+        protected
+            .apply_saved(&stale, stale.digest(), false)
+            .await
+            .is_err()
+    );
+    assert!(protected.plan(&opts).await?.is_noop());
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_337c41f_upgrades_on_deploy_and_survives_migration() -> Result<()> {
+    // Produced by 337c41f with the Password provider above and key [7;32].
+    let archive: spelter::StateArchive =
+        spelter::serde_json::from_str(include_str!("fixtures/raw-337c41f.json"))?;
+    let app = |state: spelter::MemoryState, key| {
+        Stack::new("vault")
+            .state(state)
+            .state_key(Secret::new([key; 32]))
+            .program(|cx| async move {
+                let generated = cx.add(Password::new("First").label("First"));
+                Ok(outputs! { value:generated.password })
+            })
+    };
+    let opts = options();
+    let state = spelter::MemoryState::new();
+    assert!(
+        app(state.clone(), 8)
+            .import_state(&opts, &archive)
+            .await
+            .is_err()
+    );
+    let first = app(state.clone(), 7);
+    first.import_state(&opts, &archive).await?;
+    assert!(first.plan(&opts).await?.is_noop());
+    assert_eq!(first.export_state(&opts).await?, archive);
+    assert_eq!(
+        first
+            .deploy(&opts)
+            .await?
+            .output::<Secret>("value")?
+            .expose(),
+        VALUE
+    );
+    let new = first.export_state(&opts).await?;
+    assert_eq!(new.key.as_ref().unwrap().source, "raw");
+    assert_eq!(new.rows["First"].current().encrypted_attrs().unwrap()[0], 2);
+    assert!(!spelter::serde_json::to_string(&new)?.contains("v1:"));
+    let destination = spelter::MemoryState::new();
+    first.migrate_state(&opts, &destination).await?;
+    assert!(first.export_state(&opts).await?.is_empty());
+    let moved = app(destination, 7);
+    assert_eq!(moved.export_state(&opts).await?, new);
+    assert!(moved.plan(&opts).await?.is_noop());
+    Ok(())
+}
+
+#[tokio::test]
+async fn copied_envelopes_and_attributes_fail_authentication() -> Result<()> {
+    use spelter::{
+        KeySource, LocalKey,
+        serde_json::{from_value, json, to_value},
+    };
+    let root = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let app = program(root.path(), &cloud, Some(7), "First");
+    let opts = options();
+    app.deploy(&opts).await?;
+    let archive = app.export_state(&opts).await?;
+    let key = archive.key.as_ref().unwrap();
+    let raw = LocalKey::raw([7; 32]);
+    assert!(raw.unwrap("vault", "unit", &key.payload).await.is_ok());
+    for (stack, stage) in [("other", "unit"), ("vault", "prod")] {
+        assert!(raw.unwrap(stack, stage, &key.payload).await.is_err());
+    }
+    let fresh = || {
+        Stack::new("vault")
+            .state(spelter::MemoryState::new())
+            .state_key(Secret::new([7; 32]))
+            .program(|_| async { Ok(()) })
+    };
+    for path in [
+        "/rows/First/current/instance",
+        "/key/payload/ciphertext",
+        "/outputs/value/$sealed",
+        "/key",
+    ] {
+        let mut bad = to_value(&archive)?;
+        *bad.pointer_mut(path).unwrap() = if path == "/key" {
+            json!(null)
+        } else {
+            json!("changed")
+        };
+        let err = fresh()
+            .import_state(&opts, &from_value(bad)?)
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:?}").contains(VALUE));
+    }
+    fresh().import_state(&opts, &archive).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotation_recovers_at_every_file_write() -> Result<()> {
+    use spelter::{KeySource, LocalKey};
+    let root = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let opts = options();
+    let base = root.path().join("base");
+    let original = program(&base, &cloud, Some(7), "First");
+    original.deploy(&opts).await?;
+    let before = original.export_state(&opts).await?;
+    let unwrap = |archive: &spelter::StateArchive, byte| {
+        let payload = archive.key.as_ref().unwrap().payload.clone();
+        async move {
+            LocalKey::raw([byte; 32])
+                .unwrap("vault", "unit", &payload)
+                .await
+        }
+    };
+    let initial = unwrap(&before, 7).await?;
+    let paths = [
+        "restore",
+        "resources/Consumer",
+        "resources/First",
+        "outputs",
+        "key",
+        "done",
+    ];
+    for rewrap in [false, true] {
+        for file in paths {
+            if rewrap && !matches!(file, "key" | "done") {
+                continue;
+            }
+            let copy = root
+                .path()
+                .join(format!("{rewrap}-{}", file.replace('/', "-")));
+            copy_state(&base, &copy);
+            let dir = copy.join("vault/unit");
+            // Refuse the next atomic write after every possible durable prefix.
+            let blocked = dir.join(format!("{file}.json.tmp"));
+            if file != "done" {
+                fs::create_dir(&blocked)?;
+            }
+            let old = program(&copy, &cloud, Some(7), "First");
+            let result = if rewrap {
+                old.rewrap_state(&opts, &LocalKey::raw([8; 32])).await
+            } else {
+                old.rotate_state_key(&opts).await
+            };
+            assert_eq!(result.is_ok(), file == "done", "{file}");
+            if file != "done" {
+                fs::remove_dir(blocked)?;
+            }
+            let committed = file == "done" || (!rewrap && file != "restore");
+            let byte = if rewrap && committed { 8 } else { 7 };
+            let recovered = program(&copy, &cloud, Some(byte), "First");
+            assert!(recovered.plan(&opts).await?.is_noop());
+            let after = recovered.export_state(&opts).await?;
+            let data = unwrap(&after, byte).await?;
+            assert_eq!(data.expose() == initial.expose(), rewrap || !committed);
+            assert_eq!(before.key == after.key, !committed);
+            assert_eq!(before.rows == after.rows, rewrap || !committed);
+            assert_eq!(before.outputs == after.outputs, rewrap || !committed);
+            if committed && !rewrap {
+                for id in ["First", "Consumer"] {
+                    assert_ne!(before.rows[id], after.rows[id]);
+                }
+            }
+            assert!(
+                !format!("{after:?} {}", spelter::serde_json::to_string(&after)?).contains(VALUE)
+            );
+            assert_eq!(
+                recovered
+                    .deploy(&opts)
+                    .await?
+                    .output::<Secret>("value")?
+                    .expose(),
+                VALUE
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_source_change_preserves_the_old_key_and_redacts_errors() -> Result<()> {
+    use spelter::{BoxFuture, DataKey, KeySource, LocalKey, serde_json::Value};
+    struct Broken;
+    impl KeySource for Broken {
+        fn id(&self) -> &str {
+            "broken"
+        }
+        fn generate<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<(DataKey, Value)>> {
+            Box::pin(async { Err(spelter::Error::msg(SUPPLIED)) })
+        }
+        fn wrap<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a DataKey,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn unwrap<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a Value,
+        ) -> BoxFuture<'a, Result<DataKey>> {
+            Box::pin(async { Err(spelter::Error::msg(SUPPLIED)) })
+        }
+    }
+    let opts = options();
+    let state = spelter::MemoryState::new();
+    let stack = || Stack::new("app").state(state.clone());
+    let app = stack()
+        .state_key(Secret::new([1; 32]))
+        .program(|_| async { Ok(()) });
+    let broken = stack().key_source(Broken).program(|_| async { Ok(()) });
+    let err = broken.deploy(&opts).await.unwrap_err();
+    assert!(!format!("{err:?} {err}").contains(SUPPLIED));
+    app.deploy(&opts).await?;
+    let before = app.export_state(&opts).await?;
+    let held = state.lock("app", "unit").await?;
+    assert!(app.rotate_state_key(&opts).await.is_err());
+    assert!(
+        app.rewrap_state(&opts, &LocalKey::raw([2; 32]))
+            .await
+            .is_err()
+    );
+    drop(held);
+    let err = app.rewrap_state(&opts, &Broken).await.unwrap_err();
+    assert!(!format!("{err:?} {err}").contains(SUPPLIED));
+    assert_eq!(app.export_state(&opts).await?, before);
+    Ok(())
+}

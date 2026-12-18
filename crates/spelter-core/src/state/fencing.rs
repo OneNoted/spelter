@@ -60,7 +60,10 @@ pub async fn check(
         store.wrapped_key(stack, stage).await.unwrap(),
         Some(envelope.clone())
     );
-    assert_eq!(store.list(stack, stage).await.unwrap(), [row.clone()]);
+    assert_eq!(
+        store.list(stack, stage).await.unwrap(),
+        std::slice::from_ref(&row)
+    );
     assert_eq!(store.outputs(stack, stage).await.unwrap(), archive.outputs);
     writer.replace_stage(&archive).await.unwrap();
     writer.replace_rows(&archive.rows).await.unwrap();
@@ -85,6 +88,7 @@ pub async fn check(
             ErrorKind::Conflict,
             "{name}"
         );
+        assert_eq!(store.wrapped_key(stack, stage).await.unwrap(), archive.key);
         assert_eq!(
             store.list(stack, stage).await.unwrap(),
             std::slice::from_ref(&row),

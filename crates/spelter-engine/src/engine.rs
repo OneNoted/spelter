@@ -662,14 +662,16 @@ impl<'e> Engine<'e> {
         for (name, value) in values {
             let seal = match expected {
                 Some(pinned) => match pinned.get(name) {
-                    Some(Tree::Leaf(seal)) if seal.matches(value.expose()) => seal.clone(),
+                    Some(Tree::Leaf(seal)) if self.runtime.matches(seal, value.expose())? => {
+                        seal.clone()
+                    }
                     _ => {
                         return Err(Error::conflict(format!(
                             "secret {name} has changed since review. Plan again"
                         )));
                     }
                 },
-                None => spelter_core::Seal::of(&self.runtime.random_hex(16)?, value.expose()),
+                None => self.runtime.fingerprint(value.expose())?,
             };
             pins.insert(name.clone(), Tree::Leaf(seal));
         }
@@ -1127,13 +1129,17 @@ impl<'e> Engine<'e> {
     pub async fn deploy(&self, document: &Document, approver: &dyn Approver) -> Result<Deployment> {
         let lock = self.state.lock(&document.stack, &document.stage).await?;
         lock.run(async |writer| {
-            let plan = self.plan(document).await?;
+            let runtime = self
+                .stage_runtime(&document.stack, &document.stage, None)
+                .await?;
+            let engine = self.scoped(&runtime);
+            let plan = engine.plan_pinned(document, None).await?;
             if !approver.plan(&plan).await {
                 return Err(Error::conflict(
                     "the plan was not approved; nothing was changed",
                 ));
             }
-            self.execute(writer, plan, approver, None).await
+            engine.execute(writer, plan, approver, None).await
         })
         .await
     }
@@ -1151,7 +1157,17 @@ impl<'e> Engine<'e> {
                     "state has changed since this plan was made; plan again",
                 ));
             }
-            self.execute(writer, plan, approver, None).await
+            let runtime = self
+                .stage_runtime(&plan.stack, &plan.stage, Some(&plan.work.key))
+                .await?;
+            if runtime.installing != plan.work.installing {
+                return Err(Error::conflict(
+                    "the stage key changed since planning. Plan again",
+                ));
+            }
+            self.scoped(&runtime)
+                .execute(writer, plan, approver, None)
+                .await
         })
         .await
     }

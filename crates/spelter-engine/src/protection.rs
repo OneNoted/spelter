@@ -1,0 +1,269 @@
+//! An operation gets its own runtime scoped to exactly one stage. A plan
+//! can outlive it and carries only the public envelope, never a working key.
+use crate::{
+    Engine, Runtime,
+    keys::{Keys, invalid},
+};
+use serde_json::Value;
+use spelter_core::{
+    DataKey, Error, Identity, KeySource, Result, Row, Seal, Sealed, StateArchive, StateWriter,
+    Tree, WrappedKey,
+};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn record(source: &dyn KeySource, payload: Value) -> Result<WrappedKey> {
+    Ok(WrappedKey {
+        source: source.id().into(),
+        wrapped_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::msg("invalid system time"))?
+            .as_secs(),
+        payload,
+    })
+}
+
+fn failure(source: &dyn KeySource) -> Error {
+    Error::invalid(format!(
+        "could not authenticate the stage key with {}. Check the key, passphrase or service permissions",
+        source.id()
+    ))
+}
+
+fn missing(source: &str) -> Error {
+    Error::invalid(format!(
+        "this stage needs {source}. Configure Stack::key_source or restore the original Stack::state_key"
+    ))
+}
+
+impl Runtime {
+    fn scoped(
+        &self,
+        stack: &str,
+        stage: &str,
+        key: DataKey,
+        record: WrappedKey,
+        installing: bool,
+    ) -> Result<Self> {
+        let mut runtime = self.clone();
+        runtime.keys = Some(Arc::new(Keys::derive(key, stack, stage)?));
+        runtime.record = Some(record);
+        runtime.installing = installing;
+        Ok(runtime)
+    }
+
+    async fn open(
+        &self,
+        stack: &str,
+        stage: &str,
+        envelope: &WrappedKey,
+        installing: bool,
+    ) -> Result<Self> {
+        let source = self
+            .source
+            .as_deref()
+            .ok_or_else(|| missing(&envelope.source))?;
+        if source.id() != envelope.source {
+            return Err(Error::invalid(format!(
+                "stage key was wrapped by {}, configured source is {}. Restore the original source or rewrap the stage",
+                envelope.source,
+                source.id()
+            )));
+        }
+        let key = source
+            .unwrap(stack, stage, &envelope.payload)
+            .await
+            .map_err(|_| failure(source))?;
+        self.scoped(stack, stage, key, envelope.clone(), installing)
+    }
+
+    async fn generate(&self, stack: &str, stage: &str) -> Result<Self> {
+        let source = self
+            .source
+            .as_deref()
+            .ok_or_else(|| missing("a key source"))?;
+        let (key, payload) = source
+            .generate(stack, stage)
+            .await
+            .map_err(|_| failure(source))?;
+        self.scoped(stack, stage, key, record(source, payload)?, true)
+    }
+
+    pub(crate) fn fingerprint(&self, value: &Value) -> Result<Seal> {
+        let seal = Seal::of(&self.random_hex(16)?, value);
+        match &self.keys {
+            Some(keys) => keys.protect(&seal),
+            None => Ok(seal),
+        }
+    }
+
+    pub(crate) fn matches(&self, seal: &Seal, value: &Value) -> Result<bool> {
+        match &self.keys {
+            Some(keys) => Ok(keys.open(seal)?.matches(value)),
+            None => Ok(seal.matches(value)),
+        }
+    }
+
+    fn transform(&self, seal: &Seal, target: Option<&Keys>) -> Result<Sealed> {
+        let digest = if self.installing || self.record.is_none() {
+            if !seal.encoded().starts_with("v1:") {
+                return Err(missing("the missing wrapped key record and its source"));
+            }
+            seal.clone()
+        } else {
+            self.keys.as_ref().ok_or_else(invalid)?.open(seal)?
+        };
+        Ok(Tree::Leaf(match target {
+            Some(keys) => keys.protect(&digest)?,
+            None => seal.clone(),
+        }))
+    }
+
+    /// Authenticate every record, including those outside a partial selection.
+    /// On upgrade or rotation, project the entire replacement before writing.
+    pub(crate) fn project(
+        &self,
+        stack: &str,
+        stage: &str,
+        rows: &mut BTreeMap<String, Row>,
+        outputs: &mut Option<Sealed>,
+        target: Option<&Runtime>,
+    ) -> Result<()> {
+        let mut seal = |s: &Seal| self.transform(s, target.and_then(|t| t.keys.as_deref()));
+        for row in rows.values_mut() {
+            let id = row.id().to_owned();
+            row.reprotect(&mut seal, |generation| {
+                let identity = Identity {
+                    stack,
+                    stage,
+                    id: &id,
+                    instance: generation.instance(),
+                    naming_id: generation.naming_id(),
+                };
+                if generation.encrypted_attrs().and_then(|b| b.first()) == Some(&2)
+                    && (self.installing || self.record.is_none())
+                {
+                    return Err(missing("the original wrapped key record and its source"));
+                }
+                let data = self.restore(identity, generation)?;
+                match target {
+                    Some(runtime) => runtime.encrypt(identity, &data, true)?.ok_or_else(invalid),
+                    None => Ok(generation.encrypted_attrs().unwrap().to_vec()),
+                }
+            })?;
+        }
+        if let Some(tree) = outputs {
+            *tree = tree.try_map(&mut seal)?;
+        }
+        Ok(())
+    }
+
+    async fn archive_runtime(&self, archive: &StateArchive) -> Result<Self> {
+        match &archive.key {
+            Some(key) => self.open(&archive.stack, &archive.stage, key, false).await,
+            None => Ok(self.clone()),
+        }
+    }
+
+    /// Authenticate a copied stage without touching it.
+    pub async fn verify_archive(&self, archive: &StateArchive) -> Result<()> {
+        let runtime = self.archive_runtime(archive).await?;
+        runtime.project(
+            &archive.stack,
+            &archive.stage,
+            &mut archive.rows.clone(),
+            &mut archive.outputs.clone(),
+            None,
+        )
+    }
+
+    /// The caller holds the lock from the snapshot through the single
+    /// atomic commit. Check the destination can read the key before publishing.
+    pub async fn rotate(
+        &self,
+        writer: &dyn StateWriter,
+        mut archive: StateArchive,
+        destination: Option<&dyn KeySource>,
+    ) -> Result<()> {
+        let old = self.archive_runtime(&archive).await?;
+        let data = &old
+            .keys
+            .as_ref()
+            .ok_or_else(|| Error::invalid("no stage key. Deploy with a key source first"))?
+            .data;
+        let (stack, stage) = (&archive.stack, &archive.stage);
+        if let Some(source) = destination {
+            old.project(stack, stage, &mut archive.rows, &mut archive.outputs, None)?;
+            let payload = source
+                .wrap(stack, stage, data)
+                .await
+                .map_err(|_| failure(source))?;
+            let check = source
+                .unwrap(stack, stage, &payload)
+                .await
+                .map_err(|_| failure(source))?;
+            if data.expose() != check.expose() {
+                return Err(invalid());
+            }
+            writer.put_key(&record(source, payload)?).await
+        } else {
+            let new = self.generate(stack, stage).await?;
+            if new.keys.as_ref().ok_or_else(invalid)?.data.expose() == data.expose() {
+                return Err(Error::invalid("the key source repeated the old data key"));
+            }
+            old.project(
+                stack,
+                stage,
+                &mut archive.rows,
+                &mut archive.outputs,
+                Some(&new),
+            )?;
+            archive.key = new.record;
+            self.verify_archive(&archive).await?;
+            writer.replace_stage(&archive).await
+        }
+    }
+}
+
+impl Engine<'_> {
+    pub(crate) fn scoped<'a>(&'a self, runtime: &'a Runtime) -> Engine<'a> {
+        Engine {
+            runtime,
+            ..self.clone()
+        }
+    }
+
+    /// Read-only inspection and drift repair must never mint an unused key.
+    pub(crate) async fn existing_runtime(&self, stack: &str, stage: &str) -> Result<Runtime> {
+        match self.state.wrapped_key(stack, stage).await? {
+            Some(key) => self.runtime.open(stack, stage, &key, false).await,
+            None => Ok(self.runtime.clone()),
+        }
+    }
+
+    pub(crate) async fn stage_runtime(
+        &self,
+        stack: &str,
+        stage: &str,
+        reviewed: Option<&Option<WrappedKey>>,
+    ) -> Result<Runtime> {
+        let stored = self.state.wrapped_key(stack, stage).await?;
+        if let Some(expected) = reviewed
+            && ((stored.is_some() && &stored != expected)
+                || (expected.is_none() && self.runtime.source.is_some()))
+        {
+            return Err(Error::conflict(
+                "the stage key changed since planning. Plan again",
+            ));
+        }
+        let pending = reviewed.and_then(Option::as_ref);
+        match stored.as_ref().or(pending) {
+            Some(key) => self.runtime.open(stack, stage, key, stored.is_none()).await,
+            None if self.runtime.source.is_some() => self.runtime.generate(stack, stage).await,
+            None => Ok(self.runtime.clone()),
+        }
+    }
+}

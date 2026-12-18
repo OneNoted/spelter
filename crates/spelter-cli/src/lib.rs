@@ -270,12 +270,27 @@ pub enum Command {
     /// Inspect what spelter has recorded.
     State {
         #[command(subcommand)]
-        command: StateCommand,
+        command: Option<StateCommand>,
     },
 }
 
 #[derive(Subcommand)]
 pub enum StateCommand {
+    /// Show which source wrapped the stage key and when.
+    Protection,
+    /// Wrap the current data key with the configured next source or a passphrase.
+    Rewrap {
+        /// Name of the environment variable containing the new passphrase.
+        #[arg(long, value_name = "NAME")]
+        passphrase_env: Option<String>,
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Replace the stage data key and re-encrypt all private records.
+    RotateKey {
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// List linked state stores without opening them.
     Backends,
     /// Transfer this stage to another backend after verifying its contents.

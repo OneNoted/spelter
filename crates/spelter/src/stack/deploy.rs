@@ -20,19 +20,25 @@ pub(super) struct Deploy {
     provide: Vec<Provide>,
     state: Arc<dyn StateStore>,
     runtime: Runtime,
+    next: Option<Arc<dyn crate::KeySource>>,
 }
 
 impl Deploy {
     pub(super) fn new(
         provide: Vec<Provide>,
         state: Option<Arc<dyn StateStore>>,
-        key: Option<crate::Secret<[u8; 32]>>,
+        key: Option<super::Protection>,
+        next: Option<Arc<dyn crate::KeySource>>,
     ) -> Self {
         let mut runtime = Runtime::new(|duration| Box::pin(tokio::time::sleep(duration)));
         if let Some(key) = key {
-            runtime = runtime.state_key(key.into_exposed());
+            runtime = match key {
+                super::Protection::Raw(key) => runtime.state_key(key.into_exposed()),
+                super::Protection::Source(source) => runtime.key_source(source),
+            };
         }
         Deploy {
+            next,
             provide,
             state: state.unwrap_or_else(|| Arc::new(LocalState::from_env())),
             runtime,
@@ -516,8 +522,70 @@ impl App {
         Ok(crate::StateArchive {
             rows: Row::index(store.list(&self.name, stage).await?)?,
             outputs: store.outputs(&self.name, stage).await?,
+            key: store.wrapped_key(&self.name, stage).await?,
             ..crate::StateArchive::empty(&self.name, stage)
         })
+    }
+
+    /// Public wrapping metadata. Does not read credentials or call a key service.
+    pub async fn state_protection(&self, options: &Options) -> Result<Option<(String, u64)>> {
+        let stage = self.stage(options)?;
+        Ok(self
+            .deploy
+            .state
+            .wrapped_key(&self.name, &stage)
+            .await?
+            .map(|k| (k.source, k.wrapped_at)))
+    }
+
+    async fn rotate(
+        &self,
+        options: &Options,
+        destination: Option<&dyn crate::KeySource>,
+    ) -> Result<()> {
+        let stage = self.stage(options)?;
+        let state = self.deploy.state.as_ref();
+        let lock = state.lock(&self.name, &stage).await?;
+        lock.run(async |writer| {
+            let archive = self.snapshot(state, &stage).await?;
+            self.deploy
+                .runtime
+                .rotate(writer, archive, destination)
+                .await
+        })
+        .await
+    }
+
+    /// Rewrap the existing stage key. The next deploy needs the new source.
+    pub async fn rewrap_state(
+        &self,
+        options: &Options,
+        destination: &dyn crate::KeySource,
+    ) -> Result<()> {
+        self.rotate(options, Some(destination)).await
+    }
+
+    /// Replace the data key and re-encrypt the entire stage under the same source.
+    pub async fn rotate_state_key(&self, options: &Options) -> Result<()> {
+        self.rotate(options, None).await
+    }
+
+    pub(crate) async fn rewrap_configured(
+        &self,
+        options: &Options,
+        variable: Option<String>,
+    ) -> Result<()> {
+        if let Some(name) = variable {
+            let next = crate::LocalKey::passphrase(move || {
+                crate::lookup_secret(&name).map(crate::Secret::into_exposed)
+            });
+            self.rewrap_state(options, &next).await
+        } else {
+            let next = self.deploy.next.as_deref().ok_or_else(|| {
+                Error::invalid("configure Stack::next_key_source or specify --passphrase-env NAME")
+            })?;
+            self.rewrap_state(options, next).await
+        }
     }
 
     /// Export a consistent stage snapshot. This does not evaluate the program.
@@ -525,8 +593,12 @@ impl App {
         let stage = self.stage(options)?;
         let state = &self.deploy.state;
         let lock = state.lock(&self.name, &stage).await?;
-        lock.run(async |_| self.snapshot(state.as_ref(), &stage).await)
-            .await
+        lock.run(async |_| {
+            let archive = self.snapshot(state.as_ref(), &stage).await?;
+            self.deploy.runtime.verify_archive(&archive).await?;
+            Ok(archive)
+        })
+        .await
     }
 
     async fn install(
@@ -535,7 +607,7 @@ impl App {
         store: &dyn StateStore,
         archive: &crate::StateArchive,
     ) -> Result<()> {
-        self.deploy.runtime.verify_archive(archive)?;
+        self.deploy.runtime.verify_archive(archive).await?;
         let current = self.snapshot(store, &archive.stage).await?;
         if &current == archive {
             return Ok(());
@@ -612,7 +684,9 @@ impl App {
         id: &str,
     ) -> Result<()> {
         let state = &self.deploy.state;
-        let rows = state.list(&self.name, stage).await?;
+        let archive = self.snapshot(state.as_ref(), stage).await?;
+        self.deploy.runtime.verify_archive(&archive).await?;
+        let rows: Vec<_> = archive.rows.into_values().collect();
         let Some(row) = rows.iter().find(|row| row.id() == id) else {
             return Ok(());
         };
@@ -641,7 +715,9 @@ impl App {
     /// without running the program or adding upstream dependencies.
     pub async fn resources(&self, options: &Options) -> Result<Vec<Row>> {
         let stage = self.stage(options)?;
-        let mut rows = self.deploy.state.list(&self.name, &stage).await?;
+        let archive = self.snapshot(self.deploy.state.as_ref(), &stage).await?;
+        self.deploy.runtime.verify_archive(&archive).await?;
+        let mut rows: Vec<_> = archive.rows.into_values().collect();
         if options.filtered() {
             let ids = spelter_engine::Selection::matching_with(
                 rows.iter().map(|r| r.id()),
@@ -674,7 +750,9 @@ impl App {
     /// are sealed: the record holds a fingerprint, not the value.
     pub async fn outputs(&self, options: &Options) -> Result<Option<Sealed>> {
         let stage = self.stage(options)?;
-        self.deploy.state.outputs(&self.name, &stage).await
+        let archive = self.snapshot(self.deploy.state.as_ref(), &stage).await?;
+        self.deploy.runtime.verify_archive(&archive).await?;
+        Ok(archive.outputs)
     }
 
     /// The stages of this stack that have state.

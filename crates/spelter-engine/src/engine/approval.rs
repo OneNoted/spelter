@@ -241,6 +241,8 @@ struct Review {
     sources: Sources,
     base: BTreeMap<String, Baseline>,
     imports: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<spelter_core::WrappedKey>,
     secrets: BTreeMap<String, Sealed>,
     resources: BTreeMap<String, Pin>,
     cleanup: Vec<AuthorizedEffect>,
@@ -579,6 +581,7 @@ impl Engine<'_> {
             sources: Sources::new(),
             base,
             imports: fingerprint(&work.imports.iter().collect::<Vec<_>>())?,
+            key: work.key.clone(),
             secrets: work.secret_pins.clone(),
             resources,
             cleanup,
@@ -629,7 +632,10 @@ impl Engine<'_> {
         }
         let lock = self.state.lock(&document.stack, &document.stage).await?;
         lock.run(async |writer| {
-            let mut engine = self.reviewing();
+            let runtime = self
+                .stage_runtime(&document.stack, &document.stage, Some(&saved.review.key))
+                .await?;
+            let mut engine = self.scoped(&runtime).reviewing();
             engine.options.selection = saved.review.selection.clone();
             engine.options.destroying = saved.review.destroy;
             let plan = engine.plan_pinned(&document, Some(saved)).await?;
@@ -677,6 +683,7 @@ impl SavedPlan {
             || candidate.selection != saved.selection
             || candidate.destroy != saved.destroy
             || candidate.executable != saved.executable
+            || candidate.key != saved.key
             || candidate.secrets != saved.secrets
         {
             return Err(Error::conflict("deployment context changed since review"));

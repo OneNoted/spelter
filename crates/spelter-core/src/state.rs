@@ -272,6 +272,23 @@ pub struct Row {
 }
 
 impl Row {
+    /// Transform only the cryptographic representation. Preserve identities,
+    /// dependencies, lifecycle and the public attributes next to a ciphertext.
+    pub fn reprotect(
+        &mut self,
+        seal: &mut impl FnMut(&Seal) -> Result<crate::Tree<Seal>>,
+        attrs: impl FnOnce(&Generation) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.current.inputs = self.current.inputs.try_map(seal)?;
+        for old in &mut self.retired {
+            old.props = old.props.try_map(seal)?;
+        }
+        if self.current.encrypted_attrs.is_some() {
+            self.current.encrypted_attrs = Some(attrs(&self.current)?);
+        }
+        Ok(())
+    }
+
     pub fn approval(&self) -> Option<&str> {
         self.approval.as_deref()
     }
@@ -969,11 +986,9 @@ pub trait StateStore: Send + Sync + 'static {
     /// The stage's client-side key envelope, if any.
     fn wrapped_key<'a>(
         &'a self,
-        _stack: &'a str,
-        _stage: &'a str,
-    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
-        Box::pin(async { Ok(None) })
-    }
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>>;
 
     /// The outputs the program reported on the last deploy. Secrets are
     /// fingerprints.
@@ -1846,6 +1861,18 @@ impl StateWriter for MemoryLock {
 }
 
 impl<S: StateStore + ?Sized> StateStore for Arc<S> {
+    fn address(&self) -> Result<String> {
+        (**self).address()
+    }
+
+    fn wrapped_key<'a>(
+        &'a self,
+        stack: &'a str,
+        stage: &'a str,
+    ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
+        (**self).wrapped_key(stack, stage)
+    }
+
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>> {
         (**self).lock(stack, stage)
     }
