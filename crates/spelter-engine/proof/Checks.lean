@@ -98,10 +98,10 @@ def objects := iam r#"[{"actions":["*"],"effect":"Allow","resources":[{"$concat"
 -- nothing, and anything else beside its two fields is not understood.
 def known (s : Stack) : Bool :=
   s.grants.all fun g => match g.statement with | .unknown .. => false | _ => true
-def variable := iam r#"[{"variable":"MAX_NOTE_BYTES","value":"4096"},{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$ref":["Data","arn"]}]}]"#
-#guard known variable
-#guard variable.grants.length == 1
-#guard variable.mayDo "App" .getObject (.resource "Data")
+def envVariable := iam r#"[{"variable":"MAX_NOTE_BYTES","value":"4096"},{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$ref":["Data","arn"]}]}]"#
+#guard known envVariable
+#guard envVariable.grants.length == 1
+#guard envVariable.mayDo "App" .getObject (.resource "Data")
 #guard !(known (iam r#"[{"variable":"X","value":"1","effect":"Allow"}]"#))
 #guard !(known (iam r#"[{"variable":"X"}]"#))
 

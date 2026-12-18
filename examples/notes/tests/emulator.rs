@@ -292,6 +292,7 @@ async fn binding_lifecycle() {
     assert_eq!(
         grants.iter().map(ToString::to_string).collect::<Vec<_>>(),
         [
+            "is given max_note_bytes (AWS.Lambda.Variable)",
             "may read Notes",
             "is given token (AWS.Lambda.Secret)",
             "may write to Notes"
@@ -320,7 +321,15 @@ async fn binding_lifecycle() {
         .unwrap();
     let variables = live.environment().and_then(|env| env.variables()).unwrap();
     let wiring: Value = spelter::serde_json::from_str(&variables["SPELTER_WIRING"]).unwrap();
-    assert_eq!(wiring, json!({ "read": bucket, "write": bucket }));
+    assert_eq!(
+        wiring,
+        json!({ "read": bucket, "write": bucket, "max_note_bytes": "MAX_NOTE_BYTES" })
+    );
+    // The declared variable is an environment variable of its own name.
+    assert_eq!(
+        variables.get("MAX_NOTE_BYTES").map(String::as_str),
+        Some("4096")
+    );
     assert_eq!(
         variables.get("SPELTER_FUNCTION").map(String::as_str),
         Some("Api")

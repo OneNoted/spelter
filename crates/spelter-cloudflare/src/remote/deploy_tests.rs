@@ -125,8 +125,18 @@ mod every_binding {
         pub Greeting: String = "hello";
     }
 
-    spelter::secret! {
-        pub Token = "SPELTER_EVERY_BINDING_TOKEN";
+    /// A declared secret whose value the test knows, so that the upload can
+    /// be compared with Wrangler's for the same secret.
+    pub struct Token;
+
+    impl spelter::SecretSource for Token {
+        const NAME: &'static str = "SPELTER_EVERY_BINDING_TOKEN";
+
+        fn read() -> spelter::Result<spelter::Secret<String>> {
+            Ok(spelter::Secret::new(
+                spelter::testing::SECRET_CANARY.to_owned(),
+            ))
+        }
     }
 
     spelter::declare! {
@@ -248,6 +258,12 @@ mod every_binding {
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
         });
         fs::write(path.join("wrangler.json"), config.to_string()).unwrap();
+        // The declared secret, as `wrangler deploy --secrets-file` uploads it.
+        fs::write(
+            path.join("secrets.json"),
+            json!({"TOKEN": spelter::testing::SECRET_CANARY}).to_string(),
+        )
+        .unwrap();
         let mut command = std::process::Command::new("wrangler");
         spelter::tool_environment(&mut command);
         let status = command
@@ -256,6 +272,7 @@ mod every_binding {
             .env("USERPROFILE", path)
             .env("WRANGLER_SEND_METRICS", "false")
             .args(["deploy", "--dry-run", "--no-bundle", "--outfile", "upload"])
+            .args(["--secrets-file", "secrets.json"])
             .status()
             .unwrap();
         assert!(status.success());
@@ -280,6 +297,13 @@ mod every_binding {
         for field in ["main_module", "compatibility_date"] {
             assert_eq!(ours[field], expected[field], "{field}");
         }
+        // Wrangler keeps the secrets an upload leaves out; Spelter uploads
+        // the whole set the program declares and keeps none.
+        assert_eq!(
+            expected["keep_bindings"],
+            json!(["secret_text", "secret_key"])
+        );
+        assert!(ours.get("keep_bindings").is_none());
     }
 }
 
