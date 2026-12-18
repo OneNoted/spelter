@@ -8,10 +8,12 @@
 //! simulator does it too: lists come in pages, a list of D1 databases
 //! leaves out read replication, a delete of a queue, a consumer or a
 //! domain answers without a `result`, a queue takes one consumer, a
-//! bucket that holds objects cannot be deleted, a script that a domain, a
-//! queue or another script's service binding still uses cannot be deleted
+//! bucket that holds objects cannot be deleted, a Worker that a domain, a
+//! queue or another Worker's service binding still uses cannot be deleted
 //! without `force`, the deprecated script version endpoint carries no
-//! annotations, and Vectorize applies metadata index changes later.
+//! annotations, the list of R2 buckets continues by cursor, and Vectorize
+//! applies metadata index changes later. Of the deprecated script
+//! endpoints it answers only those Spelter still calls.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -637,10 +639,6 @@ impl Account {
                 script.modules = modules;
                 ok(json!({}))
             }
-            ("GET", ["workers", "scripts", name, "script-settings"]) => match self.scripts.get(*name) {
-                Some(script) => ok(json!({"tags": script.metadata["tags"]})),
-                None => fail(404, 10007),
-            },
             ("GET", ["workers", "scripts", name, "deployments"]) => match self.scripts.get(*name) {
                 Some(_) => ok(json!({"deployments": [{"versions": [{"percentage": 100, "version_id": "ab12"}]}]})),
                 None => fail(404, 10007),
@@ -667,14 +665,13 @@ impl Account {
                 })),
                 None => fail(404, 10007),
             },
-            ("GET" | "POST", ["workers", "scripts", name, "subdomain"]) => {
+            // Deprecated, and what Wrangler still calls: see the docs.
+            ("POST", ["workers", "scripts", name, "subdomain"]) => {
                 let Some(script) = self.scripts.get_mut(*name) else {
                     return fail(404, 10007);
                 };
-                if method == "POST" {
-                    assert_eq!(body["previews_enabled"], false);
-                    script.workers_dev = body["enabled"].as_bool().unwrap();
-                }
+                assert_eq!(body["previews_enabled"], false);
+                script.workers_dev = body["enabled"].as_bool().unwrap();
                 ok(json!({"enabled": script.workers_dev, "previews_enabled": false}))
             }
             ("GET", ["workers", "scripts", name, "schedules"]) => match self.scripts.get(*name) {
@@ -697,7 +694,7 @@ impl Account {
                     .collect();
                 ok(json!({"schedules": body}))
             }
-            ("DELETE", ["workers", "scripts", name]) => {
+            ("DELETE", ["workers", "workers", name]) => {
                 if self.domains.values().any(|(_, service, _)| service == name) {
                     return fail(400, 100117);
                 }
@@ -737,6 +734,10 @@ impl Account {
                     assert_eq!(name, zone_name, "the zone name matches its ID");
                 }
                 assert!(body.get("environment").is_none(), "environment is deprecated");
+                // Required by the reference, with defaults Spelter does not
+                // leave to chance.
+                assert_eq!(body["enabled"], true, "a domain routes its hostname");
+                assert_eq!(body["previews_enabled"], false, "a domain routes no previews");
                 let service = body["service"].as_str().unwrap().to_owned();
                 assert!(self.scripts.contains_key(&service), "a domain for a missing Worker");
                 let existing = self

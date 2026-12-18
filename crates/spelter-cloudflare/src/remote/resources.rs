@@ -1242,16 +1242,13 @@ impl Remote for Domain {
         props: &Self::Props,
         found: &DomainAttrs,
     ) -> Result<bool> {
-        let path = format!(
-            "/accounts/{account}/workers/scripts/{}/script-settings",
-            found.worker
-        );
-        let settings: Value = match api.get(&path).await {
-            Ok(settings) => settings,
+        let path = format!("/accounts/{account}/workers/workers/{}", found.worker);
+        let worker: Value = match api.get(&path).await {
+            Ok(worker) => worker,
             Err(error) if error.kind() == spelter::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        Ok(settings["tags"]
+        Ok(worker["tags"]
             .as_array()
             .is_some_and(|tags| tags.iter().any(|tag| tag == &props.owner)))
     }
@@ -1284,6 +1281,10 @@ impl Remote for Domain {
     ) -> Result<DomainAttrs> {
         valid_hostname(name)?;
         let (zone_id, zone_name) = zone_for(api, account, name).await?;
+        // The reference lists `enabled` and `previews_enabled` as required,
+        // with defaults; they are sent as they should be, routing the
+        // hostname and no previews. Cloudflare issues the certificate after
+        // it answers, and a deploy does not wait for it.
         let path = format!("/accounts/{account}/workers/domains");
         let created: DomainRecord = api
             .send(api.request(Method::PUT, &path).json(&json!({
@@ -1291,6 +1292,8 @@ impl Remote for Domain {
                 "service": props.worker,
                 "zone_id": zone_id,
                 "zone_name": zone_name,
+                "enabled": true,
+                "previews_enabled": false,
             })))
             .await?;
         Ok(created.attrs(account))

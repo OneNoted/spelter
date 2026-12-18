@@ -217,7 +217,11 @@ schedules and, with `.public()`, its `workers.dev` route. Queue consumers
 are resources of their own, declared beside their Worker.
 `.domain("api.example.com")` routes any hostname in an active zone of the
 account, not only the apex; the domain is a resource of its own that
-follows its Worker. A Worker is private by default.
+follows its Worker. A Worker is private by default. A deploy finishes once
+Cloudflare has attached the domain. Cloudflare issues its certificate after
+that, usually within minutes, and HTTPS answers once it has: the deploy
+does not wait, because the domains API reports no certificate status and
+reading one would need a token that can read the zone's certificates.
 
 A plan says what a replacement or deletion deletes with the object: every
 key and value of a KV namespace, every table and row of a D1 database,
@@ -251,6 +255,24 @@ than left behind.
 The upload metadata matches what `wrangler deploy --dry-run` sends for every
 binding kind; [the comparison](../crates/spelter-cloudflare/src/remote/deploy_tests.rs)
 runs in `scripts/check edge`.
+
+### Endpoints deprecated upstream
+
+Cloudflare's API reference marks every `/workers/scripts/{name}` endpoint
+of the old script API deprecated. Spelter reads a Worker's tags and its
+`workers.dev` settings, and deletes a Worker, through the Workers API that
+replaces them (`GET` and `DELETE /workers/workers/{name}`). Two deprecated
+calls remain, because Wrangler 4.156 still makes them for the same
+operations and the reference documents no replacement Wrangler uses:
+
+| Call | What for | Wrangler 4.156 |
+| --- | --- | --- |
+| `PUT /workers/scripts/{name}` | upload the module, its bindings and settings | `deploy` uploads with it; Spelter's upload is compared with Wrangler's dry run |
+| `POST /workers/scripts/{name}/subdomain` | turn the `workers.dev` route on or off | `deploy` sets the route with it |
+
+Not deprecated, and used as they are: a script's `deployments` and
+`schedules`, a Worker's versions in the Workers API, the account's
+`workers.dev` subdomain, and Worker domains.
 
 ## Check a token
 

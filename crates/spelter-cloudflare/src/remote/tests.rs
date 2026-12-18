@@ -143,6 +143,11 @@ impl Cloud {
         let normalized = path
             .replacen(&format!("scripts/{name}"), "scripts/demo", 1)
             .replacen(&format!("workers/{name}/"), "workers/demo/", 1);
+        let normalized = if normalized == format!("workers/{name}") {
+            "workers/demo".to_owned()
+        } else {
+            normalized
+        };
         match (method, normalized.as_str()) {
             ("GET", "subdomain") => ok(json!({"subdomain":self.account_subdomain})),
             ("POST", "workers") => {
@@ -185,8 +190,12 @@ impl Cloud {
                 self.metadata = Some(metadata);
                 ok(json!({}))
             }
-            ("GET", "scripts/demo/script-settings") => match &self.metadata {
-                Some(meta) => ok(json!({"tags":meta["tags"]})),
+            ("GET", "workers/demo") => match &self.metadata {
+                Some(meta) => ok(json!({
+                    "name": name,
+                    "tags": meta["tags"],
+                    "subdomain": {"enabled": self.public_dev_url, "previews_enabled": false},
+                })),
                 None => missing(),
             },
             ("GET", "scripts/demo/deployments")
@@ -200,12 +209,10 @@ impl Cloud {
             ("GET", "workers/demo/versions/ab12") => ok(json!({
                 "annotations":self.metadata.as_ref().unwrap()["annotations"]
             })),
-            ("POST" | "GET", "scripts/demo/subdomain") => {
-                if method == "POST" {
-                    let body = req.body_json::<Value>().unwrap();
-                    assert_eq!(body["previews_enabled"], false);
-                    self.public_dev_url = body["enabled"].as_bool().unwrap();
-                }
+            ("POST", "scripts/demo/subdomain") => {
+                let body = req.body_json::<Value>().unwrap();
+                assert_eq!(body["previews_enabled"], false);
+                self.public_dev_url = body["enabled"].as_bool().unwrap();
                 ok(json!({"enabled": self.public_dev_url,"previews_enabled":false}))
             }
             ("GET", "domains") => {
@@ -229,7 +236,7 @@ impl Cloud {
                 self.domain = None;
                 ok(Value::Null)
             }
-            ("DELETE", "scripts/demo") => {
+            ("DELETE", "workers/demo") => {
                 assert!(self.domain.is_none());
                 self.metadata = None;
                 ok(Value::Null)
@@ -699,7 +706,7 @@ async fn a_reserved_name_survives_a_lost_reply_and_has_no_version_to_delete() {
     app.destroy(&opts).await.unwrap();
     assert_eq!(
         cloud.lock().unwrap().writes,
-        ["POST workers", "DELETE scripts/demo"]
+        ["POST workers", "DELETE workers/demo"]
     );
 }
 
@@ -786,7 +793,7 @@ async fn retry_finishes_an_empty_worker_and_recovers_a_lost_domain_reply() {
         &cloud.lock().unwrap().writes[6..],
         [
             format!("DELETE domains/{DOMAIN}"),
-            "DELETE scripts/demo".to_owned()
+            "DELETE workers/demo".to_owned()
         ]
     );
 }

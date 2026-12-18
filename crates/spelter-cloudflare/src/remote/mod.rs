@@ -75,11 +75,39 @@ fn valid_label(name: &str) -> bool {
 }
 
 impl Service {
+    /// The script, for what only the script endpoints do: an upload, its
+    /// deployments and schedules, and its `workers.dev` route.
     fn path(&self) -> String {
         format!(
             "/accounts/{}/workers/scripts/{}",
             self.account_id, self.name
         )
+    }
+
+    /// The Worker in the Workers API, which replaces the deprecated
+    /// script settings, subdomain and delete endpoints.
+    fn worker_path(&self) -> String {
+        format!(
+            "/accounts/{}/workers/workers/{}",
+            self.account_id, self.name
+        )
+    }
+
+    /// The Worker as the Workers API reports it, or `None` without one.
+    async fn worker(&self, api: &Api) -> Result<Option<WorkerRecord>> {
+        self.validate()?;
+        match api.get(&self.worker_path()).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    /// Delete the Worker.
+    async fn delete(&self, api: &Api) -> Result<()> {
+        let _: Value = api
+            .send(api.request(Method::DELETE, &self.worker_path()))
+            .await?;
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -93,11 +121,11 @@ impl Service {
     }
 
     async fn owned(&self, api: &Api) -> Result<bool> {
-        self.validate()?;
-        let settings: Value = api.get(&format!("{}/script-settings", self.path())).await?;
-        Ok(settings["tags"]
-            .as_array()
-            .is_some_and(|tags| tags.iter().any(|tag| tag == &self.owner)))
+        let worker = self
+            .worker(api)
+            .await?
+            .ok_or_else(|| Error::not_found(format!("there is no Worker {}", self.name)))?;
+        Ok(worker.tags.contains(&self.owner))
     }
 
     fn conflict(&self) -> Error {
@@ -354,10 +382,10 @@ impl Service {
     }
 
     async fn observe(&self, api: &Api) -> Result<Option<Found<ScriptAttrs>>> {
-        let owned = match self.owned(api).await {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            other => other?,
+        let Some(worker) = self.worker(api).await? else {
+            return Ok(None);
         };
+        let owned = worker.tags.contains(&self.owner);
         let path = self.path();
         let deployments: Deployments = api.get(&format!("{path}/deployments")).await?;
         let (version, digest) = match deployments.deployments.first() {
@@ -392,13 +420,12 @@ impl Service {
                 (Some(id.clone()), digest)
             }
         };
-        let subdomain: Subdomain = api.get(&format!("{path}/subdomain")).await?;
         let attrs = ScriptAttrs {
             service: self.clone(),
             version,
             digest,
-            workers_dev: subdomain.enabled,
-            preview_urls: subdomain.previews_enabled,
+            workers_dev: worker.subdomain.enabled,
+            preview_urls: worker.subdomain.previews_enabled,
         };
         Ok(Some(if owned {
             Found::Owned(attrs)
@@ -424,8 +451,18 @@ struct Version {
     percentage: f64,
 }
 
+/// A Worker as the Workers API reports it: what Spelter reads of it.
 #[derive(Deserialize)]
+struct WorkerRecord {
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    subdomain: Subdomain,
+}
+
+#[derive(Default, Deserialize)]
 struct Subdomain {
+    #[serde(default)]
     enabled: bool,
     #[serde(default)]
     previews_enabled: bool,
@@ -628,10 +665,7 @@ impl Provider<WorkerScript> for Cloudflare {
                 "detach the Worker's custom domains before deleting it",
             ));
         }
-        let _: Value = api
-            .send(api.request(Method::DELETE, &service.path()))
-            .await?;
-        Ok(())
+        service.delete(api).await
     }
 }
 

@@ -274,9 +274,6 @@ impl Cloudflare {
         if service.managed(api).await?.is_none() {
             return Ok(());
         }
-        let _: Value = api
-            .send(api.request(Method::DELETE, &service.path()))
-            .await?;
-        Ok(())
+        service.delete(api).await
     }
 }
