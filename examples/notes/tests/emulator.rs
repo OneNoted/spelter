@@ -12,6 +12,8 @@ use spelter_aws::lambda::testing::{LocalLambda, with_local_bootstrap};
 use spelter_aws::lambda::{self, Function};
 use spelter_aws::s3;
 
+mod kill;
+
 fn unique(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1065,14 +1067,38 @@ struct Reader {
     read: s3::GetObject<notes::Notes>,
 }
 
-/// Reads and writes notes. The next version of the code, with a binding
-/// more: neither starts with the other's wiring.
+/// Reads and writes notes, with a secret. The other version of the code,
+/// with a binding and a secret more: neither starts with the other's
+/// wiring.
 #[derive(Bindings)]
 struct Writer {
     #[allow(dead_code)]
     read: s3::GetObject<notes::Notes>,
     #[allow(dead_code)]
     write: s3::PutObject<notes::Notes>,
+    #[allow(dead_code)]
+    token: lambda::SecretValue<KillToken>,
+}
+
+static KILL_TOKEN: Mutex<String> = Mutex::new(String::new());
+
+/// Held by each test that deploys the writer, which run one at a time:
+/// each says the secret's value through [`KILL_TOKEN`].
+static KILL_SECRET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The writer's secret, whose value each deploy says.
+struct KillToken;
+
+impl SecretSource for KillToken {
+    const NAME: &'static str = "KILL_TEST_TOKEN";
+
+    fn read() -> Result<Secret<String>> {
+        Ok(Secret::new(KILL_TOKEN.lock().unwrap().clone()))
+    }
+}
+
+async fn page<B>(_: &B, _: lambda::Request) -> Result<String, lambda::Error> {
+    Ok(String::new())
 }
 
 async fn ignore<B>(_: &B, _: Value) -> Result<Value, lambda::Error> {
@@ -1085,170 +1111,82 @@ enum Code {
     Writer,
 }
 
-impl Code {
-    fn other(self) -> Code {
-        match self {
-            Code::Reader => Code::Writer,
-            Code::Writer => Code::Reader,
+/// What a deploy asks for: which code, and the writer's secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Target {
+    code: Code,
+    token: &'static str,
+}
+
+const READS: Target = Target {
+    code: Code::Reader,
+    token: "",
+};
+const WRITES: Target = Target {
+    code: Code::Writer,
+    token: "first",
+};
+const ROTATED: Target = Target {
+    code: Code::Writer,
+    token: "second",
+};
+
+/// One stage of a test stack whose `Api` runs one of two prebuilt codes,
+/// each a file of its own, so no placeholder.
+struct Rewired {
+    config: aws_config::SdkConfig,
+    stack: String,
+    state: MemoryState,
+    reader: lambda::Build,
+    writer: lambda::Build,
+    timeout: u32,
+    finish: bool,
+    /// The hash of each code, so a caller reaching either is recognised.
+    codes: Vec<(String, Code)>,
+}
+
+impl Rewired {
+    async fn new(name: &str, timeout: u32) -> Result<Self> {
+        let config = spelter_aws::emulator::config().await?;
+        let folder = tempfile_folder();
+        let build = |code: Code| {
+            let path = folder.join(format!("{code:?}"));
+            std::fs::write(&path, format!("#!/bin/sh\n# {code:?}\nexit 1\n")).unwrap();
+            lambda::Build::new().prebuilt(path)
+        };
+        let mut rewired = Rewired {
+            config,
+            stack: unique(name),
+            state: MemoryState::new(),
+            reader: build(Code::Reader),
+            writer: build(Code::Writer),
+            timeout,
+            finish: false,
+            codes: Vec::new(),
+        };
+        // Both codes' hashes, from plans of a stage that has nothing.
+        for target in [READS, WRITES] {
+            let plan = rewired
+                .app(target, rewired.config.clone())
+                .plan(&Options::stage("hashes"))
+                .await?;
+            let hash = plan
+                .change("Api")
+                .and_then(|change| change.props.iter().find(|p| p.path == "code"))
+                .and_then(|prop| prop.after.as_ref()?["sha256"].as_str().map(str::to_owned))
+                .expect("the plan names the code's hash");
+            rewired.codes.push((hash, target.code));
         }
-    }
-}
-
-/// An HTTP client that lets a number of calls that change something
-/// through, then never answers another one: the deploying process was
-/// killed. Reads always go through.
-mod killed {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicIsize, Ordering};
-
-    use aws_smithy_runtime_api::client::http::{
-        HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
-    };
-    use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
-    use tokio::sync::Notify;
-
-    #[derive(Debug)]
-    struct Cut {
-        inner: SharedHttpConnector,
-        budget: Arc<AtomicIsize>,
-        hung: Arc<Notify>,
+        assert_ne!(rewired.codes[0].0, rewired.codes[1].0);
+        Ok(rewired)
     }
 
-    /// Whether a request changes something: a Lambda or S3 call that is
-    /// not a GET, or an IAM, STS, SSM or CloudWatch Logs action that does
-    /// not read.
-    fn changes(request: &HttpRequest) -> bool {
-        let target = request
-            .headers()
-            .get("x-amz-target")
-            .map(|t| t.rsplit('.').next().unwrap_or(t).to_owned());
-        let action = request
-            .body()
-            .bytes()
-            .and_then(|body| std::str::from_utf8(body).ok())
-            .and_then(|body| {
-                body.split('&')
-                    .find_map(|pair| pair.strip_prefix("Action="))
-                    .map(str::to_owned)
-            });
-        match target.or(action) {
-            Some(operation) => !["Get", "List", "Describe"]
-                .iter()
-                .any(|read| operation.starts_with(read)),
-            None => !matches!(request.method(), "GET" | "HEAD"),
-        }
-    }
-
-    impl HttpConnector for Cut {
-        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-            if changes(&request) && self.budget.fetch_sub(1, Ordering::SeqCst) <= 0 {
-                self.hung.notify_one();
-                return HttpConnectorFuture::new(std::future::pending());
-            }
-            self.inner.call(request)
-        }
-    }
-
-    /// `config` with a client that lets `calls` changing calls through.
-    /// The notification fires when the next one is held.
-    pub fn after(
-        calls: isize,
-        config: &aws_config::SdkConfig,
-    ) -> (aws_config::SdkConfig, Arc<Notify>) {
-        // The client the SDK would choose, which trusts the emulator's
-        // certificate through SSL_CERT_FILE.
-        let inner = config.http_client().unwrap_or_else(|| {
-            use aws_smithy_http_client::tls;
-            aws_smithy_http_client::Builder::new()
-                .tls_provider(tls::Provider::Rustls(
-                    tls::rustls_provider::CryptoMode::AwsLc,
-                ))
-                .build_https()
-        });
-        let budget = Arc::new(AtomicIsize::new(calls));
-        let hung = Arc::new(Notify::new());
-        let held = hung.clone();
-        let client = http_client_fn(move |settings, components| {
-            SharedHttpConnector::new(Cut {
-                inner: inner.http_connector(settings, components),
-                budget: budget.clone(),
-                hung: held.clone(),
-            })
-        });
-        (config.to_builder().http_client(client).build(), hung)
-    }
-}
-
-/// Start, as a cold start would, the version of the function a caller of
-/// `arn` reaches now. `codes` tells which code each published hash is.
-async fn reached(
-    config: &aws_config::SdkConfig,
-    arn: &str,
-    codes: &[(String, Code)],
-) -> Result<Code> {
-    use base64::Engine;
-    use lambda::testing::cold_start;
-    let live = aws_sdk_lambda::Client::new(config)
-        .get_function_configuration()
-        .function_name(arn)
-        .send()
-        .await?;
-    let hash: String = base64::engine::general_purpose::STANDARD
-        .decode(live.code_sha256().unwrap_or_default())?
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let code = codes
-        .iter()
-        .find(|(known, _)| *known == hash)
-        .map(|(_, code)| *code)
-        .ok_or_else(|| spelter::Error::msg(format!("callers reach unknown code {hash}")))?;
-    let environment = live
-        .environment()
-        .and_then(|e| e.variables())
-        .cloned()
-        .unwrap_or_default();
-    match code {
-        Code::Reader => cold_start::<Reader>(config, &environment).await.map(drop),
-        Code::Writer => cold_start::<Writer>(config, &environment).await.map(drop),
-    }
-    .map_err(|error| {
-        error.context(format!(
-            "a cold start of the {code:?} code that {arn} reaches"
-        ))
-    })?;
-    Ok(code)
-}
-
-#[tokio::test]
-#[ignore = "scripts/aws-local --test"]
-async fn callers_reach_new_code_and_wiring_together_even_when_a_deploy_is_killed() -> Result<()> {
-    // Each code is a prebuilt file of its own, so no placeholder.
-    rewire().await
-}
-
-/// A deploy that changes a function's code and its bindings never lets a
-/// caller reach one without the other: not while it runs, not when it is
-/// killed between any two calls that change something, and the next
-/// deploy finishes what the killed one began.
-async fn rewire() -> Result<()> {
-    let config = spelter_aws::emulator::config().await?;
-    let lambda_client = aws_sdk_lambda::Client::new(&config);
-    let iam = aws_sdk_iam::Client::new(&config);
-    let folder = tempfile_folder();
-    let build = |code: Code| {
-        let path = folder.join(format!("{code:?}"));
-        std::fs::write(&path, format!("#!/bin/sh\n# {code:?}\nexit 1\n")).unwrap();
-        lambda::Build::new().prebuilt(path)
-    };
-    let (reader, writer) = (build(Code::Reader), build(Code::Writer));
-    let state = MemoryState::new();
-    let stack = unique("notes-rewire");
-    let options = Options::stage("test");
-    let app = |code: Code, config: aws_config::SdkConfig| {
-        let (reader, writer) = (reader.clone(), writer.clone());
-        Stack::new(stack.as_str())
-            .state(state.clone())
+    fn app(&self, target: Target, config: aws_config::SdkConfig) -> spelter::App {
+        *KILL_TOKEN.lock().unwrap() = target.token.to_owned();
+        let (reader, writer) = (self.reader.clone(), self.writer.clone());
+        let (timeout, finish) = (self.timeout, self.finish);
+        Stack::new(self.stack.as_str())
+            .state(self.state.clone())
             .provide(spelter_aws::Aws::from_config(config))
             .program(move |cx| {
                 let (reader, writer) = (reader.clone(), writer.clone());
@@ -1256,157 +1194,469 @@ async fn rewire() -> Result<()> {
                     cx.add(notes::Notes);
                     macro_rules! api {
                         ($bindings:ty, $build:expr) => {{
-                            let api = cx.add(
-                                Function::new("Api")
-                                    .handler(ignore::<$bindings>)
-                                    .build($build)
-                                    .timeout(1u32),
-                            );
-                            outputs! { arn: api.arn, code: api.code_sha256, role: api.role_name, function: api.name }
+                            let mut api = Function::new("Api")
+                                .handler(page::<$bindings>)
+                                .build($build)
+                                .timeout(timeout)
+                                .url(true)
+                                .log_retention(7u32);
+                            if finish {
+                                api = api.let_old_invocations_finish();
+                            }
+                            let api = cx.add(api);
+                            outputs! { url: api.url, function: api.name }
                         }};
                     }
-                    Ok(match code {
+                    Ok(match target.code {
                         Code::Reader => api!(Reader, reader),
                         Code::Writer => api!(Writer, writer),
                     })
                 }
             })
-    };
-    // Both codes' hashes, from plans of a stage that has nothing, so that
-    // a caller reaching either is recognised at any moment.
-    let mut codes = Vec::new();
-    for code in [Code::Reader, Code::Writer] {
-        let plan = app(code, config.clone())
-            .plan(&Options::stage("hashes"))
-            .await?;
-        let hash = plan
-            .change("Api")
-            .and_then(|change| change.props.iter().find(|p| p.path == "code"))
-            .and_then(|prop| prop.after.as_ref()?["sha256"].as_str().map(str::to_owned))
-            .expect("the plan names the code's hash");
-        codes.push((hash, code));
     }
-    assert_ne!(codes[0].0, codes[1].0);
-    let deployed = app(Code::Reader, config.clone()).deploy(&options).await?;
-    assert_eq!(deployed.output::<String>("code")?, codes[0].0);
-    let arn: String = deployed.output("arn")?;
-    let role: String = deployed.output("role")?;
-    let function: String = deployed.output("function")?;
-    assert!(arn.ends_with(":live"), "{arn}");
 
-    // The deploy that changes code and bindings, with callers starting the
-    // function all the while.
-    let running = std::sync::atomic::AtomicBool::new(true);
-    let (deployed, starts) = tokio::join!(
-        async {
-            let deployed = app(Code::Writer, config.clone()).deploy(&options).await;
-            running.store(false, std::sync::atomic::Ordering::SeqCst);
-            deployed
-        },
-        async {
-            let mut seen = Vec::new();
-            while running.load(std::sync::atomic::Ordering::SeqCst) {
-                seen.push(
-                    reached(&config, &arn, &codes)
-                        .await
-                        .map_err(|e| e.to_string()),
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            seen
-        }
-    );
-    assert_eq!(deployed?.output::<String>("code")?, codes[1].0);
-    assert!(starts.len() > 5, "only {} cold starts", starts.len());
-    let failed: Vec<_> = starts.iter().filter_map(|s| s.as_ref().err()).collect();
-    assert!(failed.is_empty(), "failed cold starts: {failed:?}");
-    assert_eq!(reached(&config, &arn, &codes).await?, Code::Writer);
-    // The check can fail: each code refuses the other's wiring.
-    let latest = lambda_client
-        .get_function_configuration()
-        .function_name(&arn)
-        .send()
-        .await?;
-    let environment = latest
-        .environment()
-        .and_then(|e| e.variables())
-        .unwrap()
-        .clone();
-    assert!(
-        lambda::testing::cold_start::<Reader>(&config, &environment)
+    async fn deploy(&self, target: Target) -> Result<spelter::Deployment> {
+        self.app(target, self.config.clone())
+            .deploy(&Options::stage("test"))
             .await
-            .is_err()
-    );
+    }
 
-    let mut current = Code::Writer;
-    let mut kills = 0;
-    for calls in 0.. {
-        let target = current.other();
-        let (cut, hung) = killed::after(calls, &config);
-        let killable = app(target, cut);
-        let finished = tokio::select! {
-            result = killable.deploy(&options) => { result?; true }
-            () = hung.notified() => false,
+    /// Deploy `target` with `kill`, and say whether it finished.
+    async fn killable(&self, target: Target, kill: &kill::Kill) -> Result<bool> {
+        let app = self.app(target, kill.config.clone());
+        let options = Options::stage("test");
+        Ok(tokio::select! {
+            result = app.deploy(&options) => { result?; true }
+            () = kill.hung.notified() => false,
+        })
+    }
+
+    /// Whatever a deploy left, what callers reach can start and has what it
+    /// needs: the version the alias points at has wiring that matches its
+    /// code and a secret whose version exists, its role allows every
+    /// statement it needs, and its log group is there to write to. Returns
+    /// the code callers reach, or `None` when nothing reaches the function.
+    async fn callers_can_start(&self) -> Result<Option<Code>> {
+        let lambda = aws_sdk_lambda::Client::new(&self.config);
+        let iam = aws_sdk_iam::Client::new(&self.config);
+        let logs = aws_sdk_cloudwatchlogs::Client::new(&self.config);
+        let Some(function) = kill::function_named(&lambda, &format!("{}-Api-", self.stack)).await?
+        else {
+            return Ok(None);
         };
-        // Whatever the killed deploy left, callers start.
-        let after_kill = reached(&config, &arn, &codes)
-            .await
-            .map_err(|e| e.context(format!("after a kill at call {calls}")))?;
-        if !finished {
-            kills += 1;
-            // The next deploy finishes what the killed one began.
-            app(target, config.clone()).deploy(&options).await?;
-        } else {
-            assert_eq!(after_kill, target);
-        }
-        assert_eq!(
-            reached(&config, &arn, &codes).await?,
-            target,
-            "after a kill at call {calls}"
-        );
-        let plan = app(target, config.clone()).plan(&options).await?;
-        assert!(plan.is_noop(), "after a kill at call {calls}: {plan}");
-        // The role allows exactly what the reached code needs.
-        let writes = granted(&iam, &role)
-            .await
+        // Callers use the alias and nothing else.
+        let Some(live) = kill::behind_alias(&lambda, &function).await? else {
+            return Ok(None);
+        };
+        let hash = kill::code_hash(live.code_sha256())?;
+        let code = self
+            .codes
             .iter()
-            .any(|(action, _)| action == "s3:PutObject");
-        assert_eq!(
-            writes,
-            target == Code::Writer,
-            "after a kill at call {calls}"
+            .find(|(known, _)| *known == hash)
+            .map(|(_, code)| *code)
+            .ok_or_else(|| spelter::Error::msg(format!("callers reach unknown code {hash}")))?;
+        let environment = live
+            .environment()
+            .and_then(|e| e.variables())
+            .cloned()
+            .unwrap_or_default();
+        match code {
+            Code::Reader => lambda::testing::cold_start::<Reader>(&self.config, &environment)
+                .await
+                .map(drop),
+            Code::Writer => lambda::testing::cold_start::<Writer>(&self.config, &environment)
+                .await
+                .map(drop),
+        }
+        .map_err(|error| {
+            error.context(format!("a cold start of the {code:?} code callers reach"))
+        })?;
+        let account = live.function_arn().unwrap().split(':').nth(4).unwrap();
+        let wiring: Value = spelter::serde_json::from_str(&environment["SPELTER_WIRING"]).unwrap();
+        let bucket = wiring["read"].as_str().unwrap();
+        let needs = self.needs(code, account, &function, bucket);
+        let granted = kill::granted(&iam, &function).await;
+        let missing: Vec<_> = needs.difference(&granted).collect();
+        assert!(
+            missing.is_empty(),
+            "the {code:?} code callers reach may not {missing:?}"
         );
-        let versions = lambda_client
-            .list_versions_by_function()
+        assert!(
+            kill::log_group(&logs, &function).await?.is_some(),
+            "callers reach {function}, which has no log group"
+        );
+        Ok(Some(code))
+    }
+
+    /// What the version holding `code` needs from its role.
+    fn needs(
+        &self,
+        code: Code,
+        account: &str,
+        function: &str,
+        bucket: &str,
+    ) -> std::collections::BTreeSet<(String, String)> {
+        let objects = format!("arn:aws:s3:::{bucket}/*");
+        let mut extra = vec![
+            ("s3:GetObject", objects.clone()),
+            ("s3:ListBucket", format!("arn:aws:s3:::{bucket}")),
+        ];
+        if code == Code::Writer {
+            extra.push(("s3:PutObject", objects));
+            extra.push((
+                "ssm:GetParameter",
+                format!("arn:aws:ssm:us-east-1:{account}:parameter/spelter/{function}/secrets"),
+            ));
+        }
+        kill::needs(account, function, extra)
+    }
+
+    /// After a deploy that finished: callers reach `target`, nothing is
+    /// left to do, and nothing is left over. The role allows exactly what
+    /// the code needs, a secret parameter exists only for the writer, there
+    /// are at most three versions, and the URL and log group are the
+    /// alias's and the function's.
+    async fn settled(&self, target: Target, when: &str) -> Result<()> {
+        let lambda = aws_sdk_lambda::Client::new(&self.config);
+        let iam = aws_sdk_iam::Client::new(&self.config);
+        let ssm = aws_sdk_ssm::Client::new(&self.config);
+        let logs = aws_sdk_cloudwatchlogs::Client::new(&self.config);
+        assert_eq!(self.callers_can_start().await?, Some(target.code), "{when}");
+        let plan = self
+            .app(target, self.config.clone())
+            .plan(&Options::stage("test"))
+            .await?;
+        assert!(plan.is_noop(), "{when}: {plan}");
+        let function = kill::function_named(&lambda, &format!("{}-Api-", self.stack))
+            .await?
+            .unwrap();
+        let live = kill::behind_alias(&lambda, &function).await?.unwrap();
+        let account = live.function_arn().unwrap().split(':').nth(4).unwrap();
+        let wiring: Value = spelter::serde_json::from_str(
+            &live.environment().unwrap().variables().unwrap()["SPELTER_WIRING"],
+        )
+        .unwrap();
+        let needs = self.needs(
+            target.code,
+            account,
+            &function,
+            wiring["read"].as_str().unwrap(),
+        );
+        assert_eq!(kill::granted(&iam, &function).await, needs, "{when}");
+        assert!(!kill::managed_logging(&iam, &function).await?, "{when}");
+        let parameter = ssm
+            .get_parameter()
+            .name(format!("/spelter/{function}/secrets"))
+            .send()
+            .await;
+        assert_eq!(parameter.is_ok(), target.code == Code::Writer, "{when}");
+        let versions = kill::published(&lambda, &function).await?;
+        assert!(versions.len() <= 3, "{when}: versions {versions:?}");
+        assert_eq!(
+            kill::log_group(&logs, &function).await?,
+            Some(Some(7)),
+            "{when}"
+        );
+        let on_alias = lambda
+            .get_function_url_config()
+            .function_name(&function)
+            .qualifier("live")
+            .send()
+            .await;
+        assert!(on_alias.is_ok(), "{when}: the alias has no URL");
+        let on_latest = lambda
+            .get_function_url_config()
             .function_name(&function)
             .send()
+            .await;
+        assert!(on_latest.is_err(), "{when}: $LATEST has a URL");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn callers_reach_new_code_and_wiring_together_even_when_a_deploy_is_killed() -> Result<()> {
+    rewire().await
+}
+
+/// A deploy that changes a function's code and its bindings never lets a
+/// caller reach a version that cannot start or that lacks a permission,
+/// a secret or a log group it needs: not while it runs, not when it is
+/// killed after any call that changes something, and the next deploy
+/// finishes what the killed one began and leaves nothing over.
+///
+/// Each change is killed at every point: the first deploy; one that adds
+/// a binding and a secret; one that changes the secret; one that removes
+/// the binding and the secret. The function has a URL and a log group with
+/// a retention.
+async fn rewire() -> Result<()> {
+    let _alone = KILL_SECRET.lock().await;
+    let rewired = Rewired::new("notes-rewire", 1).await?;
+
+    // The first deploy, from nothing.
+    let mut points = Vec::new();
+    let mut kills = 0;
+    for calls in 0.. {
+        rewired
+            .app(READS, rewired.config.clone())
+            .destroy(&Options::stage("test"))
             .await?;
-        let published = versions
-            .versions()
-            .iter()
-            .filter(|v| v.version() != Some("$LATEST"))
-            .count();
-        assert!(
-            published <= 3,
-            "{published} versions after a kill at call {calls}"
-        );
-        current = target;
+        let kill = kill::after(calls, &rewired.config);
+        let finished = rewired.killable(READS, &kill).await?;
+        let when = format!("after a kill at call {calls} of the first deploy");
+        let reached = rewired
+            .callers_can_start()
+            .await
+            .map_err(|e| e.context(when.clone()))?;
+        assert!(reached.is_none_or(|code| code == Code::Reader), "{when}");
+        if !finished {
+            kills += 1;
+            rewired.deploy(READS).await?;
+        }
+        rewired.settled(READS, &when).await?;
         if finished {
+            let seen = kill.seen.lock().unwrap().clone();
+            assert!(seen.iter().any(|op| op == "CreateAlias"), "{seen:?}");
+            points.push(("first deploy", kills));
             break;
         }
     }
-    println!("killed {kills} deploys, one at each call that changes something");
-    assert!(kills >= 6, "the deploys were killed at {kills} points only");
-    app(current, config.clone()).destroy(&options).await?;
+
+    // Then round and round: each change killed at the same call, until
+    // each has been killed at every one.
+    let changes = [
+        ("adding a binding and a secret", READS, WRITES),
+        ("changing the secret", WRITES, ROTATED),
+        ("removing a binding and the secret", ROTATED, READS),
+    ];
+    let mut killed = [0; 3];
+    let mut done = [false; 3];
+    for calls in 0.. {
+        for (index, (name, from, to)) in changes.iter().enumerate() {
+            let when = format!("after a kill at call {calls} while {name}");
+            assert_eq!(
+                rewired.callers_can_start().await?,
+                Some(from.code),
+                "{when}"
+            );
+            if done[index] {
+                rewired.deploy(*to).await?;
+                rewired.settled(*to, &when).await?;
+                continue;
+            }
+            let kill = kill::after(calls, &rewired.config);
+            let finished = rewired.killable(*to, &kill).await?;
+            // Whatever the killed deploy left, callers start.
+            let reached = rewired
+                .callers_can_start()
+                .await
+                .map_err(|e| e.context(when.clone()))?;
+            assert!(
+                reached == Some(from.code) || reached == Some(to.code),
+                "{when}: callers reach {reached:?}"
+            );
+            if finished {
+                done[index] = true;
+                let seen = kill.seen.lock().unwrap().clone();
+                assert!(
+                    seen.iter().any(|op| op == "UpdateAlias"),
+                    "{name} never moved the alias: {seen:?}"
+                );
+            } else {
+                killed[index] += 1;
+                // The next deploy finishes what the killed one began.
+                rewired.deploy(*to).await?;
+            }
+            rewired.settled(*to, &when).await?;
+        }
+        if done.iter().all(|d| *d) {
+            break;
+        }
+    }
+    for (index, (name, _, _)) in changes.iter().enumerate() {
+        points.push((name, killed[index]));
+    }
+    let total: usize = points.iter().map(|(_, n)| n).sum();
+    println!("killed {total} deploys, at every call that changes something: {points:?}");
+    for (name, count) in &points {
+        assert!(*count >= 5, "{name} was killed at {count} points only");
+    }
+    rewired
+        .app(READS, rewired.config.clone())
+        .destroy(&Options::stage("test"))
+        .await?;
+    let lambda = aws_sdk_lambda::Client::new(&rewired.config);
     assert!(
-        lambda_client
-            .get_function()
-            .function_name(&function)
-            .send()
-            .await
-            .is_err()
+        kill::function_named(&lambda, &format!("{}-Api-", rewired.stack))
+            .await?
+            .is_none()
     );
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn ten_deploys_that_stop_between_publishing_and_pruning_leave_at_most_three_versions()
+-> Result<()> {
+    let _alone = KILL_SECRET.lock().await;
+    let rewired = Rewired::new("notes-versions", 1).await?;
+    rewired.deploy(READS).await?;
+    let lambda = aws_sdk_lambda::Client::new(&rewired.config);
+    let function = kill::function_named(&lambda, &format!("{}-Api-", rewired.stack))
+        .await?
+        .unwrap();
+    let mut target = READS;
+    for attempt in 0..10 {
+        // Each deploy asks for other code or another secret than the last
+        // two did, so each publishes a version that callers do not reach,
+        // and each one stopped after `UpdateAlias` moved them.
+        target = [WRITES, ROTATED, READS][attempt % 3];
+        let stop = if attempt % 2 == 0 {
+            "PublishVersion"
+        } else {
+            "UpdateAlias"
+        };
+        let kill = kill::after_operation(stop, &rewired.config);
+        let finished = rewired.killable(target, &kill).await?;
+        let seen = kill.seen.lock().unwrap().clone();
+        assert!(!finished, "nothing was killed after {stop}: {seen:?}");
+        assert_eq!(seen.last().map(String::as_str), Some(stop), "{seen:?}");
+        rewired.callers_can_start().await?;
+        let versions = kill::published(&lambda, &function).await?;
+        assert!(
+            versions.len() <= 3,
+            "{} versions after {} deploys stopped after {stop}: {versions:?}",
+            versions.len(),
+            attempt + 1
+        );
+    }
+    rewired.deploy(target).await?;
+    rewired
+        .settled(target, "after the deploy that finished")
+        .await?;
+    rewired
+        .app(target, rewired.config.clone())
+        .destroy(&Options::stage("test"))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_deploy_stopped_while_it_waits_is_finished_by_the_next_without_waiting_again()
+-> Result<()> {
+    // A 30 second timeout: a deploy that takes a permission away waits 30
+    // seconds for invocations on the old version.
+    let _alone = KILL_SECRET.lock().await;
+    let rewired = Rewired::new("notes-drain", 30).await?;
+    rewired.deploy(WRITES).await?;
+    let lambda = aws_sdk_lambda::Client::new(&rewired.config);
+    let iam = aws_sdk_iam::Client::new(&rewired.config);
+    let ssm = aws_sdk_ssm::Client::new(&rewired.config);
+    let function = kill::function_named(&lambda, &format!("{}-Api-", rewired.stack))
+        .await?
+        .unwrap();
+    let writes = |granted: &std::collections::BTreeSet<(String, String)>| {
+        granted.iter().any(|(action, _)| action == "s3:PutObject")
+    };
+
+    // Removing the writer's binding and secret, interrupted 10 seconds into
+    // the wait, as by Ctrl-C.
+    let kill = kill::after(1 << 30, &rewired.config);
+    let app = rewired.app(READS, kill.config.clone());
+    let options = Options::stage("test");
+    let deploy = app.deploy(&options);
+    let moved = async {
+        while !kill
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| op == "UpdateAlias")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    };
+    tokio::select! {
+        result = deploy => panic!("the deploy did not wait: {:?}", result.map(drop)),
+        () = moved => {}
+    }
+    // Callers moved, and nothing the old version needs has gone.
+    assert_eq!(rewired.callers_can_start().await?, Some(Code::Reader));
+    assert!(writes(&kill::granted(&iam, &function).await));
+    let parameter = format!("/spelter/{function}/secrets");
+    assert!(ssm.get_parameter().name(&parameter).send().await.is_ok());
+    assert_eq!(kill::published(&lambda, &function).await?.len(), 2);
+
+    // The next deploy, of the same program, waits only for what remains.
+    let started = std::time::Instant::now();
+    rewired.deploy(READS).await?;
+    let took = started.elapsed();
+    assert!(
+        (Duration::from_secs(15)..Duration::from_secs(28)).contains(&took),
+        "the next deploy took {took:?}, for the 20 seconds that remained of a 30 second wait"
+    );
+    assert!(!writes(&kill::granted(&iam, &function).await));
+    assert!(ssm.get_parameter().name(&parameter).send().await.is_err());
+    rewired.settled(READS, "after the interrupted wait").await?;
+    assert_eq!(kill::published(&lambda, &function).await?.len(), 1);
+    rewired
+        .app(READS, rewired.config.clone())
+        .destroy(&options)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_deploy_waits_at_most_a_minute_for_old_invocations_unless_asked_to_let_them_finish()
+-> Result<()> {
+    let _alone = KILL_SECRET.lock().await;
+    let lambda_client = aws_sdk_lambda::Client::new(&spelter_aws::emulator::config().await?);
+    for (finish, expected) in [(false, 60), (true, 120)] {
+        let mut rewired = Rewired::new("notes-cap", 120).await?;
+        rewired.finish = finish;
+        rewired.deploy(READS).await?;
+        // Code that needs more: the alias moves and nothing is removed, so
+        // the deploy does not wait, and the alias says how long the old
+        // version may run.
+        let before = release_now();
+        rewired.deploy(WRITES).await?;
+        let function = kill::function_named(&lambda_client, &format!("{}-Api-", rewired.stack))
+            .await?
+            .unwrap();
+        let alias = lambda_client
+            .get_alias()
+            .function_name(&function)
+            .name("live")
+            .send()
+            .await?;
+        let description = alias.description().unwrap_or_default();
+        let until: u64 = description
+            .split(" may run until ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or_else(|| panic!("the alias does not say: {description:?}"));
+        assert!(
+            (before + expected..=release_now() + expected).contains(&until),
+            "with let_old_invocations_finish {finish}, the old version drains until {until}, not {expected} seconds after {before}"
+        );
+        rewired
+            .app(WRITES, rewired.config.clone())
+            .destroy(&Options::stage("test"))
+            .await?;
+    }
+    Ok(())
+}
+
+fn release_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 /// A folder under the target directory for files a test writes.
@@ -1480,7 +1730,7 @@ async fn move_off_managed_logging() -> Result<()> {
     // Kill the upgrading deploy at each call that changes something, and
     // check the role may log whatever it left.
     let mut memory = 256;
-    for calls in 0.. {
+    for calls in 0usize.. {
         // As an earlier version of the provider left it.
         iam.attach_role_policy()
             .role_name(&role)
@@ -1495,11 +1745,11 @@ async fn move_off_managed_logging() -> Result<()> {
             .await;
         assert!(may_log().await?);
         memory = if memory == 256 { 512 } else { 256 };
-        let (cut, hung) = killed::after(calls, &config);
-        let killable = app(memory, cut);
+        let kill = kill::after(calls, &config);
+        let killable = app(memory, kill.config.clone());
         let finished = tokio::select! {
             result = killable.deploy(&options) => { result?; true }
-            () = hung.notified() => false,
+            () = kill.hung.notified() => false,
         };
         assert!(may_log().await?, "no logging after a kill at call {calls}");
         if !finished {

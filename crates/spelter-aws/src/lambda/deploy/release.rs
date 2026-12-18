@@ -1,4 +1,5 @@
-//! How a new version of a function reaches its callers: all at once.
+//! How a new version of a function reaches its callers: all at once, and
+//! nothing an older version needs goes before that version's callers have.
 //!
 //! A function's code and its configuration are two calls on `$LATEST`.
 //! The program refuses to start when the wiring it is handed does not
@@ -12,43 +13,86 @@
 //! one call after which every new invocation runs the new code with the
 //! new configuration.
 //!
+//! An invocation already running when the alias moves finishes on the
+//! version it started on, for as long as that version's timeout. Until it
+//! has, that version is *draining*, and nothing it needs may go: not a
+//! statement of the role's policy, not the secrets parameter it reads at
+//! a cold start, not the version itself. The alias's description says which
+//! version is draining and until when, so that a deploy that stops during
+//! the wait leaves the time with the function, and the next deploy waits
+//! only for what remains. The wait is the old version's timeout, at most a
+//! minute unless the function was declared with
+//! [`let_old_invocations_finish`]. At most one version drains at a time.
+//!
 //! The calls in order, what a caller sees after each, and what a deploy
 //! killed right after it leaves. A killed deploy is resumed by the next
 //! one, which reads what is live and skips each step already done.
 //!
+//! 0. Nothing changes until the role's policy is known to fit IAM's limit
+//!    with both the statements the version callers reach needs and those
+//!    the new one needs.
 //! 1. The secrets parameter gets a new version if a secret changed. Each
 //!    published version names the parameter version it was deployed with,
-//!    so callers still start with theirs.
+//!    so callers still start with theirs. A parameter the new version does
+//!    not need is not removed here; see 9.
 //! 2. The role's policy grows to what both the serving version and the new
 //!    one need. Callers gain permissions and lose none.
 //! 3. `$LATEST` gets the new code, then (on the next pass, once Lambda has
 //!    taken it) the new configuration. Nobody calls `$LATEST`. A deploy
 //!    killed here leaves it half changed, and the next one finishes it.
-//! 4. `$LATEST` is published. Lambda returns the version it published last
-//!    when nothing changed since, so publishing again after a kill makes
-//!    no second version. The revision ID makes it publish exactly what was
-//!    checked, or fail and start over.
-//! 5. The alias moves to that version, guarded by the alias's revision ID.
-//!    New invocations run the new version from here on. Invocations
-//!    already running finish on the old one: an alias is resolved when an
-//!    invocation starts.
-//! 6. The URL is made, on the alias, if it is not there yet. A URL from
-//!    before aliases, on `$LATEST`, is removed, and with it its two
-//!    permissions.
-//! 7. If the new version needs less than the old one, the policy shrinks
-//!    to exactly what it needs, after waiting out the old versions'
-//!    timeout so that no invocation already running loses a permission.
-//!    Killed during the wait, the next deploy waits again.
-//! 8. Versions callers cannot reach any more are deleted. Kept are the one
-//!    the alias points at, the one it pointed at when this deploy started,
-//!    and the newest one below the current one, so a version is deleted
-//!    one full deploy after it stopped taking new invocations at the
-//!    earliest. At most three are kept.
+//! 4. The function's log group is created if it does not exist, so that no
+//!    version callers can reach lacks one; see `ensure_log_group`.
+//! 5. `$LATEST` is published. The revision ID makes it publish exactly what
+//!    was checked, or fail and start over. Lambda documents only that it
+//!    publishes nothing new when nothing changed, not which version it then
+//!    returns, so nothing here depends on getting the previous number back:
+//!    a new number for the version callers already reach is not moved to
+//!    (6), and is deleted as any version callers do not reach.
+//!
+//!    **Removal**: every version other than the alias's, the draining one
+//!    and the one just published. None of them can be running an
+//!    invocation: the alias never pointed at them, or they drained before
+//!    the alias moved on from the version after them. This bounds the
+//!    versions to three even when every deploy stops between publishing
+//!    and step 9.
+//! 6. If an earlier deploy left a version draining and the alias is about
+//!    to move again, the rest of that wait passes first.
+//!
+//!    **Removal**: that version, once its time is up.
+//! 7. The alias moves to the new version, guarded by the alias's revision
+//!    ID, and its description says that the version it left drains until
+//!    now plus the wait. New invocations run the new version from here on.
+//!    For a function deployed before aliases, the alias is created, and
+//!    `$LATEST`, which its callers reached, is what drains, for the longer
+//!    of its old and new timeouts.
+//! 8. The URL is made, on the alias, if it is not there yet.
+//!
+//!    **Removal**: the URL of the alias if the function no longer has one,
+//!    and a URL from before aliases, on `$LATEST`, each with its two
+//!    permissions. A URL is a way in, not something a version needs: from
+//!    here new requests to it fail, which the plan said, and requests
+//!    already inside Lambda run on.
+//! 9. If anything remains to be removed, the deploy waits until the
+//!    draining version's time is up.
+//!
+//!    **Removal**, after the move and after the wait, because the draining
+//!    version may need each: the policy statements the new version does not
+//!    need; the secrets parameter, if the new version has no secret; the
+//!    managed `AWSLambdaBasicExecutionRole`, from roles deployed before the
+//!    function had its own logging statement; every version but the
+//!    alias's. Then the description is cleared.
+//!
+//!    With nothing to remove, the deploy does not wait: the draining
+//!    version is deleted only if its time is already up, and otherwise by
+//!    a later deploy, at step 5 or 6.
 //!
 //! A rollback of the program is a deploy like any other: it publishes the
 //! old code and configuration as a new version and moves the alias to it.
 //!
 //! [`lambda::Invoke`]: crate::lambda::Invoke
+//! [`let_old_invocations_finish`]: crate::lambda::Function::let_old_invocations_finish
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_lambda::types::FunctionConfiguration;
 use spelter::{Error, Result};
@@ -58,19 +102,89 @@ use super::{busy, code, describe, is_missing, ready};
 /// The alias every caller uses.
 pub(crate) const ALIAS: &str = "live";
 
-/// What publishing did: the version callers now reach, and the one they
-/// reached before, if the alias existed.
-pub(super) struct Release {
-    pub version: String,
-    pub previous: Option<String>,
+/// The alias's description when no version is draining.
+const DESCRIPTION: &str = "What callers of a function deployed with spelter reach.";
+
+/// The longest a deploy waits, by default, before it removes what the
+/// version callers left may still need.
+pub(crate) const DRAIN_CAP: u64 = 60;
+
+/// Lambda's longest timeout: 1,800 seconds, per
+/// <https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html>.
+pub(crate) const LONGEST_TIMEOUT: u64 = 1800;
+
+/// How long a version whose timeout is `timeout` seconds may still be
+/// running an invocation after callers left it, as far as a deploy waits.
+pub(crate) fn drain(timeout: u64, full: bool) -> u64 {
+    let timeout = timeout.min(LONGEST_TIMEOUT);
+    if full {
+        timeout
+    } else {
+        timeout.min(DRAIN_CAP)
+    }
 }
 
-/// The version the alias points at and the alias's revision, or `None`
-/// before the first deploy that published one.
-pub(super) async fn alias(
-    lambda: &aws_sdk_lambda::Client,
-    name: &str,
-) -> Result<Option<(String, String)>> {
+/// A version callers have left that may still be running invocations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Draining {
+    /// A version number, or `$LATEST` for a function deployed before
+    /// aliases.
+    pub version: String,
+    /// Seconds since 1970, by the deployer's clock.
+    pub until: u64,
+}
+
+impl Draining {
+    /// Seconds left to wait, never more than one whole wait from now: a
+    /// clock ahead of this one, or a description edited by hand, cannot
+    /// hold a deploy longer than that.
+    pub fn remaining(&self, full: bool) -> u64 {
+        self.until
+            .saturating_sub(now())
+            .min(drain(LONGEST_TIMEOUT, full))
+    }
+}
+
+/// The alias as a deploy reads it.
+pub(super) struct Alias {
+    /// The version callers reach.
+    pub version: String,
+    pub revision: String,
+    pub draining: Option<Draining>,
+}
+
+pub(super) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+fn description(draining: Option<&Draining>) -> String {
+    match draining {
+        None => DESCRIPTION.to_owned(),
+        Some(Draining { version, until }) => {
+            format!("{DESCRIPTION} Version {version} may run until {until} (seconds since 1970).")
+        }
+    }
+}
+
+/// What [`description`] wrote, or `None` for anything else, including the
+/// description an alias had before it said this.
+fn draining(description: &str) -> Option<Draining> {
+    let rest = description
+        .strip_prefix(DESCRIPTION)?
+        .strip_prefix(" Version ")?;
+    let (version, rest) = rest.split_once(" may run until ")?;
+    let until = rest.strip_suffix(" (seconds since 1970).")?.parse().ok()?;
+    (version == "$LATEST" || version.parse::<u64>().is_ok()).then(|| Draining {
+        version: version.to_owned(),
+        until,
+    })
+}
+
+/// The alias, or `None` before the first deploy that published a version.
+pub(super) async fn alias(lambda: &aws_sdk_lambda::Client, name: &str) -> Result<Option<Alias>> {
     match lambda
         .get_alias()
         .function_name(name)
@@ -78,27 +192,27 @@ pub(super) async fn alias(
         .send()
         .await
     {
-        Ok(alias) => Ok(Some((
-            alias
+        Ok(alias) => Ok(Some(Alias {
+            version: alias
                 .function_version()
                 .ok_or_else(|| Error::invalid("Lambda omitted the version of an alias"))?
                 .to_owned(),
-            alias.revision_id().unwrap_or_default().to_owned(),
-        ))),
+            revision: alias.revision_id().unwrap_or_default().to_owned(),
+            draining: alias.description().and_then(draining),
+        })),
         Err(error) if is_missing(&error) => Ok(None),
         Err(error) => Err(describe(&error).context(format!("looking up the alias of {name}"))),
     }
 }
 
 /// Publish `$LATEST`, which this deploy has checked is what it wants, and
-/// point the alias at it.
-pub(super) async fn release(
+/// wait until Lambda can run it.
+pub(super) async fn publish(
     lambda: &aws_sdk_lambda::Client,
     name: &str,
     latest: &FunctionConfiguration,
     code_sha256: &str,
-) -> Result<Release> {
-    let before = alias(lambda, name).await?;
+) -> Result<FunctionConfiguration> {
     let published = lambda
         .publish_version()
         .function_name(name)
@@ -116,8 +230,7 @@ pub(super) async fn release(
         })?;
     let version = published
         .version()
-        .ok_or_else(|| Error::invalid("Lambda omitted the published version"))?
-        .to_owned();
+        .ok_or_else(|| Error::invalid("Lambda omitted the published version"))?;
     if published.code_sha256() != Some(code_sha256) {
         return Err(Error::conflict(format!(
             "version {version} of function {name} does not hold the code this deploy uploaded"
@@ -130,52 +243,88 @@ pub(super) async fn release(
         .set_last_update_status(published.last_update_status().cloned())
         .set_last_update_status_reason(published.last_update_status_reason().map(str::to_owned))
         .build();
-    // Publishing again returns this same version, so waiting for it is
-    // safe to repeat.
+    // Publishing again publishes nothing new, so waiting is safe to repeat.
     ready(&configuration)?;
-    match &before {
-        Some((current, _)) if *current == version => {}
-        Some((_, revision)) => {
+    Ok(FunctionConfiguration::builder()
+        .version(version)
+        .set_code_sha256(published.code_sha256().map(str::to_owned))
+        .set_role(published.role().map(str::to_owned))
+        .set_architectures(Some(published.architectures().to_vec()))
+        .set_memory_size(published.memory_size())
+        .set_timeout(published.timeout())
+        .set_environment(published.environment().cloned())
+        .build())
+}
+
+/// Point the alias at `version`, creating it if `before` is `None`, and
+/// say in its description which version drains until when.
+pub(super) async fn point(
+    lambda: &aws_sdk_lambda::Client,
+    name: &str,
+    before: Option<&Alias>,
+    version: &str,
+    draining: Option<&Draining>,
+) -> Result<()> {
+    let doing = || format!("pointing function {name} at version {version}");
+    match before {
+        Some(alias) => {
             lambda
                 .update_alias()
                 .function_name(name)
                 .name(ALIAS)
-                .function_version(&version)
-                .revision_id(revision)
+                .function_version(version)
+                .description(description(draining))
+                .revision_id(&alias.revision)
                 .send()
                 .await
-                .map_err(|error| {
-                    if code(&error) == Some("PreconditionFailedException") {
-                        Error::not_ready(format!("the alias of {name} moved while it was updated"))
-                    } else {
-                        busy(
-                            &error,
-                            format!("pointing function {name} at version {version}"),
-                        )
-                    }
-                })?;
+                .map_err(|error| moved(&error, name).unwrap_or_else(|| busy(&error, doing())))?;
         }
         None => {
             lambda
                 .create_alias()
                 .function_name(name)
                 .name(ALIAS)
-                .function_version(&version)
-                .description("What callers of a function deployed with spelter reach")
+                .function_version(version)
+                .description(description(draining))
                 .send()
                 .await
-                .map_err(|error| {
-                    busy(
-                        &error,
-                        format!("pointing function {name} at version {version}"),
-                    )
-                })?;
+                .map_err(|error| busy(&error, doing()))?;
         }
     }
-    Ok(Release {
-        version,
-        previous: before.map(|(version, _)| version),
-    })
+    Ok(())
+}
+
+/// Say that no version drains any more.
+pub(super) async fn drained(
+    lambda: &aws_sdk_lambda::Client,
+    name: &str,
+    alias: &Alias,
+) -> Result<()> {
+    lambda
+        .update_alias()
+        .function_name(name)
+        .name(ALIAS)
+        .description(description(None))
+        .revision_id(&alias.revision)
+        .send()
+        .await
+        .map_err(|error| {
+            moved(&error, name)
+                .unwrap_or_else(|| busy(&error, format!("updating the alias of {name}")))
+        })?;
+    Ok(())
+}
+
+/// The alias changed since it was read: start over from what is there now.
+fn moved<E>(
+    error: &aws_sdk_lambda::error::SdkError<E, aws_sdk_lambda::config::http::HttpResponse>,
+    name: &str,
+) -> Option<Error>
+where
+    E: aws_sdk_lambda::error::ProvideErrorMetadata,
+{
+    (code(error) == Some("PreconditionFailedException"))
+        .then(|| Error::not_ready(format!("the alias of {name} changed while it was updated")))
 }
 
 /// Every published version, oldest first.
@@ -207,35 +356,16 @@ fn number(version: &FunctionConfiguration) -> Option<u64> {
     version.version()?.parse().ok()
 }
 
-/// The versions a deploy keeps: the one callers reach, the one they
-/// reached when it started, and the newest one below the current one.
-pub(super) fn kept(release: &Release, versions: &[FunctionConfiguration]) -> Vec<String> {
-    let current: u64 = release.version.parse().unwrap_or(u64::MAX);
-    let mut kept = vec![release.version.clone()];
-    kept.extend(release.previous.clone());
-    kept.extend(
-        versions
-            .iter()
-            .filter_map(number)
-            .filter(|v| *v < current)
-            .max()
-            .map(|v| v.to_string()),
-    );
-    kept.sort();
-    kept.dedup();
-    kept
-}
-
-/// Delete the versions that are not kept. One that something else still
-/// names, such as an alias someone added by hand, stays.
+/// Delete every version but those in `keep`. One that something else
+/// still names, such as an alias someone added by hand, stays.
 pub(super) async fn prune(
     lambda: &aws_sdk_lambda::Client,
     name: &str,
     versions: &[FunctionConfiguration],
-    kept: &[String],
+    keep: &[&str],
 ) -> Result<()> {
     for version in versions.iter().filter_map(|v| v.version()) {
-        if kept.iter().any(|k| k == version) {
+        if keep.contains(&version) {
             continue;
         }
         match lambda
@@ -257,47 +387,63 @@ pub(super) async fn prune(
     Ok(())
 }
 
+/// Wait out what remains of `draining`. Handlers that run on this machine
+/// have no invocations in Lambda to wait for.
+pub(super) async fn wait(draining: &Draining, full: bool, local: bool) {
+    if !local {
+        tokio::time::sleep(Duration::from_secs(draining.remaining(full))).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FunctionConfiguration, Release, kept};
+    use super::{DESCRIPTION, Draining, description, drain, draining, now};
 
-    fn versions(numbers: &[u64]) -> Vec<FunctionConfiguration> {
-        numbers
-            .iter()
-            .map(|n| {
-                FunctionConfiguration::builder()
-                    .version(n.to_string())
-                    .build()
-            })
-            .collect()
-    }
-
-    fn release(version: &str, previous: Option<&str>) -> Release {
-        Release {
-            version: version.into(),
-            previous: previous.map(Into::into),
-        }
+    #[test]
+    fn a_deploy_waits_at_most_a_minute_unless_asked_to_wait_out_the_whole_timeout() {
+        assert_eq!(drain(10, false), 10);
+        assert_eq!(drain(900, false), 60);
+        assert_eq!(drain(900, true), 900);
+        // Lambda's longest timeout is 1,800 seconds; nothing waits longer.
+        assert_eq!(drain(1800, true), 1800);
+        assert_eq!(drain(u64::MAX, true), 1800);
     }
 
     #[test]
-    fn a_deploy_keeps_what_callers_reach_and_reached_and_the_version_before() {
-        // A normal deploy: 5 replaces 4.
-        assert_eq!(
-            kept(&release("5", Some("4")), &versions(&[1, 2, 3, 4, 5])),
-            ["4", "5"]
-        );
-        // Resumed after the alias moved: 4 is still the one before.
-        assert_eq!(
-            kept(&release("5", Some("5")), &versions(&[3, 4, 5])),
-            ["4", "5"]
-        );
-        // 5 was published but never served before 6 replaced it: 4,
-        // which served until now, stays too.
-        assert_eq!(
-            kept(&release("6", Some("4")), &versions(&[3, 4, 5, 6])),
-            ["4", "5", "6"]
-        );
-        // The first version.
-        assert_eq!(kept(&release("1", None), &versions(&[1])), ["1"]);
+    fn the_alias_says_which_version_drains_until_when_and_nothing_else_reads_as_that() {
+        for version in ["7", "$LATEST"] {
+            let marked = Draining {
+                version: version.into(),
+                until: 1_766_052_000,
+            };
+            let text = description(Some(&marked));
+            assert!(text.len() <= 256, "{text}");
+            assert_eq!(draining(&text), Some(marked));
+        }
+        assert_eq!(draining(&description(None)), None);
+        assert_eq!(draining(DESCRIPTION), None);
+        assert_eq!(draining(""), None);
+        let edited = format!("{DESCRIPTION} Version x may run until 9 (seconds since 1970).");
+        assert_eq!(draining(&edited), None);
+    }
+
+    #[test]
+    fn what_remains_of_a_wait_is_never_more_than_one_whole_wait() {
+        let far = Draining {
+            version: "3".into(),
+            until: now() + 100_000,
+        };
+        assert_eq!(far.remaining(false), 60);
+        assert_eq!(far.remaining(true), 1800);
+        let past = Draining {
+            version: "3".into(),
+            until: now().saturating_sub(5),
+        };
+        assert_eq!(past.remaining(true), 0);
+        let soon = Draining {
+            version: "3".into(),
+            until: now() + 30,
+        };
+        assert!((28..=30).contains(&soon.remaining(false)));
     }
 }

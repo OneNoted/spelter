@@ -148,6 +148,10 @@ pub struct FunctionProps {
     pub env: BTreeMap<String, String>,
     /// The function's built code.
     pub code: CodeArtifact,
+    /// Whether a deploy that removes something the old version needs
+    /// waits out the old version's whole timeout, not at most a minute.
+    #[serde(default)]
+    pub finish_old_invocations: bool,
 }
 
 /// An async function from what a function is given and one event to an
@@ -353,9 +357,26 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
         self
     }
 
-    /// The longest one invocation may run, in seconds. Defaults to 10.
+    /// The longest one invocation may run, in seconds, from 1 through
+    /// 1,800. Defaults to 10.
     pub fn timeout(mut self, seconds: impl Into<Input<u32>>) -> Self {
         self.declaration.set("timeout", seconds);
+        self
+    }
+
+    /// Have a deploy wait out the old version's whole timeout before it
+    /// removes anything that version needs.
+    ///
+    /// When a deploy moves callers to a new version, invocations already
+    /// running finish on the old one. A permission, a secret or the version
+    /// itself that the new version no longer needs is removed only after
+    /// they have had time to: by default the old version's timeout, but at
+    /// most a minute. An invocation that runs longer than that on the old
+    /// version may lose a permission the new program dropped. With this,
+    /// the deploy waits as long as the old version's timeout, up to 30
+    /// minutes.
+    pub fn let_old_invocations_finish(mut self) -> Self {
+        self.declaration.set::<bool>("finish_old_invocations", true);
         self
     }
 

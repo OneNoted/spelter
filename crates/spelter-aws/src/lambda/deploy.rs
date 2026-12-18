@@ -12,6 +12,7 @@ pub(crate) use release::ALIAS;
 
 use crate::ownership::INSTANCE;
 use components::Components;
+use release::{Draining, LONGEST_TIMEOUT};
 use std::collections::{BTreeMap, HashMap};
 
 use aws_sdk_lambda::primitives::Blob;
@@ -34,7 +35,23 @@ use super::trigger::Trigger;
 use crate::aws::{Aws, code, describe, is_missing};
 use crate::iam::{Statement, policy_document};
 
-fn validate_env(props: &FunctionProps) -> Result<()> {
+/// Lambda's limits on a function's configuration, from
+/// <https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html>.
+fn validate(props: &FunctionProps) -> Result<()> {
+    if let Some(timeout) = props.timeout
+        && !(1..=LONGEST_TIMEOUT).contains(&u64::from(timeout))
+    {
+        return Err(Error::invalid(format!(
+            "a Lambda function's timeout is from 1 through {LONGEST_TIMEOUT} seconds, not {timeout}"
+        )));
+    }
+    if let Some(memory) = props.memory
+        && !(128..=10_240).contains(&memory)
+    {
+        return Err(Error::invalid(format!(
+            "a Lambda function's memory is from 128 through 10240 MB, not {memory}"
+        )));
+    }
     for name in [
         WIRING_ENV,
         SECRETS_ENV,
@@ -107,13 +124,13 @@ async fn ensure_log_group(logs: &aws_sdk_cloudwatchlogs::Client, function: &str)
     }
 }
 
-/// Detach the managed logging policy from a role given it by an earlier
-/// version of this provider, if it is attached.
-async fn detach_basic_execution_role(
+/// Whether a role has the managed logging policy an earlier version of
+/// this provider gave it.
+async fn has_basic_execution_role(
     iam: &aws_sdk_iam::Client,
     role: &str,
     partition: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let policy = basic_execution_role(partition);
     let attached = iam
         .list_attached_role_policies()
@@ -123,13 +140,23 @@ async fn detach_basic_execution_role(
         .map_err(|error| {
             describe(&error).context(format!("reading the policies of role {role}"))
         })?;
-    if !attached
+    Ok(attached
         .attached_policies()
         .iter()
-        .any(|p| p.policy_arn() == Some(policy.as_str()))
-    {
+        .any(|p| p.policy_arn() == Some(policy.as_str())))
+}
+
+/// Detach the managed logging policy from a role given it by an earlier
+/// version of this provider, if it is attached.
+async fn detach_basic_execution_role(
+    iam: &aws_sdk_iam::Client,
+    role: &str,
+    partition: &str,
+) -> Result<()> {
+    if !has_basic_execution_role(iam, role, partition).await? {
         return Ok(());
     }
+    let policy = basic_execution_role(partition);
     match iam
         .detach_role_policy()
         .role_name(role)
@@ -263,6 +290,40 @@ async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Result<Granted> {
     })
 }
 
+/// IAM's limit on all of a role's inline policies together, white space
+/// not counted, from
+/// <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html>.
+const ROLE_POLICY_LIMIT: usize = 10_240;
+const IAM_QUOTAS: &str =
+    "https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html";
+
+/// The size of the policy allowing `statements`, as IAM counts it.
+fn policy_size(statements: &[Statement]) -> usize {
+    policy_document(statements).map_or(0, |document| {
+        document.chars().filter(|c| !c.is_whitespace()).count()
+    })
+}
+
+/// Refuse, before anything changes, a deploy whose role would at some
+/// moment need a larger policy than IAM allows: while the alias moves, the
+/// role allows what the version callers reach now needs and what the new
+/// one needs, which can be over the limit when each alone is not.
+fn fits(function: &str, needed: &[Statement], widened: &[Statement]) -> Result<()> {
+    let alone = policy_size(needed);
+    if alone > ROLE_POLICY_LIMIT {
+        return Err(Error::invalid(format!(
+            "function {function} needs a policy of {alone} characters, and IAM allows a role {ROLE_POLICY_LIMIT}. Give it fewer bindings, or split it into functions that each need less (see {IAM_QUOTAS})"
+        )));
+    }
+    let both = policy_size(widened);
+    if both > ROLE_POLICY_LIMIT {
+        return Err(Error::invalid(format!(
+            "while function {function} moves to its new version, its role must allow what the version callers reach now needs and what the new one needs: a policy of {both} characters, and IAM allows a role {ROLE_POLICY_LIMIT}. Nothing was changed. Deploy in two steps: first the program without the bindings it no longer needs, then with the new ones (see {IAM_QUOTAS})"
+        )));
+    }
+    Ok(())
+}
+
 /// Make the role's inline policy allow `statements`, writing only if it
 /// does not already.
 async fn sync_policy(
@@ -304,21 +365,20 @@ async fn sync_policy(
     Ok(())
 }
 
-/// Store the function's secret wiring, by field, in its parameter, or
-/// remove the parameter if there is none. Returns the parameter's name and version if it exists
-/// afterwards. The version changes only when a secret does.
+/// Store the function's secret wiring, by field, in its parameter, and
+/// return the parameter's version, which changes only when a secret does.
+/// A function without secrets gets `None`, and a parameter it no longer
+/// needs stays: the version callers reach may read it at a cold start.
+/// It goes with the last step of the deploy; see `release`.
 async fn sync_secrets(
     ssm: &aws_sdk_ssm::Client,
     function: &str,
     secrets: &BTreeMap<String, serde_json::Value>,
     instance: &str,
     owned: bool,
-) -> Result<Option<(String, i64)>> {
+) -> Result<Option<i64>> {
     let parameter = secrets_parameter(function);
     if secrets.is_empty() {
-        if owned {
-            delete_secrets(ssm, function).await?;
-        }
         return Ok(None);
     }
     let desired = serde_json::to_string(secrets)?;
@@ -343,7 +403,7 @@ async fn sync_secrets(
     if let Some(live) = &live
         && live.value() == Some(desired.as_str())
     {
-        return Ok(Some((parameter, live.version())));
+        return Ok(Some(live.version()));
     }
     let mut store = ssm
         .put_parameter()
@@ -364,7 +424,7 @@ async fn sync_secrets(
         .send()
         .await
         .map_err(|error| describe(&error).context(format!("storing the secrets of {function}")))?;
-    Ok(Some((parameter, stored.version())))
+    Ok(Some(stored.version()))
 }
 
 async fn delete_secrets(ssm: &aws_sdk_ssm::Client, function: &str) -> Result<()> {
@@ -613,6 +673,16 @@ impl Aws {
             ),
         ))
     }
+
+    /// What drains once callers have left `version`, whose timeout is
+    /// `timeout` seconds. Handlers that run on this machine leave nothing
+    /// running in Lambda.
+    fn draining(&self, version: &str, timeout: u64, full: bool) -> Option<Draining> {
+        (!self.local).then(|| Draining {
+            version: version.to_owned(),
+            until: release::now() + release::drain(timeout, full),
+        })
+    }
 }
 
 fn environment_hash(vars: &HashMap<String, String>) -> Result<String> {
@@ -625,7 +695,8 @@ fn environment_hash(vars: &HashMap<String, String>) -> Result<String> {
 }
 
 /// The configuration of one version of a function, as far as its
-/// attributes go.
+/// attributes go. Two versions alike in it run the same code the same way.
+#[derive(PartialEq)]
 struct Serving {
     code_sha256: Option<String>,
     role: Option<String>,
@@ -665,7 +736,7 @@ async fn live_attrs(
         .ok_or_else(|| Error::invalid("Lambda omitted the function name"))?;
     let unqualified = latest.function_arn().unwrap_or_default();
     let (live, arn, qualifier) = match release::alias(lambda, name).await? {
-        Some((version, _)) => {
+        Some(release::Alias { version, .. }) => {
             let live = lambda
                 .get_function_configuration()
                 .function_name(name)
@@ -823,7 +894,7 @@ where
     ) -> Result<Forecast<Function<B, E, R>>> {
         let name = function_name(&request.identity);
         if let Some(props) = request.props {
-            validate_env(props)?;
+            validate(props)?;
             props.code.read().await?;
         }
         let (arn, role_arn) = self.function_arns(&name).await?;
@@ -872,7 +943,8 @@ where
         let logs = aws_sdk_cloudwatchlogs::Client::new(config);
         let name = function_name(&request.identity);
         let props = request.props;
-        validate_env(props)?;
+        validate(props)?;
+        let full = props.finish_old_invocations;
 
         // The whole of bindings, for this provider: allow what was asked,
         // and hand the code what was wired. Wiring that is secret goes
@@ -899,48 +971,59 @@ where
         let artifact = &props.code;
         let zip = artifact.read().await?;
 
-        // The function is told the parameter's name and allowed to read
-        // that parameter and no other. The version is in the environment
-        // so that a changed secret starts fresh instances, which read it
-        // again.
+        // Every step is in `release`, with what a caller sees after it.
         let parts = Components::read(self, request.identity).await?;
         if request.prior.is_some() && parts.function.is_none() {
             return Err(Error::conflict("the function disappeared during update"));
         }
-        let parameter = sync_secrets(
-            &ssm,
-            &name,
-            &secrets,
-            request.identity.instance,
-            parts.parameter,
-        )
-        .await?;
+        // What the new version needs: its bindings, its own log group, and
+        // the parameter that holds its secrets, if it has any, and no other.
+        let parameter = secrets_parameter(&name);
         statements.push(logging_policy(
             &identity.partition,
             &identity.region,
             &identity.account_id,
             &name,
         ));
-        if let Some((parameter, version)) = &parameter {
-            env.insert(SECRETS_ENV.to_string(), parameter.clone());
-            env.insert(SECRETS_VERSION_ENV.to_string(), version.to_string());
+        if !secrets.is_empty() {
             statements.push(parameter_policy(
                 &identity.partition,
                 &identity.region,
                 &identity.account_id,
-                parameter,
+                &parameter,
             ));
         }
 
-        // The role comes first: the function cannot be created without
-        // one. Its policy grows to what the version callers reach now and
-        // the new one both need; see `release` for the whole sequence.
-        let role_arn = ensure_role(&iam, &name, request.identity.instance, parts.role).await?;
-        let granted = granted(&iam, &name).await?;
+        // 0. What the role allows now, which the version callers reach
+        // needs, and the new needs beside it, must fit.
+        let granted = match parts.role {
+            Some(_) => granted(&iam, &name).await?,
+            None => Granted::default(),
+        };
         let widened = Granted {
             statements: [granted.statements.as_slice(), &statements].concat(),
             foreign: false,
         };
+        fits(&name, &statements, &widened.statements)?;
+
+        // 1. The version is in the environment so that a changed secret
+        // starts fresh instances, which read it again.
+        if let Some(version) = sync_secrets(
+            &ssm,
+            &name,
+            &secrets,
+            request.identity.instance,
+            parts.parameter,
+        )
+        .await?
+        {
+            env.insert(SECRETS_ENV.to_string(), parameter.clone());
+            env.insert(SECRETS_VERSION_ENV.to_string(), version.to_string());
+        }
+
+        // 2. The role comes first: the function cannot be created without
+        // one.
+        let role_arn = ensure_role(&iam, &name, request.identity.instance, parts.role).await?;
         sync_policy(&iam, &name, &widened.statements, &granted).await?;
 
         let memory = props.memory.unwrap_or(256) as i32;
@@ -1014,34 +1097,99 @@ where
             )));
         }
 
-        // No version callers can reach is without a log group.
+        // 4.
         ensure_log_group(&logs, &name).await?;
 
-        // Callers reach the new code and configuration together.
-        let released = release::release(&lambda, &name, &latest, &code_sha256).await?;
-        let url = sync_url(&lambda, &name, props.url).await?;
+        // 5. Callers reach the new code and configuration together.
+        let before = release::alias(&lambda, &name).await?;
+        let published = release::publish(&lambda, &name, &latest, &code_sha256).await?;
+        let new = published.version().unwrap_or_default().to_owned();
         let versions = release::versions(&lambda, &name).await?;
-        let kept = release::kept(&released, &versions);
-        if policy_document(&widened.statements) != policy_document(&statements) {
-            // Invocations that reached an older version before the alias
-            // moved run until that version's timeout at most. Handlers
-            // that run on this machine have no such invocations.
-            if !self.local {
-                let draining = versions
-                    .iter()
-                    .filter(|v| v.version().is_some_and(|v| v != released.version))
-                    .filter(|v| kept.iter().any(|k| Some(k.as_str()) == v.version()))
-                    .filter_map(|v| v.timeout())
-                    .max()
-                    .unwrap_or(0);
-                tokio::time::sleep(std::time::Duration::from_secs(draining as u64)).await;
-            }
-            sync_policy(&iam, &name, &statements, &widened).await?;
+        let version = |number: &str| versions.iter().find(|v| v.version() == Some(number));
+        let mut keep = vec![new.as_str()];
+        if let Some(alias) = &before {
+            keep.push(&alias.version);
+            keep.extend(alias.draining.as_ref().map(|d| d.version.as_str()));
         }
-        release::prune(&lambda, &name, &versions, &kept).await?;
-        // The function's own logging statement has been in place since the
-        // start of this deploy, so it logs throughout.
-        detach_basic_execution_role(&iam, &name, &identity.partition).await?;
+        release::prune(&lambda, &name, &versions, &keep).await?;
+
+        // 6 and 7.
+        let serving = match &before {
+            Some(alias) if alias.version == new => new,
+            // A publish that gave another number for what callers already
+            // reach: they stay, and the new number goes as unreached.
+            Some(alias)
+                if version(&alias.version)
+                    .is_some_and(|live| serving!(live) == serving!(&published)) =>
+            {
+                alias.version.clone()
+            }
+            Some(alias) => {
+                if let Some(draining) = &alias.draining {
+                    release::wait(draining, full, self.local).await;
+                    let drained: Vec<_> = version(&draining.version).into_iter().cloned().collect();
+                    release::prune(&lambda, &name, &drained, &[]).await?;
+                }
+                let timeout = version(&alias.version)
+                    .and_then(|v| v.timeout())
+                    .map_or(LONGEST_TIMEOUT, |t| t as u64);
+                let draining = self.draining(&alias.version, timeout, full);
+                release::point(&lambda, &name, Some(alias), &new, draining.as_ref()).await?;
+                new
+            }
+            None => {
+                // Before aliases, callers reached `$LATEST`, which had the
+                // timeout last recorded, and now has the new one.
+                let draining = request.prior.and_then(|prior| {
+                    let old = Some(prior.attrs.timeout)
+                        .filter(|t| *t > 0)
+                        .map_or(LONGEST_TIMEOUT, u64::from);
+                    let new = latest.timeout().map_or(0, |t| t as u64);
+                    self.draining("$LATEST", old.max(new), full)
+                });
+                release::point(&lambda, &name, None, &new, draining.as_ref()).await?;
+                new
+            }
+        };
+
+        // 8.
+        let url = sync_url(&lambda, &name, props.url).await?;
+
+        // 9. Each removal only once the version callers left has drained.
+        let alias = release::alias(&lambda, &name)
+            .await?
+            .filter(|alias| alias.version == serving)
+            .ok_or_else(|| {
+                Error::not_ready(format!("the alias of {name} changed during the deploy"))
+            })?;
+        let shrink = policy_document(&widened.statements) != policy_document(&statements);
+        let unneeded = secrets.is_empty() && parts.parameter;
+        let managed = has_basic_execution_role(&iam, &name, &identity.partition).await?;
+        let drained = alias
+            .draining
+            .as_ref()
+            .is_none_or(|draining| self.local || draining.remaining(full) == 0);
+        if shrink || unneeded || managed || drained {
+            if let Some(draining) = &alias.draining {
+                release::wait(draining, full, self.local).await;
+            }
+            if shrink {
+                sync_policy(&iam, &name, &statements, &widened).await?;
+            }
+            if unneeded {
+                delete_secrets(&ssm, &name).await?;
+            }
+            if managed {
+                // The function's own logging statement has been in place
+                // since step 2.
+                detach_basic_execution_role(&iam, &name, &identity.partition).await?;
+            }
+            let versions = release::versions(&lambda, &name).await?;
+            release::prune(&lambda, &name, &versions, &[&alias.version]).await?;
+            if alias.draining.is_some() {
+                release::drained(&lambda, &name, &alias).await?;
+            }
+        }
 
         let arn = format!(
             "{}:{ALIAS}",
@@ -1059,7 +1207,7 @@ where
             timeout: timeout as u32,
             architecture: props.architecture,
             environment_sha256: environment_hash(&env)?,
-            secrets_parameter: parameter.map(|(name, _)| name),
+            secrets_parameter: env.contains_key(SECRETS_ENV).then_some(parameter),
             name,
         })
     }
