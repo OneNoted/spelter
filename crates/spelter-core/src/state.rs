@@ -74,6 +74,7 @@ impl Attempt {
             provider: self.provider,
             destination: self.destination,
             secret_inputs: self.secret_inputs,
+            permission_text: BTreeMap::new(),
             inputs: self.inputs,
             attrs: self.attrs,
             upstream: self.upstream,
@@ -109,6 +110,8 @@ pub struct Generation {
     /// Public names and destinations of the last confirmed secret inputs.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     secret_inputs: BTreeSet<crate::SecretUse>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    permission_text: BTreeMap<String, String>,
     /// The inputs of the last confirmed deploy, or of the create in
     /// progress. Secrets are fingerprints.
     inputs: Inputs<Seal>,
@@ -144,6 +147,9 @@ impl Generation {
     }
     pub fn secret_inputs(&self) -> &BTreeSet<crate::SecretUse> {
         &self.secret_inputs
+    }
+    pub fn permission_text(&self) -> &BTreeMap<String, String> {
+        &self.permission_text
     }
     pub fn inputs(&self) -> &Inputs<Seal> {
         &self.inputs
@@ -459,6 +465,7 @@ impl Row {
         Recorded {
             links: self.links.clone(),
             secret_inputs: self.current.secret_inputs.clone(),
+            permission_text: self.current.permission_text.clone(),
             destination: self.current.destination.clone(),
             default_provider: self.default_provider,
         }
@@ -507,6 +514,7 @@ impl Row {
 pub struct Recorded {
     pub links: Vec<InputLink>,
     pub secret_inputs: BTreeSet<crate::SecretUse>,
+    pub permission_text: BTreeMap<String, String>,
     pub destination: Option<String>,
     pub default_provider: bool,
 }
@@ -876,6 +884,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
                     version: row.current.version,
                     access,
                     secret_inputs: recorded.secret_inputs,
+                    permission_text: recorded.permission_text,
                     inputs,
                     attrs: Some(attrs),
                     encrypted_attrs,
@@ -901,6 +910,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             current: Generation {
                 destination: recorded.destination,
                 secret_inputs: recorded.secret_inputs,
+                permission_text: recorded.permission_text,
                 inputs,
                 upstream,
                 ..row.current.clone()

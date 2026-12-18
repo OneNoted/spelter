@@ -66,6 +66,7 @@ fn project(r: &Row) -> Value {
         "id": r.id, "kind": r.kind, "origin": r.origin, "status": status,
         "removal": r.on_removal, "protect": r.protect, "retired": old,
         "current": {"data":data, "encrypted": c.encrypted_attrs.as_ref().map(opaque),
+                    "joined": (!c.permission_text.is_empty()).then(||opaque(&c.permission_text)),
                     "access": c.access.as_ref().map(opaque)}
     })
 }
@@ -80,6 +81,7 @@ fn change(t: &Transition) -> Value {
         json!({
             "defaultProvider":r.default_provider, "links": links(&r.links),
             "destination": r.destination, "secrets": opaque(&r.secret_inputs),
+            "joined": (!r.permission_text.is_empty()).then(||opaque(&r.permission_text)),
             "props": opaque(&i.props), "given": given(i), "upstream":us, "removal":removal, "protect":protect
         })
     };

@@ -620,6 +620,17 @@ impl Provider for Far {
 pub struct Functions(Mutex<BTreeMap<String, Value>>);
 
 impl Provider for Functions {
+    fn physical_key(&self, identity: Identity<'_>, _: &spelter_core::Sealed) -> Result<String> {
+        Ok(identity.physical_name())
+    }
+
+    fn describe(&self, _: &spelter_core::Inspection<'_>) -> spelter_core::Description {
+        spelter_core::Description {
+            access: Some(json!({})),
+            ..Default::default()
+        }
+    }
+
     fn stable_identity(&self, identity: Identity<'_>) -> Option<Value> {
         Some(json!({"name":identity.physical_name()}))
     }

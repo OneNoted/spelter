@@ -182,9 +182,8 @@ fn a_reviewer_sees_which_secret_and_what_text_it_is_joined_to() {
     );
     let after = change.access.as_ref().unwrap().after.as_ref().unwrap();
     assert_eq!(after.bindings["token"][0]["write"], "<secret WRITE_TOKEN>");
-    assert_eq!(after.bindings["token"][0]["read"], "<secret READ_TOKEN>");
     assert_eq!(
-        after.joined["/given/token/allow/0/read"],
+        after.bindings["token"][0]["read"],
         "Bearer <secret READ_TOKEN> for <Notes.name>"
     );
     for view in [plan.to_string(), serde_json::to_string(&plan).unwrap()] {
@@ -204,8 +203,83 @@ fn a_reviewer_sees_which_secret_and_what_text_it_is_joined_to() {
     let grant = &plan.change("Api").unwrap().grants[0];
     let previous = grant.previous_allow.as_ref().unwrap();
     assert_eq!(previous[0]["write"], "<secret WRITE_TOKEN>");
-    assert_eq!(previous[0]["read"], "<secret READ_TOKEN>");
+    assert_eq!(
+        previous[0]["read"],
+        "Bearer <secret READ_TOKEN> for <Notes.name>"
+    );
     assert!(!plan.to_string().contains("never-print"));
+}
+
+#[test]
+fn permissions_compare_the_text_around_a_secret_but_not_its_value() {
+    let world = World::new();
+    let service = |prefix: &str| {
+        document(json!([{"id":"Api","type":"Test.Func","props":{},"given":{
+            "token":{"capability":"Test.Token","on":[],"wiring":"AUTH",
+                "allow":[{"auth":{"$concat":[prefix,{"$secret":"TOKEN"}]}}]}
+        }}]))
+    };
+    let permissions = |app: &Value| {
+        let doc = Document::read(app).unwrap();
+        block_on(world.engine().save(&doc))
+            .unwrap()
+            .1
+            .permissions()
+            .unwrap()
+    };
+    let bearer = service("Bearer ");
+    let basic = service("Basic ");
+    world.secret("TOKEN", "never-print");
+    world.deploy(&bearer).unwrap();
+    let allowed = permissions(&bearer);
+    world.secret("TOKEN", "rotated-material");
+    let rotated = world.plan(&bearer).unwrap();
+    assert!(rotated.change("Api").unwrap().access.is_none());
+    permissions(&bearer).check(&allowed).unwrap();
+    let changed = world.plan(&basic).unwrap();
+    let access = changed.change("Api").unwrap().access.as_ref().unwrap();
+    assert!(access.requires_review);
+    assert_eq!(
+        access.before.as_ref().unwrap().bindings["token"][0]["auth"],
+        "Bearer <secret TOKEN>"
+    );
+    assert_eq!(
+        access.after.as_ref().unwrap().bindings["token"][0]["auth"],
+        "Basic <secret TOKEN>"
+    );
+    let requested = permissions(&basic);
+    assert!(requested.check(&allowed).is_err());
+    let module = requested.lean_module().unwrap();
+    assert!(module.contains("Basic <secret TOKEN>") && !module.contains("rotated-material"));
+    world.deploy(&basic).unwrap();
+    assert!(world.plan(&basic).unwrap().is_noop());
+    let mut old = json!(world.row("Api").unwrap());
+    assert!(
+        old["current"]
+            .as_object_mut()
+            .unwrap()
+            .remove("permission_text")
+            .is_some()
+    );
+    let row = serde_json::from_value(old).unwrap();
+    block_on(
+        block_on(world.state.lock("test", "unit"))
+            .unwrap()
+            .put(&row),
+    )
+    .unwrap();
+    let again = world.plan(&basic).unwrap();
+    assert!(
+        again
+            .change("Api")
+            .unwrap()
+            .access
+            .as_ref()
+            .unwrap()
+            .requires_review
+    );
+    world.deploy(&basic).unwrap();
+    assert!(world.plan(&basic).unwrap().is_noop());
 }
 
 #[test]
@@ -1228,11 +1302,12 @@ fn the_plan_says_what_a_function_may_do_in_words() {
     }));
     let plan = world.plan(&first).unwrap();
     let target = plan.change("Notes").unwrap().target.as_ref().unwrap();
+    let api = plan.change("Api").unwrap().target.as_ref().unwrap();
     let policy = json!([{"actions":["Get"], "resources":[format!("arn:test:widget/{target}")]}]);
     assert_eq!(
         plan.to_string(),
         format!(
-            "Plan: 2 to create\n\n+ Notes (Test.Widget)\n    target {target:?}\n    provider permissions unreported\n+ Api (Test.Func)\n    provider permissions unreported\n    + secret \"TOKEN\" → /given/token/wiring\n    + may read Notes\n      {policy}\n    + is given token (Test.Secret)\n"
+            "Plan: 2 to create\n\n+ Notes (Test.Widget)\n    target {target:?}\n    provider permissions unreported\n+ Api (Test.Func)\n    target {api:?}\n    permissions require review\n    + secret \"TOKEN\" → /given/token/wiring\n    + may read Notes\n      {policy}\n    + is given token (Test.Secret)\n"
         )
     );
     let deployment = world.deploy(&first).unwrap();
@@ -1259,10 +1334,12 @@ fn the_plan_says_what_a_function_may_do_in_words() {
     }));
     let read = json!([{"actions":["Get"], "resources":[notes["arn"]]}]);
     let write = json!([{"actions":["Put"], "resources":[notes["arn"]]}]);
+    let plan = world.plan(&second).unwrap();
+    let api = plan.change("Api").unwrap().target.as_ref().unwrap();
     assert_eq!(
-        world.plan(&second).unwrap().to_string(),
+        plan.to_string(),
         format!(
-            "Plan: 1 to update\n\n• Notes (Test.Widget)\n~ Api (Test.Func)\n    provider permissions unreported\n    - may no longer read Notes\n      {read}\n    + may write Notes\n      {write}\n"
+            "Plan: 1 to update\n\n• Notes (Test.Widget)\n~ Api (Test.Func)\n    target {api:?}\n    permissions require review\n    - may no longer read Notes\n      {read}\n    + may write Notes\n      {write}\n"
         )
     );
     world.deploy(&second).unwrap();

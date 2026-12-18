@@ -43,6 +43,7 @@ structure Generation where
   data : Attempt
   encrypted : Option Payload
   access : Option Payload
+  joined : Option Payload
   deriving FromJson, ToJson
 
 structure Retired where
@@ -74,6 +75,7 @@ structure Row where
 structure RecordData where
   defaultProvider : Bool
   links : List Link
+  joined : Option Payload
   destination : Option String
   secrets : Payload
   props : Payload
@@ -118,7 +120,7 @@ def Attempt.retire (a : Attempt) (first : Bool) : Retired :=
 
 def start (r : Row) (s : Status) (g : Attempt) (removal : OnRemoval) (protect first : Bool) : Row :=
   let old := r.current.data
-  { r with status := s, removal, protect := r.protect || protect, current := ⟨g, none, none⟩
+  { r with status := s, removal, protect := r.protect || protect, current := ⟨g, none, none, none⟩
            retired := r.retired.filter (·.key != g.key) ++
              (if old.key == g.key then [] else [old.retire first]) }
 
@@ -127,7 +129,7 @@ def record (r : Row) (d : RecordData) : Row :=
     destination := d.destination, secrets := d.secrets,
     props := d.props, given := d.given, upstream := d.upstream }
   { r with links := d.links, defaultProvider := d.defaultProvider, removal := d.removal
-           protect := d.protect, current := { r.current with data := a } }
+           protect := d.protect, current := { r.current with data := a, joined := d.joined } }
 
 def upgradeOld (key : String) (v : Nat) (p : Payload) : List Retired → Option (List Retired)
   | [] => none
@@ -144,7 +146,7 @@ def save (r : Row) := Result.saved { r with approval := none }
 
 def step : Option Row → Transition → Result
   | none, .create dp id kind origin removal protect a =>
-    save ⟨none, dp, [], id, kind, origin, .create, removal, protect, ⟨a, none, none⟩, []⟩
+    save ⟨none, dp, [], id, kind, origin, .create, removal, protect, ⟨a, none, none, none⟩, []⟩
   | none, _ | some _, .create .. => .error
   | some r, .checkpoint approval => .saved { r with approval }
   | some r, .rename id =>
@@ -197,7 +199,7 @@ def step : Option Row → Transition → Result
   | some r, .confirm d encrypted access attrs =>
     if [.create, .replace, .update].contains r.status then
       let n := record r d
-      save { n with status := .live, current := ⟨{ n.current.data with attrs := some attrs }, encrypted, access⟩ }
+      save { n with status := .live, current := ⟨{ n.current.data with attrs := some attrs }, encrypted, access, d.joined⟩ }
     else .error
   | some r, .record d => if r.status == .live then save (record r d) else .error
   | some r, .drop key =>

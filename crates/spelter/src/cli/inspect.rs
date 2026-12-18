@@ -102,14 +102,7 @@ fn access(out: &mut dyn Write, a: &AccessReport, lookup: bool) -> io::Result<()>
         writeln!(out, "  {field}  {allow}")?;
     }
     for secret in &a.secrets {
-        match a.joined.get(&secret.pointer) {
-            Some(text) => writeln!(
-                out,
-                "  secret {:?} → {} in {text:?}",
-                secret.name, secret.pointer
-            )?,
-            None => writeln!(out, "  secret {:?} → {}", secret.name, secret.pointer)?,
-        }
+        writeln!(out, "  secret {:?} → {}", secret.name, secret.pointer)?;
     }
     match &a.additional {
         None => writeln!(out, "  provider permissions unreported")?,
@@ -294,7 +287,7 @@ mod tests {
         let report = AccessReport {
             bindings: [(
                 "token".to_owned(),
-                serde_json::json!([{"text": "<secret READ_TOKEN>", "other": "<secret WRITE_TOKEN>"}]),
+                serde_json::json!([{"text": "Bearer <secret READ_TOKEN>", "other": "<secret WRITE_TOKEN>"}]),
             )]
             .into(),
             secrets: [
@@ -308,11 +301,6 @@ mod tests {
                 },
             ]
             .into(),
-            joined: [(
-                "/given/token/allow/0/text".to_owned(),
-                "Bearer <secret READ_TOKEN>".to_owned(),
-            )]
-            .into(),
             additional: Some(serde_json::json!({})),
         };
         let mut out = Vec::new();
@@ -320,9 +308,8 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(r#"<secret WRITE_TOKEN>"#), "{text}");
         assert!(
-            text.contains(
-                r#"secret "READ_TOKEN" → /given/token/allow/0/text in "Bearer <secret READ_TOKEN>""#
-            ),
+            text.contains(r#""text":"Bearer <secret READ_TOKEN>""#)
+                && text.lines().any(|line| line.trim() == r#"secret "READ_TOKEN" → /given/token/allow/0/text"#),
             "{text}"
         );
         assert!(

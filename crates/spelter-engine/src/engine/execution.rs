@@ -227,6 +227,10 @@ impl Rows<'_> {
         spelter_core::Recorded {
             links: self.links[&resource.id].clone(),
             secret_inputs: self.secret_inputs[&resource.id].clone(),
+            permission_text: self.repair.map_or_else(
+                || crate::inspection::joined_in_permissions(resource),
+                |rows| rows[&resource.id].current().permission_text().clone(),
+            ),
             destination: self
                 .claims
                 .borrow()

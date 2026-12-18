@@ -258,10 +258,9 @@ A reviewer never sees a secret's value, and can tell secrets apart. In a
 permission statement, in the plan, the review and `cargo spelter
 permissions`, a secret reads as its source's name, `<secret WRITE_TOKEN>`,
 and `<secret>` only for a value the program holds. Text joined to a
-secret, as `interpolate!("Bearer {}", ...)` joins it, shows in the plan's
-grant as `Bearer <secret WRITE_TOKEN>`, and in the permission report
-beside the secret's line: `secret "WRITE_TOKEN" → /given/token/allow/0/text
-in "Bearer <secret WRITE_TOKEN>"`. A permission statement holding any other
+secret, as `interpolate!("Bearer {}", ...)` joins it, shows as
+`Bearer <secret WRITE_TOKEN>` in the statement itself. The report names
+each secret and where it goes. A permission statement holding any other
 private value, such as a generated attribute of another resource, cannot
 be approved, because nothing a reviewer reads would say what it is.
 
@@ -274,10 +273,13 @@ is written `<<`. A name that holds anything but letters, digits, `_`, `-`,
 the text. A statement approved before this version, with `<secret>` for a
 named secret, no longer matches and must be approved again.
 
-Two limits. A policy compares the names of the secrets in a statement, not
-the text they are joined to: a change from `Bearer` to `Basic` around the
-same secret shows in the plan as a different grant and passes a saved
-policy. And what a provider reports as its own access is built from
+Changing `Bearer` to `Basic` around the same secret changes the permission.
+It needs review and a policy allowing the old statement will reject it.
+Rotating the value under the same name needs no new review. A stage saved
+by an older version that omitted the joined text may need one more review
+to record it.
+
+What a provider reports as its own access is built from
 values in which a secret reads `<secret>`, so a provider that copies a
 value into its report shows a secret and the plain text `<secret>` alike
 there; the plan's own lines for the value tell them apart.

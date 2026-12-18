@@ -729,7 +729,9 @@ impl<'e> Engine<'e> {
         // Two credentials can happen to have identical material today.
         // Switching the named source still changes the authorization.
         let mut interrupted = row.status() == Status::Pending(Step::Update)
-            || row.current().secret_inputs() != &resource.secret_inputs();
+            || row.current().secret_inputs() != &resource.secret_inputs()
+            || row.current().permission_text()
+                != &crate::inspection::joined_in_permissions(resource);
         // Provider updates can expand implicit rights even with identical
         // authored inputs. Such a change must go through review and apply.
         // An unconfirmed input needs a write even if the provider would
