@@ -251,8 +251,14 @@ impl<R: Resource> Forecast<R> {
     /// another object. The object's own address here means the write makes
     /// the service delete the object itself, which is refused. A
     /// replacement takes nothing.
-    pub fn takes(mut self, contents: spelter_core::Contents) -> Self {
+    pub fn takes(mut self, mut contents: spelter_core::Contents) -> Self {
+        contents.recheck |= self.takes.recheck;
         self.takes = contents;
+        self
+    }
+
+    pub fn recheck(mut self) -> Self {
+        self.takes.recheck = true;
         self
     }
 
@@ -452,7 +458,11 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     /// takes. That may only mean they are gone already; one being deleted
     /// already is gone. The default answers that each is there, which
     /// refuses the deletion.
-    fn exists(&self, addresses: &[String]) -> impl Future<Output = Result<Vec<bool>>> + Send {
+    fn exists(
+        &self,
+        _destination: Option<&str>,
+        addresses: &[String],
+    ) -> impl Future<Output = Result<Vec<bool>>> + Send {
         let there = vec![true; addresses.len()];
         async move { Ok(there) }
     }

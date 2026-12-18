@@ -246,6 +246,7 @@ enum Visit {
 async fn walk<'a>(
     graph: &Graph,
     limit: usize,
+    exclusive_write: impl Fn(usize) -> bool,
     mut visit: impl FnMut(usize) -> LocalBoxFuture<'a, bool>,
     mut skipped: impl FnMut(usize, usize),
 ) -> Vec<Visit> {
@@ -277,7 +278,7 @@ async fn walk<'a>(
             }
             // A checkpoint atomically replaces the whole stage. Drain in-flight
             // writes first, then hold new ones until the checkpoint finishes.
-            let exclusive = graph.checkpoint(i).is_some();
+            let exclusive = graph.checkpoint(i).is_some() || exclusive_write(i);
             if exclusive && !running.is_empty() {
                 ready.push_front(i);
                 break;
@@ -847,7 +848,7 @@ impl<'e> Engine<'e> {
                 action: Action::Create,
                 conditional: false,
                 delete_first: false,
-                attrs: self.foresee(identity, provider, veiled, false).await?.0,
+                attrs: self.foresee(identity, provider, veiled, false).await?.attrs,
                 diff,
             });
         }
@@ -927,7 +928,7 @@ impl<'e> Engine<'e> {
         provider: &dyn Provider,
         inputs: &Inputs<Veil>,
         adopting: bool,
-    ) -> Result<(Partial, spelter_core::Contents)> {
+    ) -> Result<spelter_core::Planned> {
         let planned = self
             .patiently(identity.id, || {
                 provider.plan(PlanRequest {
@@ -941,7 +942,7 @@ impl<'e> Engine<'e> {
             })
             .await?;
         self.check_forecast(&planned.attrs)?;
-        Ok((planned.attrs, planned.takes))
+        Ok(planned)
     }
 
     /// Select the physical generation *before* recording intent or deleting

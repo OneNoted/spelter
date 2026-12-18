@@ -278,8 +278,12 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         Ok(self.provider.holds(&props))
     }
 
-    fn exists<'a>(&'a self, addresses: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>>> {
-        Box::pin(self.provider.exists(addresses))
+    fn exists<'a>(
+        &'a self,
+        destination: Option<&'a str>,
+        addresses: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<bool>>> {
+        Box::pin(self.provider.exists(destination, addresses))
     }
 
     fn contents<'a>(

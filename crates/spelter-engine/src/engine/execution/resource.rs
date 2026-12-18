@@ -406,7 +406,8 @@ impl Engine<'_> {
             // What a write that lands on an object already there takes
             // with it, asked again just before it is made: only what the
             // plan showed may go.
-            if action != Action::Replace && (target.observed.is_some() || !decided.takes.is_empty())
+            if action != Action::Replace
+                && (target.observed.is_some() || decided.takes.recheck || !decided.takes.is_empty())
             {
                 let again = self
                     .patiently(&resource.id, || {

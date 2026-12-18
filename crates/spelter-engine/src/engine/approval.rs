@@ -692,7 +692,7 @@ impl Engine<'_> {
             let Some(new) = candidate.iter().find(|change| change.id == old.id) else {
                 continue;
             };
-            let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut left: BTreeMap<String, Vec<crate::plan::Going>> = BTreeMap::new();
             for line in &old.lines {
                 if let Line::Goes {
                     generation,
@@ -702,7 +702,13 @@ impl Engine<'_> {
                 {
                     left.entry(generation.clone())
                         .or_default()
-                        .push(object.address.clone());
+                        .push(crate::plan::Going::Object(
+                            object
+                                .destination
+                                .clone()
+                                .or_else(|| old.generation(generation).0),
+                            object.address.clone(),
+                        ));
                 }
             }
             for (generation, addresses) in left {
@@ -712,24 +718,15 @@ impl Engine<'_> {
                     .find(|removal| removal.instance == generation)
                     .map_or(&old.provider, |removal| &removal.provider);
                 let provider = self.provider(&old.kind, config)?;
-                let there = self
-                    .patiently(&old.id, || provider.exists(&addresses))
+                let place = old.generation(&generation).0;
+                let stays = self
+                    .still_there(&old.id, provider, place.as_deref(), &addresses)
                     .await?;
-                let stays: Vec<&String> = addresses
-                    .iter()
-                    .zip(there)
-                    .filter(|(_, there)| *there)
-                    .map(|(address, _)| address)
-                    .collect();
                 if !stays.is_empty() {
                     return Err(Error::conflict(format!(
                         "{} would now leave {}, which the review showed going with it. Plan again",
                         old.id,
-                        stays
-                            .iter()
-                            .map(|address| address.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        stays.join(", ")
                     )));
                 }
             }
