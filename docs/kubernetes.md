@@ -498,7 +498,9 @@ about shares one read: destroying a stage of one ConfigMap in a dedicated
 namespace made 33 requests and took 14 to 21 ms to plan, and a stage of
 twelve made 55 and took 25 to 31 ms, two more requests for each further
 deletion (the median of five; an unchanged plan of the same stage took
-4 to 9 ms). The check just before a deletion reads the namespace again.
+4 to 9 ms). The check just before a deletion reads the namespace again,
+and so does the deletion of a namespaced object, to see whether anything
+in its namespace could not be looked into and it must go alone.
 
 An ID names one object. Changing the name, namespace, kind or API group
 of an object that holds data under its ID is refused, a namespace
@@ -584,7 +586,11 @@ to hand over a Deployment whose selector changes. To say what goes with an
 object it deletes, it lists the kinds that can be in a namespace it
 deletes, a definition's custom resources and the claims in the namespace
 of what it deletes, and reads the owners of those claims and their
-volumes. What it may not read is named in the plan instead.
+volumes. It also lists a ServiceAccount's token Secrets by their type, the
+pods in the namespace of a claim it deletes, reads the claim a volume is
+bound to, a snapshot's content and an owner outside a namespace by its
+name, and sets the `orphan` finalizer on a definition it deletes. What it
+may not read is named in the plan instead.
 
 ### Workload logs
 
