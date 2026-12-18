@@ -138,6 +138,117 @@ Method: standalone projects in `/tmp` pointing at this checkout with
 `scripts/measure-local files --samples 3`, and
 `scripts/measure-local worker --fresh --samples 3`.
 
+## Dev-loop and host-build reductions on 18 December 2026
+
+After all three providers moved onto one authoring shape, local loops were
+re-measured on `cb7b72b` and then again after the optimizations below. All
+runs used `CARGO_BUILD_JOBS=8`, `CARGO_NET_OFFLINE=true`, the release
+`cargo-spelter` launcher, and scratch directories under `target/` on the same
+32-thread Ryzen 9 9950X3D host (Rust 1.96.1, Wrangler 4.156.0, wasm-bindgen
+0.2.130, kind 1.36 on rootless podman). Another build/cluster suite ran
+concurrently on the host; one-minute load averages are recorded with every
+number. Every entry is a median of at least three runs (nine edits across
+three warm sessions for `measure-local` loops).
+
+### Before and after
+
+| Loop | Before median (range, load) | After median (range, load) | Failed polls |
+| --- | --- | --- | --- |
+| Worker starter cold `dev` | 31.688 s (31.113–41.005 s, load 9.90–11.48) | 21.711 s (19.477–22.113 s, load 11.17–11.65) | — |
+| Worker starter warm `dev` | 1.712 s (1.665–1.777 s, load 7.61–8.63) | 1.913 s (1.796–3.020 s, load 8.69–10.85) | — |
+| Worker starter edit (9 edits) | 1.918 s (1.874–2.066 s, load 7.32–8.95) | 0.843 s (0.787–1.860 s, load 8.48–10.92) | 0/9 -> 0/9 |
+| Worker starter recover (3 edits) | 1.936 s (1.846–2.042 s, load 7.32–8.95) | 0.867 s (0.776–0.882 s, load 10.26–10.92) | 0/3 -> 0/3 |
+| Multi-worker (`edge`) cold `dev` | 37.077 s (34.272–39.814 s, load 12.10–14.96) | 21.176 s (20.597–22.356 s, load 12.12–12.44) | — |
+| Multi-worker (`edge`) warm `dev` | 2.226 s (2.182–3.574 s, load 10.46–12.35) | 2.518 s (2.410–4.257 s, load 9.25–10.97) | — |
+| Multi-worker (`edge`) edit (9 edits) | 2.914 s (2.738–5.259 s, load 9.55–15.38) | 1.401 s (1.323–1.997 s, load 8.58–11.58) | 0/9 -> 0/9 |
+| Multi-worker (`edge`) recover (3 edits) | 2.978 s (2.831–3.294 s, load 9.55–15.38) | 1.386 s (1.370–1.401 s, load 9.25–11.58) | 0/3 -> 0/3 |
+| Kubernetes starter fresh `dev` | 69.949 s (66.946–74.203 s, load 8.72–14.33) | 67.760 s (65.962–73.004 s, load 21.15–25.69)* | — |
+| Kubernetes starter warm `dev` (disposable) | 42.185 s (42.033–46.144 s, load 4.39–18.74) | 37.436 s (36.786–38.347 s, load 7.41–9.12) | — |
+| Kubernetes starter warm `dev` (`SPELTER_DEV_CLUSTER`) | 42.185 s (42.033–46.144 s, load 4.39–18.74) | 3.118 s (3.014–3.171 s, load 9.86–15.76) | — |
+| Kubernetes starter edit (9 edits) | 8.392 s (8.003–9.315 s, load 4.09–17.02) | 2.993 s (2.835–3.295 s, load 7.20–9.52) | 9/9 -> 0/9 |
+| Kubernetes starter recover (3 edits) | 8.041 s (7.990–9.117 s, load 4.09–17.02) | 3.104 s (3.061–3.263 s, load 7.66–8.92) | 3/3 -> 0/3 |
+| Kubernetes 4-workload (`links`) edit (3 edits) | 19.483 s (18.968–20.245 s, load 3.99–5.45) | 9.442 s (9.420–10.780 s, load 5.06–5.79) | — -> 0/3 |
+| Files fresh first plan (3 runs) | 9.277 s (8.575–11.151 s, load 14.39–14.67) | 8.716 s (8.535–8.806 s, load 10.53–12.23) | — |
+| Files edit-and-plan (3 runs) | 0.336 s (0.334–0.351 s, load 12.26–12.98) | 0.361 s (0.335–0.378 s, load 10.26–10.26) | — |
+| Worker fresh first `graph` (3 runs) | 13.763 s (17 Dec, load 7.7–17.0) | 20.621 s (20.013–21.090 s, load 14.52–16.04) | — |
+| Notes (AWS) fresh first `graph` (3 runs) | 46.285 s (17 Dec, load 7.7–17.0) | 62.767 s (60.499–63.337 s, load 16.27–19.15) | — |
+
+\*Single warmup runs of Kubernetes starter fresh `dev` at load 9.36 and 18.50
+measured 58.284 s and 58.735 s; the 3-run fresh series ran under heavy
+concurrent host load (21.15–25.69). Single fresh runs of `links` dropped from
+111.296 s (load 5.45) to 82.685 s (load 3.65–5.79).
+
+### Which change bought which gain
+
+- **Target-scoped Wasm flags, no local `--remap-path-prefix`, and `wasm-bindgen`
+  CLI**: moving `--cfg spelter_function` to
+  `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS` eliminated host proc-macro
+  and build-script recompilation between `dev` and `check` (0 compiled host
+  units on `wasm` check after `dev`). Preferring the matching release
+  `wasm-bindgen` 0.2.130 CLI cut Worker packaging from ~0.86 s (in-process
+  debug `wasm-bindgen-cli-support`) to ~0.19 s (-0.67 s per edit and cold
+  start).
+- **Parallel native and Wasm compilation, fixture-only fast path, and
+  `no_bundle` local configs**: running `cargo build` for host and Wasm in
+  parallel in `cargo spelter dev` hid the ~14.5 s Wasm build inside the ~20 s
+  native build (-10 to -16 s cold). Disabling esbuild bundling for
+  self-contained local modules cut Wrangler startup by ~0.5 s.
+- **Handler-only edit detection for Worker `dev`**: skipping the native
+  deployer rebuild when a `.rs` diff lies strictly inside uncalled Worker
+  handler bodies or `#[cfg(test)]` blocks (while still compiling Wasm and
+  running the existing native binary against `SPELTER_PREBUILT_MODULE` to
+  check binding contracts) cut Worker starter edits from ~1.09 s to 0.84 s
+  and `edge` edits from ~1.88 s to 1.40 s.
+- **Caching kind checks, CA bundle and OCI archives, direct `ctr` import,
+  and 100 ms initial rollout polling**: eliminated repeated 330 ms `kind get
+  kubeconfig` calls, repeated OCI archive packing within a deploy, and the
+  temp-file `kind load` wrapper.
+- **Parallel native + musl builds, `ring` SHA-256 in deployer image packing,
+  faster `Phase::Dev` rollouts, and zero-downtime `port-forward` proxy**:
+  replacing unoptimized debug `sha2` with `Artifact::content_digest` (`ring`)
+  and deduplicating the uncompressed layer digest cut OCI packing from ~0.58 s
+  to ~0.02 s; moving musl builds to `target/spelter/kubernetes` overlapped
+  them with native builds (-6 s cold, -0.3 s per edit); setting
+  `periodSeconds: 1` and `minReadySeconds: 0` strictly in `Phase::Dev` saved
+  ~3.5–4 s per starter rollout and ~7–8 s on `links`; keeping the user's
+  loopback port open behind a local TCP proxy while swapping `kubectl
+  port-forward` eliminated all 9/9 failed edit polls.
+- **Opt-in reusable kind cluster (`SPELTER_DEV_CLUSTER`)**: skipping
+  `kind create cluster` (~34.6 s) while destroying stack resources on exit
+  and clearing stale declared namespaces on startup cut Kubernetes warm starts
+  from 42.185 s to 3.118 s (-39.1 s).
+- **Progress output on stderr**: omitting `--quiet` for non-`--json` native
+  and target builds eliminated the 20–60 s silent startup window without
+  altering `--json` streams.
+
+### First builds, type-level keys, and `spelter-cloudflare` `testing`
+
+- **First-build growth (`cargo build --timings`)**: Worker host builds grew
+  to 267 units / 104.3 CPU s because the native deployer compiles `worker`,
+  `js-sys` twice (4.11 s + 3.66 s), `wasmparser` (3.58 s),
+  `wasm-bindgen-macro-support` (3.28 s), `wasm-bindgen-cli-support` (1.84 s),
+  and `spelter-cloudflare` (5.16 s). Notes (AWS) builds 341 units / 301.2 CPU
+  s, dominated by five AWS SDK crates (`aws-sdk-ssm` 36.3 s, `aws-sdk-iam`
+  31.1 s, `aws-sdk-s3` 26.4 s, `aws-sdk-cloudwatchlogs` 25.3 s,
+  `aws-sdk-lambda` 24.9 s) plus `aws-lc-sys` (14.2 s C build) and
+  `spelter-aws` (6.6 s).
+- **64-bit type-level `declare!` key (`crates/spelter/src/key.rs`)**:
+  compared against a `type Key = ()` stub on warm incremental `cargo check
+  --lib` (5 runs each, load 9.7–10.5), it added +5.9 ms on `examples/edge`
+  (6 types), +9.5 ms on 50 `declare!` types (+0.19 ms/type), +17.2 ms with 10
+  chained `Holds` checks, and +30.7 ms with 50 chained `Holds` checks (1,225
+  pairwise 64-bit `KeyEq` evaluations, compiling without hitting
+  `recursion_limit`).
+- **`spelter-cloudflare` `testing` feature (`rusqlite` bundled SQLite +
+  `wiremock`)**: adds 22 units (~5.0 CPU s: `libsqlite3-sys` C build 4.10 s,
+  `rusqlite` 0.41 s, `wiremock` 0.36 s). On a fresh `cargo test --no-run`
+  that work hides in parallel (18.874 s with `testing` vs 20.140 s without,
+  within load noise), but on the first `cargo test --no-run` after `cargo
+  build` / `cargo spelter dev`, enabling the dev-dependency feature compiles
+  the 22 extra crates and rebuilds `spelter-cloudflare`, increasing test
+  compile time from 0.856 s (0.745–0.871 s) to 13.774 s (13.441–14.757 s,
+  load 10.3–13.0).
+
 ## Run it
 
 Use Linux, Python 3, Rust and the [Worker tools](cloudflare.md#local-development).
