@@ -42,10 +42,10 @@ impl ErrorKind {
     /// out of the message.
     pub fn as_source(self) -> Option<&'static (dyn std::error::Error + 'static)> {
         match self {
-            ErrorKind::NotFound => Some(&ErrorKind::NotFound),
-            ErrorKind::Conflict => Some(&ErrorKind::Conflict),
-            ErrorKind::NotReady => Some(&ErrorKind::NotReady),
-            ErrorKind::Invalid => Some(&ErrorKind::Invalid),
+            ErrorKind::NotFound => Some(&KindSource(ErrorKind::NotFound)),
+            ErrorKind::Conflict => Some(&KindSource(ErrorKind::Conflict)),
+            ErrorKind::NotReady => Some(&KindSource(ErrorKind::NotReady)),
+            ErrorKind::Invalid => Some(&KindSource(ErrorKind::Invalid)),
             ErrorKind::Other => None,
         }
     }
@@ -63,7 +63,16 @@ impl fmt::Display for ErrorKind {
     }
 }
 
-impl std::error::Error for ErrorKind {}
+#[derive(Debug, PartialEq)]
+struct KindSource(ErrorKind);
+
+impl fmt::Display for KindSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for KindSource {}
 
 /// An error with a kind, a message and a stack of context, outermost first.
 ///
@@ -161,11 +170,11 @@ impl<E: std::error::Error> From<E> for Error {
         let mut message = error.to_string();
         let mut source = error.source();
         let kind = source
-            .and_then(|cause| cause.downcast_ref::<ErrorKind>())
-            .copied()
+            .and_then(|cause| cause.downcast_ref::<KindSource>())
+            .map(|source| source.0)
             .unwrap_or_default();
         while let Some(cause) = source {
-            if !cause.is::<ErrorKind>() {
+            if !cause.is::<KindSource>() {
                 let cause_text = cause.to_string();
                 if !message.contains(&cause_text) {
                     message.push_str(": ");
@@ -254,13 +263,21 @@ mod tests {
     }
 
     #[test]
+    fn other_supplies_no_source() {
+        assert!(ErrorKind::Other.as_source().is_none());
+    }
+
+    #[test]
     fn an_error_keeps_the_kind_its_sources_name_and_stays_a_std_error() {
         let error = Error::from(Missing("7"));
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert_eq!(error.to_string(), "no job 7");
         let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(Missing("8"));
         assert_eq!(boxed.to_string(), "no job 8");
-        assert!(boxed.source().unwrap().downcast_ref::<ErrorKind>() == Some(&ErrorKind::NotFound));
+        assert!(
+            boxed.source().unwrap().downcast_ref::<KindSource>()
+                == Some(&KindSource(ErrorKind::NotFound))
+        );
         // Any other error is Other, with its sources' text.
         let io = std::io::Error::other("disk full");
         assert_eq!(Error::from(io).kind(), ErrorKind::Other);
