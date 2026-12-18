@@ -517,8 +517,9 @@ fn foretold(world: &World, document: &Value, id: &str) -> Vec<String> {
 /// An update can delete: a provider says so in its forecast, and the plan
 /// decides it as it decides a deletion, by the word the program says now.
 /// Data needs the word; with it, what goes is named under the update and
-/// goes, and the object updated stays. An object the update reports at its
-/// own address is not named.
+/// goes, and the object updated stays. An update that has the service
+/// delete the object itself, which the program still declares, is refused
+/// with the word or without.
 #[test]
 fn an_update_that_deletes_is_decided_as_a_deletion() {
     let world = World::new();
@@ -536,6 +537,21 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
         .state()
         .takes
         .insert("set".into(), vec!["set".into(), "set-claim-1".into()]);
+    for word in [None, Some("destroy")] {
+        let refused = said(world.plan(&set(1, word)));
+        assert_eq!(
+            refused.lines().next(),
+            Some(
+                "Set: this plan updates set, and the update has the service delete that object itself, which the plan declares as Set: it would call kept what it deletes. Change Set so that its update keeps it, or stop declaring Set, so that it goes too"
+            ),
+            "{refused}"
+        );
+    }
+    world
+        .cloud
+        .state()
+        .takes
+        .insert("set".into(), vec!["set-claim-1".into()]);
     assert_eq!(
         said(world.plan(&set(1, None))),
         "Set: this plan updates set, which takes with it set-claim-1 (the data in its volume), which this stack does not declare. Say on Set that its update may delete what goes with it, or change the update so that it keeps it"

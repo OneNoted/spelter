@@ -34,7 +34,7 @@ pub(super) fn check(
         return Err(error);
     }
     if proof {
-        requested.prove(&policy)?;
+        requested.prove_with(&policy, crate::advice::rust)?;
     }
     Ok(Some(verdict))
 }

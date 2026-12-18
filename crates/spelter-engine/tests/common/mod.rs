@@ -77,6 +77,10 @@ pub struct CloudState {
     pub destination: Option<String>,
     pub replaced: std::collections::BTreeSet<String>,
     pub planned_adopting: Vec<String>,
+    /// Who else holds a widget, by its name, in a plan's words.
+    pub held: BTreeMap<String, String>,
+    /// The controllers that act on a widget as it goes, by its name.
+    pub acts: BTreeMap<String, Vec<String>>,
 }
 
 /// The pretend cloud, and the provider of everything in it.
@@ -258,6 +262,7 @@ impl Provider for Cloud {
                     .map(|name| spelter_core::Inside::at(format!("{}{name}", cloud.namespace)))
                     .collect();
             }
+            contents.acts = self.state().acts.get(&own).cloned().unwrap_or_default();
             if props.get("container") != Some(&Tree::Bool(true)) {
                 return Ok(contents);
             }
@@ -279,6 +284,8 @@ impl Provider for Cloud {
                         .map(|with| format!("{}{with}", cloud.namespace))
                         .collect(),
                     kind: widget.kind.clone(),
+                    held: cloud.held.get(name).cloned(),
+                    acts: cloud.acts.get(name).cloned().unwrap_or_default(),
                 })
                 .collect();
             contents.spared = text(props.get("spared"))
@@ -299,6 +306,20 @@ impl Provider for Cloud {
                 .into_iter()
                 .collect();
             Ok(contents)
+        })
+    }
+
+    /// Whether each widget is still in the cloud.
+    fn exists<'a>(&'a self, addresses: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>>> {
+        Box::pin(async move {
+            let cloud = self.state();
+            Ok(addresses
+                .iter()
+                .map(|address| {
+                    let name = address.strip_prefix(&cloud.namespace).unwrap_or(address);
+                    cloud.widgets.contains_key(name)
+                })
+                .collect())
         })
     }
 

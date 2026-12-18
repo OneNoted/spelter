@@ -814,7 +814,7 @@ impl<'e> Engine<'e> {
                 action: Action::Create,
                 conditional: false,
                 delete_first: false,
-                attrs: self.foresee(identity, provider, veiled, false).await?,
+                attrs: self.foresee(identity, provider, veiled, false).await?.0,
                 diff,
             });
         }
@@ -886,14 +886,15 @@ impl<'e> Engine<'e> {
     }
 
     /// What a provider foresees for an instance that does not exist yet,
-    /// or that it takes over when `adopting`.
+    /// or that it takes over when `adopting`: its attributes, and what the
+    /// service deletes because of the write.
     async fn foresee(
         &self,
         identity: Identity<'_>,
         provider: &dyn Provider,
         inputs: &Inputs<Veil>,
         adopting: bool,
-    ) -> Result<Partial> {
+    ) -> Result<(Partial, spelter_core::Contents)> {
         let planned = self
             .patiently(identity.id, || {
                 provider.plan(PlanRequest {
@@ -907,7 +908,7 @@ impl<'e> Engine<'e> {
             })
             .await?;
         self.check_forecast(&planned.attrs)?;
-        Ok(planned.attrs)
+        Ok((planned.attrs, planned.takes))
     }
 
     /// Select the physical generation *before* recording intent or deleting

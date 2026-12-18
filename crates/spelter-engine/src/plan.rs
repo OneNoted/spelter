@@ -226,6 +226,10 @@ pub enum Gone {
     /// What its provider could not look into and leaves where it is: it
     /// deletes the generation so that only what is named goes with it.
     Spared(spelter_core::Unseen),
+    /// A controller that acts on the generation's object itself as it
+    /// goes, as its provider names it: "finalizer example.org/drop". What
+    /// it does is not shown, and nothing is refused for it.
+    Acts(String),
 }
 
 /// Why a later removal of a resource will be refused, as things stand.
@@ -254,6 +258,8 @@ pub enum Stop {
     },
     /// It would wait for ever for an object that would still be there.
     Waits(spelter_core::Inside),
+    /// It would delete an object that another stack holds.
+    Held(spelter_core::Inside),
 }
 
 /// One thing a plan says under a change beside its props, grants and
@@ -320,6 +326,14 @@ fn unseen(what: &spelter_core::Unseen) -> String {
     )
 }
 
+/// An object and where it is, when that is elsewhere.
+fn placed(object: &spelter_core::Inside) -> String {
+    match &object.destination {
+        Some(place) => format!("{} at {place}", object.address),
+        None => object.address.clone(),
+    }
+}
+
 impl Line {
     /// Where the line goes in a change's one list.
     pub(crate) fn order(&self) -> u8 {
@@ -349,6 +363,9 @@ impl Line {
                 Gone::Spared(what) => {
                     format!("only what is named goes with it, and {}", spared(what))
                 }
+                Gone::Acts(act) => {
+                    format!("its controller acts when it goes: {act}; what that does is not shown")
+                }
             },
             Line::OnRemoval(what) => match what {
                 Gone::Loses(what) => format!("removing it then also deletes {what}"),
@@ -359,6 +376,9 @@ impl Line {
                 Gone::Spared(what) => format!(
                     "removing it then takes only what is named, and {}",
                     spared(what)
+                ),
+                Gone::Acts(act) => format!(
+                    "removing it then, its controller acts as it goes: {act}; what that does is not shown"
                 ),
             },
             Line::Stops(stop) => match stop {
@@ -382,15 +402,15 @@ impl Line {
                 Stop::Protected { by } => {
                     format!("removing it then is refused: {by}: {}", protected("delete"))
                 }
-                Stop::Waits(object) => {
-                    let mut address = object.address.clone();
-                    if let Some(place) = &object.destination {
-                        address.push_str(&format!(" at {place}"));
-                    }
-                    format!(
-                        "removing it then is refused: it would wait for ever for {address}, which would still be there"
-                    )
-                }
+                Stop::Waits(object) => format!(
+                    "removing it then is refused: it would wait for ever for {}, which would still be there",
+                    placed(object)
+                ),
+                Stop::Held(object) => format!(
+                    "removing it then is refused: it would also delete {}, which is held by {}",
+                    placed(object),
+                    object.held.as_deref().unwrap_or("another stack")
+                ),
             },
             Line::Changed(name) => format!("{name} changed"),
             Line::Note(note) => note.clone(),
@@ -450,6 +470,12 @@ pub struct Change {
     /// changes and what the provider says.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<Line>,
+    /// Resources whose deletions this deploy makes before this change's:
+    /// each lets go of an object that this change's deletion takes, which
+    /// goes only once both are gone, so it goes as the plan says only if
+    /// they go first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 /// Something a plan shows going with what it deletes, besides what each
@@ -462,6 +488,9 @@ pub(crate) enum Going {
     /// What a provider could not look into, by its identity alone: a read
     /// that gives other reasons for the same thing is the same thing.
     Unseen(String),
+    /// A controller that acts on a deleted object itself, by the object's
+    /// destination and address and the controller's name.
+    Acts(Option<String>, String, String),
 }
 
 impl fmt::Display for Going {
@@ -470,59 +499,97 @@ impl fmt::Display for Going {
             Going::Object(None, address) => f.write_str(address),
             Going::Object(Some(place), address) => write!(f, "{address} at {place}"),
             Going::Unseen(what) => write!(f, "what could not be looked into: {what}"),
+            Going::Acts(_, address, act) => write!(f, "what {act} on {address} does"),
         }
     }
 }
 
 impl Going {
-    /// What goes with a generation at `place`, from its provider's answer,
-    /// each with what else must go for it to go.
+    /// What goes with the generation at `own` and its destination
+    /// `place`, from its provider's answer, each with what else must go
+    /// for it to go.
     pub(crate) fn of(
         contents: &spelter_core::Contents,
         place: Option<&str>,
+        own: &str,
     ) -> Vec<(Going, Vec<Going>)> {
-        let objects = contents.objects.iter().map(|inside| {
+        let mut going = Vec::new();
+        for inside in &contents.objects {
             let at = inside
                 .destination
                 .clone()
                 .or_else(|| place.map(str::to_owned));
-            let with = inside
+            let with: Vec<Going> = inside
                 .with
                 .iter()
                 .map(|address| Going::Object(at.clone(), address.clone()))
                 .collect();
-            (Going::Object(at, inside.address.clone()), with)
-        });
-        let unseen = contents
-            .unseen
-            .iter()
-            .map(|unseen| (Going::Unseen(unseen.what.clone()), Vec::new()));
-        objects.chain(unseen).collect()
+            let object = Going::Object(at, inside.address.clone());
+            // What acts on an object goes as it goes.
+            for act in &inside.acts {
+                let mut when = with.clone();
+                when.push(object.clone());
+                going.push((
+                    Going::Unseen(spelter_core::Unseen::acting(act, &inside.address).what),
+                    when,
+                ));
+            }
+            going.push((object, with));
+        }
+        going.extend(
+            contents
+                .unseen
+                .iter()
+                .map(|unseen| (Going::Unseen(unseen.what.clone()), Vec::new())),
+        );
+        going.extend(contents.acts.iter().map(|act| {
+            (
+                Going::Acts(place.map(str::to_owned), own.to_owned(), act.clone()),
+                Vec::new(),
+            )
+        }));
+        going
     }
 }
 
 impl Change {
+    /// Where the generation `generation` of this change is, and its
+    /// address: a removal's, or the change's own for an update, whose
+    /// generation is the current one, which no removal names.
+    pub(crate) fn generation(&self, generation: &str) -> (Option<String>, String) {
+        match self
+            .removals
+            .iter()
+            .find(|removal| removal.instance == generation)
+        {
+            Some(removal) => (
+                removal.destination.clone(),
+                removal
+                    .target
+                    .clone()
+                    .unwrap_or_else(|| removal.instance.clone()),
+            ),
+            None => (
+                self.destination.clone(),
+                self.target.clone().unwrap_or_else(|| generation.to_owned()),
+            ),
+        }
+    }
+
     /// What the change shows going with the generations it deletes.
     pub(crate) fn going(&self) -> impl Iterator<Item = Going> {
         self.lines.iter().filter_map(|line| {
             let Line::Goes { generation, what } = line else {
                 return None;
             };
+            let (place, own) = self.generation(generation);
             match what {
-                Gone::Object(object) => {
-                    // An update's generation is the current one, which no
-                    // removal names.
-                    let place = object.destination.clone().or_else(|| {
-                        self.removals
-                            .iter()
-                            .find(|removal| removal.instance == *generation)
-                            .map_or(self.destination.clone(), |removal| {
-                                removal.destination.clone()
-                            })
-                    });
-                    Some(Going::Object(place, object.address.clone()))
-                }
+                Gone::Object(object) => Some(Going::Object(
+                    object.destination.clone().or(place),
+                    object.address.clone(),
+                )),
                 Gone::Unseen(what) => Some(Going::Unseen(what.what.clone())),
+                Gone::Acts(act) => Some(Going::Acts(place, own, act.clone())),
                 Gone::Loses(_) | Gone::Spared(_) => None,
             }
         })
@@ -1400,6 +1467,8 @@ mod tests {
             loses: loses.map(str::to_owned),
             with: Vec::new(),
             kind: None,
+            held: None,
+            acts: Vec::new(),
         };
         let volume = Some("the data in its volume");
         let widgets = spelter_core::Unseen {

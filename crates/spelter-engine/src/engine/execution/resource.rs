@@ -377,7 +377,7 @@ impl Engine<'_> {
                     action,
                     adopting,
                     conditional: false,
-                    target: (key != target.instance).then_some(key),
+                    target: (key != target.instance).then(|| key.clone()),
                     ..planned.clone()
                 };
                 if !approver.amendment(Amendment { planned, now: &now }).await {
@@ -385,6 +385,33 @@ impl Engine<'_> {
                         "stopped before taking ownership of an existing target. Deploy again to review the adoption",
                     ));
                 }
+            }
+            // What a write that lands on an object already there takes
+            // with it, asked again just before it is made: only what the
+            // plan showed may go.
+            if action != Action::Replace && (target.observed.is_some() || !decided.takes.is_empty())
+            {
+                let again = self
+                    .patiently(&resource.id, || {
+                        provider.plan(spelter_core::PlanRequest {
+                            identity: identity(&target.instance),
+                            adopting,
+                            protected: resource.protect,
+                            prior: None,
+                            inputs: &veiled,
+                            differences: &[],
+                        })
+                    })
+                    .await?;
+                rows.ask_again(
+                    provider,
+                    (&resource.id, &target.instance),
+                    (&format!("writing {key}"), &key),
+                    &again.takes,
+                    planned.destination.as_deref(),
+                    false,
+                )
+                .await?;
             }
             let since = self.started(resource, action);
             let generation = Attempt {
@@ -472,11 +499,15 @@ impl Engine<'_> {
                         .target
                         .as_deref()
                         .unwrap_or(row.current().instance());
-                    rows.unshown(
+                    rows.ask_again(
+                        provider,
+                        (&resource.id, row.current().instance()),
                         (&format!("updating {own}"), own),
                         &again.takes,
                         planned.destination.as_deref(),
-                    )?;
+                        false,
+                    )
+                    .await?;
                 }
                 let since = self.started(resource, Action::Update);
                 // The row keeps the last confirmed inputs and attributes

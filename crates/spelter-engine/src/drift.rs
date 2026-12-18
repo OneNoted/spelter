@@ -338,6 +338,7 @@ impl Engine<'_> {
                 leftovers: 0,
                 removals: vec![],
                 lines: Vec::new(),
+                after: Vec::new(),
             });
             decided.push(Decided {
                 takes: Default::default(),

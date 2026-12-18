@@ -79,6 +79,9 @@ pub(crate) fn rust(advice: &Advice) -> String {
         Advice::ResolvedPolicies => "Use permissions FILE --json".to_owned(),
         Advice::Force { supply: true } => "Run deploy --force to supply it".to_owned(),
         Advice::Force { supply: false } => "Run deploy --force to review the change".to_owned(),
+        Advice::Lean { toolchain } => {
+            format!("Install the Lean toolchain {toolchain} with elan and put lean on PATH")
+        }
         other => other.plain(),
     }
 }
@@ -153,6 +156,9 @@ mod tests {
             Advice::ResolvedPolicies,
             Advice::Force { supply: true },
             Advice::Force { supply: false },
+            Advice::Lean {
+                toolchain: "leanprover/lean4:v4.0.0".into(),
+            },
         ];
         for deletion in deletions {
             all.push(Advice::TakeOrKeep {
@@ -183,7 +189,9 @@ mod tests {
                     && !plain.contains("cargo")
                     && !plain.contains("--")
                     && !plain.contains("::")
-                    && !plain.contains("json"),
+                    && !plain.contains("json")
+                    && !plain.contains("PATH")
+                    && !plain.contains("elan"),
                 "{plain}"
             );
             // The same words only where nothing is to be written.

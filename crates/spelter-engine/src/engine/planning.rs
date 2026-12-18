@@ -181,6 +181,7 @@ impl Engine<'_> {
             leftovers,
             removals: Vec::new(),
             lines: notes(action, diff.notes),
+            after: Vec::new(),
         };
         let fresh = |action| {
             let initial = if action == Action::Run {
@@ -302,18 +303,24 @@ impl Engine<'_> {
                         .await?;
                     if target.observed.is_some() {
                         adopting = true;
-                        result.attrs = self.foresee(current, provider, &veiled, true).await?;
+                        // Taking over what stands there takes what a
+                        // first create over it would.
+                        let (forecast, taken) =
+                            self.foresee(current, provider, &veiled, true).await?;
+                        result.attrs = forecast;
+                        result.diff.takes = taken;
                     }
                 }
                 if result.action != Action::Replace {
-                    // Only an update takes anything with it.
+                    // A write that lands on the object takes what its
+                    // provider foresaw; nothing else does.
                     let takes = std::mem::take(&mut result.diff.takes);
                     return Ok(Planned {
                         decided: Decided {
                             instance: row.current().instance().to_owned(),
                             delete_first: false,
                             expect,
-                            takes: if result.action == Action::Update {
+                            takes: if super::contents::takes_anything(result.action) {
                                 takes
                             } else {
                                 Default::default()
@@ -359,6 +366,7 @@ impl Engine<'_> {
             },
         };
         let candidate = identity(&instance);
+        let mut takes = spelter_core::Contents::default();
         let attrs = if let Some(props) = settled(&veiled.props) {
             let target = self
                 .target(
@@ -375,7 +383,7 @@ impl Engine<'_> {
             if row.is_none() && target.observed.is_some() {
                 change.action = Action::Adopt;
             }
-            let forecast = self
+            let (forecast, taken) = self
                 .foresee(
                     identity(&target.instance),
                     provider,
@@ -384,12 +392,18 @@ impl Engine<'_> {
                 )
                 .await?;
             instance = target.instance;
+            // A create that lands on an object already there, or that has
+            // the service act on another, takes what its write deletes; a
+            // replacement makes a new object and takes nothing.
+            if super::contents::takes_anything(change.action) {
+                takes = taken;
+            }
             forecast
         } else if row.is_some_and(|row| interrupted(row) || !row.retired().is_empty()) {
             // The address will decide which saved generation to resume.
             Tree::Leaf(Opaque::Unknown)
         } else {
-            self.foresee(candidate, provider, &veiled, false).await?
+            self.foresee(candidate, provider, &veiled, false).await?.0
         };
         Ok(Planned {
             change,
@@ -397,7 +411,7 @@ impl Engine<'_> {
                 instance,
                 delete_first,
                 expect,
-                takes: Default::default(),
+                takes,
             },
             attrs,
         })
@@ -639,6 +653,7 @@ impl Engine<'_> {
                 leftovers: 0,
                 removals: Vec::new(),
                 lines: Vec::new(),
+                after: Vec::new(),
             });
         }
         if !problems.is_empty() {

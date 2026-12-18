@@ -297,6 +297,10 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         Ok(self.provider.holds(&props))
     }
 
+    fn exists<'a>(&'a self, addresses: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>>> {
+        Box::pin(self.provider.exists(addresses))
+    }
+
     fn contents<'a>(
         &'a self,
         request: spelter_core::Delete<'a>,

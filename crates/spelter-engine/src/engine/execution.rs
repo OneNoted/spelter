@@ -42,6 +42,9 @@ struct Rows<'a> {
     /// What the plan showed going: every object it deletes, and every
     /// object and unseen thing it named going with one.
     shown: BTreeSet<Going>,
+    /// The objects the plan named going with each generation it deletes
+    /// or writes, by resource and generation.
+    named: BTreeMap<(String, String), Vec<Going>>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
     secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
 }
@@ -63,6 +66,32 @@ fn shown(changes: &[Change]) -> BTreeSet<Going> {
         shown.extend(change.going());
     }
     shown
+}
+
+/// The objects a plan named going with each generation, by resource and
+/// generation.
+fn named(changes: &[Change]) -> BTreeMap<(String, String), Vec<Going>> {
+    let mut named: BTreeMap<(String, String), Vec<Going>> = BTreeMap::new();
+    for change in changes {
+        for line in &change.lines {
+            let crate::plan::Line::Goes {
+                generation,
+                what: crate::plan::Gone::Object(object),
+            } = line
+            else {
+                continue;
+            };
+            let (place, _) = change.generation(generation);
+            named
+                .entry((change.id.clone(), generation.clone()))
+                .or_default()
+                .push(Going::Object(
+                    object.destination.clone().or(place),
+                    object.address.clone(),
+                ));
+        }
+    }
+    named
 }
 
 impl Rows<'_> {
@@ -114,21 +143,30 @@ impl Rows<'_> {
         Ok(result)
     }
 
-    /// Refuse what `doing` would now delete, as `contents` reports it at
-    /// `place`, that the plan did not show. An object that goes only with
-    /// others goes only if the plan showed each of them going, and the
-    /// object at `own` is the one deleted or updated itself.
-    fn unshown(
+    /// Refuse what `doing` would now delete, as `contents` reports it for
+    /// the generation `generation` of the resource `id`, at `own` and its
+    /// destination `place`, that the plan did not show: an object that
+    /// goes only with others goes only if the plan showed each of them
+    /// going, and the object at `own` is the one deleted or written
+    /// itself when `deleting`. Refuse too what the plan named going with it
+    /// that it no longer takes and that is still there: less than the plan
+    /// showed only ever means gone already.
+    async fn ask_again(
         &self,
+        provider: &dyn Provider,
+        (id, generation): (&str, &str),
         (doing, own): (&str, &str),
         contents: &spelter_core::Contents,
         place: Option<&str>,
+        deleting: bool,
     ) -> Result<()> {
-        let own = Going::Object(place.map(str::to_owned), own.to_owned());
-        let unshown: Vec<String> = Going::of(contents, place)
-            .into_iter()
+        let now = Going::of(contents, place, own);
+        let itself = Going::Object(place.map(str::to_owned), own.to_owned());
+        let unshown: Vec<String> = now
+            .iter()
             .filter(|(going, with)| {
-                *going != own
+                // A deletion takes its own object; a write must not.
+                (!deleting || *going != itself)
                     && !self.shown.contains(going)
                     && with.iter().all(|with| self.shown.contains(with))
             })
@@ -138,6 +176,44 @@ impl Rows<'_> {
             return Err(Error::conflict(format!(
                 "{doing} would now also delete {}, which the plan did not show. Plan again",
                 unshown.join(", ")
+            )));
+        }
+        let now: BTreeSet<&Going> = now.iter().map(|(going, _)| going).collect();
+        let left: Vec<&Going> = self
+            .named
+            .get(&(id.to_owned(), generation.to_owned()))
+            .into_iter()
+            .flatten()
+            .filter(|going| !now.contains(going))
+            .collect();
+        if left.is_empty() {
+            return Ok(());
+        }
+        // Only the provider of this destination can say whether an object
+        // there is gone; what is elsewhere is taken to be there.
+        let here: Vec<String> = left
+            .iter()
+            .filter_map(|going| match going {
+                Going::Object(at, address) if at.as_deref() == place => Some(address.clone()),
+                _ => None,
+            })
+            .collect();
+        let there = self.engine.patiently(id, || provider.exists(&here)).await?;
+        let mut stays: Vec<String> = here
+            .iter()
+            .zip(there)
+            .filter(|(_, there)| *there)
+            .map(|(address, _)| address.clone())
+            .collect();
+        stays.extend(
+            left.iter()
+                .filter(|going| !matches!(going, Going::Object(at, _) if at.as_deref() == place))
+                .map(|going| going.to_string()),
+        );
+        if !stays.is_empty() {
+            return Err(Error::conflict(format!(
+                "{doing} would now leave {}, which the plan showed going with it. Plan again",
+                stays.join(", ")
             )));
         }
         Ok(())
@@ -511,6 +587,7 @@ impl Engine<'_> {
             rows: RefCell::new(initial),
             claims: RefCell::new(work.claims),
             shown: shown(&planned),
+            named: named(&planned),
             secret_inputs: document
                 .resources
                 .iter()
@@ -673,6 +750,15 @@ impl Engine<'_> {
                     orphan,
                     upstream,
                 });
+            }
+            // What lets go of an object another deletion takes goes first,
+            // as if it depended on the one that takes it.
+            for change in planned.iter() {
+                for first in &change.after {
+                    if let Some(item) = doomed.iter_mut().find(|item| item.row.id() == first) {
+                        item.upstream.insert(change.id.clone());
+                    }
+                }
             }
             self.delete_all(&rows, doomed, &mut done, &mut failures)
                 .await;

@@ -76,11 +76,15 @@ impl Engine<'_> {
         let contents = self
             .patiently(row.id(), || provider.contents(request))
             .await?;
-        rows.unshown(
+        rows.ask_again(
+            provider,
+            (row.id(), old),
             (&format!("deleting {own}"), &own),
             &contents,
             place.as_deref(),
+            true,
         )
+        .await
     }
 
     /// Delete one generation of a resource from the cloud. It is found

@@ -262,12 +262,18 @@ pub struct Planned {
     /// the old one stops working". The plan prints each under the change.
     /// Ignored when the change turns out to do nothing.
     pub notes: Vec<String>,
-    /// What the service deletes because of this update, as
+    /// What the service deletes because of this write, as
     /// [`Provider::contents`] reports it for a deletion: the claims a
-    /// StatefulSet's scale-down deletes, and their volumes. The object
-    /// itself stays. The engine decides from it as it does for a deletion,
-    /// with the program's current word on the resource. Ignored unless
-    /// the effect is [`Effect::Update`].
+    /// StatefulSet's scale-down deletes, and their volumes, or the runs a
+    /// shorter history keeps no more. It counts for every write that lands
+    /// on an object already there: an update, an adoption, and a create
+    /// that resumes one an interrupted deploy made, and for a write that
+    /// makes the service act on another object, such as an autoscaler's
+    /// bound on what it scales. The engine decides from it as it does for
+    /// a deletion, with the program's current word on the resource. An
+    /// object at the resource's own address means the write makes the
+    /// service delete the object itself, which the plan keeps, and is
+    /// refused. Ignored for a replacement.
     pub takes: Contents,
 }
 
@@ -345,7 +351,10 @@ pub struct Contents {
     /// Every other object that the service deletes along with it and that
     /// someone could miss, such as what is in a namespace, each once.
     /// Leave out what the service made for the object by itself and nobody
-    /// would miss, such as the pods of a deployment.
+    /// would miss, such as the pods of a deployment. The object itself may
+    /// be here too, with what it [`loses`](Inside::loses), so that its own
+    /// loss is decided like any other: a volume whose reclaim policy
+    /// deletes its storage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<Inside>,
     /// What the provider could not look into. Whatever is there goes too.
@@ -363,6 +372,26 @@ pub struct Contents {
     /// and is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits: Vec<Inside>,
+    /// Controllers that act on the object itself as it goes, which the
+    /// provider can name and not look into, each as a noun: "finalizer
+    /// example.org/drop". The plan says each under the deletion, and that
+    /// what it does is not shown; it needs no word, since the program
+    /// declares the object and removes it. What acts on an object that
+    /// goes along with this one is in that object's [`Inside::acts`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acts: Vec<String>,
+}
+
+impl Contents {
+    /// Nothing goes, nothing could not be looked into, nothing is waited
+    /// for and nothing acts.
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+            && self.unseen.is_empty()
+            && self.spared.is_empty()
+            && self.waits.is_empty()
+            && self.acts.is_empty()
+    }
 }
 
 /// An object deleted along with another.
@@ -377,24 +406,39 @@ pub struct Inside {
     /// object deleted. `None` for the same destination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
-    /// What deleting it destroys of its own, as [`Provider::holds`] says
-    /// it. This marks the object as holding data: deleting it then needs
-    /// the program's word. Keep it narrow, or the word is said by habit.
-    /// Say one loss once: a volume that goes with its claim loses the
-    /// claim's data, which the claim already says.
+    /// The data that is lost when it goes, in a few words that finish
+    /// "and ...": "the data in it". This is where a loss is decided: an
+    /// object that says one is refused unless a deletion or an update that
+    /// takes it carries the program's word. Put the loss on the object
+    /// that holds the data, and only there: a volume whose reclaim policy
+    /// deletes it says it, and the claim bound to it, which holds nothing
+    /// of its own, does not. Keep it narrow, or the word is said by habit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loses: Option<String>,
     /// It goes only if each of these goes too, by address at its own
     /// destination: an object with several owners goes when the last one
     /// goes. The engine decides from the plan whether they all go. Empty
     /// for an object that goes whatever else stays, such as what is in a
-    /// namespace.
+    /// namespace. One of these whose own deletion does not report this
+    /// object lets it go rather than take it, so the engine deletes that
+    /// one first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with: Vec<String>,
     /// What kind of object it is, as a person reads it: `core/Secret`. A
     /// plan counts many of one kind rather than name each in its text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Who else holds it, as far as the object says, in words that finish
+    /// "it is held by ...": "stack shop, stage prod". A plan never deletes
+    /// what another stack holds, with the program's word or without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// Controllers that act on it as it goes, as [`Contents::acts`] names
+    /// them. When the plan deletes the object itself, its own deletion
+    /// says them. Otherwise they could not be looked into, and need the
+    /// program's word on a deletion that takes the object.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acts: Vec<String>,
 }
 
 impl Inside {
@@ -407,6 +451,8 @@ impl Inside {
             loses: None,
             with: Vec::new(),
             kind: None,
+            held: None,
+            acts: Vec::new(),
         }
     }
 }
@@ -425,6 +471,19 @@ pub struct Unseen {
     /// Why, in a few words: "this identity may not list them", "its API
     /// service is not available".
     pub why: String,
+}
+
+impl Unseen {
+    /// What the controller named `act` does when the object at `address`
+    /// goes, which could not be looked into: the words a plan says for an
+    /// [`Inside::acts`], and that a provider says for one it does not name.
+    pub fn acting(act: &str, address: &str) -> Self {
+        Unseen {
+            what: format!("what the controller of {act} does when {address} goes"),
+            why: "a controller acts on the object as it goes, and no plan can see what that does"
+                .into(),
+        }
+    }
 }
 
 /// A schema upgrade sees only the recorded properties. Identity, ownership,
@@ -553,11 +612,29 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// What deleting this generation destroys of its own, in a few words
-    /// that finish "this also deletes ...": "the data in its volume".
-    /// `None` for an object that holds nothing of its own. Answer from the
-    /// props alone.
+    /// that finish "this also deletes ...": "every message in it not yet
+    /// delivered". `None` for an object that holds nothing of its own.
+    /// Answer from the props alone.
+    ///
+    /// This is said, never decided: the plan prints it under the deletion
+    /// and refuses nothing for it, since the program removes the object.
+    /// What protects an object's own data is its removal policy: retain a
+    /// kind that holds data by default. A loss the plan must refuse
+    /// without the program's word goes in [`Contents::objects`], as the
+    /// [`Inside::loses`] of the object that holds the data, the object
+    /// itself included.
     fn holds(&self, _identity: Identity<'_>, _props: &Sealed) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Whether each object at `addresses`, at this provider's destination,
+    /// is still there, in order: objects this provider reported going
+    /// with one of its deletions. A plan showed them going, and a deletion
+    /// asked again no longer takes them; that may only mean they are gone
+    /// already. One being deleted already is gone. The default answers
+    /// that each is there, so that the deletion is refused.
+    fn exists<'a>(&'a self, addresses: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>>> {
+        Box::pin(async move { Ok(vec![true; addresses.len()]) })
     }
 
     /// What else the service deletes along with this generation, deleted

@@ -124,6 +124,11 @@ pub enum Advice {
         /// It supplies a secret.
         supply: bool,
     },
+    /// A check that runs Lean cannot find the toolchain it needs.
+    Lean {
+        /// The toolchain, as its pin names it.
+        toolchain: String,
+    },
 }
 
 impl Advice {
@@ -217,6 +222,7 @@ impl Advice {
             Advice::Force { supply: false } => {
                 "Deploy, reviewing every object again, to review the change".to_owned()
             }
+            Advice::Lean { toolchain } => format!("Install Lean {toolchain} where this runs"),
         }
     }
 }

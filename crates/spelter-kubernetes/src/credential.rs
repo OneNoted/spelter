@@ -317,7 +317,8 @@ impl Provider<RandomSecret> for Kubernetes {
             &target.props.name,
         );
         let finalizers = meta.metadata.finalizers.clone().unwrap_or_default();
-        self.owned_contents(read, (&uid, &address, &finalizers))
+        let stack = format!("{}/{}", target.identity.stack, target.identity.stage);
+        self.owned_contents(read, stack, (&uid, &address, &finalizers))
             .await
     }
 

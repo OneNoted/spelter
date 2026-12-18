@@ -1,7 +1,8 @@
 //! Check a project-owned Lean file separately from saved-plan verification.
 use std::{fmt::Write, fs, path::Path};
 
-use super::{CHECKER, Permissions, TOOLCHAIN, lean};
+use super::{CHECKER, Permissions, lean, unavailable};
+use crate::Advice;
 use serde_json::Value;
 use spelter_core::{Error, Result};
 
@@ -22,6 +23,16 @@ impl Permissions {
     /// The policy is executable Lean code. Only call this with a trusted file.
     /// No other files (including local .olean files) travel with it.
     pub fn check_theorems(&self, file: &Path) -> Result<String> {
+        self.check_theorems_with(file, Advice::plain)
+    }
+
+    /// [`Permissions::check_theorems`], with what to do in the words of
+    /// `advise`.
+    pub fn check_theorems_with(
+        &self,
+        file: &Path,
+        advise: fn(&Advice) -> String,
+    ) -> Result<String> {
         let policy = fs::read_to_string(file)
             .map_err(|e| Error::invalid(format!("cannot read {}: {e}", file.display())))?;
         let home = tempfile::tempdir()?;
@@ -42,12 +53,10 @@ impl Permissions {
             } else {
                 command.arg("-o").arg(format!("{name}.olean"));
             }
-            let output = command.arg(path).output().map_err(|e| {
-                Error::invalid(format!(
-                    "cannot run Lean ({e}). Install {} and put lean on PATH",
-                    TOOLCHAIN.trim()
-                ))
-            })?;
+            let output = command
+                .arg(path)
+                .output()
+                .map_err(|_| unavailable("the policy's theorems", advise))?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             if name == "Policy" {
                 for line in stdout.lines() {

@@ -218,11 +218,16 @@ impl<R: Resource> Forecast<R> {
         self
     }
 
-    /// What the service deletes because of this update, as
+    /// What the service deletes because of this write, as
     /// [`Provider::contents`] says it for a deletion: the claims that a
     /// StatefulSet's scale-down deletes. Spelter decides from it as it
     /// does for a deletion, by the program's current word on the resource,
-    /// and names it under the change. Only an update takes anything.
+    /// and names it under the change. It counts for any write that lands
+    /// on an object already there, a create that resumes one or an
+    /// adoption included, and for one that makes the service act on
+    /// another object. The object's own address here means the write makes
+    /// the service delete the object itself, which is refused. A
+    /// replacement takes nothing.
     pub fn takes(mut self, contents: spelter_core::Contents) -> Self {
         self.takes = contents;
         self
@@ -404,13 +409,29 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     }
 
     /// What deleting this object destroys of its own, in a few words that
-    /// finish the sentence "this also deletes ...": "the data in its
-    /// volume", "its log history". `None` for an object that holds nothing
-    /// of its own. Answer from the props alone. A plan shows it wherever it
-    /// deletes or replaces the object, so a reviewer cannot miss that data
-    /// goes.
+    /// finish the sentence "this also deletes ...": "its log history".
+    /// `None` for an object that holds nothing of its own. Answer from the
+    /// props alone. A plan shows it wherever it deletes or replaces the
+    /// object, so a reviewer cannot miss that data goes.
+    ///
+    /// It is said, never decided: nothing is refused for it. Retain a kind
+    /// that holds data by default, so that the program's removal policy
+    /// protects it. A loss that the plan must refuse without the program's
+    /// word goes in [`contents`](Provider::contents), as the `loses` of
+    /// the object that holds the data, which may be the object itself.
     fn holds(&self, _props: &R::Props) -> Option<String> {
         None
+    }
+
+    /// Whether each object at `addresses` is still there, in order: objects
+    /// that [`contents`](Provider::contents) reported going with one of
+    /// this provider's deletions, which a deletion asked again no longer
+    /// takes. That may only mean they are gone already; one being deleted
+    /// already is gone. The default answers that each is there, which
+    /// refuses the deletion.
+    fn exists(&self, addresses: &[String]) -> impl Future<Output = Result<Vec<bool>>> + Send {
+        let there = vec![true; addresses.len()];
+        async move { Ok(there) }
     }
 
     /// What else the service deletes along with the object, deleted for

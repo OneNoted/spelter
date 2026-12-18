@@ -220,18 +220,6 @@ impl Manifest {
         )
     }
 
-    /// What deleting the object destroys of its own, to finish "this also
-    /// deletes ...", or `None` for an object whose deletion loses nothing
-    /// it holds. What else goes with it, such as a namespace's objects or
-    /// a StatefulSet's claims, is read from the cluster as other objects.
-    pub(crate) fn holds(&self) -> Option<String> {
-        holds(
-            self.group_version().0,
-            self.kind(),
-            self.0["spec"]["persistentVolumeReclaimPolicy"].as_str(),
-        )
-    }
-
     /// Why this object cannot take the place of `before`, the object last
     /// deployed under the same ID, or `None` if it can. An ID names one
     /// object, and a replacement deletes or keeps the old object by the new
@@ -273,22 +261,6 @@ impl Manifest {
             before.key(),
             self.key(),
         )))
-    }
-}
-
-/// What deleting an object of this kind destroys of its own: a claim's
-/// data, or the storage behind a volume whose reclaim policy deletes it.
-/// Kubernetes' own default applies where the volume says nothing: a volume
-/// declared by hand is retained.
-pub(crate) fn holds(group: &str, kind: &str, reclaim: Option<&str>) -> Option<String> {
-    match (group, kind) {
-        ("", "PersistentVolumeClaim") => Some("the data in its volume".into()),
-        ("", "PersistentVolume") => match reclaim.unwrap_or("Retain") {
-            "Delete" => Some("the storage behind it".into()),
-            "Recycle" => Some("the data on it, which Recycle scrubs".into()),
-            _ => None,
-        },
-        _ => None,
     }
 }
 

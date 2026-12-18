@@ -165,6 +165,11 @@ fn first_line(message: &str) -> &str {
     message.lines().next().unwrap_or_default()
 }
 
+/// Whether a Job's status says it finished as `kind`: Complete or Failed.
+pub(crate) fn finished(status: &Value, kind: &str) -> bool {
+    condition(status, kind, "True").is_some()
+}
+
 /// The first condition of this type and status.
 fn condition<'a>(status: &'a Value, kind: &str, truth: &str) -> Option<&'a Value> {
     status["conditions"]
@@ -1255,8 +1260,8 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         Ok(props.manifest.key())
     }
 
-    fn holds(&self, props: &crate::ObjectProps) -> Option<String> {
-        props.manifest.holds()
+    async fn exists(&self, addresses: &[String]) -> Result<Vec<bool>> {
+        self.present(addresses).await
     }
 
     /// What Kubernetes deletes along with the object: everything in a
@@ -1348,6 +1353,8 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             }
             _ => req.identity.instance.to_owned(),
         };
+        // What the server would leave, by its dry run.
+        let mut dry = None;
         if replacing {
             validate_fresh(&api, manifest, req.identity.into()).await?;
         } else if !waiting_for_ns || self.namespace_exists(manifest.namespace().unwrap()).await? {
@@ -1362,6 +1369,13 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 secrets.as_deref(),
             )
             .await?;
+            let submitted = match submitted {
+                Ok(after) => {
+                    dry = Some(after);
+                    Ok(())
+                }
+                Err(status) => Err(status),
+            };
             if let Err(status) = submitted {
                 let live = serde_json::to_value(&current)?;
                 let causes: Vec<_> = status.details.iter().flat_map(|d| &d.causes).collect();
@@ -1378,14 +1392,15 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 return Err(refused(&api, manifest, req.identity.into(), &status).await?);
             }
         }
-        // What an update deletes: the claims a StatefulSet's scale-down
-        // gives up.
+        // What the write has the service delete, from what the server would
+        // leave: an update, a create that resumes or an adoption that lands
+        // on the object there, or a write that bounds another.
         let mut forecast = req.forecast().know(|out| &out.name, &name);
-        if req.prior.is_some()
-            && let Some(live) = &current
-            && (manifest.group_version().0, manifest.kind()) == ("apps", "StatefulSet")
-        {
-            forecast = forecast.takes(self.scaled_away(manifest, live).await?);
+        if let Some(after) = &dry {
+            forecast = forecast.takes(
+                self.written(manifest, req.identity.into(), after, current.as_ref())
+                    .await?,
+            );
         }
         Ok(forecast)
     }
@@ -1531,9 +1546,17 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             }
             if object.metadata.deletion_timestamp.is_none() {
                 let group = manifest.group_version().0;
-                let revision = if (group, manifest.kind())
-                    == ("apiextensions.k8s.io", "CustomResourceDefinition")
+                let definition = (group, manifest.kind())
+                    == ("apiextensions.k8s.io", "CustomResourceDefinition");
+                // What names it as owner stays only once the garbage
+                // collector watches its kind.
+                if (handover || cluster || definition)
+                    && let Some(uid) = &object.metadata.uid
                 {
+                    self.orphan_safe(&BTreeSet::from([uid.clone()]), &manifest.key())
+                        .await?;
+                }
+                let revision = if definition {
                     orphaning(&api, &object).await?
                 } else {
                     object.clone()

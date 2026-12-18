@@ -5,6 +5,18 @@ use serde_json::Value;
 use spelter_core::{Error, Result};
 
 use super::{AuthorizedEffect, Permissions, Receipt, SavedPlan};
+use crate::Advice;
+
+/// What to write when Lean cannot run, in the words of `advise`.
+fn unavailable(what: &str, advise: fn(&Advice) -> String) -> Error {
+    let toolchain = TOOLCHAIN.trim().to_owned();
+    Error::invalid(format!(
+        "cannot run {what}: it needs Lean {toolchain}, which is not available here. {}",
+        advise(&Advice::Lean {
+            toolchain: toolchain.clone()
+        })
+    ))
+}
 
 impl AuthorizedEffect {
     fn projection(&self) -> Value {
@@ -25,8 +37,10 @@ pub(super) fn prove(
     previous: &[AuthorizedEffect],
     requested: &[AuthorizedEffect],
     receipt: bool,
+    advise: fn(&Advice) -> String,
 ) -> Result<()> {
-    run_checker(serde_json::json!({
+    run_checker(
+        serde_json::json!({
         "receipt":receipt,
         "previous":previous.iter().map(AuthorizedEffect::projection).collect::<Vec<_>>(),
         "authorization":{
@@ -34,7 +48,9 @@ pub(super) fn prove(
             "approved":approved.iter().map(AuthorizedEffect::projection).collect::<Vec<_>>(),
             "requested":requested.iter().map(AuthorizedEffect::projection).collect::<Vec<_>>(),
         }
-    }))
+        }),
+        advise,
+    )
 }
 
 mod policy;
@@ -56,16 +72,11 @@ fn lean(home: &Path) -> Command {
 
 /// Run the pinned checker with data only. Never load a proof or import path
 /// supplied in the saved plan, project directory or caller's Lean environment.
-fn run_checker(payload: Value) -> Result<()> {
+fn run_checker(payload: Value, advise: fn(&Advice) -> String) -> Result<()> {
     use std::{io::Write, process::Stdio};
     let home = tempfile::tempdir()?;
     std::fs::write(home.path().join("Approval.lean"), CHECKER)?;
-    let unavailable = || {
-        Error::invalid(format!(
-            "cannot run the approval checker. Install {} and put lean on PATH",
-            TOOLCHAIN.trim()
-        ))
-    };
+    let unavailable = || unavailable("the approval checker", advise);
     let mut child = lean(home.path())
         .args(["--run", "Approval.lean"])
         .stdin(Stdio::piped())
@@ -90,6 +101,15 @@ fn run_checker(payload: Value) -> Result<()> {
 impl SavedPlan {
     /// Run the executable Lean policy on the actual candidate operations.
     pub fn prove(&self, effects: &[AuthorizedEffect]) -> Result<()> {
+        self.prove_with(effects, Advice::plain)
+    }
+
+    /// [`SavedPlan::prove`], with what to do in the words of `advise`.
+    pub fn prove_with(
+        &self,
+        effects: &[AuthorizedEffect],
+        advise: fn(&Advice) -> String,
+    ) -> Result<()> {
         prove(
             self.digest(),
             self.digest(),
@@ -97,11 +117,23 @@ impl SavedPlan {
             &[],
             effects,
             false,
+            advise,
         )
     }
+
     /// Independently check both links, from review to locked preflight and
     /// from preflight to the provider calls recorded in the receipt.
     pub fn prove_receipt(&self, receipt: &Receipt) -> Result<()> {
+        self.prove_receipt_with(receipt, Advice::plain)
+    }
+
+    /// [`SavedPlan::prove_receipt`], with what to do in the words of
+    /// `advise`.
+    pub fn prove_receipt_with(
+        &self,
+        receipt: &Receipt,
+        advise: fn(&Advice) -> String,
+    ) -> Result<()> {
         prove(
             self.digest(),
             &receipt.approval,
@@ -109,6 +141,7 @@ impl SavedPlan {
             &receipt.previous,
             &receipt.requested,
             false,
+            advise,
         )?;
         prove(
             self.digest(),
@@ -117,6 +150,7 @@ impl SavedPlan {
             &[],
             &receipt.effects,
             true,
+            advise,
         )
     }
 }
@@ -125,12 +159,20 @@ impl Permissions {
     /// Independently check the permission allowlist with the bundled Lean
     /// checker. This is separate from verifying the effects in an approval.
     pub fn prove(&self, permitted: &Self) -> Result<()> {
-        run_checker(serde_json::json!({
-            "policy": {
-                "permitted": permitted.projection()?,
-                "requested": self.projection()?,
-            }
-        }))
+        self.prove_with(permitted, Advice::plain)
+    }
+
+    /// [`Permissions::prove`], with what to do in the words of `advise`.
+    pub fn prove_with(&self, permitted: &Self, advise: fn(&Advice) -> String) -> Result<()> {
+        run_checker(
+            serde_json::json!({
+                "policy": {
+                    "permitted": permitted.projection()?,
+                    "requested": self.projection()?,
+                }
+            }),
+            advise,
+        )
     }
 
     fn projection(&self) -> Result<Value> {

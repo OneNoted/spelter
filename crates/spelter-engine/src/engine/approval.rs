@@ -635,7 +635,10 @@ impl Engine<'_> {
             let plan = engine.plan_pinned(&document, Some(saved)).await?;
             let previous = saved.check_base(&plan.work.rows)?;
             let candidate = engine.review(&plan).await?;
-            let guard = saved.authorize(&candidate, previous, proof)?;
+            let guard = saved.authorize(&candidate, previous, proof, self.options.advise)?;
+            engine
+                .gone_already(&saved.review.changes, &candidate.changes)
+                .await?;
             let deployed = engine
                 .execute(writer, plan, &ApprovePlanned, Some(&guard))
                 .await?;
@@ -654,6 +657,7 @@ impl Engine<'_> {
                     &[],
                     &receipt.effects,
                     true,
+                    self.options.advise,
                 )
                 .map_err(|e| e.context("deployment finished but receipt verification failed"))?;
             }
@@ -663,12 +667,69 @@ impl Engine<'_> {
     }
 }
 
+impl Engine<'_> {
+    /// Refuse a saved plan whose review named an object going that applying
+    /// it no longer takes, unless that object is gone already: a plan may
+    /// take less than its review showed only because something went first.
+    async fn gone_already(&self, saved: &[Change], candidate: &[Change]) -> Result<()> {
+        use crate::plan::{Gone, Line};
+        for old in saved {
+            let Some(new) = candidate.iter().find(|change| change.id == old.id) else {
+                continue;
+            };
+            let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for line in &old.lines {
+                if let Line::Goes {
+                    generation,
+                    what: Gone::Object(object),
+                } = line
+                    && !new.lines.contains(line)
+                {
+                    left.entry(generation.clone())
+                        .or_default()
+                        .push(object.address.clone());
+                }
+            }
+            for (generation, addresses) in left {
+                let config = old
+                    .removals
+                    .iter()
+                    .find(|removal| removal.instance == generation)
+                    .map_or(&old.provider, |removal| &removal.provider);
+                let provider = self.provider(&old.kind, config)?;
+                let there = self
+                    .patiently(&old.id, || provider.exists(&addresses))
+                    .await?;
+                let stays: Vec<&String> = addresses
+                    .iter()
+                    .zip(there)
+                    .filter(|(_, there)| *there)
+                    .map(|(address, _)| address)
+                    .collect();
+                if !stays.is_empty() {
+                    return Err(Error::conflict(format!(
+                        "{} would now leave {}, which the review showed going with it. Plan again",
+                        old.id,
+                        stays
+                            .iter()
+                            .map(|address| address.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SavedPlan {
     fn authorize(
         &self,
         candidate: &Review,
         previous: Vec<AuthorizedEffect>,
         proof: bool,
+        advise: fn(&crate::Advice) -> String,
     ) -> Result<Guard<'_>> {
         let saved = &self.review;
         if candidate.state != saved.state
@@ -725,6 +786,7 @@ impl SavedPlan {
                 &previous,
                 &allowed,
                 false,
+                advise,
             )?;
         }
         Ok(Guard {

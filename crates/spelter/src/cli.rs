@@ -512,12 +512,12 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 let receipt: Receipt = serde_json::from_slice(&std::fs::read(path)?)?;
                 saved.verify_receipt(&receipt)?;
                 if proof {
-                    saved.prove_receipt(&receipt)?;
+                    saved.prove_receipt_with(&receipt, crate::advice::rust)?;
                 }
                 (Some(receipt.effects.len()), Some(receipt.previous.len()))
             } else {
                 if proof {
-                    saved.prove(&saved.effects())?;
+                    saved.prove_with(&saved.effects(), crate::advice::rust)?;
                 }
                 (None, None)
             };
@@ -706,7 +706,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         }
         Command::Prove { file } => {
             let permissions = app.graph(&options).await?.permissions();
-            let report = permissions.check_theorems(&file)?;
+            let report = permissions.check_theorems_with(&file, crate::advice::rust)?;
             write_report(|out| {
                 write!(out, "{report}")?;
                 writeln!(
@@ -899,6 +899,7 @@ mod tests {
         };
         let planned = spelter_engine::Change {
             lines: Vec::new(),
+            after: Vec::new(),
             provider: Default::default(),
             destination: None,
             id: "Site".into(),

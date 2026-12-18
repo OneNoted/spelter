@@ -47,7 +47,7 @@ use kube::{
 };
 use spelter::{Contents, DeleteReason, Error, Inside, Result, Unseen};
 
-use crate::manifest::{holds, key};
+use crate::manifest::{STACK, key};
 use crate::object::classify;
 use crate::{Kubernetes, ObjectAttrs, ObjectProps};
 
@@ -320,14 +320,32 @@ fn foreign(finalizers: &[String]) -> impl Iterator<Item = &String> {
     })
 }
 
-/// What a finalizer's controller does when `address` goes, which could
-/// not be looked into.
-fn finalized(finalizer: &str, address: &str) -> Unseen {
-    Unseen {
-        what: format!("what the finalizer {finalizer} on {address} has its controller do"),
-        why: "a controller acts on the object as it goes, and no plan can see what that does"
-            .into(),
+/// A finalizer's controller, as a plan names it: "finalizer
+/// example.org/drop".
+fn act(finalizer: &str) -> String {
+    format!("finalizer {finalizer}")
+}
+
+/// The controllers of the finalizers on an object that no part of
+/// Kubernetes sets, unless it is being deleted already: they act whatever
+/// a plan does.
+fn acting(finalizers: &[String], deleting: bool) -> Vec<String> {
+    if deleting {
+        return Vec::new();
     }
+    foreign(finalizers)
+        .map(|finalizer| act(finalizer))
+        .collect()
+}
+
+/// Who holds an object, by the stack and stage its annotations name, as a
+/// plan says it, when that is not `ours`: another stack's object.
+fn held(marks: Option<&str>, ours: &str) -> Option<String> {
+    let marks = marks.filter(|marks| *marks != ours)?;
+    Some(match marks.rsplit_once('/') {
+        Some((stack, stage)) => format!("stack {stack}, stage {stage}"),
+        None => format!("stack {marks}"),
+    })
 }
 
 impl Unnamed {
@@ -441,6 +459,11 @@ struct Listed {
     /// It is being deleted already: its controller acts whatever a plan
     /// does.
     deleting: bool,
+    /// What Kubernetes puts in every namespace: it goes only with the
+    /// namespace.
+    everywhere: bool,
+    /// The stack and stage its annotations name, as `stack/stage`.
+    marks: Option<String>,
     /// Its kind, as discovery serves it.
     resource: usize,
 }
@@ -449,8 +472,13 @@ struct Listed {
 /// order every time, and what could not be looked into.
 #[derive(Debug, Default)]
 pub(crate) struct Namespaced {
+    namespace: String,
     objects: Vec<Listed>,
     unseen: Vec<Unseen>,
+    /// The namespaced kinds, by group and kind, that could not be listed,
+    /// and the groups whose discovery is stale.
+    refused: BTreeSet<(String, String)>,
+    stale: BTreeSet<String>,
     /// The namespaced kinds read, and the cluster-scoped ones, for owners
     /// outside the namespace.
     kinds: Vec<ApiResource>,
@@ -466,10 +494,23 @@ type Read = Shared<BoxFuture<'static, Arc<Result<Namespaced>>>>;
 /// deletion sees what is there then.
 pub(crate) type Reads = Arc<Mutex<HashMap<String, Read>>>;
 
+/// The kinds the API server serves.
+#[derive(Default)]
+pub(crate) struct Discovered {
+    /// Every namespaced kind that can be listed.
+    kinds: Vec<ApiResource>,
+    /// Every cluster-scoped kind that can be read.
+    cluster: Vec<ApiResource>,
+    /// What could not be discovered.
+    unseen: Vec<Unseen>,
+    /// The groups whose discovery is stale.
+    stale: BTreeSet<String>,
+}
+
 /// The kinds the API server serves: every namespaced kind that can be
 /// listed, every cluster-scoped kind that can be read, and what could not
 /// be discovered.
-async fn discover(client: &Client) -> Result<(Vec<ApiResource>, Vec<ApiResource>, Vec<Unseen>)> {
+pub(crate) async fn discover(client: &Client) -> Result<Discovered> {
     let (apis, core) = tokio::join!(
         client.list_api_groups_aggregated(),
         client.list_core_api_versions_aggregated()
@@ -480,6 +521,7 @@ async fn discover(client: &Client) -> Result<(Vec<ApiResource>, Vec<ApiResource>
     let mut kinds = BTreeMap::new();
     let mut cluster = BTreeMap::new();
     let mut unseen = Vec::new();
+    let mut stale_groups = BTreeSet::new();
     for group in core.items.into_iter().chain(apis.items) {
         let name = group
             .metadata
@@ -490,6 +532,7 @@ async fn discover(client: &Client) -> Result<(Vec<ApiResource>, Vec<ApiResource>
             let number = version.version.unwrap_or_default();
             if version.freshness.as_deref() == Some("Stale") {
                 unseen.push(stale(&name, &number));
+                stale_groups.insert(name.clone());
                 continue;
             }
             for resource in version.resources {
@@ -520,19 +563,18 @@ async fn discover(client: &Client) -> Result<(Vec<ApiResource>, Vec<ApiResource>
             }
         }
     }
-    Ok((
-        kinds.into_values().collect(),
-        cluster.into_values().collect(),
+    Ok(Discovered {
+        kinds: kinds.into_values().collect(),
+        cluster: cluster.into_values().collect(),
         unseen,
-    ))
+        stale: stale_groups,
+    })
 }
 
 /// Discovery one group at a time, for an API server that does not serve
 /// it aggregated. A group version whose service is not available answers
 /// 503, and could not be looked into.
-async fn discover_by_group(
-    client: &Client,
-) -> Result<(Vec<ApiResource>, Vec<ApiResource>, Vec<Unseen>)> {
+async fn discover_by_group(client: &Client) -> Result<Discovered> {
     let mut versions = Vec::new();
     for version in client.list_core_api_versions().await?.versions {
         versions.push((String::new(), version));
@@ -554,11 +596,13 @@ async fn discover_by_group(
     let mut kinds = BTreeMap::new();
     let mut cluster = BTreeMap::new();
     let mut unseen = Vec::new();
+    let mut stale_groups = BTreeSet::new();
     for ((group, version), list) in versions.iter().zip(join_all(lists).await) {
         let list = match list {
             Ok(list) => list,
             Err(kube::Error::Api(status)) if status.code == 503 => {
                 unseen.push(stale(group, version));
+                stale_groups.insert(group.clone());
                 continue;
             }
             Err(error) => return Err(classify(error)),
@@ -587,11 +631,12 @@ async fn discover_by_group(
             }
         }
     }
-    Ok((
-        kinds.into_values().collect(),
-        cluster.into_values().collect(),
+    Ok(Discovered {
+        kinds: kinds.into_values().collect(),
+        cluster: cluster.into_values().collect(),
         unseen,
-    ))
+        stale: stale_groups,
+    })
 }
 
 fn api_version(group: &str, version: &str) -> String {
@@ -624,7 +669,13 @@ const SNAPSHOTS: &str = "snapshot.storage.k8s.io";
 /// Read everything in a namespace that someone could miss or that can own
 /// another object, kind by kind, at once.
 async fn read(client: Client, namespace: String) -> Result<Namespaced> {
-    let (resources, cluster, mut unseen) = discover(&client).await?;
+    let Discovered {
+        kinds: resources,
+        cluster,
+        mut unseen,
+        stale,
+    } = discover(&client).await?;
+    let mut forbidden = BTreeSet::new();
     let kinds: Vec<ApiResource> = resources
         .into_iter()
         .filter(|resource| listed(&resource.group, &resource.kind))
@@ -665,6 +716,7 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
             // Not served, or not listable after all.
             Err(kube::Error::Api(status)) if matches!(status.code, 404 | 405) => continue,
             Err(error) => {
+                forbidden.insert((resource.group.clone(), resource.kind.clone()));
                 let what = if resource.group.is_empty() && resource.kind == "PersistentVolumeClaim"
                 {
                     format!("the PersistentVolumeClaims in namespace {namespace}")
@@ -681,6 +733,7 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
         for (meta, data) in items {
             let (group, kind) = (&resource.group, &resource.kind);
             let name = meta.name.clone().unwrap_or_default();
+            let row = unnamed(group, kind, &meta);
             objects.push(Listed {
                 group: group.clone(),
                 kind: kind.clone(),
@@ -698,8 +751,13 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
                         name: owner.name.clone(),
                     })
                     .collect(),
-                unnamed: unnamed(group, kind, &meta).is_some() || meta.deletion_timestamp.is_some(),
+                unnamed: row.is_some() || meta.deletion_timestamp.is_some(),
                 deleting: meta.deletion_timestamp.is_some(),
+                everywhere: row.is_some_and(|row| matches!(row.when, When::Named(_))),
+                marks: meta
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.get(STACK).cloned()),
                 volume: data["spec"]["volumeName"].as_str().map(str::to_owned),
                 content: data["status"]["boundVolumeSnapshotContentName"]
                     .as_str()
@@ -714,8 +772,11 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
     // discovered in no order.
     objects.sort_by(|a, b| a.address.cmp(&b.address));
     Ok(Namespaced {
+        namespace,
         objects,
         unseen,
+        refused: forbidden,
+        stale,
         kinds,
         cluster,
     })
@@ -751,31 +812,72 @@ impl Namespaced {
             .collect()
     }
 
-    /// The owners outside the namespace that what is found names, by UID.
-    fn outside<'a>(&self, found: &[&'a Listed]) -> Vec<&'a OwnerRef> {
+    /// The owners that what is found names and that this read did not
+    /// find, by UID: through what is not named, as the conditions on each
+    /// object follow them.
+    fn outside<'a>(&'a self, found: &[&'a Listed]) -> Vec<&'a OwnerRef> {
         let mut seen = BTreeSet::new();
-        found
-            .iter()
-            .flat_map(|object| &object.owners)
-            .filter(|owner| self.by_uid(&owner.uid).is_none() && seen.insert(owner.uid.clone()))
-            .collect()
+        let mut missing = Vec::new();
+        let mut queue: VecDeque<&OwnerRef> =
+            found.iter().flat_map(|object| &object.owners).collect();
+        while let Some(owner) = queue.pop_front() {
+            if !seen.insert(owner.uid.clone()) {
+                continue;
+            }
+            match self.by_uid(&owner.uid) {
+                Some(found) if passes(found) => queue.extend(found.owners.iter()),
+                Some(_) => {}
+                None => missing.push(owner),
+            }
+        }
+        missing
+    }
+
+    /// Whether an owner of the kind `group/kind`, which this read did not
+    /// find, could be here unseen: its kind could not be listed, its
+    /// group's discovery is stale, or the server does not serve it, so
+    /// that the garbage collector cannot tell it is gone either.
+    fn unseen_owner(&self, group: &str, kind: &str) -> bool {
+        self.refused.contains(&(group.to_owned(), kind.to_owned()))
+            || self.stale.contains(group)
+            || !self
+                .kinds
+                .iter()
+                .chain(&self.cluster)
+                .any(|resource| resource.group == group && resource.kind == kind)
     }
 }
 
-/// An owner outside the namespace, as the cluster has it now.
+/// Whether what names `owner` goes with what owns it: an owner that is not
+/// named, that a controller made and the garbage collector takes with its
+/// own owners. What Kubernetes puts in every namespace goes only with the
+/// namespace, and one that names no owner goes by its controller's own
+/// rule, so both are conditions themselves.
+fn passes(owner: &Listed) -> bool {
+    owner.unnamed && !owner.everywhere && !owner.deleting && !owner.owners.is_empty()
+}
+
+/// An owner that this read did not find, as the cluster has it now.
 enum Outside {
     /// It exists, at this address.
     At(String),
     /// It is gone, or another object has its name: the reference dangles,
     /// and the garbage collector treats the owner as gone.
     Gone,
-    /// It could not be read.
+    /// It could not be read: whether it still exists could not be looked
+    /// into.
     Unknown(String),
+    /// Its kind could not be listed in the namespace, or is not served:
+    /// it may be there, and what names it stays while it may.
+    Stays(String),
 }
 
 /// What has been found going with one object.
 struct Going {
     client: Client,
+    /// The stack and stage of the deletion, as `stack/stage`: an object
+    /// that names another is that stack's.
+    stack: String,
     objects: Vec<Inside>,
     addresses: BTreeSet<String>,
     unseen: Vec<Unseen>,
@@ -783,9 +885,10 @@ struct Going {
 }
 
 impl Going {
-    async fn new(kubernetes: &Kubernetes) -> Result<Self> {
+    async fn new(kubernetes: &Kubernetes, stack: String) -> Result<Self> {
         Ok(Going {
             client: kubernetes.session().await?.client.clone(),
+            stack,
             objects: Vec::new(),
             addresses: BTreeSet::new(),
             unseen: Vec::new(),
@@ -807,7 +910,8 @@ impl Going {
         }
     }
 
-    /// Read each owner outside the namespace that what is found names.
+    /// Read each owner that what is found names and the read of its
+    /// namespace did not find.
     async fn outside(&mut self, read: &Namespaced, found: &[&Listed]) -> HashMap<String, Outside> {
         let owners = read.outside(found);
         let reads = owners.iter().map(|owner| {
@@ -816,14 +920,23 @@ impl Going {
                 .iter()
                 .find(|resource| resource.group == owner.group && resource.kind == owner.kind);
             let client = self.client.clone();
+            let unseen = read.unseen_owner(&owner.group, &owner.kind);
+            let namespace = read.namespace.clone();
             async move {
-                let address = key(&owner.group, &owner.kind, None, &owner.name);
                 let Some(resource) = resource else {
-                    // Not a cluster-scoped kind the server serves: an owner
-                    // in another namespace, which Kubernetes does not
-                    // allow, or one whose kind is gone.
+                    if unseen {
+                        return Outside::Stays(key(
+                            &owner.group,
+                            &owner.kind,
+                            Some(&namespace),
+                            &owner.name,
+                        ));
+                    }
+                    // A namespaced kind listed in full that has no object
+                    // of this UID: it is gone.
                     return Outside::Gone;
                 };
+                let address = key(&owner.group, &owner.kind, None, &owner.name);
                 let api = Api::<DynamicObject>::all_with(client, resource);
                 match api.get_metadata_opt(&owner.name).await {
                     Ok(Some(found)) if found.metadata.uid.as_deref() == Some(&owner.uid) => {
@@ -851,9 +964,17 @@ impl Going {
     /// Name what is found, with what else must go for each to go, and the
     /// volumes its claims and the contents its snapshots take. `freely`
     /// says that each goes whatever else stays, as what is in a deleted
-    /// namespace does. What the cluster makes for a workload by itself is
-    /// told apart here: it is not named, and what it takes still is.
-    async fn name(&mut self, read: &Namespaced, found: Vec<&Listed>, freely: bool) -> Result<()> {
+    /// namespace does; otherwise an owner in `going` is taken to go, and
+    /// any other is a condition. What the cluster makes for a workload by
+    /// itself is told apart here: it is not named, and what it takes still
+    /// is, and what acts on it as it goes could not be looked into.
+    async fn name(
+        &mut self,
+        read: &Namespaced,
+        found: Vec<&Listed>,
+        freely: bool,
+        going: &BTreeSet<String>,
+    ) -> Result<()> {
         let outside = if freely {
             HashMap::new()
         } else {
@@ -862,29 +983,26 @@ impl Going {
         let mut volumes = Vec::new();
         let mut contents = Vec::new();
         for object in found {
-            let finalizers = if object.deleting {
-                &[][..]
-            } else {
-                &object.finalizers[..]
-            };
-            for finalizer in foreign(finalizers) {
-                let what = finalized(finalizer, &object.address);
-                self.unseen(&[what]);
-            }
+            let acts = acting(&object.finalizers, object.deleting);
             if object.unnamed {
+                for act in &acts {
+                    self.unseen(&[Unseen::acting(act, &object.address)]);
+                }
                 continue;
             }
             let with = if freely {
                 Vec::new()
             } else {
-                conditions(read, object, &outside)
+                conditions(read, object, &outside, going)
             };
             self.add(Inside {
                 address: object.address.clone(),
                 destination: None,
-                loses: holds(&object.group, &object.kind, None),
+                loses: None,
                 with,
                 kind: Some(kind_of(&object.group, &object.kind)),
+                held: held(object.marks.as_deref(), &self.stack),
+                acts,
             });
             if let Some(volume) = &object.volume {
                 volumes.push((volume.clone(), object.address.clone()));
@@ -898,9 +1016,9 @@ impl Going {
     }
 
     /// The volumes that deleting their claims deletes: those whose reclaim
-    /// policy is Delete. A volume goes only with its claim, and loses what
-    /// the claim already says it loses. One whose read is forbidden could
-    /// not be looked into.
+    /// policy is Delete, or Recycle, which scrubs them. A volume goes only
+    /// with its claim, and holds the data: it says the loss, and the claim
+    /// does not. One whose read is forbidden could not be looked into.
     async fn volumes(&mut self, volumes: Vec<(String, String)>) -> Result<()> {
         let api = Api::<PersistentVolume>::all(self.client.clone());
         let reads = volumes.iter().map(|(volume, _)| api.get_opt(volume));
@@ -911,22 +1029,28 @@ impl Going {
                         .spec
                         .as_ref()
                         .and_then(|spec| spec.persistent_volume_reclaim_policy.as_deref());
-                    let address = key("", "PersistentVolume", None, volume);
-                    for finalizer in
-                        foreign(found.metadata.finalizers.as_deref().unwrap_or_default())
-                    {
-                        let what = finalized(finalizer, &address);
-                        self.unseen(&[what]);
-                    }
-                    if policy == Some("Delete") {
-                        self.add(Inside {
-                            address,
-                            destination: None,
-                            loses: None,
-                            with: vec![claim.clone()],
-                            kind: Some(kind_of("", "PersistentVolume")),
-                        });
-                    }
+                    let Some(loses) = reclaimed(policy) else {
+                        continue;
+                    };
+                    let meta = &found.metadata;
+                    self.add(Inside {
+                        address: key("", "PersistentVolume", None, volume),
+                        destination: None,
+                        loses: Some(loses.into()),
+                        with: vec![claim.clone()],
+                        kind: Some(kind_of("", "PersistentVolume")),
+                        held: held(
+                            meta.annotations
+                                .as_ref()
+                                .and_then(|annotations| annotations.get(STACK))
+                                .map(String::as_str),
+                            &self.stack,
+                        ),
+                        acts: acting(
+                            meta.finalizers.as_deref().unwrap_or_default(),
+                            meta.deletion_timestamp.is_some(),
+                        ),
+                    });
                 }
                 Ok(None) => {}
                 Err(kube::Error::Api(status)) if status.code == 403 => {
@@ -942,8 +1066,8 @@ impl Going {
     }
 
     /// The contents that deleting their snapshots deletes: those whose
-    /// deletion policy is Delete. Such a snapshot holds data: what it took
-    /// goes with it.
+    /// deletion policy is Delete. The content holds what the snapshot
+    /// took, and says the loss.
     async fn contents(&mut self, contents: Vec<(String, String)>) -> Result<()> {
         if contents.is_empty() {
             return Ok(());
@@ -960,26 +1084,24 @@ impl Going {
         for ((content, snapshot), found) in contents.iter().zip(join_all(reads).await) {
             match found {
                 Ok(Some(found)) if found.data["spec"]["deletionPolicy"] == "Delete" => {
-                    // The snapshot says what it loses where it is named;
-                    // a deleted snapshot itself is not, and its content
-                    // says it.
-                    let loses = match self
-                        .objects
-                        .iter_mut()
-                        .find(|object| object.address == *snapshot)
-                    {
-                        Some(object) => {
-                            object.loses = Some("the snapshot it took".into());
-                            None
-                        }
-                        None => Some("the snapshot it holds".into()),
-                    };
+                    let meta = &found.metadata;
                     self.add(Inside {
                         address: key(SNAPSHOTS, "VolumeSnapshotContent", None, content),
                         destination: None,
-                        loses,
+                        loses: Some("the snapshot it holds".into()),
                         with: vec![snapshot.clone()],
                         kind: Some(kind_of(SNAPSHOTS, "VolumeSnapshotContent")),
+                        held: held(
+                            meta.annotations
+                                .as_ref()
+                                .and_then(|annotations| annotations.get(STACK))
+                                .map(String::as_str),
+                            &self.stack,
+                        ),
+                        acts: acting(
+                            meta.finalizers.as_deref().unwrap_or_default(),
+                            meta.deletion_timestamp.is_some(),
+                        ),
                     });
                 }
                 Ok(_) => {}
@@ -1052,16 +1174,23 @@ impl Going {
             let namespace = meta.namespace.as_deref().filter(|_| namespaced);
             let name = meta.name.as_deref().unwrap_or_default();
             let address = key(group, kind, namespace, name);
-            for finalizer in foreign(meta.finalizers.as_deref().unwrap_or_default()) {
-                let what = finalized(finalizer, &address);
-                self.unseen(&[what]);
-            }
             self.add(Inside {
                 address,
                 destination: None,
                 loses: None,
                 with: Vec::new(),
                 kind: Some(kind_of(group, kind)),
+                held: held(
+                    meta.annotations
+                        .as_ref()
+                        .and_then(|annotations| annotations.get(STACK))
+                        .map(String::as_str),
+                    &self.stack,
+                ),
+                acts: acting(
+                    meta.finalizers.as_deref().unwrap_or_default(),
+                    meta.deletion_timestamp.is_some(),
+                ),
             });
             if let (Some(namespace), Some(uid)) = (namespace, &meta.uid) {
                 roots
@@ -1083,35 +1212,53 @@ impl Going {
         for ((_, uids), read) in roots.iter().zip(reads) {
             let read = read.as_ref().as_ref().map_err(again)?;
             self.unseen(&read.unseen);
-            self.name(read, read.owned_by(uids), false).await?;
+            self.name(read, read.owned_by(uids), false, uids).await?;
         }
         Ok(())
     }
 }
 
+/// What a volume's reclaim policy loses when its claim goes, if anything:
+/// Delete deletes the storage, and Recycle scrubs it. Kubernetes' own
+/// default applies where the volume says nothing: one made by hand is
+/// retained. See
+/// <https://kubernetes.io/docs/concepts/storage/persistent-volumes/#reclaiming>.
+pub(crate) fn reclaimed(policy: Option<&str>) -> Option<&'static str> {
+    match policy.unwrap_or("Retain") {
+        "Delete" => Some("the data in it"),
+        "Recycle" => Some("the data on it, which Recycle scrubs"),
+        _ => None,
+    }
+}
+
 /// What else must go for `object` to go: each of its owners, an owner
-/// that is not named standing for its own owners in turn. An owner whose
-/// reference dangles is gone already.
+/// that is not named standing for its own owners in turn, except an owner
+/// in `going`, which goes. An owner whose reference dangles is gone
+/// already; one that may be there unseen stays.
 fn conditions(
     read: &Namespaced,
     object: &Listed,
     outside: &HashMap<String, Outside>,
+    going: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut with = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut queue: VecDeque<&OwnerRef> = object.owners.iter().collect();
     while let Some(owner) = queue.pop_front() {
-        if !seen.insert(owner.uid.clone()) {
+        if going.contains(&owner.uid) || !seen.insert(owner.uid.clone()) {
             continue;
         }
         match read.by_uid(&owner.uid) {
-            Some(found) if found.unnamed => queue.extend(found.owners.iter()),
+            // What is being deleted goes whatever the plan does.
+            Some(found) if found.deleting => {}
+            Some(found) if passes(found) => queue.extend(found.owners.iter()),
             Some(found) => {
                 with.insert(found.address.clone());
             }
             None => {
-                if let Some(Outside::At(address) | Outside::Unknown(address)) =
-                    outside.get(&owner.uid)
+                if let Some(
+                    Outside::At(address) | Outside::Unknown(address) | Outside::Stays(address),
+                ) = outside.get(&owner.uid)
                 {
                     with.insert(address.clone());
                 }
@@ -1162,9 +1309,11 @@ fn again(error: &Error) -> Error {
 /// What a deletion of the object `uid` in `read`'s namespace takes, before
 /// the reason or what could not be looked into changes how it is deleted.
 struct Taken<'r> {
-    /// What owner references lead to it, and the other objects its
-    /// controllers delete by name.
+    /// What owner references lead to it.
     found: Vec<&'r Listed>,
+    /// What its controllers delete by name, whatever else owns it: a
+    /// ServiceAccount's long-lived tokens, a Service's Endpoints.
+    by_name: Vec<&'r Listed>,
 }
 
 impl<'r> Taken<'r> {
@@ -1191,27 +1340,25 @@ impl<'r> Taken<'r> {
                 .map(|object| object.uid.clone())
                 .collect();
         }
-        let mut found = read.owned_by(&roots);
+        let found = read.owned_by(&roots);
+        let mut by_name = Vec::new();
         if !handover {
-            for token in tokens {
-                if let Some(secret) = read.by_uid(token)
-                    && !found.iter().any(|object| object.uid == *token)
-                {
-                    found.push(secret);
-                }
-            }
+            // The token controller deletes a ServiceAccount's long-lived
+            // tokens by their annotation, whatever else owns them; see
+            // <https://kubernetes.io/docs/concepts/security/service-accounts/#manual-secret-management-for-serviceaccounts>.
+            by_name.extend(tokens.iter().filter_map(|token| read.by_uid(token)));
         }
         if (group, kind) == ("", "Service") {
             // The endpoints controller deletes the Endpoints of a Service's
-            // name when the Service goes, even one made by hand.
-            if let Some(endpoints) = read.objects.iter().find(|object| {
+            // name when the Service goes, even one made by hand, whatever
+            // else owns them: its syncService deletes them by name once the
+            // Service is gone,
+            // <https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/endpoint/endpoints_controller.go>.
+            by_name.extend(read.objects.iter().filter(|object| {
                 object.group.is_empty() && object.kind == "Endpoints" && object.name == name
-            }) && !found.iter().any(|object| object.uid == endpoints.uid)
-            {
-                found.push(endpoints);
-            }
+            }));
         }
-        Taken { found }
+        Taken { found, by_name }
     }
 }
 
@@ -1382,10 +1529,7 @@ impl Kubernetes {
         }
         let uid = live.metadata.uid.clone().unwrap_or_default();
         let own = manifest.key();
-        let mut going = Going::new(self).await?;
-        for finalizer in foreign(live.metadata.finalizers.as_deref().unwrap_or_default()) {
-            going.unseen.push(finalized(finalizer, &own));
-        }
+        let mut going = Going::new(self, owner.stack()).await?;
         let mut spared = Vec::new();
         if (group, kind) == ("apiextensions.k8s.io", "CustomResourceDefinition") {
             going.definition(self, &manifest.as_json()["spec"]).await?;
@@ -1395,7 +1539,7 @@ impl Kubernetes {
             if (group, kind) == ("", "Namespace") {
                 going.unseen(&read.unseen);
                 going
-                    .name(read, read.objects.iter().collect(), true)
+                    .name(read, read.objects.iter().collect(), true, &BTreeSet::new())
                     .await?;
             } else {
                 let tokens = if (group, kind) == ("", "ServiceAccount") {
@@ -1427,7 +1571,13 @@ impl Kubernetes {
                     &tokens,
                     handover,
                 );
-                going.name(read, taken.found, false).await?;
+                // What a controller deletes by name goes whatever else
+                // owns it, so it is named first, freely.
+                going
+                    .name(read, taken.by_name, true, &BTreeSet::new())
+                    .await?;
+                let roots = BTreeSet::from([uid.clone()]);
+                going.name(read, taken.found, false, &roots).await?;
                 // A claim takes its own volume, and a snapshot its content.
                 if (group, kind) == ("", "PersistentVolumeClaim")
                     && let Some(volume) = live.data["spec"]["volumeName"].as_str()
@@ -1452,91 +1602,241 @@ impl Kubernetes {
         } else {
             going.waits = self.waits(manifest, &live, None).await?;
         }
+        let mut objects: Vec<Inside> = going
+            .objects
+            .into_iter()
+            .filter(|inside| inside.address != own)
+            .collect();
+        // A volume whose reclaim policy deletes or scrubs its storage
+        // holds data of its own: deleting it is decided like any loss.
+        if (group, kind) == ("", "PersistentVolume")
+            && let Some(loses) =
+                reclaimed(live.data["spec"]["persistentVolumeReclaimPolicy"].as_str())
+        {
+            objects.push(Inside {
+                loses: Some(loses.into()),
+                ..Inside::at(own.clone())
+            });
+        }
         Ok(Contents {
-            objects: going
-                .objects
-                .into_iter()
-                .filter(|inside| inside.address != own)
-                .collect(),
+            objects,
             unseen: going.unseen,
             spared,
             waits: going.waits,
+            acts: acting(
+                live.metadata.finalizers.as_deref().unwrap_or_default(),
+                live.metadata.deletion_timestamp.is_some(),
+            ),
         })
     }
 
-    /// What an update of a StatefulSet from `live` to `manifest` deletes:
-    /// the claims of the ordinals it no longer has, when its new retention
-    /// policy deletes claims on a scale-down, with their volumes and what
-    /// names them as owner. The StatefulSet controller deletes them as it
-    /// removes their pods. See
-    /// <https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention>.
-    pub(crate) async fn scaled_away(
+    /// What the service deletes because of a write that leaves the object
+    /// as `after`, the API server's dry run of it, where `live` is what is
+    /// there now: what a declared object's own controller deletes on a
+    /// change to its spec, read from what the server would leave, not
+    /// from the program's manifest. A field the program leaves to someone
+    /// else stays as it is.
+    ///
+    /// - A StatefulSet whose claims retention policy deletes on a
+    ///   scale-down deletes the claims of each ordinal it no longer has,
+    ///   with their volumes, and keeps as many old revisions of its
+    ///   template as its history limit allows;
+    ///   <https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention>.
+    /// - A DaemonSet keeps as many old revisions as its history limit
+    ///   allows.
+    /// - A Deployment keeps as many old ReplicaSets as its history limit
+    ///   allows;
+    ///   <https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#clean-up-policy>.
+    /// - A CronJob keeps as many finished Jobs as its history limits
+    ///   allow;
+    ///   <https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#jobs-history-limits>.
+    /// - A finished Job given a time to live is deleted by the TTL
+    ///   controller, itself;
+    ///   <https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/>.
+    /// - A HorizontalPodAutoscaler whose most is below its StatefulSet's
+    ///   replicas scales it down, whatever the metrics say, and the
+    ///   StatefulSet's policy decides what goes with the ordinals it
+    ///   gives up;
+    ///   <https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#algorithm-details>.
+    /// - A released volume whose reclaim policy becomes Delete or Recycle
+    ///   is reclaimed by the volume controller, itself;
+    ///   <https://kubernetes.io/docs/concepts/storage/persistent-volumes/#reclaiming>.
+    ///
+    /// Whatever these delete takes what names it as owner too.
+    pub(crate) async fn written(
         &self,
         manifest: &crate::Manifest,
-        live: &DynamicObject,
+        owner: crate::object::Owner<'_>,
+        after: &DynamicObject,
+        live: Option<&DynamicObject>,
     ) -> Result<Contents> {
+        let spec = &after.data["spec"];
+        let (group, kind) = (manifest.group_version().0, manifest.kind());
+        if (group, kind) == ("", "PersistentVolume") {
+            let Some(live) = live else {
+                return Ok(Contents::default());
+            };
+            let released = matches!(
+                live.data["status"]["phase"].as_str(),
+                Some("Released" | "Failed")
+            );
+            let was = reclaimed(live.data["spec"]["persistentVolumeReclaimPolicy"].as_str());
+            let now = reclaimed(spec["persistentVolumeReclaimPolicy"].as_str());
+            return Ok(match now {
+                Some(loses) if released && was.is_none() => Contents {
+                    objects: vec![Inside {
+                        loses: Some(loses.into()),
+                        ..Inside::at(manifest.key())
+                    }],
+                    ..Contents::default()
+                },
+                _ => Contents::default(),
+            });
+        }
         let Some(namespace) = manifest.namespace() else {
             return Ok(Contents::default());
         };
-        let read = self.namespace_read(namespace);
-        let condemned = condemned(
-            &manifest.as_json()["spec"],
-            &live.data["spec"],
-            manifest.name(),
-        );
-        if condemned.is_empty() {
+        let shared = self.namespace_read(namespace);
+        let client = self.session().await?.client.clone();
+        // The objects a controller deletes, by UID, and the owners each
+        // controller lets go of as it does, which are not conditions.
+        let mut roots = BTreeSet::new();
+        let mut released = BTreeSet::new();
+        // The object itself, deleted by its own controller.
+        let mut itself = false;
+        match (group, kind, live) {
+            ("apps", "StatefulSet", Some(live)) => {
+                let condemned = condemned(spec, &live.data["spec"], manifest.name());
+                let read = shared.clone().await;
+                let read = read.as_ref().as_ref().map_err(again)?;
+                roots.extend(
+                    read.objects
+                        .iter()
+                        .filter(|object| {
+                            object.group.is_empty()
+                                && object.kind == "PersistentVolumeClaim"
+                                && condemned.contains(&object.name)
+                                && !object.deleting
+                        })
+                        .map(|object| object.uid.clone()),
+                );
+                released.extend(live.metadata.uid.clone());
+                roots.extend(revisions(&client, namespace, after, live).await?);
+            }
+            ("apps", "DaemonSet", Some(live)) => {
+                roots.extend(revisions(&client, namespace, after, live).await?);
+            }
+            ("apps", "Deployment", Some(live)) => {
+                roots.extend(replica_sets(&client, namespace, after, live).await?);
+            }
+            ("batch", "CronJob", Some(live)) => {
+                roots.extend(runs(&client, namespace, after, live).await?);
+            }
+            ("batch", "Job", Some(live)) => {
+                let finished = ["Complete", "Failed"]
+                    .iter()
+                    .any(|kind| crate::object::finished(&live.data["status"], kind));
+                let ttl = &spec["ttlSecondsAfterFinished"];
+                if finished
+                    && !ttl.is_null()
+                    && *ttl != live.data["spec"]["ttlSecondsAfterFinished"]
+                {
+                    itself = true;
+                    roots.extend(live.metadata.uid.clone());
+                }
+            }
+            ("autoscaling", "HorizontalPodAutoscaler", _) => {
+                let target = &spec["scaleTargetRef"];
+                let most = spec["maxReplicas"].as_u64();
+                if target["kind"] == "StatefulSet"
+                    && group_of(target["apiVersion"].as_str().unwrap_or_default()) == "apps"
+                    && let (Some(name), Some(most)) = (target["name"].as_str(), most)
+                {
+                    let sets = Api::<DynamicObject>::namespaced_with(
+                        client.clone(),
+                        namespace,
+                        &ApiResource::erase::<k8s_openapi::api::apps::v1::StatefulSet>(&()),
+                    );
+                    if let Some(set) = sets.get_opt(name).await.map_err(classify)? {
+                        let mut bounded = set.data["spec"].clone();
+                        let replicas = bounded["replicas"].as_u64().unwrap_or(1);
+                        if replicas > most {
+                            bounded["replicas"] = most.into();
+                        }
+                        let condemned = condemned(&bounded, &set.data["spec"], name);
+                        let read = shared.clone().await;
+                        let read = read.as_ref().as_ref().map_err(again)?;
+                        roots.extend(
+                            read.objects
+                                .iter()
+                                .filter(|object| {
+                                    object.group.is_empty()
+                                        && object.kind == "PersistentVolumeClaim"
+                                        && condemned.contains(&object.name)
+                                        && !object.deleting
+                                })
+                                .map(|object| object.uid.clone()),
+                        );
+                        released.extend(set.metadata.uid.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if roots.is_empty() {
             return Ok(Contents::default());
         }
-        let read = read.await;
+        let read = shared.await;
         let read = read.as_ref().as_ref().map_err(again)?;
-        let mut going = Going::new(self).await?;
-        let claims: Vec<&Listed> = read
+        let mut going = Going::new(self, owner.stack()).await?;
+        going.unseen(&read.unseen);
+        let named: Vec<&Listed> = read
             .objects
             .iter()
             .filter(|object| {
-                object.group.is_empty()
-                    && object.kind == "PersistentVolumeClaim"
-                    && condemned.contains(&object.name)
+                roots.contains(&object.uid) && (!itself || object.uid != live_uid(live))
             })
             .collect();
-        if claims.is_empty() {
-            return Ok(Contents::default());
+        let mut first = roots.clone();
+        first.extend(released);
+        going.name(read, named, false, &first).await?;
+        going
+            .name(read, read.owned_by(&roots), false, &roots)
+            .await?;
+        let mut objects = going.objects;
+        if itself {
+            objects.insert(0, Inside::at(manifest.key()));
         }
-        going.unseen(&read.unseen);
-        // The claims go whatever else owns them: the controller gives each
-        // to the pod it removes.
-        going.name(read, claims.clone(), true).await?;
-        let roots = claims.iter().map(|claim| claim.uid.clone()).collect();
-        going.name(read, read.owned_by(&roots), false).await?;
         Ok(Contents {
-            objects: going.objects,
+            objects,
             unseen: going.unseen,
-            spared: Vec::new(),
-            waits: Vec::new(),
+            ..Contents::default()
         })
     }
 
     /// What Kubernetes deletes along with an object of `read`'s namespace
-    /// whose UID is `uid` and address `address`: what its owner references
-    /// lead to.
+    /// whose UID is `uid` and address `address`, for the stack and stage
+    /// `stack`: what its owner references lead to.
     pub(crate) async fn owned_contents(
         &self,
         read: Read,
+        stack: String,
         (uid, address, finalizers): (&str, &str, &[String]),
     ) -> Result<Contents> {
+        let _ = address;
         let read = read.await;
         let read = read.as_ref().as_ref().map_err(again)?;
-        let mut going = Going::new(self).await?;
-        for finalizer in foreign(finalizers) {
-            going.unseen.push(finalized(finalizer, address));
-        }
+        let mut going = Going::new(self, stack).await?;
         let roots = BTreeSet::from([uid.to_owned()]);
-        going.name(read, read.owned_by(&roots), false).await?;
+        going
+            .name(read, read.owned_by(&roots), false, &roots)
+            .await?;
         Ok(Contents {
             objects: going.objects,
             unseen: going.unseen,
             spared: read.unseen.clone(),
             waits: Vec::new(),
+            acts: acting(finalizers, false),
         })
     }
 
@@ -1563,22 +1863,20 @@ impl Kubernetes {
             Vec::new()
         };
         let taken = Taken::of(read, (group, kind, name, uid), &tokens, false);
-        // Each goes only once all its owners go, as the garbage collector
-        // would have it.
+        // What a controller deletes by name goes; anything else only once
+        // all its owners go, as the garbage collector would have it.
         let mut going: BTreeSet<&str> = BTreeSet::from([uid]);
+        going.extend(taken.by_name.iter().map(|object| object.uid.as_str()));
         loop {
             let before = going.len();
             for object in &taken.found {
-                let owned = !object.owners.is_empty();
-                let by_name = tokens.contains(&object.uid)
-                    || ((group, kind) == ("", "Service") && object.kind == "Endpoints");
-                // An owner outside the namespace is taken to stay: never
+                // An owner this read did not find is taken to stay: never
                 // delete more than the garbage collector would.
                 let all = object
                     .owners
                     .iter()
                     .all(|owner| going.contains(owner.uid.as_str()));
-                if (by_name || (owned && all)) && !going.contains(object.uid.as_str()) {
+                if !object.owners.is_empty() && all && !going.contains(object.uid.as_str()) {
                     going.insert(&object.uid);
                 }
             }
@@ -1586,15 +1884,22 @@ impl Kubernetes {
                 break;
             }
         }
+        // Each is deleted with Orphan: what names it as owner must stay,
+        // so the garbage collector must know every kind that might.
+        let uids: BTreeSet<String> = going.iter().map(|uid| (*uid).to_owned()).collect();
+        self.orphan_safe(&uids, &key(group, kind, Some(namespace), name))
+            .await?;
         delete().await?;
         let client = self.session().await?.client.clone();
         // Owners first, so that no controller makes again what goes.
         let mut order: Vec<&Listed> = taken
-            .found
+            .by_name
             .iter()
+            .chain(&taken.found)
             .copied()
-            .filter(|object| going.contains(object.uid.as_str()))
+            .filter(|object| object.uid != uid && going.contains(object.uid.as_str()))
             .collect();
+        order.dedup_by(|a, b| a.uid == b.uid);
         let depth = |object: &Listed| {
             let mut depth = 0;
             let mut at = object;
@@ -1629,6 +1934,375 @@ impl Kubernetes {
         }
         Ok(true)
     }
+}
+
+/// How long after a kind is served the garbage collector may still not
+/// watch it. kube-controller-manager rereads discovery for the garbage
+/// collector every 30 seconds, counted from the end of the last read and
+/// sync (`const syncPeriod = 30 * time.Second`, run by
+/// `wait.UntilWithContext`, which slides), and a sync that starts watching
+/// new kinds waits up to one more period for their caches:
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/cmd/kube-controller-manager/app/core.go#L734-L746>,
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/garbagecollector/garbagecollector.go#L190-L264>.
+/// Until it watches a kind, its objects are not in the garbage
+/// collector's graph: deleting their owner with `Orphan` does not orphan
+/// them, and once it watches the kind it deletes them for a dangling
+/// owner. Two periods, and a few seconds for the read and the first list.
+pub(crate) const UNWATCHED: std::time::Duration = std::time::Duration::from_secs(65);
+
+impl Kubernetes {
+    /// Wait, while any definition was served less than [`UNWATCHED`]
+    /// ago and one of its objects names one of `uids` as owner, before
+    /// `what` is deleted with `Orphan`: until the garbage collector
+    /// watches that kind, the object would go with its owner rather than
+    /// stay. One that could not be listed may: the deletion waits for it
+    /// too. Only a definition that young costs a wait; a deployer that may
+    /// not list definitions cannot tell, and does not wait.
+    pub(crate) async fn orphan_safe(&self, uids: &BTreeSet<String>, what: &str) -> Result<()> {
+        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+        let client = self.session().await?.client.clone();
+        let definitions = match Api::<CustomResourceDefinition>::all(client.clone())
+            .list(&ListParams::default())
+            .await
+        {
+            Ok(list) => list.items,
+            Err(kube::Error::Api(status)) if status.code == 403 => return Ok(()),
+            Err(error) => return Err(classify(error)),
+        };
+        let now = k8s_openapi::jiff::Timestamp::now();
+        for definition in definitions {
+            let established = definition.status.as_ref().and_then(|status| {
+                status.conditions.iter().flatten().find(|condition| {
+                    condition.type_ == "Established" && condition.status == "True"
+                })
+            });
+            let Some(since) =
+                established.and_then(|condition| condition.last_transition_time.clone())
+            else {
+                continue;
+            };
+            let age = now.duration_since(since.0).as_secs().max(0) as u64;
+            if age >= UNWATCHED.as_secs() {
+                continue;
+            }
+            let spec = &definition.spec;
+            let Some(version) = spec
+                .versions
+                .iter()
+                .find(|version| version.served && version.storage)
+                .or_else(|| spec.versions.iter().find(|version| version.served))
+            else {
+                continue;
+            };
+            let resource = ApiResource {
+                group: spec.group.clone(),
+                version: version.name.clone(),
+                api_version: format!("{}/{}", spec.group, version.name),
+                kind: spec.names.kind.clone(),
+                plural: spec.names.plural.clone(),
+            };
+            let named = match Api::<DynamicObject>::all_with(client.clone(), &resource)
+                .list_metadata(&ListParams::default())
+                .await
+            {
+                Ok(list) => list.items.iter().any(|object| {
+                    object
+                        .metadata
+                        .owner_references
+                        .iter()
+                        .flatten()
+                        .any(|owner| uids.contains(&owner.uid))
+                }),
+                Err(kube::Error::Api(status)) if status.code == 404 => false,
+                Err(_) => true,
+            };
+            if named {
+                let name = definition.metadata.name.unwrap_or_default();
+                return Err(Error::not_ready(format!(
+                    "deleting {what} with Orphan waits {}s more: the garbage collector starts to watch a kind up to {}s after it is served, and {name}, served {age}s ago, has objects that may name it as owner, which would go with it rather than stay",
+                    UNWATCHED.as_secs() - age,
+                    UNWATCHED.as_secs(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether each object at `addresses`, as [`key`] gives them, is still
+    /// there and not being deleted. A kind the server no longer serves has
+    /// no objects; one that may not be read may still be there.
+    pub(crate) async fn present(&self, addresses: &[String]) -> Result<Vec<bool>> {
+        let client = self.session().await?.client.clone();
+        let discovered = discover(&client).await?;
+        let mut there = Vec::new();
+        for address in addresses {
+            let mut parts = address.splitn(4, '/');
+            let (Some(group), Some(kind), Some(namespace), Some(name)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                there.push(true);
+                continue;
+            };
+            let group = if group == "core" { "" } else { group };
+            let namespaced = namespace != "-";
+            let resource = discovered
+                .kinds
+                .iter()
+                .filter(|_| namespaced)
+                .chain(discovered.cluster.iter().filter(|_| !namespaced))
+                .find(|resource| resource.group == group && resource.kind == kind);
+            let Some(resource) = resource else {
+                there.push(discovered.stale.contains(group));
+                continue;
+            };
+            let api = if namespaced {
+                Api::<DynamicObject>::namespaced_with(client.clone(), namespace, resource)
+            } else {
+                Api::<DynamicObject>::all_with(client.clone(), resource)
+            };
+            there.push(match api.get_metadata_opt(name).await {
+                Ok(Some(found)) => found.metadata.deletion_timestamp.is_none(),
+                Ok(None) => false,
+                Err(_) => true,
+            });
+        }
+        Ok(there)
+    }
+}
+
+/// The UID of `live`, if there is one.
+fn live_uid(live: Option<&DynamicObject>) -> String {
+    live.and_then(|live| live.metadata.uid.clone())
+        .unwrap_or_default()
+}
+
+/// The old revisions of a StatefulSet's or a DaemonSet's template that its
+/// controller deletes once a write leaves it as `after`: those beyond its
+/// history limit, oldest first, that no current or updating pod uses. A
+/// write that changes the template makes every revision there now old.
+/// See the StatefulSet controller's truncateHistory,
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/statefulset/stateful_set_control.go>,
+/// and the DaemonSet controller's cleanupHistory,
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/daemon/update.go>.
+async fn revisions(
+    client: &Client,
+    namespace: &str,
+    after: &DynamicObject,
+    live: &DynamicObject,
+) -> Result<Vec<String>> {
+    let uid = live_uid(Some(live));
+    let api = Api::<k8s_openapi::api::apps::v1::ControllerRevision>::namespaced(
+        client.clone(),
+        namespace,
+    );
+    let mut revisions: Vec<_> = api
+        .list(&ListParams::default())
+        .await
+        .map_err(classify)?
+        .items
+        .into_iter()
+        .filter(|revision| controlled_by(&revision.metadata, &uid))
+        .filter(|revision| revision.metadata.deletion_timestamp.is_none())
+        .collect();
+    revisions.sort_by(|a, b| (a.revision, &a.metadata.name).cmp(&(b.revision, &b.metadata.name)));
+    let changed = after.data["spec"]["template"] != live.data["spec"]["template"];
+    let mut kept: BTreeSet<String> = BTreeSet::new();
+    if !changed {
+        let status = &live.data["status"];
+        for field in ["currentRevision", "updateRevision"] {
+            kept.extend(status[field].as_str().map(str::to_owned));
+        }
+        let pods = Api::<Pod>::namespaced(client.clone(), namespace)
+            .list(&ListParams::default())
+            .await
+            .map_err(classify)?;
+        let hashes: BTreeSet<String> = pods
+            .items
+            .iter()
+            .filter(|pod| controlled_by(&pod.metadata, &uid))
+            .filter_map(|pod| {
+                pod.metadata
+                    .labels
+                    .as_ref()?
+                    .get("controller-revision-hash")
+                    .cloned()
+            })
+            .collect();
+        for revision in &revisions {
+            let name = revision.metadata.name.clone().unwrap_or_default();
+            let hash = revision
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("controller-revision-hash"));
+            if hashes.contains(&name) || hash.is_some_and(|hash| hashes.contains(hash)) {
+                kept.insert(name);
+            }
+        }
+        // The newest revision is the one the template has now.
+        if let Some(newest) = revisions.last() {
+            kept.insert(newest.metadata.name.clone().unwrap_or_default());
+        }
+    }
+    let history: Vec<_> = revisions
+        .iter()
+        .filter(|revision| !kept.contains(revision.metadata.name.as_deref().unwrap_or_default()))
+        .collect();
+    let limit = after.data["spec"]["revisionHistoryLimit"]
+        .as_u64()
+        .unwrap_or(10) as usize;
+    Ok(history
+        .iter()
+        .take(history.len().saturating_sub(limit))
+        .filter_map(|revision| revision.metadata.uid.clone())
+        .collect())
+}
+
+/// Whether `meta` names `uid` as its controller.
+fn controlled_by(meta: &ObjectMeta, uid: &str) -> bool {
+    meta.owner_references
+        .iter()
+        .flatten()
+        .any(|owner| owner.controller == Some(true) && owner.uid == uid)
+}
+
+/// The old ReplicaSets of a Deployment that its controller deletes once a
+/// write leaves it as `after`: those beyond its history limit, oldest
+/// revision first. The ReplicaSet whose template the new one has stays as
+/// the new one; every other is old, and goes once scaled to nothing. See
+/// cleanupDeployment,
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/deployment/sync.go>.
+async fn replica_sets(
+    client: &Client,
+    namespace: &str,
+    after: &DynamicObject,
+    live: &DynamicObject,
+) -> Result<Vec<String>> {
+    let uid = live_uid(Some(live));
+    let api = Api::<k8s_openapi::api::apps::v1::ReplicaSet>::namespaced(client.clone(), namespace);
+    let template = &after.data["spec"]["template"];
+    let mut old: Vec<_> = api
+        .list(&ListParams::default())
+        .await
+        .map_err(classify)?
+        .items
+        .into_iter()
+        .filter(|set| controlled_by(&set.metadata, &uid))
+        .filter(|set| set.metadata.deletion_timestamp.is_none())
+        .filter(|set| {
+            let Some(mut own) = set
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.template.as_ref())
+                .and_then(|template| serde_json::to_value(template).ok())
+            else {
+                return true;
+            };
+            if let Some(labels) = own["metadata"]["labels"].as_object_mut() {
+                labels.remove("pod-template-hash");
+            }
+            !same_template(&own, template)
+        })
+        .collect();
+    let revision = |set: &k8s_openapi::api::apps::v1::ReplicaSet| {
+        set.metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get("deployment.kubernetes.io/revision"))
+            .and_then(|revision| revision.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    old.sort_by_key(revision);
+    let limit = after.data["spec"]["revisionHistoryLimit"]
+        .as_u64()
+        .unwrap_or(10) as usize;
+    Ok(old
+        .iter()
+        .take(old.len().saturating_sub(limit))
+        .filter_map(|set| set.metadata.uid.clone())
+        .collect())
+}
+
+/// Whether two pod templates are the same, as the server stores them:
+/// what one leaves out and the other has empty is the same.
+fn same_template(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    fn bare(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .filter(|(_, value)| {
+                        !matches!(value, serde_json::Value::Null)
+                            && value.as_object().is_none_or(|map| !map.is_empty())
+                            && value.as_array().is_none_or(|list| !list.is_empty())
+                    })
+                    .map(|(key, value)| (key.clone(), bare(value)))
+                    .collect(),
+            ),
+            serde_json::Value::Array(list) => {
+                serde_json::Value::Array(list.iter().map(bare).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    bare(a) == bare(b)
+}
+
+/// The finished Jobs of a CronJob that its controller deletes once a
+/// write leaves it as `after`: the oldest by start beyond each history
+/// limit, the successful and the failed apart. See removeOldestJobs,
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/cronjob/cronjob_controllerv2.go>.
+async fn runs(
+    client: &Client,
+    namespace: &str,
+    after: &DynamicObject,
+    live: &DynamicObject,
+) -> Result<Vec<String>> {
+    let uid = live_uid(Some(live));
+    let api = Api::<k8s_openapi::api::batch::v1::Job>::namespaced(client.clone(), namespace);
+    let jobs: Vec<_> = api
+        .list(&ListParams::default())
+        .await
+        .map_err(classify)?
+        .items
+        .into_iter()
+        .filter(|job| controlled_by(&job.metadata, &uid))
+        .filter(|job| job.metadata.deletion_timestamp.is_none())
+        .collect();
+    let mut condemned = Vec::new();
+    for (status, field, default) in [
+        ("Complete", "successfulJobsHistoryLimit", 3),
+        ("Failed", "failedJobsHistoryLimit", 1),
+    ] {
+        let mut finished: Vec<_> = jobs
+            .iter()
+            .filter(|job| {
+                let value = serde_json::to_value(&job.status).unwrap_or_default();
+                crate::object::finished(&value, status)
+            })
+            .collect();
+        // The oldest start first, and one that never started last.
+        finished.sort_by(|a, b| {
+            let start = |job: &k8s_openapi::api::batch::v1::Job| {
+                job.status
+                    .as_ref()
+                    .and_then(|status| status.start_time.clone())
+            };
+            match (start(a), start(b)) {
+                (Some(a_start), Some(b_start)) if a_start != b_start => a_start.0.cmp(&b_start.0),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                _ => a.metadata.name.cmp(&b.metadata.name),
+            }
+        });
+        let limit = after.data["spec"][field].as_u64().unwrap_or(default) as usize;
+        condemned.extend(
+            finished
+                .iter()
+                .take(finished.len().saturating_sub(limit))
+                .filter_map(|job| job.metadata.uid.clone()),
+        );
+    }
+    Ok(condemned)
 }
 
 #[cfg(test)]
@@ -1886,6 +2560,8 @@ mod tests {
             content: None,
             finalizers: Vec::new(),
             deleting: false,
+            everywhere: false,
+            marks: None,
             resource: 0,
         }
     }
@@ -1947,16 +2623,16 @@ mod tests {
         let at = |name: &str| read.objects.iter().find(|o| o.name == name).unwrap();
         let none = HashMap::new();
         assert_eq!(
-            conditions(&read, at("note"), &none),
+            conditions(&read, at("note"), &none, &BTreeSet::new()),
             ["core/Deployment/shop/web"]
         );
         assert_eq!(
-            conditions(&read, at("note-copy"), &none),
+            conditions(&read, at("note-copy"), &none, &BTreeSet::new()),
             ["core/Secret/shop/note"]
         );
         // An owner that is gone does not hold it back; one that exists does.
         assert_eq!(
-            conditions(&read, at("shared"), &none),
+            conditions(&read, at("shared"), &none, &BTreeSet::new()),
             ["core/Deployment/shop/web"]
         );
         let outside = HashMap::from([(
@@ -1964,7 +2640,7 @@ mod tests {
             Outside::At("core/Thing/-/elsewhere".to_owned()),
         )]);
         assert_eq!(
-            conditions(&read, at("shared"), &outside),
+            conditions(&read, at("shared"), &outside, &BTreeSet::new()),
             ["core/Deployment/shop/web", "core/Thing/-/elsewhere"]
         );
     }
