@@ -419,3 +419,48 @@ async fn duplicate_saved_identities_must_be_resolved_before_deploy_or_transfer()
     app.destroy(&opts).await.unwrap();
     fs::remove_dir_all(path).unwrap();
 }
+
+#[tokio::test]
+async fn only_an_addressable_record_can_be_forgotten_after_a_refusal() -> Result<()> {
+    use spelter::serde_json::{Value, from_slice, json, to_vec};
+    let root = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let app = Stack::new("paths")
+        .state(LocalState::new(root.path()))
+        .provide(cloud.clone())
+        .program(|cx| async move {
+            cx.add(Widget::new("Main").protect());
+            Ok(())
+        });
+    let opts = options();
+    app.deploy(&opts).await?;
+    let path = root.path().join("paths/unit/resources/Main.json");
+    let mut row: Value = from_slice(&fs::read(&path)?)?;
+    row["id"] = json!("Other");
+    fs::write(&path, to_vec(&row)?)?;
+    for error in [
+        app.plan(&opts).await.unwrap_err(),
+        app.resources(&opts).await.unwrap_err(),
+        app.state_protection(&opts).await.unwrap_err(),
+        app.export_state(&opts).await.unwrap_err(),
+        app.forget_state(&opts, "Other").await.unwrap_err(),
+    ] {
+        let msg = error.to_string();
+        assert!(msg.contains("Main.json") && msg.contains("backup"), "{msg}");
+    }
+    cloud.clear_log();
+    row["id"] = json!("Main");
+    row["current"]["provider"] = json!("bad/name");
+    fs::write(&path, to_vec(&row)?)?;
+    let msg = app.plan(&opts).await.unwrap_err().to_string();
+    assert!(
+        msg.contains("invalid provider name") && msg.contains("state delete Main"),
+        "{msg}"
+    );
+    assert_eq!(app.resources(&opts).await?.len(), 1);
+    assert_eq!(app.export_state(&opts).await?.rows.len(), 1);
+    app.forget_state(&opts, "Main").await?;
+    assert!(app.resources(&opts).await?.is_empty());
+    assert!(cloud.log().is_empty());
+    Ok(())
+}

@@ -229,8 +229,22 @@ impl StateStore for PostgresState {
 
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
         Box::pin(async move {
-            self.reader.query("SELECT payload FROM spelter_state WHERE stack=$1 AND stage=$2 AND id NOT IN ('','$key') ORDER BY id",&[&stack,&stage])
-                .await.map_err(db)?.into_iter().map(|r|r.try_get::<_,Json<Row>>(0).map(|j|j.0).map_err(|_| Error::invalid("invalid PostgreSQL resource record. Restore a complete stage backup"))).collect()
+            self.reader
+                .query("SELECT id,payload FROM spelter_state WHERE stack=$1 AND stage=$2 AND id NOT IN ('','$key') ORDER BY id", &[&stack, &stage])
+                .await
+                .map_err(db)?
+                .into_iter()
+                .map(|r| {
+                    let id = r.get::<_, &str>(0);
+                    let row = r.try_get::<_, Json<Row>>(1).map_err(|_| {
+                        Error::invalid(format!("invalid PostgreSQL resource record {id:?}. Restore a complete stage backup"))
+                    })?.0;
+                    if id != row.id() {
+                        return Err(Error::invalid(format!("the resource ID in PostgreSQL record {id:?} does not match its key. Restore a complete stage backup")));
+                    }
+                    Ok(row)
+                })
+                .collect()
         })
     }
 

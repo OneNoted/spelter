@@ -1087,7 +1087,12 @@ impl StateArchive {
                     }
                 }
             }
-            if row.kind.is_empty() {
+            if let Some(error) = std::iter::once(row.current.provider())
+                .chain(row.retired.iter().map(Retired::provider))
+                .find_map(|config| config.check().err())
+            {
+                problems.insert(id.clone(), error.to_string());
+            } else if row.kind.is_empty() {
                 problems.insert(id.clone(), "the resource type is missing".into());
             } else if let Some(problem) = row.checkpoint_problem() {
                 problems.insert(id.clone(), problem.into());
@@ -1482,6 +1487,15 @@ impl LocalState {
             }
             let contents = std::fs::read(&path)?;
             let row: Row = decode_state(&path, &contents)?;
+            let legacy = row.id.replace('/', "__");
+            if path != directory.join(row_filename(&row.id))
+                && !(legacy.contains("___") && path == directory.join(format!("{legacy}.json")))
+            {
+                return Err(Error::invalid(format!(
+                    "the resource ID in {} does not match the file name. Restore a complete stage backup",
+                    path.display()
+                )));
+            }
             rows.push(row);
         }
         Ok(rows)
@@ -1566,7 +1580,7 @@ impl LocalState {
             archive.set_key(key);
         }
         let archive = restoring.unwrap_or(archive);
-        if !(missing && marked && archive.key.is_none()) && !incompatible(&archive).await? {
+        if !(missing && marked && archive.key.is_none() || incompatible(&archive).await?) {
             return Ok(false);
         }
         if !local {
@@ -1716,7 +1730,7 @@ impl LocalState {
                 || next.try_exists()?
             {
                 return Err(Error::conflict(format!(
-                    "cannot resolve the state file {} for {}",
+                    "cannot resolve the state file {} for {}. Restore a complete stage backup",
                     path.display(),
                     row.id
                 )));

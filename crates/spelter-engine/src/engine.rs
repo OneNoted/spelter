@@ -582,7 +582,6 @@ impl<'e> Engine<'e> {
                         .map(|old| (old.provider(), old.destination())),
                 );
             for (config, pin) in configurations {
-                config.check()?;
                 if let Some(pin) = pin
                     && let Some(provider) = self.providers.select(row.kind(), config)
                     && provider.destination().await?.as_deref() != Some(pin)

@@ -225,7 +225,9 @@ impl D1State {
                 archive.check(stack, stage)?;
                 Ok(archive)
             }
-            _ => Err(Error::invalid("D1 returned a malformed state record")),
+            _ => Err(Error::invalid(
+                "D1 returned a malformed state record. Restore a complete stage backup",
+            )),
         }
     }
 }
