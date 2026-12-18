@@ -193,12 +193,19 @@ concurrent host load (21.15–25.69). Single fresh runs of `links` dropped from
   parallel in `cargo spelter dev` hid the ~14.5 s Wasm build inside the ~20 s
   native build (-10 to -16 s cold). Disabling esbuild bundling for
   self-contained local modules cut Wrangler startup by ~0.5 s.
-- **Handler-only edit detection for Worker `dev`**: skipping the native
-  deployer rebuild when a `.rs` diff lies strictly inside uncalled Worker
-  handler bodies or `#[cfg(test)]` blocks (while still compiling Wasm and
-  running the existing native binary against `SPELTER_PREBUILT_MODULE` to
-  check binding contracts) cut Worker starter edits from ~1.09 s to 0.84 s
-  and `edge` edits from ~1.88 s to 1.40 s.
+- **Serving a handler edit before the native rebuild finishes**: the native
+  program and the Wasm module are always both rebuilt. Where a scan of the
+  source says the edit lies inside Worker handler bodies or `#[cfg(test)]`
+  blocks, the module is served as soon as it is ready, after the program as
+  last built has been run against it (`SPELTER_PREBUILT_MODULE`) to check
+  every binding. The scan is a hint: the rebuilt program then runs too, and
+  what it declares replaces what was served if the two differ. This cut
+  Worker starter edits from ~1.09 s to 0.84 s and `edge` edits from ~1.88 s
+  to 1.40 s (0.839 s and 1.414 s measured again on 18 December with the
+  rebuild always run, nine edits each, no failed poll). Serving early on
+  every edit would be as fast, but an edit to a handler and the program
+  together would then answer requests with new code and old settings; the
+  reload test refuses that.
 - **Caching kind checks, CA bundle and OCI archives, direct `ctr` import,
   and 100 ms initial rollout polling**: eliminated repeated 330 ms `kind get
   kubeconfig` calls, repeated OCI archive packing within a deploy, and the
