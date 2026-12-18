@@ -927,9 +927,12 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
             async move {
                 let ns = Namespace::dedicated(&cx, name)?.destroy();
                 ns.add(
+                    // A deadline long enough that a busy machine starts
+                    // the pod well inside it: the failure must come from
+                    // the crash, long before the deadline.
                     Deployment::new("worker")
                         .image(ALPINE)
-                        .progress_deadline_seconds(30)
+                        .progress_deadline_seconds(300)
                         .command([
                             "sh",
                             "-c",
@@ -948,7 +951,11 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
         error.contains("exit code 3") && error.contains("cannot reach the queue"),
         "{error}"
     );
-    assert!(started.elapsed().as_secs() < 30, "waited for the deadline");
+    assert!(
+        started.elapsed().as_secs() < 150,
+        "waited {} seconds of a 300 second deadline for a container that crashed at once",
+        started.elapsed().as_secs()
+    );
     app.destroy(&options).await?;
     Ok(())
 }
