@@ -503,6 +503,11 @@ def check(root):
         restricted_host(env, root, target / "debug/examples")
         test = ["cargo", "test", "--locked", "-p", "spelter-kubernetes", "--test"]
         run(env, *test, "cluster", "--", "--ignored")
+        # The guarantee itself: every object by UID before and after each
+        # scenario, eight at a time, then the whole cluster.
+        started = time.monotonic()
+        run(env, *test, "guarantee", "--", "--ignored", "--nocapture")
+        print(f"The guarantee held in every scenario ({time.monotonic() - started:.0f} s).", flush=True)
         # Alone: while its API service is down, every plan on the cluster
         # that deletes a namespaced object could not look into it.
         run(env, *test, "unavailable", "--", "--ignored")

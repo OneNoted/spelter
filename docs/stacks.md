@@ -228,9 +228,12 @@ cx.add(
   not. State records it, so a removal or a destroy of the stage knows it
   once it is deployed; a replacement goes by what the program says now.
   `.protect_if(false)` preserves the previous choice, and
-  `.retain_if(false)` is `.destroy()`. A dev session is disposable: there
-  every resource is declared with the word and without protection, so the
-  session's cleanup deletes its stage with whatever is in it.
+  `.retain_if(false)` is `.destroy()`. An update that deletes something,
+  such as a StatefulSet's scale-down that deletes claims, is decided the
+  same way, by what the program says now. A dev session is disposable:
+  there every resource is declared with the word and without protection,
+  so the session's cleanup deletes its stage with whatever is in it, but
+  for what the program says `.retain()` on itself, which stays kept.
 - `.adopt()` allows a takeover for this resource. A known target is checked
   during planning and again before creation or replacement. If a name only
   resolves during deployment, its dependencies may already have run.
