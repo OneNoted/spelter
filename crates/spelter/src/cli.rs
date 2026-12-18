@@ -1025,9 +1025,12 @@ mod tests {
                 "{stdout} {stderr}"
             );
             assert!(stdout.contains(&crate::StateArchive::empty("app", "unit").digest()?));
-            assert!(
-                stdout.contains("def00e04a5df11ab9e05f1d9e7ee88e840e007f42e41ade942e25b96b65faf05")
-            );
+            let archive: crate::StateArchive =
+                serde_json::from_str(include_str!("../tests/fixtures/raw-337c41f.json"))?;
+            assert!(stdout.contains(&archive.digest()?));
+            let warning = "a digest of the current store proves nothing about its history";
+            assert_eq!(stderr.matches(warning).count(), 1);
+            assert!(!stdout.contains(warning));
             assert!(stdout.contains("passphrase") && stdout.contains("wrapped_at"));
             return Ok(());
         }
@@ -1065,6 +1068,11 @@ mod tests {
         };
         execute(&mut offline, file("unit"), false).await?;
         assert!(execute(&mut offline, file("wrong"), false).await.is_err());
+        let help = Cli::try_parse_from(["app", "state", "digest", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("[FILE]") && help.contains("Trusted state export"));
         let protect = Cli::parse_from([
             "app", "state", "protect", "--stage", "unit", "--digest", &digest, "--yes",
         ]);
