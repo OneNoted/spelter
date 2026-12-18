@@ -354,7 +354,7 @@ impl Engine<'_> {
                     &generations,
                 )
                 .await?;
-            if provider.generates_secrets() && target.instance != instance {
+            if super::super::keeps_credentials(provider) && target.instance != instance {
                 return Err(Error::conflict(
                     "the credential to retire changed after planning. Run cargo spelter plan again",
                 ));

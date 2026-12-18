@@ -2337,3 +2337,102 @@ async fn a_protected_generator_never_replaces_a_credential_whose_secret_is_missi
     }
     Ok(())
 }
+
+#[derive(Default, Clone)]
+struct InState(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[spelter::resource("Test.LocalPassword", attrs=Generated, provider=InState)]
+struct LocalPassword {
+    label: String,
+}
+
+spelter::manages!(InState: LocalPassword);
+
+impl Provider<LocalPassword> for InState {
+    fn observation(&self) -> spelter::Observation {
+        spelter::Observation::StateOnly
+    }
+
+    fn physical_key(
+        &self,
+        identity: spelter::Identity<'_>,
+        _: &LocalPasswordProps,
+    ) -> Result<String> {
+        Ok(identity.id.to_owned())
+    }
+
+    async fn observe(
+        &self,
+        _: Observe<'_, LocalPassword>,
+    ) -> Result<Option<Found<PublicGenerated>>> {
+        Ok(None)
+    }
+
+    async fn apply(&self, request: Apply<'_, LocalPassword>) -> Result<Generated> {
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Generated {
+            label: request.props.label.clone(),
+            password: Secret::new(format!("stored-{n}")),
+        })
+    }
+
+    async fn delete(&self, _: Delete<'_, LocalPassword>) -> Result<()> {
+        bail!("interrupted local removal")
+    }
+}
+
+#[tokio::test]
+async fn a_password_kept_only_in_state_resumes_at_the_same_address() -> Result<()> {
+    let source = InState::default();
+    let state = spelter::MemoryState::new();
+    let cloud = Cloud::default();
+    let app = |declare| {
+        Stack::new("vault")
+            .state(state.clone())
+            .state_key(Secret::new([2; 32]))
+            .provide(source.clone())
+            .provide(cloud.clone())
+            .program(move |cx| async move {
+                if declare {
+                    let key = cx.add(LocalPassword::new("Gen").label("local"));
+                    cx.add(Widget::new("Client").name("db").token(&key.password));
+                }
+                Ok(())
+            })
+    };
+    let opts = options();
+    let desired = app(true);
+    desired.deploy(&opts).await?;
+    let before = desired.export_state(&opts).await?;
+    assert_eq!(cloud.get("db").unwrap().token.as_deref(), Some("stored-0"));
+    assert!(
+        app(false)
+            .deploy(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted local removal")
+    );
+    let plan = desired.plan(&opts).await?;
+    let change = plan.change("Gen").unwrap();
+    assert!(change.removals.is_empty());
+    assert_eq!(
+        change
+            .render(false)
+            .matches("Generate a new secret.")
+            .count(),
+        1
+    );
+    assert_ne!(plan.change("Client").unwrap().action, spelter::Action::Noop);
+    desired.deploy(&opts).await?;
+    let after = desired.export_state(&opts).await?;
+    assert_eq!(
+        before.rows["Gen"].current().instance(),
+        after.rows["Gen"].current().instance()
+    );
+    assert!(after.rows["Gen"].retired().is_empty());
+    assert!(after.rows["Gen"].current().encrypted_attrs().is_some());
+    assert_eq!(cloud.get("db").unwrap().token.as_deref(), Some("stored-1"));
+    assert!(desired.plan(&opts).await?.is_noop());
+    Ok(())
+}

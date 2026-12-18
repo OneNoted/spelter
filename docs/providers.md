@@ -228,7 +228,13 @@ Choose `Observation::Always` to check every ordinary plan too. A mandatory
 read of the recorded object can run concurrently with builds for the new
 declaration. Use the previous generation’s props and public attributes.
 Choose `Observation::StateOnly` only when the entire resource lives in state,
-such as a locally generated password with no service object.
+such as a locally generated password with no service object. This promises
+that creating it again on the same instance replaces the only record
+the provider keeps. An interrupted removal or create can then resume in
+place. The plan says “Generate a new secret.” If a service can still
+accept an earlier credential until you revoke it, use `OnChange` or
+`Always` and implement observation and deletion for each instance.
+Spelter can then retire the previous instance and show its deletion.
 
 For a service that returns an initial password once, declare the result
 as an ordinary attribute struct.

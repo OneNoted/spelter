@@ -343,6 +343,10 @@ fn naming_id<'a>(row: Option<&'a Row>, instance: &str) -> Option<&'a str> {
         .naming_id()
 }
 
+fn keeps_credentials(provider: &dyn Provider) -> bool {
+    provider.generates_secrets() && provider.observation() != spelter_core::Observation::StateOnly
+}
+
 fn interrupted(row: &Row) -> bool {
     matches!(
         row.status(),
@@ -963,7 +967,7 @@ impl<'e> Engine<'e> {
             let mut resume = same_mode
                 && interrupted(row)
                 && provider.physical_key(current, props)? == current_key;
-            if resume && provider.generates_secrets() {
+            if resume && keeps_credentials(provider) {
                 if row.status() == Status::Pending(Step::Delete) && row.current().attrs().is_some()
                 {
                     resume = false;
@@ -1056,7 +1060,7 @@ impl<'e> Engine<'e> {
                         ..candidate
                     };
                     if provider.physical_key(previous, old.props())? == key {
-                        if provider.generates_secrets() {
+                        if keeps_credentials(provider) {
                             return Err(Error::conflict(
                                 "a retired credential still uses this address. Finish cleanup with the previous declaration or choose a different address and run cargo spelter plan",
                             ));

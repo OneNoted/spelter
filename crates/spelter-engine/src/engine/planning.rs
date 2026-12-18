@@ -377,7 +377,7 @@ impl Engine<'_> {
                 if !row.is_some_and(|row| {
                     row.current().instance() == r.instance
                         && (!interrupted(row)
-                            || provider.generates_secrets()
+                            || super::keeps_credentials(provider)
                             || row.current().provider() != &resource.provider)
                 }) =>
             {
