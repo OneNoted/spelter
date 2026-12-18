@@ -55,7 +55,9 @@ pub struct Allowed {
 /// What a Worker's trigger asks for beside its bindings. A queue consumer
 /// is not something the code reads from its environment: Cloudflare
 /// delivers the queue's batches to the Worker, and tells it which queue a
-/// batch is from by the queue's name.
+/// batch is from by the queue's name. How the queue is delivered belongs
+/// to the consumer, a resource of its own, so that changing it changes
+/// only the consumer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Delivery {
@@ -63,20 +65,6 @@ pub enum Delivery {
         queue_name: String,
         /// The key of the handler the queue's batches go to.
         handler: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        batch_size: Option<u32>,
-        /// Seconds.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        batch_window: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_retries: Option<u32>,
-        /// Seconds.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retry_delay: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_concurrency: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dead_letter_queue: Option<String>,
     },
 }
 
@@ -93,7 +81,6 @@ pub(crate) fn queue_handlers(deliveries: &[Delivery]) -> Option<String> {
             |Delivery::QueueConsumer {
                  queue_name,
                  handler,
-                 ..
              }| { (queue_name.as_str(), handler.as_str()) },
         )
         .collect();
@@ -210,9 +197,16 @@ mod tests {
                 .is_err()
         );
         let consumer: Allow = serde_json::from_value(
-            json!({"type":"queue_consumer","queue_name":"jobs","handler":"JOBS","batch_size":5}),
+            json!({"type":"queue_consumer","queue_name":"jobs","handler":"JOBS"}),
         )
         .unwrap();
         assert!(matches!(consumer, Allow::Delivery(_)));
+        // How the queue is delivered is the consumer's, never the Worker's.
+        assert!(
+            serde_json::from_value::<Delivery>(
+                json!({"type":"queue_consumer","queue_name":"jobs","handler":"JOBS","batch_size":5})
+            )
+            .is_err()
+        );
     }
 }

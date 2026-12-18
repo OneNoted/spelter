@@ -459,22 +459,15 @@ where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
     T: 'static,
 {
-    let settings = &consumption.settings;
-    settings.check(consumption.queue_type)?;
+    consumption.settings.check(consumption.queue_type)?;
     let queue = cx.resolve::<Q>();
-    let mut fields = vec![
+    // How the queue is delivered is the consumer's alone: a change to it
+    // changes the consumer, and the Worker is left as it is.
+    let fields = vec![
         ("type", Input::from("queue_consumer".to_owned()).erase()),
         ("queue_name", Input::from(&queue.name).erase()),
         ("handler", Input::from(consumption.key.clone()).erase()),
     ];
-    for ((name, ..), value) in RANGES.iter().zip(settings.values()) {
-        if let Some(value) = value {
-            fields.push((name, Input::from(value).erase()));
-        }
-    }
-    if let Some(dead_letter) = settings.dead_letter {
-        fields.push(("dead_letter_queue", Input::from(dead_letter(cx)).erase()));
-    }
     Given::grant::<Worker, String>(
         cx,
         Grant::new("Cloudflare.Queue.Consume", consumption.key.clone())

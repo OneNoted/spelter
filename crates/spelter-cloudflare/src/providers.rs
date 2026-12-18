@@ -326,13 +326,17 @@ impl Provider<Consumer> for Cloudflare {
     async fn apply(&self, request: Apply<'_, Consumer>) -> Result<ConsumerAttrs> {
         crate::queues::check_consumer(request.props)?;
         if self.is_local() {
-            return local_apply(request);
+            let props = request.props;
+            let attrs = local_apply(request)?;
+            local::deliver(props)?;
+            return Ok(attrs);
         }
         self.consumer_apply(request).await
     }
 
     async fn delete(&self, request: Delete<'_, Consumer>) -> Result<()> {
         if self.is_local() {
+            local::forget_delivery(&request.props.queue)?;
             return local::delete(<Consumer as Standing>::KIND, request.identity);
         }
         self.consumer_delete(request).await

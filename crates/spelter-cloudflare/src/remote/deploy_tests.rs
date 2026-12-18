@@ -429,6 +429,38 @@ mod consumers {
         assert!(account.scripts.is_empty());
     }
 
+    /// How a queue is delivered is its consumer's: changing it updates
+    /// the consumer, and the Worker is left as it is.
+    #[tokio::test]
+    async fn a_change_to_how_a_queue_is_delivered_changes_only_its_consumer() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let deploy = |retries: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(jobs).max_retries(retries));
+            })
+        };
+        prebuilt(deploy(3).deploy(&options)).await.unwrap();
+        let plan = prebuilt(deploy(5).plan(&options)).await.unwrap();
+        assert_eq!(plan.change("Api").unwrap().action, Action::Noop, "{plan}");
+        assert_eq!(
+            plan.change("ApiJobsConsumer").unwrap().action,
+            Action::Update,
+            "{plan}"
+        );
+        let before = account.lock().unwrap().writes.len();
+        prebuilt(deploy(5).deploy(&options)).await.unwrap();
+        let account = account.lock().unwrap();
+        let writes = &account.writes[before..];
+        assert!(
+            writes.iter().all(|write| write.contains("/consumers/")),
+            "{writes:?}"
+        );
+        let consumer = account.consumers.values().next().unwrap();
+        assert_eq!(consumer.settings["max_retries"], 5);
+    }
+
     #[tokio::test]
     async fn two_workers_that_consume_one_queue_are_refused_while_planning() {
         let (server, account) = simulator::account().await;

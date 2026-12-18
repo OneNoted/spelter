@@ -248,40 +248,16 @@ impl LocalWorker {
                 }
             }
         }
-        // A batch waits a second at most unless the program says otherwise,
-        // so that a local session answers at once.
+        // How each queue is delivered is its consumer's, which records it
+        // when it is applied (see `deliver`). Until then a batch waits a
+        // second at most, so that a local session answers at once.
         let consumers: Vec<Value> = deliveries
             .iter()
-            .map(
-                |Delivery::QueueConsumer {
-                     queue_name,
-                     batch_size,
-                     batch_window,
-                     max_retries,
-                     retry_delay,
-                     max_concurrency,
-                     dead_letter_queue,
-                     ..
-                 }| {
-                    let mut consumer =
-                        json!({"queue": queue_name, "max_batch_timeout": batch_window.unwrap_or(1)});
-                    for (key, value) in [
-                        ("max_batch_size", batch_size),
-                        ("max_retries", max_retries),
-                        ("retry_delay", retry_delay),
-                        ("max_concurrency", max_concurrency),
-                    ] {
-                        if let Some(value) = value {
-                            consumer[key] = json!(value);
-                        }
-                    }
-                    if let Some(queue) = dead_letter_queue {
-                        consumer["dead_letter_queue"] = json!(queue);
-                    }
-                    consumer
-                },
-            )
-            .collect();
+            .map(|Delivery::QueueConsumer { queue_name, .. }| {
+                Ok(read_delivery(queue_name)?
+                    .unwrap_or_else(|| json!({"queue": queue_name, "max_batch_timeout": 1})))
+            })
+            .collect::<Result<_>>()?;
         let module = std::path::absolute(props.module.path.join("index.js"))?;
         let entry = if stand_ins.is_empty() {
             None
@@ -435,11 +411,184 @@ pub(crate) fn fixtures_digest() -> Result<Option<String>> {
     }
 }
 
+/// Where a local consumer records how its queue is delivered.
+fn delivery_path(queue: &str) -> Result<PathBuf> {
+    Ok(std::path::absolute(root())?
+        .join("local")
+        .join("deliveries")
+        .join(format!("{queue}.json")))
+}
+
+/// How a local consumer said its queue is delivered, as Wrangler's
+/// configuration lists a consumer.
+fn read_delivery(queue: &str) -> Result<Option<Value>> {
+    match fs::read(delivery_path(queue)?) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Forget how a deleted consumer's queue was delivered.
+pub(crate) fn forget_delivery(queue: &str) -> Result<()> {
+    remove(&delivery_path(queue)?)
+}
+
+/// What a consumer's local stand-in does: record how its queue is
+/// delivered, and write it into the configuration of the local Worker
+/// that consumes it, where Wrangler reads it. A Worker written again reads
+/// the record. The Worker's digest leaves it out, so that a change to a
+/// consumer is not a change to its Worker.
+pub(crate) fn deliver(props: &crate::queues::ConsumerProps) -> Result<()> {
+    let config = worker_config(&std::path::absolute(root())?, &props.script);
+    let mut document: Value = match fs::read(&config) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::not_found(format!(
+                "the Worker {} that consumes {} has no local configuration. Plan again",
+                props.script, props.queue
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut consumer = json!({
+        "queue": props.queue,
+        "max_batch_timeout": props.batch_window.unwrap_or(1),
+    });
+    for (key, value) in [
+        ("max_batch_size", props.batch_size),
+        ("max_retries", props.max_retries),
+        ("retry_delay", props.retry_delay),
+        ("max_concurrency", props.max_concurrency),
+    ] {
+        if let Some(value) = value {
+            consumer[key] = json!(value);
+        }
+    }
+    if let Some(queue) = &props.dead_letter_queue {
+        consumer["dead_letter_queue"] = json!(queue);
+    }
+    write_atomic(
+        &delivery_path(&props.queue)?,
+        &serde_json::to_vec_pretty(&consumer)?,
+    )?;
+    let Some(entry) = document["queues"]["consumers"]
+        .as_array_mut()
+        .and_then(|all| all.iter_mut().find(|c| c["queue"] == props.queue.as_str()))
+    else {
+        return Err(Error::invalid(format!(
+            "the Worker {} has no handler for the queue {}. Plan again",
+            props.script, props.queue
+        )));
+    };
+    if *entry == consumer {
+        return Ok(());
+    }
+    *entry = consumer;
+    write_atomic(&config, &serde_json::to_vec_pretty(&document)?)
+}
+
+/// What a Worker's configuration is, apart from how its consumers' queues
+/// are delivered, which is theirs. `None` for a configuration other than
+/// one the provider writes, even by a space, which is a change to repair.
+fn without_delivery(config: &[u8]) -> Option<Vec<u8>> {
+    let mut document: Value = serde_json::from_slice(config).ok()?;
+    if serde_json::to_vec_pretty(&document).ok()? != config {
+        return None;
+    }
+    if let Some(consumers) = document["queues"]["consumers"].as_array_mut() {
+        for consumer in consumers {
+            *consumer = json!({"queue": consumer["queue"].clone()});
+        }
+    }
+    serde_json::to_vec(&document).ok()
+}
+
 fn digest(config: &[u8], entry: Option<&[u8]>) -> String {
-    let mut all = config.to_vec();
+    // Any other configuration is compared as it is, and differs from
+    // every one that was written.
+    let mut all = without_delivery(config).unwrap_or_else(|| config.to_vec());
     if let Some(entry) = entry {
         all.push(0);
         all.extend_from_slice(entry);
     }
     Artifact::content_digest(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use spelter::{Action, Artifact, LocalState, Stack};
+
+    use crate::queues::{self, Batch};
+    use crate::worker::{self as worker, Worker};
+
+    spelter::declare! {
+        Jobs: queues::Queue<String> = queues::Queue::new("Jobs");
+    }
+
+    async fn jobs(_: &(), _: Batch<Jobs>) -> worker::Result<()> {
+        Ok(())
+    }
+
+    /// In local Wrangler the consumer writes how its queue is delivered
+    /// into its Worker's configuration: a change to it changes only the
+    /// consumer, and a Worker configuration written again keeps it.
+    #[tokio::test]
+    async fn a_local_consumer_writes_how_its_queue_is_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("module");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("index.js"), "export default {}").unwrap();
+        std::fs::write(module.join("index_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let module = Artifact::from_path(&module).unwrap();
+        let store = LocalState::new(dir.path().join("state"));
+        let deploy = |retries: u32| {
+            let app = Stack::new("inbox").program(move |cx| async move {
+                cx.add(Worker::new("Api").handler(jobs).max_retries(retries));
+                Ok(())
+            });
+            let (root, module, store) = (dir.path().to_path_buf(), module.clone(), store.clone());
+            async move {
+                super::ROOT
+                    .scope(
+                        root,
+                        crate::build::PREBUILT.scope(
+                            module,
+                            app.deploy_dev("dev", crate::Cloudflare::local(), &store),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let config = |deployment: &spelter::Deployment| {
+            let workers = deployment.resources_of::<Worker<()>>().unwrap();
+            std::path::PathBuf::from(workers["Api"].config.clone().unwrap())
+        };
+        let retries = |deployment: &spelter::Deployment| {
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(config(deployment)).unwrap()).unwrap();
+            config["queues"]["consumers"][0]["max_retries"].clone()
+        };
+        let first = deploy(3).await;
+        assert_eq!(retries(&first), 3);
+
+        let changed = deploy(5).await;
+        let action = |id: &str| {
+            changed
+                .changes
+                .iter()
+                .find(|(changed, _)| changed == id)
+                .map(|(_, action)| *action)
+        };
+        assert_eq!(action("Api"), Some(Action::Noop), "{:?}", changed.changes);
+        assert_eq!(action("ApiJobsConsumer"), Some(Action::Update));
+        assert_eq!(retries(&changed), 5);
+
+        // A missing configuration is written again with the consumer's
+        // settings.
+        std::fs::remove_file(config(&changed)).unwrap();
+        let repaired = deploy(5).await;
+        assert_eq!(retries(&repaired), 5);
+    }
 }
