@@ -724,6 +724,86 @@ mod consumers {
         assert!(account.kv.is_empty() && account.scripts.is_empty());
     }
 
+    static GREETING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    spelter::vars! {
+        /// A variable whose value the test controls.
+        pub Greeting: String = |_stack| GREETING.lock().unwrap().clone();
+    }
+
+    #[derive(spelter::Bindings)]
+    struct GreetingDeps {
+        #[allow(dead_code)]
+        greeting: spelter::Var<Greeting>,
+    }
+
+    async fn greet(_deps: &GreetingDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    /// A new value of a variable is an update of its Worker that the plan
+    /// shows, value and all, and the upload carries.
+    #[tokio::test]
+    async fn a_changed_variable_is_planned_with_its_value_and_uploaded() {
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        std::fs::write(
+            dir.path().join("index_bg.wasm"),
+            crate::build::evidence(&<GreetingDeps as spelter::Bindings<Worker>>::CONTRACT),
+        )
+        .unwrap();
+        let module = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let run = |deploy: bool| {
+            let app = app(&server, &state, |cx: Scope| {
+                cx.add(Worker::new("Greeter").handler(greet));
+            });
+            let module = module.clone();
+            let options = options.clone();
+            async move {
+                crate::build::PREBUILT
+                    .scope(module, async {
+                        let plan = app.plan(&options).await.unwrap();
+                        if deploy {
+                            app.deploy(&options).await.unwrap();
+                        }
+                        plan
+                    })
+                    .await
+            }
+        };
+        let text = |account: &simulator::Account| {
+            let (_, script) = account.scripts.iter().next().unwrap();
+            script.metadata["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["name"] == "GREETING")
+                .unwrap()["text"]
+                .clone()
+        };
+        *GREETING.lock().unwrap() = "hello".into();
+        run(true).await;
+        assert_eq!(text(&account.lock().unwrap()), "hello");
+        assert!(run(false).await.is_noop());
+
+        *GREETING.lock().unwrap() = "good morning".into();
+        let plan = run(true).await;
+        let rendered = plan.to_string();
+        assert_eq!(
+            plan.change("Greeter").unwrap().action,
+            Action::Update,
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("~ is given a different greeting (Cloudflare.Var)")
+                && rendered.contains(r#""text":"good morning""#),
+            "{rendered}"
+        );
+        assert_eq!(text(&account.lock().unwrap()), "good morning");
+    }
+
     /// A service binding is checked against the Worker the program settles
     /// its type on, even one a scope binds by hand.
     #[tokio::test]

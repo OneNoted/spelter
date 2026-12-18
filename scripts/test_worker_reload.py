@@ -15,7 +15,7 @@ from local_services import handle_cancellation
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = """use spelter::prelude::*;
-use spelter_cloudflare::{ai, cron, kv, vars, worker::{self, Request, Response, Worker}};
+use spelter_cloudflare::{ai, cron, kv, worker::{Request, Response, Worker}};
 
 vars! {
     pub Enabled: bool = false;
@@ -23,35 +23,36 @@ vars! {
 
 spelter::declare! {
     pub Pages: kv::Namespace = kv::Namespace::new("Pages");
+    pub Site: Worker<SiteDeps> = Worker::new("Site").handler(fetch).public().handler(tick).cron("0 5 * * *");
 }
 
 #[derive(Bindings)]
-pub struct Site {
-    pub enabled: vars::Var<Enabled>,
+pub struct SiteDeps {
+    pub enabled: Var<Enabled>,
     pub pages: kv::Store<Pages>,
     pub ai: ai::Run,
 }
 
-async fn fetch(site: &Site, request: Request) -> worker::Result<Response> {
+async fn fetch(deps: &SiteDeps, request: Request) -> Result<Response> {
     if request.path() == "/infer" {
-        return Ok(Response::ok(site.ai.model("fixture").prompt("test").await?));
+        return Ok(Response::ok(deps.ai.model("fixture").prompt("test").await?));
     }
     if request.path() == "/store" {
-        site.pages.put("page", "local page").await?;
+        deps.pages.put("page", "local page").await?;
         return Ok(Response::ok("stored"));
     }
     if request.path() == "/read" {
-        return Ok(Response::ok(site.pages.get("page").await?.unwrap_or_default()));
+        return Ok(Response::ok(deps.pages.get("page").await?.unwrap_or_default()));
     }
-    Ok(Response::ok(site.enabled.to_string()))
+    Ok(Response::ok(deps.enabled.to_string()))
 }
 
-async fn tick(_: &Site, tick: cron::Tick) -> worker::Result<()> {
-    Err(format!("the {} tick failed", tick.cron).into())
+async fn tick(_deps: &SiteDeps, tick: cron::Tick) -> Result<()> {
+    bail!("the {} tick failed", tick.cron)
 }
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
-    let site = cx.add(Worker::new("Site").handler(fetch).public().handler(tick).cron("0 5 * * *"));
+    let site = cx.add(Site);
     Ok(outputs! { worker: site.name })
 }
 """
@@ -180,13 +181,13 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             # This compiles on each target, but the two builds declare
             # different bindings. The module is refused before Wrangler sees it.
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true").replace(
-                "    pub ai: ai::Run,\n", "    pub ai: ai::Run,\n    #[cfg(target_arch = \"wasm32\")]\n    pub other: vars::Var<Enabled>,\n"))
+                "    pub ai: ai::Run,\n", "    pub ai: ai::Run,\n    #[cfg(target_arch = \"wasm32\")]\n    pub other: Var<Enabled>,\n"))
             wait(lambda: "Worker bindings differ" in log.read_text())
             if get() != b"true":
                 raise SystemExit("A rejected edit disturbed the previous handler.")
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true")
-                               .replace("Ok(Response::ok(site.enabled.to_string()))",
-                                        'Ok(Response::ok(format!("edited {}", *site.enabled)))'))
+                               .replace("Ok(Response::ok(deps.enabled.to_string()))",
+                                        'Ok(Response::ok(format!("edited {}", *deps.enabled)))'))
             transition(b"true", b"edited true")
             # An edit to a handler alone that builds for the Worker and not
             # for this machine. Its module can be ready, and served, before
@@ -207,7 +208,7 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true"))
             transition(b"edited true", b"true")
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true")
-                               .replace("Ok(Response::ok(site.enabled.to_string()))", 'Ok(Response::ok("body"))'))
+                               .replace("Ok(Response::ok(deps.enabled.to_string()))", 'Ok(Response::ok("body"))'))
             transition(b"true", b"body")
             handler.write_text(APP)
             transition(b"body", b"false")

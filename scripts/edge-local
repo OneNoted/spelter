@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the edge example's two Workers locally, or run a smoke test of its service binding, KV, queue, R2, D1 and schedule."""
+"""Run the edge example's two Workers locally, or run a smoke test of its service binding, KV, queue, R2, D1, schedule, variable and secret."""
 import argparse
 import json
 import os
@@ -16,15 +16,34 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def smoke(api):
+def opener():
     url = os.environ["SPELTER_URL"]
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def request(path, data=None):
-        req = urllib.request.Request(url + path, data=data, method="PUT" if data else "GET")
+    def request(path, data=None, token=os.environ.get("EDGE_WRITE_TOKEN")):
+        headers = {"Authorization": f"Bearer {token}"} if token and data else {}
+        req = urllib.request.Request(url + path, data=data, method="PUT" if data else "GET", headers=headers)
         with http.open(req, timeout=5) as response:
             return response.read()
 
+    def status(path, data=None, token=os.environ.get("EDGE_WRITE_TOKEN")):
+        try:
+            request(path, data, token)
+            return 200
+        except urllib.error.HTTPError as error:
+            return error.code
+
+    return url, http, request, status
+
+
+def smoke(api):
+    url, http, request, status = opener()
+    # The API reads its secret and its variable as Wrangler delivers them:
+    # a write without the token, or longer than MAX_NOTE_BYTES, is refused.
+    if status("/shopping", b"milk", token="guess") != 401:
+        raise SystemExit("The API accepted a write without its secret token.")
+    if status("/long", b"x" * 4097) != 413 or status("/long", b"x" * 4096) != 200:
+        raise SystemExit("The API did not read MAX_NOTE_BYTES as 4096.")
     # The gateway reaches the API, which the stack never adds: the gateway
     # names it, and the Worker finds its handlers by the same rule.
     if request("/shopping", b"milk") != b"saved" or request("/shopping") != b"milk":
@@ -42,8 +61,11 @@ def smoke(api):
         time.sleep(0.25)
     if request("/archive/shopping") != b"milk":
         raise SystemExit("The consumer did not archive the note in R2.")
-    if request("/history") != b"1 changes, 0 nightly runs":
-        raise SystemExit("The consumer did not record the change in D1.")
+    deadline = time.monotonic() + 20
+    while request("/history") != b"2 changes, 0 nightly runs":
+        if time.monotonic() > deadline:
+            raise SystemExit("The consumer did not record both changes in D1.")
+        time.sleep(0.25)
     # Run the API's schedule the way `dev` says to.
     trigger = urllib.request.Request(
         f"{url}/cdn-cgi/local/explorer/api/local/scheduled?worker={api}",
@@ -53,12 +75,37 @@ def smoke(api):
     )
     with http.open(trigger, timeout=10) as response:
         response.read()
-    if request("/history") != b"1 changes, 1 nightly runs":
+    if request("/history") != b"2 changes, 1 nightly runs":
         raise SystemExit("The scheduled handler did not run.")
     # The gateway asks the API for its history by path alone.
-    if request("/") != b"1 changes, 1 nightly runs":
+    if request("/") != b"2 changes, 1 nightly runs":
         raise SystemExit("A service request that names a path alone failed.")
     print(json.dumps(urllib.parse.urlparse(url).port))
+
+
+def rotated(previous):
+    """In a session after the token changed, the API reads the new one."""
+    _, _, _, status = opener()
+    if status("/rotated", b"tea", token=previous) != 401:
+        raise SystemExit("The API still accepts the token it had before.")
+    if status("/rotated", b"tea") != 200:
+        raise SystemExit("The API does not accept the token it was given now.")
+    print(json.dumps("rotated"))
+
+
+def check_secrets(gateway, api, token):
+    """The secret is in a file beside the API's configuration that only its
+    owner can read, and in no configuration."""
+    secrets = api.parent / ".dev.vars"
+    if (secrets.stat().st_mode & 0o777) != 0o600:
+        raise SystemExit("The API's .dev.vars can be read by others.")
+    if f"WRITE_TOKEN='{token}'" not in secrets.read_text():
+        raise SystemExit("The API's .dev.vars does not hold its secret.")
+    if (gateway.parent / ".dev.vars").exists():
+        raise SystemExit("The gateway was given a secret it does not ask for.")
+    for config in (gateway, api):
+        if token in config.read_text():
+            raise SystemExit(f"{config} holds the secret.")
 
 
 def check_bindings(gateway, api):
@@ -81,6 +128,8 @@ def check_bindings(gateway, api):
         raise SystemExit("The API should receive its own change messages, retried five times.")
     if json.loads(backend["vars"]["SPELTER_QUEUES"]) != {consumer["queue"]: "CHANGES"}:
         raise SystemExit("The API should know which handler its queue's batches go to.")
+    if backend["vars"].get("MAX_NOTE_BYTES") != "4096" or "MAX_NOTE_BYTES" in public["vars"]:
+        raise SystemExit("Only the API should have its variable, as plain text.")
     if backend.get("triggers") != {"crons": ["0 3 * * *"]} or "triggers" in public:
         raise SystemExit("Only the API runs on a schedule.")
     print("Verified the exact binding set for each Worker.")
@@ -89,6 +138,7 @@ def check_bindings(gateway, api):
 def run(args, temp):
     env = dict(os.environ, WRANGLER_SEND_METRICS="false", NO_COLOR="1")
     env.setdefault("SPELTER_STAGE", "local")
+    env.setdefault("EDGE_WRITE_TOKEN", "local-edge-token")
     env["SPELTER_DIR"] = str(temp if args.test else Path(env.get("SPELTER_DIR", ROOT / ".spelter")).absolute())
     env.pop("SPELTER_FUNCTION", None)
 
@@ -103,6 +153,7 @@ def run(args, temp):
         return cli("dev", "--port", env.get("PORT", "8788"))
     gateway, api = map(Path, cli("dev", "--prepare", capture=True))
     check_bindings(gateway, api)
+    check_secrets(gateway, api, env["EDGE_WRITE_TOKEN"])
     backend, public = map(Path, cli("dev", "--prepare", "Api", capture=True))
     check_bindings(public, backend)
     original = gateway.read_bytes()
@@ -113,7 +164,13 @@ def run(args, temp):
         sock.settimeout(1)
         if sock.connect_ex(("127.0.0.1", port)) == 0:
             raise SystemExit("Wrangler is still listening after the test command exited.")
-    print("Verified the gateway, service binding, KV, queue receipt, R2 archive, D1 history, schedule and listener cleanup.")
+    print("Verified the gateway, service binding, KV, queue receipt, R2 archive, D1 history, schedule, variable, secret and listener cleanup.")
+    # A new token is an update of the API: the next session serves it.
+    previous, env["EDGE_WRITE_TOKEN"] = env["EDGE_WRITE_TOKEN"], env["EDGE_WRITE_TOKEN"] + "-rotated"
+    if cli("dev", "--", sys.executable, __file__, "--rotated", previous, capture=True) != "rotated":
+        raise SystemExit("The session after a new token did not check it.")
+    check_secrets(gateway, api, env["EDGE_WRITE_TOKEN"])
+    print("Verified that a new secret reaches the API in local Wrangler, and the old one no longer does.")
     gateway.write_bytes(original + b"\n")
     cli("dev", "--prepare", capture=True)
     if gateway.read_bytes() != original:
@@ -138,9 +195,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", action="store_true", help="use temporary state and stop after verification")
     parser.add_argument("--probe", metavar="API", help=argparse.SUPPRESS)
+    parser.add_argument("--rotated", metavar="PREVIOUS", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.probe:
         smoke(args.probe)
+    elif args.rotated:
+        rotated(args.rotated)
     elif args.test:
         scratch = ROOT / "target" / "spelter-tests"
         scratch.mkdir(parents=True, exist_ok=True)
