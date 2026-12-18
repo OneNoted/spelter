@@ -56,6 +56,11 @@ pub struct IndexAttrs {
     /// The metadata properties queries can filter on, and their types.
     #[serde(default)]
     pub metadata_indexes: BTreeMap<String, MetadataType>,
+    /// When Cloudflare created it, as Cloudflare reports it. An index of
+    /// the same name created at another time is another index. `None` in
+    /// local Wrangler.
+    #[serde(default)]
+    pub created: Option<String>,
 }
 
 /// The type of a metadata property an index filters on.

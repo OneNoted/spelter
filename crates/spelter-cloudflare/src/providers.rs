@@ -85,6 +85,7 @@ impl Standing for Bucket {
             name: props.name.clone().unwrap_or_else(|| local::name(identity)),
             account_id: None,
             storage_class: props.storage_class,
+            created: None,
         }
     }
 }
@@ -109,6 +110,7 @@ impl Standing for Index {
             name: props.name.clone().unwrap_or_else(|| local::name(identity)),
             account_id: None,
             metadata_indexes: props.metadata_indexes.clone(),
+            created: None,
         }
     }
 }

@@ -924,3 +924,144 @@ async fn a_plan_says_what_deleting_a_store_loses() {
         "{text}"
     );
 }
+
+/// An R2 bucket or a Vectorize index has no ID: state knows it by its name
+/// and the time Cloudflare created it. One that someone deleted and
+/// another made again under the same name is not this stack's, whether
+/// Spelter generated the name or the program fixed it by hand.
+mod recreated {
+    use spelter::prelude::*;
+    use spelter::{MemoryState, Options};
+
+    use super::{Cloudflare, simulator};
+    use crate::{r2, vectorize};
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        class: r2::StorageClass,
+    ) -> spelter::App {
+        Stack::new("stores")
+            .provide(Cloudflare::mock(server.uri()).account(simulator::ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(r2::Bucket::new("Files").storage_class(class));
+                cx.add(
+                    r2::Bucket::new("Logs")
+                        .name("hand-logs")
+                        .storage_class(class),
+                );
+                cx.add(vectorize::Index::new(
+                    "Docs",
+                    2u32,
+                    vectorize::Metric::Cosine,
+                ));
+                cx.add(
+                    vectorize::Index::new("Notes", 2u32, vectorize::Metric::Cosine)
+                        .name("hand-notes"),
+                );
+                Ok(())
+            })
+    }
+
+    #[tokio::test]
+    async fn a_bucket_or_index_made_again_by_someone_else_is_neither_changed_nor_deleted() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        app(&server, &state, r2::StorageClass::Standard)
+            .deploy(&options)
+            .await
+            .unwrap();
+        // Someone deletes each and makes another of the same name.
+        let (buckets, indexes) = {
+            let mut account = account.lock().unwrap();
+            let buckets: Vec<String> = account.buckets.keys().cloned().collect();
+            let indexes: Vec<String> = account.indexes.keys().cloned().collect();
+            for name in &buckets {
+                let created = account.now();
+                let bucket = account.buckets.get_mut(name).unwrap();
+                bucket.created = created;
+                bucket.objects = 1;
+            }
+            for name in &indexes {
+                let created = account.now();
+                account.indexes.get_mut(name).unwrap().created = created;
+            }
+            (buckets, indexes)
+        };
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(indexes.len(), 2);
+        let writes = account.lock().unwrap().writes.len();
+
+        // An update is refused: the plan finds them someone else's.
+        let error = app(&server, &state, r2::StorageClass::InfrequentAccess)
+            .deploy(&options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "Files and Logs: the recorded object is now owned by another party"
+        );
+
+        // Destroying the stack deletes none of them.
+        let error = app(&server, &state, r2::StorageClass::Standard)
+            .destroy(&options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.ends_with("no longer owns the target scheduled for deletion"),
+            "{error}"
+        );
+        let account = account.lock().unwrap();
+        assert!(
+            account.writes[writes..].is_empty(),
+            "{:?}",
+            &account.writes[writes..]
+        );
+        assert_eq!(account.buckets.len(), 2);
+        assert_eq!(account.indexes.len(), 2);
+    }
+
+    /// The list of buckets comes in pages: a bucket on the second page is
+    /// still found, and its stack's plan changes nothing.
+    #[tokio::test]
+    async fn a_bucket_on_a_later_page_of_the_list_is_found() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let app = || {
+            Stack::new("stores")
+                .provide(Cloudflare::mock(server.uri()).account(simulator::ACCOUNT))
+                .state(state.clone())
+                .program(|cx| async move {
+                    cx.add(r2::Bucket::new("Files").name("files"));
+                    Ok(())
+                })
+        };
+        app().deploy(&options).await.unwrap();
+        {
+            let mut account = account.lock().unwrap();
+            // A thousand others whose names hold its name and come first.
+            for n in 0..1000 {
+                let created = account.now();
+                account.buckets.insert(
+                    format!("a-files-{n:04}"),
+                    simulator::Bucket {
+                        storage_class: "Standard".into(),
+                        location: None,
+                        objects: 0,
+                        created,
+                    },
+                );
+            }
+        }
+        assert!(app().plan(&options).await.unwrap().is_noop());
+        app().destroy(&options).await.unwrap();
+        let account = account.lock().unwrap();
+        assert!(!account.buckets.contains_key("files"));
+        assert_eq!(account.buckets.len(), 1000);
+    }
+}

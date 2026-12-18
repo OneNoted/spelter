@@ -49,6 +49,8 @@ pub struct Bucket {
     pub location: Option<String>,
     /// How many objects it holds.
     pub objects: usize,
+    /// When it was created, as the list reports it.
+    pub created: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +66,8 @@ pub struct Index {
     pub metric: String,
     pub description: Option<String>,
     pub metadata: BTreeMap<String, String>,
+    /// When it was created, as the list reports it.
+    pub created: String,
 }
 
 /// A Worker script as uploaded.
@@ -165,10 +169,30 @@ fn page(
     })))
 }
 
+/// A creation time, the `n`th second of the simulated day.
+pub fn created_at(n: u64) -> String {
+    format!(
+        "2026-12-17T{:02}:{:02}:{:02}.000Z",
+        n / 3600 % 24,
+        n / 60 % 60,
+        n % 60
+    )
+}
+
 impl Account {
     fn id(&mut self, width: usize) -> String {
         self.next += 1;
         format!("{:0width$x}", self.next)
+    }
+
+    /// A new creation time, later than every one before.
+    pub fn now(&mut self) -> String {
+        self.next += 1;
+        created_at(self.next)
+    }
+
+    fn bucket_json(name: &str, b: &Bucket) -> Value {
+        json!({"name": name, "storage_class": b.storage_class, "location": b.location, "creation_date": b.created})
     }
 
     /// How the reference shows a database on its own. A list leaves out
@@ -414,15 +438,36 @@ impl Account {
                     _ => fail(404, 11000),
                 }
             }
-            // R2 buckets.
+            // R2 buckets, listed in pages a cursor continues.
             ("GET", ["r2", "buckets"]) => {
                 let contains = query(req, "name_contains").unwrap_or_default();
-                ok(json!({"buckets": self
+                let per_page: usize = query(req, "per_page").map_or(20, |n| n.parse().unwrap());
+                if !(1..=1000).contains(&per_page) {
+                    return refused();
+                }
+                let after = query(req, "cursor").unwrap_or_default();
+                let matching: Vec<(&String, &Bucket)> = self
                     .buckets
                     .iter()
                     .filter(|(name, _)| name.contains(&contains))
-                    .map(|(name, b)| json!({"name": name, "storage_class": b.storage_class, "location": b.location}))
-                    .collect::<Vec<_>>()}))
+                    .collect();
+                let page: Vec<Value> = matching
+                    .iter()
+                    .filter(|(name, _)| after.is_empty() || name.as_str() > after.as_str())
+                    .take(per_page)
+                    .map(|(name, b)| Self::bucket_json(name, b))
+                    .collect();
+                let last = page.last().and_then(|b| b["name"].as_str()).unwrap_or_default();
+                let more = matching.iter().any(|(name, _)| name.as_str() > last) && page.len() == per_page;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true, "errors": [], "messages": [],
+                    "result": {"buckets": page},
+                    "result_info": {
+                        "cursor": if more { last } else { "" },
+                        "per_page": per_page,
+                        "total_count": self.buckets.len(),
+                    },
+                }))
             }
             ("POST", ["r2", "buckets"]) => {
                 let name = body["name"].as_str().unwrap().to_owned();
@@ -433,8 +478,9 @@ impl Account {
                     storage_class: body["storageClass"].as_str().unwrap_or("Standard").to_owned(),
                     location: body["locationHint"].as_str().map(str::to_owned),
                     objects: 0,
+                    created: self.now(),
                 };
-                let json = json!({"name": name, "storage_class": bucket.storage_class, "location": bucket.location});
+                let json = Self::bucket_json(&name, &bucket);
                 self.buckets.insert(name, bucket);
                 ok(json)
             }
@@ -442,8 +488,8 @@ impl Account {
                 let class = req.headers["cf-r2-storage-class"].to_str().unwrap().to_owned();
                 match self.buckets.get_mut(*name) {
                     Some(b) => {
-                        b.storage_class = class.clone();
-                        ok(json!({"name": name, "storage_class": class, "location": b.location}))
+                        b.storage_class = class;
+                        ok(Self::bucket_json(name, b))
                     }
                     None => fail(404, 10006),
                 }
@@ -503,7 +549,7 @@ impl Account {
             ("GET", ["vectorize", "v2", "indexes"]) => ok(json!(self
                 .indexes
                 .iter()
-                .map(|(name, i)| json!({"name": name, "description": i.description, "config": {"dimensions": i.dimensions, "metric": i.metric}}))
+                .map(|(name, i)| json!({"name": name, "description": i.description, "config": {"dimensions": i.dimensions, "metric": i.metric}, "created_on": i.created, "modified_on": i.created}))
                 .collect::<Vec<_>>())),
             ("POST", ["vectorize", "v2", "indexes"]) => {
                 let name = body["name"].as_str().unwrap().to_owned();
@@ -515,9 +561,11 @@ impl Account {
                     metric: body["config"]["metric"].as_str().unwrap().to_owned(),
                     description: body["description"].as_str().map(str::to_owned),
                     metadata: BTreeMap::new(),
+                    created: self.now(),
                 };
-                self.indexes.insert(name.clone(), index);
-                ok(json!({"name": name}))
+                let json = json!({"name": name, "description": index.description, "config": {"dimensions": index.dimensions, "metric": index.metric}, "created_on": index.created, "modified_on": index.created});
+                self.indexes.insert(name, index);
+                ok(json)
             }
             ("GET", ["vectorize", "v2", "indexes", name, "metadata_index", "list"]) => {
                 let Some(index) = self.indexes.get(*name) else {

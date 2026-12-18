@@ -307,6 +307,7 @@ impl ProviderFixture for Buckets {
                 storage_class: "Standard".into(),
                 location: Some("weur".into()),
                 objects: 3,
+                created: simulator::created_at(0),
             },
         );
         Ok(())
@@ -479,6 +480,7 @@ impl ProviderFixture for Indexes {
                 metric: "euclidean".into(),
                 description: None,
                 metadata: BTreeMap::new(),
+                created: simulator::created_at(0),
             },
         );
         Ok(())

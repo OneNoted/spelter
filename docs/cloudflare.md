@@ -230,13 +230,16 @@ Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, or configure
 `Cloudflare::default().account(id)` with `Stack::provide`.
 
 KV namespaces, queues, R2 buckets, D1 databases and Vectorize indexes carry
-no tags, so ownership follows from the name and from state, and nothing is
-kept anywhere else. A name Spelter generates ends in the suffix of the
-instance the engine chose when it planned the create, and the engine records
-that instance in state before it asks for the object; an object found under
-exactly that name is this resource's, even when Cloudflare's reply to the
-create was lost. An object whose ID state recorded (for R2 and Vectorize,
-whose name) is this resource's too. A domain is this stack's when it routes
+no tags, so ownership follows from state and from the name, and nothing is
+kept anywhere else. An object state recorded is known by its ID, or for R2
+and Vectorize, which have none, by its name and the time Cloudflare created
+it: when someone deletes this stack's object and makes another under its
+name, the plan refuses to change it and a destroy refuses to delete it,
+whether the name was generated or fixed by hand. When state has no record,
+as after a create whose reply was lost, a generated name decides: it ends
+in the suffix of the instance the engine chose when it planned the create,
+and the engine records that instance in state before it asks for the
+object, so an object found under exactly that name is this resource's. A domain is this stack's when it routes
 to a script that carries its Worker's owner tag, and Worker scripts carry
 that tag. Anything else is refused unless the deploy adopts it. The limit:
 a create of an object under a name the program fixed by hand, whose reply

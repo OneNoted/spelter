@@ -261,11 +261,21 @@ impl Api {
     }
 
     pub(super) async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
+        Ok(self.send_listing(request).await?.0)
+    }
+
+    /// Send a request for one page of a list, and return the page with
+    /// `result_info`, which holds the cursor of the next page where the
+    /// list has one.
+    pub(super) async fn send_listing<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<(T, Value)> {
         let response = request.send().await?;
         let status = response.status();
         let path = response.url().path().to_owned();
         if status == StatusCode::NO_CONTENT {
-            return Ok(serde_json::from_value(Value::Null)?);
+            return Ok((serde_json::from_value(Value::Null)?, Value::Null));
         }
         let mut envelope: Value = response.json().await.unwrap_or_default();
         // A successful delete of a queue, a consumer or a domain has no
@@ -277,7 +287,12 @@ impl Api {
                 .get_mut("result")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
+            let info = envelope
+                .get_mut("result_info")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
             return serde_json::from_value(result)
+                .map(|result| (result, info))
                 .map_err(|_| Error::msg(format!("unexpected Cloudflare response for {path}")));
         }
         // Error messages from uploads can include user code or binding values.

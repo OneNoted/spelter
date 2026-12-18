@@ -40,6 +40,11 @@ pub struct BucketAttrs {
     /// The storage class new objects get.
     #[serde(default)]
     pub storage_class: Option<StorageClass>,
+    /// When Cloudflare created it, as Cloudflare reports it. A bucket of
+    /// the same name created at another time is another bucket. `None` in
+    /// local Wrangler.
+    #[serde(default)]
+    pub created: Option<String>,
 }
 
 /// The storage class of new objects in a bucket.

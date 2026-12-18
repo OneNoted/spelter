@@ -2,13 +2,16 @@
 //! namespaces, queues, R2 buckets, D1 databases and Vectorize indexes,
 //! and the AI Search instances and Secrets Store secrets a stack looks up.
 //!
-//! None of these carries tags, so ownership follows from the name and from
-//! state. A name Spelter generates ends in the suffix of the instance the
-//! engine chose when it planned the create, and the engine records that
-//! instance before it asks for the object, so an object found under
-//! exactly that name is this resource's own, even when the reply to its
-//! creation was lost. An object whose ID, or for R2 and Vectorize whose
-//! name, state recorded is this resource's too. Anything else, such as an
+//! None of these carries tags, so ownership follows from state and from the
+//! name. An object state recorded is known by its ID, or, for R2 and
+//! Vectorize, which have none, by its name and the time Cloudflare created
+//! it: one of the same name made by someone else after this stack's was
+//! deleted is not this stack's, even under a name Spelter generated.
+//! When state has no record, as after a create whose reply was lost, a
+//! name Spelter generated decides: it ends in the suffix of the instance
+//! the engine chose when it planned the create, and the engine records
+//! that instance before it asks for the object, so an object found under
+//! exactly that name is this resource's own. Anything else, such as an
 //! object found under a name the program fixed by hand, is not this
 //! stack's until a deploy adopts it. A domain is this stack's when it
 //! routes to a script that carries its Worker's owner tag.
@@ -89,6 +92,16 @@ pub(crate) trait Remote: Resource {
 
     /// True when `found` is the object state recorded as `recorded`.
     fn same(found: &PublicAttrs<Self>, recorded: &PublicAttrs<Self>) -> bool;
+
+    /// Whether `recorded` tells this object from another of the same
+    /// name: by an ID, or a name and the time it was created. State
+    /// written before the time was recorded does not.
+    fn identifies(_recorded: &PublicAttrs<Self>) -> bool {
+        true
+    }
+
+    /// What tells the object apart, in words: `ID …` or `created …`.
+    fn identity(attrs: &PublicAttrs<Self>) -> String;
 
     /// Whether the object says itself that it is this stack's, beside its
     /// name and state. Only a domain can: by the script it routes to.
@@ -197,9 +210,10 @@ impl Cloudflare {
         Ok(R::forecast(&request, &name, &account, forecast))
     }
 
-    /// Whether `found` is this resource's: under the name Spelter
-    /// generated for this instance, the object state recorded, or one
-    /// that vouches for itself.
+    /// Whether `found` is this resource's: the object state recorded,
+    /// when state can tell it from another of the same name; else one
+    /// under the name Spelter generated for this instance, or the object
+    /// recorded by name. One that vouches for itself is too.
     async fn owns<R: Remote>(
         api: &Api,
         account: &str,
@@ -208,6 +222,12 @@ impl Cloudflare {
         found: &PublicAttrs<R>,
         recorded: Option<&PublicAttrs<R>>,
     ) -> Result<bool> {
+        if let Some(recorded) = recorded.filter(|recorded| R::identifies(recorded)) {
+            if R::same(found, recorded) {
+                return Ok(true);
+            }
+            return R::vouches(api, account, props, found).await;
+        }
         if R::generated(props) && R::found_name(found) == R::name(identity, props) {
             return Ok(true);
         }
@@ -274,7 +294,8 @@ impl Cloudflare {
                 )
                 .await?;
                 if !owned && !request.adopting {
-                    return Err(not_ours::<R>(R::found_name(&found)));
+                    return Err(replaced::<R>(&found, request.attrs)
+                        .unwrap_or_else(|| not_ours::<R>(R::found_name(&found))));
                 }
                 R::update(api, &account, &name, request.props, found).await
             }
@@ -302,13 +323,30 @@ impl Cloudflare {
         )
         .await?
         {
-            return Err(Error::conflict(format!(
-                "refusing to delete {}: nothing shows that this stack created it. Deploy with --adopt to take it over first, or delete it by hand",
-                R::found_name(&found)
-            )));
+            return Err(replaced::<R>(&found, request.attrs).unwrap_or_else(|| {
+                Error::conflict(format!(
+                    "refusing to delete {}: nothing shows that this stack created it. Deploy with --adopt to take it over first, or delete it by hand",
+                    R::found_name(&found)
+                ))
+            }));
         }
         R::delete(api, &account, &found).await
     }
+}
+
+/// The error for an object found under the name of one state recorded,
+/// that is not that one: someone deleted this stack's and made another.
+fn replaced<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
+    let recorded = recorded.filter(|recorded| R::identifies(recorded))?;
+    let name = R::found_name(found);
+    (name == R::found_name(recorded)).then(|| {
+        Error::conflict(format!(
+            "{} {name} is not the one this stack created: Cloudflare reports {}, and this stack recorded {}. This stack's was deleted and another made under its name, so Spelter changes and deletes nothing of it. Delete it by hand if it should go; to keep it and stop managing it, declare the resource with .retain() and deploy, or take it over with --adopt",
+            R::TYPE,
+            R::identity(found),
+            R::identity(recorded)
+        ))
+    })
 }
 
 /// The error for an object that exists under a name the program fixed by
@@ -355,6 +393,10 @@ impl Remote for Namespace {
 
     fn same(found: &NamespaceAttrs, recorded: &NamespaceAttrs) -> bool {
         found.id == recorded.id
+    }
+
+    fn identity(attrs: &NamespaceAttrs) -> String {
+        format!("ID {}", attrs.id)
     }
 
     fn found_name(attrs: &NamespaceAttrs) -> &str {
@@ -505,6 +547,14 @@ impl<T: 'static> Remote for Queue<T> {
         found.id.is_some() && found.id == recorded.id
     }
 
+    fn identifies(recorded: &QueueAttrs) -> bool {
+        recorded.id.is_some()
+    }
+
+    fn identity(attrs: &QueueAttrs) -> String {
+        format!("ID {}", attrs.id.as_deref().unwrap_or("unknown"))
+    }
+
     fn found_name(attrs: &QueueAttrs) -> &str {
         &attrs.name
     }
@@ -599,6 +649,8 @@ struct BucketRecord {
     name: String,
     #[serde(default)]
     storage_class: Option<StorageClass>,
+    #[serde(default)]
+    creation_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -613,6 +665,7 @@ impl BucketRecord {
             name: self.name,
             account_id: Some(account.to_owned()),
             storage_class: Some(self.storage_class.unwrap_or_default()),
+            created: self.creation_date,
         }
     }
 }
@@ -631,30 +684,54 @@ impl Remote for Bucket {
         props.name.is_none()
     }
 
-    /// A bucket has no ID beside its name.
+    /// A bucket has no ID beside its name; the time it was created tells
+    /// it from another of the same name.
     fn same(found: &BucketAttrs, recorded: &BucketAttrs) -> bool {
         found.name == recorded.name
+            && (recorded.created.is_none() || found.created == recorded.created)
+    }
+
+    fn identifies(recorded: &BucketAttrs) -> bool {
+        recorded.created.is_some()
+    }
+
+    fn identity(attrs: &BucketAttrs) -> String {
+        format!(
+            "created {}",
+            attrs.created.as_deref().unwrap_or("at an unknown time")
+        )
     }
 
     fn found_name(attrs: &BucketAttrs) -> &str {
         &attrs.name
     }
 
+    /// The list of buckets comes in pages a cursor continues; every page
+    /// is read until the bucket is found or there are no more.
     async fn find(
         api: &Api,
         account: &str,
         name: &str,
         _: Option<&BucketAttrs>,
     ) -> Result<Option<BucketAttrs>> {
-        let request = api
-            .request(Method::GET, &format!("/accounts/{account}/r2/buckets"))
-            .query(&[("name_contains", name), ("per_page", "1000")]);
-        let list: BucketList = api.send(request).await?;
-        Ok(list
-            .buckets
-            .into_iter()
-            .find(|b| b.name == name)
-            .map(|b| b.attrs(account)))
+        let path = format!("/accounts/{account}/r2/buckets");
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut request = api
+                .request(Method::GET, &path)
+                .query(&[("name_contains", name), ("per_page", "1000")]);
+            if let Some(cursor) = &cursor {
+                request = request.query(&[("cursor", cursor)]);
+            }
+            let (list, info): (BucketList, Value) = api.send_listing(request).await?;
+            if let Some(bucket) = list.buckets.into_iter().find(|b| b.name == name) {
+                return Ok(Some(bucket.attrs(account)));
+            }
+            match info["cursor"].as_str().filter(|next| !next.is_empty()) {
+                Some(next) if cursor.as_deref() != Some(next) => cursor = Some(next.to_owned()),
+                _ => return Ok(None),
+            }
+        }
     }
 
     async fn create(
@@ -697,7 +774,11 @@ impl Remote for Bucket {
                     .header("cf-r2-storage-class", class),
             )
             .await?;
-        Ok(updated.attrs(account))
+        let created = found.created;
+        Ok(BucketAttrs {
+            created: updated.creation_date.clone().or(created),
+            ..updated.attrs(account)
+        })
     }
 
     /// Cloudflare refuses to delete a bucket that holds objects. The error
@@ -714,13 +795,19 @@ impl Remote for Bucket {
         forecast: Forecast<Self>,
     ) -> Forecast<Self> {
         let props = request.props.expect("planned with props");
-        forecast
+        let forecast = forecast
             .know(|b| &b.name, &name.to_owned())
             .know(|b| &b.account_id, &Some(account.to_owned()))
             .know(
                 |b| &b.storage_class,
                 &Some(props.storage_class.unwrap_or_default()),
-            )
+            );
+        match request.prior {
+            Some(prior) if prior.attrs.created.is_some() => {
+                forecast.know(|b| &b.created, &prior.attrs.created)
+            }
+            _ => forecast,
+        }
     }
 }
 
@@ -763,6 +850,10 @@ impl Remote for Database {
 
     fn same(found: &DatabaseAttrs, recorded: &DatabaseAttrs) -> bool {
         found.id == recorded.id
+    }
+
+    fn identity(attrs: &DatabaseAttrs) -> String {
+        format!("ID {}", attrs.id)
     }
 
     fn found_name(attrs: &DatabaseAttrs) -> &str {
@@ -862,6 +953,8 @@ impl Remote for Database {
 #[derive(Deserialize)]
 struct IndexRecord {
     name: String,
+    #[serde(default)]
+    created_on: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -906,9 +999,22 @@ impl Remote for Index {
         props.name.is_none()
     }
 
-    /// An index has no ID beside its name.
+    /// An index has no ID beside its name; the time it was created tells
+    /// it from another of the same name.
     fn same(found: &IndexAttrs, recorded: &IndexAttrs) -> bool {
         found.name == recorded.name
+            && (recorded.created.is_none() || found.created == recorded.created)
+    }
+
+    fn identifies(recorded: &IndexAttrs) -> bool {
+        recorded.created.is_some()
+    }
+
+    fn identity(attrs: &IndexAttrs) -> String {
+        format!(
+            "created {}",
+            attrs.created.as_deref().unwrap_or("at an unknown time")
+        )
     }
 
     fn found_name(attrs: &IndexAttrs) -> &str {
@@ -924,13 +1030,14 @@ impl Remote for Index {
         let all: Vec<IndexRecord> = api
             .get(&format!("/accounts/{account}/vectorize/v2/indexes"))
             .await?;
-        if !all.iter().any(|index| index.name == name) {
+        let Some(index) = all.into_iter().find(|index| index.name == name) else {
             return Ok(None);
-        }
+        };
         Ok(Some(IndexAttrs {
             name: name.to_owned(),
             account_id: Some(account.to_owned()),
             metadata_indexes: metadata_indexes(api, account, name).await?,
+            created: index.created_on,
         }))
     }
 
@@ -948,13 +1055,14 @@ impl Remote for Index {
             body["description"] = json!(description);
         }
         let path = format!("/accounts/{account}/vectorize/v2/indexes");
-        let _: Value = api
+        let created: IndexRecord = api
             .send(api.request(Method::POST, &path).json(&body))
             .await?;
         let found = IndexAttrs {
             name: name.to_owned(),
             account_id: Some(account.to_owned()),
             metadata_indexes: BTreeMap::new(),
+            created: created.created_on,
         };
         Self::update(api, account, name, props, found).await
     }
@@ -1028,11 +1136,16 @@ impl Remote for Index {
         forecast: Forecast<Self>,
     ) -> Forecast<Self> {
         let props = request.props.expect("planned with props");
-        forecast.attrs(&IndexAttrs {
-            name: name.to_owned(),
-            account_id: Some(account.to_owned()),
-            metadata_indexes: props.metadata_indexes.clone(),
-        })
+        let forecast = forecast
+            .know(|i| &i.name, &name.to_owned())
+            .know(|i| &i.account_id, &Some(account.to_owned()))
+            .know(|i| &i.metadata_indexes, &props.metadata_indexes);
+        match request.prior {
+            Some(prior) if prior.attrs.created.is_some() => {
+                forecast.know(|i| &i.created, &prior.attrs.created)
+            }
+            _ => forecast,
+        }
     }
 }
 
@@ -1115,6 +1228,10 @@ impl Remote for Domain {
 
     fn same(found: &DomainAttrs, recorded: &DomainAttrs) -> bool {
         found.id == recorded.id
+    }
+
+    fn identity(attrs: &DomainAttrs) -> String {
+        format!("ID {}", attrs.id)
     }
 
     /// A domain is this stack's when it routes to a script that carries
