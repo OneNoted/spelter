@@ -2020,6 +2020,34 @@ impl Kubernetes {
 pub(crate) const UNWATCHED: std::time::Duration = std::time::Duration::from_secs(65);
 
 impl Kubernetes {
+    pub(crate) async fn definition_safe(&self, object: &DynamicObject) -> Result<()> {
+        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+        let definition: CustomResourceDefinition =
+            serde_json::from_value(serde_json::to_value(object)?)?;
+        let Some(age) = established_age(&definition) else {
+            return Ok(());
+        };
+        let remaining = UNWATCHED.as_secs().saturating_sub(age);
+        if remaining == 0 {
+            return Ok(());
+        }
+        let spec = definition.spec;
+        let instance = kind_of(&spec.group, &spec.names.kind);
+        let mut found = Going::new(self, String::new()).await?;
+        found.definition(self, &object.data["spec"]).await?;
+        if let Some(child) = found
+            .objects
+            .iter()
+            .find(|inside| inside.kind.as_ref() != Some(&instance) && inside.with.is_empty())
+        {
+            return Err(Error::not_ready(format!(
+                "waiting up to {remaining}s for the garbage collector to watch {}.{} before deleting its definition. Otherwise {} could survive its owner",
+                spec.names.plural, spec.group, child.address
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn orphan_safe(&self, uids: &BTreeSet<String>, what: &str) -> Result<()> {
         use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
         let client = self.session().await?.client.clone();

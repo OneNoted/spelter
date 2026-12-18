@@ -74,6 +74,27 @@ fn operator_app(
 
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
+async fn a_young_definition_needs_no_wait_for_an_instance_that_owns_nothing() -> Result<()> {
+    let app = operator_app(
+        "alone",
+        &MemoryState::new(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new("one".into())),
+    );
+    let options = Options::stage("test");
+    app.deploy(&options).await?;
+    let mut widget = operator("alone", 1, "one").pop().unwrap();
+    widget["metadata"]["namespace"] = json!("alone-ns");
+    kubectl_in(&widget);
+    tokio::time::timeout(Duration::from_secs(30), app.destroy(&options))
+        .await
+        .expect("an instance without dependents should not delay deletion of its definition")?;
+    assert!(app.plan_destroy(&options).await?.is_noop());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
 async fn a_definition_and_its_declared_objects_can_go_after_discovery() -> Result<()> {
     let count = Arc::new(AtomicUsize::new(0));
     let state = MemoryState::new();

@@ -447,10 +447,14 @@ collector may not yet watch. It checks definitions established less than
 the deployer cannot list could hide one. If the deployer cannot list
 definitions, it looks for actual dependents of non-built-in kinds and
 uses their age as a lower bound on the kind's age. A wait names the
-kind, owner, risk and time remaining. Deleting a definition does not
-require waiting for the collector to see its instances. A custom resource
-can go with background propagation, without waiting for the collector
-to start watching its kind.
+kind, owner, risk and time remaining.
+
+Deleting a young definition can leave an object that should go if its
+owner disappears before the collector sees the kind. Spelter waits for
+the same discovery interval only when it finds such a dependent and
+names it in the wait message. A definition whose instances own nothing
+can go immediately. A custom resource can go with background propagation,
+without waiting for the collector to start watching its kind.
 
 The [StatefulSet controller](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/statefulset/stateful_set_control.go#L530-L635)
 uses the [retention policy](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention)

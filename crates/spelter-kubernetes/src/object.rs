@@ -1671,6 +1671,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                         .await?;
                 }
                 let revision = if definition {
+                    self.definition_safe(&object).await?;
                     orphaning(&api, &object).await?
                 } else {
                     object.clone()
