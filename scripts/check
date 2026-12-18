@@ -72,7 +72,7 @@ def postgres():
         db = Path(directory) / "db"
         run(pg("initdb"), "-D", db, "--auth-local=trust", "--auth-host=reject", "--no-locale", env=base)
         ctl = (pg("pg_ctl"), "-D", db, "-w")
-        run(*ctl, "start", "-o", shlex.join(["-k", directory, "-h", ""]), env=base)
+        run(*ctl, "start", "-l", Path(directory) / "postgres.log", "-o", shlex.join(["-k", directory, "-h", ""]), env=base)
         try:
             run("cargo", "test", "--locked", "-p", "spelter-postgres", "--test", "shared",
                 "-p", "files", "--features", "files/postgres", "--test", "cli", "--", "--ignored",
