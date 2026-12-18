@@ -40,7 +40,7 @@ pub async fn check(
         wrapped_at: 1,
         payload: "opaque".into(),
     };
-    archive.key = Some(envelope.clone());
+    archive.set_key(envelope.clone());
     let stale = store.lock(stack, stage).await.unwrap();
     let clear = stale.prepare_clear().unwrap();
     revoke.await;

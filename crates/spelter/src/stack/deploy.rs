@@ -519,12 +519,7 @@ impl App {
     }
 
     async fn snapshot(&self, store: &dyn StateStore, stage: &str) -> Result<crate::StateArchive> {
-        Ok(crate::StateArchive {
-            rows: Row::index(store.list(&self.name, stage).await?)?,
-            outputs: store.outputs(&self.name, stage).await?,
-            key: store.wrapped_key(&self.name, stage).await?,
-            ..crate::StateArchive::empty(&self.name, stage)
-        })
+        crate::StateArchive::read(store, &self.name, stage).await
     }
 
     /// Public wrapping metadata. Does not read credentials or call a key service.

@@ -884,11 +884,21 @@ fn local_token() -> String {
     NEXT.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
+/// A string discriminator prevents even a deserialize/serialize round trip
+/// through a reader that expects a u32 and silently drops unknown fields.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    #[serde(rename = "protected-v2")]
+    Protected,
+    #[serde(untagged)]
+    Plain(u32),
+}
+
 /// A portable copy of a single stage. Only restore trusted snapshots, as
 /// the rows tell the next deploy which cloud resources it owns.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StateArchive {
-    pub format: u32,
+    pub format: ArchiveFormat,
     pub stack: String,
     pub stage: String,
     pub rows: BTreeMap<String, Row>,
@@ -898,11 +908,25 @@ pub struct StateArchive {
 }
 
 impl StateArchive {
-    const FORMAT: u32 = 1;
+    pub fn set_key(&mut self, key: WrappedKey) {
+        self.key = Some(key);
+        self.format = ArchiveFormat::Protected;
+    }
+
+    /// Take under the stage lock when a consistent copy is needed.
+    pub async fn read(store: &dyn StateStore, stack: &str, stage: &str) -> Result<Self> {
+        let mut archive = Self::empty(stack, stage);
+        archive.rows = Row::index(store.list(stack, stage).await?)?;
+        archive.outputs = store.outputs(stack, stage).await?;
+        if let Some(key) = store.wrapped_key(stack, stage).await? {
+            archive.set_key(key);
+        }
+        Ok(archive)
+    }
 
     pub fn empty(stack: &str, stage: &str) -> Self {
         Self {
-            format: Self::FORMAT,
+            format: ArchiveFormat::Plain(1),
             stack: stack.into(),
             stage: stage.into(),
             rows: BTreeMap::new(),
@@ -916,13 +940,31 @@ impl StateArchive {
     }
 
     pub fn check(&self, stack: &str, stage: &str) -> Result<()> {
-        if self.format != Self::FORMAT || self.stack != stack || self.stage != stage {
+        match (self.format, &self.key) {
+            (ArchiveFormat::Plain(1), None) | (ArchiveFormat::Protected, Some(_)) => {}
+            (ArchiveFormat::Protected, None) => return Err(Self::missing_key()),
+            (ArchiveFormat::Plain(1), Some(_)) => return Err(Self::older_writer()),
+            _ => return Err(Error::invalid("unsupported archive format")),
+        }
+        if self.stack != stack || self.stage != stage {
             return Err(Error::invalid(
                 "the archive format, stack or stage does not match",
             ));
         }
         crate::Document::empty(stack, stage).check()?;
         Self::check_rows(&self.rows)
+    }
+
+    pub fn missing_key() -> Error {
+        Error::invalid(
+            "missing stage key record. If this stage was never protected, verify it and run `cargo spelter state protect`. If it lost its key record, restore the complete stage from a trusted backup",
+        )
+    }
+
+    pub fn older_writer() -> Error {
+        Error::invalid(
+            "an older deployer wrote old-format data beside a stage key. Stop older deployers, restore a complete protected backup and rotate any exposed secrets",
+        )
     }
 
     /// Check all identities before making a replacement durable.
@@ -1125,6 +1167,14 @@ impl LocalGuard {
         }
         Ok(owners)
     }
+
+    fn writing(&self) -> Result<std::sync::MutexGuard<'_, LocalOwners>> {
+        let owners = self.check()?;
+        if let Some(archive) = self.store.restoring(&self.key.0, &self.key.1)? {
+            self.store.finish_restore(&archive)?;
+        }
+        Ok(owners)
+    }
 }
 
 impl Drop for LocalGuard {
@@ -1135,7 +1185,99 @@ impl Drop for LocalGuard {
     }
 }
 
+// This is deliberately not a Row. A reader predating protected state must
+// fail to list even a stage that holds only an envelope or outputs.
+const MARKER: &str = "$format.json";
+const PROTECTED: &[u8] = br#""protected-v2""#;
+
 impl LocalState {
+    fn marker(&self, stack: &str, stage: &str) -> PathBuf {
+        self.stage_directory(stack, stage)
+            .join("resources")
+            .join(MARKER)
+    }
+
+    fn protected(&self, stack: &str, stage: &str) -> Result<bool> {
+        let path = self.marker(stack, stage);
+        let marked = match std::fs::read(&path) {
+            Ok(bytes) if bytes == PROTECTED => true,
+            Ok(_) => {
+                return Err(Error::invalid(format!(
+                    "unsupported state format in {}. Check the deployer version or restore a complete backup",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        match (
+            marked,
+            self.stage_directory(stack, stage)
+                .join("key.json")
+                .try_exists()?,
+        ) {
+            (true, false) => Err(StateArchive::missing_key().context("missing key.json")),
+            (false, true) => {
+                Err(StateArchive::older_writer().context("missing resources/$format.json"))
+            }
+            _ => Ok(marked),
+        }
+    }
+
+    fn read_wrapped_key(&self, stack: &str, stage: &str) -> Result<Option<WrappedKey>> {
+        if let Some(archive) = self.restoring(stack, stage)? {
+            return Ok(archive.key);
+        }
+        if !self.protected(stack, stage)? {
+            return Ok(None);
+        }
+        let path = self.stage_directory(stack, stage).join("key.json");
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Some(serde_json::from_slice(&bytes).map_err(|_| {
+            Error::invalid(format!(
+                "damaged {}. Restore a complete stage backup",
+                path.display()
+            ))
+        })?))
+    }
+
+    fn read_outputs(&self, stack: &str, stage: &str) -> Result<Option<Sealed>> {
+        if let Some(archive) = self.restoring(stack, stage)? {
+            return Ok(archive.outputs);
+        }
+        self.protected(stack, stage)?;
+        let path = self.stage_directory(stack, stage).join("outputs.json");
+        match std::fs::read(&path) {
+            Ok(contents) => Ok(Some(serde_json::from_slice(&contents)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn read_list(&self, stack: &str, stage: &str) -> Result<Vec<Row>> {
+        if let Some(archive) = self.restoring(stack, stage)? {
+            return Ok(archive.rows.into_values().collect());
+        }
+        self.protected(stack, stage)?;
+        if let Some(rows) = self.snapshot(stack, stage)? {
+            return Ok(rows.into_values().collect());
+        }
+        let directory = self.stage_directory(stack, stage).join("resources");
+        let mut rows = Vec::new();
+        for path in read_directory(&directory)? {
+            if path.file_name().is_some_and(|s| s == MARKER)
+                || path.extension().is_none_or(|extension| extension != "json")
+            {
+                continue;
+            }
+            let contents = std::fs::read(&path)?;
+            let row: Row = serde_json::from_slice(&contents)
+                .with_context(|| format!("reading state file {}", path.display()))?;
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
     fn owners(&self) -> std::sync::MutexGuard<'_, LocalOwners> {
         self.writers
             .lock()
@@ -1165,15 +1307,21 @@ impl LocalState {
 
     fn restoring(&self, stack: &str, stage: &str) -> Result<Option<StateArchive>> {
         let path = self.stage_directory(stack, stage).join("restore.json");
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let archive: StateArchive = serde_json::from_slice(&bytes)?;
-                archive.check(stack, stage)?;
-                Ok(Some(archive))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::from(err).context(format!("reading {}", path.display()))),
+        };
+        let damaged = || {
+            format!(
+                "cannot recover {}. Preserve the journal and restore the complete stage from a trusted backup before deploying",
+                path.display()
+            )
+        };
+        let archive: StateArchive =
+            serde_json::from_slice(&bytes).map_err(|_| Error::invalid(damaged()))?;
+        archive.check(stack, stage).with_context(damaged)?;
+        Ok(Some(archive))
     }
 
     fn has_state(&self, stack: &str, stage: &str) -> Result<bool> {
@@ -1214,12 +1362,26 @@ impl LocalState {
         let path = self
             .stage_directory(&archive.stack, &archive.stage)
             .join("restore.json");
-        write_atomically(&path, &serde_json::to_vec(archive)?)?;
-        self.finish_restore(archive)
+        write_atomically(&path, &serde_json::to_vec(archive)?).with_context(|| {
+            format!(
+                "writing {}. Check disk space and permissions, then retry",
+                path.display()
+            )
+        })?;
+        // The journal is now the authoritative stage. A failed materialization
+        // is retried under the lock before the next write.
+        let _ = self.finish_restore(archive);
+        Ok(())
     }
 
     fn finish_restore(&self, archive: &StateArchive) -> Result<()> {
         let (stack, stage) = (&archive.stack, &archive.stage);
+        let marker = self.marker(stack, stage);
+        if archive.key.is_some() {
+            write_atomically(&marker, PROTECTED)?;
+        } else {
+            remove_if_present(&marker)?;
+        }
         self.install(stack, stage, &archive.rows)?;
         self.write_outputs(stack, stage, archive.outputs.as_ref())?;
         self.write_key(stack, stage, archive.key.as_ref())?;
@@ -1244,6 +1406,7 @@ impl LocalState {
     fn install(&self, stack: &str, stage: &str, rows: &BTreeMap<String, Row>) -> Result<()> {
         let directory = self.stage_directory(stack, stage);
         let mut keep = std::collections::BTreeSet::new();
+        keep.insert(self.marker(stack, stage));
         for (id, row) in rows {
             let path = self.row_path(stack, stage, id);
             write_atomically(&path, &serde_json::to_vec_pretty(row)?)?;
@@ -1372,16 +1535,7 @@ impl StateStore for LocalState {
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
-        Box::pin(async move {
-            if let Some(archive) = self.restoring(stack, stage)? {
-                return Ok(archive.key);
-            }
-            match std::fs::read(self.stage_directory(stack, stage).join("key.json")) {
-                Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            }
-        })
+        Box::pin(async move { self.read_wrapped_key(stack, stage) })
     }
 
     fn address(&self) -> Result<String> {
@@ -1432,6 +1586,7 @@ impl StateStore for LocalState {
             if let Some(archive) = self.restoring(stack, stage)? {
                 self.finish_restore(&archive)?;
             }
+            self.protected(stack, stage)?;
             if let Some(rows) = self.snapshot(stack, stage)? {
                 self.install(stack, stage, &rows)?;
             }
@@ -1448,26 +1603,7 @@ impl StateStore for LocalState {
     }
 
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
-        Box::pin(async move {
-            if let Some(archive) = self.restoring(stack, stage)? {
-                return Ok(archive.rows.into_values().collect());
-            }
-            if let Some(rows) = self.snapshot(stack, stage)? {
-                return Ok(rows.into_values().collect());
-            }
-            let directory = self.stage_directory(stack, stage).join("resources");
-            let mut rows = Vec::new();
-            for path in read_directory(&directory)? {
-                if path.extension().is_none_or(|extension| extension != "json") {
-                    continue;
-                }
-                let contents = std::fs::read(&path)?;
-                let row: Row = serde_json::from_slice(&contents)
-                    .with_context(|| format!("reading state file {}", path.display()))?;
-                rows.push(row);
-            }
-            Ok(rows)
-        })
+        Box::pin(async move { self.read_list(stack, stage) })
     }
 
     fn outputs<'a>(
@@ -1475,17 +1611,7 @@ impl StateStore for LocalState {
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<Sealed>>> {
-        Box::pin(async move {
-            if let Some(archive) = self.restoring(stack, stage)? {
-                return Ok(archive.outputs);
-            }
-            let path = self.stage_directory(stack, stage).join("outputs.json");
-            match std::fs::read(&path) {
-                Ok(contents) => Ok(Some(serde_json::from_slice(&contents)?)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error.into()),
-            }
-        })
+        Box::pin(async move { self.read_outputs(stack, stage) })
     }
 
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
@@ -1507,14 +1633,22 @@ impl StateStore for LocalState {
 impl StateWriter for LocalGuard {
     fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
-            self.store.write_key(&self.key.0, &self.key.1, Some(key))
+            let _writer = self.writing()?;
+            let (stack, stage) = &self.key;
+            if self.store.protected(stack, stage)? {
+                return self.store.write_key(stack, stage, Some(key));
+            }
+            let mut archive = StateArchive::empty(stack, stage);
+            archive.rows = Row::index(self.store.read_list(stack, stage)?)?;
+            archive.outputs = self.store.read_outputs(stack, stage)?;
+            archive.set_key(key.clone());
+            self.store.write_archive(&archive)
         })
     }
 
     fn replace_stage<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             archive.check(&self.key.0, &self.key.1)?;
             self.store.write_archive(archive)
         })
@@ -1522,7 +1656,7 @@ impl StateWriter for LocalGuard {
 
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             self.store.write_archive(&StateArchive::empty(stack, stage))
         }))
@@ -1530,7 +1664,7 @@ impl StateWriter for LocalGuard {
 
     fn restore<'a>(&'a self, archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             archive.check(stack, stage)?;
             if self.store.has_state(stack, stage)? {
@@ -1542,9 +1676,18 @@ impl StateWriter for LocalGuard {
 
     fn replace_rows<'a>(&'a self, rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             StateArchive::check_rows(rows)?;
+            // Old readers consult migration.json before listing resources.
+            // Keep protected migrations behind the archive format barrier.
+            if let Some(key) = self.store.read_wrapped_key(stack, stage)? {
+                let mut archive = StateArchive::empty(stack, stage);
+                archive.set_key(key);
+                archive.rows = rows.clone();
+                archive.outputs = self.store.read_outputs(stack, stage)?;
+                return self.store.write_archive(&archive);
+            }
             let path = self
                 .store
                 .stage_directory(stack, stage)
@@ -1556,7 +1699,7 @@ impl StateWriter for LocalGuard {
 
     fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             let path = self.store.row_path(stack, stage, &row.id);
             let contents = serde_json::to_vec_pretty(row)?;
@@ -1567,7 +1710,7 @@ impl StateWriter for LocalGuard {
 
     fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             remove_if_present(&self.store.row_path(stack, stage, id))
         })
@@ -1575,7 +1718,7 @@ impl StateWriter for LocalGuard {
 
     fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _writer = self.check()?;
+            let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             self.store.write_outputs(stack, stage, outputs)
         })

@@ -43,10 +43,10 @@ function valid({ op, params }, env) {
   if (op !== "read" && !/^[0-9a-f]{32}$/.test(owner)) return false
   if (op === "write") {
     const archive = JSON.parse(data)
-    if (archive.format !== 1 || archive.stack !== stack || archive.stage !== stage ||
+    if (archive.format !== (archive.key ? "protected-v2" : 1) || archive.stack !== stack || archive.stage !== stage ||
         !archive.rows || Array.isArray(archive.rows) ||
         typeof archive.rows !== "object") return false
-    if (Object.keys(archive.rows).length === 0 &&
+    if ((archive.key || Object.keys(archive.rows).length === 0) &&
         (!archive.key || typeof archive.key.source !== "string" ||
          !Number.isSafeInteger(archive.key.wrapped_at) || archive.key.payload == null)) return false
   }

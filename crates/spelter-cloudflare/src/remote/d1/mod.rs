@@ -401,7 +401,7 @@ impl StateStore for D1State {
 impl spelter_core::StateWriter for Guard {
     fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
         Box::pin(self.edit(|dest| {
-            dest.key = Some(key.clone());
+            dest.set_key(key.clone());
             Ok(())
         }))
     }

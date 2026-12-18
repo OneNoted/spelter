@@ -501,13 +501,14 @@ impl Engine<'_> {
         // fingerprints, even if the deploy is interrupted before its first call.
         if self.runtime.installing && !work.repair {
             let key = work.key.ok_or_else(crate::keys::invalid)?;
+            let mut archive = spelter_core::StateArchive::empty(&stack, &stage);
+            archive.set_key(key.clone());
             if checkpoint || work.upgraded_outputs.is_some() {
                 writer
                     .replace_stage(&spelter_core::StateArchive {
                         rows: initial.clone(),
                         outputs: work.upgraded_outputs,
-                        key: Some(key),
-                        ..spelter_core::StateArchive::empty(&stack, &stage)
+                        ..archive
                     })
                     .await?;
             } else {

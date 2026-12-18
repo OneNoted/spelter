@@ -662,6 +662,7 @@ async fn rotation_recovers_at_every_file_write() -> Result<()> {
     let initial = unwrap(&before, 7).await?;
     let paths = [
         "restore",
+        "resources/$format",
         "resources/Consumer",
         "resources/First",
         "outputs",
@@ -689,7 +690,11 @@ async fn rotation_recovers_at_every_file_write() -> Result<()> {
             } else {
                 old.rotate_state_key(&opts).await
             };
-            assert_eq!(result.is_ok(), file == "done", "{file}");
+            assert_eq!(
+                result.is_ok(),
+                file == "done" || (!rewrap && file != "restore"),
+                "{file}"
+            );
             if file != "done" {
                 fs::remove_dir(blocked)?;
             }
@@ -778,5 +783,78 @@ async fn a_failed_source_change_preserves_the_old_key_and_redacts_errors() -> Re
     let err = app.rewrap_state(&opts, &Broken).await.unwrap_err();
     assert!(!format!("{err:?} {err}").contains(SUPPLIED));
     assert_eq!(app.export_state(&opts).await?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_format_blocks_old_readers_even_without_rows() -> Result<()> {
+    use spelter::serde_json::{from_value, json, to_value};
+    let root = tempfile::tempdir()?;
+    let store = LocalState::new(root.path());
+    let app = Stack::new("empty")
+        .state(store.clone())
+        .state_key(Secret::new([2; 32]))
+        .program(|_| async { Ok(()) });
+    let opts = options();
+    app.deploy(&opts).await?;
+    let archive = app.export_state(&opts).await?;
+    let mut json = to_value(&archive)?;
+    assert_eq!(json["format"], "protected-v2");
+    // 337c41f expects a u32 and tries to deserialize every *.json resource as a Row.
+    assert!(from_value::<u32>(json["format"].clone()).is_err());
+    json["format"] = json!(1);
+    let incompatible: spelter::StateArchive = from_value(json)?;
+    assert!(incompatible.check("empty", "unit").is_err());
+    let marker = root.path().join("empty/unit/resources/$format.json");
+    store
+        .lock("empty", "unit")
+        .await?
+        .replace_rows(&archive.rows)
+        .await?;
+    assert!(spelter::serde_json::from_slice::<spelter_core::Row>(&fs::read(&marker)?).is_err());
+    assert_eq!(app.export_state(&opts).await?, archive);
+    fs::write(&marker, b"99")?;
+    assert!(
+        app.plan(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("format")
+    );
+    fs::remove_file(marker)?;
+    assert!(
+        app.deploy(&opts)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("older deployer")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_restore_journal_names_the_file_and_recovery() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let app = program(root.path(), &Cloud::default(), Some(7), "First");
+    let opts = options();
+    app.deploy(&opts).await?;
+    let path = root.path().join("vault/unit/restore.json");
+    for broken in [
+        r#"{"format":"#,
+        r#"{"format":1,"stack":"other","stage":"unit","rows":{}}"#,
+    ] {
+        fs::write(&path, broken)?;
+        for error in [
+            app.plan(&opts).await.unwrap_err(),
+            app.rotate_state_key(&opts).await.unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains("restore.json") && message.contains("backup"),
+                "{message}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&path)?, broken);
+    }
     Ok(())
 }
