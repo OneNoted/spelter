@@ -236,8 +236,14 @@ named after its declaration: `MaxNoteBytes` is `MAX_NOTE_BYTES` and
   `\n` wherever they are, so the Worker could not get the value as it is.
 - Every name a Worker is given is checked in one place, with Spelter's
   own: a secret, a variable and a binding may not share a name, and none
-  may start with `SPELTER_`. The check runs while the program runs, so a
-  clash is refused before anything is written.
+  may start with `SPELTER_`. Two bindings under one name are compared by
+  what each is declared from, not by a value a deploy supplies, so two KV
+  namespaces, or two secrets from different sources, under one name are
+  refused too. A name is a JavaScript identifier, as
+  [Cloudflare asks](https://developers.cloudflare.com/kv/concepts/kv-bindings/):
+  it starts with a letter or an underscore, and Spelter takes letters,
+  digits and underscores only. The check runs while the program runs, so
+  a clash is refused before anything is written.
 - A `Website` given a secret does not compile: its releases carry plain
   variables and Workers AI only, which `spelter_cloudflare::CarriedByARelease`
   names, and the compiler names the field that breaks it.

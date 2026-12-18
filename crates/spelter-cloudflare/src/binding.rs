@@ -143,9 +143,18 @@ pub(crate) fn check_names(
         }
     };
     for (name, what) in given {
-        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        // Cloudflare: "the binding should be a valid JavaScript identifier"
+        // (<https://developers.cloudflare.com/kv/concepts/kv-bindings/>), so
+        // it does not start with a digit. Spelter takes letters, digits and
+        // underscores only, which every name it makes is.
+        if !name
+            .bytes()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
             return Err(spelter::Error::invalid(format!(
-                "invalid Worker binding name {name:?}"
+                "invalid Worker binding name {name:?}: a binding is a JavaScript identifier, which starts with a letter or an underscore and holds only letters, digits and underscores here (https://developers.cloudflare.com/kv/concepts/kv-bindings/)"
             )));
         }
         if name.starts_with("SPELTER_") {
@@ -162,7 +171,11 @@ pub(crate) fn check_names(
         if let Some(previous) = seen.get(&name)
             && *previous != what
         {
-            let message = if secret(previous) || secret(&what) {
+            let message = if secret(previous) && secret(&what) {
+                format!(
+                    "two secrets from different sources are given under the name {name}; rename one of the declarations"
+                )
+            } else if secret(previous) || secret(&what) {
                 let other = if secret(previous) {
                     kind(&what)
                 } else {

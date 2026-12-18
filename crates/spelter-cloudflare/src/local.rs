@@ -1097,6 +1097,154 @@ mod tests {
         assert!(!error.contains("canary"));
     }
 
+    mod first_notes {
+        spelter::declare! {
+            pub Notes: crate::kv::Namespace = crate::kv::Namespace::new("Notes");
+        }
+    }
+
+    mod second_notes {
+        spelter::declare! {
+            /// Another namespace, whose binding is named as the first's.
+            pub Notes: crate::kv::Namespace = crate::kv::Namespace::new("OtherNotes");
+        }
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct TwoNamespaces {
+        first: crate::kv::Store<first_notes::Notes>,
+        second: crate::kv::Store<second_notes::Notes>,
+    }
+
+    async fn two_namespaces(
+        _: &TwoNamespaces,
+        _: crate::worker::Request,
+    ) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(""))
+    }
+
+    /// A secret binding whose text the program holds, under one name for
+    /// every instance of the type.
+    struct Held<const N: u8>;
+
+    impl<const N: u8> spelter::Bindings<Worker> for Held<N> {
+        const CONTRACT: spelter::BindingContract = spelter::BindingContract::Label("secret");
+        type Wiring = String;
+
+        fn grant(_: &spelter::Scope) -> spelter::Result<spelter::Grant<Worker, String>> {
+            // The same text each time: two held secrets are two, whatever
+            // they hold.
+            Ok(spelter::Grant::new("Test.Held", "HELD".to_owned()).allow(
+                crate::binding::Allow::binding(
+                    "HELD",
+                    crate::values::SECRET_TEXT,
+                    [(
+                        "text",
+                        spelter::Input::from(spelter::Secret::new("held-canary".to_owned()))
+                            .erase(),
+                    )],
+                ),
+            ))
+        }
+
+        async fn connect(_: String, _: &crate::worker::Env) -> spelter::Result<Self> {
+            Ok(Held)
+        }
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct TwoHeld {
+        first: Held<1>,
+        second: Held<2>,
+    }
+
+    async fn two_held(
+        _: &TwoHeld,
+        _: crate::worker::Request,
+    ) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(""))
+    }
+
+    /// Two namespaces, or two secrets the program holds, under one binding
+    /// name look alike while the program runs only by value, which a
+    /// deploy supplies. Compared by what each is declared from, they are
+    /// refused then, before anything is written.
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_things_declared_under_one_name_are_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = module_for(
+            dir.path(),
+            "namespaces",
+            &<TwoNamespaces as spelter::Bindings<Worker>>::CONTRACT,
+        );
+        let error = deploy_local(dir.path(), &module, |cx| {
+            cx.add(Worker::new("Api").handler(two_namespaces));
+            Ok(())
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("two capabilities need the binding NOTES for different things"),
+            "{error}"
+        );
+        assert!(
+            !dir.path().join("local").exists(),
+            "a refused program wrote a resource"
+        );
+
+        let module = module_for(
+            dir.path(),
+            "held",
+            &<TwoHeld as spelter::Bindings<Worker>>::CONTRACT,
+        );
+        let error = deploy_local(dir.path(), &module, |cx| {
+            cx.add(crate::kv::Namespace::new("Notes"));
+            cx.add(Worker::new("Api").handler(two_held));
+            Ok(())
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("two secrets from different sources are given under the name HELD"),
+            "{error}"
+        );
+        assert!(
+            !dir.path().join("local").exists(),
+            "a refused program wrote a resource"
+        );
+        assert!(!error.contains("canary"));
+    }
+
+    /// A binding is a JavaScript identifier, which does not start with a
+    /// digit.
+    #[test]
+    fn a_binding_name_that_starts_with_a_digit_is_refused() {
+        for name in ["1ST", "", "A-B", "A$"] {
+            let error = crate::binding::check_names([(
+                name.to_owned(),
+                serde_json::json!({"type": "plain_text", "text": "x"}),
+            )])
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("invalid Worker binding name"), "{error}");
+        }
+        crate::binding::check_names([
+            (
+                "_PRIVATE".to_owned(),
+                serde_json::json!({"type": "plain_text", "text": "x"}),
+            ),
+            (
+                "A1".to_owned(),
+                serde_json::json!({"type": "plain_text", "text": "x"}),
+            ),
+        ])
+        .unwrap();
+    }
+
     fn walk(path: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();
         for entry in std::fs::read_dir(path).unwrap() {

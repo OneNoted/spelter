@@ -321,34 +321,57 @@ impl Given {
     }
 
     /// Each field's permission statements as far as the program knows them
-    /// before anything is deployed. A value a deploy supplies is `null`, and
-    /// a named secret is `{"$secret": NAME}`, its source and never its value.
+    /// before anything is deployed, with each value a deploy supplies
+    /// written as what it is declared from, never as a value: an attribute
+    /// as `{"$ref": [resource, path...]}`, a named secret as
+    /// `{"$secret": NAME}`, a secret the program holds as `{"$secret":
+    /// {"held": N}}`, where `N` tells one held value from another in this
+    /// run, and text joined from parts as `{"$concat": [...]}`. Two
+    /// statements alike here are alike whatever the deploy supplies, and
+    /// two that differ are declared from different things.
     ///
     /// A host checks here, while the program runs and so before anything
     /// is written, what it would otherwise refuse only while applying, such
-    /// as two variables under one name.
+    /// as two variables, two secrets or two namespaces under one name.
     pub fn known_allow(&self) -> BTreeMap<String, Vec<serde_json::Value>> {
-        use crate::value::Later;
+        use crate::value::{Later, Pending};
+        use serde_json::json;
+        fn declared(pending: &Pending) -> serde_json::Value {
+            let address = |pointer: *const ()| pointer as usize;
+            pending
+                .map_leaves(&mut |leaf| {
+                    spelter_core::Tree::<()>::from(match leaf {
+                        Later::Ref(reference) => {
+                            let mut path = vec![json!(reference.resource)];
+                            path.extend(reference.path.iter().map(|step| json!(step)));
+                            json!({"$ref": path})
+                        }
+                        Later::External(external) => {
+                            json!({"$external": serde_json::to_value(external).unwrap_or_default()})
+                        }
+                        Later::Concat(parts) => {
+                            json!({"$concat": parts.iter().map(declared).collect::<Vec<_>>()})
+                        }
+                        Later::Call(function, arguments) => json!({"$call": {
+                            "function": address(Arc::as_ptr(function).cast()),
+                            "args": arguments.iter().map(declared).collect::<Vec<_>>(),
+                        }}),
+                        Later::Shared(shared) => {
+                            json!({"$shared": address(Arc::as_ptr(shared).cast())})
+                        }
+                        Later::Named(reader) => json!({"$secret": reader.name}),
+                        Later::Held(held) => {
+                            json!({"$secret": {"held": address(Arc::as_ptr(held).cast())}})
+                        }
+                        Later::Failed(_) => serde_json::Value::Null,
+                    })
+                })
+                .as_plain()
+                .unwrap_or_default()
+        }
         self.by_field
             .iter()
-            .map(|(field, grant)| {
-                let statements = grant
-                    .allow
-                    .iter()
-                    .map(|statement| {
-                        statement
-                            .map_leaves(&mut |leaf| match leaf {
-                                Later::Named(reader) => spelter_core::Tree::<()>::from(
-                                    serde_json::json!({"$secret": reader.name}),
-                                ),
-                                _ => spelter_core::Tree::Null,
-                            })
-                            .as_plain()
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                (field.clone(), statements)
-            })
+            .map(|(field, grant)| (field.clone(), grant.allow.iter().map(declared).collect()))
             .collect()
     }
 
