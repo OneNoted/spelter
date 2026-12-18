@@ -70,7 +70,7 @@ impl Engine<'_> {
             (None, Some(row)) => row.current().instance(),
             _ => &decided.instance,
         };
-        let veiled = seal_inputs(&partial, reference, self.runtime, bound)?;
+        let veiled = seal_inputs(&partial, reference, self.runtime, &resource.id, bound)?;
         let sealed = settled_inputs(&veiled).ok_or_else(|| {
             Error::msg("spelter bug: resolved inputs still hold an unknown value")
         })?;
@@ -388,7 +388,9 @@ impl Engine<'_> {
                     ));
                 }
             }
-            let sealed = self.runtime.rebind(sealed, bound, &target.instance)?;
+            let sealed = self
+                .runtime
+                .rebind(&resource.id, sealed, bound, &target.instance)?;
             let since = self.started(resource, action);
             let generation = Attempt {
                 secret_inputs: resource.secret_inputs(),
@@ -453,7 +455,7 @@ impl Engine<'_> {
             .ok_or_else(|| Error::msg("spelter bug: missing row for an existing resource"))?;
         let sealed = self
             .runtime
-            .rebind(sealed, bound, row.current().instance())?;
+            .rebind(&resource.id, sealed, bound, row.current().instance())?;
         match action {
             Action::Update => {
                 // What the update takes with it, asked again just before it

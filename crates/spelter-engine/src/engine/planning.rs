@@ -150,8 +150,12 @@ impl Engine<'_> {
             .approval
             .and_then(|a| a.inputs(&resource.id))
             .map(|inputs| {
-                self.runtime
-                    .rebind(inputs.clone(), reviewed.unwrap_or(current), current)
+                self.runtime.rebind(
+                    &resource.id,
+                    inputs.clone(),
+                    reviewed.unwrap_or(current),
+                    current,
+                )
             })
             .transpose()?;
         let veiled = seal_inputs(
@@ -160,11 +164,12 @@ impl Engine<'_> {
                 .as_ref()
                 .or_else(|| row.map(|row| row.current().inputs())),
             self.runtime,
+            &resource.id,
             current,
         )?;
         let expect = |instance: &str| {
             settled_inputs(&veiled)
-                .map(|inputs| self.runtime.rebind(inputs, current, instance))
+                .map(|inputs| self.runtime.rebind(&resource.id, inputs, current, instance))
                 .transpose()
         };
         let identity = |instance| Identity {
@@ -521,6 +526,9 @@ impl Engine<'_> {
             ));
         }
         let rows = migration.as_ref().map_or(&saved, |m| &m.rows);
+        if self.runtime.record.is_some() {
+            self.check_missing_generators(document, rows)?;
+        }
         let generations = &super::generations(rows.values(), document);
         let secrets = self.secrets(document).await?;
         let secret_pins =

@@ -22,13 +22,13 @@ impl Written for Leaf {
 
 fn binding(version: u8, id: Identity<'_>) -> Result<Aad<Vec<u8>>> {
     // RFC 5116 §3.3: an unambiguous tuple binds this record to one
-    // generation. Its logical ID can change on rename, its instance cannot.
-    Ok(Aad::from(serde_json::to_vec(&(
-        format!("spelter-attributes-v{version}"),
-        id.stack,
-        id.stage,
-        id.instance,
-    ))?))
+    // generation. Only the explicit 337c41f conversion reads the old tuple.
+    let domain = format!("spelter-attributes-v{version}");
+    Ok(Aad::from(if version == 1 {
+        serde_json::to_vec(&(domain, id.stack, id.stage, id.instance))?
+    } else {
+        serde_json::to_vec(&(domain, id.stack, id.stage, id.id, id.instance))?
+    }))
 }
 
 impl Runtime {
@@ -53,10 +53,10 @@ impl Runtime {
         }
         let key = self.require_key()?;
         let tree = data.map_leaves(&mut |secret| Tree::Leaf(Leaf(secret.expose().clone())));
-        let mut record = vec![2];
+        let mut record = vec![3];
         record.extend(encrypt(
             key,
-            binding(2, id)?,
+            binding(3, id)?,
             serde_json::to_vec(&tree.write())?,
         )?);
         Ok(Some(record))
@@ -76,7 +76,7 @@ impl Runtime {
                     "legacy encrypted attributes require the original raw Stack::state_key",
                 )
             })?,
-            2 => self.require_key()?,
+            3 => self.require_key()?,
             _ => return Err(invalid()),
         };
         let json = decrypt(key, binding(version, id)?, body)?;
@@ -87,4 +87,20 @@ impl Runtime {
         }
         Ok(data)
     }
+}
+
+#[test]
+fn attributes_authenticate_the_complete_generation_address() {
+    let identity = Identity {
+        stack: "app",
+        stage: "prod",
+        id: "Site",
+        instance: "a",
+        naming_id: None,
+    };
+    let address = binding(3, identity).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(address.as_ref()).unwrap(),
+        serde_json::json!(["spelter-attributes-v3", "app", "prod", "Site", "a"])
+    );
 }

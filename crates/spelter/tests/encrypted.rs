@@ -476,7 +476,7 @@ fn check_seals(value: &spelter::serde_json::Value, protected: bool) -> usize {
     match value {
         Value::Object(map) if map.contains_key("$sealed") => {
             let seal = Seal::read("$sealed", &map["$sealed"]).unwrap();
-            assert_eq!(seal.encoded().starts_with("v2:"), protected);
+            assert_eq!(seal.encoded().starts_with("v3:"), protected);
             // Try the exact low-entropy value and alternatives using everything
             // available to an unkeyed reader. The control demonstrates the risk.
             let guesses = ["x", SUPPLIED, "y"];
@@ -605,7 +605,7 @@ async fn raw_337c41f_requires_explicit_protection_and_survives_migration() -> Re
     );
     let new = first.export_state(&opts).await?;
     assert_eq!(new.key.as_ref().unwrap().source, "raw");
-    assert_eq!(new.rows["First"].current().encrypted_attrs().unwrap()[0], 2);
+    assert_eq!(new.rows["First"].current().encrypted_attrs().unwrap()[0], 3);
     assert!(!spelter::serde_json::to_string(&new)?.contains("v1:"));
     let destination = spelter::MemoryState::new();
     first.migrate_state(&opts, &destination).await?;
@@ -820,7 +820,7 @@ async fn protected_format_blocks_old_readers_even_without_rows() -> Result<()> {
     app.deploy(&opts).await?;
     let archive = app.export_state(&opts).await?;
     let mut json = to_value(&archive)?;
-    assert_eq!(json["format"], "protected-v2");
+    assert_eq!(json["format"], "protected-v3");
     // 337c41f expects a u32 and tries to deserialize every *.json resource as a Row.
     assert!(from_value::<u32>(json["format"].clone()).is_err());
     json["format"] = json!(1);
@@ -950,7 +950,7 @@ async fn lost_keys_and_old_writes_stop_before_provider_calls() -> Result<()> {
     assert!(!dir.join("key.json").exists());
     assert!(cloud.log().is_empty());
 
-    // A surviving v2 attribute is sufficient even with no seals left.
+    // A surviving v3 attribute is sufficient even with no seals left.
     let generated = program(root.path(), &cloud, Some(7), "First");
     generated.deploy(&opts).await?;
     let mut snapshot = generated.export_state(&opts).await?;
@@ -1248,5 +1248,115 @@ async fn provider_upgrades_reseal_renamed_secret_properties() -> Result<()> {
     assert!(next.plan(&opts).await?.is_noop());
     next.rotate_state_key(&opts).await?;
     assert!(next.plan(&opts).await?.is_noop());
+    Ok(())
+}
+
+#[tokio::test]
+async fn relabelled_records_fail_even_when_the_original_row_is_gone() -> Result<()> {
+    use spelter::serde_json::{from_value, json, to_value};
+    let root = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let app = program(root.path(), &cloud, Some(7), "First");
+    let opts = options();
+    app.deploy(&opts).await?;
+    cloud.clear_log();
+    let original = to_value(app.export_state(&opts).await?)?;
+    for id in ["First", "Consumer"] {
+        let mut archive = original.clone();
+        let rows = archive["rows"].as_object_mut().unwrap();
+        let mut row = rows.remove(id).unwrap();
+        row["id"] = json!("Other");
+        rows.insert("Other".into(), row);
+        let copy = tempfile::tempdir()?;
+        let err = program(copy.path(), &cloud, Some(7), "First")
+            .import_state(&opts, &from_value(archive)?)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("authenticate"), "{err}");
+    }
+    let mut repeated = original.clone();
+    repeated["rows"]["Consumer"]["current"]["instance"] =
+        original["rows"]["First"]["current"]["instance"].clone();
+    for retired in [false, true] {
+        let mut snapshot = repeated.clone();
+        if retired {
+            snapshot = original.clone();
+            let current = &original["rows"]["Consumer"]["current"];
+            snapshot["rows"]["Consumer"]["retired"] = json!([{
+                "instance":current["instance"], "props":current["inputs"]["props"]
+            }]);
+        }
+        let archive: spelter::StateArchive = from_value(snapshot)?;
+        assert!(
+            archive
+                .check("vault", "unit")
+                .unwrap_err()
+                .to_string()
+                .contains("repeated generation instance")
+        );
+    }
+    assert!(cloud.log().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn declared_scope_moves_reseal_inputs_at_the_new_address() -> Result<()> {
+    let store = spelter::MemoryState::new();
+    let cloud = Cloud::default();
+    let app = |scope: &'static str| {
+        Stack::new("app")
+            .state(store.clone())
+            .state_key(Secret::new([2; 32]))
+            .provide(cloud.clone())
+            .provide_secret::<Token>()
+            .program(move |cx| async move {
+                let site = Widget::new("Site").name("demo").token(Token);
+                cx.scope(scope).add(if scope == "Old" {
+                    site
+                } else {
+                    site.renamed_from("/Old/Site")
+                });
+                Ok(())
+            })
+    };
+    let opts = options();
+    let first = app("Old");
+    first.deploy(&opts).await?;
+    let old = first.export_state(&opts).await?;
+    let next = app("New");
+    cloud.clear_log();
+    next.deploy(&opts).await?;
+    let new = next.export_state(&opts).await?;
+    let before = old.rows["Old/Site"].current();
+    let after = new.rows["New/Site"].current();
+    assert_eq!(before.instance(), after.instance());
+    assert_ne!(before.inputs(), after.inputs());
+    assert!(!cloud.log().iter().any(|entry| entry.starts_with("rotate")));
+    assert!(next.plan(&opts).await?.is_noop());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_referenced_generator_stops_before_regeneration() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let opts = options();
+    let app = program(root.path(), &cloud, Some(7), "First");
+    app.deploy(&opts).await?;
+    cloud.clear_log();
+    let path = root.path().join("vault/unit/resources/First.json");
+    fs::remove_file(&path)?;
+    for id in ["First", "Renamed"] {
+        let app = program(root.path(), &cloud, Some(7), id);
+        let error = app.deploy(&opts).await.unwrap_err().to_string();
+        assert!(
+            error.contains("missing generator First")
+                && error.contains("Consumer")
+                && error.contains("backup"),
+            "{error}"
+        );
+    }
+    assert!(cloud.log().is_empty());
+    assert!(!path.exists());
     Ok(())
 }

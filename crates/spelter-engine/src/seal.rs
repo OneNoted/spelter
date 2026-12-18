@@ -38,7 +38,7 @@ pub(crate) fn settled(veiled: &Veiled) -> Option<Sealed> {
 /// Keep domains disjoint even if a source name equals a generation ID.
 #[derive(Clone, Copy, serde::Serialize)]
 pub(crate) enum Location<'a> {
-    Inputs(&'a str),
+    Inputs(&'a str, &'a str),
     Outputs,
     Source(&'a str),
 }
@@ -130,6 +130,7 @@ pub(crate) fn seal_inputs(
     inputs: &Inputs<Opaque>,
     prior: Option<&Inputs<Seal>>,
     runtime: &Runtime,
+    id: &str,
     instance: &str,
 ) -> Result<Inputs<Veil>> {
     let prior = prior.map(Inputs::to_tree);
@@ -137,7 +138,7 @@ pub(crate) fn seal_inputs(
         &inputs.to_tree(),
         prior.as_ref(),
         runtime,
-        Location::Inputs(instance),
+        Location::Inputs(id, instance),
     )?)
 }
 
@@ -172,6 +173,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn traversal_distinguishes_list_indices_from_numeric_map_keys() {
+        let tree = Tree::List(vec![Tree::Map(BTreeMap::from([(
+            "0".into(),
+            Tree::Leaf(()),
+        )]))]);
+        let mut paths = Vec::new();
+        at_paths(&tree, None, &mut |_, _, path| {
+            paths.push(path.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(json!(paths), json!([[0, "0"]]));
+    }
 
     fn secret(value: &str) -> Partial {
         Tree::Leaf(Opaque::Secret(Hidden::new(json!(value))))

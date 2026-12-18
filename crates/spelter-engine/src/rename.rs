@@ -58,6 +58,7 @@ pub(crate) fn resolve(
                         links: &mut links,
                     })?;
                     runtime.rebind_props(
+                        row.id(),
                         row.current().instance(),
                         &row.current().inputs().props,
                         &mut props,
@@ -94,7 +95,7 @@ pub(crate) fn resolve(
                         props: &mut props,
                         links: &mut [],
                     })?;
-                    runtime.rebind_props(old.instance(), old.props(), &mut props)?;
+                    runtime.rebind_props(row.id(), old.instance(), old.props(), &mut props)?;
                     *row = step(
                         Some(row),
                         Transition::UpgradeRetired {
@@ -134,25 +135,12 @@ pub(crate) fn resolve(
                     .is_some_and(|row| row.kind() == resource.kind)
             })
         {
-            let prior = rows.remove(old).unwrap();
+            let mut prior = rows.remove(old).unwrap();
+            runtime.move_row(&mut prior, next)?;
             let row = step(Some(&prior), Transition::Rename { id: next.clone() })?.unwrap();
             rows.insert(next.clone(), row);
             sources.insert(next.clone(), old.clone());
             redirects.insert(old.clone(), next.clone());
-        }
-        let Some(current) = rows.get(next) else {
-            continue;
-        };
-        let instance = current.current().instance().to_owned();
-        for old in &resource.former {
-            // An interrupted move may have left identical copies. A reused
-            // ID has a distinct instance and must follow its own lifecycle.
-            if rows.get(old).is_some_and(|row| {
-                row.kind() == resource.kind && row.current().instance() == instance
-            }) {
-                rows.remove(old);
-                redirects.insert(old.clone(), next.clone());
-            }
         }
     }
     if redirects.is_empty() && !upgraded {

@@ -125,6 +125,7 @@ impl Runtime {
     /// instance), preserve the salt but bind the digest to its final address.
     pub(crate) fn rebind(
         &self,
+        id: &str,
         inputs: Inputs<Seal>,
         from: &str,
         to: &str,
@@ -133,15 +134,44 @@ impl Runtime {
             return Ok(inputs);
         };
         Inputs::from_tree(at_paths(&inputs.to_tree(), None, &mut |seal, _, path| {
-            let digest = keys.open(seal, Location::Inputs(from), path)?;
-            keys.protect(&digest, Location::Inputs(to), path)
+            let digest = keys.open(seal, Location::Inputs(id, from), path)?;
+            keys.protect(&digest, Location::Inputs(id, to), path)
         })?)
+    }
+
+    /// Authenticate at the old logical ID before committing a declared move.
+    pub(crate) fn move_row(&self, row: &mut Row, to: &str) -> Result<()> {
+        let Some(keys) = &self.keys else {
+            return Ok(());
+        };
+        let from = row.id().to_owned();
+        row.reprotect(
+            |instance, inputs| {
+                Inputs::from_tree(at_paths(&inputs.to_tree(), None, &mut |seal, _, path| {
+                    let digest = keys.open(seal, Location::Inputs(&from, instance), path)?;
+                    keys.protect(&digest, Location::Inputs(to, instance), path)
+                })?)
+            },
+            |generation| {
+                let old = Identity {
+                    stack: &keys.stack,
+                    stage: &keys.stage,
+                    id: &from,
+                    instance: generation.instance(),
+                    naming_id: generation.naming_id(),
+                };
+                let data = self.restore(old, generation)?;
+                self.encrypt(Identity { id: to, ..old }, &data, true)?
+                    .ok_or_else(invalid)
+            },
+        )
     }
 
     /// A provider schema upgrade can rename a property. Only fingerprints
     /// authenticated in this generation's original props may move with it.
     pub(crate) fn rebind_props(
         &self,
+        id: &str,
         instance: &str,
         before: &Sealed,
         after: &mut Sealed,
@@ -149,7 +179,7 @@ impl Runtime {
         let Some(keys) = self.keys.as_ref().filter(|_| before != after) else {
             return Ok(());
         };
-        let location = Location::Inputs(instance);
+        let location = Location::Inputs(id, instance);
         let property = |path: &[Value]| {
             let mut full = vec![Value::from("props")];
             full.extend_from_slice(path);
@@ -211,7 +241,7 @@ impl Runtime {
             row.reprotect(
                 |instance, inputs| {
                     Inputs::from_tree(at_paths(&inputs.to_tree(), None, &mut |seal, _, path| {
-                        self.transform(seal, keys, Location::Inputs(instance), path)
+                        self.transform(seal, keys, Location::Inputs(&id, instance), path)
                     })?)
                 },
                 |generation| {
@@ -335,6 +365,43 @@ impl Runtime {
 }
 
 impl Engine<'_> {
+    /// A saved consumer proves this is not the first declaration. Check
+    /// former IDs too, since the missing row could not have been renamed.
+    pub(crate) fn check_missing_generators(
+        &self,
+        document: &spelter_core::Document,
+        rows: &BTreeMap<String, Row>,
+    ) -> Result<()> {
+        for resource in &document.resources {
+            if rows.contains_key(&resource.id)
+                || !self
+                    .providers
+                    .select(&resource.kind, &resource.provider)
+                    .is_some_and(|p| {
+                        p.generates_secrets()
+                            && p.observation() == spelter_core::Observation::StateOnly
+                    })
+            {
+                continue;
+            }
+            for id in std::iter::once(&resource.id).chain(&resource.former) {
+                if !rows.contains_key(id)
+                    && let Some(consumer) = rows.values().find(|r| {
+                        r.current().upstream().contains(id)
+                            || r.retired().iter().any(|g| g.upstream().contains(id))
+                            || r.links().iter().any(|link| link.source.resource == *id)
+                    })
+                {
+                    return Err(Error::invalid(format!(
+                        "{} refers to missing generator {id}. Restore the complete stage from a trusted backup before deploying",
+                        consumer.id()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn scoped<'a>(&'a self, runtime: &'a Runtime) -> Engine<'a> {
         Engine {
             runtime,
@@ -383,5 +450,59 @@ impl Engine<'_> {
             None if self.runtime.source.is_some() => self.runtime.generate(stack, stage).await,
             None => Ok(self.runtime.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use spelter_core::Tree;
+
+    #[test]
+    fn moves_and_schema_upgrades_require_the_original_authenticated_path() -> Result<()> {
+        let runtime = futures::executor::block_on(
+            Runtime::instant()
+                .state_key([7; 32])
+                .generate("app", "prod"),
+        )?;
+        let loc = Location::Inputs("Old", "a");
+        let seal =
+            runtime.fingerprint(&json!("private"), loc, &[json!("props"), json!("token")])?;
+        let props = |name: &str| {
+            Tree::Map(BTreeMap::from([(
+                name.to_owned(),
+                Tree::Leaf(seal.clone()),
+            )]))
+        };
+        let mut next = props("new");
+        assert!(
+            runtime
+                .rebind_props("Old", "a", &props("wrong"), &mut next)
+                .is_err()
+        );
+        assert!(
+            runtime
+                .rebind_props("Other", "a", &props("token"), &mut next)
+                .is_err()
+        );
+        runtime.rebind_props("Old", "a", &props("token"), &mut next)?;
+        let Tree::Leaf(after) = next.get("new").unwrap() else {
+            panic!()
+        };
+        assert!(runtime.matches(
+            after,
+            &json!("private"),
+            loc,
+            &[json!("props"), json!("new")]
+        )?);
+        for to in ["New", "Scope/New"] {
+            let mut row: Row = serde_json::from_value(json!({
+                "id":"Old","type":"Test","status":"live","retain":false,
+                "current":{"instance":"a","attrs":{},"inputs":{"props":props("wrong")}}
+            }))?;
+            assert!(runtime.move_row(&mut row, to).is_err());
+        }
+        Ok(())
     }
 }

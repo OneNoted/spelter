@@ -883,6 +883,41 @@ mod key_tests {
     use spelter_core::{MemoryState, StateStore};
 
     #[test]
+    fn saved_source_pins_only_open_for_the_named_source() {
+        use crate::seal::Location;
+        use spelter_core::{Hidden, Tree};
+        futures::executor::block_on(async {
+            let engine = Engine {
+                state: &MemoryState::new(),
+                program: &NoProgram,
+                providers: &Providers::new(),
+                reporter: &Silent,
+                runtime: &Runtime::instant().state_key([3; 32]),
+                options: Default::default(),
+            };
+            let runtime = engine.stage_runtime("shop", "prod", None).await.unwrap();
+            let value = Value::from("private");
+            let values = BTreeMap::from([("token".into(), Hidden::new(value.clone()))]);
+            let pins = engine.scoped(&runtime).pin_secrets(&values, None).unwrap();
+            let Tree::Leaf(seal) = &pins["token"] else {
+                panic!()
+            };
+            assert!(
+                runtime
+                    .matches(seal, &value, Location::Source("token"), &[])
+                    .unwrap()
+            );
+            for wrong in [
+                Location::Source("other"),
+                Location::Outputs,
+                Location::Inputs("Site", "token"),
+            ] {
+                assert!(runtime.matches(seal, &value, wrong, &[]).is_err());
+            }
+        });
+    }
+
+    #[test]
     fn approval_and_in_memory_apply_check_the_exact_key_transition() {
         futures::executor::block_on(async {
             let state = MemoryState::new();

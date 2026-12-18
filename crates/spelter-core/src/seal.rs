@@ -20,8 +20,8 @@ fn hex(bytes: &[u8]) -> String {
 /// secret costs a few milliseconds per plan.
 const ROUNDS: u32 = 10_000;
 
-/// A salted v1 fingerprint, or its authenticated v2 ciphertext. Only
-/// the stage runtime can compare a v2 fingerprint with a supplied value.
+/// A salted v1 fingerprint, or its authenticated v3 ciphertext. Only
+/// the stage runtime can compare a v3 fingerprint with a supplied value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seal(String);
 
@@ -31,7 +31,7 @@ impl Seal {
     }
 
     pub fn protected(ciphertext: &str) -> Self {
-        Self(format!("v2:{ciphertext}"))
+        Self(format!("v3:{ciphertext}"))
     }
 
     pub fn legacy(encoded: String) -> Result<Self> {

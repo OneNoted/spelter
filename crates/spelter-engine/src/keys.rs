@@ -229,8 +229,8 @@ impl KeySource for LocalKey {
 }
 
 pub(crate) struct Keys {
-    stack: String,
-    stage: String,
+    pub stack: String,
+    pub stage: String,
     pub attrs: LessSafeKey,
     fingerprint: Zeroizing<[u8; 64]>,
     pub data: DataKey,
@@ -272,7 +272,7 @@ impl Keys {
     // randomly salted digest, with an unambiguous tuple as associated data.
     fn binding(&self, location: Location<'_>, path: &[Value]) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(
-            "fingerprint-v2",
+            "fingerprint-v3",
             &self.stack,
             &self.stage,
             location,
@@ -288,7 +288,7 @@ impl Keys {
     }
 
     pub fn open(&self, seal: &Seal, location: Location<'_>, path: &[Value]) -> Result<Seal> {
-        let text = seal.encoded().strip_prefix("v2:").ok_or_else(invalid)?;
+        let text = seal.encoded().strip_prefix("v3:").ok_or_else(invalid)?;
         let bytes = STANDARD.decode(text).map_err(|_| invalid())?;
         let plain = Aes256Siv::new((&*self.fingerprint).into())
             .decrypt([self.binding(location, path)?], &bytes)
@@ -406,17 +406,18 @@ mod tests {
             assert_ne!(keys.fingerprint, other.fingerprint);
             assert!(decrypt(&other.attrs, Aad::from(vec![]), &attrs).is_err());
         }
-        let loc = Location::Inputs("a");
+        let loc = Location::Inputs("Site", "a");
         let path = [json!("props"), json!("a/b"), json!(0)];
         let aad = keys.binding(loc, &path).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&aad).unwrap(),
-            json!(["fingerprint-v2","app","prod",{"Inputs":"a"},path])
+            json!(["fingerprint-v3","app","prod",{"Inputs":["Site","a"]},path])
         );
         let digest = Seal::of("salt", &json!("value"));
         let seal = keys.protect(&digest, loc, &path).unwrap();
         for other in [
-            Location::Inputs("b"),
+            Location::Inputs("Site", "b"),
+            Location::Inputs("Other", "a"),
             Location::Outputs,
             Location::Source("a"),
         ] {

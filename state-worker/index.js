@@ -43,7 +43,7 @@ function valid({ op, params }, env) {
   if (op !== "read" && !/^[0-9a-f]{32}$/.test(owner)) return false
   if (op === "write") {
     const archive = JSON.parse(data)
-    if (archive.format !== (archive.key ? "protected-v2" : 1) || archive.stack !== stack || archive.stage !== stage ||
+    if (archive.format !== (archive.key ? "protected-v3" : 1) || archive.stack !== stack || archive.stage !== stage ||
         !archive.rows || Array.isArray(archive.rows) ||
         typeof archive.rows !== "object") return false
     if ((archive.key || Object.keys(archive.rows).length === 0) &&

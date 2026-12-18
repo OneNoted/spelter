@@ -896,7 +896,7 @@ fn local_token() -> String {
 /// through a reader that expects a u32 and silently drops unknown fields.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ArchiveFormat {
-    #[serde(rename = "protected-v2")]
+    #[serde(rename = "protected-v3")]
     Protected,
     #[serde(untagged)]
     Plain(u32),
@@ -977,10 +977,19 @@ impl StateArchive {
 
     /// Check all identities before making a replacement durable.
     pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
+        let mut instances = BTreeSet::new();
         for (id, row) in rows {
+            for instance in std::iter::once(row.current.instance())
+                .chain(row.retired.iter().map(Retired::instance))
+            {
+                if instance.is_empty() || !instances.insert(instance) {
+                    return Err(Error::invalid(format!(
+                        "missing or repeated generation instance in resource {id}. Restore a complete stage from a trusted backup"
+                    )));
+                }
+            }
             if id != &row.id
                 || crate::invalid_id(id).is_some()
-                || row.current.instance.is_empty()
                 || row.kind.is_empty()
                 || (row.status == Status::Live && row.current.attrs.is_none())
             {
@@ -1196,7 +1205,7 @@ impl Drop for LocalGuard {
 // This is deliberately not a Row. A reader predating protected state must
 // fail to list even a stage that holds only an envelope or outputs.
 const MARKER: &str = "$format.json";
-const PROTECTED: &[u8] = br#""protected-v2""#;
+const PROTECTED: &[u8] = br#""protected-v3""#;
 
 fn decode_state<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| {
