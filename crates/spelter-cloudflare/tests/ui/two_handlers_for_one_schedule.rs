@@ -1,10 +1,10 @@
-use spelter_cloudflare::{cron::Tick, worker::{self, Worker}};
+use spelter_cloudflare::{cron::Tick, worker::{Worker}};
 
-async fn one(_: &(), _: Tick) -> worker::Result<()> {
+async fn one(_: &(), _: Tick) -> spelter::Result<()> {
     Ok(())
 }
 
-async fn two(_: &(), _: Tick) -> worker::Result<()> {
+async fn two(_: &(), _: Tick) -> spelter::Result<()> {
     Ok(())
 }
 

@@ -1,10 +1,10 @@
-use spelter_cloudflare::worker::{self, Request, Response, Worker};
+use spelter_cloudflare::worker::{Request, Response, Worker};
 
-async fn one(_: &(), _: Request) -> worker::Result<Response> {
+async fn one(_: &(), _: Request) -> spelter::Result<Response> {
     Ok(Response::ok("one"))
 }
 
-async fn two(_: &(), _: Request) -> worker::Result<Response> {
+async fn two(_: &(), _: Request) -> spelter::Result<Response> {
     Ok(Response::ok("two"))
 }
 

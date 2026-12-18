@@ -1,6 +1,6 @@
-use spelter_cloudflare::{cron, worker::{self, Worker}};
+use spelter_cloudflare::{cron, worker::{Worker}};
 
-async fn tick(_: &(), _: cron::Tick) -> worker::Result<()> {
+async fn tick(_: &(), _: cron::Tick) -> spelter::Result<()> {
     Ok(())
 }
 

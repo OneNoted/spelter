@@ -3,9 +3,9 @@
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{cron, worker::{self, Worker}};
+//! use spelter_cloudflare::{cron, worker::Worker};
 //!
-//! async fn tidy(_: &(), tick: cron::Tick) -> worker::Result<()> {
+//! async fn tidy(_: &(), tick: cron::Tick) -> Result<()> {
 //!     spelter_cloudflare::log!("{} fired", tick.cron);
 //!     Ok(())
 //! }
@@ -15,7 +15,7 @@
 //! }
 //! ```
 
-use crate::worker::{self, Answer, Error, Respond, Trigger, Worker, slot};
+use crate::worker::{Answer, Respond, Trigger, Worker, slot};
 
 /// One run of a schedule.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,14 +55,8 @@ impl Trigger for Tick {
     }
 }
 
-impl<Err: Into<Error>> Answer<Tick> for std::result::Result<(), Err> {
-    fn answer(self) -> worker::Result<()> {
-        self.map_err(Into::into)
-    }
-}
-
-impl Answer<Tick> for () {
-    fn answer(self) -> worker::Result<()> {
-        Ok(())
+impl Answer<Tick> for spelter::Result<()> {
+    fn answer(self) -> spelter::Result<()> {
+        self
     }
 }

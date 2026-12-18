@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use spelter::{Artifact, Error, Found, Identity, NameOptions, Result};
 
 use crate::ai::Fixtures;
-use crate::binding::{Allow, Allowed, Binding, Delivery, QUEUES_VAR, queue_handlers};
+use crate::binding::{Allow, Allowed, Binding, Delivery, QUEUES_VAR, Secrets, queue_handlers};
 use crate::worker::WorkerProps;
 
 tokio::task_local! {
@@ -38,6 +38,81 @@ pub(crate) fn root() -> PathBuf {
 
 pub(crate) fn worker_config(root: &Path, name: impl AsRef<Path>) -> PathBuf {
     root.join("workers").join(name).join("wrangler.json")
+}
+
+/// Where local Wrangler reads a Worker's secrets: `.dev.vars` beside its
+/// configuration, as Wrangler 4 looks for it (`getVarsForDev`).
+fn dev_vars(config: &Path) -> PathBuf {
+    config.with_file_name(".dev.vars")
+}
+
+const DEV_VARS_HEADER: &str =
+    "# The secrets of this Worker in local development, written by Spelter. Do not edit.\n";
+
+/// The lines of a `.dev.vars` file that hold these secrets, quoted so that
+/// the dotenv parser Wrangler uses reads each back as it is: single quotes
+/// keep everything, backticks too, and double quotes everything but `\n`
+/// and `\r`, which they turn into line breaks.
+fn dev_vars_body(secrets: &Secrets) -> Result<String> {
+    let mut body = String::new();
+    for (name, secret) in secrets {
+        let value = secret.expose();
+        let quote = ['\'', '`', '"']
+            .into_iter()
+            .find(|quote| {
+                !value.contains(*quote)
+                    && (*quote != '"' || !(value.contains("\\n") || value.contains("\\r")))
+            })
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "the secret {name} holds every kind of quote, and local Wrangler cannot read it back from a .dev.vars file"
+                ))
+            })?;
+        body.push_str(&format!("{name}={quote}{value}{quote}\n"));
+    }
+    Ok(body)
+}
+
+/// What a Worker's `.dev.vars` should hold: what is on disk when it holds
+/// these secrets already, so that its digest stays the same, or else the
+/// secrets under a new random line. That line makes the digest of the
+/// file, which state keeps, useless for guessing a secret without the
+/// file itself.
+fn dev_vars_file(path: &Path, secrets: &Secrets) -> Result<Option<Vec<u8>>> {
+    if secrets.is_empty() {
+        return Ok(None);
+    }
+    let body = dev_vars_body(secrets)?;
+    if let Ok(existing) = fs::read(path)
+        && let Ok(text) = std::str::from_utf8(&existing)
+        && text
+            .strip_prefix(DEV_VARS_HEADER)
+            .and_then(|rest| rest.split_once('\n'))
+            .is_some_and(|(salt, rest)| salt.starts_with("# ") && rest == body)
+    {
+        return Ok(Some(existing));
+    }
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|error| Error::msg(error.to_string()))?;
+    let salt: String = salt.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(Some(
+        format!("{DEV_VARS_HEADER}# {salt}\n{body}").into_bytes(),
+    ))
+}
+
+/// Write a file only its owner can read.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let temp = path.with_extension("tmp");
+    let _ = fs::remove_file(&temp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&temp)?.write_all(bytes)?;
+    fs::rename(temp, path)?;
+    Ok(())
 }
 
 /// A physical name for local Wrangler, the same shape Cloudflare takes.
@@ -130,6 +205,8 @@ pub(crate) struct LocalWorker {
     pub(crate) config: PathBuf,
     pub(crate) bytes: Vec<u8>,
     entry: Option<(PathBuf, String)>,
+    /// The `.dev.vars` file that holds its secrets, if it is given any.
+    secrets: Option<Vec<u8>>,
 }
 
 /// Where the local AI fixtures are: `SPELTER_AI_FIXTURES`, or
@@ -200,9 +277,11 @@ impl LocalWorker {
         identity: Identity<'_>,
         props: &WorkerProps,
         allow: Vec<Allow>,
+        secrets: &Secrets,
     ) -> Result<Self> {
         let worker = name(identity);
         let config = worker_config(&std::path::absolute(root())?, &worker);
+        let secrets = dev_vars_file(&dev_vars(&config), secrets)?;
         let (bindings, deliveries) = bindings(allow)?;
         if !props.module.path.join("index.js").is_file() || !props.module.is_current()? {
             return Err(Error::invalid(
@@ -317,6 +396,7 @@ impl LocalWorker {
             config,
             bytes,
             entry,
+            secrets,
         })
     }
 
@@ -335,12 +415,17 @@ impl LocalWorker {
         digest(
             &self.bytes,
             self.entry.as_ref().map(|(_, source)| source.as_bytes()),
+            self.secrets.as_deref(),
         )
     }
 
     pub(crate) fn write(&self) -> Result<()> {
         if let Some((path, source)) = &self.entry {
             write_atomic(path, source.as_bytes())?;
+        }
+        match &self.secrets {
+            Some(secrets) => write_private(&dev_vars(&self.config), secrets)?,
+            None => remove(&dev_vars(&self.config))?,
         }
         write_atomic(&self.config, &self.bytes)
     }
@@ -367,9 +452,15 @@ impl LocalWorker {
                     .map(|main| main.ends_with("/entry.js"))
             })
             .unwrap_or(false);
+        let secrets = match fs::read(dev_vars(&config)) {
+            Ok(secrets) => Some(secrets),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         Ok(Some(digest(
             &bytes,
             entry.as_deref().filter(|_| uses_entry),
+            secrets.as_deref(),
         )))
     }
 
@@ -402,6 +493,7 @@ impl LocalWorker {
     pub(crate) fn delete(name: &str) -> Result<()> {
         let config = worker_config(&std::path::absolute(root())?, name);
         remove(&config.with_file_name("entry.js"))?;
+        remove(&dev_vars(&config))?;
         remove(&config)
     }
 }
@@ -514,13 +606,19 @@ fn without_delivery(config: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&document).ok()
 }
 
-fn digest(config: &[u8], entry: Option<&[u8]>) -> String {
+fn digest(config: &[u8], entry: Option<&[u8]>, secrets: Option<&[u8]>) -> String {
     // Any other configuration is compared as it is, and differs from
     // every one that was written.
     let mut all = without_delivery(config).unwrap_or_else(|| config.to_vec());
     if let Some(entry) = entry {
         all.push(0);
         all.extend_from_slice(entry);
+    }
+    // The secrets count by the digest of their file, whose random line
+    // keeps it from saying anything of a secret.
+    if let Some(secrets) = secrets {
+        all.push(1);
+        all.extend_from_slice(Artifact::content_digest(secrets).as_bytes());
     }
     Artifact::content_digest(all)
 }
@@ -530,13 +628,13 @@ mod tests {
     use spelter::{Action, Artifact, LocalState, Stack};
 
     use crate::queues::{self, Batch};
-    use crate::worker::{self as worker, Worker};
+    use crate::worker::Worker;
 
     spelter::declare! {
         Jobs: queues::Queue<String> = queues::Queue::new("Jobs");
     }
 
-    async fn jobs(_: &(), _: Batch<Jobs>) -> worker::Result<()> {
+    async fn jobs(_: &(), _: Batch<Jobs>) -> spelter::Result<()> {
         Ok(())
     }
 

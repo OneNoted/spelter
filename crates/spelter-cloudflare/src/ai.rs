@@ -12,7 +12,7 @@
 //!     ai: ai::Run,
 //! }
 //!
-//! async fn route(deps: &Inbox, request: Request) -> worker::Result<Response> {
+//! async fn route(deps: &Inbox, request: Request) -> spelter::Result<Response> {
 //!     let message = request.text().await?;
 //!     let route = deps
 //!         .ai
@@ -100,7 +100,7 @@ impl Run {
 
     /// Query the catalog. Pass a serializable object with fields such as
     /// `task`, `search`, `page`, and `per_page`.
-    pub async fn models(&self, filter: impl Serialize) -> worker::Result<Vec<ModelInfo>> {
+    pub async fn models(&self, filter: impl Serialize) -> spelter::Result<Vec<ModelInfo>> {
         match &self.0 {
             Backend::Cloudflare(ai) => {
                 let native: &NativeAi = ai.as_ref().unchecked_ref();
@@ -144,7 +144,7 @@ extern "C" {
     ) -> std::result::Result<::worker::js_sys::Promise, JsValue>;
 }
 
-pub(crate) fn encode(input: impl Serialize) -> worker::Result<JsValue> {
+pub(crate) fn encode(input: impl Serialize) -> spelter::Result<JsValue> {
     Ok(input.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
 }
 
@@ -199,7 +199,7 @@ impl<'a> Model<'a> {
         self
     }
 
-    async fn invoke(&self, input: impl Serialize) -> worker::Result<JsValue> {
+    async fn invoke(&self, input: impl Serialize) -> spelter::Result<JsValue> {
         #[derive(Serialize)]
         struct Gateway<'a> {
             id: &'a str,
@@ -210,7 +210,9 @@ impl<'a> Model<'a> {
         }
         #[cfg_attr(spelter_function, allow(irrefutable_let_patterns))]
         let Backend::Cloudflare(ai) = &self.client.0 else {
-            return Err("a stream is not available from recorded calls".into());
+            return Err(spelter::Error::invalid(
+                "a stream is not available from recorded calls",
+            ));
         };
         let options = match self.gateway {
             Some(id) => encode(Options {
@@ -224,7 +226,7 @@ impl<'a> Model<'a> {
     }
 
     /// Use a model-specific input and deserialize its response.
-    pub async fn run<T: DeserializeOwned>(&self, input: impl Serialize) -> worker::Result<T> {
+    pub async fn run<T: DeserializeOwned>(&self, input: impl Serialize) -> spelter::Result<T> {
         match &self.client.0 {
             Backend::Cloudflare(_) => {
                 Ok(serde_wasm_bindgen::from_value(self.invoke(input).await?)?)
@@ -241,17 +243,17 @@ impl<'a> Model<'a> {
     /// Read binary output or a streaming response without buffering it.
     /// Return it as the body of a response, or read it with
     /// [`Body::bytes`](crate::worker::Body::bytes).
-    pub async fn run_bytes(&self, input: impl Serialize) -> worker::Result<worker::Body> {
+    pub async fn run_bytes(&self, input: impl Serialize) -> spelter::Result<worker::Body> {
         let stream = self
             .invoke(input)
             .await?
             .dyn_into::<::worker::web_sys::ReadableStream>()
-            .map_err(|_| "expected a stream from Workers AI")?;
+            .map_err(|_| spelter::Error::msg("expected a stream from Workers AI"))?;
         Ok(worker::Body::stream(::worker::Body::new(stream)))
     }
 
     /// For instruction models that accept a prompt and return a response.
-    pub async fn prompt(&self, prompt: &str) -> worker::Result<String> {
+    pub async fn prompt(&self, prompt: &str) -> spelter::Result<String> {
         #[derive(Serialize)]
         struct Input<'a> {
             prompt: &'a str,
@@ -260,7 +262,7 @@ impl<'a> Model<'a> {
     }
 
     /// Send a conversation to a model that returns a `response` string.
-    pub async fn chat(&self, messages: &[Message<'_>]) -> worker::Result<String> {
+    pub async fn chat(&self, messages: &[Message<'_>]) -> spelter::Result<String> {
         Ok(self
             .run::<Text>(Chat {
                 messages,
@@ -272,7 +274,7 @@ impl<'a> Model<'a> {
 
     /// Stream the model's raw server-sent events. Forward them as the body
     /// of a response with Content-Type `text/event-stream`.
-    pub async fn stream(&self, messages: &[Message<'_>]) -> worker::Result<worker::Body> {
+    pub async fn stream(&self, messages: &[Message<'_>]) -> spelter::Result<worker::Body> {
         self.run_bytes(Chat {
             messages,
             stream: true,
@@ -287,7 +289,7 @@ impl<'a> Model<'a> {
         state: impl Serialize,
         instructions: &str,
         options: &[(&str, &str)],
-    ) -> worker::Result<Choice> {
+    ) -> spelter::Result<Choice> {
         #[derive(Serialize)]
         struct Question<'a> {
             r#type: &'static str,
@@ -311,7 +313,11 @@ impl<'a> Model<'a> {
         let model = match self.name {
             "@cf/cloudflare/clef" => "clef",
             "@cf/cloudflare/clef-flash" => "clef-flash",
-            _ => return Err("choose requires a Clef or Clef Flash model".into()),
+            _ => {
+                return Err(spelter::Error::invalid(
+                    "choose requires a Clef or Clef Flash model",
+                ));
+            }
         };
         let criteria: BTreeMap<_, _> = options.iter().copied().collect();
         if instructions.trim().is_empty()
@@ -319,7 +325,9 @@ impl<'a> Model<'a> {
             || options.len() != criteria.len()
             || criteria.keys().any(|key| key.trim().is_empty())
         {
-            return Err("provide instructions and 2–255 distinct named choices".into());
+            return Err(spelter::Error::invalid(
+                "provide instructions and 2–255 distinct named choices",
+            ));
         }
         let question = Question {
             r#type: "choice",
@@ -344,18 +352,20 @@ impl<'a> Model<'a> {
                 .values()
                 .all(|p| (0.0..=1.0).contains(p))
         {
-            return Err("unexpected choice or probabilities from Workers AI".into());
+            return Err(spelter::Error::invalid(
+                "unexpected choice or probabilities from Workers AI",
+            ));
         }
         Ok(answer)
     }
 
     /// For embedding models that return one vector per text.
-    pub async fn embed(&self, text: &str) -> worker::Result<Vec<f32>> {
+    pub async fn embed(&self, text: &str) -> spelter::Result<Vec<f32>> {
         Ok(self.embed_many(&[text]).await?.remove(0))
     }
 
     /// Embed a batch in one request. Preserve the order of the input.
-    pub async fn embed_many(&self, text: &[&str]) -> worker::Result<Vec<Vec<f32>>> {
+    pub async fn embed_many(&self, text: &[&str]) -> spelter::Result<Vec<Vec<f32>>> {
         #[derive(Serialize)]
         struct Input<'a> {
             text: &'a [&'a str],
@@ -365,7 +375,9 @@ impl<'a> Model<'a> {
             data: Vec<Vec<f32>>,
         }
         if text.is_empty() {
-            return Err("provide at least one text to embed".into());
+            return Err(spelter::Error::invalid(
+                "provide at least one text to embed",
+            ));
         }
         let Output { data } = self.run(Input { text }).await?;
         if data.len() != text.len()
@@ -373,7 +385,9 @@ impl<'a> Model<'a> {
                 v.is_empty() || v.len() != data[0].len() || !v.iter().all(|n| n.is_finite())
             })
         {
-            return Err("expected one finite embedding of the same size per text".into());
+            return Err(spelter::Error::invalid(
+                "expected one finite embedding of the same size per text",
+            ));
         }
         Ok(data)
     }

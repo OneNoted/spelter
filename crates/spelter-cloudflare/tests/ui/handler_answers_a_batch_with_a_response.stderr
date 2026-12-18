@@ -1,30 +1,29 @@
-error[E0277]: a handler of `Batch<Jobs>` cannot return `Result<Response, Box<(dyn StdError + 'static)>>`
+error[E0277]: a handler of `Batch<Jobs>` cannot return `Result<Response, spelter::Error>`
  --> tests/ui/handler_answers_a_batch_with_a_response.rs:5:54
   |
 5 |     pub Consume: Worker<()> = Worker::new("Consume").handler(consume);
   |                                                      ^^^^^^^ not an answer to this event
   |
-  = help: the trait `Answer<Batch<Jobs>>` is not implemented for `Result<Response, Box<(dyn StdError + 'static)>>`
-  = note: an HTTP handler returns `worker::Result<Response>`, and a queue or scheduled handler returns `worker::Result<()>`
+  = help: the trait `Answer<Batch<Jobs>>` is not implemented for `Result<Response, spelter::Error>`
+  = note: a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<Response>`, and a queue or scheduled handler `spelter::Result<()>`
 help: the following other types implement trait `Answer<E>`
  --> src/worker.rs
   |
-  |   impl<T: Into<Response>, Err: Into<Error>> Answer<Request> for std::result::Result<T, Err> {
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<T, Err>` implements `Answer<spelter_cloudflare::worker::Request>`
+  |   impl<T: Into<Response>> Answer<Request> for spelter::Result<T> {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<T, spelter::Error>` implements `Answer<spelter_cloudflare::worker::Request>`
   |
  ::: src/cron.rs
   |
-  |   impl<Err: Into<Error>> Answer<Tick> for std::result::Result<(), Err> {
-  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<(), Err>` implements `Answer<Tick>`
+  |   impl Answer<Tick> for spelter::Result<()> {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<(), spelter::Error>` implements `Answer<Tick>`
   |
  ::: src/queues.rs
   |
-  | / impl<Q, T, Err> Answer<Batch<Q>> for std::result::Result<(), Err>
+  | / impl<Q, T> Answer<Batch<Q>> for spelter::Result<()>
   | | where
   | |     Q: Declare<Resource = Queue<T>> + Default + 'static,
   | |     T: 'static,
-  | |     Err: Into<Error>,
-  | |_____________________^ `Result<(), Err>` implements `Answer<Batch<Q>>`
+  | |_______________^ `Result<(), spelter::Error>` implements `Answer<Batch<Q>>`
 note: required by a bound in `Draft::<B, F, Q, S>::handler`
  --> src/worker.rs
   |

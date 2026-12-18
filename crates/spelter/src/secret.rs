@@ -11,8 +11,8 @@
 //! }
 //! ```
 //!
-//! A function asks for it through a binding, such as
-//! `lambda::SecretValue<StripeKey>`, and a resource takes it as a prop:
+//! A function asks for it through a [`SecretValue<StripeKey>`](crate::SecretValue)
+//! field, on every host, and a resource takes it as a prop:
 //! `.token(StripeKey)`. The deploy fails before anything is changed if the
 //! value is not there, and names every secret that is missing.
 
@@ -27,6 +27,11 @@ use crate::value::Secret;
 /// A secret named in the program and read at deploy time.
 ///
 /// Declare one with [`secret!`](crate::secret).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a declared secret",
+    label = "not declared with `spelter::secret!`",
+    note = "declare it once, as `spelter::secret! {{ pub {Self} = \"NAME_IN_THE_DEPLOYER_ENVIRONMENT\"; }}`, and read it through a `spelter::SecretValue<{Self}>` field"
+)]
 pub trait SecretSource: 'static {
     /// The name the value is looked up by: an environment variable, or a
     /// key in `.env`.

@@ -16,7 +16,7 @@ use spelter::{Artifact, Error, Found, Identity, Result};
 
 use super::api::Api;
 use super::{Cloudflare, ScriptAttrs, Service};
-use crate::binding::{Allow, Binding, QUEUES_VAR, queue_handlers};
+use crate::binding::{Allow, Binding, QUEUES_VAR, Secrets, queue_handlers};
 use crate::worker::{WorkerAttrs, WorkerProps};
 
 /// The name of a Worker on Cloudflare, from the stack, stage and ID.
@@ -47,14 +47,17 @@ pub(crate) fn service_name(name: &str, props: &WorkerProps) -> Option<String> {
         .then(|| name.to_owned())
 }
 
-/// The upload's metadata, without what names this upload: the same for
-/// the same module, settings and bindings. Which handler each consumed
-/// queue's batches go to is a plain variable; the consumers themselves
-/// are resources of their own.
+/// The upload's metadata, without what names this upload or its secrets:
+/// the same for the same module, settings and bindings. Which handler
+/// each consumed queue's batches go to is a plain variable; the consumers
+/// themselves are resources of their own. Each secret is named, as a
+/// `secret_text` binding without its text; [`with_secrets`] adds the text
+/// to the upload alone.
 pub(crate) fn metadata(
     identity: Identity<'_>,
     props: &WorkerProps,
     allow: Vec<Allow>,
+    secrets: &Secrets,
 ) -> Result<Value> {
     let (bindings, deliveries) = crate::local::bindings(allow)?;
     let mut all: BTreeMap<String, Value> = BTreeMap::new();
@@ -62,6 +65,12 @@ pub(crate) fn metadata(
         let mut value = json!(binding);
         value["name"] = json!(name);
         all.insert(name, value);
+    }
+    for name in secrets.keys() {
+        all.insert(
+            name.clone(),
+            json!({"name": name, "type": crate::values::SECRET_TEXT}),
+        );
     }
     let queues = queue_handlers(&deliveries);
     for (name, text) in [
@@ -129,6 +138,25 @@ pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
     Artifact::content_digest(json!([metadata, props.module.digest, props.crons]).to_string())
 }
 
+/// The metadata of the upload itself: each secret binding with its text,
+/// as `wrangler deploy --secrets-file` sends it. Without `keep_bindings`,
+/// Cloudflare drops the secrets this upload does not name, so a secret
+/// the program no longer declares is gone from the Worker. See
+/// <https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/>.
+/// The result holds secrets: send it, and never print or store it.
+fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
+    if let Some(bindings) = metadata["bindings"].as_array_mut() {
+        for binding in bindings {
+            if let Some(secret) = binding["name"].as_str().and_then(|name| secrets.get(name))
+                && binding["type"] == crate::values::SECRET_TEXT
+            {
+                binding["text"] = json!(secret.expose());
+            }
+        }
+    }
+    metadata
+}
+
 impl Cloudflare {
     async fn workers_dev(&self, api: &Api, account: &str) -> Result<String> {
         #[derive(Deserialize)]
@@ -185,28 +213,37 @@ impl Cloudflare {
         }))
     }
 
+    /// Upload the Worker when what it runs, its settings or its bindings
+    /// differ from what Cloudflare reports, or when it is given a secret
+    /// and what it is given changed: the digest names its secrets and not
+    /// their values, so a new value of a secret is known only from the
+    /// engine's fingerprints.
     pub(crate) async fn worker_apply(
         &self,
         identity: Identity<'_>,
         props: &WorkerProps,
         allow: Vec<Allow>,
+        secrets: &Secrets,
+        given_changed: bool,
     ) -> Result<WorkerAttrs> {
         self.require_general_deploy()?;
         let account = self.account_id()?;
         let api = self.api().await?;
         let service = service(identity, &account);
-        let mut metadata = metadata(identity, props, allow)?;
+        let mut metadata = metadata(identity, props, allow, secrets)?;
         let digest = digest(&metadata, props);
         let current = service.managed(api).await?;
         if current
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
+            || (given_changed && !secrets.is_empty())
         {
             metadata["tags"] = json!([service.owner]);
             metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
             let form = modules(&props.module)?.part(
                 "metadata",
-                Part::text(metadata.to_string()).mime_str("application/json")?,
+                Part::text(with_secrets(metadata, secrets).to_string())
+                    .mime_str("application/json")?,
             );
             let _: Value = api
                 .send(api.request(Method::PUT, &service.path()).multipart(form))

@@ -25,14 +25,14 @@
 //!     changes: queues::Send<Changes>,
 //! }
 //!
-//! async fn fetch(deps: &ApiDeps, request: Request) -> worker::Result<Response> {
+//! async fn fetch(deps: &ApiDeps, request: Request) -> spelter::Result<Response> {
 //!     let key = request.path().trim_start_matches('/').to_owned();
 //!     deps.notes.put(&key, request.text().await?).await?;
 //!     deps.changes.send(&Change { key }).await?;
 //!     Ok(Response::ok("saved"))
 //! }
 //!
-//! async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> worker::Result<()> {
+//! async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> spelter::Result<()> {
 //!     for message in batch.messages() {
 //!         spelter_cloudflare::log!("{} changed", message?.body.key);
 //!     }
@@ -65,8 +65,8 @@ pub mod d1;
 pub mod kv;
 pub mod queues;
 pub mod r2;
-pub mod secrets;
-pub mod vars;
+pub mod secrets_store;
+mod values;
 pub mod vectorize;
 pub mod worker;
 
@@ -124,7 +124,7 @@ pub fn __log(line: &str) {
 }
 
 /// A result from a JavaScript call, as a handler's result.
-pub(crate) fn js<T>(result: Result<T, wasm_bindgen::JsValue>) -> worker::Result<T> {
+pub(crate) fn js<T>(result: Result<T, wasm_bindgen::JsValue>) -> spelter::Result<T> {
     result.map_err(|error| ::worker::Error::from(error).into())
 }
 
@@ -138,7 +138,7 @@ spelter::manages!(
     d1::Database,
     vectorize::Index,
     ai::SearchInstance,
-    secrets::Secret,
+    secrets_store::Secret,
     worker::Domain,
     remote::WorkerScript,
     remote::CustomDomain

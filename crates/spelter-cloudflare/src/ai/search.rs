@@ -149,34 +149,34 @@ pub struct SearchAnswer {
     pub chunks: Vec<SearchChunk>,
 }
 
-fn check(chunks: &[SearchChunk]) -> worker::Result<()> {
+fn check(chunks: &[SearchChunk]) -> spelter::Result<()> {
     if chunks.iter().any(|c| !(0.0..=1.0).contains(&c.score)) {
-        return Err("invalid score from AI Search".into());
+        return Err(spelter::Error::invalid("invalid score from AI Search"));
     }
     Ok(())
 }
 
-async fn resolve(promise: ::worker::js_sys::Promise) -> worker::Result<JsValue> {
+async fn resolve(promise: ::worker::js_sys::Promise) -> spelter::Result<JsValue> {
     crate::js(::worker::js_sys::futures::JsFuture::from(promise).await)
 }
 
 impl<S> Search<S> {
     /// Read the source, models and lifecycle state without starting a job.
-    pub async fn info(&self) -> worker::Result<SearchInfo> {
+    pub async fn info(&self) -> spelter::Result<SearchInfo> {
         Ok(serde_wasm_bindgen::from_value(
             resolve(crate::js(self.instance.info())?).await?,
         )?)
     }
 
     /// Read indexing progress without running a query or generating text.
-    pub async fn stats(&self) -> worker::Result<SearchStats> {
+    pub async fn stats(&self) -> spelter::Result<SearchStats> {
         Ok(serde_wasm_bindgen::from_value(
             resolve(crate::js(self.instance.stats())?).await?,
         )?)
     }
 
     /// Retrieve up to 50 passages with their scores and source keys.
-    pub async fn search(&self, query: &str, limit: u8) -> worker::Result<SearchResults> {
+    pub async fn search(&self, query: &str, limit: u8) -> spelter::Result<SearchResults> {
         #[derive(Serialize)]
         struct Request<'a> {
             query: &'a str,
@@ -191,7 +191,9 @@ impl<S> Search<S> {
             max_num_results: u8,
         }
         if query.trim().is_empty() || !(1..=50).contains(&limit) {
-            return Err("provide a query and a result limit of 1–50".into());
+            return Err(spelter::Error::invalid(
+                "provide a query and a result limit of 1–50",
+            ));
         }
         let input = encode(Request {
             query,
@@ -208,12 +210,14 @@ impl<S> Search<S> {
         Ok(hits)
     }
 
-    async fn completion(&self, messages: &[Message<'_>], stream: bool) -> worker::Result<JsValue> {
+    async fn completion(&self, messages: &[Message<'_>], stream: bool) -> spelter::Result<JsValue> {
         if !messages
             .iter()
             .any(|msg| matches!(msg, Message::User(s) if !s.trim().is_empty()))
         {
-            return Err("AI Search needs a nonempty user message".into());
+            return Err(spelter::Error::invalid(
+                "AI Search needs a nonempty user message",
+            ));
         }
         resolve(crate::js(
             self.instance.chat(encode(Chat { messages, stream })?),
@@ -222,7 +226,7 @@ impl<S> Search<S> {
     }
 
     /// Ask the instance's configured chat model to answer using indexed data.
-    pub async fn chat(&self, messages: &[Message<'_>]) -> worker::Result<SearchAnswer> {
+    pub async fn chat(&self, messages: &[Message<'_>]) -> spelter::Result<SearchAnswer> {
         #[derive(Deserialize)]
         struct Said {
             content: String,
@@ -243,7 +247,7 @@ impl<S> Search<S> {
             .choices
             .into_iter()
             .next()
-            .ok_or("AI Search returned no answer")?;
+            .ok_or_else(|| spelter::Error::msg("AI Search returned no answer"))?;
         Ok(SearchAnswer {
             content: answer.message.content,
             chunks: reply.chunks,
@@ -251,12 +255,12 @@ impl<S> Search<S> {
     }
 
     /// Stream the raw server-sent events.
-    pub async fn stream(&self, messages: &[Message<'_>]) -> worker::Result<worker::Body> {
+    pub async fn stream(&self, messages: &[Message<'_>]) -> spelter::Result<worker::Body> {
         let stream = self
             .completion(messages, true)
             .await?
             .dyn_into::<::worker::web_sys::ReadableStream>()
-            .map_err(|_| "expected a stream from AI Search")?;
+            .map_err(|_| spelter::Error::msg("expected a stream from AI Search"))?;
         Ok(worker::Body::stream(::worker::Body::new(stream)))
     }
 }

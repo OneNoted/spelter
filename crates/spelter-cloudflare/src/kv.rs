@@ -14,7 +14,7 @@
 //!     notes: kv::Store<Notes>,
 //! }
 //!
-//! async fn read(deps: &Deps, request: Request) -> worker::Result<Response> {
+//! async fn read(deps: &Deps, request: Request) -> spelter::Result<Response> {
 //!     let note = deps.notes.get(request.path()).await?;
 //!     Ok(Response::ok(note.unwrap_or_default()))
 //! }
@@ -26,7 +26,7 @@ use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
 use crate::binding::{Allow, binding_name_of};
-use crate::worker::{self, Env, Worker};
+use crate::worker::{Env, Worker};
 
 /// What a deployed namespace reports.
 #[spelter::attrs]
@@ -121,7 +121,7 @@ impl<N> Store<N> {
     }
 
     /// The value of `key` as text, or `None` if there is none.
-    pub async fn get(&self, key: &str) -> worker::Result<Option<String>> {
+    pub async fn get(&self, key: &str) -> spelter::Result<Option<String>> {
         match self.get_bytes(key).await? {
             Some(bytes) => Ok(Some(String::from_utf8(bytes)?)),
             None => Ok(None),
@@ -129,7 +129,7 @@ impl<N> Store<N> {
     }
 
     /// The value of `key` as bytes, or `None` if there is none.
-    pub async fn get_bytes(&self, key: &str) -> worker::Result<Option<Vec<u8>>> {
+    pub async fn get_bytes(&self, key: &str) -> spelter::Result<Option<Vec<u8>>> {
         match &self.backend {
             Backend::Live(store) => Ok(store.get(key).bytes().await?),
             #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -138,7 +138,7 @@ impl<N> Store<N> {
     }
 
     /// Set `key` to `value`.
-    pub async fn put(&self, key: &str, value: impl AsRef<[u8]>) -> worker::Result<()> {
+    pub async fn put(&self, key: &str, value: impl AsRef<[u8]>) -> spelter::Result<()> {
         match &self.backend {
             Backend::Live(store) => Ok(store.put_bytes(key, value.as_ref())?.execute().await?),
             #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -152,7 +152,7 @@ impl<N> Store<N> {
     }
 
     /// Remove `key`. Removing a key that is not there is not an error.
-    pub async fn delete(&self, key: &str) -> worker::Result<()> {
+    pub async fn delete(&self, key: &str) -> spelter::Result<()> {
         match &self.backend {
             Backend::Live(store) => Ok(store.delete(key).await?),
             #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -164,7 +164,7 @@ impl<N> Store<N> {
     }
 
     /// Every key that starts with `prefix`, in order.
-    pub async fn list(&self, prefix: &str) -> worker::Result<Vec<String>> {
+    pub async fn list(&self, prefix: &str) -> spelter::Result<Vec<String>> {
         match &self.backend {
             Backend::Live(store) => {
                 let mut keys = Vec::new();

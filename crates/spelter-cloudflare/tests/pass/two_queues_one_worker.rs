@@ -1,10 +1,10 @@
-use spelter_cloudflare::{queues, worker::{self, Worker}};
+use spelter_cloudflare::{queues, worker::{Worker}};
 
-async fn jobs(_: &(), _: queues::Batch<Jobs>) -> worker::Result<()> {
+async fn jobs(_: &(), _: queues::Batch<Jobs>) -> spelter::Result<()> {
     Ok(())
 }
 
-async fn mail(_: &(), _: queues::Batch<Mail>) -> worker::Result<()> {
+async fn mail(_: &(), _: queues::Batch<Mail>) -> spelter::Result<()> {
     Ok(())
 }
 

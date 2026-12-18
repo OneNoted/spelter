@@ -52,6 +52,9 @@ struct Shared {
     /// Resources claimed for one holder alone, checked once they settle.
     #[cfg(not(spelter_function))]
     alone: Mutex<Vec<Alone>>,
+    /// What capabilities require of the resources they settle on.
+    #[cfg(not(spelter_function))]
+    required: Mutex<Vec<Requirement>>,
     /// Work left for the settle step, in the order it was asked for.
     settling: Mutex<Vec<Settling>>,
     /// The first mistake that work found while running as a function.
@@ -204,6 +207,15 @@ struct Alone {
     refusal: fn(&str, &str, &str) -> String,
 }
 
+/// What a capability requires of the resource it settles on; see
+/// [`Scope::require`].
+#[cfg(not(spelter_function))]
+struct Requirement {
+    target: String,
+    prop: &'static str,
+    check: Box<dyn Fn(&str, Option<&serde_json::Value>) -> Option<String> + Send>,
+}
+
 /// The removal policy a resource gets from its scope and its type's
 /// default, whichever keeps more: protect over retain over destroy. A
 /// resource's own choice comes before either.
@@ -241,6 +253,8 @@ impl Scope {
                 failed: Mutex::new(None),
                 #[cfg(not(spelter_function))]
                 alone: Mutex::new(Vec::new()),
+                #[cfg(not(spelter_function))]
+                required: Mutex::new(Vec::new()),
                 #[cfg(not(spelter_function))]
                 registry: Mutex::new(Registry::default()),
             }),
@@ -775,6 +789,7 @@ impl Scope {
     ) -> spelter_core::Result<Collected> {
         let targets = self.settle();
         self.check_alone(&targets);
+        self.check_required(&targets);
         let (document, kept) = locked(&self.shared.declared).finish(
             &self.shared.info.name,
             &self.shared.info.stage,
@@ -926,6 +941,51 @@ impl Scope {
             holder: holder.to_owned(),
             refusal,
         });
+    }
+
+    /// Require something of the resource `target` settles on, from what the
+    /// program declared: `check` is handed the ID it settled on and the
+    /// prop `prop` as it was declared, when it is plain data. When the
+    /// program has finished, a `check` that answers with a refusal makes
+    /// the program fail with it, before anything is planned or built.
+    ///
+    /// A capability uses this for what its type cannot say, such as a
+    /// service binding that needs a Worker with an HTTP handler, so that
+    /// its grant can name the resource's attributes as they are.
+    // A program built to run as a function checks nothing.
+    #[cfg_attr(spelter_function, allow(unused_variables))]
+    pub fn require<R: Resource, S>(
+        &self,
+        target: &Handle<R, S>,
+        prop: &'static str,
+        check: impl Fn(&str, Option<&serde_json::Value>) -> Option<String> + Send + 'static,
+    ) {
+        #[cfg(not(spelter_function))]
+        locked(&self.shared.required).push(Requirement {
+            target: target.key().to_owned(),
+            prop,
+            check: Box::new(check),
+        });
+    }
+
+    /// Refuse the program for each requirement the resource it settled on
+    /// does not meet.
+    #[cfg(not(spelter_function))]
+    fn check_required(&self, settled: &std::collections::HashMap<String, String>) {
+        let required = std::mem::take(&mut *locked(&self.shared.required));
+        let mut refused = std::collections::BTreeSet::new();
+        for requirement in required {
+            let target = settled
+                .get(&requirement.target)
+                .unwrap_or(&requirement.target);
+            let prop = locked(&self.shared.declared).prop(target, requirement.prop);
+            // A grant asked for twice asks the same of its target.
+            if let Some(refusal) = (requirement.check)(target, prop.as_ref())
+                && refused.insert(refusal.clone())
+            {
+                self.refuse(refusal);
+            }
+        }
     }
 
     /// Refuse a resource claimed alone by two holders, now that every

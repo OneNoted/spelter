@@ -7,7 +7,7 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
-use super::{Body, Env, Request, Response, Result, Worker};
+use super::{Body, Env, Request, Response, Worker};
 use crate::binding::{Allow, binding_name_of};
 
 /// The capability to call the Worker `W` over HTTP, and no other.
@@ -19,22 +19,23 @@ use crate::binding::{Allow, binding_name_of};
 ///
 /// ```no_run
 /// use spelter::prelude::*;
-/// use spelter_cloudflare::worker::{self, Request, Response, Service, Worker};
+/// use spelter_cloudflare::worker::{Request, Response, Service, Worker};
 ///
 /// declare! {
 ///     pub Api: Worker<()> = Worker::new("Api").handler(api);
+///     pub Gateway: Worker<GatewayDeps> = Worker::new("Gateway").handler(gateway);
 /// }
 ///
-/// async fn api(_: &(), _: Request) -> worker::Result<Response> {
+/// async fn api(_deps: &(), _: Request) -> Result<Response> {
 ///     Ok(Response::ok("from the API"))
 /// }
 ///
 /// #[derive(Bindings)]
-/// pub struct Gateway {
+/// pub struct GatewayDeps {
 ///     api: Service<Api>,
 /// }
 ///
-/// async fn gateway(deps: &Gateway, request: Request) -> worker::Result<Response> {
+/// async fn gateway(deps: &GatewayDeps, request: Request) -> Result<Response> {
 ///     deps.api.fetch(request).await
 /// }
 /// ```
@@ -77,7 +78,9 @@ fn absolute(mut request: Request) -> Request {
 enum Target {
     Live(::worker::Fetcher),
     #[cfg(all(feature = "testing", not(spelter_function)))]
-    Answering(std::sync::Arc<dyn Fn(Request) -> LocalBoxFuture<'static, Result<Response>>>),
+    Answering(
+        std::sync::Arc<dyn Fn(Request) -> LocalBoxFuture<'static, spelter::Result<Response>>>,
+    ),
 }
 
 impl<W, B> Bindings<Worker> for Service<W>
@@ -89,17 +92,21 @@ where
     type Wiring = String;
 
     /// The Worker the program settles `W` on must have an HTTP handler.
-    /// That is checked on the settled Worker, through what it reports, so
-    /// a scope that binds `W` to another Worker is checked too.
+    /// That is checked on the Worker it settles on, once the program has
+    /// finished, so a scope that binds `W` to another Worker is checked
+    /// too. The binding then names that Worker's script as it is.
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = binding_name_of::<W>();
         let target = cx.resolve::<W>();
         let binding = name.clone();
-        let service = target.service.try_map(move |service: Option<String>| {
-            service.ok_or_else(|| {
-                spelter::Error::invalid(format!(
-                    "the service binding {binding} calls a Worker that has no HTTP handler; give it one, or bind a Worker that has one"
-                ))
+        cx.require(&target, "events", move |id, events| {
+            let serves = events
+                .and_then(|events| events.as_array())
+                .is_some_and(|events| events.iter().any(|event| event == "fetch"));
+            (!serves).then(|| {
+                format!(
+                    "the service binding {binding} calls the Worker {id}, which has no HTTP handler; give it one, or bind a Worker that has one"
+                )
             })
         });
         Ok(Grant::new("Cloudflare.Worker.Service", name.clone())
@@ -107,7 +114,7 @@ where
             .allow(Allow::binding(
                 &name,
                 "service",
-                [("service", Input::from(service).erase())],
+                [("service", Input::from(&target.name).erase())],
             )))
     }
 
@@ -129,7 +136,7 @@ impl<W> Service<W> {
     pub fn answering<F, Fut>(answer: F) -> Self
     where
         F: Fn(Request) -> Fut + 'static,
-        Fut: std::future::Future<Output = Result<Response>> + 'static,
+        Fut: std::future::Future<Output = spelter::Result<Response>> + 'static,
     {
         Service {
             target: Target::Answering(std::sync::Arc::new(move |request| {
@@ -141,7 +148,7 @@ impl<W> Service<W> {
 
     /// Send a request to the Worker and return its response. A request
     /// that names a path alone goes to that path at [`SERVICE_ORIGIN`].
-    pub async fn fetch(&self, request: Request) -> Result<Response> {
+    pub async fn fetch(&self, request: Request) -> spelter::Result<Response> {
         let request = absolute(request);
         match &self.target {
             Target::Live(fetcher) => {

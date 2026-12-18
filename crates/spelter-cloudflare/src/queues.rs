@@ -3,7 +3,7 @@
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{queues, worker::{self, Request, Response, Worker}};
+//! use spelter_cloudflare::{queues, worker::{Request, Response, Worker}};
 //!
 //! #[derive(serde::Serialize, serde::Deserialize)]
 //! pub struct Change {
@@ -12,26 +12,26 @@
 //!
 //! declare! {
 //!     pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
-//!     pub Api: Worker<Producer> = Worker::new("Api").handler(fetch).handler(consume);
+//!     pub Api: Worker<ApiDeps> = Worker::new("Api").handler(fetch).handler(consume);
 //! }
 //!
 //! #[derive(Bindings)]
-//! pub struct Producer {
+//! pub struct ApiDeps {
 //!     changes: queues::Send<Changes>,
 //! }
 //!
-//! async fn fetch(deps: &Producer, request: Request) -> worker::Result<Response> {
+//! async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
 //!     deps.changes.send(&Change { key: request.path().into() }).await?;
 //!     Ok(Response::ok("queued"))
 //! }
 //!
-//! async fn consume(_: &Producer, batch: queues::Batch<Changes>) -> worker::Result<()> {
-//!     for message in batch.messages() {
-//!         let message = message?;
-//!         spelter_cloudflare::log!("{} changed", message.body.key);
-//!         message.ack();
-//!     }
-//!     Ok(())
+//! async fn consume(_deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> {
+//!     batch
+//!         .process(|message| async move {
+//!             spelter_cloudflare::log!("{} changed", message.body.key);
+//!             Ok(())
+//!         })
+//!         .await
 //! }
 //! ```
 //!
@@ -43,10 +43,10 @@
 //!
 //! ```no_run
 //! # use spelter::prelude::*;
-//! # use spelter_cloudflare::{queues, worker::{self, Worker}};
+//! # use spelter_cloudflare::{queues, worker::Worker};
 //! # #[derive(serde::Serialize, serde::Deserialize)]
 //! # pub struct Change { key: String }
-//! # async fn consume(_: &(), _: queues::Batch<Changes>) -> worker::Result<()> { Ok(()) }
+//! # async fn consume(_: &(), _: queues::Batch<Changes>) -> Result<()> { Ok(()) }
 //! declare! {
 //!     pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
 //!     pub Failed: queues::Queue<Change> = queues::Queue::new("Failed");
@@ -68,7 +68,7 @@ use spelter::prelude::*;
 use spelter::{Bindings, Data, Declaration, Given, Grant, Input};
 
 use crate::binding::{Allow, binding_name_of, declared_name};
-use crate::worker::{self, Answer, Draft, Env, Error, Trigger, Worker, slot};
+use crate::worker::{self, Answer, Draft, Env, Trigger, Worker, slot};
 
 /// What a deployed queue reports.
 #[spelter::attrs]
@@ -248,7 +248,7 @@ where
     }
 
     /// Send one message.
-    pub async fn send(&self, message: &T) -> worker::Result<()> {
+    pub async fn send(&self, message: &T) -> spelter::Result<()> {
         match &self.sink {
             Sink::Live(queue) => Ok(queue.send(message).await?),
             #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -260,7 +260,7 @@ where
     }
 
     /// Send several messages in one call.
-    pub async fn send_batch(&self, messages: impl IntoIterator<Item = T>) -> worker::Result<()> {
+    pub async fn send_batch(&self, messages: impl IntoIterator<Item = T>) -> spelter::Result<()> {
         match &self.sink {
             Sink::Live(queue) => {
                 let batch = ::worker::BatchMessageBuilder::new()
@@ -619,7 +619,7 @@ where
 #[doc(hidden)]
 pub struct Delivered {
     pub(crate) queue: String,
-    items: Vec<Item>,
+    items: std::rc::Rc<Vec<Item>>,
 }
 
 struct Item {
@@ -650,20 +650,42 @@ impl Delivered {
             .collect();
         Delivered {
             queue: batch.queue(),
-            items,
+            items: std::rc::Rc::new(items),
         }
     }
 }
 
 /// A batch of messages from the queue `Q`, as Cloudflare delivers them.
 ///
-/// A Worker whose handler takes one is `Q`'s consumer. Each message is
-/// acknowledged when the handler returns `Ok`, unless it was retried; an
-/// error retries the whole batch. Acknowledge or retry one message with
-/// [`Message::ack`] and [`Message::retry`].
+/// A Worker whose handler takes one is `Q`'s consumer. The handler returns
+/// `spelter::Result<()>`. When it returns `Ok`, every message is
+/// acknowledged except those it retried; when it fails, every message it
+/// did not acknowledge is delivered again. Acknowledge or retry one
+/// message with [`Message::ack`] and [`Message::retry`]; the first of the
+/// two wins, as [Cloudflare documents](https://developers.cloudflare.com/queues/configuration/batching-retries/).
+/// [`Batch::process`] does this for each message.
+///
+/// A Lambda function's `sqs::Batch` reads the same way.
 pub struct Batch<Q> {
     delivered: Delivered,
+    marks: Marks,
     queue: PhantomData<fn() -> Q>,
+}
+
+/// What the handler said of each message, by ID: the first call wins.
+#[derive(Clone, Default)]
+struct Marks(std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>);
+
+impl Marks {
+    /// Record `retry` for `id`, unless something was recorded first.
+    fn mark(&self, id: &str, retry: bool) -> bool {
+        let mut marks = self.0.borrow_mut();
+        if marks.iter().any(|(marked, _)| marked == id) {
+            return false;
+        }
+        marks.push((id.to_owned(), retry));
+        true
+    }
 }
 
 impl<Q, T> Batch<Q>
@@ -671,7 +693,8 @@ where
     Q: Declare<Resource = Queue<T>>,
 {
     /// A batch of these messages, to call a consumer in a test. The IDs
-    /// are their positions.
+    /// are their positions. A clone sees what the handler said of each
+    /// message: [`Batch::retried`].
     pub fn new(messages: impl IntoIterator<Item = T>) -> Self
     where
         T: Serialize,
@@ -689,8 +712,9 @@ where
         Batch {
             delivered: Delivered {
                 queue: String::new(),
-                items,
+                items: std::rc::Rc::new(items),
             },
+            marks: Marks::default(),
             queue: PhantomData,
         }
     }
@@ -710,27 +734,117 @@ where
         self.delivered.items.is_empty()
     }
 
+    /// The IDs of the messages the handler retried, in the order it did.
+    pub fn retried(&self) -> Vec<String> {
+        self.marks
+            .0
+            .borrow()
+            .iter()
+            .filter(|(_, retry)| *retry)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Each message, its body decoded as `T`. A body that is not a `T` is
     /// an error for that message alone.
-    pub fn messages(&self) -> impl Iterator<Item = worker::Result<Message<'_, T>>>
+    pub fn messages(&self) -> impl Iterator<Item = spelter::Result<Message<'_, T>>>
     where
         T: DeserializeOwned,
     {
         self.delivered.items.iter().map(|item| {
             let body = serde_json::from_value(item.body.clone()).map_err(|error| {
-                format!(
+                spelter::Error::invalid(format!(
                     "queue message {} is not a {}: {error}",
                     item.id,
                     std::any::type_name::<T>()
-                )
+                ))
             })?;
             Ok(Message {
                 id: item.id.clone(),
                 attempts: item.attempts,
                 body,
                 item,
+                marks: &self.marks,
             })
         })
+    }
+
+    /// Hand each message to `process`, one at a time, and acknowledge it
+    /// when `process` succeeds. A message whose body is not a `T`, or that
+    /// `process` fails, is logged and retried on its own; the others are
+    /// not delivered again.
+    ///
+    /// ```no_run
+    /// # use spelter::prelude::*;
+    /// # use spelter_cloudflare::queues;
+    /// # #[derive(serde::Serialize, serde::Deserialize)]
+    /// # pub struct Change { key: String }
+    /// # declare! { pub Changes: queues::Queue<Change> = queues::Queue::new("Changes"); }
+    /// async fn consume(_: &(), batch: queues::Batch<Changes>) -> Result<()> {
+    ///     batch
+    ///         .process(|message| async move {
+    ///             spelter_cloudflare::log!("{} changed", message.body.key);
+    ///             Ok(())
+    ///         })
+    ///         .await
+    /// }
+    /// ```
+    pub async fn process<F, Fut>(&self, mut process: F) -> spelter::Result<()>
+    where
+        T: DeserializeOwned,
+        F: FnMut(Message<'_, T>) -> Fut,
+        Fut: std::future::Future<Output = spelter::Result<()>>,
+    {
+        for (item, message) in self.delivered.items.iter().zip(self.messages()) {
+            let message = match message {
+                Ok(message) => message,
+                Err(error) => {
+                    crate::log!("{error}; it is retried");
+                    retry(item, &self.marks);
+                    continue;
+                }
+            };
+            let id = message.id.clone();
+            match process(message).await {
+                Ok(()) => ack(item, &self.marks),
+                Err(error) => {
+                    crate::log!("queue message {id} failed: {error}; it is retried");
+                    retry(item, &self.marks);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<Q> Clone for Batch<Q> {
+    fn clone(&self) -> Self {
+        Batch {
+            delivered: Delivered {
+                queue: self.delivered.queue.clone(),
+                items: self.delivered.items.clone(),
+            },
+            marks: self.marks.clone(),
+            queue: PhantomData,
+        }
+    }
+}
+
+fn ack(item: &Item, marks: &Marks) {
+    use ::worker::MessageExt;
+    if marks.mark(&item.id, false)
+        && let Some(handle) = &item.handle
+    {
+        handle.ack();
+    }
+}
+
+fn retry(item: &Item, marks: &Marks) {
+    use ::worker::MessageExt;
+    if marks.mark(&item.id, true)
+        && let Some(handle) = &item.handle
+    {
+        handle.retry();
     }
 }
 
@@ -743,24 +857,20 @@ pub struct Message<'a, T> {
     /// The message.
     pub body: T,
     item: &'a Item,
+    marks: &'a Marks,
 }
 
 impl<T> Message<'_, T> {
     /// Acknowledge the message, so that it is not delivered again even if
-    /// the handler later fails.
+    /// the handler later fails. Ignored if the message was retried first.
     pub fn ack(&self) {
-        use ::worker::MessageExt;
-        if let Some(handle) = &self.item.handle {
-            handle.ack();
-        }
+        ack(self.item, self.marks);
     }
 
     /// Deliver the message again later, even if the handler succeeds.
+    /// Ignored if the message was acknowledged first.
     pub fn retry(&self) {
-        use ::worker::MessageExt;
-        if let Some(handle) = &self.item.handle {
-            handle.retry();
-        }
+        retry(self.item, self.marks);
     }
 }
 
@@ -779,6 +889,7 @@ where
                     given,
                     Batch {
                         delivered,
+                        marks: Marks::default(),
                         queue: PhantomData,
                     },
                 )
@@ -798,28 +909,17 @@ where
 
 fn responder<B, C>(respond: C) -> C
 where
-    C: for<'a> Fn(&'a B, Delivered) -> LocalBoxFuture<'a, worker::Result<()>>,
+    C: for<'a> Fn(&'a B, Delivered) -> LocalBoxFuture<'a, spelter::Result<()>>,
 {
     respond
 }
 
-impl<Q, T, Err> Answer<Batch<Q>> for std::result::Result<(), Err>
-where
-    Q: Declare<Resource = Queue<T>> + Default + 'static,
-    T: 'static,
-    Err: Into<Error>,
-{
-    fn answer(self) -> worker::Result<()> {
-        self.map_err(Into::into)
-    }
-}
-
-impl<Q, T> Answer<Batch<Q>> for ()
+impl<Q, T> Answer<Batch<Q>> for spelter::Result<()>
 where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
     T: 'static,
 {
-    fn answer(self) -> worker::Result<()> {
-        Ok(())
+    fn answer(self) -> spelter::Result<()> {
+        self
     }
 }

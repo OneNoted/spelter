@@ -39,19 +39,19 @@ type AddWorker = Arc<dyn Fn(&Scope) + Send + Sync>;
 ///
 /// ```no_run
 /// use spelter::prelude::*;
-/// use spelter_cloudflare::{Website, vars, worker::{self, Request, Response, Worker}};
+/// use spelter_cloudflare::{Website, worker::{Request, Response, Worker}};
 ///
 /// vars! {
 ///     pub ShowDates: bool = true;
 /// }
 ///
 /// #[derive(Bindings)]
-/// pub struct Blog {
-///     show_dates: vars::Var<ShowDates>,
+/// pub struct SiteDeps {
+///     show_dates: Var<ShowDates>,
 /// }
 ///
-/// async fn serve(blog: &Blog, _: Request) -> worker::Result<Response> {
-///     Ok(Response::ok(if *blog.show_dates { "dated" } else { "undated" }))
+/// async fn serve(deps: &SiteDeps, _: Request) -> Result<Response> {
+///     Ok(Response::ok(if *deps.show_dates { "dated" } else { "undated" }))
 /// }
 ///
 /// fn main() -> Website {
@@ -557,20 +557,22 @@ mod tests {
     use spelter::{Action, Artifact, MemoryState, Options};
     use std::fs;
 
-    crate::vars! {
+    spelter::vars! {
         pub Flag: bool = false;
     }
 
+    /// Named `App` as when the sites these tests stand for were deployed:
+    /// the name is in the contract their releases recorded.
     #[derive(spelter::Bindings)]
     struct App {
-        flag: crate::vars::Var<Flag>,
+        flag: spelter::Var<Flag>,
     }
 
     async fn serve(
-        app: &App,
+        deps: &App,
         _: crate::worker::Request,
-    ) -> crate::worker::Result<crate::worker::Response> {
-        Ok(crate::worker::Response::ok(app.flag.to_string()))
+    ) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(deps.flag.to_string()))
     }
 
     fn worker() -> crate::worker::Draft<App, crate::worker::slot::Taken> {

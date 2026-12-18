@@ -11,11 +11,11 @@ use super::simulator::{self, ACCOUNT};
 use crate::cron::Tick;
 use crate::worker::{self as worker, Request, Response, Worker};
 
-async fn tick(_: &(), _: Tick) -> worker::Result<()> {
+async fn tick(_: &(), _: Tick) -> spelter::Result<()> {
     Ok(())
 }
 
-async fn serve(_: &(), _: Request) -> worker::Result<Response> {
+async fn serve(_: &(), _: Request) -> spelter::Result<Response> {
     Ok(Response::ok("site"))
 }
 
@@ -119,10 +119,14 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
 
 mod every_binding {
     use super::*;
-    use crate::{ai, d1, kv, queues, r2, secrets, vars, vectorize};
+    use crate::{ai, d1, kv, queues, r2, secrets_store, vectorize};
 
-    crate::vars! {
+    spelter::vars! {
         pub Greeting: String = "hello";
+    }
+
+    spelter::secret! {
+        pub Token = "SPELTER_EVERY_BINDING_TOKEN";
     }
 
     spelter::declare! {
@@ -132,7 +136,7 @@ mod every_binding {
         pub Orders: d1::Database = d1::Database::new("Orders");
         pub Docs: vectorize::Index = vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine);
         pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
-        pub Key: secrets::Secret = secrets::Secret::new("Key", "b".repeat(32), "stripe-key");
+        pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", "b".repeat(32), "stripe-key");
         pub Backend: Worker<()> = Worker::new("Backend").handler(serve);
     }
 
@@ -145,14 +149,15 @@ mod every_binding {
         files: r2::Objects<Files>,
         orders: d1::Sql<Orders>,
         backend: worker::Service<Backend>,
-        greeting: vars::Var<Greeting>,
-        key: secrets::Value<Key>,
+        greeting: spelter::Var<Greeting>,
+        token: spelter::SecretValue<Token>,
+        key: secrets_store::Read<Key>,
         ai: ai::Run,
         help: ai::Search<Help>,
         docs: vectorize::Vectors<Docs>,
     }
 
-    async fn front(_: &Everything, _: Request) -> worker::Result<Response> {
+    async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
         Ok(Response::ok(""))
     }
 
@@ -291,11 +296,11 @@ mod consumers {
         pub Notes: kv::Namespace = kv::Namespace::new("Notes").title("hand-named-notes");
     }
 
-    async fn jobs(_: &(), _: queues::Batch<Jobs>) -> worker::Result<()> {
+    async fn jobs(_: &(), _: queues::Batch<Jobs>) -> spelter::Result<()> {
         Ok(())
     }
 
-    async fn mail(_: &(), _: queues::Batch<Mail>) -> worker::Result<()> {
+    async fn mail(_: &(), _: queues::Batch<Mail>) -> spelter::Result<()> {
         Ok(())
     }
 
@@ -668,7 +673,7 @@ mod consumers {
             #[allow(dead_code)]
             notes: kv::Store<Notes>,
         }
-        async fn read(_: &Reads, _: Request) -> worker::Result<Response> {
+        async fn read(_: &Reads, _: Request) -> spelter::Result<Response> {
             Ok(Response::ok(""))
         }
         let (server, account) = simulator::account().await;
@@ -731,7 +736,7 @@ mod consumers {
             #[allow(dead_code)]
             backend: worker::Service<Backend>,
         }
-        async fn call(_: &Calls, _: Request) -> worker::Result<Response> {
+        async fn call(_: &Calls, _: Request) -> spelter::Result<Response> {
             Ok(Response::ok(""))
         }
         let (server, _account) = simulator::account().await;

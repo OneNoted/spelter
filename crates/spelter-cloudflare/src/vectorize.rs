@@ -14,7 +14,7 @@
 //!     docs: vectorize::Vectors<Docs>,
 //! }
 //!
-//! async fn nearest(deps: &Deps, request: Request) -> worker::Result<Response> {
+//! async fn nearest(deps: &Deps, request: Request) -> spelter::Result<Response> {
 //!     let text = request.text().await?;
 //!     let vector = deps.ai.model("@cf/baai/bge-base-en-v1.5").embed(&text).await?;
 //!     let matches = deps.docs.query(&vector, 3).await?;
@@ -33,7 +33,7 @@ use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
 use crate::ai::encode;
 use crate::binding::{Allow, binding_name_of};
-use crate::worker::{self, Env, Worker};
+use crate::worker::{Env, Worker};
 
 /// How an index compares vectors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,25 +278,29 @@ enum Query<'a> {
     Id(&'a str),
 }
 
-fn validate(values: &[f32]) -> worker::Result<()> {
+fn validate(values: &[f32]) -> spelter::Result<()> {
     if !(1..=1536).contains(&values.len()) || values.iter().any(|v| !v.is_finite()) {
-        return Err("expected a vector with 1 to 1536 finite values".into());
+        return Err(spelter::Error::invalid(
+            "expected a vector with 1 to 1536 finite values",
+        ));
     }
     Ok(())
 }
 
-fn validate_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> worker::Result<()> {
+fn validate_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> spelter::Result<()> {
     let mut ids = ids.into_iter().peekable();
     if ids.peek().is_none() || ids.any(|id| id.is_empty() || id.len() > 64) {
-        return Err("expected at least one vector ID of 1 to 64 bytes".into());
+        return Err(spelter::Error::invalid(
+            "expected at least one vector ID of 1 to 64 bytes",
+        ));
     }
     Ok(())
 }
 
-fn check_batch(vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<()> {
+fn check_batch(vectors: &[Vector<'_, impl Serialize>]) -> spelter::Result<()> {
     validate_ids(vectors.iter().map(|v| v.id))?;
     if vectors.len() > 1000 {
-        return Err("send at most 1000 vectors at once".into());
+        return Err(spelter::Error::invalid("send at most 1000 vectors at once"));
     }
     for vector in vectors {
         validate(vector.values)?;
@@ -304,13 +308,13 @@ fn check_batch(vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<()> {
     Ok(())
 }
 
-async fn decode<T: DeserializeOwned>(promise: Promise) -> worker::Result<T> {
+async fn decode<T: DeserializeOwned>(promise: Promise) -> spelter::Result<T> {
     Ok(serde_wasm_bindgen::from_value(crate::js(
         JsFuture::from(promise).await,
     )?)?)
 }
 
-async fn mutation(promise: Promise) -> worker::Result<String> {
+async fn mutation(promise: Promise) -> spelter::Result<String> {
     #[derive(Deserialize)]
     struct Accepted {
         #[serde(rename = "mutationId")]
@@ -343,7 +347,7 @@ impl<I> Vectors<I> {
     }
 
     /// Read the dimensions and record count reported by the index.
-    pub async fn describe(&self) -> worker::Result<IndexInfo> {
+    pub async fn describe(&self) -> spelter::Result<IndexInfo> {
         match &self.backend {
             Backend::Live(index) => decode(crate::js(index.describe())?).await,
             #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -365,7 +369,7 @@ impl<I> Vectors<I> {
     pub async fn get<T: DeserializeOwned>(
         &self,
         ids: &[&str],
-    ) -> worker::Result<Vec<StoredVector<T>>> {
+    ) -> spelter::Result<Vec<StoredVector<T>>> {
         validate_ids(ids.iter().copied())?;
         match &self.backend {
             Backend::Live(index) => decode(crate::js(index.get(encode(ids)?))?).await,
@@ -388,12 +392,12 @@ impl<I> Vectors<I> {
     }
 
     /// Use the stored vector as the query without fetching its values.
-    pub async fn query_by_id(&self, id: &str, top_k: u32) -> worker::Result<Vec<VectorMatch>> {
+    pub async fn query_by_id(&self, id: &str, top_k: u32) -> spelter::Result<Vec<VectorMatch>> {
         self.nearest(Query::Id(id), top_k, false).await
     }
 
     /// Retrieve IDs and scores without requesting vector values or metadata.
-    pub async fn query(&self, values: &[f32], top_k: u32) -> worker::Result<Vec<VectorMatch>> {
+    pub async fn query(&self, values: &[f32], top_k: u32) -> spelter::Result<Vec<VectorMatch>> {
         self.nearest(Query::Values(values), top_k, false).await
     }
 
@@ -402,7 +406,7 @@ impl<I> Vectors<I> {
         &self,
         values: &[f32],
         top_k: u32,
-    ) -> worker::Result<Vec<VectorMatch<T>>> {
+    ) -> spelter::Result<Vec<VectorMatch<T>>> {
         self.nearest(Query::Values(values), top_k, true).await
     }
 
@@ -411,7 +415,7 @@ impl<I> Vectors<I> {
         needle: Query<'_>,
         top_k: u32,
         metadata: bool,
-    ) -> worker::Result<Vec<VectorMatch<T>>> {
+    ) -> spelter::Result<Vec<VectorMatch<T>>> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Options {
@@ -424,7 +428,9 @@ impl<I> Vectors<I> {
         }
         let maximum = if metadata { 50 } else { 100 };
         if !(1..=maximum).contains(&top_k) {
-            return Err(format!("expected top_k between 1 and {maximum}").into());
+            return Err(spelter::Error::invalid(format!(
+                "expected top_k between 1 and {maximum}"
+            )));
         }
         match needle {
             Query::Values(values) => validate(values)?,
@@ -452,7 +458,7 @@ impl<I> Vectors<I> {
         needle: Query<'_>,
         top_k: u32,
         metadata: bool,
-    ) -> worker::Result<Vec<VectorMatch<T>>> {
+    ) -> spelter::Result<Vec<VectorMatch<T>>> {
         let Backend::Memory(index) = &self.backend else {
             unreachable!("only an index in memory is searched here");
         };
@@ -487,12 +493,12 @@ impl<I> Vectors<I> {
     }
 
     #[cfg(not(all(feature = "testing", not(spelter_function))))]
-    fn nearest_in_memory<T>(&self, _: Query<'_>, _: u32, _: bool) -> worker::Result<Vec<T>> {
+    fn nearest_in_memory<T>(&self, _: Query<'_>, _: u32, _: bool) -> spelter::Result<Vec<T>> {
         unreachable!("an index is in memory only in a test")
     }
 
     /// Insert new records without replacing existing IDs.
-    pub async fn insert(&self, vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<String> {
+    pub async fn insert(&self, vectors: &[Vector<'_, impl Serialize>]) -> spelter::Result<String> {
         check_batch(vectors)?;
         match &self.backend {
             Backend::Live(index) => mutation(crate::js(index.insert(encode(vectors)?))?).await,
@@ -518,7 +524,7 @@ impl<I> Vectors<I> {
 
     /// Replace entire vectors, including their metadata. Returns the accepted
     /// mutation ID. Remote indexing finishes asynchronously.
-    pub async fn upsert(&self, vectors: &[Vector<'_, impl Serialize>]) -> worker::Result<String> {
+    pub async fn upsert(&self, vectors: &[Vector<'_, impl Serialize>]) -> spelter::Result<String> {
         check_batch(vectors)?;
         match &self.backend {
             Backend::Live(index) => mutation(crate::js(index.upsert(encode(vectors)?))?).await,
@@ -541,7 +547,7 @@ impl<I> Vectors<I> {
     }
 
     /// Queue deletion by vector ID. Returns the accepted mutation ID.
-    pub async fn delete(&self, ids: &[&str]) -> worker::Result<String> {
+    pub async fn delete(&self, ids: &[&str]) -> spelter::Result<String> {
         validate_ids(ids.iter().copied())?;
         match &self.backend {
             Backend::Live(index) => mutation(crate::js(index.delete(encode(ids)?))?).await,

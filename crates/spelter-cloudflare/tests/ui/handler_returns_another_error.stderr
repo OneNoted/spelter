@@ -1,0 +1,21 @@
+error[E0277]: a handler of `spelter_cloudflare::worker::Request` cannot return `Result<Response, std::io::Error>`
+ --> tests/ui/handler_returns_another_error.rs:4:46
+  |
+4 |     pub Api: Worker<()> = Worker::new("Api").handler(fetch);
+  |                                              ^^^^^^^ not an answer to this event
+  |
+  = help: the trait `Answer<spelter_cloudflare::worker::Request>` is not implemented for `Result<Response, std::io::Error>`
+  = note: a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<Response>`, and a queue or scheduled handler `spelter::Result<()>`
+help: the trait `Answer<spelter_cloudflare::worker::Request>` is implemented for `Result<T, spelter::Error>`
+ --> src/worker.rs
+  |
+  | impl<T: Into<Response>> Answer<Request> for spelter::Result<T> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Draft::<B, F, Q, S>::handler`
+ --> src/worker.rs
+  |
+  |     pub fn handler<E, H, O>(self, handler: H) -> <Self as Fill<E::Slot>>::Then
+  |            ------- required by a bound in this associated function
+...
+  |         O: Answer<E> + 'static,
+  |            ^^^^^^^^^ required by this bound in `Draft::<B, F, Q, S>::handler`

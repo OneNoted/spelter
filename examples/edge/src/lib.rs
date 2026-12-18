@@ -2,21 +2,33 @@
 //! API, which keeps notes in KV and announces each change on a queue. The
 //! API also consumes that queue: for every change it writes a receipt,
 //! keeps a copy of the note in R2 and records the change in D1. Every
-//! night it counts what changed.
+//! night it counts what changed. Writing a note needs the write token, and
+//! a note may be at most [`MaxNoteBytes`] long.
 //!
-//! Nothing here names a namespace ID, a queue name or a binding: each
-//! field of a struct of capabilities is the binding and the client. The
-//! stack adds only the gateway; the API comes with it, because the gateway
-//! names it, and the stores come with the API.
+//! Nothing here names a namespace ID, a queue name, a binding or an
+//! environment variable: each field of a struct of capabilities is the
+//! binding and the client. The stack adds only the gateway; the API comes
+//! with it, because the gateway names it, and the stores come with the API.
 
 use spelter::prelude::*;
-use spelter_cloudflare::worker::{self, Method, Request, Response, Service, Worker};
+use spelter_cloudflare::worker::{Method, Request, Response, Service, Worker};
 use spelter_cloudflare::{cron, d1, kv, log, queues, r2};
 
 /// What the API announces when a note changes.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     key: String,
+}
+
+spelter::secret! {
+    /// Whoever sends this token may write notes. Read from the deployer's
+    /// environment or `.env`, and given to the API as a Worker secret.
+    pub WriteToken = "EDGE_WRITE_TOKEN";
+}
+
+vars! {
+    /// The longest note the API keeps, in bytes.
+    pub MaxNoteBytes: usize = 4096;
 }
 
 spelter::declare! {
@@ -47,6 +59,8 @@ pub struct ApiDeps {
     changes: queues::Send<Changes>,
     archive: r2::Objects<Archive>,
     history: d1::Sql<History>,
+    max_note_bytes: Var<MaxNoteBytes>,
+    token: SecretValue<WriteToken>,
 }
 
 /// What the gateway is given: the API, and nothing else.
@@ -55,11 +69,16 @@ pub struct GatewayDeps {
     api: Service<Api>,
 }
 
+spelter::declare! {
+    /// The public entry point.
+    pub Gateway: Worker<GatewayDeps> = Worker::new("Gateway").handler(gateway).public();
+}
+
 /// The rows the API's history keeps.
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (kind TEXT NOT NULL, key TEXT NOT NULL)";
 
 /// How many rows of the history are of this kind.
-async fn count(history: &d1::Sql<History>, kind: &str) -> worker::Result<u64> {
+async fn count(history: &d1::Sql<History>, kind: &str) -> Result<u64> {
     #[derive(serde::Deserialize)]
     struct Count {
         n: u64,
@@ -74,11 +93,27 @@ async fn count(history: &d1::Sql<History>, kind: &str) -> worker::Result<u64> {
     Ok(row.map_or(0, |row| row.n))
 }
 
-/// `PUT /name` saves a note and `GET /name` reads it. `GET /processed/name`
-/// says whether the consumer has seen its change, `GET /archive/name`
-/// reads its archived copy, and `GET /history` counts the changes and the
-/// nightly runs.
-async fn fetch(deps: &ApiDeps, request: Request) -> worker::Result<Response> {
+/// Compare without stopping at the first difference, so the time taken
+/// does not reveal how much of a guess was right.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+fn may_write(deps: &ApiDeps, request: &Request) -> bool {
+    let sent = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    same(sent.as_bytes(), deps.token.expose().as_bytes())
+}
+
+/// `PUT /name` saves a note, with the write token, and `GET /name` reads
+/// it. `GET /processed/name` says whether the consumer has seen its
+/// change, `GET /archive/name` reads its archived copy, and `GET /history`
+/// counts the changes and the nightly runs.
+async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
     let key = request.path().trim_start_matches('/').to_owned();
     if request.method() != Method::GET && request.method() != Method::PUT {
         return Ok(Response::error("use GET or PUT", 405));
@@ -112,7 +147,16 @@ async fn fetch(deps: &ApiDeps, request: Request) -> worker::Result<Response> {
             None => Response::error("missing", 404),
         });
     }
+    if !may_write(deps, &request) {
+        return Ok(Response::error("writing needs the write token", 401));
+    }
     let text = request.text().await?;
+    if text.len() > *deps.max_note_bytes {
+        return Ok(Response::error(
+            format!("a note is at most {} bytes", *deps.max_note_bytes),
+            413,
+        ));
+    }
     deps.notes.put(&key, text).await?;
     deps.changes.send(&Change { key }).await?;
     Ok(Response::ok("saved"))
@@ -120,29 +164,28 @@ async fn fetch(deps: &ApiDeps, request: Request) -> worker::Result<Response> {
 
 /// For every change: archive the note, record the change, and write a
 /// receipt.
-async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> worker::Result<()> {
+async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> {
     deps.history.execute(SCHEMA, &[]).await?;
-    for message in batch.messages() {
-        let message = message?;
-        let key = &message.body.key;
-        log!("{key} changed");
-        if let Some(note) = deps.notes.get(key).await? {
-            deps.archive.put(key, note).await?;
-        }
-        deps.history
-            .execute(
-                "INSERT INTO history (kind, key) VALUES ('change', ?1)",
-                &[key.into()],
-            )
-            .await?;
-        deps.receipts.put(key, "yes").await?;
-        message.ack();
-    }
-    Ok(())
+    batch
+        .process(|message| async move {
+            let key = &message.body.key;
+            log!("{key} changed");
+            if let Some(note) = deps.notes.get(key).await? {
+                deps.archive.put(key, note).await?;
+            }
+            deps.history
+                .execute(
+                    "INSERT INTO history (kind, key) VALUES ('change', ?1)",
+                    &[key.into()],
+                )
+                .await?;
+            deps.receipts.put(key, "yes").await
+        })
+        .await
 }
 
 /// Every night: count the notes.
-async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> worker::Result<()> {
+async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> Result<()> {
     let notes = deps.notes.list("").await?.len();
     log!("{notes} notes at {}", tick.cron);
     deps.history.execute(SCHEMA, &[]).await?;
@@ -157,7 +200,7 @@ async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> worker::Result<()> {
 
 /// The public entry point. Its home page is the API's history, asked for
 /// by path alone: a service binding needs no host.
-async fn gateway(deps: &GatewayDeps, request: Request) -> worker::Result<Response> {
+async fn gateway(deps: &GatewayDeps, request: Request) -> Result<Response> {
     if request.path() == "/" && request.method() == Method::GET {
         return deps.api.fetch(Request::get("/history")).await;
     }
@@ -165,7 +208,7 @@ async fn gateway(deps: &GatewayDeps, request: Request) -> worker::Result<Respons
 }
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
-    let gateway = cx.add(Worker::new("Gateway").handler(gateway).public());
+    let gateway = cx.add(Gateway);
     Ok(outputs! { url: gateway.url })
 }
 
@@ -181,17 +224,41 @@ mod tests {
             changes: queues::Send::memory(),
             archive: r2::Objects::memory(),
             history: d1::Sql::memory(),
+            max_note_bytes: Var::new(8),
+            token: SecretValue::new("test-token"),
         }
     }
 
-    async fn text(response: worker::Result<Response>) -> String {
+    async fn text(response: Result<Response>) -> String {
         response.unwrap().text_body().await.unwrap()
+    }
+
+    fn put(path: &str, note: &'static str, token: &str) -> Request {
+        let mut request = Request::put(path, note);
+        let header = format!("Bearer {token}").parse().unwrap();
+        request.headers_mut().insert("authorization", header);
+        request
+    }
+
+    #[tokio::test]
+    async fn writing_needs_the_token_and_a_short_enough_note() {
+        let deps = api();
+        let guessed = fetch(&deps, put("/shopping", "milk", "guess")).await;
+        assert_eq!(guessed.unwrap().status(), 401);
+        let unsigned = fetch(&deps, Request::put("/shopping", "milk")).await;
+        assert_eq!(unsigned.unwrap().status(), 401);
+        let long = fetch(&deps, put("/shopping", "milk and eggs", "test-token")).await;
+        assert_eq!(long.unwrap().status(), 413);
+        assert!(
+            deps.changes.sent().is_empty(),
+            "a refused note was announced"
+        );
     }
 
     #[tokio::test]
     async fn a_saved_note_is_announced_and_its_change_processed() {
         let deps = api();
-        let saved = fetch(&deps, Request::put("/shopping", "milk")).await;
+        let saved = fetch(&deps, put("/shopping", "milk", "test-token")).await;
         assert_eq!(text(saved).await, "saved");
         assert_eq!(
             text(fetch(&deps, Request::get("/shopping")).await).await,

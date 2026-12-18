@@ -12,8 +12,6 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::Error;
-
 /// A request or response body: bytes held in memory, or the stream
 /// Cloudflare delivered. Read it with [`Body::bytes`] or [`Body::text`].
 #[derive(Default)]
@@ -39,7 +37,7 @@ impl Body {
     }
 
     /// The whole body. A streamed body is read to its end.
-    pub async fn bytes(self) -> Result<Bytes, Error> {
+    pub async fn bytes(self) -> spelter::Result<Bytes> {
         match self.0 {
             Inner::Empty => Ok(Bytes::new()),
             Inner::Bytes(bytes) => Ok(bytes),
@@ -58,12 +56,12 @@ impl Body {
     }
 
     /// The whole body as UTF-8 text.
-    pub async fn text(self) -> Result<String, Error> {
+    pub async fn text(self) -> spelter::Result<String> {
         Ok(String::from_utf8(self.bytes().await?.to_vec())?)
     }
 
     /// The whole body as JSON of the type `T`.
-    pub async fn json<T: DeserializeOwned>(self) -> Result<T, Error> {
+    pub async fn json<T: DeserializeOwned>(self) -> spelter::Result<T> {
         Ok(serde_json::from_slice(&self.bytes().await?)?)
     }
 }
@@ -194,17 +192,17 @@ impl Request {
     }
 
     /// The body as text, read to its end.
-    pub async fn text(self) -> Result<String, Error> {
+    pub async fn text(self) -> spelter::Result<String> {
         self.0.into_body().text().await
     }
 
     /// The body as bytes, read to its end.
-    pub async fn bytes(self) -> Result<Bytes, Error> {
+    pub async fn bytes(self) -> spelter::Result<Bytes> {
         self.0.into_body().bytes().await
     }
 
     /// The body as JSON of the type `T`.
-    pub async fn json<T: DeserializeOwned>(self) -> Result<T, Error> {
+    pub async fn json<T: DeserializeOwned>(self) -> spelter::Result<T> {
         self.0.into_body().json().await
     }
 
@@ -277,7 +275,7 @@ impl Response {
     }
 
     /// JSON with status 200, as `application/json`.
-    pub fn json(value: &impl Serialize) -> Result<Self, Error> {
+    pub fn json(value: &impl Serialize) -> spelter::Result<Self> {
         let mut response = Self::new(StatusCode::OK, serde_json::to_vec(value)?);
         response.0.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -288,7 +286,7 @@ impl Response {
 
     /// The body as text, read to its end. For tests and for a response
     /// from another Worker.
-    pub async fn text_body(self) -> Result<String, Error> {
+    pub async fn text_body(self) -> spelter::Result<String> {
         self.0.into_body().text().await
     }
 

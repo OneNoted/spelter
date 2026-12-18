@@ -3,16 +3,16 @@
 
 use spelter_cloudflare::ai;
 use spelter_cloudflare::worker::{Request, StatusCode};
-use triage::{Inbox, route};
+use triage::{InboxDeps, route};
 
-fn inbox() -> Inbox {
-    Inbox {
+fn deps() -> InboxDeps {
+    InboxDeps {
         ai: ai::Run::fixtures(include_str!("../ai.fixtures.json")).unwrap(),
     }
 }
 
 async fn routed(message: &'static str) -> String {
-    let response = route(&inbox(), Request::post("/", message)).await.unwrap();
+    let response = route(&deps(), Request::post("/", message)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     response.text_body().await.unwrap()
 }
@@ -26,14 +26,14 @@ async fn messages_go_where_the_model_says() {
 
 #[tokio::test]
 async fn an_empty_message_is_refused_before_any_model_call() {
-    let response = route(&inbox(), Request::post("/", "")).await.unwrap();
+    let response = route(&deps(), Request::post("/", "")).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
 async fn a_message_nobody_recorded_is_an_error_not_a_guess() {
     assert!(
-        route(&inbox(), Request::post("/", "unknown input"))
+        route(&deps(), Request::post("/", "unknown input"))
             .await
             .is_err()
     );
@@ -41,7 +41,7 @@ async fn a_message_nobody_recorded_is_an_error_not_a_guess() {
 
 #[tokio::test]
 async fn a_get_explains_the_api() {
-    let response = route(&inbox(), Request::get("/")).await.unwrap();
+    let response = route(&deps(), Request::get("/")).await.unwrap();
     assert!(
         response
             .text_body()

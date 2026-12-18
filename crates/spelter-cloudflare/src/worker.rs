@@ -27,7 +27,7 @@
 //!     notes: kv::Store<Notes>,
 //! }
 //!
-//! async fn fetch(deps: &Deps, request: Request) -> worker::Result<Response> {
+//! async fn fetch(deps: &Deps, request: Request) -> spelter::Result<Response> {
 //!     let note = deps.notes.get(request.path()).await?;
 //!     Ok(Response::ok(note.unwrap_or_default()))
 //! }
@@ -63,13 +63,6 @@ use crate::binding::Allow;
 use crate::cron::Tick;
 use crate::queues::{Consumption, Delivered};
 
-/// What a handler fails with. Anything that is a [`std::error::Error`],
-/// and text, converts into it with `?`.
-pub type Error = Box<dyn std::error::Error>;
-
-/// What a handler returns.
-pub type Result<T, E = Error> = std::result::Result<T, E>;
-
 /// A capability asks a Worker to be given a binding: what Cloudflare puts
 /// in the Worker's environment under a name, and the code reads from
 /// [`Env`].
@@ -86,7 +79,7 @@ pub struct NoHandler(());
 /// hand it one event, and get back what Cloudflare receives.
 #[doc(hidden)]
 pub type Respond<B, E, O> =
-    Arc<dyn for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, Result<O>> + Send + Sync>;
+    Arc<dyn for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, spelter::Result<O>> + Send + Sync>;
 
 /// What a Worker's handlers are, by type of event.
 #[doc(hidden)]
@@ -248,20 +241,22 @@ pub trait Trigger: Sized + 'static {
     fn attach<B: 'static>(worker: &mut Worker<B>, respond: Respond<B, Self, Self::Out>);
 }
 
-/// What a handler of the event `E` may return.
+/// What a handler of the event `E` returns: [`spelter::Result`], as on
+/// every host.
 ///
-/// - HTTP: `Result<T, E>`, where `T` is a [`Response`] or text and `E`
-///   converts into [`Error`]. An error answers 500 and is logged.
-/// - A batch or a tick: `Result<(), E>`, or `()`. An error retries the
-///   whole batch.
+/// - HTTP: `spelter::Result<T>`, where `T` is a [`Response`] or text. An
+///   error answers 500 and is logged.
+/// - A batch or a tick: `spelter::Result<()>`. An error fails the run; for
+///   a batch, every message the handler did not acknowledge is delivered
+///   again.
 #[diagnostic::on_unimplemented(
     message = "a handler of `{E}` cannot return `{Self}`",
     label = "not an answer to this event",
-    note = "an HTTP handler returns `worker::Result<Response>`, and a queue or scheduled handler returns `worker::Result<()>`"
+    note = "a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<Response>`, and a queue or scheduled handler `spelter::Result<()>`"
 )]
 pub trait Answer<E: Trigger>: Sized {
     #[doc(hidden)]
-    fn answer(self) -> Result<E::Out>;
+    fn answer(self) -> spelter::Result<E::Out>;
 }
 
 impl Trigger for Request {
@@ -273,15 +268,9 @@ impl Trigger for Request {
     }
 }
 
-impl<T: Into<Response>, Err: Into<Error>> Answer<Request> for std::result::Result<T, Err> {
-    fn answer(self) -> Result<Response> {
-        self.map(Into::into).map_err(Into::into)
-    }
-}
-
-impl Answer<Request> for Response {
-    fn answer(self) -> Result<Response> {
-        Ok(self)
+impl<T: Into<Response>> Answer<Request> for spelter::Result<T> {
+    fn answer(self) -> spelter::Result<Response> {
+        self.map(Into::into)
     }
 }
 
@@ -353,7 +342,7 @@ impl<Queue> NewQueue<Queue> for False {}
 #[diagnostic::on_unimplemented(
     message = "a Worker needs a handler",
     label = "this Worker has no handler",
-    note = "attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request)` or another event"
+    note = "attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request) -> spelter::Result<Response>` or another event"
 )]
 pub trait Handled {}
 
@@ -563,7 +552,7 @@ impl<B> Worker<B> {
 /// Settle a closure's signature as one that works for every borrow.
 fn responder<B, E, O, C>(respond: C) -> C
 where
-    C: for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, Result<O>>,
+    C: for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, spelter::Result<O>>,
 {
     respond
 }

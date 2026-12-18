@@ -35,6 +35,9 @@
 //! - Use [`secret!`] to name a credential and [`Secret`] to mark its value.
 //!   The engine fingerprints supplied inputs and encrypts generated private
 //!   attributes with the configured [state key](Stack::state_key).
+//! - Declare plain settings with [`vars!`] and read them through [`Var`];
+//!   read a declared secret through [`SecretValue`]. Every host delivers
+//!   both to the struct a handler is given.
 //!
 //! ## Authorizing a deployment
 //!
@@ -86,6 +89,7 @@ mod stack;
 #[cfg(not(spelter_function))]
 pub mod testing;
 mod value;
+mod values;
 
 #[doc(hidden)]
 pub use binding::__contract_bytes;
@@ -108,6 +112,9 @@ pub use secret::{SecretSource, lookup as lookup_secret};
 pub use spelter_core::{cargo_environment, cargo_output_directory, tool_environment};
 pub use stack::{App, FUNCTION_ENV, Options, STAGE_ENV, Stack};
 pub use value::{__Interpolate, Computation, Input, Output, Outputs, Secret, Value};
+#[doc(hidden)]
+pub use values::__VarValue;
+pub use values::{SecretValue, Var, Variable, host_name};
 
 pub use spelter_core::{
     Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden, Holder,
@@ -174,7 +181,7 @@ pub use serde_json;
 pub mod prelude {
     pub use crate::{
         App, Bindings, Connected, Connector, Declare, Handle, Input, Output, Outputs,
-        RemovalPolicy, Resource, ResourceExt, Result, ResultExt, Scope, Secret, Stack, StackInfo,
-        StackRef, bail, declare, interpolate, outputs, secret,
+        RemovalPolicy, Resource, ResourceExt, Result, ResultExt, Scope, Secret, SecretValue, Stack,
+        StackInfo, StackRef, Var, bail, declare, interpolate, outputs, secret, vars,
     };
 }

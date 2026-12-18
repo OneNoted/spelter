@@ -27,10 +27,10 @@ const FUNCTION: &str = "SPELTER_FUNCTION";
 const STAGE: &str = "SPELTER_STAGE";
 
 trait Dispatch {
-    fn fetch(&self, request: Request) -> LocalBoxFuture<'static, super::Result<Response>>;
+    fn fetch(&self, request: Request) -> LocalBoxFuture<'static, spelter::Result<Response>>;
     /// A batch for the handler whose key is `key`.
-    fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, super::Result<()>>;
-    fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, super::Result<()>>;
+    fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, spelter::Result<()>>;
+    fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, spelter::Result<()>>;
 }
 
 struct Ready<B> {
@@ -38,13 +38,13 @@ struct Ready<B> {
     handlers: Handlers<B>,
 }
 
-fn missing<T>(kind: &str) -> LocalBoxFuture<'static, super::Result<T>> {
+fn missing<T>(kind: &str) -> LocalBoxFuture<'static, spelter::Result<T>> {
     let message = format!("this Worker has no {kind} handler");
-    Box::pin(async move { Err(message.into()) })
+    Box::pin(async move { Err(Error::msg(message)) })
 }
 
 impl<B: 'static> Dispatch for Ready<B> {
-    fn fetch(&self, request: Request) -> LocalBoxFuture<'static, super::Result<Response>> {
+    fn fetch(&self, request: Request) -> LocalBoxFuture<'static, spelter::Result<Response>> {
         let Some(respond) = self.handlers.fetch.clone() else {
             return missing("HTTP");
         };
@@ -52,7 +52,7 @@ impl<B: 'static> Dispatch for Ready<B> {
         Box::pin(async move { respond(&given, request).await })
     }
 
-    fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, super::Result<()>> {
+    fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, spelter::Result<()>> {
         let Some((_, respond)) = self.handlers.queues.iter().find(|(k, _)| k == key).cloned()
         else {
             return missing(&format!("{key} queue"));
@@ -61,7 +61,7 @@ impl<B: 'static> Dispatch for Ready<B> {
         Box::pin(async move { respond(&given, batch).await })
     }
 
-    fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, super::Result<()>> {
+    fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, spelter::Result<()>> {
         let Some(respond) = self.handlers.scheduled.clone() else {
             return missing("scheduled");
         };
@@ -105,14 +105,14 @@ fn text(env: &Env, name: &str) -> Option<String> {
 
 /// The key of the handler for batches from the queue `queue`, as the
 /// provider recorded it in the Worker's variables.
-fn queue_key(env: &Env, queue: &str) -> super::Result<String> {
+fn queue_key(env: &Env, queue: &str) -> spelter::Result<String> {
     let handlers: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&text(env, crate::binding::QUEUES_VAR).unwrap_or_default())
-            .map_err(|_| "this Worker was not deployed as the consumer of any queue")?;
+            .map_err(|_| Error::msg("this Worker was not deployed as the consumer of any queue"))?;
     handlers
         .get(queue)
         .cloned()
-        .ok_or_else(|| format!("this Worker has no handler for the queue {queue}").into())
+        .ok_or_else(|| Error::msg(format!("this Worker has no handler for the queue {queue}")))
 }
 
 unsafe extern "C" {
@@ -130,23 +130,23 @@ fn program() -> Option<&'static App> {
     App::installed()
 }
 
-async fn ready(env: &Env) -> super::Result<Rc<dyn Dispatch>> {
+async fn ready(env: &Env) -> spelter::Result<Rc<dyn Dispatch>> {
     if let Some(ready) = READY.with(|slot| slot.borrow().clone()) {
         return Ok(ready);
     }
-    let app = program().ok_or("the program's main did not return an App")?;
+    let app = program().ok_or_else(|| Error::msg("the program's main did not return an App"))?;
     let function = text(env, FUNCTION).unwrap_or_else(|| "Site".to_owned());
     let stage = text(env, STAGE).unwrap_or_else(|| "prod".to_owned());
     STARTING.with(|starting| *starting.borrow_mut() = Some(env.clone()));
     let started = app.serve_stage(&stage, &function).await;
     STARTING.with(|starting| *starting.borrow_mut() = None);
-    started.map_err(|error| error.to_string())?;
+    started?;
     READY
         .with(|slot| slot.borrow().clone())
-        .ok_or_else(|| format!("the program declares no Worker named {function:?}").into())
+        .ok_or_else(|| Error::msg(format!("the program declares no Worker named {function:?}")))
 }
 
-fn failed(error: super::Error) -> ::worker::Error {
+fn failed(error: Error) -> ::worker::Error {
     ::worker::Error::RustError(error.to_string())
 }
 

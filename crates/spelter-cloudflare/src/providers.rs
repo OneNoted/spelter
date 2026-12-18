@@ -4,7 +4,7 @@
 
 use spelter::{
     Apply, Bindings, Delete, Error, Forecast, Found, Observe, Planning, Provider, PublicAttrs,
-    Result, allowed,
+    Result,
 };
 
 use crate::Cloudflare;
@@ -14,7 +14,7 @@ use crate::kv::{Namespace, NamespaceAttrs};
 use crate::local::{self, LocalWorker};
 use crate::queues::{Consumer, ConsumerAttrs, Queue, QueueAttrs};
 use crate::r2::{Bucket, BucketAttrs};
-use crate::secrets::{Secret, SecretAttrs};
+use crate::secrets_store::{Secret, SecretAttrs};
 use crate::vectorize::{Index, IndexAttrs};
 use crate::worker::{Worker, WorkerAttrs};
 
@@ -463,13 +463,19 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     }
 
     async fn apply(&self, request: Apply<'_, Worker<B>>) -> Result<WorkerAttrs> {
-        let (allow, _) = allowed::<Worker>(request.given)?;
+        let (allow, secrets) = crate::binding::split(request.given)?;
         if !self.is_local() {
             return self
-                .worker_apply(request.identity, request.props, allow)
+                .worker_apply(
+                    request.identity,
+                    request.props,
+                    allow,
+                    &secrets,
+                    request.changes.given(),
+                )
                 .await;
         }
-        let worker = LocalWorker::new(request.identity, request.props, allow)?;
+        let worker = LocalWorker::new(request.identity, request.props, allow, &secrets)?;
         worker.write()?;
         Ok(WorkerAttrs {
             fixtures: worker.fixtures()?,

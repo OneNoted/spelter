@@ -361,6 +361,16 @@ impl Kept {
 }
 
 impl Declared {
+    /// The prop `name` of the resource `id` as the program declared it,
+    /// when it is plain data.
+    pub(crate) fn prop(&self, id: &str, name: &str) -> Option<serde_json::Value> {
+        let resource = &self.resources[*self.index.get(id)?];
+        match &resource.inputs.props {
+            Tree::Map(props) => props.get(name)?.as_plain(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn provide_secret<S: crate::SecretSource>(&mut self) {
         self.kept
             .register(SecretReader::of::<S>(), &mut self.errors);

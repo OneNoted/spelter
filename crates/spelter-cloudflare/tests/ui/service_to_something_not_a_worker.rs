@@ -11,7 +11,7 @@ pub struct Deps {
     notes: worker::Service<Notes>,
 }
 
-async fn fetch(_: &Deps, _: Request) -> worker::Result<Response> {
+async fn fetch(_: &Deps, _: Request) -> spelter::Result<Response> {
     Ok(Response::ok(""))
 }
 

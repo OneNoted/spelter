@@ -19,7 +19,7 @@
 //!     n: u64,
 //! }
 //!
-//! async fn count(deps: &Deps, _: Request) -> worker::Result<Response> {
+//! async fn count(deps: &Deps, _: Request) -> spelter::Result<Response> {
 //!     let count: Option<Count> = deps.orders.first("SELECT count(*) AS n FROM orders", &[]).await?;
 //!     Ok(Response::ok(format!("{} orders", count.map_or(0, |c| c.n))))
 //! }
@@ -31,7 +31,7 @@ use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
 use crate::binding::{Allow, binding_name_of};
-use crate::worker::{self, Env, Worker};
+use crate::worker::{Env, Worker};
 use serde::de::DeserializeOwned;
 
 /// What a deployed database reports.
@@ -155,7 +155,7 @@ fn statement(
     database: &::worker::D1Database,
     sql: &str,
     params: &[Value],
-) -> worker::Result<::worker::D1PreparedStatement> {
+) -> spelter::Result<::worker::D1PreparedStatement> {
     use ::worker::wasm_bindgen::JsValue;
     let values: Vec<JsValue> = params
         .iter()
@@ -192,7 +192,7 @@ fn sqlite_rows(
     connection: &rusqlite::Connection,
     sql: &str,
     params: &[Value],
-) -> worker::Result<Vec<serde_json::Value>> {
+) -> spelter::Result<Vec<serde_json::Value>> {
     use rusqlite::types::ValueRef;
     let mut statement = connection.prepare(sql)?;
     let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
@@ -227,7 +227,7 @@ impl<D> Sql<D> {
 
     /// Run a statement that returns no rows, such as an `INSERT` or a
     /// `CREATE TABLE`, and return how many rows it changed.
-    pub async fn execute(&self, sql: &str, params: &[Value]) -> worker::Result<u64> {
+    pub async fn execute(&self, sql: &str, params: &[Value]) -> spelter::Result<u64> {
         match &self.backend {
             Backend::Live(database) => {
                 let result = statement(database, sql, params)?.run().await?;
@@ -250,7 +250,7 @@ impl<D> Sql<D> {
         &self,
         sql: &str,
         params: &[Value],
-    ) -> worker::Result<Vec<T>> {
+    ) -> spelter::Result<Vec<T>> {
         match &self.backend {
             Backend::Live(database) => Ok(statement(database, sql, params)?
                 .all()
@@ -272,7 +272,7 @@ impl<D> Sql<D> {
         &self,
         sql: &str,
         params: &[Value],
-    ) -> worker::Result<Option<T>> {
+    ) -> spelter::Result<Option<T>> {
         Ok(self.query(sql, params).await?.into_iter().next())
     }
 

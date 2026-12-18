@@ -34,7 +34,7 @@ use crate::d1::{Database, DatabaseAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
 use crate::queues::{Queue, QueueAttrs};
 use crate::r2::{Bucket, BucketAttrs, StorageClass};
-use crate::secrets::{Secret, SecretAttrs};
+use crate::secrets_store::{Secret, SecretAttrs};
 use crate::vectorize::{Index, IndexAttrs, MetadataType};
 use crate::worker::{Domain, DomainAttrs};
 

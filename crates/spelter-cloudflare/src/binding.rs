@@ -114,34 +114,100 @@ impl Allow {
     }
 }
 
-/// The binding name for a declaration called `name`: `ReceiptsArchive`
-/// becomes `RECEIPTS_ARCHIVE`.
-pub(crate) fn binding_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 4);
-    let mut previous: Option<char> = None;
-    let chars: Vec<char> = name.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if !c.is_ascii_alphanumeric() {
-            if !out.ends_with('_') && !out.is_empty() {
-                out.push('_');
-            }
-            previous = Some(c);
+/// The secrets a Worker is given, by binding name. Each is uploaded with
+/// the Worker as a `secret_text` binding and kept nowhere else.
+#[cfg(not(spelter_function))]
+pub(crate) type Secrets = std::collections::BTreeMap<String, spelter::Secret<String>>;
+
+/// What a Worker's provider was handed, split: the bindings and triggers
+/// to allow, and the secrets to upload with it. A secret binding is taken
+/// out before the rest is read, because its text is a secret and nothing
+/// else may hold one.
+#[cfg(not(spelter_function))]
+pub(crate) fn split(
+    given: &std::collections::BTreeMap<String, spelter_core::Given<spelter::Hidden>>,
+) -> spelter::Result<(Vec<Allow>, Secrets)> {
+    use spelter_core::Tree;
+    let mut public = given.clone();
+    let mut secrets = Secrets::new();
+    for (field, entry) in &mut public {
+        let Tree::List(items) = &mut entry.allow else {
             continue;
+        };
+        let mut kept = Vec::new();
+        for item in std::mem::take(items) {
+            let secret = match &item {
+                Tree::Map(binding) => {
+                    binding.get("type") == Some(&Tree::String(crate::values::SECRET_TEXT.into()))
+                }
+                _ => false,
+            };
+            if !secret {
+                kept.push(item);
+                continue;
+            }
+            let Tree::Map(mut binding) = item else {
+                unreachable!("checked above")
+            };
+            let name = match binding.remove("name") {
+                Some(Tree::String(name)) => name,
+                _ => {
+                    return Err(spelter::Error::invalid(format!(
+                        "the secret binding of `{field}` has no name"
+                    )));
+                }
+            };
+            let text = match binding.remove("text") {
+                Some(Tree::Leaf(hidden)) => match hidden.into_exposed() {
+                    serde_json::Value::String(text) => spelter::Secret::new(text),
+                    _ => {
+                        return Err(spelter::Error::invalid(format!(
+                            "the secret {name} is not text"
+                        )));
+                    }
+                },
+                _ => {
+                    // Its text must reach the provider as a secret, so that
+                    // nothing on the way could have printed or stored it.
+                    return Err(spelter::Error::invalid(format!(
+                        "the secret binding {name} was handed a value that is not a secret"
+                    )));
+                }
+            };
+            binding.remove("type");
+            if let Some(extra) = binding.keys().next() {
+                return Err(spelter::Error::invalid(format!(
+                    "the secret binding {name} has an unexpected field {extra:?}"
+                )));
+            }
+            if let Some(previous) = secrets.insert(name.clone(), text.clone())
+                && previous.expose() != text.expose()
+            {
+                return Err(spelter::Error::invalid(format!(
+                    "two capabilities need the binding {name} for different secrets; rename one of the declarations"
+                )));
+            }
         }
-        let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
-        let boundary = c.is_ascii_uppercase()
-            && previous.is_some_and(|p| {
-                p.is_ascii_lowercase()
-                    || p.is_ascii_digit()
-                    || (p.is_ascii_uppercase() && next_lower)
-            });
-        if boundary && !out.ends_with('_') {
-            out.push('_');
-        }
-        out.push(c.to_ascii_uppercase());
-        previous = Some(c);
+        *items = kept;
     }
-    out.trim_matches('_').to_owned()
+    let (allow, _) = spelter::allowed::<crate::worker::Worker>(&public)?;
+    for entry in &allow {
+        if let Allow::Binding(Allowed { name, .. }) = entry
+            && secrets.contains_key(name)
+        {
+            return Err(spelter::Error::invalid(format!(
+                "two capabilities need the binding {name} for different things; rename one of the declarations"
+            )));
+        }
+    }
+    Ok((allow, secrets))
+}
+
+/// The binding name for a declaration called `name`: `ReceiptsArchive`
+/// becomes `RECEIPTS_ARCHIVE`, by the rule every host names what a
+/// program declared.
+pub(crate) fn binding_name(name: &str) -> String {
+    spelter::host_name(name)
 }
 
 /// The binding name of a declaration type: its `declare!` name, or the
@@ -166,20 +232,6 @@ pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn names_follow_the_declaration() {
-        for (name, expected) in [
-            ("Notes", "NOTES"),
-            ("ReceiptsArchive", "RECEIPTS_ARCHIVE"),
-            ("HTTPCache", "HTTP_CACHE"),
-            ("Ai", "AI"),
-            ("Queue2Jobs", "QUEUE2_JOBS"),
-            ("already_snake", "ALREADY_SNAKE"),
-        ] {
-            assert_eq!(binding_name(name), expected);
-        }
-    }
 
     #[test]
     fn a_binding_is_the_upload_metadata_itself() {

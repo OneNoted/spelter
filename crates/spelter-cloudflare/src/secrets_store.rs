@@ -1,25 +1,27 @@
-//! Secrets Store: a secret kept in an account's store, which a Worker
-//! reads at run time.
+//! Secrets Store: a secret someone else keeps in the account's store,
+//! which a Worker reads at run time.
 //!
-//! Spelter does not create or hold the secret. The program looks it up,
-//! and the Worker is bound to it by reference: neither the plan, the
-//! upload nor state carries its value.
+//! This is not how a program declares a secret of its own. That is
+//! `spelter::secret!`, read through a `spelter::SecretValue<S>` field, on
+//! every host. A Secrets Store secret is one Spelter does not create, hold
+//! or change: the program looks it up, and the Worker is bound to it by
+//! reference, so neither the plan, the upload nor state carries its value.
 //!
 //! ```no_run
 //! use spelter::prelude::*;
-//! use spelter_cloudflare::{secrets, worker::{self, Request, Response, Worker}};
+//! use spelter_cloudflare::{secrets_store, worker::{Request, Response, Worker}};
 //!
 //! declare! {
-//!     pub StripeKey: secrets::Secret = secrets::Secret::new("StripeKey", "0123456789abcdef0123456789abcdef", "stripe-key");
-//!     pub Billing: Worker<Deps> = Worker::new("Billing").handler(charge);
+//!     pub StripeKey: secrets_store::Secret = secrets_store::Secret::new("StripeKey", "0123456789abcdef0123456789abcdef", "stripe-key");
+//!     pub Billing: Worker<BillingDeps> = Worker::new("Billing").handler(charge);
 //! }
 //!
 //! #[derive(Bindings)]
-//! pub struct Deps {
-//!     stripe: secrets::Value<StripeKey>,
+//! pub struct BillingDeps {
+//!     stripe: secrets_store::Read<StripeKey>,
 //! }
 //!
-//! async fn charge(deps: &Deps, _: Request) -> worker::Result<Response> {
+//! async fn charge(deps: &BillingDeps, _: Request) -> Result<Response> {
 //!     let key = deps.stripe.get().await?;
 //!     Ok(Response::ok(format!("{} characters", key.expose().len())))
 //! }
@@ -37,7 +39,7 @@ use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
 use crate::binding::{Allow, binding_name_of};
-use crate::worker::{self, Env, Worker};
+use crate::worker::{Env, Worker};
 
 /// What a looked-up secret reports. Never its value.
 #[spelter::attrs]
@@ -60,14 +62,15 @@ pub struct Secret {
     pub name: String,
 }
 
-/// The capability to read the secret `S` at run time. The binding names
-/// the store and the secret; Cloudflare gives the Worker the value.
-pub struct Value<S> {
+/// The capability to read the Secrets Store secret `S` at run time. The
+/// binding names the store and the secret; Cloudflare gives the Worker the
+/// value when it asks, with [`Read::get`].
+pub struct Read<S> {
     store: ::worker::SecretStore,
     declared: PhantomData<fn() -> S>,
 }
 
-impl<S> Bindings<Worker> for Value<S>
+impl<S> Bindings<Worker> for Read<S>
 where
     S: Declare<Resource = Secret> + Default + 'static,
 {
@@ -89,7 +92,7 @@ where
     }
 
     async fn connect(name: String, env: &Env) -> spelter::Result<Self> {
-        Ok(Value {
+        Ok(Read {
             store: env.secret_store(&name).map_err(|error| {
                 spelter::Error::invalid(format!("the binding {name} is missing: {error}"))
             })?,
@@ -98,14 +101,14 @@ where
     }
 }
 
-impl<S> Value<S> {
+impl<S> Read<S> {
     /// The secret's value.
-    pub async fn get(&self) -> worker::Result<spelter::Secret<String>> {
+    pub async fn get(&self) -> spelter::Result<spelter::Secret<String>> {
         let value = self
             .store
             .get()
             .await?
-            .ok_or("the secret has no value in its store")?;
+            .ok_or_else(|| spelter::Error::not_found("the secret has no value in its store"))?;
         Ok(spelter::Secret::new(value))
     }
 }

@@ -5,16 +5,21 @@
 
 use spelter::prelude::*;
 use spelter_cloudflare::ai;
-use spelter_cloudflare::worker::{self, Method, Request, Response, Worker};
+use spelter_cloudflare::worker::{Method, Request, Response, Worker};
+
+spelter::declare! {
+    /// The Worker that routes messages. It has no public address.
+    pub Inbox: Worker<InboxDeps> = Worker::new("Inbox").handler(route);
+}
 
 /// What the Worker is given: Workers AI.
 #[derive(Bindings)]
-pub struct Inbox {
+pub struct InboxDeps {
     pub ai: ai::Run,
 }
 
 /// `POST` a message and get back where it should go.
-pub async fn route(deps: &Inbox, request: Request) -> worker::Result<Response> {
+pub async fn route(deps: &InboxDeps, request: Request) -> Result<Response> {
     if request.method() != Method::POST {
         return Ok(Response::ok(
             "POST a message such as 'I need a receipt' to route it.",
@@ -41,6 +46,6 @@ pub async fn route(deps: &Inbox, request: Request) -> worker::Result<Response> {
 }
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
-    let inbox = cx.add(Worker::new("Inbox").handler(route));
+    let inbox = cx.add(Inbox);
     Ok(outputs! { worker: inbox.name })
 }

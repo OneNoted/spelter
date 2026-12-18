@@ -1,6 +1,6 @@
-use spelter_cloudflare::worker::{self, Request, Response, Worker};
+use spelter_cloudflare::worker::{Request, Response, Worker};
 
-async fn fetch(_: &(), _: Request) -> worker::Result<Response> {
+async fn fetch(_: &(), _: Request) -> spelter::Result<Response> {
     Ok(Response::ok(""))
 }
 

@@ -551,7 +551,7 @@ async fn looked_up_resources_are_only_read() -> Result<()> {
             .state(MemoryState::new())
             .program(move |cx| {
                 let help = cx.lookup(crate::ai::SearchInstance::new("Help", instance));
-                let key = cx.lookup(crate::secrets::Secret::new(
+                let key = cx.lookup(crate::secrets_store::Secret::new(
                     "Key",
                     "b".repeat(32),
                     "stripe-key",
