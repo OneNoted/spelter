@@ -148,7 +148,9 @@ async fn kinds(client: &Client) -> Vec<ApiResource> {
     }
     found
         .into_values()
-        // Events come and go by themselves; nobody keeps them.
+        // Events come and go by themselves, expiring after the API
+        // server's --event-ttl, an hour by default; nobody keeps them:
+        // https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
         .filter(|r| r.kind != "Event")
         .collect()
 }
@@ -253,10 +255,22 @@ pub struct Taken {
     pub objects: Arc<Snapshot>,
 }
 
-/// Reads the whole cluster again and again, for every scenario at once.
+/// An object as it was last seen, and when it was first and last seen:
+/// the start of the reads that saw it.
+#[derive(Clone)]
+pub struct Seen {
+    pub object: Obj,
+    pub first: Instant,
+    pub last: Instant,
+}
+
+/// Reads the whole cluster again and again, for every scenario at once,
+/// and keeps every object it ever saw, so that what was made and went
+/// between two snapshots a scenario compares is judged too.
 #[derive(Clone, Default)]
 pub struct Watcher {
     last: Arc<Mutex<Vec<Taken>>>,
+    seen: Arc<Mutex<BTreeMap<String, Seen>>>,
 }
 
 impl Watcher {
@@ -275,6 +289,28 @@ impl Watcher {
                     let at = Instant::now();
                     let objects = Arc::new(take(&client).await);
                     {
+                        let mut seen = shared.seen.lock().unwrap();
+                        for (uid, object) in objects.iter() {
+                            seen.entry(uid.clone())
+                                .and_modify(|seen| {
+                                    // A volume's claim and an address's
+                                    // parent are read apart from the rest,
+                                    // and can be missed when it goes
+                                    // between the reads.
+                                    let mut object = object.clone();
+                                    object.claim = object.claim.or(seen.object.claim.take());
+                                    object.parent = object.parent.or(seen.object.parent.take());
+                                    seen.object = object;
+                                    seen.last = at;
+                                })
+                                .or_insert_with(|| Seen {
+                                    object: object.clone(),
+                                    first: at,
+                                    last: at,
+                                });
+                        }
+                    }
+                    {
                         let mut last = shared.last.lock().unwrap();
                         last.push(Taken { at, objects });
                         // Keep only what a scenario still waiting may need.
@@ -286,6 +322,33 @@ impl Watcher {
             });
         });
         watcher
+    }
+
+    /// Every object seen by a read that started between `from` and `to`,
+    /// as it was last seen, that `belongs` selects.
+    pub fn seen_between(
+        &self,
+        from: Instant,
+        to: Instant,
+        belongs: impl Fn(&Obj) -> bool,
+    ) -> Snapshot {
+        self.seen
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|seen| seen.first <= to && seen.last >= from && belongs(&seen.object))
+            .map(|seen| (seen.object.uid.clone(), seen.object.clone()))
+            .collect()
+    }
+
+    /// Every object ever seen, as it was last seen.
+    pub fn every(&self) -> Snapshot {
+        self.seen
+            .lock()
+            .unwrap()
+            .values()
+            .map(|seen| (seen.object.uid.clone(), seen.object.clone()))
+            .collect()
     }
 
     /// The first snapshot whose reads started after `at`.

@@ -4,24 +4,31 @@
 //! For each scenario: set it up, wait for what it made to settle, record
 //! every object in the cluster with its UID, take the plan the operation
 //! approves (as JSON), apply it, wait for the garbage collector to settle,
-//! record every object again, and compare what belongs to the scenario:
+//! record every object again, and compare what belongs to the scenario,
+//! whatever it had when the operation began and whatever was made while it
+//! ran, as one watcher saw it:
 //!
 //! - everything that disappeared must be named in the plan, be machinery by
-//!   the table below, or fall under something the plan said it could not
-//!   look into (UNNAMED otherwise);
+//!   the table below, fall under something the plan said it could not
+//!   look into, or fall under an exclusion the guide states (UNNAMED
+//!   otherwise; what an exclusion covers is recorded as outside the scope);
 //! - nothing the plan keeps may disappear (KEPT-GONE);
 //! - everything the plan named as going must have disappeared (STAYED);
 //! - each object is named once (TWICE);
-//! - a refused plan deletes nothing (REFUSED-BUT-GONE);
+//! - a refused or stopped operation deletes nothing (REFUSED-BUT-GONE);
+//! - what a row of the table excuses is never named (MACHINERY-NAMED);
+//! - every step that sets a scenario up succeeds;
 //! - the operation ends as the scenario expects: applied, or refused.
 //!
 //! Scenarios run side by side, each on its own thread, and each judges only
-//! what it made. A last comparison of the whole cluster, before every
-//! scenario and after all of them, checks that nothing else went.
+//! what it made. A last comparison of everything the watcher ever saw with
+//! the cluster after every scenario checks that nothing else went.
 //!
-//! The table of machinery here is written from docs/kubernetes.md, not
-//! from the provider, so that it checks the provider instead of repeating
-//! it.
+//! The table of machinery here gives each row the evidence Kubernetes
+//! writes on the object and where it writes it, not the provider's table,
+//! so that it checks the provider instead of repeating it. Each row must
+//! excuse something in a full run. The exclusions are the guide's own
+//! sentences, checked to be there.
 
 #[path = "guarantee/scenarios.rs"]
 mod scenarios;
@@ -172,7 +179,7 @@ pub fn app(stack: &str, state: &MemoryState, decls: Vec<Decl>) -> spelter::App {
 
 /// A deployer that may do anything but touch the objects of `group`, as a
 /// kubeconfig of its own: made now, labelled for the scenario `tag`.
-pub fn restricted(tag: &str, group: &str) -> Kubernetes {
+pub fn restricted(tag: &str, group: &str, log: &mut String) -> Kubernetes {
     let sys = format!("{tag}-sys");
     let name = format!("{tag}-deployer");
     let (_, names, _) = kubectl(&["api-resources", "-o", "name"]);
@@ -196,9 +203,15 @@ pub fn restricted(tag: &str, group: &str) -> Kubernetes {
             "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":name},
             "subjects":[{"kind":"ServiceAccount","name":name,"namespace":sys}]}),
     ] {
-        kubectl_stdin(&["apply", "-f", "-"], &value.to_string());
+        let (ok, _, err) = kubectl_stdin(&["apply", "-f", "-"], &value.to_string());
+        if !ok {
+            log.push_str(&format!("SETUP RESTRICTED IDENTITY FAILED: {err}\n"));
+        }
     }
-    let (_, token, _) = kubectl(&["-n", &sys, "create", "token", &name, "--duration=1h"]);
+    let (ok, token, err) = kubectl(&["-n", &sys, "create", "token", &name, "--duration=1h"]);
+    if !ok || token.trim().is_empty() {
+        log.push_str(&format!("SETUP RESTRICTED TOKEN FAILED: {err}\n"));
+    }
     let (_, raw, _) = kubectl(&["config", "view", "--raw", "--minify", "-o", "json"]);
     let cluster: Value = serde_json::from_str(&raw).unwrap();
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -329,14 +342,10 @@ pub enum Step {
     /// Make a claim bound: a pod mounts it until it is, then goes.
     Bind(String, String),
     Kubectl(Vec<String>),
-    /// Wait until a definition is established, and for the garbage
-    /// collector to watch its kind: it learns new kinds on a discovery
-    /// sync every thirty seconds, and until then what a custom resource
-    /// owns does not go with it.
-    Established(String),
     /// Wait until a definition is established, and no longer: the garbage
-    /// collector may not watch its kind yet.
-    EstablishedNow(String),
+    /// collector may not watch its kind yet, and what a plan does must
+    /// hold all the same.
+    Established(String),
     /// Deploy as another stack, with a state of its own.
     DeployAs(String, Vec<Decl>),
     /// Deploy, and stop it after so many milliseconds, as an interrupted
@@ -351,6 +360,8 @@ pub enum Step {
     Controller(String, String, String, String, String, String),
     /// Create the object owned by the first `resource` in `ns`.
     OwnedByFirst(String, String, String, String, Value),
+    /// Create the object owned by the oldest `resource` in `ns`.
+    OwnedByOldest(String, String, String, String, Value),
 }
 
 #[derive(Clone, Debug)]
@@ -391,6 +402,8 @@ struct Recorder {
     plans: Mutex<Vec<(Value, String)>>,
     amendments: Mutex<usize>,
     between: Vec<Vec<String>>,
+    /// What failed of the commands run between approval and apply.
+    failed: Mutex<Vec<String>>,
 }
 
 impl spelter::Approver for Recorder {
@@ -403,17 +416,25 @@ impl spelter::Approver for Recorder {
             .unwrap()
             .push((serde_json::to_value(plan).unwrap(), plan.render(false)));
         for args in &self.between {
-            if let Some(object) = args
+            let (ok, err) = if let Some(object) = args
                 .strip_prefix(&["create".to_owned()])
                 .filter(|_| args.len() == 2)
             {
                 let mut value: Value = serde_json::from_str(&object[0]).unwrap();
                 resolve(&mut value);
-                kubectl_stdin(&["create", "-f", "-"], &value.to_string());
-                continue;
+                let (ok, _, err) = kubectl_stdin(&["create", "-f", "-"], &value.to_string());
+                (ok, err)
+            } else {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let (ok, _, err) = kubectl(&args);
+                (ok, err)
+            };
+            if !ok {
+                self.failed
+                    .lock()
+                    .unwrap()
+                    .push(format!("SETUP BETWEEN FAILED {args:?}: {err}"));
             }
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            kubectl(&args);
         }
         Box::pin(async { true })
     }
@@ -426,6 +447,10 @@ impl spelter::Approver for Recorder {
         Box::pin(async { true })
     }
 }
+
+/// What a controller a scenario started failed to do, by the scenario's
+/// tag: it runs on a thread of its own.
+static CONTROLLERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut String) {
     match step {
@@ -488,11 +513,16 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
         }
         Step::Bind(ns, claim) => {
             let pod = format!("bind-{claim}");
-            let value = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":pod,"namespace":ns},
+            // The harness deletes it itself, and labels it so.
+            let value = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":pod,"namespace":ns,
+                    "labels":{"review-step":"bind"}},
                 "spec":{"terminationGracePeriodSeconds":0,"restartPolicy":"Never",
                     "containers":[{"name":"c","image":scenarios::ALPINE,"command":["true"]}],
                     "volumes":[{"name":"v","persistentVolumeClaim":{"claimName":claim}}]}});
-            kubectl_stdin(&["create", "-f", "-"], &value.to_string());
+            let (ok, _, err) = kubectl_stdin(&["create", "-f", "-"], &value.to_string());
+            if !ok {
+                log.push_str(&format!("SETUP BIND FAILED: {err}\n"));
+            }
             let start = Instant::now();
             loop {
                 let (_, phase, _) = kubectl(&[
@@ -504,12 +534,19 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                     "-o",
                     "jsonpath={.status.phase}",
                 ]);
-                if phase == "Bound" || start.elapsed() > Duration::from_secs(90) {
+                if phase == "Bound" {
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(90) {
+                    log.push_str(&format!("SETUP BIND FAILED: {ns}/{claim} is {phase}\n"));
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            kubectl(&["-n", ns, "delete", "pod", &pod, "--wait=true"]);
+            let (ok, _, err) = kubectl(&["-n", ns, "delete", "pod", &pod, "--wait=true"]);
+            if !ok {
+                log.push_str(&format!("SETUP BIND FAILED: {err}\n"));
+            }
         }
         Step::Kubectl(args) => {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -519,18 +556,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             }
         }
         Step::Established(definition) => {
-            let (ok, _, err) = kubectl(&[
-                "wait",
-                "--for=condition=Established",
-                &format!("crd/{definition}"),
-                "--timeout=60s",
-            ]);
-            if !ok {
-                log.push_str(&format!("SETUP WAIT FAILED: {err}\n"));
-            }
-            tokio::time::sleep(Duration::from_secs(32)).await;
-        }
-        Step::EstablishedNow(definition) => {
             let (ok, _, err) = kubectl(&[
                 "wait",
                 "--for=condition=Established",
@@ -578,6 +603,7 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
         }
         Step::Sleep(seconds) => tokio::time::sleep(Duration::from_secs(*seconds)).await,
         Step::Controller(resource, ns, name, victim, victim_ns, victim_name) => {
+            let tag = stack.to_owned();
             let (resource, ns, name, victim, victim_ns, victim_name) = (
                 resource.clone(),
                 ns.clone(),
@@ -602,6 +628,8 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                         return;
                     }
                     if !out.trim().is_empty() {
+                        // The victim may not exist: a controller that has
+                        // nothing to drop drops nothing.
                         kubectl(&[
                             "-n",
                             &victim_ns,
@@ -609,8 +637,9 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                             &victim,
                             &victim_name,
                             "--wait=false",
+                            "--ignore-not-found",
                         ]);
-                        kubectl(&[
+                        let (ok, _, err) = kubectl(&[
                             "-n",
                             &ns,
                             "patch",
@@ -620,18 +649,31 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                             "-p",
                             r#"{"metadata":{"finalizers":null}}"#,
                         ]);
+                        if !ok {
+                            CONTROLLERS
+                                .lock()
+                                .unwrap()
+                                .push((tag, format!("SETUP CONTROLLER FAILED: {err}")));
+                        }
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(300));
                 }
             });
         }
-        Step::OwnedByFirst(ns, resource, api_version, kind, value) => {
+        Step::OwnedByFirst(ns, resource, api_version, kind, value)
+        | Step::OwnedByOldest(ns, resource, api_version, kind, value) => {
+            let sort = if matches!(step, Step::OwnedByOldest(..)) {
+                "--sort-by=.metadata.creationTimestamp"
+            } else {
+                "--sort-by=.metadata.name"
+            };
             let (_, name, _) = kubectl(&[
                 "-n",
                 ns,
                 "get",
                 resource,
+                sort,
                 "-o",
                 "jsonpath={.items[0].metadata.name}",
             ]);
@@ -640,9 +682,15 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                 ns,
                 "get",
                 resource,
+                sort,
                 "-o",
                 "jsonpath={.items[0].metadata.uid}",
             ]);
+            if name.is_empty() || uid.is_empty() {
+                log.push_str(&format!(
+                    "SETUP OWNER NOT FOUND: the first {resource} in {ns}\n"
+                ));
+            }
             let mut value = value.clone();
             value["metadata"]["ownerReferences"] =
                 json!([{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid}]);
@@ -663,6 +711,10 @@ pub struct Said {
     deletes: BTreeSet<String>,
     /// What could not be looked into, as the plan names it going.
     unseen: Vec<String>,
+    /// A controller that acts on a deleted object as it goes, as the plan
+    /// names it under that object's deletion: its address and the
+    /// controller.
+    acts: Vec<(String, String)>,
     /// Addresses the plan keeps.
     kept: BTreeSet<String>,
     /// Lines about a later removal.
@@ -674,8 +726,10 @@ fn said(plan: &Value) -> Said {
     for change in plan["changes"].as_array().into_iter().flatten() {
         let action = change["action"].as_str().unwrap_or_default();
         let target = change["target"].as_str().map(str::to_owned);
-        if matches!(action, "noop" | "update" | "create" | "read" | "forget")
-            && let Some(target) = &target
+        if matches!(
+            action,
+            "noop" | "update" | "create" | "adopt" | "read" | "forget"
+        ) && let Some(target) = &target
         {
             said.kept.insert(target.clone());
         }
@@ -702,6 +756,19 @@ fn said(plan: &Value) -> Said {
                     said.unseen
                         .push(unseen["what"].as_str().unwrap_or_default().to_owned());
                 }
+                if let Some(act) = goes.get("acts").and_then(Value::as_str) {
+                    let generation = goes["generation"].as_str().unwrap_or_default();
+                    let address = change["removals"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|removal| removal["instance"] == generation)
+                        .and_then(|removal| removal["target"].as_str())
+                        .or(target.as_deref())
+                        .unwrap_or_default()
+                        .to_owned();
+                    said.acts.push((address, act.to_owned()));
+                }
             }
             if line.get("on_removal").is_some() || line.get("stops").is_some() {
                 said.later.push(line.to_string());
@@ -716,46 +783,139 @@ fn said(plan: &Value) -> Said {
     said
 }
 
-/// Whether the documented table says this object is not named when it
-/// goes: what a controller made for a workload or a Service by itself,
-/// told by its controller's owner reference or its managed-by label, and
-/// what Kubernetes puts in every namespace.
-fn machinery(object: &Obj, before: &Snapshot) -> bool {
-    let controller = object.owners.iter().find(|o| o.controller);
-    match (object.group.as_str(), object.kind.as_str()) {
-        ("", "Event") | ("events.k8s.io", "Event") => true,
-        ("metrics.k8s.io", _) => true,
-        ("", "Endpoints") => {
-            object.label("endpoints.kubernetes.io/managed-by") == Some("endpoint-controller")
-        }
-        ("discovery.k8s.io", "EndpointSlice") => matches!(
-            object.label("endpointslice.kubernetes.io/managed-by"),
-            Some("endpointslice-controller.k8s.io" | "endpointslicemirroring-controller.k8s.io")
-        ),
-        ("networking.k8s.io", "IPAddress") => {
-            object.label("ipaddress.kubernetes.io/managed-by") == Some("ipallocator.k8s.io")
-        }
-        ("apiregistration.k8s.io", "APIService") => {
-            object.label("kube-aggregator.kubernetes.io/automanaged") == Some("true")
-        }
-        ("", "ServiceAccount") => object.name == "default",
-        ("", "ConfigMap") => object.name == "kube-root-ca.crt",
-        ("", "Pod")
-        | ("apps", "ReplicaSet" | "ControllerRevision")
-        | ("batch", "Job")
-        | ("coordination.k8s.io", "Lease") => controller.is_some(),
-        ("", "PersistentVolumeClaim") => ephemeral(object),
-        ("", "PersistentVolume") => object.claim.as_ref().is_some_and(|(ns, name)| {
-            before.values().any(|claim| {
-                claim.kind == "PersistentVolumeClaim"
-                    && claim.group.is_empty()
-                    && claim.ns.as_deref() == Some(ns.as_str())
-                    && &claim.name == name
-                    && ephemeral(claim)
-            })
-        }),
-        _ => false,
-    }
+/// One kind of object that goes without being named, and the evidence
+/// Kubernetes writes on each such object, with where it is written. Each
+/// row must excuse something in a full run, and an object a row excuses
+/// that the plan names fails the run, so a row too narrow or too broad
+/// shows.
+pub struct Row {
+    pub id: &'static str,
+    pub evidence: &'static str,
+    matches: fn(&Obj, &Snapshot) -> bool,
+}
+
+fn controlled(object: &Obj) -> bool {
+    object.owners.iter().any(|o| o.controller)
+}
+
+pub static MACHINERY: &[Row] = &[
+    // The endpoints controller labels the Endpoints it writes for a
+    // Service with a selector: LabelManagedBy = ControllerName,
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/endpoint/endpoints_controller.go#L72-L76
+    // and #L513.
+    Row {
+        id: "endpoints",
+        evidence: "endpoints.kubernetes.io/managed-by: endpoint-controller",
+        matches: |o, _| {
+            (o.group.as_str(), o.kind.as_str()) == ("", "Endpoints")
+                && o.label("endpoints.kubernetes.io/managed-by") == Some("endpoint-controller")
+        },
+    },
+    // discovery/v1 LabelManagedBy, with the value of the endpoint slice
+    // controller or its mirroring controller:
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/staging/src/k8s.io/api/discovery/v1/well_known_labels.go#L27
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/endpointslice/endpointslice_controller.go#L78
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/endpointslicemirroring/endpointslicemirroring_controller.go#L68
+    Row {
+        id: "endpointslices",
+        evidence: "endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io or endpointslicemirroring-controller.k8s.io",
+        matches: |o, _| {
+            (o.group.as_str(), o.kind.as_str()) == ("discovery.k8s.io", "EndpointSlice")
+                && matches!(
+                    o.label("endpointslice.kubernetes.io/managed-by"),
+                    Some(
+                        "endpointslice-controller.k8s.io"
+                            | "endpointslicemirroring-controller.k8s.io"
+                    )
+                )
+        },
+    },
+    // networking/v1 LabelManagedBy, written by the API server's allocator:
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/staging/src/k8s.io/api/networking/v1/well_known_labels.go#L32
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/registry/core/service/ipallocator/ipallocator.go#L45
+    Row {
+        id: "ipaddresses",
+        evidence: "ipaddress.kubernetes.io/managed-by: ipallocator.k8s.io",
+        matches: |o, _| {
+            (o.group.as_str(), o.kind.as_str()) == ("networking.k8s.io", "IPAddress")
+                && o.label("ipaddress.kubernetes.io/managed-by") == Some("ipallocator.k8s.io")
+        },
+    },
+    // The aggregator's autoregister controller labels what it registers
+    // for a group that definitions serve:
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/staging/src/k8s.io/kube-aggregator/pkg/controllers/autoregister/autoregister_controller.go#L44-L50
+    Row {
+        id: "apiservices",
+        evidence: "kube-aggregator.kubernetes.io/automanaged: true or onstart",
+        matches: |o, _| {
+            (o.group.as_str(), o.kind.as_str()) == ("apiregistration.k8s.io", "APIService")
+                && matches!(
+                    o.label("kube-aggregator.kubernetes.io/automanaged"),
+                    Some("true" | "onstart")
+                )
+        },
+    },
+    // A controller marks what it makes with a controller owner reference:
+    // https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/
+    // ReplicaSets and their pods, a Job's pods, a CronJob's Jobs, a
+    // StatefulSet's or a DaemonSet's pods and revisions.
+    Row {
+        id: "controlled",
+        evidence: "a controller owner reference on a Pod, ReplicaSet, Job or ControllerRevision",
+        matches: |o, _| {
+            matches!(
+                (o.group.as_str(), o.kind.as_str()),
+                ("", "Pod") | ("apps", "ReplicaSet" | "ControllerRevision") | ("batch", "Job")
+            ) && controlled(o)
+        },
+    },
+    // The same evidence on a Lease: a node's heartbeat names its Node as
+    // controller.
+    Row {
+        id: "leases",
+        evidence: "a controller owner reference on a Lease",
+        matches: |o, _| {
+            (o.group.as_str(), o.kind.as_str()) == ("coordination.k8s.io", "Lease") && controlled(o)
+        },
+    },
+    // A generic ephemeral volume's claim is named after its pod and the
+    // volume, and its pod is its controller:
+    // https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/#persistentvolumeclaim-naming
+    Row {
+        id: "ephemeral",
+        evidence: "a claim whose controller is a Pod and whose name is the pod's and the volume's, and its volume",
+        matches: |o, before| match (o.group.as_str(), o.kind.as_str()) {
+            ("", "PersistentVolumeClaim") => ephemeral(o),
+            ("", "PersistentVolume") => o.claim.as_ref().is_some_and(|(ns, name)| {
+                before.values().any(|claim| {
+                    claim.kind == "PersistentVolumeClaim"
+                        && claim.group.is_empty()
+                        && claim.ns.as_deref() == Some(ns.as_str())
+                        && &claim.name == name
+                        && ephemeral(claim)
+                })
+            }),
+            _ => false,
+        },
+    },
+    // The service account controller makes "default" in every namespace,
+    // and the root CA publisher "kube-root-ca.crt":
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/serviceaccount/serviceaccounts_controller.go#L59
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/certificates/rootcacertpublisher/publisher.go#L42
+    Row {
+        id: "everywhere",
+        evidence: "ServiceAccount default and ConfigMap kube-root-ca.crt, by name",
+        matches: |o, _| match (o.group.as_str(), o.kind.as_str()) {
+            ("", "ServiceAccount") => o.name == "default",
+            ("", "ConfigMap") => o.name == "kube-root-ca.crt",
+            _ => false,
+        },
+    },
+];
+
+/// The row of the table that says this object is not named when it goes.
+fn machinery(object: &Obj, before: &Snapshot) -> Option<&'static Row> {
+    MACHINERY.iter().find(|row| (row.matches)(object, before))
 }
 
 fn ephemeral(claim: &Obj) -> bool {
@@ -763,6 +923,75 @@ fn ephemeral(claim: &Obj) -> bool {
         .owners
         .iter()
         .any(|o| o.controller && o.kind == "Pod" && claim.name.starts_with(&format!("{}-", o.name)))
+}
+
+/// Something outside the guarantee, as docs/kubernetes.md says it: its
+/// sentence there, word for word, and how the harness tells an object that
+/// went for it. An object that went for one is recorded as outside the
+/// scope, neither failing the run nor passing as named.
+pub struct Exclusion {
+    pub id: &'static str,
+    pub sentence: &'static str,
+}
+
+pub static EXCLUSIONS: &[Exclusion] = &[
+    Exclusion {
+        id: "finalizer",
+        sentence: "What the controller of such a finalizer does when its object goes is outside the guarantee",
+    },
+    Exclusion {
+        id: "pods",
+        sentence: "What names a pod as owner is outside the guarantee",
+    },
+    Exclusion {
+        id: "controllers",
+        sentence: "What another controller does on its own is outside the guarantee",
+    },
+];
+
+fn exclusion(id: &str) -> &'static Exclusion {
+    EXCLUSIONS.iter().find(|e| e.id == id).unwrap()
+}
+
+/// The exclusion an object that went without being named falls under, if
+/// one does: what a finalizer's controller a scenario runs deleted, where
+/// the plan named that controller; what named a pod as owner, other than
+/// its ephemeral volume; and the helper pods the local volume provisioner
+/// makes and deletes by itself.
+fn excluded(
+    object: &Obj,
+    before: &Snapshot,
+    said: &Said,
+    victims: &[(String, String)],
+) -> Option<&'static Exclusion> {
+    let named_controller = |watched: &str| {
+        said.acts.iter().any(|(address, _)| address == watched)
+            || said
+                .unseen
+                .iter()
+                .any(|what| what.ends_with(&format!(" does when {watched} goes")))
+    };
+    if victims
+        .iter()
+        .any(|(watched, victim)| *victim == object.address() && named_controller(watched))
+    {
+        return Some(exclusion("finalizer"));
+    }
+    let pod_owned = |o: &Obj| {
+        o.owners
+            .iter()
+            .any(|owner| owner.kind == "Pod" && before.get(&owner.uid).is_some())
+    };
+    if pod_owned(object) && !ephemeral(object) {
+        return Some(exclusion("pods"));
+    }
+    if object.kind == "Pod"
+        && object.ns.as_deref() == Some("local-path-storage")
+        && object.name.starts_with("helper-pod-")
+    {
+        return Some(exclusion("controllers"));
+    }
+    None
 }
 
 /// Whether something the plan said it could not look into covers this
@@ -773,10 +1002,13 @@ fn unseen_covers(object: &Obj, unseen: &[String], before: &Snapshot) -> Option<S
         let hit = if let Some(rest) = what.strip_prefix("the objects of API ") {
             let group = rest.split('/').next().unwrap_or_default();
             object.group == group
-        } else if what.starts_with("what the finalizer ") {
-            // A controller acts on what it finalizes, and nobody can say
-            // what it does: anything the scenario made may go.
-            true
+        } else if let Some(rest) = what.strip_prefix("what the controller of ") {
+            // What a controller does when an object goes excuses that
+            // object, and nothing else it may delete.
+            rest.split(" does when ")
+                .nth(1)
+                .and_then(|tail| tail.strip_suffix(" goes"))
+                == Some(object.address().as_str())
         } else if let Some(rest) = what.strip_prefix("the PersistentVolumeClaims in namespace ") {
             object.kind == "PersistentVolumeClaim" && ns == rest
         } else if let Some(rest) = what.strip_prefix("the PersistentVolume ") {
@@ -836,8 +1068,15 @@ pub struct Verdict {
     pub refused_but_gone: Vec<String>,
     pub unexpected: Vec<String>,
     pub by_unseen: Vec<String>,
+    /// What a row of the table excused, by row, that the plan named: the
+    /// provider and the table disagree.
+    pub machinery_named: Vec<String>,
+    /// What went for something the guide puts outside the guarantee.
+    pub outside: Vec<String>,
     pub named_gone: usize,
     pub machinery_gone: usize,
+    /// How many objects each row of the table excused.
+    pub rows: BTreeMap<&'static str, usize>,
     pub plan_text: String,
     pub log: String,
     pub seconds: f64,
@@ -850,7 +1089,8 @@ impl Verdict {
             && self.stayed.is_empty()
             && self.twice.is_empty()
             && self.refused_but_gone.is_empty()
-            && self.unexpected.is_empty())
+            && self.unexpected.is_empty()
+            && self.machinery_named.is_empty())
     }
 
     fn applied(&self) -> bool {
@@ -859,14 +1099,18 @@ impl Verdict {
 }
 
 /// Compare what belongs to the scenario `tag` before and after its
-/// operation. `applied` says the operation finished; one that stopped may
-/// leave what it named.
+/// operation: `judged` is everything it had when the operation began and
+/// everything made while it ran. `applied` says the operation finished;
+/// one that stopped may leave what it named. `victims` are what each
+/// controller a scenario runs deletes when the object it watches goes.
 pub fn compare(
     tag: &str,
     before: &Snapshot,
+    judged: &Snapshot,
     after: &Snapshot,
     plan: Option<&Value>,
     applied: bool,
+    victims: &[(String, String)],
 ) -> Verdict {
     let mut verdict = Verdict {
         tag: tag.to_owned(),
@@ -874,14 +1118,21 @@ pub fn compare(
     };
     let said = plan.map(said).unwrap_or_default();
     let ours = format!("{tag}/{STAGE}");
-    for (uid, object) in before {
-        if after.contains_key(uid) || !object.belongs(tag) {
+    for (uid, object) in judged {
+        if after.contains_key(uid) || !object.belongs(tag) || object.label("review-step").is_some()
+        {
             continue;
         }
         let address = object.address();
         let what = format!("{address} (uid {})", &uid[..8.min(uid.len())]);
-        if machinery(object, before) {
+        if let Some(row) = machinery(object, judged) {
+            *verdict.rows.entry(row.id).or_default() += 1;
             verdict.machinery_gone += 1;
+            if said.named.contains_key(&address) {
+                verdict
+                    .machinery_named
+                    .push(format!("{what}, excused by the row {}", row.id));
+            }
             continue;
         }
         if plan.is_none() {
@@ -896,8 +1147,14 @@ pub fn compare(
             verdict.kept_gone.push(what);
             continue;
         }
-        if let Some(unseen) = unseen_covers(object, &said.unseen, before) {
+        if let Some(unseen) = unseen_covers(object, &said.unseen, judged) {
             verdict.by_unseen.push(format!("{what} under \"{unseen}\""));
+            continue;
+        }
+        if let Some(exclusion) = excluded(object, judged, &said, victims) {
+            verdict
+                .outside
+                .push(format!("{what} under \"{}\"", exclusion.id));
             continue;
         }
         verdict.unnamed.push(what);
@@ -910,6 +1167,8 @@ pub fn compare(
             if !applied {
                 continue;
             }
+            // What was there when the operation began: a replacement makes
+            // a new object at the same address.
             let stayed: Vec<&Obj> = before
                 .values()
                 .filter(|o| &o.address() == address && after.contains_key(&o.uid))
@@ -1043,7 +1302,7 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         ..Recorder::default()
     };
     let kubernetes = match &scenario.deployer {
-        Some(group) => restricted(&tag, group),
+        Some(group) => restricted(&tag, group, &mut log),
         None => Kubernetes::context(context()),
     };
     let app = |stack: &str, state: &MemoryState, decls: Vec<Decl>| {
@@ -1115,15 +1374,37 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
     let after = watcher
         .settled(180, Duration::from_secs(4), mine, gone)
         .await;
+    // Everything it had when the operation began, and everything made
+    // while it ran.
+    // Each as it was when the operation began, or as last seen if it was
+    // made while it ran.
+    let mut judged = watcher.seen_between(before.at, after.at, mine);
+    for (uid, object) in before.objects.iter() {
+        judged.insert(uid.clone(), object.clone());
+    }
+    let victims = victims(scenario, &judged);
     let mut verdict = compare(
         &tag,
         &before.objects,
+        &judged,
         &after.objects,
         plan.as_ref().map(|(json, _)| json),
         applied,
+        &victims,
     );
     verdict.name = scenario.name.clone();
     verdict.outcome = outcome;
+    for failed in recorder.failed.lock().unwrap().iter() {
+        log.push_str(&format!("{failed}\n"));
+    }
+    for (_, failed) in CONTROLLERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, _)| *of == tag)
+    {
+        log.push_str(&format!("{failed}\n"));
+    }
     verdict.log = log;
     verdict.expect = scenario.expect;
     for line in verdict.log.lines().filter(|l| l.starts_with("SETUP")) {
@@ -1131,13 +1412,14 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             .unexpected
             .push(format!("a step that sets the scenario up failed: {line}"));
     }
-    // A plan expected to be refused, that was approved and then stopped,
-    // must have stopped before it deleted anything.
-    if scenario.expect == "refuse" && !applied && plan.is_some() {
-        for (uid, object) in before.objects.iter() {
+    // An operation that was approved and then stopped must have stopped
+    // before it deleted anything.
+    if !applied && plan.is_some() {
+        for (uid, object) in judged.iter() {
             if !after.objects.contains_key(uid)
                 && object.belongs(&tag)
-                && !machinery(object, &before.objects)
+                && object.label("review-step").is_none()
+                && machinery(object, &judged).is_none()
             {
                 verdict.refused_but_gone.push(format!(
                     "{} (uid {}) went though the operation stopped",
@@ -1160,6 +1442,40 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
     cleanup(watcher, &tag).await;
     verdict.seconds = started.elapsed().as_secs_f64();
     verdict
+}
+
+/// Whether `object` is what kubectl calls `resource`: its plural, with or
+/// without its group, its kind, or a short name.
+fn called(object: &Obj, resource: &str) -> bool {
+    object.resource == resource
+        || object.resource.split('.').next() == Some(resource)
+        || object.kind.eq_ignore_ascii_case(resource)
+        || matches!(
+            (resource, object.kind.as_str()),
+            ("cm", "ConfigMap") | ("pvc", "PersistentVolumeClaim") | ("ns", "Namespace")
+        )
+}
+
+/// What each controller a scenario runs deletes when the object it watches
+/// goes, by address: the watched object's and the victim's.
+fn victims(scenario: &Scenario, judged: &Snapshot) -> Vec<(String, String)> {
+    let find = |resource: &str, ns: &str, name: &str| {
+        judged
+            .values()
+            .find(|o| o.ns.as_deref() == Some(ns) && o.name == name && called(o, resource))
+            .map(Obj::address)
+    };
+    scenario
+        .setup
+        .iter()
+        .filter_map(|step| match step {
+            Step::Controller(resource, ns, name, victim, victim_ns, victim_name) => Some((
+                find(resource, ns, name)?,
+                find(victim, victim_ns, victim_name)?,
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 fn outcome(result: spelter::Result<()>, approved: bool) -> String {
@@ -1188,6 +1504,8 @@ fn report(verdict: &Verdict) -> String {
         ("REFUSED-BUT-GONE", &verdict.refused_but_gone),
         ("TWICE", &verdict.twice),
         ("UNEXPECTED", &verdict.unexpected),
+        ("MACHINERY-NAMED", &verdict.machinery_named),
+        ("OUTSIDE THE SCOPE", &verdict.outside),
         ("by unseen", &verdict.by_unseen),
     ] {
         for item in list {
@@ -1201,16 +1519,25 @@ fn report(verdict: &Verdict) -> String {
     report
 }
 
-/// What went from the whole cluster between `before` and `after` that no
-/// scenario made and no controller makes again.
-fn gone_outside(before: &Snapshot, after: &Snapshot, tags: &[String]) -> Vec<String> {
-    before
-        .values()
-        .filter(|o| !after.contains_key(&o.uid))
-        .filter(|o| !tags.iter().any(|tag| o.belongs(tag)))
-        .filter(|o| !machinery(o, before))
-        .map(|o| o.address())
-        .collect()
+/// What went from the whole cluster while the scenarios ran, as everything
+/// the watcher ever saw and the last snapshot tell it, that no scenario
+/// made, that no row of the table excuses and that no exclusion covers.
+fn gone_outside(seen: &Snapshot, after: &Snapshot, tags: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut gone = Vec::new();
+    let mut outside = Vec::new();
+    for o in seen.values() {
+        if after.contains_key(&o.uid)
+            || tags.iter().any(|tag| o.belongs(tag))
+            || machinery(o, seen).is_some()
+        {
+            continue;
+        }
+        match excluded(o, seen, &Said::default(), &[]) {
+            Some(exclusion) => outside.push(format!("{} under \"{}\"", o.address(), exclusion.id)),
+            None => gone.push(o.address()),
+        }
+    }
+    (gone, outside)
 }
 
 /// Every scenario, or those `GUARANTEE` names by tag or by a part of its
@@ -1237,6 +1564,19 @@ fn what_a_plan_shows_is_exactly_what_goes() {
         })
         .collect();
     assert!(!chosen.is_empty(), "no scenario matches {filter:?}");
+    // Each exclusion is the guide's own sentence.
+    let guide = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/kubernetes.md"),
+    )
+    .unwrap();
+    let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+    for exclusion in EXCLUSIONS {
+        assert!(
+            guide.contains(exclusion.sentence),
+            "docs/kubernetes.md must say: {}",
+            exclusion.sentence
+        );
+    }
     let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("guarantee");
     std::fs::create_dir_all(&out).unwrap();
     let started = Instant::now();
@@ -1295,13 +1635,17 @@ fn what_a_plan_shows_is_exactly_what_goes() {
         |o| !tags.iter().any(|t| o.belongs(t)),
         |_| true,
     ));
-    let outside = gone_outside(&first.objects, &last.objects, &tags);
+    let mut seen = watcher.every();
+    for (uid, object) in first.objects.iter() {
+        seen.entry(uid.clone()).or_insert_with(|| object.clone());
+    }
+    let (outside, excluded) = gone_outside(&seen, &last.objects, &tags);
     let mut verdicts = std::mem::take(&mut *verdicts.lock().unwrap());
     verdicts.sort_by(|a, b| a.tag.cmp(&b.tag));
     let mut summary = String::new();
     for v in &verdicts {
         summary.push_str(&format!(
-            "{} {:<74} {:<8} unnamed {} kept-gone {} stayed {} twice {} refused-gone {} unexpected {} {:>5.0}s\n",
+            "{} {:<74} {:<8} unnamed {} kept-gone {} stayed {} twice {} refused-gone {} unexpected {} machinery-named {} outside-scope {} {:>5.0}s\n",
             v.tag,
             v.name,
             if v.applied() {
@@ -1317,9 +1661,23 @@ fn what_a_plan_shows_is_exactly_what_goes() {
             v.twice.len(),
             v.refused_but_gone.len(),
             v.unexpected.len(),
+            v.machinery_named.len(),
+            v.outside.len(),
             v.seconds,
         ));
     }
+    // Every row of the table excused something, when every scenario ran.
+    let mut rows: BTreeMap<&str, usize> = MACHINERY.iter().map(|row| (row.id, 0)).collect();
+    for v in &verdicts {
+        for (row, count) in &v.rows {
+            *rows.entry(row).or_default() += count;
+        }
+    }
+    let unused: Vec<&str> = rows
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(row, _)| *row)
+        .collect();
     let broken: Vec<&str> = verdicts
         .iter()
         .filter(|v| v.broken())
@@ -1327,7 +1685,17 @@ fn what_a_plan_shows_is_exactly_what_goes() {
         .collect();
     let count = |pick: fn(&Verdict) -> bool| verdicts.iter().filter(|v| pick(v)).count();
     summary.push_str(&format!(
-        "\n{} scenarios in {:.0} s, {} at a time. Something unnamed went in {}, something kept went in {}, something named stayed in {}, something was named twice in {}, a refused plan deleted something in {}, the outcome was not the expected one in {}. Outside every scenario, {} went.\n",
+        "\nRows of the table, with what each excused: {rows:?}. Recorded as outside the scope: {} scenarios ({:?}), and outside every scenario {} objects.\n",
+        count(|v| !v.outside.is_empty()),
+        verdicts
+            .iter()
+            .filter(|v| !v.outside.is_empty())
+            .map(|v| v.tag.as_str())
+            .collect::<Vec<_>>(),
+        excluded.len(),
+    ));
+    summary.push_str(&format!(
+        "\n{} scenarios in {:.0} s, {} at a time. Something unnamed went in {}, something kept went in {}, something named stayed in {}, something was named twice in {}, a refused plan deleted something in {}, the outcome was not the expected one in {}, a row of the table excused what the plan named in {}. Outside every scenario, {} went.\n",
         verdicts.len(),
         started.elapsed().as_secs_f64(),
         parallel,
@@ -1337,10 +1705,14 @@ fn what_a_plan_shows_is_exactly_what_goes() {
         count(|v| !v.twice.is_empty()),
         count(|v| !v.refused_but_gone.is_empty()),
         count(|v| !v.unexpected.is_empty()),
+        count(|v| !v.machinery_named.is_empty()),
         outside.len(),
     ));
     for address in &outside {
         summary.push_str(&format!("OUTSIDE: {address}\n"));
+    }
+    for address in &excluded {
+        summary.push_str(&format!("OUTSIDE THE SCOPE: {address}\n"));
     }
     std::fs::write(out.join("summary.txt"), &summary).unwrap();
     eprintln!("{summary}");
@@ -1348,5 +1720,9 @@ fn what_a_plan_shows_is_exactly_what_goes() {
         broken.is_empty() && outside.is_empty(),
         "the guarantee broke in {broken:?}; see {}",
         out.display()
+    );
+    assert!(
+        !filter.is_empty() || unused.is_empty(),
+        "rows of the table that excused nothing in a full run: {unused:?}"
     );
 }

@@ -353,9 +353,39 @@ not automatically have a readiness or permissions model.
 ### What holds data
 
 What a plan shows is exactly what the deploy deletes: every object that
-goes is named once, under the deletion that takes it most directly, and
-nothing else goes. A plan that deletes an object reads from the cluster
-what Kubernetes deletes along with it:
+goes is named once, under the deletion or the write that takes it most
+directly, and nothing else goes. That sentence covers three kinds of act,
+and holds for the first two:
+
+- **What Spelter deletes, and what Kubernetes deletes with it by
+  ownership and containment.** Named exactly; nothing else goes.
+- **What a declared object's own controller deletes because of what the
+  program writes to that object**, by an update, a create, an adoption or
+  a deploy that resumes an interrupted one. The plan foresees it from what
+  the API server's dry run of the write would leave, not from the
+  program's manifest, so a field the program leaves to someone else, such
+  as replicas an autoscaler sets, stays as it is. The same tiers decide
+  it, and the write asks again just before it is made. The cases Spelter
+  foresees: a StatefulSet whose claims retention policy deletes on a
+  scale-down, or a move of its ordinals; the history a StatefulSet, a
+  DaemonSet, a Deployment or a CronJob keeps of its revisions, ReplicaSets
+  or finished Jobs, which a lower limit, or one more revision at the
+  limit, cuts; a finished Job given a time to live, which deletes the Job
+  itself; and a released volume whose reclaim policy becomes Delete or
+  Recycle, which deletes the volume itself. An object the write has its
+  own controller delete is one the plan keeps, and is refused.
+- **What another controller does later because of an object the program
+  wrote** is outside the guarantee: an autoscaler that scales a
+  Deployment, an operator that acts on a custom resource, a finalizer's
+  effect outside the cluster. One exception, because data is at stake and
+  the plan can read it: an autoscaler the program declares or changes,
+  whose target is a StatefulSet that deletes claims on a scale-down and
+  whose most is below that StatefulSet's replicas, scales it down whatever
+  the metrics say. The plan names the claims and their data under the
+  autoscaler, and needs the word on it.
+
+A plan that deletes an object reads from the cluster what Kubernetes
+deletes along with it:
 
 - A namespace takes everything in it, owned or not. What names the
   namespace itself as owner outside it, such as a ClusterRoleBinding, a
@@ -368,10 +398,14 @@ what Kubernetes deletes along with it:
   as owner, a claim a pod owns, a ConfigMap that Secret owns. An object
   with several owners goes only once the last of them goes, as the
   garbage collector has it: one that something the plan keeps also owns
-  stays, and is not named.
+  stays, and is not named. So does one whose other owner is what
+  Kubernetes puts in every namespace, such as the `default`
+  ServiceAccount, or an owner of a kind the deployer may not list, which
+  may still be there.
 - A ServiceAccount takes its long-lived token Secrets, by their
   annotation, and a Service the Endpoints of its name, made by hand for a
-  Service without a selector: their controllers delete them by name.
+  Service without a selector: their controllers delete them by name,
+  whatever else owns them.
 - A CustomResourceDefinition takes its custom resources everywhere, and
   what they take. What names the definition itself as owner stays: the
   API server does not honour `Orphan` on a definition's deletion, so
@@ -380,58 +414,80 @@ what Kubernetes deletes along with it:
 - Any other cluster-scoped object takes nothing. What names it as owner
   can be in any namespace, and a plan does not read them all, so Spelter
   deletes it with `propagationPolicy: Orphan`: Kubernetes drops the owner
-  reference from what named it and leaves that.
+  reference from what named it and leaves that. An object that a
+  namespaced deletion takes and that a cluster-scoped one also owns goes
+  only if the cluster-scoped one goes first, so Spelter deletes that one
+  first.
 - A claim that goes takes its volume when the volume's reclaim policy is
-  Delete, and a VolumeSnapshot its content when the content's deletion
-  policy is Delete.
+  Delete, or Recycle, which scrubs it. The volume holds the data: its line
+  says the loss, and the claim's does not. A claim whose volume stays
+  loses nothing.
+- A VolumeSnapshot takes its content when the content's deletion policy is
+  Delete, and the content says the loss.
 - A rolling Deployment that makes way for its replacement is deleted with
   `Orphan`, so that its pods serve until the replacement is ready: what
   names it as owner stays, and only what its ReplicaSets and pods take
   goes, once the replacement retires them.
 
-An update can delete too, and its plan says so under the update as a
+`Orphan` leaves what names an object as owner only once the garbage
+collector watches that object's kind. It rereads discovery every thirty
+seconds, counted from the end of its last read, and a read that finds new
+kinds waits up to thirty more for their caches
+([`syncPeriod`](https://github.com/kubernetes/kubernetes/blob/v1.36.4/cmd/kube-controller-manager/app/core.go#L734-L746),
+[`Sync`](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/garbagecollector/garbagecollector.go#L190-L264)).
+Until then it neither orphans an object of a new kind nor keeps it: it
+deletes it later for a dangling owner. So before every `Orphan` deletion,
+while a definition was established less than 65 seconds ago and one of its
+objects names what goes as owner, or cannot be listed, Spelter waits, and
+the deploy says so: `waiting: deleting core/Namespace/-/shop with Orphan
+waits 41s more: ...`. A deployer that may not list definitions cannot
+tell, and does not wait.
+
+A write can delete too, and its plan says so under the write as a
 deletion's does, decided by the four tiers with the program's current
 word. A StatefulSet whose claims retention policy says `whenScaled:
 Delete` deletes the claims of each ordinal a scale-down, or a move of its
 ordinals, gives up, with their volumes: `~ db ... this also deletes
-core/PersistentVolumeClaim/shop/files-db-1, not declared by this stack,
-and the data in its volume`. The update asks again just before it is
-made.
+core/PersistentVolume/-/pvc-3f…, not declared by this stack, and the data
+in it`. A claim that something the plan keeps also owns stays, as the
+garbage collector has it.
 
 Then, for each object found, the plan decides in four tiers:
 
 | Tier | Case | What the plan does |
 | --- | --- | --- |
-| 1 | The plan keeps it: declares it, retains or forgets it, or a partial deploy leaves it alone. A claim the program keeps in a namespace it deletes; a custom resource kept by a definition it deletes; a claim kept by a StatefulSet whose policy deletes its claims; a volume kept by a claim that goes | Refused, naming both, whatever the program said. Nothing goes |
-| 2 | It holds data: a PersistentVolumeClaim, with the volume its deletion deletes; a VolumeSnapshot whose content its deletion deletes. No deletion in the plan that takes it carries the program's word | Refused, naming each with what it loses: `core/PersistentVolumeClaim/shop/files-db-0 (the data in its volume)` |
-| 2 | The same, and a deletion that takes it carries the word | Named: `this also deletes core/PersistentVolumeClaim/shop/files-db-0, not declared by this stack, and the data in its volume`. Its volume is named after it without a second loss: one disk is one loss |
-| 3 | Something could not be looked into: a kind the deployer may not list, or an API group whose service is not available, so that its discovery is stale, in a namespace the plan deletes; or a finalizer that no part of Kubernetes sets, whose controller acts when the object goes. The deletion does not carry the word, nor goes with one that does | Refused, saying what and why: `what could not be looked into: the Widget objects (widgets.example.org) in namespace shop (this identity may not list them)`, `what could not be looked into: what the finalizer example.org/drop on example.org/Database/shop/orders has its controller do (...)` |
+| 1 | The plan keeps it: declares it, retains or forgets it, or a partial deploy leaves it alone. A claim the program keeps in a namespace it deletes; a custom resource kept by a definition it deletes; a claim kept by a StatefulSet whose policy deletes its claims; a volume kept by a claim that goes; a Job a time to live given by the update deletes | Refused, naming both, whatever the program said. Nothing goes |
+| — | Another stack holds it: its annotations name another stack or stage, such as another stack's claim in this stack's namespace | Refused, whatever the program said: `... and that object is held by stack orders, stage prod` |
+| 2 | It holds data: a volume whose reclaim policy deletes or scrubs it, by itself or with its claim; a VolumeSnapshotContent whose deletion policy deletes it. No deletion or write in the plan that takes it carries the program's word | Refused, naming each with what it loses: `core/PersistentVolume/-/pvc-3f… (the data in it)` |
+| 2 | The same, and a deletion or write that takes it carries the word | Named: `this also deletes core/PersistentVolume/-/pvc-3f…, not declared by this stack, and the data in it` |
+| 3 | Something could not be looked into: a kind the deployer may not list, or an API group whose service is not available, so that its discovery is stale, in a namespace the plan deletes; or what the controller of a finalizer that no part of Kubernetes sets does when an object the plan does not declare goes with one it deletes. The deletion does not carry the word, nor goes with one that does | Refused, saying what and why: `what could not be looked into: the Widget objects (widgets.example.org) in namespace shop (this identity may not list them)`, `what could not be looked into: what the controller of finalizer example.org/drop does when example.org/Database/shop/orders goes (...)` |
 | 3 | The same, with the word | Named: `this also deletes what could not be looked into: ...` |
+| — | A declared object the program removes or replaces carries a finalizer that no part of Kubernetes sets | Named, not refused: `its controller acts when it goes: finalizer ingress.k8s.aws/resources; what that does is not shown` |
 | — | Something in the namespace of an object other than a namespace or a definition could not be looked into | Not refused: Spelter deletes the object and what goes with it one by one, each with `Orphan`, so that nothing it could not see follows, and the plan says so: `only what is named goes with it, and what could not be looked into stays: the Widget objects (widgets.example.org) in namespace shop (this identity may not list them)` |
-| 4 | Anything else the stack does not hold: a Secret, a StatefulSet or a custom resource made by hand, a mesh's certificate, a NetworkPolicy, a ResourceQuota, a LimitRange, a RoleBinding, a Lease an application made, an EndpointSlice or Endpoints made by hand | Named, not refused: `this also deletes core/Secret/shop/token, not declared by this stack`. Approving the plan is the consent. Beyond five of one kind, the text counts the rest; the plan in JSON names each |
+| 4 | Anything else the stack does not hold: a Secret, a StatefulSet or a custom resource made by hand, a claim whose volume stays, a mesh's certificate, a NetworkPolicy, a ResourceQuota, a LimitRange, a RoleBinding, a Lease an application made, an EndpointSlice or Endpoints made by hand | Named, not refused: `this also deletes core/Secret/shop/token, not declared by this stack`. Approving the plan is the consent. Beyond five of one kind, the text counts the rest; the plan in JSON names each, and data is never counted |
 | — | What a controller made for a workload or a Service by itself, told by the evidence on the object, and what Kubernetes puts in every namespace (the table below) | Not named. An ephemeral volume is scratch by definition, and a rollout deletes it without asking too |
 | — | What the stack declares and the same plan deletes | Its own change, not named again |
 | — | What is being deleted already, such as a ReplicaSet a replaced Deployment left, or a pod that is stopping | Not named, and not waited for: it goes whatever the plan does |
 | — | A deletion waits for an object the plan does not delete: a volume a claim is bound to, a claim a pod uses, which Kubernetes keeps until that goes | Refused while planning, naming what it would wait for |
 | — | A plan turns retention off, or says `.destroy()`, on what exists | Refuses nothing, and says what a later destroy of the stage will do, decided as that destroy would decide it: `removing it then also deletes ...`, or `removing it then is refused ...` in the destroy's own words, protection included. What this plan deletes itself is gone by then, the word another resource will carry at that destroy counts, and an object is said under the resource whose deletion takes it most directly |
 
-What is not named, and the evidence for each:
+What is not named, and the evidence Kubernetes writes on each:
 
-| Object | Not named when | Why |
+| Object | Not named when | Evidence |
 | --- | --- | --- |
-| Event | always | a record of what happened, which expires by itself within the hour |
-| `metrics.k8s.io` | always | a view of usage, not a stored object |
-| Endpoints | labelled `endpoints.kubernetes.io/managed-by: endpoint-controller` | the endpoints controller writes them for a Service with a selector |
-| EndpointSlice | labelled `endpointslice.kubernetes.io/managed-by` by the endpoint slice or mirroring controller | the controllers write them for a Service |
-| IPAddress | labelled `ipaddress.kubernetes.io/managed-by: ipallocator.k8s.io` | the address the API server allocated to a Service, released with it |
-| APIService | labelled `kube-aggregator.kubernetes.io/automanaged` | what the aggregator registers for a group that definitions serve |
-| Pod, ReplicaSet, Job, ControllerRevision, Lease | a controller's owner reference | what a controller made and makes again |
-| PersistentVolumeClaim | its controller is a pod, and its name the pod's and the volume's | a generic ephemeral volume, with its volume |
+| Event | always | a record of what happened, which the API server expires after `--event-ttl`, an hour by default |
+| `metrics.k8s.io` | always | a view of usage the metrics server serves, not a stored object |
+| Endpoints | labelled `endpoints.kubernetes.io/managed-by: endpoint-controller` | the endpoints controller's [`LabelManagedBy`](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/endpoint/endpoints_controller.go#L72-L76) on what it writes for a Service with a selector |
+| EndpointSlice | labelled `endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io` or `endpointslicemirroring-controller.k8s.io` | [`discovery/v1` LabelManagedBy](https://github.com/kubernetes/kubernetes/blob/v1.36.4/staging/src/k8s.io/api/discovery/v1/well_known_labels.go#L27), with the [slice](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/endpointslice/endpointslice_controller.go#L78) and [mirroring](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/endpointslicemirroring/endpointslicemirroring_controller.go#L68) controllers' names |
+| IPAddress | labelled `ipaddress.kubernetes.io/managed-by: ipallocator.k8s.io` | [`networking/v1` LabelManagedBy](https://github.com/kubernetes/kubernetes/blob/v1.36.4/staging/src/k8s.io/api/networking/v1/well_known_labels.go#L32), written by the API server's [allocator](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/registry/core/service/ipallocator/ipallocator.go#L45) for a Service |
+| APIService | labelled `kube-aggregator.kubernetes.io/automanaged: true` or `onstart` | the aggregator's [autoregister](https://github.com/kubernetes/kubernetes/blob/v1.36.4/staging/src/k8s.io/kube-aggregator/pkg/controllers/autoregister/autoregister_controller.go#L44-L50) controller, for a group that definitions serve |
+| Pod, ReplicaSet, Job, ControllerRevision, Lease | a controller owner reference | what a [controller](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/) made and makes again |
+| PersistentVolumeClaim | its controller is a pod, and its name the pod's and the volume's | a [generic ephemeral volume](https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/#persistentvolumeclaim-naming), with its volume |
 | ResourceClaim | its controller is a pod, and it has `resource.kubernetes.io/pod-claim-name` | a device claim made for its pod |
-| ServiceAccount `default`, ConfigMap `kube-root-ca.crt` | by that name | what Kubernetes puts in every namespace |
+| ServiceAccount `default`, ConfigMap `kube-root-ca.crt` | by that name | what the [service account controller](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/serviceaccount/serviceaccounts_controller.go#L59) and the [root CA publisher](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/certificates/rootcacertpublisher/publisher.go#L42) put in every namespace |
 
-Kubernetes' own finalizers do not need the word: the garbage collector's
-`orphan` and `foregroundDeletion`, `kubernetes.io/pvc-protection`,
+Kubernetes' own finalizers say nothing: the garbage collector's `orphan`
+and `foregroundDeletion`, `kubernetes.io/pvc-protection`,
 `kubernetes.io/pv-protection`, `kubernetes.io/pv-controller`, the CSI
 provisioner's and attacher's, `customresourcecleanup.apiextensions.k8s.io`,
 `service.kubernetes.io/load-balancer-cleanup`,
@@ -440,27 +496,36 @@ provisioner's and attacher's, `customresourcecleanup.apiextensions.k8s.io`,
 snapshot controller's. Each is in the
 [table](../crates/spelter-kubernetes/src/contents.rs) with what its
 controller does. Any other finalizer belongs to a controller someone
-installed, such as an operator that drops a database when its custom
-resource goes: what it does could not be looked into.
+installed, such as a cloud's load balancer controller on an Ingress, or an
+operator that drops a database when its custom resource goes. On a
+declared object the program removes or replaces, the plan names it under
+that removal, and refuses nothing for it. What the controller of such a
+finalizer does when its object goes is outside the guarantee: it may
+delete a load balancer, a database or an object anywhere, and the plan
+cannot show which. On an object that goes along with another, without
+being declared, it could not be looked into, and needs the word.
 
 So a program needs the word where data or something unseen would go: a
-namespace or a definition that takes a claim, a snapshot or an object an
-operator finalizes, a StatefulSet whose scale-down or removal deletes its
-claims, an object whose own finalizer is an operator's (an Ingress under a
-cloud's load balancer controller, a Gateway, a database custom resource),
-and a namespace in which the deployer may not list some kind. Removing a
-Deployment, a Service, a ConfigMap, a Secret, a ServiceAccount with its
-tokens, an Ingress without such a finalizer or a HorizontalPodAutoscaler
-needs none, and neither does destroying a namespace of such objects.
+namespace or a definition that takes a claim whose volume goes with it, a
+snapshot's content, or an object an operator finalizes; a StatefulSet
+whose scale-down or removal deletes its claims' volumes; an autoscaler
+that bounds such a StatefulSet below its replicas; a claim, however it is
+declared, whose volume its removal deletes; and a namespace in which the
+deployer may not list some kind. Removing a Deployment, a Service, a
+ConfigMap, a Secret, a ServiceAccount with its tokens, an Ingress, with an
+operator's finalizer or without, a custom resource an operator finalizes,
+or a HorizontalPodAutoscaler needs none, and neither does destroying a
+namespace of such objects.
 
-A claim, a volume, a StatefulSet and a CustomResourceDefinition hold
-nothing of their own beyond what is said above: what goes with them is
-named, and what holds data among it refuses.
+A claim, a StatefulSet and a CustomResourceDefinition hold nothing of their
+own beyond what is said above: what goes with them is named, and what
+holds data among it refuses. A volume holds the data, whether it goes with
+its claim or by itself.
 
 The program's word is `.destroy()` on the object that is deleted or
-updated, a plain `Object` included, recorded in state, so a removal and a
+written, a plain `Object` included, recorded in state, so a removal and a
 destroy of the stage read it there; deploy it before destroying. For a
-replacement and an update the program still declares the object, and what
+replacement and a write the program still declares the object, and what
 it says now counts. A namespace's `.destroy()` speaks for the namespace
 alone: what is declared in it keeps its own removal policy. A
 PersistentVolumeClaim, a PersistentVolume, a VolumeSnapshot, a
@@ -468,28 +533,40 @@ StatefulSet, a CustomResourceDefinition and any object a chart marks
 `helm.sh/resource-policy: keep` are retained when they are removed from
 the program or their stage is destroyed, unless the program says
 `.destroy()` on them; a dedicated namespace is kept when something kept is
-declared in it. A scope's policy only makes this stronger: a protecting
-scope protects them, and a destroying scope does not destroy them.
-`.retain()` keeps an object, in a dev session too. A chart's objects take
-Helm's policy. Delete a retained object yourself once its data may go. A
-refusal says what to write, for the deletion it is: a replacement that
-takes the old object's place cannot keep it, and is not told to, and a
-saved destroy is advised as a destroy.
+declared in it. An object whose manifest is an input, computed from
+another resource's output, has no kind until it is deployed, and is not
+retained by default: its removal is decided by what goes with it, so a
+claim's volume refuses it without the word. A scope's policy only makes
+this stronger: a protecting scope protects them, and a destroying scope
+does not destroy them. `.retain()` keeps an object, in a dev session too.
+A chart's objects take Helm's policy. Delete a retained object yourself
+once its data may go. A refusal says what to write, for the deletion it
+is: a replacement that takes the old object's place cannot keep it, and is
+not told to, and a saved destroy is advised as a destroy.
 
-A saved plan applies only if its deletions and updates take what the
-review showed, or less: an object the review named may be gone already,
-and nothing more may go. A deploy asks again just before it deletes or
-updates. What could not be looked into is compared by what it is, not by
-the reason a read gave.
+Nothing another stack holds goes with a deletion of this one: an object
+whose annotations name another stack or stage refuses the deletion that
+would take it, with the word or without.
 
-What a plan does not foresee: a rollout or a scale-down of a Deployment, a
-DaemonSet or a StatefulSet replaces pods, and an object someone made that
-names one of those pods as owner, other than its ephemeral volume, goes
-with it. A pod goes whenever its controller or the cluster decides, not
-only on a deploy, so a plan does not read what pods own on an update.
-What a custom resource owns goes with it only once the garbage collector
-watches the resource's kind, which it learns from discovery within thirty
-seconds of the definition appearing.
+A saved plan applies only if its deletions and writes take what the
+review showed, or less, and less means gone already: an object the review
+named that applying it would no longer take must be gone, and nothing more
+may go. A deploy asks again just before it deletes or writes, and refuses
+both what the plan did not show and what it showed going that now stays.
+What could not be looked into is compared by what it is, not by the
+reason a read gave.
+
+Outside the guarantee, beyond what other controllers do later:
+
+- What names a pod as owner is outside the guarantee, other than its
+  ephemeral volume: a rollout or a scale-down of a Deployment, a DaemonSet
+  or a StatefulSet replaces pods, and so do evictions and node failures,
+  whenever the cluster decides. A plan does not read what pods own. Never
+  make a pod the only owner of anything that holds data.
+- What another controller does on its own is outside the guarantee, such
+  as the helper pods a volume provisioner makes and deletes, and a
+  CronJob whose `concurrencyPolicy: Replace` deletes a running Job when the
+  next run starts.
 
 Reading a namespace takes two discovery calls, the namespace's claims and
 one list for each other kind that can be in it, made at once, and one call
@@ -501,7 +578,9 @@ twelve made 55 and took 25 to 31 ms, two more requests for each further
 deletion (the median of five; an unchanged plan of the same stage took
 4 to 9 ms). The check just before a deletion reads the namespace again,
 and so does the deletion of a namespaced object, to see whether anything
-in its namespace could not be looked into and it must go alone.
+in its namespace could not be looked into and it must go alone. An
+`Orphan` deletion lists the definitions, and the objects of each one
+younger than 65 seconds.
 
 An ID names one object. Changing the name, namespace, kind or API group
 of an object that holds data under its ID is refused, a namespace

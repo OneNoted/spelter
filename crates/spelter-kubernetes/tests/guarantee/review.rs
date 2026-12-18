@@ -14,12 +14,6 @@ use super::{
 };
 use crate::{Decl, Op, Pol, Step};
 
-/// Wait for a definition and no more: the garbage collector learns its
-/// kind within thirty seconds.
-fn established_now(tag: &str, plural: &str) -> Step {
-    Step::EstablishedNow(format!("{plural}.{}", group(tag)))
-}
-
 fn kubectl(args: &[&str]) -> Step {
     Step::Kubectl(args.iter().map(|a| (*a).to_owned()).collect())
 }
@@ -96,7 +90,7 @@ pub(super) fn more(book: &mut Book) {
             "namespace no word: cluster-scoped custom resource of a kind defined just before, owned by the namespace",
             vec![
                 Step::Create(crd(&t, "Tenant", "tenants", "Cluster")),
-                established_now(&t, "tenants"),
+                established(&t, "tenants"),
                 Step::Deploy(vec![
                     dedicated(&a, None),
                     obj("page", Some(&a), cm(&t, "page", None, vec![]), None),
@@ -122,7 +116,7 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Create(crd(&t, "Widget", "widgets", "Namespaced")),
-                established_now(&t, "widgets"),
+                established(&t, "widgets"),
                 Step::Deploy(vec![obj("reader", None, cluster_role(&t, &reader), None)]),
                 Step::Create(widget_owned(
                     &t,
@@ -147,21 +141,26 @@ pub(super) fn more(book: &mut Book) {
         for wait in [false, true] {
             let t = book.tag();
             let a = format!("{t}-a");
+            // Long before: as long as the garbage collector may take to
+            // watch a kind, two of its 30-second discovery syncs and the
+            // first list, so that the deployer needs no wait.
             let defined = if wait {
-                established(&t, "widgets")
+                vec![established(&t, "widgets"), Step::Sleep(65)]
             } else {
-                established_now(&t, "widgets")
+                vec![established(&t, "widgets")]
             };
             book.add(
                 format!(
                     "restricted deployer removes a ConfigMap: a Widget it may not list, owned by it, kind defined {}",
                     if wait { "long before" } else { "just before" }
                 ),
-                vec![
-                    Step::Create(namespace(&t, &a)),
-                    Step::Create(crd(&t, "Widget", "widgets", "Namespaced")),
+                [
+                    vec![
+                        Step::Create(namespace(&t, &a)),
+                        Step::Create(crd(&t, "Widget", "widgets", "Namespaced")),
+                    ],
                     defined,
-                    Step::Deploy(vec![
+                    vec![Step::Deploy(vec![
                         obj("parent", Some(&a), cm(&t, "parent", None, vec![]), None),
                         obj("page", Some(&a), cm(&t, "page", None, vec![]), None),
                     ]),
@@ -170,8 +169,9 @@ pub(super) fn more(book: &mut Book) {
                         "hidden",
                         &a,
                         vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
-                    )),
-                ],
+                    ))],
+                ]
+                .concat(),
                 Op::Deploy(vec![obj("page", Some(&a), cm(&t, "page", None, vec![]), None)]),
                 "go",
             );
@@ -187,7 +187,7 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Create(crd(&t, "Gadget", "gadgets", "Namespaced")),
-                established_now(&t, "gadgets"),
+                established(&t, "gadgets"),
                 Step::Deploy(vec![obj(
                     "widgets",
                     None,
@@ -222,7 +222,7 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Create(crd(&t, "Widget", "widgets", "Namespaced")),
-                established_now(&t, "widgets"),
+                established(&t, "widgets"),
                 Step::Deploy(vec![obj("web", Some(&a), deployment(&t, "web", false, "blue"), None)]),
                 Step::Create(widget_owned(
                     &t,
@@ -834,7 +834,9 @@ pub(super) fn more(book: &mut Book) {
                     json!({"metadata":{"ownerReferences":null}}),
                 )],
             ),
-            "go",
+            // Less than the review showed means gone already: a Secret that
+            // merely stops going stops the apply.
+            "refuse",
         );
         let t = book.tag();
         let a = format!("{t}-a");

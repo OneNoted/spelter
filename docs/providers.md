@@ -81,11 +81,12 @@ saving the reply.
 | `physical_key` | Return the exact address used by every operation. Apply the same naming and normalization rules. Use a public value. Saved plans require a concrete key beyond the default instance ID. |
 | `describe` | Project access and artifact digests without I/O. Support symbolic inputs. `Description::bindings_only()` explicitly reports no additional grants. The default is unreported and fails permission policy checks. |
 | `observe` | Locate the object using identity and props, even without attributes. Answer `None` for a missing object, or `Found` with its attributes and who holds it. Use an immutable service ID or ownership marker. Say only what the object shows; Spelter decides the rest from its state. Where the service names its objects itself and the request carries recorded attributes, answer for the object they name. Once it is gone, answer with an object that carries this resource's own marks if there is one, since that is the resource's object, and otherwise `None`, even when another object has taken its place. Without attributes, answer for whatever stands where a new object would go. Spelter makes a missing object again as a create: it asks again without attributes, and takes what it finds only as a first create would, refusing while planning unless the deploy allows adoption. |
-| `plan` | Validate without durable writes. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. Say with `.takes(...)` what an update deletes along with it, as `contents` says it for a deletion. |
+| `plan` | Validate without durable writes. Start with `request.forecast()` and use `.know(...)` for fields that can be predicted exactly. Leave other fields unknown. Say with `.takes(...)` what the service deletes because of the write, as `contents` says it for a deletion: an update, a create or an adoption that lands on an object already there, or a write that has the service act on another object. |
 | `apply` | Recheck the target and ownership, including on retries. Use service preconditions or atomic creation. Read private input only through `request.secrets` or private wiring. Return the confirmed attributes. |
 | `delete` | Use the recorded address and guard against another owner's replacement. An already missing object is a successful deletion. |
-| `holds` | Say what deleting the object destroys of its own, from the props alone, in words that finish "this also deletes ...": "the data in its volume". A plan prints it wherever it deletes or replaces the object. |
-| `contents` | Report what else the service deletes along with the object, deleted for the reason the request gives: every other object someone could miss, what could not be looked into, and what the deletion waits for. Read the service; never write; never refuse. See [what goes with a deletion](#say-what-goes-with-a-deletion). The default is nothing. |
+| `holds` | Say what deleting the object destroys of its own, from the props alone, in words that finish "this also deletes ...": "its log history". A plan prints it wherever it deletes or replaces the object, and refuses nothing for it: it is said, never decided. A loss that must be refused without the program's word goes in `contents`. |
+| `contents` | Report what else the service deletes along with the object, deleted for the reason the request gives: every other object someone could miss, what could not be looked into, what the deletion waits for, and what acts on the object as it goes. Read the service; never write; never refuse. See [what goes with a deletion](#say-what-goes-with-a-deletion). The default is nothing. |
+| `exists` | Say whether each object at the given addresses, which `contents` reported, is still there. A deletion asked again that no longer takes what the plan named may go ahead only for what is gone. The default answers that each is there. |
 | `list` | Enumerate visible objects across all pages when supported. |
 
 `Error::not_ready` requests a retry. Return a conflict for a failed
@@ -125,15 +126,22 @@ names with matching generations.
 
 Some services delete other objects along with one: a Kubernetes namespace
 takes everything in it, a definition its custom resources, a claim its
-volume. Some updates delete too: a StatefulSet's scale-down takes the
-claims of the ordinals it drops. A provider reports this, and the engine
-decides. The guarantee is that what a plan shows is exactly what the
-deploy deletes: every object that goes is named once, and nothing else
-goes.
+volume. Some writes delete too: a StatefulSet's scale-down takes the
+claims of the ordinals it drops, and a lower history limit the oldest
+revisions. A provider reports this, and the engine decides. The guarantee
+is that what a plan shows is exactly what the deploy deletes: every object
+that goes is named once, and nothing else goes. It covers what Spelter
+deletes and what the service deletes with it, and what an object's own
+controller deletes because of what the program writes to it; what another
+controller does later is outside it, and a provider's guide says so.
 
 - `holds` says what deleting the object destroys of its own, from its
-  props alone, in a few words that finish "this also deletes ...": "the
-  data in its volume".
+  props alone, in a few words that finish "this also deletes ...": "its
+  log history". It is said and never decided: nothing is refused for it.
+  What protects an object's own data is its removal policy, so retain a
+  kind that holds data by default. **A loss the plan must refuse without
+  the program's word goes in `contents`**, as the `loses` of the object
+  that holds the data, the deleted object itself included.
 - `contents` is asked with the deletion itself, a `Delete` with its
   reason: removed, replaced, or making way for a successor in its place.
   The reason is information only, for a provider that deletes
@@ -143,18 +151,31 @@ goes.
   `Inside`; what could not be looked into, as an `Unseen`; what it could
   not look into and leaves where it is, as `spared`; and what the
   deletion waits for, as `waits`. Core and the SDK name it the same.
-- An update's forecast says what the update deletes with
-  `Forecast::takes`, a `Contents` like a deletion's. The object itself
-  stays.
+- A write's forecast says what the write deletes with `Forecast::takes`,
+  a `Contents` like a deletion's: an update, a create that resumes an
+  interrupted one, an adoption, or a write that has the service act on
+  another object. Read what the service would leave, such as its dry run,
+  not the program's props. The object itself stays; one the write has the
+  service delete itself is reported at its own address, and the plan,
+  which keeps it, refuses.
 - An `Inside` has the object's physical address, in exactly the form its
   own `physical_key` gives, and its `destination` when that is not the
-  deleted object's. Make both with one function. Its `loses` says what it
-  holds of its own, which marks it as holding data: deleting it then needs
-  the program's word. Keep that narrow, or the word is said by habit, and
-  say one loss once: a volume that goes with its claim loses what the
-  claim already says. Its `with` names, by address at its destination,
-  what else must go for it to go: an object with two owners goes only
-  when the last goes. Its `kind` lets a plan count many of one kind.
+  deleted object's. Make both with one function. Its `loses` says what
+  data goes with it, which marks it as holding data: deleting it then
+  needs the program's word. Put the loss on the object that holds the
+  data, and only there: a volume whose reclaim policy deletes it says it,
+  and the claim bound to it does not. Keep it narrow, or the word is said
+  by habit. Its `with` names, by address at its destination, what else
+  must go for it to go: an object with two owners goes only when the last
+  goes. An owner in `with` whose own deletion does not report the object
+  lets it go rather than take it, so the engine deletes that owner first.
+  Its `held` says who else holds it, as `Holder::Claimed` words do: such
+  an object is never deleted, with the word or without. Its `acts` names
+  what acts on it as it goes, such as an operator's finalizer, which could
+  not be looked into. Its `kind` lets a plan count many of one kind.
+- `acts` on the `Contents` names what acts on the deleted object itself:
+  the plan says it under the deletion, that what it does is not shown, and
+  refuses nothing for it.
 - Leave out what the service made for the object by itself and nobody
   would miss, such as a deployment's pods, by evidence on each object
   rather than by its kind. Name everything else, owned or not, through
@@ -173,7 +194,9 @@ goes.
   does not delete it is refused rather than left waiting.
 - Answer in the same order every time. The engine asks for every deletion
   of a plan at once, so a provider can serve several from one read; it
-  asks again, alone, just before a deletion or an update.
+  asks again, alone, just before a deletion or a write. What it reports
+  then and the plan did not show is refused, and so is what the plan
+  showed that it no longer reports, unless `exists` says it is gone.
 
 Spelter matches each object at its own destination, or the destination of
 what it goes with, and decides in four tiers. An object the plan keeps,
@@ -190,7 +213,7 @@ not that word. A plan that only changes the choice says what a later
 destroy will take, or that it will be refused and why, decided as that
 destroy would decide it, and refuses nothing. A saved plan records whether
 it destroys the stage, and applies if it takes what its review showed or
-less.
+less, where less means gone already.
 
 Errors and words a provider returns are read by programs in every
 language. Say what to do, never a language's syntax, such as a Rust

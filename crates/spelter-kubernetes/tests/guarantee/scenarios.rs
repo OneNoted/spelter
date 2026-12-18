@@ -183,6 +183,8 @@ impl Book {
 
 #[path = "review.rs"]
 mod review;
+#[path = "scope.rs"]
+mod scope;
 
 fn word(pol: Option<Pol>) -> &'static str {
     match pol {
@@ -1606,9 +1608,10 @@ pub fn all() -> Vec<Scenario> {
                 ),
             ],
             Op::Deploy(vec![]),
-            // A controller acts on it as it goes: what could not be looked
-            // into, which needs the word.
-            "refuse",
+            // A controller acts on it as it goes: the plan names it under
+            // the object's own removal, and what it does is outside the
+            // guarantee.
+            "go",
         );
         // A tenant: a cluster-scoped custom resource that owns a namespace.
         let t = book.tag();
@@ -2027,6 +2030,11 @@ pub fn all() -> Vec<Scenario> {
     // 14. The review of the fifth attempt. Appended, so earlier tags keep
     // their meaning.
     review::more(&mut book);
+
+    // 15. The scope of the guarantee: each row of the table of machinery,
+    // what other controllers delete on a change to their own object, and
+    // what the guide puts outside the guarantee.
+    scope::more(&mut book);
 
     book.all
 }
