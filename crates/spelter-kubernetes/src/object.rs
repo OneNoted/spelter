@@ -410,6 +410,63 @@ fn owned(object: &DynamicObject, owner: &str, attrs: Option<&ObjectAttrs>) -> bo
         && attrs.is_none_or(|a| object.metadata.uid.as_deref() == Some(&a.uid))
 }
 
+/// Whether an earlier generation of this stack and stage wrote the object
+/// and let it go: a deploy that removed it, or a destroy of the stage,
+/// kept it. It carries that generation's owner and this stack's stack
+/// annotation, which Spelter writes on everything it applies.
+fn released(object: &DynamicObject, owner: Owner<'_>) -> bool {
+    let annotations = object.annotations();
+    annotations
+        .get(OWNER)
+        .is_some_and(|earlier| earlier != owner.instance)
+        && annotations.get(STACK) == Some(&owner.stack())
+}
+
+/// Take back an object that this stack released: its earlier generation's
+/// field manager becomes this one's, so that applying the same fields again
+/// is no conflict with itself. Pinned to the UID and revision that the
+/// adoption checked.
+async fn take_back(
+    api: &Api<DynamicObject>,
+    manifest: &Manifest,
+    object: &DynamicObject,
+    owner: Owner<'_>,
+) -> Result<DynamicObject> {
+    let Some(earlier) = object.annotations().get(OWNER) else {
+        return Ok(object.clone());
+    };
+    let (earlier, manager) = (
+        format!("spelter-{earlier}"),
+        format!("spelter-{}", owner.instance),
+    );
+    let mut operations = vec![
+        json!({"op":"test","path":"/metadata/uid","value":object.metadata.uid}),
+        json!({"op":"test","path":"/metadata/resourceVersion","value":object.metadata.resource_version}),
+    ];
+    let fields = object
+        .metadata
+        .managed_fields
+        .as_deref()
+        .unwrap_or_default();
+    for (index, entry) in fields.iter().enumerate() {
+        if entry.manager.as_deref() == Some(&earlier) {
+            let path = format!("/metadata/managedFields/{index}/manager");
+            operations.push(json!({"op":"test","path":path,"value":earlier}));
+            operations.push(json!({"op":"replace","path":path,"value":manager}));
+        }
+    }
+    if operations.len() == 2 {
+        return Ok(object.clone());
+    }
+    api.patch(
+        manifest.name(),
+        &PatchParams::default(),
+        &Patch::<Value>::Json(serde_json::from_value(json!(operations))?),
+    )
+    .await
+    .map_err(classify)
+}
+
 // Report the path in the admission projection without disclosing a
 // substituted command argument, environment value or credential reference.
 fn differing_field(before: &Value, after: &Value) -> String {
@@ -843,6 +900,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         Ok(props.manifest.key())
     }
 
+    fn holds(&self, props: &crate::ObjectProps) -> Option<String> {
+        props.manifest.holds()
+    }
+
     async fn observe(&self, req: Observe<'_, R>) -> Result<Option<Found<ObjectAttrs>>> {
         let manifest = &req.props.manifest;
         if !self.definition_present(req.props).await? {
@@ -861,16 +922,25 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         }))
     }
 
+    async fn released(&self, req: Observe<'_, R>) -> Result<bool> {
+        let manifest = &req.props.manifest;
+        let api = self.api(manifest).await?;
+        let object = api.get_opt(manifest.name()).await.map_err(classify)?;
+        Ok(object.is_some_and(|object| released(&object, req.identity.into())))
+    }
+
     async fn plan(&self, req: Planning<'_, R>) -> Result<Forecast<R>> {
         let Some(props) = req.props else {
             return Ok(req.forecast());
         };
         let manifest = &props.manifest;
         let name = manifest.name().to_owned();
-        if req
-            .prior
-            .is_some_and(|prior| prior.props.manifest.key() != manifest.key())
+        if let Some(prior) = &req.prior
+            && prior.props.manifest.key() != manifest.key()
         {
+            if let Some(refusal) = manifest.succeeds(&prior.props.manifest) {
+                return Err(refusal);
+            }
             return Ok(Forecast::<R>::replace().know(|out| &out.name, &name));
         }
         if !self.definition_present(props).await? {
@@ -936,7 +1006,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
     async fn apply(&self, req: Apply<'_, R>) -> Result<ObjectAttrs> {
         let manifest = &req.props.manifest;
         let api = self.api(manifest).await?;
-        let current = api.get_opt(manifest.name()).await.map_err(classify)?;
+        let mut current = api.get_opt(manifest.name()).await.map_err(classify)?;
         if req.prior.is_some() && current.is_none() {
             return Err(Error::conflict(format!(
                 "{} disappeared during an update. Plan again",
@@ -944,17 +1014,25 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             )));
         }
         if let Some(object) = &current {
-            let adopting = req.adopting
-                && manifest.kind() != "Namespace"
-                && !object.annotations().contains_key(OWNER)
-                && req
-                    .attrs
-                    .is_some_and(|attrs| object.metadata.uid.as_deref() == Some(&attrs.uid));
+            // Adoption takes the object that planning observed, and only one
+            // that no Spelter stack wrote, or that this one let go. A
+            // namespace takes everything in it with it, so only this stack's
+            // own is taken.
+            let unchanged = req
+                .attrs
+                .is_some_and(|attrs| object.metadata.uid.as_deref() == Some(&attrs.uid));
+            let foreign =
+                manifest.kind() != "Namespace" && !object.annotations().contains_key(OWNER);
+            let taking_back = released(object, req.identity.into());
+            let adopting = req.adopting && unchanged && (foreign || taking_back);
             if !adopting && !owned(object, req.identity.instance, req.attrs) {
                 return Err(Error::conflict(format!(
                     "{} changed ownership or UID",
                     manifest.key()
                 )));
+            }
+            if adopting && taking_back {
+                current = Some(take_back(&api, manifest, object, req.identity.into()).await?);
             }
         }
         let (restarts, left) = if deployment(manifest) {

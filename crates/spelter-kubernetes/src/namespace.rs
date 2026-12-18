@@ -51,11 +51,17 @@ pub(crate) struct Keys<R: Resource> {
 
 /// The scope and dependencies of workloads in one Kubernetes namespace.
 ///
-/// [`Namespace::stage`] creates a dedicated namespace. Deleting it also
-/// deletes objects added outside this stack, and every claim's data in it,
-/// so it is retained when its stage is destroyed unless the program says
-/// otherwise with [`destroy`](Namespace::destroy). Use
-/// [`Namespace::existing`] when another team or stack owns the namespace.
+/// [`Namespace::stage`] creates a dedicated namespace. Kubernetes deletes
+/// everything in a namespace with it, so a dedicated namespace is kept
+/// when its stage is destroyed if the program declares in it something
+/// that is kept, such as a PersistentVolumeClaim. One that holds only what
+/// can be recreated goes with its stage. [`destroy`](Namespace::destroy)
+/// lets it go whatever it holds. Use [`Namespace::existing`] when another
+/// team or stack owns the namespace.
+///
+/// What a stage kept can be taken back: deploying it again is refused until
+/// the deploy says `--adopt`, which takes back the namespace and the
+/// objects in it that this stack and stage wrote.
 ///
 /// Workloads may bind ConfigMaps, Secrets and Services declared later in
 /// the program. Spelter completes them once the program has finished, at
@@ -87,8 +93,24 @@ pub struct Namespace {
 #[derive(Default)]
 struct Removal {
     chosen: Option<RemovalPolicy>,
-    /// Something that holds data was declared in it.
-    holds_data: bool,
+    /// What is declared in it and kept on removal, by its ID, with the
+    /// reason it is kept.
+    kept: Vec<(String, &'static str)>,
+}
+
+/// The policy a resource is added with: its own choice, else whichever of
+/// its scope's and its type's keeps more, as `Scope::add` decides it.
+fn effective(
+    own: Option<RemovalPolicy>,
+    scope: RemovalPolicy,
+    default: RemovalPolicy,
+) -> RemovalPolicy {
+    use RemovalPolicy::{Destroy, Protect, Retain};
+    own.unwrap_or(match (scope, default) {
+        (Protect, _) | (_, Protect) => Protect,
+        (Retain, _) | (_, Retain) => Retain,
+        (Destroy, Destroy) => Destroy,
+    })
 }
 
 impl Namespace {
@@ -110,19 +132,42 @@ impl Namespace {
 
     /// Own the namespace, including Kubernetes' cascading deletion of
     /// **everything** in it. Use only for a namespace dedicated to the stack.
-    /// It is retained when its stage is destroyed, unless the program says
-    /// otherwise with [`destroy`](Self::destroy).
+    /// It goes with its stage unless the program declares in it something
+    /// that is kept: then it is kept too, since deleting it would delete
+    /// that. [`destroy`](Self::destroy) and [`protect`](Self::protect)
+    /// choose otherwise.
     #[track_caller]
     pub fn dedicated(cx: &Scope, name: impl Into<String>) -> Result<Self> {
         let name = name.into();
         let manifest =
             Manifest::new(json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name}}))?;
-        let ns = Self::new(cx, name, Some(cx.reference::<Object>("Namespace")));
+        let ns = Self::new(cx, name.clone(), Some(cx.reference::<Object>("Namespace")));
         let (scope, removal) = (at_caller(cx), ns.removal.clone());
+        // Everything declared in the namespace is declared while the
+        // program runs, before this. What a workload declares with it once
+        // the program has settled follows the workload.
+        //
+        // The invariant: a plan never calls retained an object inside a
+        // namespace that the same plan deletes. A namespace that something
+        // kept is declared in is kept too, and one declared to go refuses
+        // to hold anything kept.
         cx.on_settle(move || {
-            let namespace = Object::new("Namespace", manifest).adopt_if(false);
-            let chosen = removal.lock().unwrap().chosen;
-            scope.add(match chosen {
+            let removal = removal.lock().unwrap();
+            let kept = &removal.kept;
+            if removal.chosen == Some(RemovalPolicy::Destroy) && !kept.is_empty() {
+                let kept = kept
+                    .iter()
+                    .map(|(id, why)| format!("{id} ({why})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "namespace {name} is declared to go with its stage (.destroy()), and Kubernetes deletes everything in it with it, but {kept} in it would be kept on removal: a plan would call them retained while the namespace's deletion takes them. Keep the namespace, or let them go: say .destroy() on the namespace before adding to it, and on whatever keeps itself or is kept by its scope"
+                );
+            }
+            let namespace = Object::new("Namespace", manifest)
+                .adopt_if(false)
+                .kept_by_default(!kept.is_empty());
+            scope.add(match removal.chosen {
                 Some(policy) => removal_policy(namespace, policy),
                 None => namespace,
             });
@@ -132,11 +177,13 @@ impl Namespace {
     }
 
     /// Delete a dedicated namespace, and everything in it, when its stage
-    /// is destroyed or it is removed, instead of retaining it. For a stage
-    /// whose data may go with it, such as a demo. What holds data in it
-    /// then goes too, and a plan lists each, rather than call one retained
-    /// that the namespace's deletion takes anyway. Say it when the
-    /// namespace is created, before anything is added to it.
+    /// is destroyed or it is removed, even if what is in it holds data. For
+    /// a stage whose data may go with it, such as a demo. What holds data
+    /// in it then goes too, and a plan lists each with what it holds,
+    /// rather than call one retained that the namespace's deletion takes
+    /// anyway. Say it when the namespace is created, before anything is
+    /// added to it. Something in it that the program keeps by its own
+    /// choice, or its scope's, is refused.
     pub fn destroy(self) -> Self {
         self.removal_policy(RemovalPolicy::Destroy)
     }
@@ -147,30 +194,44 @@ impl Namespace {
     }
 
     fn removal_policy(self, policy: RemovalPolicy) -> Self {
-        let mut removal = self.removal.lock().unwrap();
-        if removal.holds_data && policy == RemovalPolicy::Destroy {
-            let name = self.name.clone();
-            self.cx.on_settle(move || {
-                bail!("namespace {name} is to be destroyed, but something that holds data was added to it first and would be retained while the namespace takes it. Say .destroy() when you create the namespace, before you add to it")
-            });
-        }
-        removal.chosen = Some(policy);
-        drop(removal);
+        self.removal.lock().unwrap().chosen = Some(policy);
         self
     }
 
-    /// An object declared in this namespace. In a namespace that may go,
-    /// what holds data goes with it.
+    /// Note something declared in this namespace with its own policy, if it
+    /// chose one, and its type's default.
+    fn note(&self, id: &str, own: Option<RemovalPolicy>, default: RemovalPolicy) {
+        if effective(own, self.cx.removal_policy(), default) == RemovalPolicy::Destroy {
+            return;
+        }
+        let why = match own {
+            Some(RemovalPolicy::Protect) => "protected",
+            Some(_) => "retained",
+            None if default != RemovalPolicy::Destroy => "holds data",
+            None => "kept by its scope",
+        };
+        self.removal.lock().unwrap().kept.push((id.to_owned(), why));
+    }
+
+    /// An object declared in this namespace. In a namespace declared to go,
+    /// what holds data goes with it unless it chose for itself.
     pub(crate) fn follow(&self, object: Object) -> Object {
-        if !object.holds_data() {
-            return object;
-        }
-        let mut removal = self.removal.lock().unwrap();
-        removal.holds_data = true;
-        match removal.chosen {
-            Some(RemovalPolicy::Destroy) => object.destroy(),
+        let own = object.declaration().removal();
+        let object = match self.removal.lock().unwrap().chosen {
+            Some(RemovalPolicy::Destroy) if own.is_none() && object.holds_data() => {
+                object.destroy()
+            }
             _ => object,
-        }
+        };
+        let own = object.declaration().removal();
+        self.note(object.declaration().id(), own, object.default_removal());
+        object
+    }
+
+    /// A workload declared in this namespace, with its own policy if it
+    /// chose one. What goes with it follows it.
+    pub(crate) fn note_workload(&self, id: &str, own: Option<RemovalPolicy>) {
+        self.note(id, own, RemovalPolicy::Destroy);
     }
 
     /// Give each stage a dedicated namespace. Preserve case and separators
@@ -242,7 +303,7 @@ impl Namespace {
     ) -> Result<Handle<Object>> {
         let manifest = self.manifest(id, serde_json::to_value(object)?)?;
         let object = Object::new(id, manifest).after(self.parent.iter().map(|p| &p.name));
-        Ok(self.cx.add(removal_policy(self.follow(object), removal)))
+        Ok(self.cx.add(self.follow(removal_policy(object, removal))))
     }
 
     #[track_caller]

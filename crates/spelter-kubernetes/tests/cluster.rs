@@ -1260,13 +1260,12 @@ async fn a_change_refused_in_place_is_named_before_what_a_new_object_would_meet(
 }
 
 /// What cannot be recreated is kept unless the program says otherwise: a
-/// claim moved to another name, and on destroy, the namespace with the
-/// claims in it, one of which only Kubernetes created, and a definition
-/// with a custom resource someone else made of it.
+/// claim the program moves to another ID, and on destroy, the namespace
+/// with the claims in it, one of which only Kubernetes created, and a
+/// definition with a custom resource someone else made of it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -> Result<()> {
-    use spelter::Disposition;
     let ns = format!("retain-{}", std::process::id());
     let group = format!("{ns}.spelter.test");
     let state = MemoryState::new();
@@ -1280,7 +1279,7 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
                 let (name, group) = (name.clone(), group.clone());
                 async move {
                     let namespace = Namespace::dedicated(&cx, name)?;
-                    namespace.apply("data", json!({"apiVersion":"v1","kind":"PersistentVolumeClaim",
+                    namespace.apply(claim, json!({"apiVersion":"v1","kind":"PersistentVolumeClaim",
                         "metadata":{"name":claim},"spec":{"accessModes":["ReadWriteOnce"],
                             "resources":{"requests":{"storage":"1Mi"}}}}))?;
                     let labels = json!({"app":"db"});
@@ -1327,20 +1326,16 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
     )?;
     kubectl(&["create", "-f", theirs.path().to_str().unwrap()]);
 
-    // Moving the claim to another name replaces it and keeps the old one.
+    // Moving the claim to another ID keeps the old one where it is.
     let moved = app("moved");
     let plan = moved.plan(&options).await?;
-    let change = plan.change("data").unwrap();
-    assert_eq!(change.action, Action::Replace, "{}", plan.render(false));
-    assert!(
-        !change.removals.is_empty()
-            && change
-                .removals
-                .iter()
-                .all(|r| r.disposition == Disposition::Retain),
+    assert_eq!(
+        plan.change("data").unwrap().action,
+        Action::Forget,
         "{}",
         plan.render(false)
     );
+    assert_eq!(plan.change("moved").unwrap().action, Action::Create);
     moved.deploy(&options).await?;
     assert!(exists("pvc", "data") && exists("pvc", "moved"));
 
@@ -1405,8 +1400,404 @@ async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> R
         let change = plan.change(id).unwrap();
         assert_eq!(change.action, Action::Delete, "{}", plan.render(false));
     }
+    let shown = plan.render(false);
+    for goes in ["the data in its volume", "everything in it"] {
+        assert!(
+            shown.contains(&format!("this also deletes {goes}")),
+            "{shown}"
+        );
+    }
     app.destroy(&options).await?;
     assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    Ok(())
+}
+
+fn claim(name: &str) -> serde_json::Value {
+    json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name},
+        "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}})
+}
+
+fn uid(ns: &str, object: &str) -> String {
+    kubectl(&["-n", ns, "get", object, "-o", "jsonpath={.metadata.uid}"])
+}
+
+fn present(ns: &str, object: &str) -> bool {
+    !kubectl(&["-n", ns, "get", object, "--ignore-not-found", "-o", "name"]).is_empty()
+}
+
+/// An ID names one object. Turning a StatefulSet into a Deployment under
+/// its ID, or a Deployment into a StatefulSet, is refused, and the plan says
+/// to give the new object its own ID. Then the old object leaves the stack
+/// under the policy it was deployed with: the StatefulSet, which holds its
+/// claims, is kept, and the Deployment goes. A name change of what can be
+/// recreated is still a replacement.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn an_id_names_one_object_and_the_old_one_leaves_by_its_own_policy() -> Result<()> {
+    let ns = format!("kinds-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let labels = |app: &str| json!({"app":app});
+    let stateful = move |name: &str, replicas: u32| {
+        json!({"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":name},
+            "spec":{"replicas":replicas,"serviceName":name,"selector":{"matchLabels":labels(name)},
+                "template":{"metadata":{"labels":labels(name)},"spec":{"containers":[
+                    {"name":"db","image":ALPINE,"command":["sh","-c",IDLE],
+                        "volumeMounts":[{"name":"files","mountPath":"/files"}]}]}},
+                "volumeClaimTemplates":[{"metadata":{"name":"files"},"spec":{
+                    "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}]}})
+    };
+    let deployment = move |name: &str| {
+        json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":name},
+            "spec":{"replicas":0,"selector":{"matchLabels":labels(name)},
+                "template":{"metadata":{"labels":labels(name)},"spec":{"containers":[
+                    {"name":"web","image":ALPINE}]}}}})
+    };
+    // 1: db is a StatefulSet and web a Deployment. 2: each is turned into
+    // the other under its ID. 3: each new object has its own ID.
+    let app = |step: u8| {
+        let name = ns.clone();
+        Stack::new("kinds")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::existing(&cx, name);
+                    let (db, web) = if step == 3 {
+                        ("db-deployment", "web-store")
+                    } else {
+                        ("db", "web")
+                    };
+                    if step == 1 {
+                        ns.apply(db, stateful("db", 1))?;
+                        ns.apply(web, deployment("web"))?;
+                    } else {
+                        ns.apply(db, deployment("db"))?;
+                        ns.apply(web, stateful("web", 0))?;
+                    }
+                    let page = if step == 1 { "page" } else { "page-two" };
+                    ns.apply(
+                        "page",
+                        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":page}}),
+                    )?;
+                    Ok(())
+                }
+            })
+    };
+    app(1).deploy(&options).await?;
+    wait_for("the StatefulSet's claim", || present(&ns, "pvc/files-db-0"));
+    let before = [uid(&ns, "statefulset/db"), uid(&ns, "deployment/web")];
+
+    let swapped = app(2);
+    let error = swapped.plan(&options).await.unwrap_err().to_string();
+    for (from, to) in [
+        ("apps/StatefulSet", "apps/Deployment"),
+        ("apps/Deployment", "apps/StatefulSet"),
+    ] {
+        assert!(
+            error.contains(from) && error.contains(to) && error.contains("different objects"),
+            "{error}"
+        );
+    }
+    assert!(error.contains("its own ID"), "{error}");
+    assert!(swapped.deploy(&options).await.is_err());
+    assert_eq!(
+        [uid(&ns, "statefulset/db"), uid(&ns, "deployment/web")],
+        before
+    );
+
+    let separate = app(3);
+    let plan = separate.plan(&options).await?;
+    let shown = plan.render(false);
+    assert_eq!(plan.change("db").unwrap().action, Action::Forget, "{shown}");
+    assert_eq!(
+        plan.change("web").unwrap().action,
+        Action::Delete,
+        "{shown}"
+    );
+    assert_eq!(
+        plan.change("page").unwrap().action,
+        Action::Replace,
+        "{shown}"
+    );
+    separate.deploy(&options).await?;
+    assert_eq!(uid(&ns, "statefulset/db"), before[0]);
+    assert!(present(&ns, "pvc/files-db-0"));
+    assert!(!present(&ns, "deployment/web"));
+    assert!(present(&ns, "deployment/db") && present(&ns, "statefulset/web"));
+    assert!(present(&ns, "configmap/page-two") && !present(&ns, "configmap/page"));
+    assert!(separate.plan(&options).await?.is_noop());
+    separate.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// A stage with nothing to keep goes with its namespace, as Links does,
+/// and deploys again as if it had never been there.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_stage_that_keeps_nothing_goes_with_its_namespace_and_deploys_again() -> Result<()> {
+    use spelter_kubernetes::Deployment;
+    let ns = format!("again-{}", std::process::id());
+    let name = ns.clone();
+    let options = Options::stage("test");
+    let app = Stack::new("again")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?;
+                ns.config_map("page", [("greeting", "hello")])?;
+                ns.add(
+                    Deployment::new("idle")
+                        .image(ALPINE)
+                        .command(["sh", "-c", IDLE]),
+                )?;
+                Ok(())
+            }
+        });
+    for _ in 0..2 {
+        app.deploy(&options).await?;
+        assert!(app.plan(&options).await?.is_noop());
+        let plan = app.plan_destroy(&options).await?;
+        for change in &plan.changes {
+            assert_eq!(change.action, Action::Delete, "{}", plan.render(false));
+        }
+        app.destroy(&options).await?;
+        assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    }
+    Ok(())
+}
+
+/// A stage with a claim keeps the claim and its namespace when it is
+/// destroyed. Deploying it again is refused until the deploy says
+/// `--adopt`, which takes both back with the data on the claim.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_kept_stage_is_taken_back_with_adopt_and_its_data() -> Result<()> {
+    let ns = format!("back-{}", std::process::id());
+    let name = ns.clone();
+    let options = Options::stage("test");
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("test")
+    };
+    let app = Stack::new("back")
+        .provide(Kubernetes::context(context()))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?;
+                ns.apply("data", claim("data"))?;
+                let labels = json!({"app":"app"});
+                ns.apply("app", json!({"apiVersion":"apps/v1","kind":"Deployment",
+                    "metadata":{"name":"app"},
+                    "spec":{"selector":{"matchLabels":labels},"strategy":{"type":"Recreate"},
+                        "template":{"metadata":{"labels":labels},"spec":{
+                            "containers":[{"name":"app","image":ALPINE,"command":["sh","-c",IDLE],
+                                "volumeMounts":[{"name":"data","mountPath":"/data"}]}],
+                            "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]}}}}))?;
+                Ok(())
+            }
+        });
+    let running = || {
+        wait_for("one running pod", || {
+            kubectl(&[
+                "-n",
+                &ns,
+                "get",
+                "pods",
+                "--field-selector=status.phase=Running",
+                "-o",
+                "name",
+            ])
+            .lines()
+            .count()
+                == 1
+        })
+    };
+    app.deploy(&options).await?;
+    running();
+    kubectl(&[
+        "-n",
+        &ns,
+        "exec",
+        "deploy/app",
+        "--",
+        "sh",
+        "-c",
+        "echo kept > /data/marker",
+    ]);
+    let before = [
+        kubectl(&["get", "namespace", &ns, "-o", "jsonpath={.metadata.uid}"]),
+        uid(&ns, "pvc/data"),
+    ];
+
+    let plan = app.plan_destroy(&options).await?;
+    let shown = plan.render(false);
+    assert_eq!(
+        plan.change("Namespace").unwrap().action,
+        Action::Forget,
+        "{shown}"
+    );
+    assert_eq!(
+        plan.change("data").unwrap().action,
+        Action::Forget,
+        "{shown}"
+    );
+    assert_eq!(
+        plan.change("app").unwrap().action,
+        Action::Delete,
+        "{shown}"
+    );
+    app.destroy(&options).await?;
+    assert!(present(&ns, "pvc/data") && !present(&ns, "deployment/app"));
+
+    let error = app.plan(&options).await.unwrap_err().to_string();
+    assert!(
+        error.contains("kept by an earlier deploy or destroy of this stack and stage")
+            && error.contains("--adopt"),
+        "{error}"
+    );
+    assert!(app.deploy(&options).await.is_err());
+    app.deploy(&adopting).await?;
+    let after = [
+        kubectl(&["get", "namespace", &ns, "-o", "jsonpath={.metadata.uid}"]),
+        uid(&ns, "pvc/data"),
+    ];
+    assert_eq!(after, before);
+    running();
+    let marker = kubectl(&["-n", &ns, "exec", "deploy/app", "--", "cat", "/data/marker"]);
+    assert_eq!(marker.trim(), "kept");
+    assert!(app.plan(&options).await?.is_noop());
+    app.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// A claim cannot change its name under one ID: the program gives the new
+/// claim its own ID and the old one is kept. Going back to the old ID finds
+/// the kept claim, which `--adopt` takes back as it was.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_claim_renamed_and_renamed_back_is_taken_back_with_adopt() -> Result<()> {
+    let ns = format!("rename-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("test")
+    };
+    let app = |id: &'static str, name: &'static str| {
+        let namespace = ns.clone();
+        Stack::new("rename")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let namespace = namespace.clone();
+                async move {
+                    Namespace::existing(&cx, namespace).apply(id, claim(name))?;
+                    Ok(())
+                }
+            })
+    };
+    app("data", "data").deploy(&options).await?;
+    let original = uid(&ns, "pvc/data");
+
+    let error = app("data", "moved")
+        .plan(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("different objects") && error.contains("its own ID"),
+        "{error}"
+    );
+
+    let moved = app("moved", "moved");
+    let plan = moved.plan(&options).await?;
+    assert_eq!(plan.change("data").unwrap().action, Action::Forget);
+    assert_eq!(plan.change("moved").unwrap().action, Action::Create);
+    moved.deploy(&options).await?;
+    assert!(present(&ns, "pvc/data") && present(&ns, "pvc/moved"));
+
+    let back = app("data", "data");
+    let error = back.plan(&options).await.unwrap_err().to_string();
+    assert!(
+        error.contains("kept by an earlier deploy or destroy of this stack and stage")
+            && error.contains("--adopt"),
+        "{error}"
+    );
+    back.deploy(&adopting).await?;
+    assert_eq!(uid(&ns, "pvc/data"), original);
+    assert!(present(&ns, "pvc/moved"));
+    assert!(back.plan(&options).await?.is_noop());
+    back.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// A claim the program lets go says, wherever a plan shows it, that its
+/// data goes with it: when the program opts out of keeping it, and when it
+/// is removed.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
+    use spelter::RemovalPolicy;
+    let ns = format!("letgo-claim-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |id: &'static str, removal: Option<RemovalPolicy>| {
+        let namespace = ns.clone();
+        Stack::new("optout")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let namespace = namespace.clone();
+                async move {
+                    let ns = Namespace::existing(&cx, namespace);
+                    match removal {
+                        Some(removal) => ns.apply_with(id, claim(id), removal)?,
+                        None => ns.apply(id, claim(id))?,
+                    };
+                    Ok(())
+                }
+            })
+    };
+    app("data", None).deploy(&options).await?;
+    let opted = app("data", Some(RemovalPolicy::Destroy));
+    let plan = opted.plan(&options).await?;
+    let shown = plan.render(false);
+    assert_eq!(plan.change("data").unwrap().retain, Some(false), "{shown}");
+    let line = shown.find("delete on removal").expect(&shown);
+    assert!(
+        shown[line..].contains("deletes the data in its volume"),
+        "{shown}"
+    );
+    opted.deploy(&options).await?;
+
+    let moved = app("moved", Some(RemovalPolicy::Destroy));
+    let plan = moved.plan(&options).await?;
+    let shown = plan.render(false);
+    assert_eq!(
+        plan.change("data").unwrap().action,
+        Action::Delete,
+        "{shown}"
+    );
+    assert!(
+        shown.contains("this also deletes the data in its volume"),
+        "{shown}"
+    );
+    moved.deploy(&options).await?;
+    assert!(!present(&ns, "pvc/data") && present(&ns, "pvc/moved"));
+    moved.destroy(&options).await?;
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
     Ok(())
 }
 

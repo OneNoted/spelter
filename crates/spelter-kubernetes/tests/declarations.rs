@@ -942,3 +942,196 @@ async fn what_holds_data_follows_a_namespace_that_may_go() -> Result<()> {
     assert!(error.contains("before"), "{error}");
     Ok(())
 }
+
+fn claim(name: &str) -> Value {
+    json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name},
+        "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}})
+}
+
+/// One thing a stage's namespace can hold, for the tests below.
+#[derive(Clone, Copy, Debug)]
+enum Content {
+    Settings,
+    KeptSettings,
+    Claim,
+    ClaimLetGo,
+    Workload,
+    KeptWorkload,
+    StatefulSet,
+    KeptByHelm,
+}
+
+const CONTENTS: [Content; 8] = [
+    Content::Settings,
+    Content::KeptSettings,
+    Content::Claim,
+    Content::ClaimLetGo,
+    Content::Workload,
+    Content::KeptWorkload,
+    Content::StatefulSet,
+    Content::KeptByHelm,
+];
+
+/// A stage whose namespace makes `choice`, on a scope with `scope`, and
+/// holds `content`. Each is declared after the namespace is created.
+fn stage(
+    choice: Option<spelter::RemovalPolicy>,
+    scope: Option<spelter::RemovalPolicy>,
+    content: Content,
+) -> spelter::App {
+    use spelter::{RemovalPolicy, ResourceExt};
+    Stack::new("data").program(move |cx| async move {
+        let cx = match scope {
+            Some(policy) => cx.with_removal_policy(policy),
+            None => cx,
+        };
+        let ns = Namespace::stage(&cx)?;
+        let ns = match choice {
+            Some(RemovalPolicy::Destroy) => ns.destroy(),
+            Some(RemovalPolicy::Protect) => ns.protect(),
+            _ => ns,
+        };
+        let labels = json!({"app":"db"});
+        match content {
+            Content::Settings => drop(ns.config_map("settings", [("mode", "demo")])?),
+            Content::KeptSettings => drop(ns.apply_with(
+                "settings",
+                json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"settings"}}),
+                RemovalPolicy::Retain,
+            )?),
+            Content::Claim => drop(ns.apply("data", claim("data"))?),
+            Content::ClaimLetGo => {
+                drop(ns.apply_with("data", claim("data"), RemovalPolicy::Destroy)?)
+            }
+            Content::Workload => drop(ns.add(Deployment::new("web").image("web"))?),
+            Content::KeptWorkload => drop(ns.add(Deployment::new("web").image("web").retain())?),
+            Content::StatefulSet => drop(ns.apply(
+                "db",
+                json!({"apiVersion":"apps/v1",
+                "kind":"StatefulSet","metadata":{"name":"db"},
+                "spec":{"serviceName":"db","selector":{"matchLabels":labels},
+                    "template":{"metadata":{"labels":labels},"spec":{"containers":[
+                        {"name":"db","image":"db"}]}}}}),
+            )?),
+            Content::KeptByHelm => drop(ns.install(Bundle::new(
+                "chart",
+                [json!({"apiVersion":"v1","kind":"ConfigMap",
+                    "metadata":{"name":"kept","annotations":{"helm.sh/resource-policy":"keep"}}})],
+            )?)?),
+        }
+        Ok(())
+    })
+}
+
+/// A dedicated namespace is kept only when something kept is declared in
+/// it, by default or by the program's choice, and goes with its stage
+/// otherwise.
+#[tokio::test]
+async fn a_namespace_is_kept_only_when_something_kept_is_declared_in_it() -> Result<()> {
+    use spelter::RemovalPolicy;
+    for (content, kept) in [
+        (Content::Settings, false),
+        (Content::ClaimLetGo, false),
+        (Content::Workload, false),
+        (Content::KeptSettings, true),
+        (Content::Claim, true),
+        (Content::KeptWorkload, true),
+        (Content::StatefulSet, true),
+        (Content::KeptByHelm, true),
+    ] {
+        let document = stage(None, None, content)
+            .document(&Options::stage("dev"))
+            .await?;
+        let namespace = document.resource("Namespace").unwrap();
+        assert_eq!(
+            (namespace.retain, namespace.protect),
+            (kept, false),
+            "{content:?}"
+        );
+    }
+    // A scope's policy keeps the namespace as it keeps anything else.
+    for (policy, expected) in [
+        (RemovalPolicy::Retain, (true, false)),
+        (RemovalPolicy::Protect, (false, true)),
+        (RemovalPolicy::Destroy, (false, false)),
+    ] {
+        let document = stage(None, Some(policy), Content::Settings)
+            .document(&Options::stage("dev"))
+            .await?;
+        let namespace = document.resource("Namespace").unwrap();
+        assert_eq!(
+            (namespace.retain, namespace.protect),
+            expected,
+            "{policy:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A namespace declared to go refuses to hold what is kept, by its own
+/// choice or its scope's, and names both.
+#[tokio::test]
+async fn a_namespace_declared_to_go_refuses_to_hold_what_is_kept() {
+    use spelter::RemovalPolicy;
+    for (scope, content, id) in [
+        (None, Content::KeptSettings, "settings"),
+        (None, Content::KeptWorkload, "web"),
+        (Some(RemovalPolicy::Retain), Content::Settings, "settings"),
+        (Some(RemovalPolicy::Protect), Content::Workload, "web"),
+    ] {
+        let error = stage(Some(RemovalPolicy::Destroy), scope, content)
+            .document(&Options::stage("dev"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("namespace data-dev") && error.contains(&format!("{id} (")),
+            "{content:?} {scope:?}: {error}"
+        );
+    }
+}
+
+/// The invariant: a plan never calls retained an object inside a namespace
+/// that the same plan deletes. Whatever the namespace chooses, its scope
+/// says and it holds, the program is either refused or every object in a
+/// namespace that goes goes too.
+#[tokio::test]
+async fn nothing_kept_is_declared_inside_a_namespace_that_goes() -> Result<()> {
+    use spelter::RemovalPolicy;
+    let policies = [
+        None,
+        Some(RemovalPolicy::Destroy),
+        Some(RemovalPolicy::Retain),
+        Some(RemovalPolicy::Protect),
+    ];
+    let mut accepted = 0;
+    for choice in policies {
+        for scope in policies {
+            for content in CONTENTS {
+                let Ok(document) = stage(choice, scope, content)
+                    .document(&Options::stage("dev"))
+                    .await
+                else {
+                    continue;
+                };
+                accepted += 1;
+                let namespace = document.resource("Namespace").unwrap();
+                if namespace.retain || namespace.protect {
+                    continue;
+                }
+                for resource in &document.resources {
+                    let inside = resource.inputs.props.as_plain().is_some_and(|props| {
+                        props["manifest"]["metadata"]["namespace"] == "data-dev"
+                    });
+                    assert!(
+                        !inside || !(resource.retain || resource.protect),
+                        "{} is kept in a namespace that goes: {choice:?} {scope:?} {content:?}",
+                        resource.id
+                    );
+                }
+            }
+        }
+    }
+    assert!(accepted > 64, "{accepted}");
+    Ok(())
+}

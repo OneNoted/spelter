@@ -820,6 +820,7 @@ impl Namespace {
         let name = dns(&id);
         // What is completed at the settle step keeps this source location.
         let scope = at_caller(&self.cx);
+        self.note_workload(&id, Resource::declaration(&workload).removal());
         let (rust, port, ready) = (workload.rust(), workload.port(), workload.reports_ready());
         let first = workload.runs_first();
         let given = D::Resource::grants(&self.cx)?;

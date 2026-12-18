@@ -208,17 +208,120 @@ impl Manifest {
                 | ("apiextensions.k8s.io", "CustomResourceDefinition")
         )
     }
+
+    /// What deleting the object takes with it, to finish "this also
+    /// deletes ...", or `None` for an object whose deletion loses nothing
+    /// it holds. Kubernetes' own defaults apply where the manifest says
+    /// nothing.
+    pub(crate) fn holds(&self) -> Option<String> {
+        let value = &self.0;
+        match (self.group_version().0, self.kind()) {
+            ("", "PersistentVolumeClaim") => Some("the data in its volume".into()),
+            // A volume declared by hand is retained by default. Deleting a
+            // volume whose policy is Delete deletes the storage behind it.
+            ("", "PersistentVolume") => match value["spec"]["persistentVolumeReclaimPolicy"]
+                .as_str()
+                .unwrap_or("Retain")
+            {
+                "Delete" => Some("the storage behind it".into()),
+                "Recycle" => Some("the data on it, which Recycle scrubs".into()),
+                _ => None,
+            },
+            ("apps", "StatefulSet") => {
+                let templates = value["spec"]["volumeClaimTemplates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|template| template["metadata"]["name"].as_str())
+                    .map(|claim| format!("{claim}-{}-*", self.name()))
+                    .collect::<Vec<_>>();
+                if templates.is_empty() {
+                    return None;
+                }
+                let claims = templates.join(", ");
+                let policy = &value["spec"]["persistentVolumeClaimRetentionPolicy"]["whenDeleted"];
+                Some(if policy == "Delete" {
+                    format!(
+                        "its pods and its claims {claims}, with the data in their volumes \
+                         (persistentVolumeClaimRetentionPolicy whenDeleted: Delete)"
+                    )
+                } else {
+                    format!(
+                        "its pods, but not its claims {claims}: Kubernetes keeps them, with \
+                         their data (persistentVolumeClaimRetentionPolicy whenDeleted: Retain)"
+                    )
+                })
+            }
+            ("apiextensions.k8s.io", "CustomResourceDefinition") => {
+                let spec = &value["spec"];
+                let kind = spec["names"]["kind"].as_str().unwrap_or("object");
+                let plural = spec["names"]["plural"].as_str().unwrap_or_default();
+                let group = spec["group"].as_str().unwrap_or_default();
+                Some(format!(
+                    "every {kind} ({plural}.{group}) in the cluster, in every namespace"
+                ))
+            }
+            ("", "Namespace") => {
+                Some("everything in it, including what this stack does not declare".into())
+            }
+            _ => None,
+        }
+    }
+
+    /// Why this object cannot take the place of `before`, the object last
+    /// deployed under the same ID, or `None` if it can. An ID names one
+    /// object. A change of kind or API group makes another object, and so
+    /// does a change of name or namespace of one that holds data: a
+    /// replacement would delete or keep the old object by the new one's
+    /// removal policy. A name or namespace change of what can be recreated,
+    /// such as a Job whose name follows its template, stays a replacement.
+    pub(crate) fn succeeds(&self, before: &Manifest) -> Option<Error> {
+        let same_kind =
+            self.kind() == before.kind() && self.group_version().0 == before.group_version().0;
+        if same_kind && !before.holds_data() {
+            return None;
+        }
+        let why = if same_kind {
+            format!(
+                "{} holds data, which replacing it would delete or keep by the new object's removal policy rather than its own",
+                before.key()
+            )
+        } else {
+            "a change of kind is not a change to the object".into()
+        };
+        let namespace = if before.kind() == "Namespace" {
+            ". A namespace from Namespace::dedicated has the ID \"Namespace\" in its scope: \
+             declare the new one on a scope of its own, as in \
+             `Namespace::dedicated(&cx.scope(\"next\"), \"next\")`, so that it and what is in it \
+             have IDs of their own"
+        } else {
+            ""
+        };
+        Some(Error::conflict(format!(
+            "{} and {} are different objects: an ID names one object, and {why}. Declare the new \
+             object under its own ID. The old one then leaves the stack under the removal policy \
+             it was last deployed with{namespace}",
+            before.key(),
+            self.key(),
+        )))
+    }
 }
 
 /// One graph node for each object, including objects expanded from charts.
 /// Dependencies are ordinary references and are never sent to the API.
 ///
 /// An object whose deletion loses what cannot be recreated is retained
-/// when it is removed, replaced or its stage is destroyed, unless the
-/// program says otherwise on it with
-/// [`destroy`](spelter::ResourceExt::destroy): a PersistentVolumeClaim, a
-/// PersistentVolume, a StatefulSet, a CustomResourceDefinition, a
-/// Namespace, and any object that Helm would keep.
+/// when it is removed or its stage is destroyed, unless the program says
+/// otherwise on it with [`destroy`](spelter::ResourceExt::destroy): a
+/// PersistentVolumeClaim, a PersistentVolume, a StatefulSet, a
+/// CustomResourceDefinition, and any object that Helm would keep. So is a
+/// Namespace declared as an object, since what is in it is not known here.
+/// A namespace from [`Namespace::dedicated`](crate::Namespace::dedicated)
+/// is kept only when something kept is declared in it.
+///
+/// An ID names one object: a change of its kind or API group is refused,
+/// and so is a change of name or namespace of one that holds data. Give the
+/// new object its own ID.
 #[derive(Clone, Debug)]
 pub struct Object {
     declaration: Declaration,
@@ -261,6 +364,13 @@ impl Object {
     /// Whether deleting it loses what cannot be recreated.
     pub(crate) fn holds_data(&self) -> bool {
         self.holds_data
+    }
+
+    /// Whether it is kept on removal where neither it nor its scope says,
+    /// for a namespace that knows what is declared in it.
+    pub(crate) fn kept_by_default(mut self, kept: bool) -> Self {
+        self.holds_data = kept;
+        self
     }
 
     /// Declare a `Kubernetes.Object` with this ID: its name within the stack.
