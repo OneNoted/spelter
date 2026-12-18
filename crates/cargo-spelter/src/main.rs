@@ -33,6 +33,24 @@ fn configure_wasm_flags(cargo: &mut Command) {
     }
 }
 
+fn configure_runtime_flags(cargo: &mut Command) {
+    let flag = "--cfg spelter_function";
+    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
+        let mut all: Vec<String> = encoded
+            .split('\x1f')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect();
+        all.extend(["--cfg", "spelter_function"].map(str::to_owned));
+        cargo.env("CARGO_ENCODED_RUSTFLAGS", all.join("\x1f"));
+    } else if let Ok(plain) = env::var("RUSTFLAGS") {
+        cargo.env("RUSTFLAGS", format!("{plain} {flag}"));
+    } else {
+        let existing = env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default();
+        cargo.env("CARGO_BUILD_RUSTFLAGS", format!("{existing} {flag}").trim());
+    }
+}
+
 enum Entry {
     Standalone,
     Cargo,
@@ -55,6 +73,9 @@ struct Project<'a> {
     /// The program declares Cloudflare Workers: it depends on
     /// `spelter-cloudflare`, and its binary is also built for WebAssembly.
     worker: bool,
+    /// The program declares Kubernetes workloads: it depends on
+    /// `spelter-kubernetes`, and its binary is also built for Linux musl.
+    kubernetes: bool,
 }
 
 fn configured_bin(table: &toml::Table) -> io::Result<Option<String>> {
@@ -103,6 +124,7 @@ fn project(start: &Path) -> io::Result<Option<Project<'_>>> {
                 entry,
                 features,
                 worker: declares_workers(&table),
+                kubernetes: depends_on(&table, "spelter-kubernetes"),
             }))
         };
         if let Some(name) = configured_bin(&table)? {
@@ -239,6 +261,53 @@ impl Project<'_> {
             cargo.arg("--features").arg(feature);
         }
         Ok(cargo)
+    }
+
+    /// Build the stack's binary for Linux musl in local dev mode, to run
+    /// beside the native host build on `cargo spelter dev`.
+    fn kubernetes_build(&self) -> io::Result<Option<Command>> {
+        let target = match env::consts::ARCH {
+            "x86_64" => "x86_64-unknown-linux-musl",
+            "aarch64" => "aarch64-unknown-linux-musl",
+            _ => return Ok(None),
+        };
+        let target_dir = sdk::workspace_target(self.dir).join("spelter/kubernetes");
+        let mut cargo = sdk::cargo_in(self.dir, &target_dir);
+        configure_runtime_flags(&mut cargo);
+        if let Ok(jobs) = env::var("CARGO_BUILD_JOBS")
+            && let Ok(n) = jobs.parse::<usize>()
+        {
+            cargo.env("CARGO_BUILD_JOBS", (n / 2).max(2).to_string());
+        }
+        let linker_var = format!(
+            "CARGO_TARGET_{}_LINKER",
+            target.to_ascii_uppercase().replace('-', "_")
+        );
+        if env::var_os(&linker_var).is_none() {
+            cargo.env(linker_var, "rust-lld");
+        }
+        cargo
+            .args([
+                "build",
+                "--quiet",
+                "--no-default-features",
+                "--target",
+                target,
+                "--message-format=json",
+                "--config",
+                "profile.dev.debug=0",
+                "--config",
+                "profile.dev.strip=\"debuginfo\"",
+            ])
+            .args(["--bin", self.entry.binary(), "--manifest-path"])
+            .arg(self.dir.join("Cargo.toml"));
+        if sdk::is_ci() {
+            cargo.arg("--locked");
+        }
+        for feature in self.features.iter().flatten() {
+            cargo.arg("--features").arg(feature);
+        }
+        Ok(Some(cargo))
     }
 
     /// Type-check the stack's binary as its Workers are built: for
@@ -442,16 +511,19 @@ fn run() -> io::Result<ExitCode> {
     // Cargo may replace this executable during a long first build. Linux
     // reports a deleted inode as "/path (deleted)" once that happens.
     let launcher = env::current_exe()?;
-    let is_worker_dev = project.worker
-        && args.first().is_some_and(|a| a == "dev")
+    let is_dev = args.first().is_some_and(|a| a == "dev")
         && !args
             .iter()
             .take_while(|a| *a != "--")
             .any(|a| a == "--prepare" || a == "--help" || a == "-h");
-    let (exe, prebuilt_wasm) = if is_worker_dev {
-        build_worker_dev(&project)?
+    let (exe, prebuilt_wasm, prebuilt_kube) = if is_dev && project.worker {
+        let (exe, wasm) = build_worker_dev(&project)?;
+        (exe, wasm, None)
+    } else if is_dev && project.kubernetes {
+        let (exe, kube) = build_kubernetes_dev(&project)?;
+        (exe, None, kube)
     } else {
-        (build(&project)?, None)
+        (build(&project)?, None, None)
     };
     let mut stack = Command::new(exe);
     stack
@@ -465,6 +537,11 @@ fn run() -> io::Result<ExitCode> {
         stack.env("SPELTER_PREBUILT_WASM", wasm);
     } else {
         stack.env_remove("SPELTER_PREBUILT_WASM");
+    }
+    if let Some(kube) = prebuilt_kube {
+        stack.env("SPELTER_PREBUILT_KUBE_BIN", kube);
+    } else {
+        stack.env_remove("SPELTER_PREBUILT_KUBE_BIN");
     }
     #[cfg(unix)]
     {
@@ -533,6 +610,64 @@ fn build_worker_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBu
         _ => None,
     };
     Ok((native?, wasm))
+}
+
+/// Compile the native stack binary and its Linux musl pod binary in parallel on
+/// `cargo spelter dev`. Any musl failure is ignored here so the stack binary's
+/// own builder re-runs and prints its crate-level diagnostic.
+fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let Some(mut kube_cmd) = project.kubernetes_build()? else {
+        return Ok((build(project)?, None));
+    };
+    let bin = project.entry.binary().to_owned();
+    let mut kube_child = kube_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+    let stdout = kube_child.as_mut().and_then(|child| child.stdout.take());
+    let reader = stdout.map(|out| {
+        std::thread::spawn(move || {
+            let mut executable = None;
+            for line in io::BufReader::new(out)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == bin.as_str()
+                    && message["target"]["kind"][0] == "bin"
+                    && let Some(path) = message["executable"].as_str()
+                {
+                    executable = Some(PathBuf::from(path));
+                }
+            }
+            executable
+        })
+    });
+    let native = build(project);
+    if native.is_err() {
+        if let Some(child) = kube_child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = reader {
+            let _ = handle.join();
+        }
+        return Err(native.unwrap_err());
+    }
+    let kube = match (kube_child, reader) {
+        (Some(mut child), Some(handle)) => {
+            let ok = child.wait().is_ok_and(|status| status.success());
+            let path = handle.join().ok().flatten();
+            ok.then_some(path).flatten()
+        }
+        _ => None,
+    };
+    Ok((native?, kube))
 }
 
 fn main() -> ExitCode {

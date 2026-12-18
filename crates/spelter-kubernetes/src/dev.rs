@@ -204,7 +204,7 @@ impl Service {
         }
     }
 
-    async fn forward(&self, cluster: &Cluster, port: u16) -> Result<(Child, u16)> {
+    async fn forward(&self, cluster: &Cluster, port: u16, announce: bool) -> Result<(Child, u16)> {
         let local = if port == 0 {
             String::new()
         } else {
@@ -220,6 +220,7 @@ impl Service {
                 &format!("{local}:{}", self.port),
             ])
             .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .context("forwarding a Kubernetes service")?;
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -233,7 +234,9 @@ impl Service {
             .and_then(|(p, _)| p.parse::<u16>().ok())
             .ok_or_else(|| Error::msg("kubectl did not report a loopback port"))?;
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-        eprintln!("{} at http://127.0.0.1:{port}", self.name);
+        if announce {
+            eprintln!("{} at http://127.0.0.1:{port}", self.name);
+        }
         Ok((child, port))
     }
 
@@ -255,12 +258,163 @@ impl Service {
     }
 }
 
-async fn prepare(command: &mut Command) -> Result<Document> {
-    let output = command
+/// Keep the user's loopback port open across rollouts while `kubectl port-forward`
+/// reconnects to newly rolled pods on ephemeral backend ports.
+struct ForwardProxy {
+    port: u16,
+    upstream: tokio::sync::watch::Sender<(u64, std::net::SocketAddr)>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ForwardProxy {
+    async fn bind(port: u16, backend_port: u16) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .context("binding local port for Kubernetes dev")?;
+        let port = listener.local_addr()?.port();
+        let initial = std::net::SocketAddr::from(([127, 0, 0, 1], backend_port));
+        let (upstream, rx) = tokio::sync::watch::channel((0u64, initial));
+        let task = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let rx = rx.clone();
+                tokio::spawn(proxy_connection(client, rx));
+            }
+        });
+        Ok(Self {
+            port,
+            upstream,
+            task,
+        })
+    }
+
+    fn switch(&self, backend_port: u16) {
+        let next = self.upstream.borrow().0 + 1;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], backend_port));
+        let _ = self.upstream.send((next, addr));
+    }
+}
+
+impl Drop for ForwardProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn proxy_connection(
+    mut client: tokio::net::TcpStream,
+    mut rx: tokio::sync::watch::Receiver<(u64, std::net::SocketAddr)>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut initial = vec![0u8; 16 * 1024];
+    let first_len = match timeout(Duration::from_millis(50), client.read(&mut initial)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => return,
+        Ok(Ok(n)) => Some(n),
+        Err(_) => None,
+    };
+    let Some(first_len) = first_len else {
+        let addr = rx.borrow().1;
+        if let Ok(mut backend) = tokio::net::TcpStream::connect(addr).await {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+        }
+        return;
+    };
+    let initial = &initial[..first_len];
+    let mut reply = vec![0u8; 16 * 1024];
+    for attempt in 0..2 {
+        let (generation, addr) = *rx.borrow_and_update();
+        let mut connected = tokio::net::TcpStream::connect(addr).await.ok();
+        let response_len = if let Some(backend) = connected.as_mut() {
+            if backend.write_all(initial).await.is_ok() {
+                match backend.read(&mut reply).await {
+                    Ok(n) if n > 0 => Some(n),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let (Some(mut backend), Some(n)) = (connected, response_len) {
+            if client.write_all(&reply[..n]).await.is_ok() {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+            }
+            return;
+        }
+        if attempt == 0 {
+            // The previous pod may have stopped accepting on SIGTERM right
+            // before the rollout switched port-forward to the replacement pod.
+            let changed = timeout(Duration::from_secs(2), async {
+                while rx.borrow().0 == generation {
+                    if rx.changed().await.is_err() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await;
+            if matches!(changed, Ok(true)) {
+                continue;
+            }
+        }
+        return;
+    }
+}
+
+fn current_binary_name() -> Option<String> {
+    let path = env::current_exe().ok()?;
+    let stem = path.file_stem()?.to_string_lossy();
+    Some(stem.strip_suffix(" (deleted)").unwrap_or(&stem).to_owned())
+}
+
+async fn prepare(
+    sources: &CargoWorkspace,
+    bin_name: Option<&str>,
+    stage: &str,
+) -> Result<Document> {
+    let (exe, prebuilt) = if let Some(bin) = bin_name {
+        let mut native =
+            std::pin::pin!(sources.compile_stack(|tool| std::process::Command::new(tool)));
+        let mut musl = std::pin::pin!(crate::image::prebuild_dev_binary(sources, bin));
+        loop {
+            tokio::select! {
+                res = &mut native => {
+                    let exe = res.map_err(|_| Error::msg("build failed. Keeping the last successful deployment"))?;
+                    let prebuilt = musl.await;
+                    break (exe, prebuilt);
+                }
+                prebuilt = &mut musl => {
+                    let exe = native.await.map_err(|_| Error::msg("build failed. Keeping the last successful deployment"))?;
+                    break (exe, prebuilt);
+                }
+            }
+        }
+    } else {
+        let exe = sources
+            .compile_stack(|tool| std::process::Command::new(tool))
+            .await
+            .map_err(|_| Error::msg("build failed. Keeping the last successful deployment"))?;
+        (exe, None)
+    };
+    let mut command = Command::new(exe);
+    command
+        .args([
+            "dev",
+            "--provider",
+            "kubernetes",
+            "--stage",
+            stage,
+            "--prepare",
+        ])
         .stdout(Stdio::piped())
-        .spawn()?
-        .wait_with_output()
-        .await?;
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    if let Some(prebuilt) = prebuilt {
+        command.env("SPELTER_PREBUILT_KUBE_BIN", prebuilt);
+    } else {
+        command.env_remove("SPELTER_PREBUILT_KUBE_BIN");
+    }
+    let output = command.spawn()?.wait_with_output().await?;
     if !output.status.success() {
         bail!("build failed. Keeping the last successful deployment");
     }
@@ -284,8 +438,8 @@ async fn session(
     let mut service = Service::find(&doc, function)?;
     cluster.start().await?;
     cluster.deploy(app, stage, doc).await?;
-    let (mut forward, port) = service.forward(cluster, port).await?;
     if let DevTarget::Command { program, args } = target {
+        let (mut forward, port) = service.forward(cluster, port, true).await?;
         let mut command = Command::new(program);
         cluster.provider.kind()?.configure(&mut command);
         command
@@ -306,42 +460,43 @@ async fn session(
         return Ok(());
     }
 
+    let (mut forward, backend_port) = service.forward(cluster, 0, false).await?;
+    let proxy = ForwardProxy::bind(port, backend_port).await?;
+    eprintln!("{} at http://127.0.0.1:{}", service.name, proxy.port);
+
     let sources = CargoWorkspace::discover(std::process::Command::new("cargo")).await?;
     let mut changes = sources.changes()?;
-    let mut build = Command::from(sources.command(|tool| std::process::Command::new(tool))?);
-    build
-        .args([
-            "dev",
-            "--provider",
-            "kubernetes",
-            "--stage",
-            stage,
-            "--prepare",
-        ])
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
+    let bin_name = current_binary_name();
     let mut logs = service.logs(cluster)?;
     loop {
         tokio::select! {
             result = forward.wait() => {
-                eprintln!("port forwarding stopped ({}), reconnecting",result?);
-                (forward,_) = service.forward(cluster,port).await?;
+                eprintln!("port forwarding stopped ({}), reconnecting", result?);
+                let (next_forward, backend_port) = service.forward(cluster, 0, false).await?;
+                proxy.switch(backend_port);
+                forward = next_forward;
             }
             Some(()) = changes.changed() => {
-                eprintln!("Rebuilding {}…",app.name());
+                eprintln!("Rebuilding {}…", app.name());
                 let deployed = async {
-                    let doc = prepare(&mut build).await?;
-                    let next = Service::find(&doc,function)?;
-                    cluster.deploy(app,stage,doc).await?;
+                    let doc = prepare(&sources, bin_name.as_deref(), stage).await?;
+                    let next = Service::find(&doc, function)?;
+                    cluster.deploy(app, stage, doc).await?;
                     Ok::<_, Error>(next)
                 }.await;
                 match deployed {
                     Err(error) => eprintln!("{error}"),
                     Ok(next) => {
                         let _ = logs.kill().await;
-                        let _ = forward.kill().await;
+                        let name_changed = next.name != service.name;
                         service = next;
-                        (forward,_) = service.forward(cluster,port).await?;
+                        let (next_forward, backend_port) = service.forward(cluster, 0, false).await?;
+                        proxy.switch(backend_port);
+                        let _ = forward.kill().await;
+                        forward = next_forward;
+                        if name_changed {
+                            eprintln!("{} at http://127.0.0.1:{}", service.name, proxy.port);
+                        }
                         logs = service.logs(cluster)?;
                     }
                 }

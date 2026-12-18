@@ -64,7 +64,14 @@ mod rollout;
 spelter::manages!(Kubernetes: Object, Delivery, RandomSecret);
 
 /// The SHA-256 of `bytes`, in hex: the same digest a deploy records for an
-/// artifact.
+/// artifact. Uses the hardware-accelerated digest in deployer builds and
+/// pure-Rust `sha2` inside pod binaries where `ring` is not linked.
+#[cfg(not(spelter_function))]
+fn sha(bytes: &[u8]) -> String {
+    spelter::Artifact::content_digest(bytes)
+}
+
+#[cfg(spelter_function)]
 fn sha(bytes: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(bytes)
@@ -77,8 +84,14 @@ fn sha(bytes: &[u8]) -> String {
 mod tests {
     #[test]
     fn the_digest_is_the_one_a_deploy_records() {
+        use sha2::Digest;
         for bytes in [&b""[..], b"links", &[0; 1000]] {
+            let pure: String = sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
             assert_eq!(super::sha(bytes), spelter::Artifact::content_digest(bytes));
+            assert_eq!(pure, spelter::Artifact::content_digest(bytes));
         }
     }
 }

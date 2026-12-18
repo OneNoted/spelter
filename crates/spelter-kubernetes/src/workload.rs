@@ -528,7 +528,7 @@ pub trait Kind: ObjectKind + Send {
         false
     }
     /// The object around the pod template.
-    fn render(&self, name: &str, template: Value) -> Result<Value>;
+    fn render(&self, name: &str, template: Value, dev: bool) -> Result<Value>;
     /// The name and port a caller reaches it at.
     fn endpoint(&self) -> Result<(String, u16)> {
         bail!("{} has no Service", self.parts().id())
@@ -592,7 +592,7 @@ impl<B: Bindings<Pod>> Kind for Deployment<B> {
     fn reports_ready(&self) -> bool {
         Kind::port(self).is_none()
     }
-    fn render(&self, name: &str, template: Value) -> Result<Value> {
+    fn render(&self, name: &str, template: Value, dev: bool) -> Result<Value> {
         let serving = matches!(self.handler, Some(Handler::Serve(_)));
         let ready = self.rollout.ready.clone();
         rollout(
@@ -601,6 +601,7 @@ impl<B: Bindings<Pod>> Kind for Deployment<B> {
             ready.or(serving.then(|| READY_PATH.into())),
             name,
             template,
+            dev,
         )
     }
     fn endpoint(&self) -> Result<(String, u16)> {
@@ -624,13 +625,14 @@ impl Kind for Deployment<Image> {
     fn port(&self) -> Option<u16> {
         self.rollout.port
     }
-    fn render(&self, name: &str, template: Value) -> Result<Value> {
+    fn render(&self, name: &str, template: Value, dev: bool) -> Result<Value> {
         rollout(
             &self.rollout,
             self.rollout.port,
             self.rollout.ready.clone(),
             name,
             template,
+            dev,
         )
     }
     fn endpoint(&self) -> Result<(String, u16)> {
@@ -669,7 +671,7 @@ macro_rules! jobs {
             fn runs_first(&self) -> bool {
                 $kind::runs_first_(self)
             }
-            fn render(&self, name: &str, template: Value) -> Result<Value> {
+            fn render(&self, name: &str, template: Value, _dev: bool) -> Result<Value> {
                 $kind::render_(self, name, template)
             }
         }
@@ -690,7 +692,7 @@ macro_rules! jobs {
             fn runs_first(&self) -> bool {
                 $kind::runs_first_(self)
             }
-            fn render(&self, name: &str, template: Value) -> Result<Value> {
+            fn render(&self, name: &str, template: Value, _dev: bool) -> Result<Value> {
                 $kind::render_(self, name, template)
             }
         }
@@ -1116,11 +1118,12 @@ fn complete<K: Kind>(
     // Programs and libraries write temporary files. The root stays
     // read-only, and the scratch space goes with the pod.
     mount(&mut template, "tmp", "/tmp", json!({}));
+    let dev = matches!(ns.cx.phase(), spelter::Phase::Dev);
     let reports_ready = rust && workload.reports_ready();
     if reports_ready {
-        runtime_readiness(&mut template);
+        runtime_readiness(&mut template, dev);
     }
-    let manifest = workload.render(&name, template)?;
+    let manifest = workload.render(&name, template, dev)?;
     let manifest = ns.manifest(&id, manifest)?;
     let manifest = container.pin(name, manifest)?;
     let parts = workload.parts_mut();
@@ -1509,11 +1512,12 @@ const RUNTIME_DIRECTORY: &str = "/run/spelter";
 /// A process has no port to probe. It creates a file once what it is
 /// given has connected and its code has started, and kubelet checks that
 /// file by running the same program.
-fn runtime_readiness(template: &mut Value) {
+fn runtime_readiness(template: &mut Value, dev: bool) {
     let container = &mut template["spec"]["containers"][0];
     container["readinessProbe"] = json!({
         "exec":{"command":[crate::image::EXECUTABLE, runtime::READY_PROBE]},
-        "periodSeconds":PROBE_SECONDS,"timeoutSeconds":1
+        "periodSeconds": if dev { 1 } else { PROBE_SECONDS },
+        "timeoutSeconds": 1
     });
     mount(
         template,
@@ -1611,7 +1615,9 @@ fn rollout(
     ready: Option<String>,
     name: &str,
     mut template: Value,
+    dev: bool,
 ) -> Result<Value> {
+    let period = if dev { 1 } else { PROBE_SECONDS };
     if let Some(port) = port {
         let container = &mut template["spec"]["containers"][0];
         container["ports"] = json!([{"name":"app","containerPort":port}]);
@@ -1623,7 +1629,7 @@ fn rollout(
         } else {
             json!({"tcpSocket":{"port":"app"}})
         };
-        probe["periodSeconds"] = json!(PROBE_SECONDS);
+        probe["periodSeconds"] = json!(period);
         probe["timeoutSeconds"] = json!(1);
         container["readinessProbe"] = probe;
     } else if ready.is_some() {
@@ -1631,11 +1637,13 @@ fn rollout(
     }
     // Pod Ready transition timestamps have whole-second precision.
     // Without the extra second, a crashing process can count as
-    // available before a single probe interval has elapsed.
+    // available before a single probe interval has elapsed. Local dev
+    // sessions trade that extra soak window for faster rollout feedback.
     const MIN_READY: u32 = PROBE_SECONDS + 1;
     if rollout.progress_deadline_seconds <= MIN_READY {
         bail!("progress deadline must exceed {MIN_READY} seconds");
     }
+    let min_ready = if dev { 0 } else { MIN_READY };
     let strategy = if rollout.recreate {
         "Recreate"
     } else {
@@ -1644,7 +1652,7 @@ fn rollout(
     let mut deployment = json!({
         "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":name},
         "spec":{"strategy":{"type":strategy},
-            "minReadySeconds":MIN_READY,"progressDeadlineSeconds":rollout.progress_deadline_seconds,
+            "minReadySeconds":min_ready,"progressDeadlineSeconds":rollout.progress_deadline_seconds,
             "selector":{"matchLabels":template["metadata"]["labels"]},"template":template}
     });
     // Declaring the field makes this stack its owner, and server-side
