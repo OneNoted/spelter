@@ -65,6 +65,7 @@ pub mod d1;
 pub mod kv;
 pub mod queues;
 pub mod r2;
+mod refusal;
 pub mod secrets_store;
 mod values;
 pub mod vectorize;

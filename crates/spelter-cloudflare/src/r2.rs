@@ -118,6 +118,22 @@ where
     }
 }
 
+/// The longest key R2 takes: "Object key length 1,024 bytes"
+/// (<https://developers.cloudflare.com/r2/platform/limits/>).
+#[cfg(all(feature = "testing", not(spelter_function)))]
+const LONGEST_KEY: usize = 1024;
+
+/// R2's refusal of a key longer than it takes, in its words.
+#[cfg(all(feature = "testing", not(spelter_function)))]
+fn refused(key: &str, operation: &str) -> spelter::Result<()> {
+    if key.len() > LONGEST_KEY {
+        return Err(spelter::Error::msg(format!(
+            "{operation}: The specified object name is not valid. (10020)"
+        )));
+    }
+    Ok(())
+}
+
 impl<B> Objects<B> {
     /// A bucket in memory, empty, for a native test.
     #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -131,15 +147,23 @@ impl<B> Objects<B> {
     /// The object `key`, or `None` if there is none.
     pub async fn get(&self, key: &str) -> spelter::Result<Option<Vec<u8>>> {
         match &self.backend {
-            Backend::Live(bucket) => match bucket.get(key).execute().await? {
+            Backend::Live(bucket) => match bucket
+                .get(key)
+                .execute()
+                .await
+                .map_err(crate::refusal::worker)?
+            {
                 Some(object) => match object.body() {
-                    Some(body) => Ok(Some(body.bytes().await?)),
+                    Some(body) => Ok(Some(body.bytes().await.map_err(crate::refusal::worker)?)),
                     None => Ok(Some(Vec::new())),
                 },
                 None => Ok(None),
             },
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(objects) => Ok(objects.lock().unwrap().get(key).cloned()),
+            Backend::Memory(objects) => {
+                refused(key, "get")?;
+                Ok(objects.lock().unwrap().get(key).cloned())
+            }
         }
     }
 
@@ -155,11 +179,16 @@ impl<B> Objects<B> {
     pub async fn put(&self, key: &str, body: impl Into<Vec<u8>>) -> spelter::Result<()> {
         match &self.backend {
             Backend::Live(bucket) => {
-                bucket.put(key, body.into()).execute().await?;
+                bucket
+                    .put(key, body.into())
+                    .execute()
+                    .await
+                    .map_err(crate::refusal::worker)?;
                 Ok(())
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Backend::Memory(objects) => {
+                refused(key, "put")?;
                 objects.lock().unwrap().insert(key.to_owned(), body.into());
                 Ok(())
             }
@@ -170,9 +199,10 @@ impl<B> Objects<B> {
     /// error.
     pub async fn delete(&self, key: &str) -> spelter::Result<()> {
         match &self.backend {
-            Backend::Live(bucket) => Ok(bucket.delete(key).await?),
+            Backend::Live(bucket) => bucket.delete(key).await.map_err(crate::refusal::worker),
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Backend::Memory(objects) => {
+                refused(key, "delete")?;
                 objects.lock().unwrap().remove(key);
                 Ok(())
             }
@@ -190,7 +220,7 @@ impl<B> Objects<B> {
                     if let Some(cursor) = cursor.take() {
                         list = list.cursor(cursor);
                     }
-                    let page = list.execute().await?;
+                    let page = list.execute().await.map_err(crate::refusal::worker)?;
                     keys.extend(page.objects().iter().map(|object| object.key()));
                     match page.cursor() {
                         Some(next) if page.truncated() => cursor = Some(next),

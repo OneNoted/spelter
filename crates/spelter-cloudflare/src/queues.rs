@@ -233,6 +233,60 @@ where
     }
 }
 
+/// What a queue takes, as Cloudflare documents it: a message of at most
+/// 128 KB, and a batch of at most 100 messages and 256 KB in all, where
+/// "1 KB is measured as 1000 bytes"
+/// (<https://developers.cloudflare.com/queues/platform/limits/>). A
+/// message is sent as JSON, and its size is that of its JSON. Local
+/// Wrangler refuses past these with "Unknown Internal Error (15000)"; the
+/// form in memory gives that code with words that say why.
+#[cfg(all(feature = "testing", not(spelter_function)))]
+mod limits {
+    use serde::Serialize;
+
+    const LARGEST_MESSAGE: usize = 128_000;
+    const LARGEST_BATCH: usize = 256_000;
+    const MOST_MESSAGES: usize = 100;
+
+    fn refused(why: String) -> spelter::Error {
+        spelter::Error::msg(format!("Queue send failed: {why} (15000)"))
+    }
+
+    fn size(message: &impl Serialize) -> spelter::Result<usize> {
+        Ok(serde_json::to_string(message)?.len())
+    }
+
+    pub(super) fn message(message: &impl Serialize) -> spelter::Result<()> {
+        let size = size(message)?;
+        if size > LARGEST_MESSAGE {
+            return Err(refused(format!(
+                "the message is {size} bytes as JSON, over the {LARGEST_MESSAGE} a queue takes"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn batch<T: Serialize>(messages: &[T]) -> spelter::Result<()> {
+        if messages.len() > MOST_MESSAGES {
+            return Err(refused(format!(
+                "the batch holds {} messages, over the {MOST_MESSAGES} a batch takes",
+                messages.len()
+            )));
+        }
+        let mut total = 0;
+        for message in messages {
+            self::message(message)?;
+            total += size(message)?;
+        }
+        if total > LARGEST_BATCH {
+            return Err(refused(format!(
+                "the batch is {total} bytes as JSON, over the {LARGEST_BATCH} a batch takes"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl<Q, T> Send<Q>
 where
     Q: Declare<Resource = Queue<T>>,
@@ -250,9 +304,10 @@ where
     /// Send one message.
     pub async fn send(&self, message: &T) -> spelter::Result<()> {
         match &self.sink {
-            Sink::Live(queue) => Ok(queue.send(message).await?),
+            Sink::Live(queue) => queue.send(message).await.map_err(crate::refusal::worker),
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Sink::Memory(sent) => {
+                limits::message(message)?;
                 sent.lock().unwrap().push(serde_json::to_value(message)?);
                 Ok(())
             }
@@ -266,10 +321,15 @@ where
                 let batch = ::worker::BatchMessageBuilder::new()
                     .messages(messages)
                     .build();
-                Ok(queue.send_batch(batch).await?)
+                queue
+                    .send_batch(batch)
+                    .await
+                    .map_err(crate::refusal::worker)
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Sink::Memory(sent) => {
+                let messages: Vec<T> = messages.into_iter().collect();
+                limits::batch(&messages)?;
                 for message in messages {
                     sent.lock().unwrap().push(serde_json::to_value(&message)?);
                 }

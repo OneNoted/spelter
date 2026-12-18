@@ -110,6 +110,32 @@ where
     }
 }
 
+/// The longest key KV takes, in bytes, and the largest value: "Keys have a
+/// maximum length of 512 bytes" and "A key cannot be empty or be exactly
+/// equal to `.` or `..`"
+/// (<https://developers.cloudflare.com/kv/api/write-key-value-pairs/>);
+/// a value is at most 25 MiB
+/// (<https://developers.cloudflare.com/kv/platform/limits/>).
+#[cfg(all(feature = "testing", not(spelter_function)))]
+const LONGEST_KEY: usize = 512;
+#[cfg(all(feature = "testing", not(spelter_function)))]
+const LARGEST_VALUE: usize = 25 * 1024 * 1024;
+
+/// KV's refusal of `key` for the operation `operation`, in its words.
+#[cfg(all(feature = "testing", not(spelter_function)))]
+fn refused(key: &str, operation: &str) -> spelter::Result<()> {
+    let refusal = match key {
+        "" => "Key name cannot be empty.".to_owned(),
+        "." | ".." => format!("\"{key}\" is not allowed as a key name."),
+        _ if key.len() > LONGEST_KEY => format!(
+            "KV {operation} failed: 414 UTF-8 encoded length of {} exceeds key length limit of {LONGEST_KEY}.",
+            key.len()
+        ),
+        _ => return Ok(()),
+    };
+    Err(spelter::Error::msg(refusal))
+}
+
 impl<N> Store<N> {
     /// A store that keeps its keys in memory, empty, for a native test.
     #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -131,18 +157,33 @@ impl<N> Store<N> {
     /// The value of `key` as bytes, or `None` if there is none.
     pub async fn get_bytes(&self, key: &str) -> spelter::Result<Option<Vec<u8>>> {
         match &self.backend {
-            Backend::Live(store) => Ok(store.get(key).bytes().await?),
+            Backend::Live(store) => store.get(key).bytes().await.map_err(crate::refusal::kv),
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(keys) => Ok(keys.lock().unwrap().get(key).cloned()),
+            Backend::Memory(keys) => {
+                refused(key, "GET")?;
+                Ok(keys.lock().unwrap().get(key).cloned())
+            }
         }
     }
 
     /// Set `key` to `value`.
     pub async fn put(&self, key: &str, value: impl AsRef<[u8]>) -> spelter::Result<()> {
         match &self.backend {
-            Backend::Live(store) => Ok(store.put_bytes(key, value.as_ref())?.execute().await?),
+            Backend::Live(store) => store
+                .put_bytes(key, value.as_ref())
+                .map_err(crate::refusal::kv)?
+                .execute()
+                .await
+                .map_err(crate::refusal::kv),
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Backend::Memory(keys) => {
+                refused(key, "PUT")?;
+                let length = value.as_ref().len();
+                if length > LARGEST_VALUE {
+                    return Err(spelter::Error::msg(format!(
+                        "KV PUT failed: 413 Value length of {length} exceeds limit of {LARGEST_VALUE}."
+                    )));
+                }
                 keys.lock()
                     .unwrap()
                     .insert(key.to_owned(), value.as_ref().to_vec());
@@ -154,9 +195,10 @@ impl<N> Store<N> {
     /// Remove `key`. Removing a key that is not there is not an error.
     pub async fn delete(&self, key: &str) -> spelter::Result<()> {
         match &self.backend {
-            Backend::Live(store) => Ok(store.delete(key).await?),
+            Backend::Live(store) => store.delete(key).await.map_err(crate::refusal::kv),
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Backend::Memory(keys) => {
+                refused(key, "DELETE")?;
                 keys.lock().unwrap().remove(key);
                 Ok(())
             }
@@ -174,7 +216,7 @@ impl<N> Store<N> {
                     if let Some(cursor) = cursor.take() {
                         list = list.cursor(cursor);
                     }
-                    let page = list.execute().await?;
+                    let page = list.execute().await.map_err(crate::refusal::kv)?;
                     keys.extend(page.keys.into_iter().map(|key| key.name));
                     match page.cursor {
                         Some(next) if !page.list_complete => cursor = Some(next),

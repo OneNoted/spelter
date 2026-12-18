@@ -1,0 +1,476 @@
+//! One fixed list of calls through every Worker capability, and the
+//! function that makes them. The `Calls` Worker makes them through the
+//! live bindings in local Wrangler and answers with what a handler saw;
+//! `tests/differential.rs` makes them through the forms in memory and
+//! compares. `scripts/check edge` runs it.
+
+use serde::{Deserialize, Serialize};
+use spelter::prelude::*;
+use spelter_cloudflare::worker::{Method, Request, Response, Service, Worker};
+use spelter_cloudflare::{d1, kv, queues, r2};
+
+/// What the queue carries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Letter {
+    pub body: String,
+}
+
+spelter::declare! {
+    /// The namespace the calls use.
+    pub Store: kv::Namespace = kv::Namespace::new("Store");
+    /// What the consumer received, by message ID.
+    pub Arrived: kv::Namespace = kv::Namespace::new("Arrived");
+    /// The bucket the calls use.
+    pub Files: r2::Bucket = r2::Bucket::new("Files");
+    /// The database the calls use.
+    pub Rows: d1::Database = d1::Database::new("Rows");
+    /// The queue the calls send to, which `Calls` itself consumes.
+    pub Letters: queues::Queue<Letter> = queues::Queue::new("Letters");
+    /// What a service binding reaches.
+    pub Echo: Worker<()> = Worker::new("Echo").handler(echo);
+    /// Makes the calls.
+    pub Calls: Worker<CallsDeps> = Worker::new("Calls")
+        .handler(calls)
+        .handler(receive)
+        .public();
+}
+
+/// Every capability the calls go through.
+#[derive(Bindings)]
+pub struct CallsDeps {
+    pub store: kv::Store<Store>,
+    pub files: r2::Objects<Files>,
+    pub rows: d1::Sql<Rows>,
+    pub letters: queues::Send<Letters>,
+    pub echo: Service<Echo>,
+    pub arrived: kv::Store<Arrived>,
+}
+
+/// What a handler saw of one call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "answer", content = "value", rename_all = "snake_case")]
+pub enum Answer {
+    Done,
+    /// A number the call returned, such as rows changed.
+    Count(u64),
+    Text(String),
+    Bytes(Vec<u8>),
+    Keys(Vec<String>),
+    Json(serde_json::Value),
+    Missing,
+    /// The error: its kind and its whole message.
+    Refused {
+        kind: String,
+        message: String,
+    },
+}
+
+impl Answer {
+    fn of<T>(result: Result<T>, ok: impl FnOnce(T) -> Answer) -> Answer {
+        match result {
+            Ok(value) => ok(value),
+            Err(error) => Answer::Refused {
+                kind: format!("{:?}", error.kind()),
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+/// A value bound to a D1 statement, as the list writes it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Param {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+    Bool(bool),
+}
+
+impl From<&Param> for d1::Value {
+    fn from(param: &Param) -> Self {
+        match param {
+            Param::Null => d1::Value::Null,
+            Param::Integer(n) => (*n).into(),
+            Param::Real(n) => (*n).into(),
+            Param::Text(text) => text.as_str().into(),
+            Param::Blob(bytes) => bytes.clone().into(),
+            Param::Bool(value) => (*value).into(),
+        }
+    }
+}
+
+/// How a query's rows are read.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum Read {
+    /// As JSON, whatever the columns.
+    Json,
+    /// The column `v` as an `i64`.
+    Integer,
+    /// The column `v` as an `f64`.
+    Real,
+    /// The column `v` as a `String`.
+    Text,
+}
+
+/// One call through a capability. Sizes stand for values too large to
+/// write out.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Call {
+    KvPut(String, String),
+    /// A value of this many bytes.
+    KvPutSized(String, usize),
+    KvPutBytes(String, Vec<u8>),
+    KvGet(String),
+    KvGetBytesLen(String),
+    KvDelete(String),
+    KvList(String),
+    R2Put(String, String),
+    R2PutBytes(String, Vec<u8>),
+    R2Get(String),
+    R2GetText(String),
+    R2Delete(String),
+    R2List(String),
+    /// A message whose body is this many `x`s.
+    QueueSend(usize),
+    QueueSendText(String),
+    /// This many messages, each with a body of so many `x`s.
+    QueueSendBatch(usize, usize),
+    D1Execute(String, Vec<Param>),
+    D1Query(String, Vec<Param>, Read),
+    D1First(String, Vec<Param>, Read),
+    /// A request through the service binding.
+    Fetch(String, String, String),
+}
+
+use Call::*;
+
+fn s(text: &str) -> String {
+    text.to_owned()
+}
+
+/// Every call, in order. Later calls see what earlier ones left.
+pub fn the_calls() -> Vec<Call> {
+    let long = |n: usize| "k".repeat(n);
+    let sql = |text: &str, params: Vec<Param>| D1Execute(s(text), params);
+    let query = |text: &str, params: Vec<Param>, read| D1Query(s(text), params, read);
+    vec![
+        // KV: keys and values it takes, and what it refuses.
+        KvPut(s("note"), s("bread")),
+        KvGet(s("note")),
+        KvGet(s("missing")),
+        KvPut(s(""), s("x")),
+        KvGet(s("")),
+        KvPut(s("."), s("x")),
+        KvPut(s(".."), s("x")),
+        KvPut(s("./a"), s("x")),
+        KvPut(long(512), s("longest")),
+        KvGet(long(512)),
+        KvPut(long(513), s("x")),
+        KvGet(long(513)),
+        KvDelete(long(513)),
+        KvPut("é".repeat(256), s("512 bytes")),
+        KvPut("é".repeat(257), s("514 bytes")),
+        KvPutSized(s("largest"), 25 * 1024 * 1024),
+        KvGetBytesLen(s("largest")),
+        KvPutSized(s("too-large"), 25 * 1024 * 1024 + 1),
+        KvPutBytes(s("binary"), vec![0xff, 0xfe]),
+        KvGet(s("binary")),
+        KvGetBytesLen(s("binary")),
+        KvPut(s("empty"), s("")),
+        KvGet(s("empty")),
+        KvPut(s("a/1"), s("one")),
+        KvPut(s("a/2"), s("two")),
+        KvPut(s("ab"), s("beside")),
+        KvPut(s("B"), s("upper")),
+        KvPut(s("~"), s("tilde")),
+        KvList(s("a/")),
+        KvList(s("a")),
+        KvList(s("")),
+        KvDelete(s("note")),
+        KvGet(s("note")),
+        KvDelete(s("ghost")),
+        // R2.
+        R2Put(s("note"), s("bread")),
+        R2Get(s("note")),
+        R2GetText(s("note")),
+        R2Get(s("missing")),
+        R2Put(s(""), s("x")),
+        R2Get(s("")),
+        R2Put(long(1024), s("longest")),
+        R2Get(long(1024)),
+        R2Put(long(1025), s("x")),
+        R2Get(long(1025)),
+        R2Put(s("empty"), s("")),
+        R2Get(s("empty")),
+        R2PutBytes(s("binary"), vec![0xff]),
+        R2GetText(s("binary")),
+        R2Put(s("a/1"), s("one")),
+        R2Put(s("ab"), s("beside")),
+        R2List(s("a/")),
+        R2List(s("a")),
+        R2Delete(s("note")),
+        R2Get(s("note")),
+        R2Delete(s("ghost")),
+        // Queues: the limit is on the message as sent.
+        QueueSend(10),
+        QueueSendText(s("a\u{1}b \"quoted\" é \u{10000}")),
+        QueueSend(127_000),
+        QueueSend(128_000 - 11),
+        QueueSend(128_000 - 10),
+        QueueSend(200_000),
+        QueueSendBatch(2, 10),
+        QueueSendBatch(100, 10),
+        QueueSendBatch(101, 10),
+        QueueSendBatch(3, 100_000),
+        // 4 of 64,000 bytes as JSON: 256,000 in all, and 4 more bytes.
+        QueueSendBatch(4, 64_000 - 11),
+        QueueSendBatch(4, 64_000 - 10),
+        QueueSendBatch(1, 128_000 - 10),
+        // D1: what a bound value becomes, and what comes back.
+        sql(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n, r REAL, s TEXT, b BLOB)",
+            vec![],
+        ),
+        sql(
+            "INSERT INTO t (id, n, r, s, b) VALUES (?1, ?2, ?3, ?4, ?5)",
+            vec![
+                Param::Integer(1),
+                Param::Integer(5),
+                Param::Real(1.5),
+                Param::Text(s("é")),
+                Param::Blob(vec![0, 255]),
+            ],
+        ),
+        query("SELECT * FROM t", vec![], Read::Json),
+        query(
+            "SELECT n AS v, typeof(n) AS t FROM t WHERE id = 1",
+            vec![],
+            Read::Json,
+        ),
+        query(
+            "SELECT ?1 AS v, typeof(?1) AS t",
+            vec![Param::Integer(5)],
+            Read::Json,
+        ),
+        query(
+            "SELECT ?1 AS v, typeof(?1) AS t",
+            vec![Param::Bool(true)],
+            Read::Json,
+        ),
+        query(
+            "SELECT ?1 AS v, typeof(?1) AS t",
+            vec![Param::Null],
+            Read::Json,
+        ),
+        query(
+            "SELECT ?1 AS v",
+            vec![Param::Integer(9_007_199_254_740_993)],
+            Read::Json,
+        ),
+        query("SELECT 9007199254740993 AS v", vec![], Read::Json),
+        query("SELECT 9007199254740993 AS v", vec![], Read::Integer),
+        query("SELECT 1.0 AS v", vec![], Read::Integer),
+        query("SELECT 1.5 AS v", vec![], Read::Integer),
+        query("SELECT 5 AS v", vec![], Read::Real),
+        query("SELECT x'00ff' AS v", vec![], Read::Json),
+        query("SELECT 'é' AS v", vec![], Read::Text),
+        query("SELECT 5 AS v", vec![], Read::Text),
+        D1First(s("SELECT 1 AS v WHERE 0"), vec![], Read::Integer),
+        D1First(s("SELECT 7 AS v"), vec![], Read::Integer),
+        sql("INSERT INTO t (id) VALUES (2), (3)", vec![]),
+        sql("UPDATE t SET n = 0", vec![]),
+        sql("CREATE TABLE a (x); CREATE TABLE b (y)", vec![]),
+        query(
+            "SELECT name AS v FROM sqlite_master WHERE type = 'table' AND name IN ('a', 'b') ORDER BY name",
+            vec![],
+            Read::Json,
+        ),
+        sql(
+            "INSERT INTO a VALUES (1); INSERT INTO a VALUES (2), (3)",
+            vec![],
+        ),
+        sql(
+            "INSERT INTO a VALUES (?1); INSERT INTO a VALUES (?1)",
+            vec![Param::Integer(9)],
+        ),
+        query("SELECT 1 AS v; SELECT 2 AS v", vec![], Read::Json),
+        query("SELECT count(*) AS v FROM a", vec![], Read::Json),
+        // A statement that fails after one that ran, once as it is
+        // prepared and once as it runs.
+        sql(
+            "INSERT INTO a VALUES (7); INSERT INTO nope VALUES (1)",
+            vec![],
+        ),
+        query("SELECT count(*) AS v FROM a", vec![], Read::Json),
+        sql(
+            "INSERT INTO a VALUES (8); INSERT INTO t (id) VALUES (1)",
+            vec![],
+        ),
+        query("SELECT count(*) AS v FROM a", vec![], Read::Json),
+        // A statement that names what the one before it made.
+        sql("CREATE TABLE c (x); INSERT INTO c VALUES (1), (2)", vec![]),
+        sql(
+            "INSERT INTO c VALUES (3); INSERT INTO c VALUES (?1)",
+            vec![Param::Integer(4)],
+        ),
+        query("SELECT sum(x) AS v FROM c", vec![], Read::Json),
+        sql("SELECT 1", vec![Param::Integer(1)]),
+        sql("INSERT INTO t (id) VALUES (?1)", vec![Param::Integer(1)]),
+        sql("SELEC 1", vec![]),
+        query("SELECT nope FROM t", vec![], Read::Json),
+        sql("INSERT INTO t (id) VALUES (?1)", vec![]),
+        // A service binding: what the bound Worker answers.
+        Fetch(s("GET"), s("/hello?x=1"), s("")),
+        Fetch(s("POST"), s("/echo"), s("a body")),
+        Fetch(s("GET"), s("https://elsewhere.example/full"), s("")),
+        Fetch(s("GET"), s("/status"), s("")),
+        Fetch(s("GET"), s("/fail"), s("")),
+    ]
+}
+
+async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
+    let done = |()| Answer::Done;
+    let text = |value: Option<String>| value.map_or(Answer::Missing, Answer::Text);
+    let bytes = |value: Option<Vec<u8>>| value.map_or(Answer::Missing, Answer::Bytes);
+    let x = |n: usize| "x".repeat(n);
+    match call {
+        KvPut(key, value) => Answer::of(deps.store.put(key, value).await, done),
+        KvPutSized(key, size) => Answer::of(deps.store.put(key, x(*size)).await, done),
+        KvPutBytes(key, value) => Answer::of(deps.store.put(key, value).await, done),
+        KvGet(key) => Answer::of(deps.store.get(key).await, text),
+        KvGetBytesLen(key) => Answer::of(deps.store.get_bytes(key).await, |value| {
+            value.map_or(Answer::Missing, |value| Answer::Count(value.len() as u64))
+        }),
+        KvDelete(key) => Answer::of(deps.store.delete(key).await, done),
+        KvList(prefix) => Answer::of(deps.store.list(prefix).await, Answer::Keys),
+        R2Put(key, value) => Answer::of(deps.files.put(key, value.as_bytes()).await, done),
+        R2PutBytes(key, value) => Answer::of(deps.files.put(key, value.clone()).await, done),
+        R2Get(key) => Answer::of(deps.files.get(key).await, bytes),
+        R2GetText(key) => Answer::of(deps.files.get_text(key).await, text),
+        R2Delete(key) => Answer::of(deps.files.delete(key).await, done),
+        R2List(prefix) => Answer::of(deps.files.list(prefix).await, Answer::Keys),
+        QueueSend(size) => Answer::of(deps.letters.send(&Letter { body: x(*size) }).await, done),
+        QueueSendText(body) => Answer::of(
+            deps.letters.send(&Letter { body: body.clone() }).await,
+            done,
+        ),
+        QueueSendBatch(count, size) => Answer::of(
+            deps.letters
+                .send_batch((0..*count).map(|_| Letter { body: x(*size) }))
+                .await,
+            done,
+        ),
+        D1Execute(sql, params) => {
+            let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
+            Answer::of(deps.rows.execute(sql, &params).await, Answer::Count)
+        }
+        D1Query(sql, params, read) => {
+            let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
+            let rows = &deps.rows;
+            match read {
+                Read::Json => Answer::of(
+                    rows.query::<serde_json::Value>(sql, &params).await,
+                    |rows| Answer::Json(rows.into()),
+                ),
+                Read::Integer => Answer::of(rows.query::<One<i64>>(sql, &params).await, |rows| {
+                    Answer::Json(rows.into_iter().map(|row| row.v).collect())
+                }),
+                Read::Real => Answer::of(rows.query::<One<f64>>(sql, &params).await, |rows| {
+                    Answer::Json(rows.into_iter().map(|row| row.v).collect())
+                }),
+                Read::Text => Answer::of(rows.query::<One<String>>(sql, &params).await, |rows| {
+                    Answer::Json(rows.into_iter().map(|row| row.v).collect())
+                }),
+            }
+        }
+        D1First(sql, params, read) => {
+            let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
+            match read {
+                Read::Integer => {
+                    Answer::of(deps.rows.first::<One<i64>>(sql, &params).await, |row| {
+                        row.map_or(Answer::Missing, |row| Answer::Json(row.v.into()))
+                    })
+                }
+                _ => Answer::of(
+                    deps.rows.first::<serde_json::Value>(sql, &params).await,
+                    |row| row.map_or(Answer::Missing, Answer::Json),
+                ),
+            }
+        }
+        Fetch(method, uri, body) => {
+            let method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET);
+            let request = Request::new(method, uri, body.clone());
+            match deps.echo.fetch(request).await {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let content_type = response
+                        .headers()
+                        .get("content-type")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    let body = response.text_body().await;
+                    Answer::of(body, |body| {
+                        Answer::Json(serde_json::json!({
+                            "status": status,
+                            "content_type": content_type,
+                            "body": body,
+                        }))
+                    })
+                }
+                Err(error) => Answer::of(Err::<(), _>(error), done),
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct One<T> {
+    v: T,
+}
+
+/// Make every call, in order, and say what each answered.
+pub async fn run(deps: &CallsDeps) -> Vec<(String, Answer)> {
+    let mut answers = Vec::new();
+    for call in the_calls() {
+        let label: String = format!("{call:?}").chars().take(100).collect();
+        answers.push((label, perform(deps, &call).await));
+    }
+    answers
+}
+
+/// `GET /` makes the calls and answers with what each answered. `GET
+/// /arrived` answers with every message body the consumer has received.
+async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
+    if request.path() == "/arrived" {
+        let mut bodies = Vec::new();
+        for key in deps.arrived.list("").await? {
+            bodies.extend(deps.arrived.get(&key).await?);
+        }
+        return Response::json(&bodies);
+    }
+    Response::json(&run(deps).await)
+}
+
+/// Keep each message's body, by its ID.
+async fn receive(deps: &CallsDeps, batch: queues::Batch<Letters>) -> Result<()> {
+    batch
+        .process(|message| async move { deps.arrived.put(&message.id, &message.body.body).await })
+        .await
+}
+
+/// What the service binding reaches: the request as it arrived, a status
+/// of its own, or an error.
+pub async fn echo(_: &(), request: Request) -> Result<Response> {
+    match request.path() {
+        "/status" => Ok(Response::error("a teapot", 418)),
+        "/fail" => Err(spelter::Error::not_found("nothing at /fail")),
+        _ => {
+            let method = request.method().to_string();
+            let uri = request.uri().to_string();
+            let body = request.text().await?;
+            Ok(Response::ok(format!("{method} {uri} {body}")))
+        }
+    }
+}

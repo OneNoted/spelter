@@ -168,50 +168,14 @@ fn statement(
             Value::Blob(bytes) => ::worker::js_sys::Uint8Array::from(bytes.as_slice()).into(),
         })
         .collect();
-    Ok(database.prepare(sql).bind(&values)?)
+    database
+        .prepare(sql)
+        .bind(&values)
+        .map_err(crate::refusal::worker)
 }
 
 #[cfg(all(feature = "testing", not(spelter_function)))]
-fn sqlite_params(params: &[Value]) -> Vec<rusqlite::types::Value> {
-    use rusqlite::types::Value as Sqlite;
-    params
-        .iter()
-        .map(|value| match value {
-            Value::Null => Sqlite::Null,
-            Value::Integer(n) => Sqlite::Integer(*n),
-            Value::Real(n) => Sqlite::Real(*n),
-            Value::Text(text) => Sqlite::Text(text.clone()),
-            Value::Blob(bytes) => Sqlite::Blob(bytes.clone()),
-        })
-        .collect()
-}
-
-/// Every row as a JSON object by column name, as D1 gives rows.
-#[cfg(all(feature = "testing", not(spelter_function)))]
-fn sqlite_rows(
-    connection: &rusqlite::Connection,
-    sql: &str,
-    params: &[Value],
-) -> spelter::Result<Vec<serde_json::Value>> {
-    use rusqlite::types::ValueRef;
-    let mut statement = connection.prepare(sql)?;
-    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
-    let rows = statement.query_map(rusqlite::params_from_iter(sqlite_params(params)), |row| {
-        let mut object = serde_json::Map::new();
-        for (index, name) in names.iter().enumerate() {
-            let value = match row.get_ref(index)? {
-                ValueRef::Null => serde_json::Value::Null,
-                ValueRef::Integer(n) => n.into(),
-                ValueRef::Real(n) => n.into(),
-                ValueRef::Text(text) => String::from_utf8_lossy(text).into_owned().into(),
-                ValueRef::Blob(bytes) => bytes.to_vec().into(),
-            };
-            object.insert(name.clone(), value);
-        }
-        Ok(serde_json::Value::Object(object))
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
+mod memory;
 
 impl<D> Sql<D> {
     /// A SQLite database in memory, empty, for a native test.
@@ -230,18 +194,20 @@ impl<D> Sql<D> {
     pub async fn execute(&self, sql: &str, params: &[Value]) -> spelter::Result<u64> {
         match &self.backend {
             Backend::Live(database) => {
-                let result = statement(database, sql, params)?.run().await?;
+                let result = statement(database, sql, params)?
+                    .run()
+                    .await
+                    .map_err(crate::refusal::worker)?;
                 Ok(result
-                    .meta()?
+                    .meta()
+                    .map_err(crate::refusal::worker)?
                     .and_then(|meta| meta.changes)
                     .unwrap_or_default() as u64)
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(connection) => Ok(connection
-                .lock()
-                .unwrap()
-                .execute(sql, rusqlite::params_from_iter(sqlite_params(params)))?
-                as u64),
+            Backend::Memory(connection) => {
+                memory::execute(&connection.lock().unwrap(), sql, params)
+            }
         }
     }
 
@@ -252,18 +218,14 @@ impl<D> Sql<D> {
         params: &[Value],
     ) -> spelter::Result<Vec<T>> {
         match &self.backend {
-            Backend::Live(database) => Ok(statement(database, sql, params)?
+            Backend::Live(database) => statement(database, sql, params)?
                 .all()
-                .await?
-                .results::<T>()?),
+                .await
+                .map_err(crate::refusal::worker)?
+                .results::<T>()
+                .map_err(crate::refusal::worker),
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(connection) => {
-                let rows = sqlite_rows(&connection.lock().unwrap(), sql, params)?;
-                Ok(rows
-                    .into_iter()
-                    .map(serde_json::from_value)
-                    .collect::<Result<_, _>>()?)
-            }
+            Backend::Memory(connection) => memory::query(&connection.lock().unwrap(), sql, params),
         }
     }
 

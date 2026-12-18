@@ -153,13 +153,38 @@ then runs in an ordinary native test; see the tests in
 [Triage's test](../examples/triage/tests/route.rs). Lambda has the same
 forms under the same names; see [Testing handlers](aws.md#testing-handlers).
 
-Unlike Lambda's, these forms are not yet checked call by call against the
-service. Lambda's are compared with the AWS Emulator by a
-[differential test](../examples/jobs/tests/differential.rs); the same for
-KV, R2, queues and D1 needs a Worker that makes a fixed list of calls
-under local Wrangler and hands back the answers, which does not exist yet.
-Until it does, a test that passes against a form in memory says nothing
-about an edge case such as a missing key, a range or a large value.
+What a form in memory answers is what the binding answers in a Worker.
+The [parity Worker](../crates/spelter-cloudflare/parity/src/lib.rs) makes
+one fixed list of calls through KV, R2, a queue, D1 and a service binding,
+and its [differential test](../crates/spelter-cloudflare/parity/tests/differential.rs)
+makes the same calls through the forms in memory: the value, or the
+error's kind and the service's code, must be the same, and what the queue
+delivered must be what the queue in memory kept. `scripts/check edge`
+runs the Worker in local Wrangler for it. So in memory, as in a Worker:
+
+- KV refuses an empty key, `.` and `..`, a key over 512 bytes and a value
+  over 25 MiB, with KV's words; R2 refuses a key over 1,024 bytes; a queue
+  refuses a message over 128,000 bytes as JSON and a batch of more than
+  100 messages or more than 256,000 bytes.
+- D1 binds every number as a JavaScript number, as the Worker API does:
+  SQLite stores a bound integer as `REAL` unless a column says otherwise,
+  an integer past 2^53 is rounded, and a whole number reads back as an
+  `i64` while one past 2^53 reads only as an `f64`. A call runs every
+  statement it holds; only the last may take parameters; and when one
+  fails, none of them has run. A refusal reads as D1's: `D1_ERROR:`,
+  SQLite's message, then its code, such as `SQLITE_CONSTRAINT`.
+- An error a service binding's Worker returns reaches the caller as a 500
+  whose body is `INTERNAL SERVER ERROR`, not as the error.
+- A refusal says what the service said, as a JavaScript Worker reads it in
+  `error.message`; workers-rs's own form of some errors carried the
+  JavaScript stack, with the paths of the machine that built the module,
+  and no longer reaches a handler.
+
+Vectorize is not on the list: local Wrangler has no Vectorize of its own,
+and local development answers from [recorded calls](workers-ai.md#local-fixture-format).
+Where Cloudflare's documentation and local Wrangler differ, the form in
+memory follows the documentation, and the case is listed under
+[Not yet verified on Cloudflare](#not-yet-verified-on-cloudflare).
 
 ```toml
 [dev-dependencies]
@@ -463,6 +488,23 @@ below needs a check against a live account, with a token limited to it.
   `WRITE_TOKEN` as a secret without its value, and a deploy with a new
   token should make the old one fail. Then remove the field and deploy: the
   secret should be gone from the Worker.
+- **What the forms in memory are held to.** The
+  [parity test](../crates/spelter-cloudflare/parity/tests/differential.rs)
+  compares them with local Wrangler 4.156. Where the documentation says
+  otherwise, the form in memory follows it, and these want a check on
+  Cloudflare: a batch of 4 messages of 64,001 bytes as JSON, 256,004 in
+  all, which local Wrangler takes and
+  [the limits](https://developers.cloudflare.com/queues/platform/limits/)
+  put over 256 KB ("1 KB is measured as 1000 bytes"). Where the
+  documentation says nothing, the form in memory follows local Wrangler,
+  and these want a check too: a message of exactly 128,000 bytes as JSON,
+  which local Wrangler takes, while the limits page says "up to ~100 bytes
+  of internal metadata" count towards it; what Cloudflare says of a message
+  or batch over its limit, which local Wrangler words as "Unknown Internal
+  Error (15000)"; that D1 stores a bound whole number as `REAL`, which
+  [its type table](https://developers.cloudflare.com/d1/worker-api/#type-conversion)
+  allows ("REAL" or "INTEGER") without saying when; and that R2 takes an
+  empty key, which its limits do not mention.
 - **Persisted logs.** Deploy a Worker with `.logs(true)`, call it, and find
   its `log!` line in the dashboard's logs and none of its invocation logs.
 - **Workers AI.** Deploy [Triage](../examples/triage) and send it one

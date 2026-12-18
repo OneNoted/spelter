@@ -1,0 +1,313 @@
+//! A D1 database in memory: SQLite, with what D1's Worker API adds between
+//! SQLite and a handler.
+//!
+//! D1 hands a Worker every number as a JavaScript number, both ways. A
+//! bound integer is a number, which SQLite stores as `REAL` unless a
+//! column's affinity says otherwise, and an integer past 2^53 is rounded;
+//! a value read back is a number too, which reads as an `i64` when it is a
+//! whole number within 2^53 and as an `f64` otherwise, as
+//! `serde-wasm-bindgen` reads a number. Cloudflare's type table says a
+//! number is stored as `REAL` or `INTEGER` and that integers are safe only
+//! up to `Number.MAX_SAFE_INTEGER`
+//! (<https://developers.cloudflare.com/d1/worker-api/#type-conversion>).
+//! A statement may hold several statements, all of which run. A refusal
+//! reads as D1's: SQLite's message, then its code.
+
+use std::collections::BTreeMap;
+
+use rusqlite::fallible_iterator::FallibleIterator;
+use rusqlite::types::{Value as Sqlite, ValueRef};
+use serde::de::{self, DeserializeOwned, IntoDeserializer, Unexpected, Visitor};
+
+use super::Value;
+
+/// The largest integer a JavaScript number holds exactly.
+const SAFE: f64 = 9_007_199_254_740_991.0;
+
+/// What D1 binds for a value: every number as a JavaScript number.
+fn bound(params: &[Value]) -> Vec<Sqlite> {
+    params
+        .iter()
+        .map(|value| match value {
+            Value::Null => Sqlite::Null,
+            Value::Integer(n) => Sqlite::Real(*n as f64),
+            Value::Real(n) => Sqlite::Real(*n),
+            Value::Text(text) => Sqlite::Text(text.clone()),
+            Value::Blob(bytes) => Sqlite::Blob(bytes.clone()),
+        })
+        .collect()
+}
+
+/// A value as D1 hands it to a Worker.
+#[derive(Clone, Debug)]
+pub(super) enum Js {
+    Null,
+    Number(f64),
+    String(String),
+    Array(Vec<Js>),
+    Object(BTreeMap<String, Js>),
+}
+
+fn js(value: ValueRef<'_>) -> Js {
+    match value {
+        ValueRef::Null => Js::Null,
+        ValueRef::Integer(n) => Js::Number(n as f64),
+        ValueRef::Real(n) => Js::Number(n),
+        ValueRef::Text(text) => Js::String(String::from_utf8_lossy(text).into_owned()),
+        ValueRef::Blob(bytes) => {
+            Js::Array(bytes.iter().map(|b| Js::Number(f64::from(*b))).collect())
+        }
+    }
+}
+
+/// A number `serde-wasm-bindgen` reads as an integer.
+fn whole(n: f64) -> Option<i64> {
+    (n.fract() == 0.0 && n.abs() <= SAFE).then_some(n as i64)
+}
+
+type Error = de::value::Error;
+
+impl<'de> de::Deserializer<'de> for Js {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self {
+            Js::Null => visitor.visit_unit(),
+            Js::Number(n) => match whole(n) {
+                Some(n) => visitor.visit_i64(n),
+                None => visitor.visit_f64(n),
+            },
+            Js::String(text) => visitor.visit_string(text),
+            Js::Array(items) => {
+                visitor.visit_seq(de::value::SeqDeserializer::new(items.into_iter()))
+            }
+            Js::Object(fields) => {
+                visitor.visit_map(de::value::MapDeserializer::new(fields.into_iter()))
+            }
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self {
+            Js::Null => visitor.visit_none(),
+            other => visitor.visit_some(other),
+        }
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self {
+            Js::Number(n) => visitor.visit_f64(n),
+            other => de::Deserializer::deserialize_any(other, visitor),
+        }
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_f64(visitor)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.integer(visitor)
+    }
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.integer(visitor)
+    }
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.integer(visitor)
+    }
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.integer(visitor)
+    }
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.integer(visitor)
+    }
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.integer(visitor)
+    }
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.integer(visitor)
+    }
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.integer(visitor)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self {
+            Js::String(text) => visitor.visit_string(text),
+            other => Err(other.unexpected(&visitor)),
+        }
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_string(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i128 u128 char bytes byte_buf unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+impl Js {
+    /// A number that is a whole number within 2^53 reads as an integer;
+    /// any other is the wrong type.
+    fn integer<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self {
+            Js::Number(n) => match whole(n) {
+                Some(n) => visitor.visit_i64(n),
+                None => Err(de::Error::invalid_type(Unexpected::Float(n), &visitor)),
+            },
+            other => de::Deserializer::deserialize_any(other, visitor),
+        }
+    }
+
+    fn unexpected<'de, V: Visitor<'de>>(&self, visitor: &V) -> Error {
+        let unexpected = match self {
+            Js::Null => Unexpected::Unit,
+            Js::Number(n) => Unexpected::Float(*n),
+            Js::String(text) => Unexpected::Str(text),
+            Js::Array(_) => Unexpected::Seq,
+            Js::Object(_) => Unexpected::Map,
+        };
+        de::Error::invalid_type(unexpected, visitor)
+    }
+}
+
+impl<'de> IntoDeserializer<'de, Error> for Js {
+    type Deserializer = Js;
+
+    fn into_deserializer(self) -> Js {
+        self
+    }
+}
+
+/// SQLite's error as D1 words it: the message, then the code, with the
+/// extended code beside a constraint's.
+fn refused(error: rusqlite::Error) -> spelter::Error {
+    use rusqlite::ffi;
+    let code = |code: ffi::ErrorCode| match code {
+        ffi::ErrorCode::ConstraintViolation => "SQLITE_CONSTRAINT",
+        ffi::ErrorCode::TypeMismatch => "SQLITE_MISMATCH",
+        ffi::ErrorCode::TooBig => "SQLITE_TOOBIG",
+        ffi::ErrorCode::ReadOnly => "SQLITE_READONLY",
+        _ => "SQLITE_ERROR",
+    };
+    let extended = |extended: i32| match extended {
+        ffi::SQLITE_CONSTRAINT_PRIMARYKEY => Some("SQLITE_CONSTRAINT_PRIMARYKEY"),
+        ffi::SQLITE_CONSTRAINT_UNIQUE => Some("SQLITE_CONSTRAINT_UNIQUE"),
+        ffi::SQLITE_CONSTRAINT_NOTNULL => Some("SQLITE_CONSTRAINT_NOTNULL"),
+        ffi::SQLITE_CONSTRAINT_FOREIGNKEY => Some("SQLITE_CONSTRAINT_FOREIGNKEY"),
+        ffi::SQLITE_CONSTRAINT_CHECK => Some("SQLITE_CONSTRAINT_CHECK"),
+        _ => None,
+    };
+    let message = match error {
+        rusqlite::Error::SqlInputError {
+            error, msg, offset, ..
+        } => format!("{msg} at offset {offset}: {}", code(error.code)),
+        rusqlite::Error::SqliteFailure(error, Some(message)) => {
+            match extended(error.extended_code.into()) {
+                Some(extended) => format!("{message}: {} (extended: {extended})", code(error.code)),
+                None => format!("{message}: {}", code(error.code)),
+            }
+        }
+        rusqlite::Error::InvalidParameterCount(..) => {
+            "Wrong number of parameter bindings for SQL query.".to_owned()
+        }
+        other => other.to_string(),
+    };
+    spelter::Error::msg(format!("D1_ERROR: {message}"))
+}
+
+/// Run every statement in `sql`, in order, as SQLite splits it, as one
+/// call: the parameters go to the last statement, and D1 refuses them on
+/// any other. If one statement fails, none has run.
+fn each<T>(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    params: &[Value],
+    mut run: impl FnMut(&mut rusqlite::Statement<'_>, &[Sqlite]) -> rusqlite::Result<T>,
+) -> spelter::Result<Vec<T>> {
+    connection
+        .execute_batch("SAVEPOINT spelter_call")
+        .map_err(refused)?;
+    let result = (|| {
+        let params = bound(params);
+        let mut results = Vec::new();
+        // Whether a statement before the one now running had parameters.
+        // A statement is prepared only once the one before it has run, as
+        // it may name what that one made, so the rule is checked as each
+        // statement comes, and what ran before is rolled back.
+        let mut parameters_before = false;
+        let mut statements = rusqlite::Batch::new(connection, sql);
+        while let Some(mut statement) = statements.next().map_err(refused)? {
+            if parameters_before {
+                return Err(spelter::Error::msg(
+                    "D1_ERROR: When executing multiple SQL statements in a single call, only the last statement can have parameters.",
+                ));
+            }
+            let wanted = statement.parameter_count();
+            parameters_before = wanted > 0;
+            let given: &[Sqlite] = if wanted > 0 { &params } else { &[] };
+            if given.len() != wanted {
+                return Err(refused(rusqlite::Error::InvalidParameterCount(
+                    given.len(),
+                    wanted,
+                )));
+            }
+            results.push(run(&mut statement, given).map_err(refused)?);
+        }
+        // Parameters for a call whose statements take none.
+        if !parameters_before && !params.is_empty() {
+            return Err(refused(rusqlite::Error::InvalidParameterCount(
+                params.len(),
+                0,
+            )));
+        }
+        Ok(results)
+    })();
+    let end = if result.is_ok() {
+        "RELEASE spelter_call"
+    } else {
+        "ROLLBACK TO spelter_call; RELEASE spelter_call"
+    };
+    connection.execute_batch(end).map_err(refused)?;
+    result
+}
+
+/// Run every statement in `sql` and return how many rows they changed.
+pub(super) fn execute(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    params: &[Value],
+) -> spelter::Result<u64> {
+    let changed = each(connection, sql, params, |statement, params| {
+        let before = connection.total_changes();
+        let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
+        while rows.next()?.is_some() {}
+        Ok(connection.total_changes() - before)
+    })?;
+    Ok(changed.into_iter().sum())
+}
+
+/// The rows of the last statement in `sql`, each read as a `T` by column
+/// name, as D1 hands them over.
+pub(super) fn query<T: DeserializeOwned>(
+    connection: &rusqlite::Connection,
+    sql: &str,
+    params: &[Value],
+) -> spelter::Result<Vec<T>> {
+    let mut sets = each(connection, sql, params, |statement, params| {
+        let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
+        let rows = statement.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            let mut object = BTreeMap::new();
+            for (index, name) in names.iter().enumerate() {
+                object.insert(name.clone(), js(row.get_ref(index)?));
+            }
+            Ok(Js::Object(object))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    let rows = sets.pop().unwrap_or_default();
+    rows.into_iter()
+        .map(|row| T::deserialize(row).map_err(|error| spelter::Error::msg(error.to_string())))
+        .collect()
+}

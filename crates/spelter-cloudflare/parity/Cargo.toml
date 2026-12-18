@@ -1,0 +1,17 @@
+[package]
+name = "worker-parity"
+description = "A Worker that makes one fixed list of calls through every capability and hands back the answers, so the forms in memory can be held to them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+spelter.workspace = true
+spelter-cloudflare.workspace = true
+
+[dev-dependencies]
+spelter-cloudflare = { workspace = true, features = ["testing"] }
+tokio = { version = "1.54.1", features = ["macros", "rt"] }

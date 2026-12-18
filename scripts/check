@@ -184,9 +184,26 @@ def edge():
     run("npm", "--prefix", "state-worker", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
     run("npm", "--prefix", "state-worker", "test")
     run("scripts/edge-local", "--test")
+    parity()
     run("python3", "scripts/test_worker_reload.py")
     run("cargo", "build", "--locked", "-p", "cargo-spelter")
     run("python3", "scripts/test_worker_ai.py")
+
+
+def parity():
+    # Every Worker capability's form in memory against local Wrangler: the
+    # parity Worker makes one list of calls, and the test makes them again
+    # in memory and compares.
+    scratch = ROOT / "target" / "spelter-tests"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="parity-", dir=scratch) as directory:
+        env = dict(os.environ, SPELTER_DIR=directory, SPELTER_STAGE="local",
+                   WRANGLER_SEND_METRICS="false", NO_COLOR="1")
+        env.pop("SPELTER_FUNCTION", None)
+        env.pop("SPELTER_PARITY_RECORDED", None)
+        run("cargo", "run", "--quiet", "--locked", "-p", "worker-parity", "--", "dev", "--",
+            "cargo", "test", "--locked", "-p", "worker-parity", "--test", "differential", "--",
+            "--ignored", "--nocapture", env=env)
 
 
 if __name__ == "__main__":

@@ -48,7 +48,9 @@ use crate::binding::{Allow, binding_name_of};
 /// With the `testing` feature, [`Service::answering`] gives one that hands
 /// each request to a function, such as the target's own handler with what
 /// it is given, so a handler can be called in a native test. It sees the
-/// same URL the Worker would.
+/// same URL the Worker would, and the caller sees what a deployed caller
+/// does: an error of the function is a `500` with the body `INTERNAL
+/// SERVER ERROR`, as the runtime answers a failed handler.
 pub struct Service<W> {
     target: Target,
     worker: PhantomData<fn() -> W>,
@@ -131,7 +133,8 @@ where
 impl<W> Service<W> {
     /// A service that answers each request with `answer`, for a native
     /// test: `Service::answering(move |request| api(&deps, request))`
-    /// calls the target Worker's own handler.
+    /// calls the target Worker's own handler. An error `answer` returns
+    /// reaches the caller as a `500`, as from a deployed Worker.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn answering<F, Fut>(answer: F) -> Self
     where
@@ -152,11 +155,22 @@ impl<W> Service<W> {
         let request = absolute(request);
         match &self.target {
             Target::Live(fetcher) => {
-                let response = fetcher.fetch_request(request.into_inner()).await?;
+                let response = fetcher
+                    .fetch_request(request.into_inner())
+                    .await
+                    .map_err(crate::refusal::worker)?;
                 Ok(Response::from(response.map(Body::stream)))
             }
+            // A handler's error reaches the caller as the runtime answers
+            // it: 500, `INTERNAL SERVER ERROR`, no content type. The
+            // error itself stays in the bound Worker.
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Target::Answering(answer) => answer(request).await,
+            Target::Answering(answer) => Ok(answer(request).await.unwrap_or_else(|_| {
+                Response::new(
+                    http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL SERVER ERROR",
+                )
+            })),
         }
     }
 }
