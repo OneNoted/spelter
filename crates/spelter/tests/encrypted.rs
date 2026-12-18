@@ -1522,6 +1522,9 @@ async fn conversion_discards_matching_and_different_digests_before_planning() ->
         let stack = || Stack::new("app").state(store.clone());
         let plain = supplied(stack(), &cloud);
         plain.deploy(&opts).await?;
+        // Even a provider that normally ignores changes to this field must
+        // receive the current secret once before the seal can be confirmed.
+        cloud.0.lock().unwrap().ignore_token_changes = true;
         let mut archive = to_value(plain.export_state(&opts).await?)?;
         let digest = spelter_core::Seal::of("test-salt", &json!(prior));
         archive["rows"]["Site"]["current"]["inputs"]["props"]["token"]["$sealed"] =
