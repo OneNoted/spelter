@@ -292,6 +292,16 @@ impl LocalWorker {
             "queues": {"producers": producers, "consumers": consumers},
             "services": services,
         });
+        // A plain Worker module is already self-contained ES modules + Wasm;
+        // skipping esbuild speeds up local Wrangler startup and reloads.
+        // Fixture shims import the module by absolute path and still bundle.
+        if entry.is_none() {
+            document["no_bundle"] = json!(true);
+            document["rules"] = json!([
+                {"type": "ESModule", "globs": ["**/*.js", "**/*.mjs"]},
+                {"type": "CompiledWasm", "globs": ["**/*.wasm"]},
+            ]);
+        }
         if !props.crons.is_empty() {
             document["triggers"] = json!({"crons": props.crons});
         }

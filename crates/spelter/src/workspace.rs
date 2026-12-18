@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::{Error, Result};
@@ -132,7 +133,9 @@ impl CargoWorkspace {
         // Direct 'cargo run' has no launcher. Only re-enter a unique Cargo
         // binary with this name and its declared required features.
         let executable = env::current_exe()?;
-        let mut matches = self.binaries(executable.file_stem().unwrap_or_default());
+        let stem = executable.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = stem.strip_suffix(" (deleted)").unwrap_or(&stem);
+        let mut matches = self.binaries(OsStr::new(stem));
         let (Some((package, target)), None) = (matches.next(), matches.next()) else {
             return Err(Error::invalid(
                 "cannot identify this stack's Cargo target. Run cargo spelter dev",
@@ -152,6 +155,93 @@ impl CargoWorkspace {
         Ok(cargo)
     }
 
+    /// Compile the running stack binary without executing it, returning the
+    /// path of the built executable. Runs with `kill_on_drop(true)` so a
+    /// concurrent target build can run beside it and cancel cleanly on error.
+    pub async fn compile_stack(&self, tool: impl Fn(&OsStr) -> Command) -> Result<PathBuf> {
+        if let Some(launcher) = env::var_os("SPELTER_CARGO_LAUNCHER") {
+            let mut command = tokio::process::Command::from(tool(&launcher));
+            let output = command
+                .arg("dev")
+                .env("SPELTER_BUILD_ONLY", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            if !output.status.success() {
+                return Err(Error::msg(format!(
+                    "local build exited with {}",
+                    output.status
+                )));
+            }
+            let path = String::from_utf8(output.stdout)
+                .map_err(|_| Error::invalid("launcher returned a non-UTF-8 binary path"))?;
+            let path = path.trim();
+            if path.is_empty() {
+                return Err(Error::invalid("launcher did not report a binary path"));
+            }
+            return Ok(PathBuf::from(path));
+        }
+        let executable = env::current_exe()?;
+        let stem = executable.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = stem.strip_suffix(" (deleted)").unwrap_or(&stem);
+        let mut matches = self.binaries(OsStr::new(stem));
+        let (Some((package, target)), None) = (matches.next(), matches.next()) else {
+            return Err(Error::invalid(
+                "cannot identify this stack's Cargo target. Run cargo spelter dev",
+            ));
+        };
+        let mut cargo = tool(OsStr::new("cargo"));
+        spelter_core::cargo_output_directory(&mut cargo, &self.target_directory());
+        cargo
+            .args([
+                "build",
+                "--quiet",
+                "--locked",
+                "--message-format=json-render-diagnostics",
+                "--manifest-path",
+            ])
+            .arg(&package.manifest_path)
+            .arg("--bin")
+            .arg(&target.name);
+        for feature in &target.features {
+            cargo.arg("--features").arg(feature);
+        }
+        let output = tokio::process::Command::from(cargo)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(Error::msg(format!(
+                "local build exited with {}",
+                output.status
+            )));
+        }
+        let mut built = None;
+        for line in output
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else {
+                continue;
+            };
+            if message["reason"] == "compiler-artifact"
+                && message["target"]["name"] == target.name.as_str()
+                && message["target"]["kind"][0] == "bin"
+                && let Some(path) = message["executable"].as_str()
+            {
+                built = Some(PathBuf::from(path));
+            }
+        }
+        built.ok_or_else(|| Error::invalid("Cargo did not produce the stack binary"))
+    }
+
     /// Directories containing the manifests of the workspace members.
     pub fn package_roots(&self) -> impl Iterator<Item = &Path> {
         self.packages
@@ -164,6 +254,7 @@ impl CargoWorkspace {
 pub struct SourceChanges {
     _watcher: notify::RecommendedWatcher,
     edits: tokio::sync::mpsc::Receiver<()>,
+    changed: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 impl CargoWorkspace {
     pub fn changes(&self) -> Result<SourceChanges> {
@@ -189,21 +280,31 @@ impl CargoWorkspace {
             parents.insert(parent);
         }
         let (tx, edits) = tokio::sync::mpsc::channel(1);
+        let changed = Arc::new(Mutex::new(BTreeSet::new()));
+        let recorded = Arc::clone(&changed);
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<Event>| match result {
                 Ok(event)
                     if matches!(
                         event.kind,
                         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-                    ) && event.paths.iter().any(|p| {
-                        inputs.contains(p)
-                            || (matches!(
-                                p.extension().and_then(OsStr::to_str),
-                                Some("rs" | "toml" | "sql" | "html" | "css" | "js")
-                            ) && sources.iter().any(|root| p.starts_with(root)))
-                    }) =>
+                    ) =>
                 {
-                    let _ = tx.try_send(());
+                    let matched: Vec<PathBuf> = event
+                        .paths
+                        .into_iter()
+                        .filter(|p| {
+                            inputs.contains(p)
+                                || (matches!(
+                                    p.extension().and_then(OsStr::to_str),
+                                    Some("rs" | "toml" | "sql" | "html" | "css" | "js")
+                                ) && sources.iter().any(|root| p.starts_with(root)))
+                        })
+                        .collect();
+                    if !matched.is_empty() {
+                        recorded.lock().unwrap().extend(matched);
+                        let _ = tx.try_send(());
+                    }
                 }
                 Err(error) => eprintln!("cannot watch Cargo sources: {error}"),
                 _ => {}
@@ -226,15 +327,24 @@ impl CargoWorkspace {
         Ok(SourceChanges {
             _watcher: watcher,
             edits,
+            changed,
         })
     }
 }
 impl SourceChanges {
     pub async fn changed(&mut self) -> Option<()> {
+        self.changed_paths().await.map(|_| ())
+    }
+
+    /// Wait for the next coalesced batch of edits and return the changed paths.
+    pub async fn changed_paths(&mut self) -> Option<Vec<PathBuf>> {
         self.edits.recv().await?;
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let _ = self.edits.try_recv();
-        Some(())
+        let paths = std::mem::take(&mut *self.changed.lock().unwrap())
+            .into_iter()
+            .collect();
+        Some(paths)
     }
 }
 

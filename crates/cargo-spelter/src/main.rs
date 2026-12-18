@@ -210,6 +210,37 @@ fn cargo_features(
 }
 
 impl Project<'_> {
+    /// Build the stack's binary for WebAssembly in local dev mode, to run
+    /// beside the native host build on `cargo spelter dev`.
+    fn worker_build(&self) -> io::Result<Command> {
+        let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
+        let mut cargo = sdk::cargo_in(self.dir, &target_dir);
+        configure_wasm_flags(&mut cargo);
+        if let Ok(jobs) = env::var("CARGO_BUILD_JOBS")
+            && let Ok(n) = jobs.parse::<usize>()
+        {
+            cargo.env("CARGO_BUILD_JOBS", (n / 2).max(2).to_string());
+        }
+        cargo
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .args([
+                "build",
+                "--quiet",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--message-format=json",
+            ])
+            .args(["--bin", self.entry.binary(), "--manifest-path"])
+            .arg(self.dir.join("Cargo.toml"));
+        if sdk::is_ci() {
+            cargo.arg("--locked");
+        }
+        for feature in self.features.iter().flatten() {
+            cargo.arg("--features").arg(feature);
+        }
+        Ok(cargo)
+    }
+
     /// Type-check the stack's binary as its Workers are built: for
     /// WebAssembly, without the deployer. Uses the same target directory,
     /// target-scoped rustflags and debug setting as local `dev` so the two
@@ -402,16 +433,39 @@ fn run() -> io::Result<ExitCode> {
     }
     let cwd = env::current_dir()?;
     let project = stack(&cwd)?;
+    let build_only = env::var_os("SPELTER_BUILD_ONLY").is_some();
+    if build_only {
+        let exe = build(&project)?;
+        println!("{}", exe.display());
+        return Ok(ExitCode::SUCCESS);
+    }
     // Cargo may replace this executable during a long first build. Linux
     // reports a deleted inode as "/path (deleted)" once that happens.
     let launcher = env::current_exe()?;
-    let mut stack = Command::new(build(&project)?);
+    let is_worker_dev = project.worker
+        && args.first().is_some_and(|a| a == "dev")
+        && !args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--prepare" || a == "--help" || a == "-h");
+    let (exe, prebuilt_wasm) = if is_worker_dev {
+        build_worker_dev(&project)?
+    } else {
+        (build(&project)?, None)
+    };
+    let mut stack = Command::new(exe);
     stack
         .current_dir(project.dir)
         .args(args)
         // Dev can rebuild this exact stack, including its features and SDK.
         .env("SPELTER_CARGO_LAUNCHER", launcher)
-        .env_remove("SPELTER_FUNCTION");
+        .env_remove("SPELTER_FUNCTION")
+        .env_remove("SPELTER_PREBUILT_MODULE");
+    if let Some(wasm) = prebuilt_wasm {
+        stack.env("SPELTER_PREBUILT_WASM", wasm);
+    } else {
+        stack.env_remove("SPELTER_PREBUILT_WASM");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -419,6 +473,66 @@ fn run() -> io::Result<ExitCode> {
     }
     #[cfg(not(unix))]
     Ok(ExitCode::from(stack.status()?.code().unwrap_or(1) as u8))
+}
+
+/// Compile the native stack binary and its Worker Wasm binary in parallel on
+/// `cargo spelter dev`. Any Wasm failure is ignored here so the stack binary's
+/// own builder re-runs and prints its crate-level diagnostic.
+fn build_worker_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let bin = project.entry.binary().to_owned();
+    let mut wasm_cmd = project.worker_build()?;
+    let mut wasm_child = wasm_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+    let stdout = wasm_child.as_mut().and_then(|child| child.stdout.take());
+    let reader = stdout.map(|out| {
+        std::thread::spawn(move || {
+            let mut module = None;
+            for line in io::BufReader::new(out)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == bin.as_str()
+                    && message["target"]["kind"][0] == "bin"
+                    && let Some(files) = message["filenames"].as_array()
+                {
+                    module = files
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(PathBuf::from)
+                        .find(|path| path.extension().is_some_and(|e| e == "wasm"));
+                }
+            }
+            module
+        })
+    });
+    let native = build(project);
+    if native.is_err() {
+        if let Some(child) = wasm_child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = reader {
+            let _ = handle.join();
+        }
+        return Err(native.unwrap_err());
+    }
+    let wasm = match (wasm_child, reader) {
+        (Some(mut child), Some(handle)) => {
+            let ok = child.wait().is_ok_and(|status| status.success());
+            let path = handle.join().ok().flatten();
+            ok.then_some(path).flatten()
+        }
+        _ => None,
+    };
+    Ok((native?, wasm))
 }
 
 fn main() -> ExitCode {

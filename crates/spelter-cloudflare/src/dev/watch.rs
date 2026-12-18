@@ -30,6 +30,24 @@ async fn prepare(command: &mut Command) -> Result<Vec<String>> {
     Ok(configs)
 }
 
+fn module_dir_from_configs(configs: &[String]) -> Option<PathBuf> {
+    let bytes = std::fs::read(configs.first()?).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let main = Path::new(value["main"].as_str()?);
+    if main.file_name().is_some_and(|name| name == "index.js") {
+        return main.parent().map(Path::to_path_buf);
+    }
+    let source = std::fs::read_to_string(main).ok()?;
+    let (_, rest) = source.split_once("from \"")?;
+    let (target, _) = rest.split_once('"')?;
+    let target = Path::new(target);
+    target
+        .file_name()
+        .is_some_and(|name| name == "index.js")
+        .then(|| target.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 // The parent directory is the physical Worker name. Preserve it across the
 // persistent stage and the private copy used to build a live session.
 fn worker_name(path: &Path) -> Option<&std::ffi::OsStr> {
@@ -151,39 +169,60 @@ pub(super) async fn serve(
         .tempdir_in(cache)?;
     let root = reloads.path().join("local");
     fork_stage(stack, stage, &configs, &root).await?;
-    let mut build = Command::from(workspace.command(tool)?);
-    build
-        .args([
-            "dev",
-            "--stage",
-            stage,
-            "--provider",
-            "cloudflare",
-            "--prepare",
-        ])
-        .args(function)
-        .env(super::RELOAD_DIR, reloads.path())
-        .env("SPELTER_DIR", root)
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    for key in [
-        "CARGO_PROFILE_DEV_DEBUG",
-        "CARGO_INCREMENTAL",
-        "SPELTER_AI_FIXTURES",
-    ] {
-        if let Some(value) = env::var_os(key) {
-            build.env(key, value);
+    let mut fixture_files: Vec<PathBuf> = match env::var_os("SPELTER_AI_FIXTURES") {
+        Some(file) => vec![file.into()],
+        None => workspace
+            .package_roots()
+            .map(|dir| dir.join("ai.fixtures.json"))
+            .collect(),
+    };
+    let mut edits = workspace.changes_with_files(fixture_files.clone())?;
+    for path in &mut fixture_files {
+        if let Ok(abs) = std::path::absolute(&*path)
+            && let Some((parent, name)) = abs.parent().zip(abs.file_name())
+            && let Ok(canon) = parent.canonicalize()
+        {
+            *path = canon.join(name);
         }
     }
-
-    let mut edits = match env::var_os("SPELTER_AI_FIXTURES") {
-        Some(file) => workspace.changes_with_files([file.into()])?,
-        None => workspace.changes_with_files(
-            workspace
-                .package_roots()
-                .map(|dir| dir.join("ai.fixtures.json")),
-        )?,
+    // Track the most recently prepared module directory so fixture-only edits
+    // can regenerate local entry shims without recompiling Rust.
+    let mut last_module = module_dir_from_configs(&configs);
+    let mut last_exe = env::current_exe().ok();
+    let prepare_exe = |exe: &Path, module: Option<&Path>| {
+        let mut command = Command::from(tool(exe.as_os_str()));
+        command
+            .args([
+                "dev",
+                "--stage",
+                stage,
+                "--provider",
+                "cloudflare",
+                "--prepare",
+            ])
+            .args(function.as_deref())
+            .env(super::RELOAD_DIR, reloads.path())
+            .env("SPELTER_DIR", &root)
+            .env_remove(crate::build::PREBUILT_WASM)
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        if let Some(module) = module {
+            command.env(crate::build::PREBUILT_MODULE, module);
+        } else {
+            command.env_remove(crate::build::PREBUILT_MODULE);
+        }
+        for key in [
+            "CARGO_PROFILE_DEV_DEBUG",
+            "CARGO_INCREMENTAL",
+            "SPELTER_AI_FIXTURES",
+        ] {
+            if let Some(value) = env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command
     };
+
     let home = tempfile::tempdir()?;
     let port = if port == 0 {
         std::net::TcpListener::bind(("127.0.0.1", 0))?
@@ -197,9 +236,47 @@ pub(super) async fn serve(
         loop {
             tokio::select! {
                 result = session.server.wait() => return super::status(result?),
-                Some(()) = edits.changed() => {
+                Some(changed) = edits.changed_paths() => {
                     eprintln!("Rebuilding local Workers…");
-                    let next = match prepare(&mut build).await {
+                    let fixtures_only = !changed.is_empty()
+                        && changed.iter().all(|path| fixture_files.contains(path));
+                    let next = if fixtures_only
+                        && let (Some(exe), Some(module)) = (&last_exe, &last_module)
+                        && module.join("index.js").is_file()
+                    {
+                        let mut cmd = prepare_exe(exe, Some(module));
+                        prepare(&mut cmd).await
+                    } else {
+                        // Compile the native stack binary and the Wasm Worker
+                        // module in parallel, then run the new stack binary
+                        // against the prebuilt module to verify every binding
+                        // contract and write the updated local configs.
+                        let build_tool = |name: &std::ffi::OsStr| {
+                            let mut command = tool(name);
+                            for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL"] {
+                                if let Some(value) = env::var_os(key) {
+                                    command.env(key, value);
+                                }
+                            }
+                            command
+                        };
+                        match tokio::try_join!(
+                            workspace.compile_stack(build_tool),
+                            crate::build::build_local_module(&workspace, reloads.path()),
+                        ) {
+                            Ok((exe, module)) => {
+                                let mut cmd = prepare_exe(&exe, Some(&module.path));
+                                let prepared = prepare(&mut cmd).await;
+                                if prepared.is_ok() {
+                                    last_exe = Some(exe);
+                                    last_module = Some(module.path);
+                                }
+                                prepared
+                            }
+                            Err(error) => Err(error),
+                        }
+                    };
+                    let next = match next {
                         Ok(next) => next,
                         Err(error) => {
                             eprintln!("Local build failed.\n{error}");

@@ -65,25 +65,31 @@ impl spelter::Computation for Module {
     }
 }
 
+/// Pre-built local Wasm binary from a parallel `cargo spelter dev` startup.
+pub(crate) const PREBUILT_WASM: &str = "SPELTER_PREBUILT_WASM";
+/// Pre-packaged local Worker module from a parallel `dev` reload.
+pub(crate) const PREBUILT_MODULE: &str = "SPELTER_PREBUILT_MODULE";
+
 /// Build the running program's binary into a Worker module. `local`
 /// builds for debugging instead of for upload. This blocks.
 pub(crate) fn build_program(local: bool) -> Result<Artifact> {
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .ok_or_else(|| Error::msg("could not determine which package to build"))?;
-    // The binary that is running is the stack, unless a test deploys a
-    // stack's program from elsewhere and names it.
-    let bin = std::env::var("SPELTER_WORKER_BIN")
-        .ok()
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
-        })
-        .ok_or_else(|| Error::msg("could not determine the name of the running binary"))?;
+    if local
+        && let Some(dir) = std::env::var_os(PREBUILT_MODULE)
+        && Path::new(&dir).join("index.js").is_file()
+    {
+        return Artifact::from_path(dir);
+    }
+    let manifest_dir = manifest_dir()?;
+    let bin = worker_bin()?;
     let workspace = workspace(&manifest_dir)?;
-    let wasm = compile(&workspace, &manifest_dir, &bin, local)?;
+    let wasm = match std::env::var_os(PREBUILT_WASM)
+        .filter(|_| local)
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        Some(path) => path,
+        None => compile(&workspace, &manifest_dir, &bin, local)?,
+    };
     // A development session keeps what its reloads build apart, so that
     // a reload never replaces the module a prepared configuration names.
     let cache = std::env::var_os(crate::dev::RELOAD_DIR)
@@ -91,6 +97,40 @@ pub(crate) fn build_program(local: bool) -> Result<Artifact> {
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace.target_directory().join("spelter/workers"));
     package(&wasm, &cache, local)
+}
+
+fn manifest_dir() -> Result<PathBuf> {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or_else(|| Error::msg("could not determine which package to build"))
+}
+
+fn worker_bin() -> Result<String> {
+    // The binary that is running is the stack, unless a test deploys a
+    // stack's program from elsewhere and names it.
+    std::env::var("SPELTER_WORKER_BIN")
+        .ok()
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|path| {
+                let stem = path.file_stem()?.to_string_lossy();
+                Some(stem.strip_suffix(" (deleted)").unwrap_or(&stem).to_owned())
+            })
+        })
+        .ok_or_else(|| Error::msg("could not determine the name of the running binary"))
+}
+
+/// Compile and package the local Worker module asynchronously so `dev` can
+/// run it in parallel with the native stack rebuild and cancel it on drop.
+pub(crate) async fn build_local_module(
+    workspace: &spelter::CargoWorkspace,
+    cache: &Path,
+) -> Result<Artifact> {
+    let manifest_dir = manifest_dir()?;
+    let bin = worker_bin()?;
+    let wasm = compile_async(workspace, &manifest_dir, &bin).await?;
+    let cache = cache.to_path_buf();
+    tokio::task::spawn_blocking(move || package(&wasm, &cache, true)).await?
 }
 
 /// The Cargo workspace of the package, as `cargo metadata` reports it.
@@ -162,13 +202,12 @@ const WASM_BINDGEN_VERSION: &str = "0.2.130";
 /// without applying them to host proc-macros or build scripts.
 const WASM_RUSTFLAGS: &str = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
 
-/// Compile `bin` for WebAssembly and return the path of the module.
-fn compile(
+fn compile_command(
     workspace: &spelter::CargoWorkspace,
     manifest_dir: &Path,
     bin: &str,
     local: bool,
-) -> Result<PathBuf> {
+) -> std::process::Command {
     let mut command = std::process::Command::new("cargo");
     spelter::cargo_environment(&mut command);
     // Keep Worker Wasm artifacts in their own target directory so `dev` can
@@ -197,12 +236,14 @@ fn compile(
     if is_ci() {
         command.arg("--locked");
     }
-    let output = command
+    command
         .current_dir(manifest_dir)
         .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .context("running cargo")?;
+        .stderr(Stdio::inherit());
+    command
+}
+
+fn parse_compile_output(bin: &str, output: &std::process::Output) -> Result<PathBuf> {
     let mut module = None;
     let mut failed = Vec::new();
     for line in output
@@ -241,6 +282,35 @@ fn compile(
         return Err(Error::msg(failure(bin, &failed)));
     }
     module.ok_or_else(|| Error::msg(format!("Cargo did not report a module for `{bin}`")))
+}
+
+/// Compile `bin` for WebAssembly and return the path of the module.
+fn compile(
+    workspace: &spelter::CargoWorkspace,
+    manifest_dir: &Path,
+    bin: &str,
+    local: bool,
+) -> Result<PathBuf> {
+    let output = compile_command(workspace, manifest_dir, bin, local)
+        .output()
+        .context("running cargo")?;
+    parse_compile_output(bin, &output)
+}
+
+async fn compile_async(
+    workspace: &spelter::CargoWorkspace,
+    manifest_dir: &Path,
+    bin: &str,
+) -> Result<PathBuf> {
+    let mut command =
+        tokio::process::Command::from(compile_command(workspace, manifest_dir, bin, true));
+    let output = command
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running cargo")?;
+    parse_compile_output(bin, &output)
 }
 
 fn is_ci() -> bool {
