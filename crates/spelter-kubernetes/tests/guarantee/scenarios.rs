@@ -175,9 +175,14 @@ impl Book {
             setup,
             op,
             expect,
+            deployer: None,
+            linger: 0,
         });
     }
 }
+
+#[path = "review.rs"]
+mod review;
 
 fn word(pol: Option<Pol>) -> &'static str {
     match pol {
@@ -2018,6 +2023,10 @@ pub fn all() -> Vec<Scenario> {
             "go",
         );
     }
+
+    // 14. The review of the fifth attempt. Appended, so earlier tags keep
+    // their meaning.
+    review::more(&mut book);
 
     book.all
 }

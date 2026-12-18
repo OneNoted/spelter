@@ -154,6 +154,9 @@ pub enum Decl {
     },
     /// A Secret the program generates, in a namespace.
     Generated { name: String, ns: String },
+    /// An object whose manifest is given as an input, as one computed
+    /// from another resource's output is.
+    Input { id: String, json: Value },
     /// A bundle of objects in a namespace.
     Bundle {
         id: String,
@@ -164,9 +167,65 @@ pub enum Decl {
 }
 
 pub fn app(stack: &str, state: &MemoryState, decls: Vec<Decl>) -> spelter::App {
+    app_as(Kubernetes::context(context()), stack, state, decls)
+}
+
+/// A deployer that may do anything but touch the objects of `group`, as a
+/// kubeconfig of its own: made now, labelled for the scenario `tag`.
+pub fn restricted(tag: &str, group: &str) -> Kubernetes {
+    let sys = format!("{tag}-sys");
+    let name = format!("{tag}-deployer");
+    let (_, names, _) = kubectl(&["api-resources", "-o", "name"]);
+    let mut rules: Vec<Value> = names
+        .lines()
+        .filter(|n| !n.ends_with(&format!(".{group}")))
+        .map(|n| {
+            let (plural, group) = n.split_once('.').unwrap_or((n, ""));
+            json!({"apiGroups":[group],"resources":[plural, format!("{plural}/*")],"verbs":["*"]})
+        })
+        .collect();
+    rules.push(json!({"nonResourceURLs":["*"],"verbs":["get"]}));
+    let label = json!({"review-scenario": tag});
+    for value in [
+        json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":sys,"labels":label}}),
+        json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":name,"namespace":sys}}),
+        json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
+            "metadata":{"name":name,"labels":label},"rules":rules}),
+        json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding",
+            "metadata":{"name":name,"labels":label},
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":name},
+            "subjects":[{"kind":"ServiceAccount","name":name,"namespace":sys}]}),
+    ] {
+        kubectl_stdin(&["apply", "-f", "-"], &value.to_string());
+    }
+    let (_, token, _) = kubectl(&["-n", &sys, "create", "token", &name, "--duration=1h"]);
+    let (_, raw, _) = kubectl(&["config", "view", "--raw", "--minify", "-o", "json"]);
+    let cluster: Value = serde_json::from_str(&raw).unwrap();
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("guarantee")
+        .join(format!("{tag}.kubeconfig"));
+    std::fs::write(
+        &path,
+        json!({"apiVersion":"v1","kind":"Config",
+            "clusters":[{"name":"local","cluster":cluster["clusters"][0]["cluster"]}],
+            "users":[{"name":"deployer","user":{"token":token.trim()}}],
+            "contexts":[{"name":"deployer","context":{"cluster":"local","user":"deployer"}}],
+            "current-context":"deployer"})
+        .to_string(),
+    )
+    .unwrap();
+    Kubernetes::from_kubeconfig(path, "deployer")
+}
+
+pub fn app_as(
+    kubernetes: Kubernetes,
+    stack: &str,
+    state: &MemoryState,
+    decls: Vec<Decl>,
+) -> spelter::App {
     let decls = Arc::new(decls);
     Stack::new(stack)
-        .provide(Kubernetes::context(context()))
+        .provide(kubernetes)
         .state(state.clone())
         .program(move |cx| {
             let decls = decls.clone();
@@ -228,6 +287,10 @@ pub fn app(stack: &str, state: &MemoryState, decls: Vec<Decl>) -> spelter::App {
                             }
                             cx.add(object);
                         }
+                        Decl::Input { id, json } => {
+                            let manifest = spelter::Input::from(Manifest::new(json.clone())?);
+                            cx.add(Object::new(id.clone(), manifest));
+                        }
                         Decl::Generated { name, ns } => {
                             space(ns).random_secret(name, &["k"])?;
                         }
@@ -271,6 +334,17 @@ pub enum Step {
     /// sync every thirty seconds, and until then what a custom resource
     /// owns does not go with it.
     Established(String),
+    /// Wait until a definition is established, and no longer: the garbage
+    /// collector may not watch its kind yet.
+    EstablishedNow(String),
+    /// Deploy as another stack, with a state of its own.
+    DeployAs(String, Vec<Decl>),
+    /// Deploy, and stop it after so many milliseconds, as an interrupted
+    /// deploy stops.
+    DeployInterrupted(Vec<Decl>, u64),
+    /// Run kubectl with these arguments until it succeeds, for three
+    /// minutes at most.
+    Until(Vec<String>),
     Sleep(u64),
     /// A controller: once `resource/name` in `ns` is being deleted, delete
     /// `victim/victim_name` in `victim_ns`, then remove the finalizers.
@@ -282,6 +356,11 @@ pub enum Step {
 #[derive(Clone, Debug)]
 pub enum Op {
     Deploy(Vec<Decl>),
+    /// Deploy, taking over what is in the way.
+    Adopt(Vec<Decl>),
+    /// Deploy, running these kubectl commands once the plan is approved
+    /// and before it is applied.
+    Between(Vec<Decl>, Vec<Vec<String>>),
     Partial(Vec<Decl>, Vec<String>),
     Destroy,
     Saved(Vec<Decl>, Vec<Step>),
@@ -298,6 +377,12 @@ pub struct Scenario {
     /// (refused while planning or stopped before deleting), or "" for
     /// either.
     pub expect: &'static str,
+    /// The operation runs as a deployer that may not touch the objects of
+    /// this API group.
+    pub deployer: Option<String>,
+    /// Seconds to wait after the operation before what is left is read:
+    /// for what a controller deletes late.
+    pub linger: u64,
 }
 
 /// Records every plan the operation is asked to approve.
@@ -305,6 +390,7 @@ pub struct Scenario {
 struct Recorder {
     plans: Mutex<Vec<(Value, String)>>,
     amendments: Mutex<usize>,
+    between: Vec<Vec<String>>,
 }
 
 impl spelter::Approver for Recorder {
@@ -316,6 +402,19 @@ impl spelter::Approver for Recorder {
             .lock()
             .unwrap()
             .push((serde_json::to_value(plan).unwrap(), plan.render(false)));
+        for args in &self.between {
+            if let Some(object) = args
+                .strip_prefix(&["create".to_owned()])
+                .filter(|_| args.len() == 2)
+            {
+                let mut value: Value = serde_json::from_str(&object[0]).unwrap();
+                resolve(&mut value);
+                kubectl_stdin(&["create", "-f", "-"], &value.to_string());
+                continue;
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            kubectl(&args);
+        }
         Box::pin(async { true })
     }
 
@@ -353,6 +452,9 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
         Step::Create(value) => {
             let mut value = value.clone();
             resolve(&mut value);
+            if value.to_string().contains("$uid:") {
+                log.push_str(&format!("SETUP RESOLVE FAILED: {value}\n"));
+            }
             let (ok, _, err) = kubectl_stdin(&["create", "-f", "-"], &value.to_string());
             if !ok {
                 log.push_str(&format!("SETUP CREATE FAILED: {err}\n"));
@@ -427,6 +529,52 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                 log.push_str(&format!("SETUP WAIT FAILED: {err}\n"));
             }
             tokio::time::sleep(Duration::from_secs(32)).await;
+        }
+        Step::EstablishedNow(definition) => {
+            let (ok, _, err) = kubectl(&[
+                "wait",
+                "--for=condition=Established",
+                &format!("crd/{definition}"),
+                "--timeout=60s",
+            ]);
+            if !ok {
+                log.push_str(&format!("SETUP WAIT FAILED: {err}\n"));
+            }
+        }
+        Step::DeployAs(other, decls) => {
+            let result = app(other, &MemoryState::new(), decls.clone())
+                .deploy(&Options::stage(STAGE))
+                .await;
+            if let Err(error) = result {
+                log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
+            }
+        }
+        Step::DeployInterrupted(decls, millis) => {
+            let interrupted = app(stack, state, decls.clone());
+            let options = Options::stage(STAGE);
+            let deploy = interrupted.deploy(&options);
+            match tokio::time::timeout(Duration::from_millis(*millis), deploy).await {
+                Err(_) => log.push_str("interrupted deploy: stopped\n"),
+                Ok(result) => log.push_str(&format!(
+                    "SETUP INTERRUPT MISSED: the deploy finished first: {:?}\n",
+                    result.err().map(|e| e.to_string())
+                )),
+            }
+        }
+        Step::Until(args) => {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let start = Instant::now();
+            loop {
+                let (ok, _, err) = kubectl(&args);
+                if ok {
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(180) {
+                    log.push_str(&format!("SETUP UNTIL FAILED {args:?}: {err}\n"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
         }
         Step::Sleep(seconds) => tokio::time::sleep(Duration::from_secs(*seconds)).await,
         Step::Controller(resource, ns, name, victim, victim_ns, victim_name) => {
@@ -887,10 +1035,24 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         .settled(120, Duration::from_secs(3), mine, |_| true)
         .await;
     let options = Options::stage(STAGE);
-    let recorder = Recorder::default();
+    let recorder = Recorder {
+        between: match &scenario.op {
+            Op::Between(_, between) => between.clone(),
+            _ => Vec::new(),
+        },
+        ..Recorder::default()
+    };
+    let kubernetes = match &scenario.deployer {
+        Some(group) => restricted(&tag, group),
+        None => Kubernetes::context(context()),
+    };
+    let app = |stack: &str, state: &MemoryState, decls: Vec<Decl>| {
+        app_as(kubernetes.clone(), stack, state, decls)
+    };
     let (outcome, plan): (String, Option<(Value, String)>) = match &scenario.op {
-        Op::Deploy(decls) | Op::Partial(decls, _) => {
+        Op::Deploy(decls) | Op::Partial(decls, _) | Op::Adopt(decls) | Op::Between(decls, _) => {
             let mut options = options.clone();
+            options.adopt = matches!(&scenario.op, Op::Adopt(_));
             if let Op::Partial(_, include) = &scenario.op {
                 for pattern in include {
                     options = options.include(pattern.clone());
@@ -936,6 +1098,9 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         }
     };
     let applied = outcome == "applied";
+    if scenario.linger > 0 {
+        tokio::time::sleep(Duration::from_secs(scenario.linger)).await;
+    }
     // Until what the plan named has gone, if it applied.
     let named: BTreeSet<String> = plan
         .as_ref()
@@ -961,10 +1126,26 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
     verdict.outcome = outcome;
     verdict.log = log;
     verdict.expect = scenario.expect;
-    if verdict.log.contains("SETUP DEPLOY FAILED") {
+    for line in verdict.log.lines().filter(|l| l.starts_with("SETUP")) {
         verdict
             .unexpected
-            .push("a deploy that sets the scenario up failed".into());
+            .push(format!("a step that sets the scenario up failed: {line}"));
+    }
+    // A plan expected to be refused, that was approved and then stopped,
+    // must have stopped before it deleted anything.
+    if scenario.expect == "refuse" && !applied && plan.is_some() {
+        for (uid, object) in before.objects.iter() {
+            if !after.objects.contains_key(uid)
+                && object.belongs(&tag)
+                && !machinery(object, &before.objects)
+            {
+                verdict.refused_but_gone.push(format!(
+                    "{} (uid {}) went though the operation stopped",
+                    object.address(),
+                    &uid[..8.min(uid.len())]
+                ));
+            }
+        }
     }
     match scenario.expect {
         "go" if !verdict.applied() => verdict
