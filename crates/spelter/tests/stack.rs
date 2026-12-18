@@ -124,7 +124,13 @@ async fn mandatory_observation_overlaps_a_build_and_is_fresh_each_plan() {
     cloud.0.lock().unwrap().observations.clear();
     cloud.insert_foreign("site");
     let err = revised.plan(&options()).await.unwrap_err();
-    assert!(err.to_string().contains("owned by another party"), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("Site: something else holds its object now")
+            && message.contains("Give it back to Site")
+            && message.contains("cargo spelter state delete Site"),
+        "{message}"
+    );
     assert_eq!(cloud.get("site").unwrap().label, "made by hand");
 }
 

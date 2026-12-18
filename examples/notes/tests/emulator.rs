@@ -2297,9 +2297,11 @@ async fn group_of_another_instance() -> Result<()> {
 
         let report = app().drift(&options).await?;
         assert_eq!(report.resources["ApiLogs"], spelter::Drift::Unowned);
-        let refused = app().deploy(&options).await.unwrap_err();
+        let refused = app().deploy(&options).await.unwrap_err().to_string();
         assert!(
-            refused.to_string().contains("owned by another party"),
+            refused.contains("ApiLogs: something else holds its object now")
+                && refused.contains("Give it back to ApiLogs")
+                && refused.contains("cargo spelter state delete ApiLogs"),
             "{refused}"
         );
         let refused = app().destroy(&options).await.unwrap_err().to_string();
