@@ -1138,7 +1138,7 @@ mod recreated {
             .to_string();
         assert_eq!(
             error,
-            "Files and Logs: the recorded object is now owned by another party"
+            "Files: something else holds its object now, so it is not updated. Give it back to Files, or leave it where it is. To leave it and forget Files: cargo spelter state delete Files\nLogs: something else holds its object now, so it is not updated. Give it back to Logs, or leave it where it is. To leave it and forget Logs: cargo spelter state delete Logs"
         );
 
         // Destroying the stack deletes none of them.

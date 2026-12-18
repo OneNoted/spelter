@@ -396,17 +396,24 @@ impl Engine<'_> {
     /// resource is going, and this generation is all it has.
     pub(crate) fn lost(&self, row: &Row, removed: bool) -> Error {
         let id = row.id();
-        let whole =
-            removed && row.retired().is_empty() && row.status() == Status::Live && !row.protect();
-        let advice = if whole {
+        let advice = self.lost_advice(row, removed);
+        Error::conflict(format!(
+            "{id} no longer owns its object: something else holds it now, so it is not deleted. {advice}"
+        ))
+    }
+
+    fn lost_advice(&self, row: &Row, whole_resource: bool) -> String {
+        let id = row.id();
+        let whole = whole_resource
+            && row.retired().is_empty()
+            && row.status() == Status::Live
+            && !row.protect();
+        if whole {
             let forget = (self.options.advise)(&Advice::Forget { id: id.to_owned() });
             format!("Give it back to {id}, or leave it where it is. {forget}")
         } else {
             format!("Give it back to {id}")
-        };
-        Error::conflict(format!(
-            "{id} no longer owns its object: something else holds it now, so it is not deleted. {advice}"
-        ))
+        }
     }
 }
 
@@ -775,9 +782,10 @@ impl<'e> Engine<'e> {
                     interrupted = true;
                 }
                 Drift::Unowned => {
-                    return Err(Error::conflict(
-                        "the recorded object is now owned by another party",
-                    ));
+                    return Err(Error::conflict(format!(
+                        "something else holds its object now, so it is not updated. {}",
+                        self.lost_advice(row, true)
+                    )));
                 }
                 Drift::Unchanged => (),
                 _ => interrupted = true,
