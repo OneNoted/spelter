@@ -254,6 +254,17 @@ external document through `App::review_document`, register every permitted
 source explicitly and validate the destinations before review. No ambient
 environment fallback is allowed for unregistered inputs on that path.
 
+A reviewer never sees a secret's value, and can tell secrets apart. In a
+permission statement, in the plan, the review and `cargo spelter
+permissions`, a secret reads as its source's name, `<secret WRITE_TOKEN>`,
+and `<secret>` only for a value the program holds. Text joined to a
+secret, as `interpolate!("Bearer {}", ...)` joins it, shows in the plan's
+grant as `Bearer <secret WRITE_TOKEN>`, and in the permission report
+beside the secret's line: `secret "WRITE_TOKEN" → /given/token/allow/0/text
+in "Bearer <secret WRITE_TOKEN>"`. A permission statement holding any other
+private value, such as a generated attribute of another resource, cannot
+be approved, because nothing a reviewer reads would say what it is.
+
 If an input needs a new resource's output,
 the provider must forecast it accurately or you must deploy the prerequisite
 first. Adoption requires a separate ownership decision, including for

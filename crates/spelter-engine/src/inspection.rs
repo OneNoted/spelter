@@ -94,8 +94,84 @@ pub struct AccessReport {
     /// Which named credentials flow into which fields, never their material.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub secrets: BTreeSet<SecretUse>,
+    /// Where a secret is joined to other text, that text with the secret
+    /// named in place of its value, such as `Bearer <secret TOKEN>`, by
+    /// JSON pointer. What a reviewer reads; comparisons go by the
+    /// statements and the secrets, which a record of an earlier deploy
+    /// also has.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub joined: BTreeMap<String, String>,
     /// Additional requests made by the provider. None means unreported.
     pub additional: Option<Value>,
+}
+
+/// Name the secrets in what a plan shows of each grant: the statements
+/// the resource is given now from its declaration, which also has the text
+/// a secret is joined to, and those it had from the record of the last
+/// deploy, which has the names. Where the plan reads `<secret>`, a
+/// secret is sealed: a plain value is shown as it is.
+pub(crate) fn name_secrets_in_grants(
+    grants: &mut [crate::plan::GrantChange],
+    resource: Option<&Resource>,
+    previous: Option<&spelter_core::Generation>,
+) {
+    fn rename(value: &mut Value, pointer: &str, name: &dyn Fn(&str) -> String) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let escaped = key.replace('~', "~0").replace('/', "~1");
+                    rename(child, &format!("{pointer}/{escaped}"), name);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter_mut().enumerate() {
+                    rename(child, &format!("{pointer}/{index}"), name);
+                }
+            }
+            Value::String(text) if text == crate::SECRET => *text = name(pointer),
+            _ => {}
+        }
+    }
+    let now = resource.map(|r| (r.secret_inputs(), joined_in_permissions(r)));
+    let before = previous.map(spelter_core::Generation::secret_inputs);
+    let named_now = |pointer: &str| match &now {
+        Some((secrets, joined)) => joined
+            .get(pointer)
+            .cloned()
+            .unwrap_or_else(|| secret_at(pointer, secrets)),
+        None => crate::SECRET.to_owned(),
+    };
+    let named_before = |pointer: &str| match before {
+        Some(secrets) => secret_at(pointer, secrets),
+        None => crate::SECRET.to_owned(),
+    };
+    for grant in grants {
+        let escaped = grant.field.replace('~', "~0").replace('/', "~1");
+        let pointer = format!("/given/{escaped}/allow");
+        if grant.kind == crate::plan::GrantKind::Revoked {
+            rename(&mut grant.allow, &pointer, &named_before);
+        } else {
+            rename(&mut grant.allow, &pointer, &named_now);
+        }
+        if let Some(previous) = &mut grant.previous_allow {
+            rename(previous, &pointer, &named_before);
+        }
+    }
+}
+
+/// The text each secret in a permission statement is joined to, by
+/// pointer. Only permissions: a secret in a prop or in wiring is not
+/// something a reviewer approves as access.
+pub(crate) fn joined_in_permissions(resource: &Resource) -> BTreeMap<String, String> {
+    resource
+        .inputs
+        .to_tree()
+        .joined_secrets()
+        .into_iter()
+        .filter(|(pointer, _)| {
+            pointer.starts_with("/given/") && pointer.split('/').nth(3) == Some("allow")
+        })
+        .collect()
 }
 
 /// The policy treats provider statements as opaque JSON. Compare exactly
@@ -118,27 +194,88 @@ fn public(value: &Sealed) -> Value {
         .unwrap_or_default()
 }
 
+/// What a reviewer reads in place of a secret at `pointer`: the names of
+/// the secrets that flow there, as `<secret TOKEN>`, so that two secrets
+/// in one statement are told apart. `<secret>` where none is named, as
+/// for a value the program holds.
+pub(crate) fn secret_at(pointer: &str, secrets: &BTreeSet<SecretUse>) -> String {
+    let names: BTreeSet<&str> = secrets
+        .iter()
+        .filter(|used| used.pointer == pointer)
+        .map(|used| used.name.as_str())
+        .collect();
+    if names.is_empty() {
+        crate::SECRET.to_owned()
+    } else {
+        format!(
+            "<secret {}>",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
+/// [`public`], with each secret named by [`secret_at`]. `pointer` is where
+/// `value` sits among the inputs, such as `/given/token/allow`.
+pub(crate) fn public_named(value: &Sealed, pointer: &str, secrets: &BTreeSet<SecretUse>) -> Value {
+    fn walk(value: &Sealed, pointer: &str, secrets: &BTreeSet<SecretUse>) -> Value {
+        match value {
+            Tree::Map(map) => Value::Object(
+                map.iter()
+                    .map(|(key, child)| {
+                        let escaped = key.replace('~', "~0").replace('/', "~1");
+                        (
+                            key.clone(),
+                            walk(child, &format!("{pointer}/{escaped}"), secrets),
+                        )
+                    })
+                    .collect(),
+            ),
+            Tree::List(items) => Value::Array(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, child)| walk(child, &format!("{pointer}/{index}"), secrets))
+                    .collect(),
+            ),
+            Tree::Leaf(_) => Value::String(secret_at(pointer, secrets)),
+            plain => public(plain),
+        }
+    }
+    walk(value, pointer, secrets)
+}
+
 impl AccessReport {
     pub(crate) fn new(
         resource: &Resource,
         inputs: &Inputs<Seal>,
         description: &Description,
     ) -> Self {
-        Self::from_inputs(inputs, description.access.clone(), resource.secret_inputs())
+        let mut report =
+            Self::from_inputs(inputs, description.access.clone(), resource.secret_inputs());
+        report.joined = joined_in_permissions(resource);
+        report
     }
 
+    /// From what a record of a deploy keeps: the statements, with each
+    /// secret named, and the secrets, but not the text a secret was
+    /// joined to.
     fn from_inputs(
         inputs: &Inputs<Seal>,
         additional: Option<Value>,
         secrets: BTreeSet<SecretUse>,
     ) -> Self {
         Self {
-            secrets,
             bindings: inputs
                 .given
                 .iter()
-                .map(|(field, g)| (field.clone(), public(&g.allow)))
+                .map(|(field, g)| {
+                    let escaped = field.replace('~', "~0").replace('/', "~1");
+                    let pointer = format!("/given/{escaped}/allow");
+                    (field.clone(), public_named(&g.allow, &pointer, &secrets))
+                })
                 .collect(),
+            secrets,
+            joined: BTreeMap::new(),
             additional,
         }
     }
@@ -294,6 +431,7 @@ impl Graph {
                 target: None,
                 destination: None,
                 access: AccessReport {
+                    joined: joined_in_permissions(r),
                     secrets: r.secret_inputs(),
                     bindings: r
                         .inputs

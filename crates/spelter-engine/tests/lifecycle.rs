@@ -139,13 +139,73 @@ fn create_plans_show_requested_permissions_and_redact_secrets_and_wiring() {
     let grant = &plan.change("Api").unwrap().grants[0];
     assert_eq!(
         grant.allow,
-        json!([{"actions":["Put"],"resources":["<secret>"]}])
+        json!([{"actions":["Put"],"resources":["<secret TOKEN>"]}])
     );
     for view in [plan.to_string(), serde_json::to_string(&plan).unwrap()] {
         assert!(view.contains("Put"));
         assert!(!view.contains("never-print"));
         assert!(!view.contains("$sealed"));
     }
+}
+
+/// Two secrets in one statement are told apart by their sources' names,
+/// and text joined to a secret shows beside its name, in the plan and in
+/// the permission report, from the declaration; a record of the deploy
+/// names them too, so planning the same program again asks nothing.
+#[test]
+fn a_reviewer_sees_which_secret_and_what_text_it_is_joined_to() {
+    let world = World::new();
+    world.secret("WRITE_TOKEN", "never-print-write");
+    world.secret("READ_TOKEN", "never-print-read");
+    let given = |action: &str| {
+        json!({
+            "token": {
+                "capability":"Test.Token", "on":[],
+                "allow":[{
+                    "name":"TOKENS", "actions":[action],
+                    "write":{"$secret":"WRITE_TOKEN"},
+                    "read":{"$concat":["Bearer ", {"$secret":"READ_TOKEN"}, " for ", reference("Notes", "name")]},
+                }],
+                "wiring":"TOKENS"
+            }
+        })
+    };
+    let plan = world.plan(&function(given("Put"))).unwrap();
+    let change = plan.change("Api").unwrap();
+    assert_eq!(
+        change.grants[0].allow,
+        json!([{
+            "name":"TOKENS", "actions":["Put"],
+            "write":"<secret WRITE_TOKEN>",
+            "read":"Bearer <secret READ_TOKEN> for <Notes.name>",
+        }])
+    );
+    let after = change.access.as_ref().unwrap().after.as_ref().unwrap();
+    assert_eq!(after.bindings["token"][0]["write"], "<secret WRITE_TOKEN>");
+    assert_eq!(after.bindings["token"][0]["read"], "<secret READ_TOKEN>");
+    assert_eq!(
+        after.joined["/given/token/allow/0/read"],
+        "Bearer <secret READ_TOKEN> for <Notes.name>"
+    );
+    for view in [plan.to_string(), serde_json::to_string(&plan).unwrap()] {
+        assert!(
+            view.contains("Bearer <secret READ_TOKEN> for <Notes.name>"),
+            "{view}"
+        );
+        assert!(view.contains("<secret WRITE_TOKEN>"), "{view}");
+        assert!(!view.contains("never-print"), "{view}");
+    }
+
+    world.deploy(&function(given("Put"))).unwrap();
+    assert!(world.plan(&function(given("Put"))).unwrap().is_noop());
+    // A changed statement shows what it was, with the secrets the record
+    // names.
+    let plan = world.plan(&function(given("Get"))).unwrap();
+    let grant = &plan.change("Api").unwrap().grants[0];
+    let previous = grant.previous_allow.as_ref().unwrap();
+    assert_eq!(previous[0]["write"], "<secret WRITE_TOKEN>");
+    assert_eq!(previous[0]["read"], "<secret READ_TOKEN>");
+    assert!(!plan.to_string().contains("never-print"));
 }
 
 #[test]

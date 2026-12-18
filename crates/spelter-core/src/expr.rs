@@ -1,6 +1,6 @@
 //! Expressions: values in a stack document that are not known yet.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
@@ -141,6 +141,69 @@ impl Expr {
             }
         });
         uses
+    }
+
+    /// Where a secret is joined to other text, the text a reviewer may
+    /// see, by the JSON pointer it flows into: `Bearer <secret TOKEN>` for
+    /// `interpolate!("Bearer {}", ...)`. A named secret reads `<secret
+    /// NAME>`, a held one `<secret>`, an attribute `<Resource.path>`, and
+    /// what a function of the program computes `<computed>`. Never a value.
+    pub fn joined_secrets(&self) -> BTreeMap<String, String> {
+        fn holds_secret(expr: &Expr) -> bool {
+            let mut found = false;
+            expr.leaves(&mut |hole| {
+                found |= matches!(hole, Hole::Secret(_));
+                if let Hole::Concat(parts) | Hole::Call(Call { args: parts, .. }) = hole {
+                    found |= parts.iter().any(holds_secret);
+                }
+            });
+            found
+        }
+        fn text(expr: &Expr) -> String {
+            match expr {
+                Tree::Null => "null".to_owned(),
+                Tree::Bool(value) => value.to_string(),
+                Tree::Number(value) => value.to_string(),
+                Tree::String(value) => value.clone(),
+                Tree::Leaf(Hole::Secret(SecretRef::Named(name))) => format!("<secret {name}>"),
+                Tree::Leaf(Hole::Secret(SecretRef::Held(_))) => "<secret>".to_owned(),
+                Tree::Leaf(Hole::Ref(Ref { resource, path })) => {
+                    format!(
+                        "<{}>",
+                        [resource.as_str()]
+                            .into_iter()
+                            .chain(path.iter().map(String::as_str))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    )
+                }
+                Tree::Leaf(Hole::Concat(parts)) => parts.iter().map(text).collect(),
+                Tree::Leaf(Hole::External(_) | Hole::Call(_)) => "<computed>".to_owned(),
+                Tree::List(_) | Tree::Map(_) => "<value>".to_owned(),
+            }
+        }
+        fn walk(expr: &Expr, pointer: &str, into: &mut BTreeMap<String, String>) {
+            match expr {
+                Tree::Map(map) => {
+                    for (key, child) in map {
+                        let key = key.replace('~', "~0").replace('/', "~1");
+                        walk(child, &format!("{pointer}/{key}"), into);
+                    }
+                }
+                Tree::List(list) => {
+                    for (i, child) in list.iter().enumerate() {
+                        walk(child, &format!("{pointer}/{i}"), into);
+                    }
+                }
+                Tree::Leaf(hole @ Hole::Concat(parts)) if parts.iter().any(holds_secret) => {
+                    into.insert(pointer.to_owned(), text(&Tree::Leaf(hole.clone())));
+                }
+                _ => {}
+            }
+        }
+        let mut joined = BTreeMap::new();
+        walk(self, "", &mut joined);
+        joined
     }
 
     /// A reference to an attribute of a resource.

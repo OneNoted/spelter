@@ -657,6 +657,13 @@ impl Engine<'_> {
             if change.destination.is_none() {
                 change.destination = claims.destination(&change.kind, &change.provider);
             }
+            // A reviewer tells two secrets apart, and sees what text one is
+            // joined to, never its value.
+            crate::inspection::name_secrets_in_grants(
+                &mut change.grants,
+                document.resources.get(index),
+                rows.get(&change.id).map(|r| r.current()),
+            );
             if change.kind == spelter_core::ACTION
                 || matches!(change.action, Action::Read | Action::Noop | Action::Forget)
             {

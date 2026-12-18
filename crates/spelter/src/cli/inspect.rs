@@ -102,7 +102,14 @@ fn access(out: &mut dyn Write, a: &AccessReport, lookup: bool) -> io::Result<()>
         writeln!(out, "  {field}  {allow}")?;
     }
     for secret in &a.secrets {
-        writeln!(out, "  secret {:?} → {}", secret.name, secret.pointer)?;
+        match a.joined.get(&secret.pointer) {
+            Some(text) => writeln!(
+                out,
+                "  secret {:?} → {} in {text:?}",
+                secret.name, secret.pointer
+            )?,
+            None => writeln!(out, "  secret {:?} → {}", secret.name, secret.pointer)?,
+        }
     }
     match &a.additional {
         None => writeln!(out, "  provider permissions unreported")?,
@@ -274,4 +281,53 @@ pub(super) fn permissions(g: &Graph, json: bool) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AccessReport, SecretUse};
+
+    /// The permission report names each secret where its value would be,
+    /// and shows the text one is joined to beside it.
+    #[test]
+    fn the_permission_report_names_secrets_and_their_joined_text() {
+        let report = AccessReport {
+            bindings: [(
+                "token".to_owned(),
+                serde_json::json!([{"text": "<secret READ_TOKEN>", "other": "<secret WRITE_TOKEN>"}]),
+            )]
+            .into(),
+            secrets: [
+                SecretUse {
+                    name: "READ_TOKEN".into(),
+                    pointer: "/given/token/allow/0/text".into(),
+                },
+                SecretUse {
+                    name: "WRITE_TOKEN".into(),
+                    pointer: "/given/token/allow/0/other".into(),
+                },
+            ]
+            .into(),
+            joined: [(
+                "/given/token/allow/0/text".to_owned(),
+                "Bearer <secret READ_TOKEN>".to_owned(),
+            )]
+            .into(),
+            additional: Some(serde_json::json!({})),
+        };
+        let mut out = Vec::new();
+        super::access(&mut out, &report, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(r#"<secret WRITE_TOKEN>"#), "{text}");
+        assert!(
+            text.contains(
+                r#"secret "READ_TOKEN" → /given/token/allow/0/text in "Bearer <secret READ_TOKEN>""#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"secret "WRITE_TOKEN" → /given/token/allow/0/other"#),
+            "{text}"
+        );
+    }
 }

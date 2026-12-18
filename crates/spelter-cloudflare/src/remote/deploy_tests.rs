@@ -1593,6 +1593,11 @@ mod secrets {
         let text = serde_json::to_string(&review).unwrap();
         assert!(!text.contains("canary"), "the saved plan holds the value");
         let access = &review.permissions().unwrap().resources["Api"].access;
+        // A reviewer reads the secret's source where its value would be.
+        assert_eq!(
+            access.bindings["token"][0]["text"],
+            "<secret SPELTER_DEPLOY_SAVED>"
+        );
         assert!(
             access
                 .secrets
