@@ -75,8 +75,11 @@ override ownership.
 ## Scope
 
 Safety holds for arbitrary legal paths from sound states.
-`Recovery.lean` checks 12 actions from canonical single-resource starts,
-three policies and both protection settings. The 432 edited retries cross
+`Recovery.lean` checks 14 actions from canonical single-resource starts,
+three policies and both protection settings. These include making a missing
+object again at an empty address and adopting a foreign or released object
+at that address. `recreationNeedsPermission` checks refusal without permission,
+including after a stop, and refusal if the missing object reappears. The 432 edited retries cross
 three replacement orders, three starting policies, four edits, three new
 policies, protection and adoption. Each checks all interruption points.
 It compares projected rows with fresh names fixed up to renaming.

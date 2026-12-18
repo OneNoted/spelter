@@ -112,7 +112,7 @@ def recover (w : World) (p : Program) : Option (List Event) := do
         s.current.address == d.target.address && found == some ⟨s.current,.managed⟩ then
       let live := {s with removal := d.removal, protect := d.protect}
       return (if s == live then [] else [.save (some live)]) ++ (drain c live live.old).2.2
-    if d.mode == .recreate && !interrupted s && found.isSome then failure
+    if d.mode == .recreate && !interrupted s && found == some ⟨s.current,.managed⟩ then failure
     let moved := if s.id == d.id then s else {s with id := d.id, status := reconcile s.status}
     let proposed ← intent moved d
     let next ← prepare w proposed d
@@ -122,7 +122,7 @@ def recover (w : World) (p : Program) : Option (List Event) := do
 -- A complete set of equality patterns for a single action starting
 -- quiescent. Names 0 and 1 denote distinct owners, even in the final case.
 inductive Action where
-  | create | adopt | takeBack | recreate | update | rename | record
+  | create | adopt | takeBack | recreate | recreateAdopt | recreateBack | update | rename | record
   | delete | forget | later | early | reuse
   deriving DecidableEq
 
@@ -138,6 +138,8 @@ def initial (a : Action) (removal : OnRemoval) (protect : Bool) : World :=
   | .adopt => ⟨none,[⟨⟨0,2⟩,.foreign⟩],none⟩
   | .takeBack => ⟨none,[⟨⟨0,2⟩,.released⟩],none⟩
   | .recreate => ⟨some live,[],none⟩
+  | .recreateAdopt => ⟨some live,[⟨⟨0,2⟩,.foreign⟩],none⟩
+  | .recreateBack => ⟨some live,[⟨⟨0,2⟩,.released⟩],none⟩
   | .delete => ⟨some {live with removal := if removal.retains then .delete else removal, protect := false},old,none⟩
   | .forget => ⟨some {live with removal := .retain, protect := false},old,none⟩
   | .reuse => ⟨some {live with removal := if removal.retains then .delete else removal, protect := false},old,none⟩
@@ -151,6 +153,8 @@ def program (a : Action) (removal : OnRemoval) (protect : Bool) : Program :=
   | .adopt => some {base with permission := ⟨false,some true⟩}
   | .takeBack => some {base with permission := ⟨true,some false⟩}
   | .recreate => some {base with mode := .recreate}
+  | .recreateAdopt => some {base with mode := .recreate, permission := ⟨false,some true⟩}
+  | .recreateBack => some {base with mode := .recreate, permission := ⟨true,some false⟩}
   | .update => some {base with mode := .update}
   | .rename => some {base with mode := .rename, id := 1}
   | .record => some {base with mode := .record, revision := 0, protect := !protect, removal := if removal.retains then .delete else .retain}
@@ -299,6 +303,16 @@ def reserved := run forgotten (returned.take 1)
 #guard (recover reserved none).any fun es =>
   admissible reserved es && run reserved es == forgotten
 
+theorem recreationNeedsPermission (r : OnRemoval) (b : Bool) :
+    let w := initial .recreateAdopt r b
+    let es := (recover w (program .recreateAdopt r b)).getD []
+    let pending := run w (es.take 1)
+    recover w (program .recreate r b) = none ∧
+    recover pending (program .recreate r b) = none ∧
+    recover (initial .recreateBack r b) (program .recreate r b) = none ∧
+    recover (initial .update r b) (program .recreateAdopt r b) = none := by
+  cases r <;> cases b <;> decide +kernel
+
 def occupied (k : Kind) : World := ⟨none,[⟨original,k⟩],none⟩
 #guard (recover (occupied .held) (returning requested)).isNone
 #guard (recover (occupied .claimed) (returning ⟨true,some true⟩)).isNone
@@ -399,6 +413,6 @@ theorem editedRetries (o : Order) (r : OnRemoval) (e : Edit) (keep : OnRemoval) 
 
 theorem initialSound (a : Action) (r : OnRemoval) (b : Bool) : Sound (initial a r b) := by
   cases a <;> constructor <;>
-    simp [initial, holds, kept, names, layout, exclusive]
+    simp [initial, original, holds, kept, names, layout, exclusive]
 
 end Spelter

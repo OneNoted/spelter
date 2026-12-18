@@ -61,6 +61,7 @@ enum Naming {
     Region,
     /// Replacements at the same address require the old object to leave first.
     Fixed,
+    Service,
     /// By a key the cloud picks when the object is created. It cannot be
     /// foreseen, and the provider finds its objects by a tag.
     Cloud,
@@ -91,6 +92,8 @@ struct Shape {
 /// One object in the pretend cloud.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 struct Object {
+    #[serde(default)]
+    uid: u64,
     /// The resource it belongs to, and the instance: the tag it is found by.
     owner: String,
     instance: String,
@@ -271,7 +274,7 @@ impl Sim {
                 let name = identity.physical_name();
                 world.durable.cloud.contains_key(&name).then_some(name)
             }
-            Naming::Fixed => world
+            Naming::Fixed | Naming::Service => world
                 .durable
                 .cloud
                 .contains_key(identity.id)
@@ -351,7 +354,7 @@ impl Provider for Sim {
     fn physical_key(&self, identity: Identity<'_>, props: &Sealed) -> Result<String> {
         Ok(match self.shape.naming {
             Naming::Engine => identity.physical_name(),
-            Naming::Fixed => identity.id.to_owned(),
+            Naming::Fixed | Naming::Service => identity.id.to_owned(),
             Naming::Region => regional_name(&identity, number(props.get("region")).unwrap()),
             _ => identity.instance.to_owned(),
         })
@@ -361,25 +364,35 @@ impl Provider for Sim {
         Box::pin(async move {
             let world = self.world();
             world.alive()?;
-            Ok(self
-                .find(
+            let key = match (self.shape.naming, request.attrs) {
+                (Naming::Service, Some(record)) => world
+                    .durable
+                    .cloud
+                    .iter()
+                    .find(|(_, obj)| Some(obj.uid) == record["uid"].as_u64())
+                    .map(|(key, _)| key.clone()),
+                _ => self.find(
                     &world,
                     &request.identity,
                     number(request.props.get("region")).unwrap(),
-                )
-                .map(|key| {
-                    let object = &world.durable.cloud[&key];
-                    Observed {
-                        attrs: {
-                            let mut result = attrs(&key, object.size);
-                            if self.private {
-                                result["password"] = json!("<secret>");
-                            }
-                            result
-                        },
-                        holder: holder(object, &request.identity),
-                    }
-                }))
+                ),
+            };
+            Ok(key.map(|key| {
+                let object = &world.durable.cloud[&key];
+                Observed {
+                    attrs: {
+                        let mut result = attrs(&key, object.size);
+                        if self.shape.naming == Naming::Service {
+                            result["uid"] = json!(object.uid);
+                        }
+                        if self.private {
+                            result["password"] = json!("<secret>");
+                        }
+                        result
+                    },
+                    holder: holder(object, &request.identity),
+                }
+            }))
         })
     }
 
@@ -404,7 +417,7 @@ impl Provider for Sim {
                 (_, prior) => {
                     let name = match (self.shape.naming, prior) {
                         (Naming::Engine, _) => Tree::from(request.identity.physical_name()),
-                        (Naming::Fixed, _) => Tree::from(request.identity.id),
+                        (Naming::Fixed | Naming::Service, _) => Tree::from(request.identity.id),
                         (Naming::Region, _) => Tree::from(regional_name(
                             &request.identity,
                             number(request.inputs.props.get("region")).unwrap(),
@@ -436,7 +449,8 @@ impl Provider for Sim {
             }
             let props = &request.inputs.props;
             let size = number(props.get("size").or_else(|| props.get("oldSize"))).unwrap_or(0);
-            let desired = Object {
+            let mut desired = Object {
+                uid: 0,
                 owner: request.identity.id.to_string(),
                 instance: request.identity.instance.to_string(),
                 region: number(props.get("region")).unwrap_or(0),
@@ -496,6 +510,7 @@ impl Provider for Sim {
                     if world.durable.cloud[&key].owner.is_empty() && !request.adopting {
                         return Err(Error::conflict("foreign object without adoption"));
                     }
+                    desired.uid = world.durable.cloud[&key].uid;
                     if world.durable.cloud[&key] != desired {
                         world.durable.cloud.insert(key.clone(), desired);
                     }
@@ -505,6 +520,11 @@ impl Provider for Sim {
                     let key = match self.shape.naming {
                         Naming::Engine => request.identity.physical_name(),
                         Naming::Fixed => request.identity.id.to_owned(),
+                        Naming::Service => {
+                            world.durable.keys += 1;
+                            desired.uid = world.durable.keys;
+                            request.identity.id.to_owned()
+                        }
                         Naming::Region => regional_name(&request.identity, desired.region),
                         Naming::Cloud => {
                             world.durable.keys += 1;
@@ -518,7 +538,11 @@ impl Provider for Sim {
             if matches!(fault, Fault::LoseAnswer) {
                 return Err(Error::msg("the answer was lost on the way back"));
             }
-            let mut result = Tree::from(attrs(&key, size));
+            let mut attributes = attrs(&key, size);
+            if self.shape.naming == Naming::Service {
+                attributes["uid"] = json!(world.durable.cloud[&key].uid);
+            }
+            let mut result = Tree::from(attributes);
             if self.private
                 && let Tree::Map(values) = &mut result
             {

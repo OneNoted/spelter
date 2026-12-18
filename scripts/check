@@ -145,7 +145,7 @@ def conformance(build):
 def proof():
     check_lean("spelter-core", "Recovery", {
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
-        "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "availability",
+        "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "recreationNeedsPermission", "availability",
         "editedRetries", "initialSound", "noDestruction", "traceSound", "protectedRow", "splitPath",
     }, native=("Lifecycle", "Protocol"))
     check_lean("spelter-engine", "Report", {

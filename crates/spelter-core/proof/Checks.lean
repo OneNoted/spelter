@@ -10,6 +10,7 @@ set_option warningAsError true
 #print axioms Spelter.protectedCurrent
 #print axioms Spelter.acceptedPath
 #print axioms Spelter.recoveryConverges
+#print axioms Spelter.recreationNeedsPermission
 #print axioms Spelter.availability
 #print axioms Spelter.editedRetries
 #print axioms Spelter.initialSound

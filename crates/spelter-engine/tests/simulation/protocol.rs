@@ -94,7 +94,7 @@ impl Capture {
     fn target(&mut self, i: Identity<'_>, region: u64) -> Value {
         let key = match self.naming {
             Naming::Engine => i.physical_name(),
-            Naming::Fixed => i.id.to_owned(),
+            Naming::Fixed | Naming::Service => i.id.to_owned(),
             Naming::Region => regional_name(&i, region),
             // The tag uniquely addresses the generated object even before
             // there is a provider reply containing its cloud-assigned key.

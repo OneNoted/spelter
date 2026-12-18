@@ -206,6 +206,7 @@ impl Edit {
                 machine.sim.world().durable.cloud.insert(
                     "Data-1".into(),
                     Object {
+                        uid: 0,
                         owner: String::new(),
                         instance: "foreign".into(),
                         region: 1,
@@ -563,4 +564,139 @@ fn feature_crashes_and_takeovers() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn a_service_key_distinguishes_a_missing_object_from_the_next_occupant() -> Result<()> {
+    let m = Machine::new(
+        72,
+        Shape {
+            naming: Naming::Service,
+            forecast: Forecast::Exact,
+            faults: false,
+            delete_first: false,
+        },
+    );
+    let doc = app(json!([thing("Data", 1, 1)]));
+    let mut engine = m.engine();
+    engine.options.force = true;
+    block_on(m.deploy_document(&engine, &doc, &ApproveAll))?;
+    let mut empty = m.snapshot();
+    let mut next = empty.cloud.remove("Data").unwrap();
+    m.restore(&empty, None);
+    let (plan, saved) = block_on(engine.save(&doc))?;
+    assert_eq!(plan.change("Data").unwrap().action, Action::Create);
+    assert!(!plan.change("Data").unwrap().adopting);
+    let mut adopt = engine.clone();
+    adopt.options.adopt = true;
+
+    let mut occupied = empty.clone();
+    occupied.keys += 1;
+    next.uid = occupied.keys;
+    occupied.cloud.insert("Data".into(), next.clone());
+    m.restore(&occupied, None);
+    let error = block_on(adopt.plan(&doc)).unwrap_err().to_string();
+    assert!(
+        error.contains("the missing object reappeared. Plan again"),
+        "{error}"
+    );
+
+    next.owner.clear();
+    next.instance = "foreign".into();
+    next.size = 9;
+    occupied.cloud.insert("Data".into(), next);
+    m.restore(&occupied, None);
+    for error in [
+        block_on(engine.plan(&doc)).unwrap_err(),
+        block_on(m.deploy_document(&engine, &doc, &ApproveAll)).unwrap_err(),
+        block_on(engine.repair("sim", "sim")).unwrap_err(),
+    ] {
+        assert!(
+            error
+                .to_string()
+                .contains("its recorded object is gone and another is in its place"),
+            "{error}"
+        );
+    }
+    let error = block_on(adopt.repair("sim", "sim")).unwrap_err();
+    assert!(
+        error.to_string().contains("a repair takes over nothing"),
+        "{error}"
+    );
+    assert!(block_on(engine.apply_saved(&saved, saved.digest(), false)).is_err());
+    assert!(block_on(adopt.save(&doc)).is_err());
+    assert!(m.snapshot() == occupied);
+    assert_eq!(m.sim.world().effects, 0);
+    let plan = block_on(adopt.plan(&doc))?;
+    assert_eq!(plan.change("Data").unwrap().action, Action::Create);
+    assert!(plan.change("Data").unwrap().adopting);
+
+    for op in [
+        Operation::Adopt,
+        Operation::Repair,
+        Operation::Saved,
+        Operation::Deploy,
+    ] {
+        let base = if op == Operation::Adopt {
+            &occupied
+        } else {
+            &empty
+        };
+        let run = || -> Result<()> {
+            match op {
+                Operation::Saved => {
+                    let (_, receipt) = block_on(engine.apply_saved(&saved, saved.digest(), false))?;
+                    saved.verify_receipt(&receipt)?;
+                }
+                Operation::Repair => {
+                    block_on(engine.repair("sim", "sim"))?;
+                }
+                _ => {
+                    block_on(m.deploy_document(
+                        if op == Operation::Adopt {
+                            &adopt
+                        } else {
+                            &engine
+                        },
+                        &doc,
+                        &ApproveAll,
+                    ))?;
+                }
+            }
+            Ok(())
+        };
+        m.restore(base, None);
+        run()?;
+        let done = m.snapshot();
+        let effects = m.sim.world().effects;
+        assert!(effects >= 3);
+        assert!(block_on(engine.plan(&doc))?.is_noop());
+        assert_eq!(done.cloud.len(), 1);
+        assert_eq!(done.cloud["Data"].uid, occupied.keys);
+        assert_eq!(done.cloud["Data"].size, 1);
+        assert_eq!(
+            done.rows["Data"].current().instance(),
+            done.cloud["Data"].instance
+        );
+        for stop in 0..effects {
+            m.restore(base, Some(stop));
+            assert!(run().is_err() && m.sim.world().dead);
+            m.revive();
+            let stopped = m.snapshot();
+            if op == Operation::Adopt && stopped.cloud["Data"].owner.is_empty() {
+                assert!(block_on(engine.plan(&doc)).is_err());
+                assert!(m.snapshot() == stopped);
+            }
+            if op == Operation::Repair {
+                block_on(m.deploy_document(&engine, &doc, &ApproveAll))?;
+            } else {
+                run()?;
+            }
+            assert!(m.sim.world().violations.is_empty());
+            assert_eq!(m.snapshot().cloud, done.cloud);
+            assert_eq!(m.snapshot().rows, done.rows);
+            assert!(block_on(engine.plan(&doc))?.is_noop());
+        }
+    }
+    Ok(())
 }
