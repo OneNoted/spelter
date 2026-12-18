@@ -186,6 +186,15 @@ async fn upgrade() -> Result<()> {
                 plan.change("ApiLogs").map(|c| c.kind.as_str()),
                 Some("AWS.Logs.LogGroup")
             );
+            // Its URL moves to the alias: a new one.
+            let notes = &plan.change("Api").unwrap().notes;
+            assert!(
+                notes
+                    .iter()
+                    .any(|note| note
+                        == "its public URL changes, and the one it has now stops working"),
+                "{notes:?}"
+            );
         }
 
         let kill = kill::after(calls, &config);

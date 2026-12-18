@@ -2170,3 +2170,113 @@ async fn group_of_another_instance() -> Result<()> {
     assert!(groups_named(&logs, &group).await?.is_empty());
     Ok(())
 }
+
+/// One function, `Api`, as the plan-note tests vary it.
+#[derive(Clone, Copy)]
+struct Shape {
+    url: bool,
+    timeout: u32,
+    memory: u32,
+    finish: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Shape {
+            url: true,
+            timeout: 10,
+            memory: 256,
+            finish: false,
+        }
+    }
+}
+
+fn shaped(
+    stack: &str,
+    state: &MemoryState,
+    config: &aws_config::SdkConfig,
+    shape: Shape,
+) -> spelter::App {
+    Stack::new(stack)
+        .state(state.clone())
+        .provide(spelter_aws::Aws::from_config(config.clone()))
+        .program(move |cx| async move {
+            let mut api = Function::new("Api")
+                .handler(page::<()>)
+                .url(shape.url)
+                .timeout(shape.timeout)
+                .memory(shape.memory);
+            if shape.finish {
+                api = api.let_old_invocations_finish();
+            }
+            let api = cx.add(api);
+            Ok(outputs! { function: api.name })
+        })
+}
+
+/// What the plan says under the change of `Api`.
+async fn notes_under(app: &spelter::App) -> Result<Vec<String>> {
+    let plan = app.plan(&Options::stage("test")).await?;
+    Ok(plan
+        .change("Api")
+        .map(|change| change.notes.clone())
+        .unwrap_or_default())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_plan_says_a_removed_url_is_removed_and_the_deploy_removes_it() -> Result<()> {
+    with_local_bootstrap(url_removed()).await?
+}
+
+async fn url_removed() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let stack = unique("notes-url");
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let with = Shape::default();
+    let without = Shape { url: false, ..with };
+    let deployed = shaped(&stack, &state, &config, with)
+        .deploy(&options)
+        .await?;
+    let function: String = deployed.output("function")?;
+
+    assert_eq!(
+        notes_under(&shaped(&stack, &state, &config, without)).await?,
+        ["its public URL is removed, and the one it has now stops working"]
+    );
+    shaped(&stack, &state, &config, without)
+        .deploy(&options)
+        .await?;
+    let url = lambda
+        .get_function_url_config()
+        .function_name(&function)
+        .qualifier("live")
+        .send()
+        .await;
+    assert!(url.is_err(), "the alias still has a URL: {url:?}");
+    let policy = lambda
+        .get_policy()
+        .function_name(&function)
+        .qualifier("live")
+        .send()
+        .await;
+    assert!(
+        policy.as_ref().map_or(true, |p| !p
+            .policy()
+            .unwrap_or_default()
+            .contains("FunctionURL")),
+        "the alias is still public: {policy:?}"
+    );
+    // A URL that is added takes nothing away: no note.
+    assert!(
+        notes_under(&shaped(&stack, &state, &config, with))
+            .await?
+            .is_empty()
+    );
+    shaped(&stack, &state, &config, without)
+        .destroy(&options)
+        .await?;
+    Ok(())
+}

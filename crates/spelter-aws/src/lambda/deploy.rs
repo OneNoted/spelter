@@ -917,8 +917,15 @@ where
                 forecast = forecast.unknown(|function| &function.url);
                 // The props show nothing of this, and callers hold the URL.
                 if prior.attrs.url.is_some() {
-                    forecast = forecast
-                        .note("its public URL changes, and the one it has now stops working");
+                    forecast = forecast.note(match request.props.map(|props| props.url) {
+                        Some(true) => {
+                            "its public URL changes, and the one it has now stops working"
+                        }
+                        Some(false) => {
+                            "its public URL is removed, and the one it has now stops working"
+                        }
+                        None => "its public URL may change or be removed",
+                    });
                 }
             }
             if request.changes.given() {
