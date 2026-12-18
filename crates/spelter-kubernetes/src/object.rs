@@ -612,14 +612,25 @@ async fn submit(
     Ok(Ok(object))
 }
 
-/// Validate a replacement while an earlier generation still holds the name.
-/// A server-generated name lets the API server and admission check the whole
-/// object as a create, and returns it for the admission check.
+/// Validate a replacement while an earlier generation still holds the name,
+/// or an object this stack let go and takes back. A server-generated name
+/// lets the API server and admission check the whole object as a create,
+/// and returns it for the admission check. A definition's name is its
+/// plural and group, and an API service's its version and group, so no
+/// generated name can stand in for them: they are checked as they are
+/// applied. Neither is ever replaced, so this is only a take-back.
 async fn validate_fresh(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
     owner: Owner<'_>,
 ) -> Result<()> {
+    if matches!(
+        (manifest.group_version().0, manifest.kind()),
+        ("apiextensions.k8s.io", "CustomResourceDefinition")
+            | ("apiregistration.k8s.io", "APIService")
+    ) {
+        return Ok(());
+    }
     let mut desired = manifest.desired(owner);
     let metadata = desired["metadata"].as_object_mut().unwrap();
     metadata.remove("name");

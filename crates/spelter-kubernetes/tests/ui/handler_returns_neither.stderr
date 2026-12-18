@@ -4,8 +4,8 @@ error[E0277]: a Deployment's handler returns `Result<Router>` to be served or `R
 10 |     let _ = Deployment::new("worker").handler(greet);
    |                                       ^^^^^^^ this handler's result chooses neither
    |
-   = help: the trait `spelter_kubernetes::workload::Returns` is not implemented for `std::string::String`
-help: the following other types implement trait `spelter_kubernetes::workload::Returns`
+   = help: the trait `Returns` is not implemented for `std::string::String`
+help: the following other types implement trait `Returns`
   --> src/workload.rs
    |
    | impl Returns for Router {
