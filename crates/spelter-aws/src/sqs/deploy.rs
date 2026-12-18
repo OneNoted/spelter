@@ -291,10 +291,12 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
 
 /// The mapping: by the UUID recorded for it, once there is one, so that a
 /// mapping whose function moved, as a function deployed before aliases
-/// moves its mappings to its alias, is still found. Without a record, or
-/// when the recorded one is gone, a mapping of the queue to the function,
-/// by its alias or unqualified: this instance's, by its tags, if there is
-/// one, and otherwise any other, which [`owns_mapping`] then refuses.
+/// moves its mappings to its alias, is still found. When the recorded one
+/// is gone, only a mapping of the queue to the function that carries this
+/// instance's tags: any other is a different object, and the one recorded
+/// is missing. Without a record, whatever joins the queue to the function,
+/// by its alias or unqualified, this instance's first: that is what a new
+/// mapping would meet.
 async fn mapping(
     client: &aws_sdk_lambda::Client,
     id: Identity<'_>,
@@ -359,30 +361,21 @@ async fn mapping(
             return Ok(Some(candidate.clone()));
         }
     }
-    Ok(found.into_iter().next())
+    Ok(if known.is_some() {
+        None
+    } else {
+        found.into_iter().next()
+    })
 }
 
-/// The refusal to touch a mapping that is not this subscription's, with
-/// the way on.
-fn not_ours(
-    found: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
-    id: Identity<'_>,
-    known: Option<&SubscriptionAttrs>,
-) -> Error {
-    let id = id.id;
-    let uuid = found.uuid().unwrap_or_default();
-    let what = format!(
-        "the event source mapping {uuid} from {} to {} is not this stack's",
+/// The refusal to touch a mapping that is not this subscription's.
+fn not_ours(found: &aws_sdk_lambda::types::EventSourceMappingConfiguration) -> Error {
+    Error::conflict(format!(
+        "the event source mapping {} from {} to {} is not this stack's",
+        found.uuid().unwrap_or_default(),
         found.event_source_arn().unwrap_or_default(),
         found.function_arn().unwrap_or_default(),
-    );
-    Error::conflict(match known {
-        Some(old) if old.uuid != uuid => format!(
-            "the queue subscription's mapping {} is gone, and {what}. Delete it, or forget the subscription with `cargo spelter state delete {id}` and deploy with --adopt to take it over",
-            old.uuid
-        ),
-        _ => format!("the queue subscription changed ownership: {what}"),
-    })
+    ))
 }
 
 /// Where the rules below come from.
@@ -569,7 +562,7 @@ impl Provider<Subscription> for Aws {
                     ));
                 }
             } else if !owns_mapping(&client, &existing, request.identity, request.attrs).await? {
-                return Err(not_ours(&existing, request.identity, request.attrs));
+                return Err(not_ours(&existing));
             }
             if let Some(arn) = existing.event_source_mapping_arn() {
                 client
@@ -646,7 +639,7 @@ impl Provider<Subscription> for Aws {
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?;
             if !owns_mapping(&client, &existing, request.identity, request.attrs).await? {
-                return Err(not_ours(&existing, request.identity, request.attrs));
+                return Err(not_ours(&existing));
             }
             if existing.state() == Some("Deleting") {
                 return Err(Error::not_ready("waiting for Lambda to detach the queue"));

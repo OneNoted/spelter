@@ -801,6 +801,136 @@ async fn a_recorded_mapping_that_is_gone_is_found_by_its_tags_made_again_or_refu
     with_local_bootstrap(gone()).await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_destroy_deletes_its_own_mapping_and_leaves_another_of_the_same_queue() {
+    with_local_bootstrap(left_behind()).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_mapping_pointed_back_at_latest_is_named_and_moved_before_latest_changes() {
+    with_local_bootstrap(pointed_back()).await.unwrap();
+}
+
+fn consumer(state: &MemoryState, memory: u32) -> spelter::App {
+    Stack::new("jobs")
+        .state(state.clone())
+        .program(move |cx| async move {
+            let queue = cx.add(jobs::Jobs);
+            cx.add(
+                lambda::Function::new("Consume")
+                    .handler(drain)
+                    .memory(memory),
+            );
+            Ok(spelter::outputs! { arn: queue.arn })
+        })
+}
+
+async fn left_behind() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let client = aws_sdk_lambda::Client::new(&config);
+    for (stage, recorded_gone) in [("behind", false), ("behindgone", true)] {
+        let state = MemoryState::new();
+        let options = Options::stage(stage);
+        let deployment = consumer(&state, 128).deploy(&options).await.unwrap();
+        let queue: String = deployment.output("arn").unwrap();
+        let ours = deployment.resources["ConsumeSubscription"]["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let alias = deployment.resources["Consume"]["arn"].as_str().unwrap();
+        let other = client
+            .create_event_source_mapping()
+            .event_source_arn(&queue)
+            .function_name(alias.strip_suffix(":live").unwrap())
+            .send()
+            .await
+            .unwrap()
+            .uuid()
+            .unwrap()
+            .to_owned();
+        if recorded_gone {
+            delete_mapping(&client, &ours).await;
+        }
+        consumer(&state, 128).destroy(&options).await.unwrap();
+        assert!(
+            client
+                .get_event_source_mapping()
+                .uuid(&ours)
+                .send()
+                .await
+                .is_err(),
+            "{stage}: the stack's own mapping stayed"
+        );
+        assert!(
+            client
+                .get_event_source_mapping()
+                .uuid(&other)
+                .send()
+                .await
+                .is_ok(),
+            "{stage}: the destroy deleted a mapping that was not the stack's"
+        );
+        delete_mapping(&client, &other).await;
+    }
+}
+
+async fn pointed_back() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let client = aws_sdk_lambda::Client::new(&config);
+    let state = MemoryState::new();
+    let options = Options::stage("back");
+    let deployment = consumer(&state, 128).deploy(&options).await.unwrap();
+    let uuid = deployment.resources["ConsumeSubscription"]["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alias = deployment.resources["Consume"]["arn"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target = async || {
+        client
+            .get_event_source_mapping()
+            .uuid(&uuid)
+            .send()
+            .await
+            .unwrap()
+            .function_arn()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(target().await, alias);
+    settles(&client, &uuid, "Enabled").await;
+    client
+        .update_event_source_mapping()
+        .uuid(&uuid)
+        .function_name(alias.strip_suffix(":live").unwrap())
+        .send()
+        .await
+        .unwrap();
+    settles(&client, &uuid, "Enabled").await;
+    assert_ne!(target().await, alias);
+
+    let plan = consumer(&state, 192)
+        .plan(&options)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        plan.contains(&format!(
+            "the event source mapping {uuid} from arn:aws:sqs:"
+        )) && plan.contains(&format!(
+            "carries this stage's tags, so it is pointed at {alias} before $LATEST changes"
+        )),
+        "{plan}"
+    );
+    consumer(&state, 192).deploy(&options).await.unwrap();
+    assert_eq!(target().await, alias);
+    consumer(&state, 192).destroy(&options).await.unwrap();
+}
+
 /// Delete a mapping and wait until Lambda has.
 async fn delete_mapping(lambda: &aws_sdk_lambda::Client, uuid: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -831,7 +961,8 @@ async fn delete_mapping(lambda: &aws_sdk_lambda::Client, uuid: &str) {
 /// The mapping state recorded is deleted behind the stack's back. The next
 /// deploy that updates the subscription takes the queue's mapping to the
 /// consumer that carries this subscription's tags, makes one when there is
-/// none, and refuses one that carries none, leaving it as it is.
+/// none, and meets one that carries none as a first deploy would: refused,
+/// and taken over when the deploy allows adoption.
 async fn gone() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let client = aws_sdk_lambda::Client::new(&config);
@@ -930,16 +1061,23 @@ async fn gone() {
 
     // One without this instance's tag is not this subscription's, even
     // with the stack's, stage's and ID's, as an earlier version wrote
-    // them: refused, and left alone.
+    // them: refused while planning, and left alone.
     delete_mapping(&client, &made).await;
     let mut labels = tags.clone();
     labels.remove("spelter:instance");
     let foreign = by_hand(&labels).await;
-    let error = app(8).deploy(&options).await.unwrap_err().to_string();
-    assert!(
-        error.contains("ConsumeSubscription: the recorded object is now owned by another party"),
-        "{error}"
-    );
+    for attempt in [
+        app(8).plan(&options).await.map(|_| ()),
+        app(8).deploy(&options).await.map(|_| ()),
+    ] {
+        let error = attempt.unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "ConsumeSubscription: its recorded object is gone and another is in its place: it already exists and was not created by this stack"
+            ) && error.contains("adopt"),
+            "{error}"
+        );
+    }
     let left = client
         .get_event_source_mapping()
         .uuid(&foreign)
@@ -947,14 +1085,6 @@ async fn gone() {
         .await
         .unwrap();
     assert_eq!(left.batch_size(), Some(10));
-    // Taken over once the stack forgets the mapping it recorded, and only
-    // when the deploy is told to.
-    app(8)
-        .forget_state(&options, "ConsumeSubscription")
-        .await
-        .unwrap();
-    let error = app(8).deploy(&options).await.unwrap_err().to_string();
-    assert!(error.contains("adopt"), "{error}");
     let adopting = Options {
         adopt: true,
         ..options.clone()

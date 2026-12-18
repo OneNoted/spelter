@@ -47,16 +47,24 @@
 //!
 //!    A function deployed before aliases is the exception: its callers
 //!    reached `$LATEST`. Before anything here changes it, `$LATEST` is
-//!    published as it is, the alias is created on that version, and the
-//!    function's queue mappings that this stage made, by their tags, are
-//!    pointed at the alias, so they start the earlier code with its
-//!    earlier configuration until step 7. Any caller that names `$LATEST`
-//!    itself can still meet the new code with the old configuration
-//!    between the two calls, on every deploy: the URL from before aliases
-//!    until step 8 removes it, a function of the earlier program until the
-//!    same deploy moves it to the alias, and whatever outside the stack
-//!    invokes the function unqualified, such as a mapping someone made by
-//!    hand, which is left as it is and which the plan names.
+//!    published as it is and the alias is created on that version.
+//!
+//!    Before `$LATEST` changes, on every deploy, each event source mapping
+//!    that starts the function unqualified and carries this stage's tags
+//!    is pointed at the alias, so it starts the earlier code with its
+//!    earlier configuration until step 7: a mapping from before aliases,
+//!    or one somebody pointed back since. The plan names each. The tags
+//!    are all the evidence there is: the function cannot know its
+//!    subscriptions' instances, so a mapping tagged by hand with this
+//!    stack's and stage's names beside an instance is taken for theirs.
+//!
+//!    Any other caller that names `$LATEST` itself can still meet the new
+//!    code with the old configuration between the two calls, on every
+//!    deploy: the URL from before aliases until step 8 removes it, a
+//!    function of the earlier program until the same deploy moves it to
+//!    the alias, and whatever outside the stack invokes the function
+//!    unqualified, such as a mapping someone made by hand, which is left
+//!    as it is and which the plan names.
 //! 4. The function's log group is created if it does not exist, so that no
 //!    version callers can reach lacks one; see `ensure_log_group`.
 //! 5. `$LATEST` is published. The revision ID makes it publish exactly what
@@ -347,6 +355,13 @@ pub(super) async fn on_latest(
         }
     }
     Ok(found)
+}
+
+pub(super) fn moved_to_alias(mapping: &OnLatest, alias_arn: &str) -> String {
+    format!(
+        "the event source mapping {} from {} starts $LATEST and carries this stage's tags, so it is pointed at {alias_arn} before $LATEST changes",
+        mapping.uuid, mapping.source
+    )
 }
 
 /// What a plan says of a mapping that starts the function at `$LATEST`

@@ -1032,14 +1032,14 @@ where
                 {
                     forecast = forecast.note(note);
                 }
-                // A deploy that changes `$LATEST` moves this stack's
-                // mappings off it, the first time, and leaves the others.
                 if moves {
                     let lambda = aws_sdk_lambda::Client::new(self.config().await);
                     for mapping in release::on_latest(&lambda, request.identity, &name).await? {
-                        if !mapping.ours {
-                            forecast = forecast.note(release::left_on_latest(&mapping, &arn));
-                        }
+                        forecast = forecast.note(if mapping.ours {
+                            release::moved_to_alias(&mapping, &arn)
+                        } else {
+                            release::left_on_latest(&mapping, &arn)
+                        });
                     }
                 }
             }
@@ -1203,32 +1203,31 @@ where
 
         // 3a. Before aliases, callers reached `$LATEST`, which the two calls
         // below change one after the other. Pin what they reach first:
-        // publish `$LATEST` as it is, point the new alias at it, and point
-        // every queue mapping that starts the function at the alias.
+        // publish `$LATEST` as it is and point the new alias at it. Then,
+        // on every deploy that changes `$LATEST`, point at the alias each
+        // mapping of this stage that starts the function unqualified.
         let before_aliases = request
             .prior
             .is_some_and(|prior| !prior.attrs.arn.ends_with(&format!(":{}", release::ALIAS)));
-        if before_aliases {
+        let changes_latest = !(same_code && same_configuration);
+        if before_aliases && changes_latest && release::alias(&lambda, &name).await?.is_none() {
+            let pinned = release::publish(
+                &lambda,
+                &name,
+                &latest,
+                latest.code_sha256().unwrap_or_default(),
+            )
+            .await?;
+            let version = pinned.version().unwrap_or_default();
+            release::point(&lambda, &name, None, version, None).await?;
+        }
+        if (before_aliases || changes_latest) && release::alias(&lambda, &name).await?.is_some() {
             let alias_arn = format!(
                 "{}:{}",
                 latest.function_arn().unwrap_or_default(),
                 release::ALIAS
             );
-            if !(same_code && same_configuration) && release::alias(&lambda, &name).await?.is_none()
-            {
-                let pinned = release::publish(
-                    &lambda,
-                    &name,
-                    &latest,
-                    latest.code_sha256().unwrap_or_default(),
-                )
-                .await?;
-                let version = pinned.version().unwrap_or_default();
-                release::point(&lambda, &name, None, version, None).await?;
-            }
-            if release::alias(&lambda, &name).await?.is_some() {
-                release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn).await?;
-            }
+            release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn).await?;
         }
 
         if !same_code {

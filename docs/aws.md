@@ -388,7 +388,10 @@ The deployer needs, for a function:
   `ListEventSourceMappings`, `UpdateEventSourceMapping` and
   `DeleteEventSourceMapping`. Without `ListTags`, Lambda leaves a
   function's tags out of its answer, and a deploy stops because it cannot
-  confirm whose the function or its log group is.
+  confirm whose the function or its log group is. A plan that changes a
+  function also needs `ListEventSourceMappings` and `ListTags` when the
+  function has no queue: it lists what starts the function unqualified
+  and reads each such mapping's tags, and stops if it cannot.
 - IAM: `CreateRole` with `TagRole`, `GetRole`, `PassRole`,
   `GetRolePolicy`, `PutRolePolicy`, `DeleteRolePolicy`,
   `ListAttachedRolePolicies`, `DetachRolePolicy` (for roles an earlier
@@ -486,9 +489,19 @@ behind its alias. Before it changes anything of the function, it publishes
 the function's queue mappings that this stage made at the alias in place:
 from then on the mapping, and every caller that names the alias, start the
 earlier code with its earlier configuration until the alias moves to the
-new version. A mapping is this stage's by its tags, `spelter:stack` and
+new version. It does the same on every later deploy that changes the
+function, for a mapping of this stage that someone has pointed back at the
+unqualified function since. The plan names each mapping it will move: "the
+event source mapping UUID from ARN starts $LATEST and carries this stage's
+tags, so it is pointed at ALIAS before $LATEST changes".
+
+A mapping is this stage's by its tags, `spelter:stack` and
 `spelter:stage` of this stage beside a `spelter:instance`, which every
-mapping Spelter makes carries; never because it starts the function. A
+mapping Spelter makes carries; never because it starts the function. The
+tags are all the function can go by: it cannot check the instance against
+its subscriptions, so a mapping someone tagged by hand with this stack's
+and stage's names and an instance is taken for the stage's, and the plan
+shows it before it is moved. A
 mapping someone made by hand or with another tool, of a queue, a stream or
 a table, is left as it is, and the plan names it under the function: "the
 event source mapping UUID from ARN is not this stack's, so it is left
@@ -508,9 +521,13 @@ A recorded queue mapping that someone deleted is looked for again on the
 next deploy that updates it: a mapping of the queue to the function, by
 its alias or unqualified, is the subscription's only if it carries the
 subscription's own instance tag, and then it is taken. With none, a new
-one is made. Any other is refused, and left as it is: delete it, or forget
-the subscription with `cargo spelter state delete ConsumeSubscription` and
-deploy with `--adopt` to take it over.
+one is made. Any other mapping of that queue to that function is another
+object, and the subscription's own is gone. Making it again then meets
+what a first deploy would: the plan refuses, "its recorded object is gone
+and another is in its place: it already exists and was not created by
+this stack", and a deploy with `--adopt` takes the other one over.
+Removing the subscription, or destroying the stack, deletes the stack's
+own mapping if it is still there and leaves any other as it is.
 
 ### What still reaches `$LATEST`
 
@@ -524,8 +541,9 @@ stage, which makes the second call first.
 
 Step 3 makes those two calls on every deploy that changes the function,
 not only during the upgrade. Nothing the stack declares reaches
-`$LATEST`. Anything else that invokes the function by its unqualified name
-or ARN does, on every such deploy:
+`$LATEST`, and a mapping of this stage that was pointed back at it is
+pointed at the alias again first. Anything else that invokes the function
+by its unqualified name or ARN does, on every such deploy:
 
 - a request to the URL from before aliases, until step 8 of the upgrade
   removes it;

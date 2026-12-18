@@ -286,7 +286,7 @@ async fn a_mapping_the_stack_did_not_make_is_left_where_it_points_and_named() ->
 
 /// The upgrade moves the queue's mapping that this stage made to the alias,
 /// and leaves one made by hand and one another stage made starting
-/// `$LATEST`; its plan names both and says what that means for them.
+/// `$LATEST`; its plan names all three and says what happens to each.
 async fn left_alone() -> Result<()> {
     let config = spelter_aws::emulator::config().await?;
     let lambda_client = aws_sdk_lambda::Client::new(&config);
@@ -345,7 +345,12 @@ async fn left_alone() -> Result<()> {
             "the plan does not name the mapping {uuid} it leaves:\n{plan}"
         );
     }
-    assert!(!plan.contains(&format!("mapping {ours} ")), "{plan}");
+    assert!(
+        plan.contains(&format!(
+            "the event source mapping {ours} from arn:aws:sqs:"
+        )) && plan.contains("carries this stage's tags, so it is pointed at"),
+        "the plan does not name the mapping {ours} it moves:\n{plan}"
+    );
     now(config.clone()).deploy(&options).await?;
 
     let target = async |uuid: &str| -> Result<String> {
