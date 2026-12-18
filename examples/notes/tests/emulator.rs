@@ -2280,3 +2280,71 @@ async fn url_removed() -> Result<()> {
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_plan_says_when_a_capped_wait_can_cut_old_invocations_short() -> Result<()> {
+    with_local_bootstrap(capped_wait_noted()).await?
+}
+
+async fn capped_wait_noted() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let stack = unique("notes-capped");
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let long = Shape {
+        timeout: 120,
+        ..Shape::default()
+    };
+    shaped(&stack, &state, &config, long)
+        .deploy(&options)
+        .await?;
+    let plan = |shape| {
+        let app = shaped(&stack, &state, &config, shape);
+        async move { notes_under(&app).await }
+    };
+    let cut = "an invocation still running on the version callers leave may lose that version and what it needs after 60 of its 120 seconds; .let_old_invocations_finish() waits the whole timeout";
+
+    // New memory moves callers to a new version, removed after a minute.
+    let more = Shape {
+        memory: 512,
+        ..long
+    };
+    assert_eq!(plan(more).await?, [cut]);
+    // Asked to wait the whole timeout, it does.
+    assert!(
+        plan(Shape {
+            finish: true,
+            ..more
+        })
+        .await?
+        .is_empty()
+    );
+    // A URL taken away moves nobody off a version.
+    assert_eq!(
+        plan(Shape { url: false, ..long }).await?,
+        ["its public URL is removed, and the one it has now stops working"]
+    );
+
+    // A timeout that fits in the wait: nothing is cut short.
+    let short = Shape {
+        timeout: 60,
+        ..long
+    };
+    assert_eq!(plan(short).await?, [cut]);
+    shaped(&stack, &state, &config, short)
+        .deploy(&options)
+        .await?;
+    assert!(
+        plan(Shape {
+            memory: 512,
+            ..short
+        })
+        .await?
+        .is_empty()
+    );
+    shaped(&stack, &state, &config, short)
+        .destroy(&options)
+        .await?;
+    Ok(())
+}

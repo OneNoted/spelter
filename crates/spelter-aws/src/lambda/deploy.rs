@@ -692,6 +692,24 @@ impl Aws {
     }
 }
 
+/// The props that, when they change, publish a new version and move
+/// callers to it.
+const VERSIONED: [&str; 5] = ["code", "memory", "timeout", "architecture", "env"];
+
+/// What a plan says when callers move off a version whose timeout is
+/// `timeout` seconds and the deploy waits less than that before it
+/// removes the version and what it needs. AWS does not document what
+/// deleting a version does to an invocation still running on it.
+fn cut_short(moves: bool, timeout: u32, full: bool) -> Option<String> {
+    let timeout = u64::from(timeout);
+    let wait = release::drain(timeout, full);
+    (moves && wait < timeout).then(|| {
+        format!(
+            "an invocation still running on the version callers leave may lose that version and what it needs after {wait} of its {timeout} seconds; .let_old_invocations_finish() waits the whole timeout"
+        )
+    })
+}
+
 fn environment_hash(vars: &HashMap<String, String>) -> Result<String> {
     use sha2::{Digest, Sha256};
     let sorted: BTreeMap<_, _> = vars.iter().collect();
@@ -930,6 +948,16 @@ where
             }
             if request.changes.given() {
                 forecast = forecast.unknown(|function| &function.secrets_parameter);
+            }
+            if let Some(note) = request.props.and_then(|props| {
+                let moves = prior.attrs.arn != arn
+                    || request.changes.given()
+                    || VERSIONED
+                        .iter()
+                        .any(|prop| request.changes.prop(prop) || request.changes.unknown(prop));
+                cut_short(moves, prior.attrs.timeout, props.finish_old_invocations)
+            }) {
+                forecast = forecast.note(note);
             }
         }
         forecast = forecast
@@ -1336,6 +1364,21 @@ mod tests {
             .state_reason("the role is gone")
             .last_update_status_reason("the zip is broken")
             .build()
+    }
+
+    #[test]
+    fn a_plan_says_when_a_capped_wait_can_cut_old_invocations_short() {
+        use super::cut_short;
+        let note = cut_short(true, 900, false).unwrap();
+        assert!(note.contains("after 60 of its 900 seconds"), "{note}");
+        assert!(note.contains(".let_old_invocations_finish()"), "{note}");
+        // Nothing moves, the timeout fits the wait, or the whole timeout
+        // is waited.
+        assert_eq!(cut_short(false, 900, false), None);
+        assert_eq!(cut_short(true, 60, false), None);
+        assert_eq!(cut_short(true, 10, false), None);
+        assert_eq!(cut_short(true, 900, true), None);
+        assert_eq!(cut_short(true, 1800, true), None);
     }
 
     #[test]

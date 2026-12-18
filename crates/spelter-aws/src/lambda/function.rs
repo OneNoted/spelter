@@ -372,9 +372,11 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
     /// itself that the new version no longer needs is removed only after
     /// they have had time to: by default the old version's timeout, but at
     /// most a minute. An invocation that runs longer than that on the old
-    /// version may lose a permission the new program dropped. With this,
-    /// the deploy waits as long as the old version's timeout, up to 30
-    /// minutes.
+    /// version may lose a permission the new program dropped, or the
+    /// version itself: AWS does not document what deleting a version does
+    /// to an invocation still running on it. A plan says when this can
+    /// happen. With this, the deploy waits as long as the old version's
+    /// timeout, up to 30 minutes.
     pub fn let_old_invocations_finish(mut self) -> Self {
         self.declaration.set::<bool>("finish_old_invocations", true);
         self
