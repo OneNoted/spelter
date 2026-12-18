@@ -550,7 +550,11 @@ impl<'e> Engine<'e> {
         Ok(())
     }
 
-    pub(crate) async fn rows(&self, stack: &str, stage: &str) -> Result<BTreeMap<String, Row>> {
+    pub(crate) async fn stored_rows(
+        &self,
+        stack: &str,
+        stage: &str,
+    ) -> Result<BTreeMap<String, Row>> {
         let rows = self
             .state
             .list(stack, stage)
@@ -567,7 +571,18 @@ impl<'e> Engine<'e> {
                 "dev requires a separate stage without remote resources",
             ));
         }
-        let rows = Row::index(rows)?;
+        Row::index(rows)
+    }
+
+    pub(crate) async fn read_stage(
+        &self,
+        stack: &str,
+        stage: &str,
+    ) -> Result<(BTreeMap<String, Row>, Option<Sealed>)> {
+        let rows = self.stored_rows(stack, stage).await?;
+        let mut outputs = self.state.outputs(stack, stage).await?;
+        self.runtime
+            .project(stack, stage, &mut rows.clone(), &mut outputs, None)?;
         self.check_records(&rows, stage)?;
         let kinds = self
             .options
@@ -597,7 +612,7 @@ impl<'e> Engine<'e> {
                 }
             }
         }
-        Ok(rows)
+        Ok((rows, outputs))
     }
 
     /// Call a provider, trying again for as long as it says it is not
@@ -1217,13 +1232,6 @@ impl<'e> Engine<'e> {
         let lock = self.state.lock(&plan.stack, &plan.stage).await?;
         lock.run(async |writer| {
             self.check_targets(&plan.work.document)?;
-            if self.rows(&plan.stack, &plan.stage).await? != plan.work.rows
-                || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
-            {
-                return Err(Error::conflict(
-                    "state has changed since this plan was made; plan again",
-                ));
-            }
             let runtime = self
                 .stage_runtime(&plan.stack, &plan.stage, Some(&plan.work.key))
                 .await?;
@@ -1232,9 +1240,16 @@ impl<'e> Engine<'e> {
                     "the stage key changed since planning. Plan again",
                 ));
             }
-            self.scoped(&runtime)
-                .execute(writer, plan, approver, None)
-                .await
+            let engine = self.scoped(&runtime);
+            let (rows, _) = engine.read_stage(&plan.stack, &plan.stage).await?;
+            if rows != plan.work.rows
+                || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
+            {
+                return Err(Error::conflict(
+                    "state has changed since this plan was made; plan again",
+                ));
+            }
+            engine.execute(writer, plan, approver, None).await
         })
         .await
     }

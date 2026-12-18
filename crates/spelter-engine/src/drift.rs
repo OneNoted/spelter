@@ -176,14 +176,7 @@ impl Engine<'_> {
     /// Check only resources recorded in this stage. No provider writes.
     pub async fn drift(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let runtime = self.existing_runtime(stack, stage).await?;
-        let rows = self.rows(stack, stage).await?;
-        runtime.project(
-            stack,
-            stage,
-            &mut rows.clone(),
-            &mut self.state.outputs(stack, stage).await?,
-            None,
-        )?;
+        let (rows, _) = self.scoped(&runtime).read_stage(stack, stage).await?;
         self.inspect_rows(stack, stage, &rows).await
     }
 
@@ -232,14 +225,7 @@ impl Engine<'_> {
         stack: &str,
         stage: &str,
     ) -> Result<DriftReport> {
-        let rows = self.rows(stack, stage).await?;
-        self.runtime.project(
-            stack,
-            stage,
-            &mut rows.clone(),
-            &mut self.state.outputs(stack, stage).await?,
-            None,
-        )?;
+        let (rows, _) = self.read_stage(stack, stage).await?;
         let mut report = self.inspect_rows(stack, stage, &rows).await?;
         // An interrupted repair may have changed a dependency without
         // confirming its new value. Only a deploy can resume that stage.

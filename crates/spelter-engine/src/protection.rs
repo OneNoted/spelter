@@ -624,7 +624,7 @@ impl Engine<'_> {
         // Reject unprotected private state before invoking a new source, even
         // for a saved first deploy or a plan that waited outside the lock.
         if stored.is_none() && self.options.local_only {
-            if !self.rows(stack, stage).await?.is_empty()
+            if !self.stored_rows(stack, stage).await?.is_empty()
                 || self.state.outputs(stack, stage).await?.is_some()
             {
                 return Err(Error::invalid(

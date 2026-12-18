@@ -2436,3 +2436,44 @@ async fn a_password_kept_only_in_state_resumes_at_the_same_address() -> Result<(
     assert!(desired.plan(&opts).await?.is_noop());
     Ok(())
 }
+
+#[tokio::test]
+async fn authentication_failure_takes_precedence_over_a_row_refusal() -> Result<()> {
+    use spelter::serde_json::{Value, from_slice, json, to_vec};
+    let root = tempfile::tempdir()?;
+    let cloud = Cloud::default();
+    let opts = options();
+    let app = program(root.path(), &cloud, Some(7), "First");
+    app.deploy(&opts).await?;
+    let (_, review) = app.save_plan(&opts).await?;
+    let path = root.path().join("vault/unit/resources/First.json");
+    let mut row: Value = from_slice(&fs::read(&path)?)?;
+    row["status"] = json!({"pending":"create"});
+    row["current"]["instance"] = json!("changed");
+    let damaged = to_vec(&row)?;
+    fs::write(&path, &damaged)?;
+    cloud.clear_log();
+    for error in [
+        app.plan(&opts).await.unwrap_err(),
+        app.deploy(&opts).await.unwrap_err(),
+        app.destroy(&opts).await.unwrap_err(),
+        app.drift(&opts).await.unwrap_err(),
+        app.repair(&opts).await.unwrap_err(),
+        app.apply_saved(&review, review.digest(), false)
+            .await
+            .unwrap_err(),
+        app.resources(&opts).await.unwrap_err(),
+        app.export_state(&opts).await.unwrap_err(),
+        app.state_protection(&opts).await.unwrap_err(),
+        app.forget_state(&opts, "First").await.unwrap_err(),
+    ] {
+        let msg = error.to_string();
+        assert!(
+            msg.contains("authenticate") && msg.contains("backup") && !msg.contains("state delete"),
+            "{msg}"
+        );
+    }
+    assert!(cloud.log().is_empty());
+    assert_eq!(fs::read(path)?, damaged);
+    Ok(())
+}

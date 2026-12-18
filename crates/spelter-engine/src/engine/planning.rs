@@ -533,7 +533,7 @@ impl Engine<'_> {
         self.check_targets(document)?;
         self.check_providers(document)?;
         let graph = Graph::new(document)?;
-        let saved = self.rows(&document.stack, &document.stage).await?;
+        let (saved, outputs) = self.read_stage(&document.stack, &document.stage).await?;
         // Compare with the original snapshot, before a rename or removal
         // can vacate an address that aliases a declared ID on disk.
         let declared: BTreeMap<_, _> = document
@@ -550,14 +550,6 @@ impl Engine<'_> {
                 )));
             }
         }
-        let mut outputs = self.state.outputs(&document.stack, &document.stage).await?;
-        self.runtime.project(
-            &document.stack,
-            &document.stage,
-            &mut saved.clone(),
-            &mut outputs,
-            None,
-        )?;
         let migration = crate::rename::resolve(document, &saved, self.providers, self.runtime)?;
         if migration.is_some() && self.options.selection.is_some() {
             return Err(Error::invalid(
