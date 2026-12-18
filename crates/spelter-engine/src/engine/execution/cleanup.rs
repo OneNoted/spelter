@@ -35,6 +35,71 @@ impl Engine<'_> {
         }
     }
 
+    /// Ask again what goes with a generation just before deleting it. What
+    /// the plan did not show goes only after another review: an object
+    /// can appear in a namespace between the plan and the deletion.
+    async fn recheck_contents(
+        &self,
+        rows: &Rows<'_>,
+        row: &Row,
+        old: &Retired,
+        reason: DeleteReason,
+    ) -> Result<()> {
+        let provider = self.provider_of(row, old.provider())?;
+        let place = match old.destination() {
+            Some(place) => Some(place.to_owned()),
+            None => rows.claims.borrow().destination(row.kind(), old.provider()),
+        };
+        let own = rows
+            .claims
+            .borrow()
+            .address(row, old.instance())
+            .unwrap_or_else(|| old.instance().to_owned());
+        let known: Vec<String> = rows
+            .claims
+            .borrow()
+            .known(place.as_deref())
+            .into_iter()
+            .filter(|key| *key != own)
+            .collect();
+        let target = Observe {
+            identity: Identity {
+                stack: rows.stack,
+                stage: rows.stage,
+                id: row.id(),
+                instance: old.instance(),
+                naming_id: old.naming_id(),
+            },
+            props: old.props(),
+            attrs: old.attrs(),
+        };
+        let contained = self
+            .patiently(row.id(), || {
+                provider.contents(spelter_core::Contents {
+                    target,
+                    reason: Some(reason),
+                    known: &known,
+                })
+            })
+            .await?;
+        let shown = rows
+            .shown
+            .get(&(row.id().to_owned(), old.instance().to_owned()));
+        let unseen: Vec<&str> = contained
+            .objects
+            .iter()
+            .map(|inside| inside.address.as_str())
+            .filter(|address| shown.is_none_or(|shown| !shown.contains(*address)))
+            .collect();
+        if !unseen.is_empty() {
+            return Err(Error::conflict(format!(
+                "deleting {own} would now also delete {}, which the plan did not show. Plan again",
+                unseen.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
     /// Delete one generation of a resource from the cloud. It is found
     /// from its identity and props; attributes are only a hint.
     async fn delete_retired(
@@ -70,7 +135,7 @@ impl Engine<'_> {
                 })
             })
             .await?;
-        if observed.is_some_and(|found| !found.is_ours()) {
+        if observed.as_ref().is_some_and(|found| !found.is_ours()) {
             if old.attrs().is_some() || rows.guard.is_some() {
                 return Err(Error::conflict(format!(
                     "{} no longer owns its target. Resolve it before deletion",
@@ -78,6 +143,9 @@ impl Engine<'_> {
                 )));
             }
             return Ok(());
+        }
+        if observed.is_some() {
+            self.recheck_contents(rows, row, old, reason).await?;
         }
         self.patiently(row.id(), || async {
             let effect = if let Some(guard) = rows.guard {

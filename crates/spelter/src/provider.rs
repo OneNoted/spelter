@@ -280,6 +280,24 @@ pub struct Delete<'a, R: Resource> {
     pub attrs: Option<&'a PublicAttrs<R>>,
 }
 
+/// The input of [`Provider::contents`].
+pub struct Contents<'a, R: Resource> {
+    /// Which instance of which resource.
+    pub identity: Identity<'a>,
+    /// The props it was deployed with.
+    pub props: &'a R::Props,
+    /// The attributes last reported for it, if any were.
+    pub attrs: Option<&'a PublicAttrs<R>>,
+    /// Why this deploy deletes it. `None` when the plan asks what removing
+    /// it later would take: the answer then only informs, and refuses
+    /// nothing.
+    pub reason: Option<DeleteReason>,
+    /// The physical addresses of the other objects the stack records or
+    /// declares at the same destination: what an object found inside this
+    /// one is, if the stack declares it.
+    pub known: &'a [String],
+}
+
 /// The lifecycle of one kind of resource.
 ///
 /// Every method must be safe to call again after it failed or its answer
@@ -371,9 +389,31 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     /// it", "its log history". `None` for an object that holds nothing of
     /// its own. A plan shows it wherever it deletes or replaces the
     /// object, so a reviewer cannot miss that data goes. Answer from the
-    /// props alone.
+    /// props alone. It is what [`contents`](Self::contents) answers unless
+    /// a provider says more there.
     fn holds(&self, _props: &R::Props) -> Option<String> {
         None
+    }
+
+    /// What goes with the object when it is deleted: what it holds of its
+    /// own, and the other objects deleted with it, by physical address,
+    /// such as what is in a namespace. Read the service if that is where
+    /// the answer is, and never write. Spelter asks while planning, for an
+    /// object the plan deletes or replaces, and refuses a plan that would
+    /// delete with it an object the plan keeps. Refuse a deletion that
+    /// would take objects the stack does not declare, unless the program
+    /// said they may go. The default answers with [`holds`](Self::holds).
+    fn contents(
+        &self,
+        request: Contents<'_, R>,
+    ) -> impl Future<Output = Result<spelter_core::Contained>> + Send {
+        let loses = self.holds(request.props);
+        async move {
+            Ok(spelter_core::Contained {
+                loses,
+                objects: Vec::new(),
+            })
+        }
     }
 
     /// Find a resource from its identity and props. The engine checks

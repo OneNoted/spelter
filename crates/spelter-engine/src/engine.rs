@@ -3,6 +3,7 @@
 
 pub(crate) mod approval;
 mod claims;
+mod contents;
 mod execution;
 mod planning;
 

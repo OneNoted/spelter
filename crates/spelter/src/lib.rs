@@ -93,7 +93,8 @@ pub use binding::{
 };
 pub use command::{Artifact, Command};
 pub use provider::{
-    Apply, Changes, Delete, Forecast, Found, Observe, Planning, Prior, Provider, PublicAttrs,
+    Apply, Changes, Contents, Delete, Forecast, Found, Observe, Planning, Prior, Provider,
+    PublicAttrs,
 };
 pub use reference::StackRef;
 pub use resource::{
@@ -107,10 +108,11 @@ pub use stack::{App, FUNCTION_ENV, Options, STAGE_ENV, Stack};
 pub use value::{__Interpolate, Computation, Input, Output, Outputs, Secret, Value};
 
 pub use spelter_core::{
-    Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden, Holder,
-    Identity, Inspection, LocalState, LogLine, LogQuery, LogStream, MemoryState, NameOptions,
-    Observation, ProviderConfig, Result, ResultExt, Row, SecretUse, Source as ImportSource,
-    StateArchive, StateStore, StateWriter, Status, Step, Upgrade, bail, physical_name,
+    Contained, Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden,
+    Holder, Identity, Inside, Inspection, LocalState, LogLine, LogQuery, LogStream, MemoryState,
+    NameOptions, Observation, ProviderConfig, Result, ResultExt, Row, SecretUse,
+    Source as ImportSource, StateArchive, StateStore, StateWriter, Status, Step, Upgrade, bail,
+    physical_name,
 };
 
 // What only a deploy needs. A program built to run as a function is

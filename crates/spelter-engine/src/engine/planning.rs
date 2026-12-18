@@ -4,7 +4,6 @@ use super::{
     Claims, Engine, Generations, Planned, action_result, can_settle, interrupted, known_inputs,
     naming_id, plain, protected, walk,
 };
-use crate::Disposition;
 use crate::graph::{Graph, Reservation, Reservations};
 use crate::plan::{Action, Change, Decided, Diff, Fact, Line, Plan, When, Work, diff};
 use crate::resolve::{Attrs, Resolver};
@@ -632,27 +631,6 @@ impl Engine<'_> {
                     .then_some(resource.protect);
                 change.retain = (resource.retain != prior.is_some_and(|r| r.retain()))
                     .then_some(resource.retain);
-                // Opting out of keeping it says what will go with it.
-                if change.retain == Some(false)
-                    && let Some(inputs) = decided.get(index).and_then(|d| d.expect.as_ref())
-                {
-                    let instance = &decided[index].instance;
-                    let identity = Identity {
-                        stack: &document.stack,
-                        stage: &document.stage,
-                        id: &resource.id,
-                        instance,
-                        naming_id: naming_id(prior, instance),
-                    };
-                    let loses = self
-                        .provider(&resource.kind, &resource.provider)?
-                        .holds(identity, &inputs.props)?;
-                    change.lines.extend(loses.map(|what| Line {
-                        when: When::OnRemoval,
-                        generation: Some(instance.clone()),
-                        fact: Fact::Loses(what),
-                    }));
-                }
             }
             if let Some(row) = prior {
                 let successor = decided.get(index).map(|d| d.instance.as_str());
@@ -662,19 +640,6 @@ impl Engine<'_> {
                     .map_or(row.retain(), |r| r.retain);
                 let first = decided.get(index).is_some_and(|d| d.delete_first);
                 change.removals = claims.removals(row, successor, retain, first);
-                // What is kept in the cloud loses nothing.
-                for removal in &change.removals {
-                    if removal.disposition == Disposition::Retain {
-                        continue;
-                    }
-                    if let Some(what) = claims.holds(row, &removal.instance) {
-                        change.lines.push(Line {
-                            when: When::Now,
-                            generation: Some(removal.instance.clone()),
-                            fact: Fact::Loses(what.clone()),
-                        });
-                    }
-                }
                 change.leftovers = row
                     .retired()
                     .iter()
@@ -738,6 +703,14 @@ impl Engine<'_> {
                 unresolved,
                 change.action == Action::Replace,
             );
+        }
+        // What goes with what the plan deletes. What is kept in the cloud
+        // loses nothing.
+        let problems = self
+            .contents(document, rows, &claims, &decided, &mut changes)
+            .await?;
+        if !problems.is_empty() {
+            return Err(Error::conflict(summarize(problems)));
         }
         for change in &mut changes {
             change.lines.sort_by_key(|line| line.when);

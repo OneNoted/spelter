@@ -59,8 +59,16 @@ pub(crate) struct Keys<R: Resource> {
 /// when its stage is destroyed if the program declares in it something
 /// that is kept, such as a PersistentVolumeClaim. One that holds only what
 /// can be recreated goes with its stage. [`destroy`](Namespace::destroy)
-/// lets it go whatever it holds. Use [`Namespace::existing`] when another
-/// team or stack owns the namespace.
+/// lets it go whatever it holds, and [`retain`](Namespace::retain) keeps
+/// it. Use [`Namespace::existing`] when another team or stack owns the
+/// namespace.
+///
+/// A plan that deletes a namespace reads from the cluster what holds data
+/// in it, and names each object under the deletion. It is refused while
+/// the namespace holds an object the plan keeps, whichever value or scope
+/// declared it, and while it holds data the stack never declared, such as
+/// a StatefulSet's claims, unless the namespace was declared with
+/// `destroy`.
 ///
 /// What a stage kept can be taken back: deploying it again is refused until
 /// the deploy says `--adopt`, which takes back the namespace and the
@@ -171,6 +179,7 @@ impl Namespace {
                 .adopt_if(false)
                 .kept_by_default(!kept.is_empty());
             scope.add(match removal.chosen {
+                Some(RemovalPolicy::Destroy) => namespace.destroying_contents().destroy(),
                 Some(policy) => removal_policy(namespace, policy),
                 None => namespace,
             });
@@ -184,11 +193,19 @@ impl Namespace {
     /// a stage whose data may go with it, such as a demo. What holds data
     /// in it then goes too, and a plan lists each with what it holds,
     /// rather than call one retained that the namespace's deletion takes
-    /// anyway. Say it when the namespace is created, before anything is
-    /// added to it. Something in it that the program keeps by its own
-    /// choice, or its scope's, is refused.
+    /// anyway: what the program declares, and what it never declared, such
+    /// as the claims of a StatefulSet, read from the cluster. Say it when
+    /// the namespace is created, before anything is added to it. Something
+    /// in it that the program keeps by its own choice, or its scope's, is
+    /// refused.
     pub fn destroy(self) -> Self {
         self.removal_policy(RemovalPolicy::Destroy)
+    }
+
+    /// Keep a dedicated namespace, and everything in it, when its stage is
+    /// destroyed or it is removed, whatever it holds.
+    pub fn retain(self) -> Self {
+        self.removal_policy(RemovalPolicy::Retain)
     }
 
     /// Refuse to delete or replace a dedicated namespace.

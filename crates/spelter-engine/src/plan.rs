@@ -208,6 +208,18 @@ pub enum Fact {
     /// Deleting the generation destroys this along with it, as its
     /// provider says it: "the data in its volume".
     Loses(String),
+    /// Another object that deleting the generation deletes along with it,
+    /// such as one in a namespace, by physical address.
+    Contains {
+        /// Its physical address.
+        address: String,
+        /// The resource of this stack that has it, if any does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        declared: Option<String>,
+        /// What deleting it destroys of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loses: Option<String>,
+    },
     /// Content that the provider names by digest, such as a container
     /// image, that this change replaces with other content.
     Changed(String),
@@ -231,9 +243,43 @@ pub struct Line {
 }
 
 impl Line {
+    /// Whether a plan prints it. An object that goes with another, that
+    /// this stack declares and that holds nothing of its own has a change
+    /// of its own: the JSON plan carries it, and the text does not repeat
+    /// it.
+    pub fn shown(&self) -> bool {
+        !matches!(
+            &self.fact,
+            Fact::Contains {
+                declared: Some(_),
+                loses: None,
+                ..
+            }
+        )
+    }
+
     /// The line as a plan prints it under a change whose action is
     /// `action`, without color.
     pub fn text(&self, action: Action) -> String {
+        if let Fact::Contains {
+            address,
+            declared,
+            loses,
+        } = &self.fact
+        {
+            let start = match self.when {
+                When::OnRemoval => "removing it then also deletes",
+                _ => "this also deletes",
+            };
+            let whose = match declared {
+                Some(id) => format!("declared as {id}"),
+                None => "not declared by this stack".to_owned(),
+            };
+            return match loses {
+                Some(what) => format!("{start} {address}, {whose}, and {what}"),
+                None => format!("{start} {address}, {whose}"),
+            };
+        }
         match (&self.fact, self.when) {
             (Fact::Loses(what), When::OnRemoval) => {
                 format!("removing it then also deletes {what}")
@@ -247,6 +293,7 @@ impl Line {
             (Fact::Loses(what), _) => format!("this also deletes {what}"),
             (Fact::Changed(name), _) => format!("{name} changed"),
             (Fact::Note(note), _) => note.clone(),
+            (Fact::Contains { .. }, _) => unreachable!("said above"),
         }
     }
 }
@@ -405,7 +452,7 @@ impl Change {
         // Each thing is said once, though several generations that go hold
         // the same: one sentence for what goes, under the removals.
         let mut said = Vec::new();
-        for line in &self.lines {
+        for line in self.lines.iter().filter(|line| line.shown()) {
             let words = line.text(self.action);
             if said.contains(&words) {
                 continue;

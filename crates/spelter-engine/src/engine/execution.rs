@@ -5,7 +5,7 @@ use super::{
     naming_id, walk,
 };
 use crate::graph::{Graph, Reservations};
-use crate::plan::{Action, Change, Decided, Plan};
+use crate::plan::{Action, Change, Decided, Fact, Plan, When};
 use crate::resolve::{Attrs, Resolver};
 use crate::seal::{known, seal, settled};
 use futures_util::future::LocalBoxFuture;
@@ -39,8 +39,29 @@ struct Rows<'a> {
     stage: &'a str,
     rows: RefCell<BTreeMap<String, Row>>,
     claims: RefCell<Claims>,
+    /// What the plan showed going with each generation it deletes, by
+    /// resource and instance.
+    shown: BTreeMap<(String, String), BTreeSet<String>>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
     secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
+}
+
+/// What a plan showed going with each generation it deletes.
+fn shown(changes: &[Change]) -> BTreeMap<(String, String), BTreeSet<String>> {
+    let mut shown = BTreeMap::<_, BTreeSet<String>>::new();
+    for change in changes {
+        for line in change.lines.iter().filter(|line| line.when == When::Now) {
+            if let (Some(generation), Fact::Contains { address, .. }) =
+                (&line.generation, &line.fact)
+            {
+                shown
+                    .entry((change.id.clone(), generation.clone()))
+                    .or_default()
+                    .insert(address.clone());
+            }
+        }
+    }
+    shown
 }
 
 impl Rows<'_> {
@@ -459,6 +480,7 @@ impl Engine<'_> {
             stage: &stage,
             rows: RefCell::new(initial),
             claims: RefCell::new(work.claims),
+            shown: shown(&planned),
             secret_inputs: document
                 .resources
                 .iter()

@@ -19,6 +19,14 @@ pub enum Advice {
         /// The resource of the stage that holds its object.
         old: String,
     },
+    /// The plan deletes `container`, and that deletes `contained` with it,
+    /// which the plan keeps: keep the one, or let the other go with it.
+    KeepOrLetGo {
+        /// What the plan deletes.
+        container: String,
+        /// What is in it and kept.
+        contained: String,
+    },
 }
 
 impl Advice {
@@ -28,6 +36,12 @@ impl Advice {
             Advice::Rename { id, old } => format!(
                 "If {id} is {old} under a new ID, declare it with .renamed_from({:?})",
                 relative(id, old)
+            ),
+            Advice::KeepOrLetGo {
+                container,
+                contained,
+            } => format!(
+                "Keep {container} with .retain(), or let {contained} go with it: .destroy() on {contained}"
             ),
         }
     }

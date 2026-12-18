@@ -192,8 +192,50 @@ impl Provider for Cloud {
         ))
     }
 
-    fn holds(&self, _: Identity<'_>, props: &spelter_core::Sealed) -> Result<Option<String>> {
-        Ok(text(props.get("holds")))
+    /// A widget says what it holds with `holds`. One with `container` is
+    /// like a namespace: every widget named `{name}/...` is in it and goes
+    /// with it. It refuses to take a widget the stack does not declare
+    /// unless it has `takes`.
+    fn contents<'a>(
+        &'a self,
+        request: spelter_core::Contents<'a>,
+    ) -> BoxFuture<'a, Result<spelter_core::Contained>> {
+        Box::pin(async move {
+            let props = request.target.props;
+            let loses = text(props.get("holds"));
+            if props.get("container") != Some(&Tree::Bool(true)) {
+                return Ok(spelter_core::Contained {
+                    loses,
+                    objects: Vec::new(),
+                });
+            }
+            let prefix = format!("{}/", name_of(props, &request.target.identity));
+            let cloud = self.state();
+            let objects: Vec<spelter_core::Inside> = cloud
+                .widgets
+                .keys()
+                .filter(|name| name.starts_with(&prefix))
+                .map(|name| spelter_core::Inside {
+                    address: format!("{}{name}", cloud.namespace),
+                    loses: None,
+                })
+                .collect();
+            let strays: Vec<&str> = objects
+                .iter()
+                .map(|inside| inside.address.as_str())
+                .filter(|address| !request.known.iter().any(|known| known == address))
+                .collect();
+            if request.reason.is_some()
+                && !strays.is_empty()
+                && props.get("takes") != Some(&Tree::Bool(true))
+            {
+                return Err(Error::conflict(format!(
+                    "it holds {}, which the stack does not declare; say `takes` to delete them with it",
+                    strays.join(", ")
+                )));
+            }
+            Ok(spelter_core::Contained { loses, objects })
+        })
     }
 
     fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
@@ -346,6 +388,12 @@ impl Provider for Cloud {
             let mut cloud = self.state();
             cloud.log.push(format!("delete {}", request.identity.id));
             cloud.widgets.remove(&name);
+            if request.props.get("container") == Some(&Tree::Bool(true)) {
+                let prefix = format!("{name}/");
+                cloud
+                    .widgets
+                    .retain(|inside, _| !inside.starts_with(&prefix));
+            }
             Ok(())
         })
     }

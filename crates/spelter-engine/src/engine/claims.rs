@@ -18,8 +18,6 @@ pub(crate) struct Claims {
     owners: BTreeMap<Address, (String, spelter_core::ProviderConfig)>,
     destinations: BTreeMap<(String, spelter_core::ProviderConfig), Option<String>>,
     generations: BTreeMap<(String, String), String>,
-    /// What each recorded generation holds that goes when it is deleted.
-    holds: BTreeMap<(String, String), String>,
     pub(super) planned: BTreeMap<String, String>,
 }
 
@@ -69,9 +67,21 @@ impl Claims {
         Ok(())
     }
 
-    /// What deleting a recorded generation destroys along with it.
-    pub(super) fn holds(&self, row: &Row, instance: &str) -> Option<&String> {
-        self.holds.get(&(row.id().to_owned(), instance.to_owned()))
+    /// Every physical address claimed at a destination, by any kind.
+    pub(super) fn known(&self, destination: Option<&str>) -> Vec<String> {
+        self.owners
+            .keys()
+            .filter(|(_, at, _)| at.as_deref() == destination)
+            .map(|(_, _, key)| key.clone())
+            .collect()
+    }
+
+    /// Which resource claims an address at a destination, of any kind.
+    pub(super) fn owner(&self, destination: Option<&str>, key: &str) -> Option<&str> {
+        self.owners
+            .iter()
+            .find(|((_, at, claimed), _)| at.as_deref() == destination && claimed == key)
+            .map(|(_, (id, _))| id.as_str())
     }
 
     pub(super) fn address(&self, row: &Row, instance: &str) -> Option<String> {
@@ -177,11 +187,6 @@ impl Claims {
                     claims
                         .generations
                         .insert((row.id().to_owned(), instance.to_owned()), key.clone());
-                }
-                if let Some(holds) = provider.holds(identity, props)? {
-                    claims
-                        .holds
-                        .insert((row.id().to_owned(), instance.to_owned()), holds);
                 }
                 claims.claim(row.kind(), config, key, row.id())?;
             }

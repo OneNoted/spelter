@@ -2059,6 +2059,217 @@ async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
     Ok(())
 }
 
+fn namespace_uid(ns: &str) -> String {
+    kubectl(&["get", "namespace", ns, "-o", "jsonpath={.metadata.uid}"])
+}
+
+/// A plan that a namespace's deletion would make a liar of is refused:
+/// what the plan keeps, or never named, is in the namespace it deletes.
+/// The refusal names the namespace and what is in it, and nothing goes.
+async fn refused_and_nothing_goes(app: &spelter::App, ns: &str, objects: &[&str]) -> String {
+    let options = Options::stage("test");
+    let before: Vec<String> = objects.iter().map(|object| uid(ns, object)).collect();
+    let namespace = namespace_uid(ns);
+    let error = app.plan_destroy(&options).await.unwrap_err().to_string();
+    assert!(app.destroy(&options).await.is_err());
+    let after: Vec<String> = objects.iter().map(|object| uid(ns, object)).collect();
+    assert_eq!(after, before, "{error}");
+    assert_eq!(namespace_uid(ns), namespace, "{error}");
+    error
+}
+
+/// Finding A, first route: a claim the program stops declaring is kept,
+/// and the namespace no longer knows of it. Destroying the stage would
+/// take it with the namespace: the plan is refused, naming both.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_claim_no_longer_declared_does_not_go_with_its_namespace() -> Result<()> {
+    let ns = format!("forgotten-{}", std::process::id());
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |with_claim: bool| {
+        let name = ns.clone();
+        Stack::new("forgotten")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name)?;
+                    ns.config_map("page", [("greeting", "hello")])?;
+                    if with_claim {
+                        ns.apply("data", claim("data"))?;
+                    }
+                    Ok(())
+                }
+            })
+    };
+    app(true).deploy(&options).await?;
+    let without = app(false);
+    let plan = without.plan(&options).await?;
+    let shown = plan.render(false);
+    assert_eq!(
+        plan.change("data").unwrap().action,
+        Action::Forget,
+        "{shown}"
+    );
+    without.deploy(&options).await?;
+    let error = refused_and_nothing_goes(&without, &ns, &["pvc/data", "cm/page"]).await;
+    for words in [
+        "Namespace".to_owned(),
+        format!("core/PersistentVolumeClaim/{ns}/data"),
+        ".destroy()".to_owned(),
+        ".retain()".to_owned(),
+    ] {
+        assert!(error.contains(&words), "{words}: {error}");
+    }
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// Finding A, second route: a claim declared through
+/// `Namespace::existing` beside the `Namespace::dedicated` of the same
+/// name. The dedicated value does not see it, the claim is kept, and the
+/// namespace would take it: the plan is refused, naming both.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_claim_declared_through_another_value_does_not_go_with_the_namespace() -> Result<()> {
+    let ns = format!("beside-{}", std::process::id());
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |beside: bool| {
+        let name = ns.clone();
+        Stack::new("beside")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name.clone())?;
+                    ns.config_map("page", [("greeting", "hello")])?;
+                    if beside {
+                        Namespace::existing(&cx, name).apply("data", claim("data"))?;
+                    }
+                    Ok(())
+                }
+            })
+    };
+    // The claim goes in once its namespace exists.
+    app(false).deploy(&options).await?;
+    let beside = app(true);
+    beside.deploy(&options).await?;
+    let error = refused_and_nothing_goes(&beside, &ns, &["pvc/data", "cm/page"]).await;
+    for words in [
+        "Namespace".to_owned(),
+        "data".to_owned(),
+        format!("core/PersistentVolumeClaim/{ns}/data"),
+    ] {
+        assert!(error.contains(&words), "{words}: {error}");
+    }
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// Finding A, third route: a ConfigMap that a retaining scope adds to the
+/// namespace. Its plan line says it is retained, so the namespace's
+/// deletion may not take it: the plan is refused, naming both.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn what_a_retaining_scope_adds_does_not_go_with_the_namespace() -> Result<()> {
+    use spelter::RemovalPolicy;
+    let ns = format!("scoped-{}", std::process::id());
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |kept: bool| {
+        let name = ns.clone();
+        Stack::new("scoped")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name.clone())?;
+                    ns.config_map("page", [("greeting", "hello")])?;
+                    if kept {
+                        let keeping = cx.with_removal_policy(RemovalPolicy::Retain);
+                        Namespace::existing(&keeping, name).config_map("kept", [("a", "b")])?;
+                    }
+                    Ok(())
+                }
+            })
+    };
+    app(false).deploy(&options).await?;
+    let kept = app(true);
+    kept.deploy(&options).await?;
+    let error = refused_and_nothing_goes(&kept, &ns, &["cm/kept", "cm/page"]).await;
+    for words in [
+        "Namespace".to_owned(),
+        "kept".to_owned(),
+        format!("core/ConfigMap/{ns}/kept"),
+    ] {
+        assert!(error.contains(&words), "{words}: {error}");
+    }
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// A StatefulSet's claim is in the namespace and the stack never declared
+/// it. Its namespace goes only when declared to with `.destroy()`, and the
+/// plan then names the claim in what goes with it.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_stateful_set_claim_goes_with_its_namespace_only_when_it_is_declared_to() -> Result<()> {
+    use spelter::RemovalPolicy;
+    let ns = format!("claims-{}", std::process::id());
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |destroy: bool| {
+        let name = ns.clone();
+        Stack::new("claims")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name)?;
+                    let ns = if destroy { ns.destroy() } else { ns };
+                    let labels = json!({"app":"db"});
+                    ns.apply_with("db", json!({"apiVersion":"apps/v1","kind":"StatefulSet",
+                        "metadata":{"name":"db"},
+                        "spec":{"replicas":1,"serviceName":"db","selector":{"matchLabels":labels},
+                            "template":{"metadata":{"labels":labels},"spec":{"containers":[
+                                {"name":"db","image":ALPINE,"command":["sh","-c",IDLE],
+                                    "volumeMounts":[{"name":"files","mountPath":"/files"}]}]}},
+                            "volumeClaimTemplates":[{"metadata":{"name":"files"},"spec":{
+                                "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}]}}),
+                        RemovalPolicy::Destroy)?;
+                    Ok(())
+                }
+            })
+    };
+    let kept = app(false);
+    kept.deploy(&options).await?;
+    wait_for("the StatefulSet's claim", || present(&ns, "pvc/files-db-0"));
+    let address = format!("core/PersistentVolumeClaim/{ns}/files-db-0");
+    let error = refused_and_nothing_goes(&kept, &ns, &["pvc/files-db-0", "statefulset/db"]).await;
+    for words in [&address, "Namespace", ".destroy()", ".retain()"] {
+        assert!(error.contains(words), "{words}: {error}");
+    }
+
+    let going = app(true);
+    going.deploy(&options).await?;
+    let plan = going.plan_destroy(&options).await?;
+    let shown = plan.render(false);
+    let line = shown
+        .lines()
+        .find(|line| line.contains(&address))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(line.contains("not declared"), "{shown}");
+    going.destroy(&options).await?;
+    assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
+    Ok(())
+}
+
 /// Finding B: another stack's live object is refused while planning, with
 /// `--adopt` and without, before anything is written.
 #[tokio::test]

@@ -866,6 +866,76 @@ async fn delete_revision(
 }
 
 impl Kubernetes {
+    /// What in a namespace holds data that its deletion loses: its claims,
+    /// its StatefulSets, and the objects of every namespaced custom
+    /// resource definition, which stand for what their controllers keep.
+    async fn holding_data(&self, namespace: &str) -> Result<Vec<spelter::Inside>> {
+        use k8s_openapi::api::{apps::v1::StatefulSet, core::v1::PersistentVolumeClaim};
+        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+        use kube::api::{ApiResource, ListParams};
+        let client = self.session().await?.client.clone();
+        let params = ListParams::default();
+        let mut inside = Vec::new();
+        let claims = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace);
+        for claim in claims.list_metadata(&params).await.map_err(classify)? {
+            inside.push(spelter::Inside {
+                address: format!(
+                    "core/PersistentVolumeClaim/{namespace}/{}",
+                    claim.name_any()
+                ),
+                loses: Some("the data in its volume".into()),
+            });
+        }
+        let sets = Api::<StatefulSet>::namespaced(client.clone(), namespace);
+        for set in sets.list_metadata(&params).await.map_err(classify)? {
+            inside.push(spelter::Inside {
+                address: format!("apps/StatefulSet/{namespace}/{}", set.name_any()),
+                loses: None,
+            });
+        }
+        let definitions = Api::<CustomResourceDefinition>::all(client.clone());
+        for definition in definitions.list(&params).await.map_err(classify)? {
+            let spec = &definition.spec;
+            let Some(version) = spec
+                .versions
+                .iter()
+                .find(|v| v.served && v.storage)
+                .or_else(|| spec.versions.iter().find(|v| v.served))
+            else {
+                continue;
+            };
+            if spec.scope != "Namespaced" {
+                continue;
+            }
+            let resource = ApiResource {
+                group: spec.group.clone(),
+                version: version.name.clone(),
+                api_version: format!("{}/{}", spec.group, version.name),
+                kind: spec.names.kind.clone(),
+                plural: spec.names.plural.clone(),
+            };
+            let objects =
+                Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
+            let listed = match objects.list_metadata(&params).await {
+                // A definition that is not served yet holds nothing.
+                Err(kube::Error::Api(status)) if status.code == 404 => continue,
+                listed => listed.map_err(classify)?,
+            };
+            for object in listed {
+                inside.push(spelter::Inside {
+                    address: format!(
+                        "{}/{}/{namespace}/{}",
+                        spec.group,
+                        spec.names.kind,
+                        object.name_any()
+                    ),
+                    loses: None,
+                });
+            }
+        }
+        Ok(inside)
+    }
+
     /// Poll `done` until it holds, for at most the provider's timeout.
     pub(crate) async fn until<F: Future<Output = Result<bool>>>(
         &self,
@@ -992,6 +1062,54 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
 
     fn holds(&self, props: &crate::ObjectProps) -> Option<String> {
         props.manifest.holds()
+    }
+
+    /// A namespace takes everything in it with it. It names what holds
+    /// data in it, read from the cluster, and what the stack declares in
+    /// it, and refuses to take what holds data and the stack never
+    /// declared unless the namespace was declared with `.destroy()`.
+    async fn contents(&self, req: spelter::Contents<'_, R>) -> Result<spelter::Contained> {
+        let manifest = &req.props.manifest;
+        let loses = manifest.holds();
+        if manifest.kind() != "Namespace" || !manifest.group_version().0.is_empty() {
+            return Ok(spelter::Contained {
+                loses,
+                objects: Vec::new(),
+            });
+        }
+        let name = manifest.name();
+        let mut objects = self
+            .holding_data(name)
+            .await
+            .map_err(|error| error.context(format!("reading what namespace {name} holds")))?;
+        for key in req.known {
+            let in_it =
+                matches!(key.split('/').collect::<Vec<_>>()[..], [_, _, ns, _] if ns == name);
+            if in_it && !objects.iter().any(|inside| inside.address == *key) {
+                objects.push(spelter::Inside {
+                    address: key.clone(),
+                    loses: None,
+                });
+            }
+        }
+        objects.sort_by(|a, b| a.address.cmp(&b.address));
+        let strays: Vec<&str> = objects
+            .iter()
+            .filter(|inside| !req.known.contains(&inside.address))
+            .map(|inside| inside.address.as_str())
+            .collect();
+        if req.reason.is_some()
+            && !strays.is_empty()
+            && req.props.contents.as_deref() != Some(crate::manifest::DESTROY_CONTENTS)
+        {
+            return Err(Error::conflict(format!(
+                "namespace {name} holds {}, which this stack does not declare, and Kubernetes \
+                 deletes everything in a namespace with it. Write .destroy() on the namespace to \
+                 delete them with it, or .retain() to keep the namespace",
+                strays.join(", ")
+            )));
+        }
+        Ok(spelter::Contained { loses, objects })
     }
 
     async fn observe(&self, req: Observe<'_, R>) -> Result<Option<Found<ObjectAttrs>>> {

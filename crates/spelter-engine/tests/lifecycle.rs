@@ -2000,3 +2000,127 @@ fn a_plan_says_each_thing_under_a_change_once_from_one_list() {
         "{text}"
     );
 }
+
+/// A plan never keeps what it deletes: an object that the plan retains,
+/// forgets or declares, inside a generation that it deletes, refuses the
+/// plan, naming both, before anything is written.
+#[test]
+fn a_plan_refuses_to_keep_what_it_deletes_with_something_else() {
+    let world = World::new();
+    let container = widget("Box", json!({"name": "box", "container": true}));
+    let mut data = widget("Data", json!({"name": "box/data"}));
+    data["retain"] = json!(true);
+    world
+        .deploy(&document(json!([container.clone(), data.clone()])))
+        .unwrap();
+    let cloud = world.cloud.names();
+    world.cloud.clear_log();
+
+    // Destroying the stage would forget Data and delete Box.
+    let error = world.plan(&document(json!([]))).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "Box: this plan deletes box, which takes box/data with it, and the plan keeps that object as Data: it would call kept what it deletes. Keep Box with .retain(), or let Data go with it: .destroy() on Data"
+    );
+    assert!(world.destroy("unit").is_err());
+    // Data stays declared and Box goes.
+    let error = world
+        .plan(&document(json!([data.clone()])))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the plan declares that object as Data"),
+        "{error}"
+    );
+    assert_eq!(world.cloud.names(), cloud);
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+
+    // Let go, Data goes with Box. It has a change of its own, and the
+    // plan does not repeat it under Box.
+    data["retain"] = json!(false);
+    world.deploy(&document(json!([container, data]))).unwrap();
+    let text = world.plan(&document(json!([]))).unwrap().to_string();
+    assert_eq!(
+        text,
+        "Plan: 2 to delete\n\n- Box (Test.Widget)\n    target \"box\"\n- Data (Test.Widget)\n    target \"box/data\"\n"
+    );
+    world.destroy("unit").unwrap();
+    assert!(world.cloud.names().is_empty());
+}
+
+/// What a container holds that the stack never declared is named under
+/// its deletion. Its provider refuses to take it until the program says it
+/// may, and a plan that stops keeping the container says it will go.
+#[test]
+fn a_container_names_what_the_stack_does_not_declare_and_takes_it_only_when_it_may() {
+    let world = World::new();
+    let container = |takes: bool, retain: bool| {
+        let mut container = widget(
+            "Box",
+            json!({"name": "box", "container": true, "holds": "everything in it", "takes": takes}),
+        );
+        container["retain"] = json!(retain);
+        document(json!([container]))
+    };
+    world.deploy(&container(false, true)).unwrap();
+    world.cloud.insert_foreign("box/stray");
+    let text = world.plan(&container(false, false)).unwrap().to_string();
+    assert_eq!(
+        text,
+        "Plan: 1 state change(s)\n\n• Box (Test.Widget)\n    deleted on removal\n    target \"box\"\n    removing it then also deletes everything in it\n    removing it then also deletes box/stray, not declared by this stack\n"
+    );
+    world.deploy(&container(false, false)).unwrap();
+
+    let error = world.plan(&document(json!([]))).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "Box: it holds box/stray, which the stack does not declare; say `takes` to delete them with it"
+    );
+    assert!(world.destroy("unit").is_err());
+    assert!(world.cloud.get("box/stray").is_some());
+
+    world.deploy(&container(true, false)).unwrap();
+    let text = world.plan(&document(json!([]))).unwrap().to_string();
+    assert_eq!(
+        text,
+        "Plan: 1 to delete\n\n- Box (Test.Widget)\n    target \"box\"\n    this also deletes everything in it\n    this also deletes box/stray, not declared by this stack\n"
+    );
+    world.destroy("unit").unwrap();
+    assert!(world.cloud.names().is_empty());
+}
+
+/// A deletion takes only what the plan showed going with it. What appears
+/// in a container after the review is refused by a saved plan's apply and
+/// by an in-memory plan's deletion, and nothing goes.
+#[test]
+fn a_deletion_takes_only_what_the_plan_showed_going_with_it() {
+    let world = World::new();
+    let container = widget(
+        "Box",
+        json!({"name": "box", "container": true, "takes": true}),
+    );
+    world.deploy(&document(json!([container]))).unwrap();
+    let empty = Document::read(&document(json!([]))).unwrap();
+    let (_, saved) = block_on(world.engine().save(&empty)).unwrap();
+    let plan = world.plan(&document(json!([]))).unwrap();
+    world.cloud.insert_foreign("box/late");
+
+    let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "Box would now also delete box/late, which the review did not show. Plan again"
+    );
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "deleting box would now also delete box/late, which the plan did not show. Plan again"
+        ),
+        "{error}"
+    );
+    assert!(world.cloud.get("box").is_some() && world.cloud.get("box/late").is_some());
+    assert_eq!(world.rows("unit").len(), 1);
+}

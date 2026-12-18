@@ -346,7 +346,17 @@ also deletes the data in its volume`.
 
 Kubernetes deletes a namespace's contents with it, so a dedicated namespace
 is kept when something declared in it is kept, by default or by the
-program's choice, and goes with its stage otherwise.
+program's choice, and goes with its stage otherwise. A plan that deletes a
+namespace reads from the cluster what holds data in it (claims,
+StatefulSets and custom resources) and names each object under the
+deletion, saying whether the stack declares it. The plan is refused while
+the namespace holds an object the plan keeps, whichever `Namespace` value
+or scope declared it, naming both. It is refused too while the namespace
+holds data the stack never declared, such as a StatefulSet's claims or a
+claim the program stopped declaring, unless the namespace was declared
+with `.destroy()`; `.retain()` keeps it instead. A saved plan applies only
+if its deletions take what the review showed, and a deploy asks again just
+before it deletes the namespace.
 
 A scope's policy only makes this stronger: a protecting scope protects
 them, and a destroying scope does not destroy them. To let one go, say so

@@ -291,9 +291,24 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         self.provider.physical_key(identity, &props)
     }
 
-    fn holds(&self, identity: Identity<'_>, inputs: &Sealed) -> Result<Option<String>> {
-        let props = props::<R, _>(&identity, inputs)?;
-        Ok(self.provider.holds(&props))
+    fn contents<'a>(
+        &'a self,
+        request: spelter_core::Contents<'a>,
+    ) -> BoxFuture<'a, Result<spelter_core::Contained>> {
+        Box::pin(async move {
+            let target = request.target;
+            let props = props::<R, _>(&target.identity, target.props)?;
+            let known = target.attrs.map(public::<R>).transpose()?;
+            self.provider
+                .contents(crate::provider::Contents {
+                    identity: target.identity,
+                    props: &props,
+                    attrs: known.as_ref(),
+                    reason: request.reason,
+                    known: request.known,
+                })
+                .await
+        })
     }
 
     fn logs(
