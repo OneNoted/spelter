@@ -1023,6 +1023,11 @@ fn a_deletion_that_lets_go_goes_first() {
     assert_eq!(change.after, ["Other"]);
     assert!(
         plan.to_string()
+            .contains("deleted after Other, which let go of what it takes"),
+        "{plan}"
+    );
+    assert!(
+        plan.to_string()
             .contains("this also deletes box/shared, not declared by this stack"),
         "{plan}"
     );
@@ -1051,7 +1056,7 @@ fn what_another_stack_holds_is_never_taken() {
         .insert("box/theirs".into(), "stack shop, stage prod".into());
     assert_eq!(
         said(destroy_plan(&world)),
-        "Box: this plan deletes box, which takes box/theirs with it, and that object is held by stack shop, stage prod: Spelter deletes nothing another stack holds, with the program's word or without. Delete it from that stack first, or keep box"
+        "Box: this plan deletes box, which takes box/theirs with it, and that object is held by stack shop, stage prod: Spelter deletes nothing another stack holds, with the program's word or without. Delete it from that stack first, or keep Box"
     );
     assert!(world.cloud.get("box/theirs").is_some());
     let foretold = foretold(

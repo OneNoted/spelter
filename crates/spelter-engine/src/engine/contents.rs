@@ -805,12 +805,11 @@ impl Engine<'_> {
                 Refusal::Kept(at, keeper) => errors.push(self.keeps_inside(id, d, &at, &keeper)),
                 Refusal::Held(object) => errors.push(
                     Error::conflict(format!(
-                        "this plan {} {}, which takes {} with it, and that object is held by {}: Spelter deletes nothing another stack holds, with the program's word or without. Delete it from that stack first, or keep {}",
+                        "this plan {} {}, which takes {} with it, and that object is held by {}: Spelter deletes nothing another stack holds, with the program's word or without. Delete it from that stack first, or keep {id}",
                         if d.itself { "deletes" } else { "updates" },
                         d.own,
                         address(&object),
                         object.held.as_deref().unwrap_or("another stack"),
-                        d.own,
                     ))
                     .context(id.to_owned()),
                 ),

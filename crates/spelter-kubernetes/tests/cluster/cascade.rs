@@ -516,15 +516,14 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     };
     app(Some(RemovalPolicy::Retain)).deploy(&options).await?;
     create(&definition(&group));
-    wait_for("the definition", || {
-        kubectl(&[
-            "get",
-            "crd",
-            &format!("widgets.{group}"),
-            "-o",
-            "jsonpath={.status.conditions[?(@.type=='Established')].status}",
-        ]) == "True"
-    });
+    // A definition has no conditions at all until the API server first
+    // looks at it, which kubectl's wait allows for.
+    kubectl(&[
+        "wait",
+        "--for=condition=Established",
+        &format!("crd/widgets.{group}"),
+        "--timeout=120s",
+    ]);
     create(&widget("theirs", &ns, &group));
     kubectl(&[
         "-n",
@@ -775,19 +774,16 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
     let group = format!("{ns}.spelter.test");
     let deployer = format!("deployer-{}", std::process::id());
     create(&definition(&group));
-    wait_for("the definition", || {
-        kubectl(&[
-            "get",
-            "crd",
-            &format!("widgets.{group}"),
-            "-o",
-            "jsonpath={.status.conditions[?(@.type=='Established')].status}",
-        ]) == "True"
-    });
-    // The garbage collector watches a new kind from its next discovery, at
-    // most thirty seconds on: until then, what names a deleted owner and is
-    // of that kind keeps the reference, and would go once it is watched.
-    std::thread::sleep(std::time::Duration::from_secs(32));
+    // A definition has no conditions at all until the API server first
+    // looks at it, which kubectl's wait allows for.
+    kubectl(&[
+        "wait",
+        "--for=condition=Established",
+        &format!("crd/widgets.{group}"),
+        "--timeout=120s",
+    ]);
+    // The garbage collector may not watch the new kind yet: Spelter waits
+    // for it before any deletion that leaves what names the deleted object.
     // Everything but the Widgets.
     let mut rules: Vec<Value> = kubectl(&["api-resources", "-o", "name"])
         .lines()

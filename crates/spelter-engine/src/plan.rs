@@ -728,6 +728,15 @@ impl Change {
             }
             text.push_str(&format!("    {line}\n"));
         }
+        if !self.after.is_empty() {
+            text.push_str(&format!(
+                "    {}\n",
+                paint.dim(&format!(
+                    "deleted after {}, which let go of what it takes",
+                    self.after.join(", ")
+                ))
+            ));
+        }
         // Each thing is said once, though several generations that go hold
         // the same: one sentence for what goes, under the removals. Many
         // objects of one kind are counted beyond a handful; the plan as
