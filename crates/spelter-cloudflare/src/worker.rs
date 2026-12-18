@@ -56,7 +56,7 @@ mod service;
 pub use self::http::{Body, Request, Response};
 pub use ::http::{Method, StatusCode, header};
 pub use ::worker::Env;
-pub use service::Service;
+pub use service::{SERVICE_ORIGIN, Service};
 
 use crate::binding::Allow;
 use crate::cron::Tick;

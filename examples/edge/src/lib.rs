@@ -155,8 +155,12 @@ async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> worker::Result<()> {
     Ok(())
 }
 
-/// The public entry point.
+/// The public entry point. Its home page is the API's history, asked for
+/// by path alone: a service binding needs no host.
 async fn gateway(deps: &GatewayDeps, request: Request) -> worker::Result<Response> {
+    if request.path() == "/" && request.method() == Method::GET {
+        return deps.api.fetch(Request::get("/history")).await;
+    }
     deps.api.fetch(request).await
 }
 
@@ -226,6 +230,12 @@ mod tests {
         };
         let missing = gateway(&gateway_deps, Request::get("/nothing")).await;
         assert_eq!(missing.unwrap().into_inner().status(), 404);
+        // The home page asks the API by path alone, and the API sees the
+        // URL a Worker would.
+        assert_eq!(
+            text(gateway(&gateway_deps, Request::get("/")).await).await,
+            "0 changes, 0 nightly runs"
+        );
         let refused = gateway(&gateway_deps, Request::delete("/shopping")).await;
         assert_eq!(refused.unwrap().into_inner().status(), 405);
     }

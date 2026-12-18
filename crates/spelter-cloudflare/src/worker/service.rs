@@ -39,12 +39,39 @@ use crate::binding::{Allow, binding_name_of};
 /// }
 /// ```
 ///
+/// A service binding has no origin of its own, so a request may name a
+/// path alone: `Request::get("/count")` reaches the Worker as
+/// `https://service.invalid/count`, the [`SERVICE_ORIGIN`] of every such request.
+/// A request with a full URL keeps it.
+///
 /// With the `testing` feature, [`Service::answering`] gives one that hands
 /// each request to a function, such as the target's own handler with what
-/// it is given, so a handler can be called in a native test.
+/// it is given, so a handler can be called in a native test. It sees the
+/// same URL the Worker would.
 pub struct Service<W> {
     target: Target,
     worker: PhantomData<fn() -> W>,
+}
+
+/// The origin a request through a service binding gets when it names only
+/// a path. Cloudflare's runtime needs a full URL and hands the request to
+/// the bound Worker whatever its host; `.invalid` is reserved, so it can
+/// never be mistaken for a real address.
+pub const SERVICE_ORIGIN: &str = "https://service.invalid";
+
+/// The request with a full URL: a path alone is resolved against
+/// [`SERVICE_ORIGIN`].
+fn absolute(mut request: Request) -> Request {
+    if request.uri().scheme().is_none() {
+        let path = request
+            .uri()
+            .path_and_query()
+            .map_or("/", |path| path.as_str());
+        if let Ok(uri) = format!("{SERVICE_ORIGIN}{path}").parse() {
+            *request.uri_mut() = uri;
+        }
+    }
+    request
 }
 
 enum Target {
@@ -112,8 +139,10 @@ impl<W> Service<W> {
         }
     }
 
-    /// Send a request to the Worker and return its response.
+    /// Send a request to the Worker and return its response. A request
+    /// that names a path alone goes to that path at [`SERVICE_ORIGIN`].
     pub async fn fetch(&self, request: Request) -> Result<Response> {
+        let request = absolute(request);
         match &self.target {
             Target::Live(fetcher) => {
                 let response = fetcher.fetch_request(request.into_inner()).await?;
@@ -122,5 +151,38 @@ impl<W> Service<W> {
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Target::Answering(answer) => answer(request).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_alone_is_resolved_against_the_placeholder_origin() {
+        let uri = |request: Request| absolute(request).uri().to_string();
+        assert_eq!(
+            uri(Request::get("/count?n=2")),
+            "https://service.invalid/count?n=2"
+        );
+        assert_eq!(uri(Request::get("")), "https://service.invalid/");
+        assert_eq!(
+            uri(Request::get("https://api.example.com/x")),
+            "https://api.example.com/x"
+        );
+    }
+
+    /// A service in memory sees the URL the bound Worker would.
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn an_answering_service_sees_the_url_a_worker_would() {
+        let service = Service::<()>::answering(|request: Request| async move {
+            Ok(Response::ok(request.uri().to_string()))
+        });
+        let response = service.fetch(Request::get("/count")).await.unwrap();
+        assert_eq!(
+            response.text_body().await.unwrap(),
+            "https://service.invalid/count"
+        );
     }
 }

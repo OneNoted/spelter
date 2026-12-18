@@ -55,6 +55,9 @@ def smoke(api):
         response.read()
     if request("/history") != b"1 changes, 1 nightly runs":
         raise SystemExit("The scheduled handler did not run.")
+    # The gateway asks the API for its history by path alone.
+    if request("/") != b"1 changes, 1 nightly runs":
+        raise SystemExit("A service request that names a path alone failed.")
     print(json.dumps(urllib.parse.urlparse(url).port))
 
 
