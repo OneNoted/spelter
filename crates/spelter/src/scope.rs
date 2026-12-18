@@ -60,9 +60,17 @@ struct Shared {
     registry: Mutex<Registry>,
 }
 
-/// Work a provider runs once the program has finished. See
-/// [`Scope::on_settle`].
-type Settling = Box<dyn FnOnce() -> crate::Result<()> + Send>;
+/// Work a provider runs once the program has finished, with where it was
+/// asked for. See [`Scope::on_settle`].
+type Settling = (
+    Box<dyn FnOnce() -> crate::Result<()> + Send>,
+    &'static std::panic::Location<'static>,
+);
+
+/// How many rounds of work the settle step runs before it stops.
+/// Real work asks once or twice: a workload completes and declares what
+/// goes with it. Work that asks for itself again never ends.
+const SETTLE_ROUNDS: usize = 64;
 
 /// The stack a program is declaring resources on.
 ///
@@ -739,20 +747,31 @@ impl Scope {
     }
 
     /// Run `work` once the program has finished, at the step that settles
-    /// what it declared: in the deployer before it writes the document, and
-    /// in the running artifact before it looks for its handler.
+    /// what it declared.
     ///
     /// This is for a provider whose declarations depend on everything else
     /// the program declares, in any order, such as a workload that reads a
     /// configuration declared after it. `work` may declare resources on any
-    /// scope. Work is run in the order it was asked for, and work asked for
-    /// while settling runs too.
+    /// scope.
+    ///
+    /// - Work runs in the order it was asked for, before the declared types
+    ///   that capabilities name are settled, so what it declares counts as
+    ///   added. Work asked for while settling runs after the work before it.
+    /// - It runs in the deployer, before it writes the document, and again
+    ///   in every running artifact, before it looks for its handler. It must
+    ///   give the same result in both, and must do no I/O: no files, no
+    ///   network, no clock or randomness that the result depends on.
+    /// - Work that keeps asking for more work, such as work that asks for
+    ///   itself again, is stopped after a bounded number of rounds, with an
+    ///   error that names where it was asked for.
     ///
     /// An error from `work` is a mistake in the program. The deployer
     /// reports it with the program's other mistakes, and a running artifact
     /// stops with it.
+    #[track_caller]
     pub fn on_settle(&self, work: impl FnOnce() -> crate::Result<()> + Send + 'static) {
-        locked(&self.shared.settling).push(Box::new(work));
+        let at = std::panic::Location::caller();
+        locked(&self.shared.settling).push((Box::new(work), at));
     }
 
     /// Decide which resource each capability named by type uses, now that
@@ -768,12 +787,26 @@ impl Scope {
         let root = self.root();
         let mut settled = std::collections::HashMap::new();
         let mut next = 0;
+        let mut rounds = 0;
         loop {
             // What a provider left for this step may add what capabilities
             // name, so it goes before them. Never hold a lock while it runs.
             let work = std::mem::take(&mut *locked(&self.shared.settling));
             if !work.is_empty() {
-                for work in work {
+                rounds += 1;
+                if rounds > SETTLE_ROUNDS {
+                    let mut places = work
+                        .iter()
+                        .map(|(_, at)| at.to_string())
+                        .collect::<Vec<_>>();
+                    places.dedup();
+                    self.fail(crate::Error::invalid(format!(
+                        "work at the settle step asked for more work {SETTLE_ROUNDS} times and was stopped: the work asked for at {} keeps asking for more, as work that asks for itself again does",
+                        places.join(" and ")
+                    )));
+                    continue;
+                }
+                for (work, _) in work {
                     if let Err(error) = work() {
                         self.fail(error);
                     }
@@ -887,6 +920,10 @@ impl Scope {
         if self.is_runtime() {
             locked(&self.shared.failed).get_or_insert(error);
         } else {
+            #[cfg(not(spelter_function))]
+            {
+                locked(&self.shared.declared).settle_failed = true;
+            }
             self.refuse(error.to_string());
         }
     }

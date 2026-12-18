@@ -233,6 +233,8 @@ pub(crate) struct Declared {
     pub(crate) references: Vec<(String, &'static str)>,
     /// Declared at the root because a capability named their type.
     pub(crate) implicit: Vec<String>,
+    /// Work at the settle step failed.
+    pub(crate) settle_failed: bool,
 }
 
 /// Everything a program declared, once it is done.
@@ -381,6 +383,23 @@ impl Declared {
             });
     }
 
+    /// Where the resource `id` was declared, for a mistake that involves
+    /// each place: `, at src/lib.rs:4:5 and src/lib.rs:9:5`.
+    fn places(&self, id: &str) -> String {
+        let places = self
+            .sources
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|place| place.binding.is_none())
+            .map(|place| format!("{}:{}:{}", place.file, place.line, place.column))
+            .collect::<Vec<_>>();
+        if places.is_empty() {
+            return String::new();
+        }
+        format!(", at {}", places.join(" and "))
+    }
+
     pub(crate) fn check(&mut self, id: String, valid: Box<Check>) {
         self.kept.checks.insert(id, valid);
     }
@@ -419,41 +438,32 @@ impl Declared {
         let protect = declaration.removal == Some(RemovalPolicy::Protect);
         if let Some(&existing) = self.index.get(&id) {
             let existing = &self.resources[existing];
-            if existing.kind != kind {
-                let message = format!(
+            let problem = if existing.kind != kind {
+                format!(
                     "{id:?} is declared twice, as {} and as {kind}",
                     existing.kind
-                );
-                self.errors.push(message);
+                )
             } else if existing.provider.local != declaration.local.unwrap_or_default() {
-                self.errors
-                    .push(format!("{id:?} has conflicting provider modes"));
+                format!("{id:?} has conflicting provider modes")
             } else if existing.provider.name != declaration.provider {
-                self.errors
-                    .push(format!("{id:?} has conflicting provider configurations"));
+                format!("{id:?} has conflicting provider configurations")
             } else if existing.lookup != declaration.lookup {
-                self.errors
-                    .push(format!("{id:?} cannot be both managed and read-only"));
+                format!("{id:?} cannot be both managed and read-only")
             } else if existing.former != former {
-                self.errors
-                    .push(format!("{kind} {id:?} has conflicting rename histories"));
+                format!("{kind} {id:?} has conflicting rename histories")
             } else if existing.retain != retain {
-                self.errors.push(format!(
-                    "{kind} {id:?} is declared twice with different retain policies"
-                ));
+                format!("{kind} {id:?} is declared twice with different retain policies")
             } else if existing.protect != protect {
-                self.errors.push(format!(
-                    "{kind} {id:?} is declared twice with different protect policies"
-                ));
+                format!("{kind} {id:?} is declared twice with different protect policies")
             } else if existing.adopt != declaration.adopt {
-                self.errors.push(format!(
-                    "{kind} {id:?} is declared twice with different adoption policies"
-                ));
+                format!("{kind} {id:?} is declared twice with different adoption policies")
             } else if !self.kept.same_inputs(&existing.inputs, &inputs) {
-                self.errors.push(format!(
-                    "{kind} {id:?} is declared twice with different props"
-                ));
-            }
+                format!("{kind} {id:?} is declared twice with different props")
+            } else {
+                return;
+            };
+            let places = self.places(&id);
+            self.errors.push(format!("{problem}{places}"));
             return;
         }
         self.index.insert(id.clone(), self.resources.len());
@@ -513,11 +523,12 @@ impl Declared {
                 self.resources.insert(user, resource);
             }
         }
-        // A mistake already found can leave a reference without its
-        // resource, as when work at the settle step fails before it declares
-        // what it referred to. Saying so again adds nothing.
+        // Work at the settle step that failed may be what would have
+        // declared a resource that something refers to, and its own error
+        // says why. A reference left without its resource is reported
+        // otherwise, beside any other mistake.
         let references = std::mem::take(&mut self.references);
-        let report = self.errors.is_empty();
+        let report = !self.settle_failed;
         for (id, kind) in references.into_iter().filter(|_| report) {
             if self
                 .index

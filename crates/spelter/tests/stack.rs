@@ -487,6 +487,7 @@ async fn declaring_the_same_resource_twice_registers_it_once() {
 #[tokio::test]
 async fn mistakes_in_a_program_are_all_reported_before_anything_is_planned() {
     let (cloud, state) = setup();
+    let clash = line!() + 2;
     let app = app(&cloud, &state, |cx| async move {
         cx.add(Widget::new("Clash").size(1u32));
         cx.add(Widget::new("Clash").size(2u32));
@@ -500,7 +501,12 @@ async fn mistakes_in_a_program_are_all_reported_before_anything_is_planned() {
     assert_eq!(
         error.to_string().lines().collect::<Vec<_>>(),
         [
-            "Test.Widget \"Clash\" is declared twice with different props",
+            format!(
+                "Test.Widget \"Clash\" is declared twice with different props, at {file}:{clash}:12 and {file}:{}:12",
+                clash + 1,
+                file = file!()
+            )
+            .as_str(),
             "Test.Widget \"not a name\": the ID \"not a name\" may only contain letters, digits, '-', '_' and '.', with '/' between parts",
             "Test.Widget \"a/b\": an ID may not contain '/'; use `Scope::scope` for a namespace",
             "interpolate!(\"{} and {}\") has 2 placeholder(s) but 1 argument(s)",

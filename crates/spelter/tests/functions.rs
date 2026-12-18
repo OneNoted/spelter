@@ -492,6 +492,64 @@ async fn work_at_the_settle_step_declares_after_the_program_and_reports_its_erro
     assert_eq!(error, "the sign has no label");
 }
 
+/// Work that asks for itself again is stopped, and the error says where
+/// it was asked for.
+#[tokio::test]
+async fn work_at_the_settle_step_that_keeps_asking_for_more_is_stopped() {
+    fn again(cx: Scope) {
+        let next = cx.clone();
+        cx.on_settle(move || {
+            again(next);
+            Ok(())
+        });
+    }
+    let program = Stack::new("test").program(|cx| async move {
+        again(cx.clone());
+        cx.add(Widget::new("Sign").label("open"));
+        Ok(())
+    });
+    let error = program.document(&options()).await.unwrap_err().to_string();
+    assert!(
+        error.contains("keeps asking for more") && error.contains("tests/functions.rs"),
+        "{error}"
+    );
+}
+
+/// A reference without its resource is a mistake of its own, reported
+/// beside another one. Only work at the settle step that failed, and may
+/// have been what would declare it, keeps it quiet.
+#[tokio::test]
+async fn a_dangling_reference_is_reported_unless_work_that_would_declare_it_failed() {
+    let program = |hook_fails: bool| {
+        Stack::new("test").program(move |cx| async move {
+            let _ = cx.reference::<Widget>("Missing");
+            cx.add(Widget::new("bad/id"));
+            if hook_fails {
+                cx.on_settle(|| spelter::bail!("the missing widget could not be declared"));
+            }
+            Ok(())
+        })
+    };
+    let error = program(false)
+        .document(&options())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("\"bad/id\"") && error.contains("reference to \"Missing\""),
+        "{error}"
+    );
+    let error = program(true)
+        .document(&options())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("could not be declared") && !error.contains("reference to"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn serving_a_function_the_program_does_not_declare_is_an_error() {
     let cloud = Cloud::default();
