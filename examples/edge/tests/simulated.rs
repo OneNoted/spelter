@@ -115,8 +115,9 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
         );
         // The variable is public text; the secret travels in the upload
         // alone, as a secret binding, and nowhere else in it.
+        let uploaded = script.uploaded();
         let binding = |name: &str| {
-            script.metadata["bindings"]
+            uploaded["bindings"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -205,14 +206,10 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
             .iter()
             .find(|(name, _)| name.contains("-api-"))
             .unwrap();
-        let token = script.metadata["bindings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|b| b["name"] == "WRITE_TOKEN")
-            .unwrap()
-            .clone();
-        assert_eq!(token["text"], ROTATED);
+        assert_eq!(
+            script.secrets.get("WRITE_TOKEN").map(String::as_str),
+            Some(ROTATED)
+        );
         // The digest Cloudflare keeps, and state with it, names the secret
         // and says nothing of its value: a new value leaves it as it was.
         assert_eq!(annotation(&account), before);

@@ -115,7 +115,8 @@ async fn upgrade() -> Result<()> {
             .to_owned();
 
         let calls = match round {
-            0 => usize::MAX,
+            // More calls than the upgrade makes: it is not killed.
+            0 => 1_000_000,
             _ => match points.get(round - 1) {
                 Some(&calls) => calls,
                 None => {
