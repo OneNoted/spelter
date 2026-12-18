@@ -103,7 +103,7 @@ impl Cloudflare {
         }
         if !self.wrangler {
             return Err(Error::invalid(format!(
-                "set {variable} to manage Cloudflare Workers"
+                "the Cloudflare API token is not set. Set {variable} to a token for the account"
             )));
         }
         #[derive(Deserialize)]

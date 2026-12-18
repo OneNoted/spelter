@@ -428,6 +428,7 @@ impl Engine<'_> {
             selection.check(document)?;
         }
         self.check_targets(document)?;
+        self.check_providers(document)?;
         let graph = Graph::new(document)?;
         let saved = self.rows(&document.stack, &document.stage).await?;
         // Compare with the original snapshot, before a rename or removal
@@ -469,7 +470,7 @@ impl Engine<'_> {
         let attrs: RefCell<Attrs> = RefCell::new(Attrs::new());
         let planned: RefCell<Vec<Option<(Change, Decided)>>> =
             RefCell::new((0..count).map(|_| None).collect());
-        let problems: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let problems: RefCell<Vec<Error>> = RefCell::new(Vec::new());
 
         let visit = |i: usize| -> LocalBoxFuture<'_, bool> {
             // Every downstream node already waits for every member, so
@@ -502,7 +503,7 @@ impl Engine<'_> {
                         true
                     }
                     Err(error) => {
-                        problems.borrow_mut().push(error.to_string());
+                        problems.borrow_mut().push(error);
                         false
                     }
                 }
@@ -532,7 +533,7 @@ impl Engine<'_> {
             if !row.retain() {
                 for old in row.retired() {
                     if let Err(error) = self.provider_of(row, old.provider()) {
-                        problems.push(error.to_string());
+                        problems.push(error);
                     }
                 }
             }
@@ -540,13 +541,13 @@ impl Engine<'_> {
                 continue;
             }
             if row.protect() {
-                problems.push(format!("{id}: {}", protected("delete")));
+                problems.push(protected("delete").context(id.clone()));
                 continue;
             }
             if !row.retain()
                 && let Err(error) = self.provider_of(row, row.current().provider())
             {
-                problems.push(error.to_string());
+                problems.push(error);
             }
             changes.push(Change {
                 id: id.clone(),
@@ -572,7 +573,7 @@ impl Engine<'_> {
             });
         }
         if !problems.is_empty() {
-            return Err(Error::invalid(problems.join("\n")));
+            return Err(Error::invalid(summarize(problems)));
         }
         let claims = Claims::collect(self, document, rows, &decided).await?;
         for (index, change) in changes.iter_mut().enumerate() {
@@ -664,5 +665,100 @@ impl Engine<'_> {
                 secret_pins,
             },
         })
+    }
+}
+
+/// The problems of a plan, one line for each different problem, naming
+/// every resource that has it: five resources that miss the same
+/// credential make one line, not five.
+fn summarize(problems: Vec<Error>) -> String {
+    let mut lines: Vec<(String, Vec<String>)> = Vec::new();
+    for problem in problems {
+        let mut contexts = problem.contexts();
+        let (id, rest) = match contexts.next() {
+            Some(id) => {
+                let mut rest: Vec<&str> = contexts.collect();
+                rest.push(problem.message());
+                (Some(id.to_owned()), rest.join(": "))
+            }
+            None => (None, problem.message().to_owned()),
+        };
+        match lines.iter_mut().find(|(text, _)| *text == rest) {
+            Some((_, ids)) => ids.extend(id),
+            None => lines.push((rest, id.into_iter().collect())),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|(text, ids)| match ids.as_slice() {
+            [] => text,
+            ids => format!("{}: {text}", list(ids)),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `A`, `A and B`, `A, B and C`.
+fn list(items: &[impl AsRef<str>]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.as_ref().to_owned(),
+        [init @ .., last] => format!(
+            "{} and {}",
+            init.iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>()
+                .join(", "),
+            last.as_ref()
+        ),
+    }
+}
+
+impl Engine<'_> {
+    /// Refuse a program that declares a resource no provider manages,
+    /// once for the whole program and before anything is planned or built.
+    fn check_providers(&self, document: &Document) -> Result<()> {
+        let mut missing: Vec<(&str, &spelter_core::ProviderConfig, Vec<&str>)> = Vec::new();
+        for resource in &document.resources {
+            if resource.kind == spelter_core::ACTION
+                || self
+                    .providers
+                    .select(&resource.kind, &resource.provider)
+                    .is_some()
+            {
+                continue;
+            }
+            match missing
+                .iter_mut()
+                .find(|(kind, config, _)| *kind == resource.kind && **config == resource.provider)
+            {
+                Some((_, _, ids)) => ids.push(&resource.id),
+                None => missing.push((&resource.kind, &resource.provider, vec![&resource.id])),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        let mut local = Vec::new();
+        for (kind, config, ids) in missing {
+            let ids = list(&ids);
+            match &config.name {
+                Some(name) => lines.push(format!(
+                    "{ids}: missing {}provider configuration {name:?} for {kind}",
+                    if config.local { "local " } else { "" }
+                )),
+                None if config.local => local.push(format!("{kind} ({ids})")),
+                None => lines.push(format!("{ids}: this program has no provider for {kind}")),
+            }
+        }
+        // Every local kind at once, with what to do about them.
+        if !local.is_empty() {
+            lines.push(format!(
+                "no local provider for {}. Plan and deploy with --local use only the local providers the program registers with Stack::provide_local; `cargo spelter dev` runs a stack locally without them when its provider has a local session",
+                list(&local)
+            ));
+        }
+        Err(Error::invalid(lines.join("\n")))
     }
 }

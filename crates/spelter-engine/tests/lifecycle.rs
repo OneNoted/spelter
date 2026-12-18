@@ -972,11 +972,53 @@ fn mistakes_in_a_document_are_reported_while_planning() {
         "Main: it was deployed as Test.Widget and is now declared as Test.Func; give the new resource a different ID"
     );
 
+    // The same problem of several resources is said once, naming them.
+    world
+        .deploy(&document(json!([
+            widget("Main", json!({})),
+            widget("Spare", json!({})),
+        ])))
+        .unwrap();
+    let retyped = document(json!([
+        { "id": "Main", "type": "Test.Func", "props": {} },
+        { "id": "Spare", "type": "Test.Func", "props": {} },
+    ]));
+    assert_eq!(
+        world.plan(&retyped).unwrap_err().to_string(),
+        "Main and Spare: it was deployed as Test.Widget and is now declared as Test.Func; give the new resource a different ID"
+    );
+
     let unknown = document(json!([{ "id": "Thing", "type": "Other.Thing", "props": {} }]));
     assert_eq!(
         world.plan(&unknown).unwrap_err().to_string(),
         "Thing: this program has no provider for Other.Thing"
     );
+
+    // Several resources with one problem make one line that names them.
+    let unknown = document(json!([
+        { "id": "Thing", "type": "Other.Thing", "props": {} },
+        { "id": "Other", "type": "Other.Thing", "props": {} },
+    ]));
+    assert_eq!(
+        world.plan(&unknown).unwrap_err().to_string(),
+        "Thing and Other: this program has no provider for Other.Thing"
+    );
+
+    // Local kinds without a local provider are one line, with what to do.
+    let local = document(json!([
+        { "id": "Main", "type": "Test.Widget", "local": true, "props": {} },
+        { "id": "Spare", "type": "Test.Widget", "local": true, "props": {} },
+        { "id": "Thing", "type": "Other.Thing", "local": true, "props": {} },
+    ]));
+    let error = world.plan(&local).unwrap_err().to_string();
+    assert!(
+        error.starts_with(
+            "no local provider for Test.Widget (Main and Spare) and Other.Thing (Thing). "
+        ),
+        "{error}"
+    );
+    assert!(error.contains("`cargo spelter dev`"), "{error}");
+    assert_eq!(error.lines().count(), 1, "{error}");
 
     let cycle = document(json!([
         widget("A", json!({ "label": reference("B", "name") })),

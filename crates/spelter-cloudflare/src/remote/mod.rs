@@ -46,7 +46,11 @@ pub struct Service {
 
 fn selected_account() -> Result<String> {
     let id = std::env::var("CLOUDFLARE_ACCOUNT_ID")
-        .map_err(|_| Error::invalid("set CLOUDFLARE_ACCOUNT_ID to deploy a private Worker"))?;
+        .map_err(|_| {
+            Error::invalid(
+                "the Cloudflare account is not set. Set CLOUDFLARE_ACCOUNT_ID, or give the provider one with Cloudflare::default().account(id) in Stack::provide",
+            )
+        })?;
     validate_id(&id)?;
     Ok(id)
 }
