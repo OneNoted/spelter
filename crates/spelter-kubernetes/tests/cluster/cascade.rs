@@ -206,10 +206,13 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
     ]);
     assert!(
         shown.contains(&format!(
-            "this also deletes core/PersistentVolume/-/{volume}, not declared by this stack, and the storage behind it"
+            "this also deletes core/PersistentVolume/-/{volume}, not declared by this stack\n"
         )),
         "{shown}"
     );
+    // One disk is one loss: the claim says what goes, its volume does not
+    // say it again.
+    assert!(!shown.contains("the storage behind it"), "{shown}");
     app(false).destroy(&options).await?;
     wait_for("the claim to go with its StatefulSet", || {
         gone(&ns, "pvc/files-db-0")
@@ -718,10 +721,13 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     let shown = plan.render(false);
     assert!(
         shown.contains(&format!(
-            "this also deletes core/PersistentVolume/-/{made}, not declared by this stack, and the storage behind it"
+            "this also deletes core/PersistentVolume/-/{made}, not declared by this stack\n"
         )),
         "{shown}"
     );
+    // One disk is one loss: the claim says what goes, its volume does not
+    // say it again.
+    assert!(!shown.contains("the storage behind it"), "{shown}");
     app(true, false).deploy(&options).await?;
     wait_for("the volume to go with its claim", || {
         kubectl(&["get", "pv", &made, "--ignore-not-found"]).is_empty()
@@ -798,17 +804,23 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
     )?;
     let state = MemoryState::new();
     let options = Options::stage("test");
+    let removable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let app = |kubernetes: Kubernetes, destroy: bool| {
         let name = ns.clone();
+        let removable = removable.clone();
         Stack::new("forbidden")
             .provide(kubernetes)
             .state(state.clone())
             .program(move |cx| {
                 let name = name.clone();
+                let removable = removable.load(std::sync::atomic::Ordering::Relaxed);
                 async move {
                     let ns = Namespace::dedicated(&cx, name)?;
                     let ns = if destroy { ns.destroy() } else { ns };
                     ns.config_map("page", [("greeting", "hello")])?;
+                    if removable {
+                        ns.config_map("removable", [("greeting", "hello")])?;
+                    }
                     Ok(())
                 }
             })
@@ -823,6 +835,50 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         .deploy(&options)
         .await?;
     create(&widget("theirs", &ns, &group));
+
+    // Finding 6. Removing a ConfigMap needs no word though the deployer
+    // may not list Widgets: it is deleted so that nothing it cannot see
+    // follows, and the plan says so. What it can see that names the
+    // ConfigMap as owner is named and goes; the Widget it cannot see stays.
+    let owner = json!([{"apiVersion":"v1","kind":"ConfigMap","name":"removable",
+        "uid": uid(&ns, "cm/removable")}]);
+    let mut hidden = widget("hidden", &ns, &group);
+    hidden["metadata"]["ownerReferences"] = owner.clone();
+    create(&hidden);
+    create(&json!({"apiVersion":"v1","kind":"Secret",
+        "metadata":{"name":"note","namespace":ns,"ownerReferences":owner},
+        "stringData":{"k":"v"}}));
+    removable.store(false, std::sync::atomic::Ordering::Relaxed);
+    let plan = restricted(false).plan(&options).await?.render(false);
+    assert!(
+        plan.contains(&format!(
+            "this also deletes core/Secret/{ns}/note, not declared by this stack"
+        )) && plan.contains(&format!(
+            "only what is named goes with it, and what could not be looked into stays: {widgets_seen}",
+            widgets_seen = format_args!(
+                "the Widget objects (widgets.{group}) in namespace {ns} (this identity may not list them)"
+            )
+        )),
+        "{plan}"
+    );
+    restricted(false).deploy(&options).await?;
+    wait_for("the removed ConfigMap and what it named", || {
+        gone(&ns, "cm/removable") && gone(&ns, "secret/note")
+    });
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(present(&ns, &format!("widgets.{group}/hidden")));
+    assert!(
+        kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            &format!("widgets.{group}/hidden"),
+            "-o",
+            "jsonpath={.metadata.ownerReferences}"
+        ])
+        .is_empty(),
+        "the Widget kept its owner reference"
+    );
     // Another test's definition, made since the role was, is out of reach
     // too: only this one is looked for.
     let widgets = format!(

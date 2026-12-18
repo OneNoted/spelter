@@ -207,11 +207,96 @@ fn executable_fields(container: &Value) -> Value {
     item
 }
 
+/// Drop empty lists and maps, and nulls, at every depth. The API server
+/// writes an empty list or map as nothing at all, or as null where its
+/// field is not optional, so a program that declares one and an object
+/// that has none are the same.
+fn pruned(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, pruned(value)))
+                .filter(|(_, value)| !is_empty(value))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(pruned).collect()),
+        other => other,
+    }
+}
+
+fn is_empty(value: &Value) -> bool {
+    value.is_null()
+        || value.as_array().is_some_and(Vec::is_empty)
+        || value.as_object().is_some_and(|map| map.is_empty())
+}
+
+/// The volume the ServiceAccount admission plugin gives a pod whose token
+/// is mounted, as Kubernetes 1.36 writes it, and its mount in each
+/// container. See
+/// <https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/#serviceaccount-admission-controller>.
+fn token_volume() -> Value {
+    json!({"projected":{"defaultMode":420,"sources":[
+        {"serviceAccountToken":{"expirationSeconds":3607,"path":"token"}},
+        {"configMap":{"items":[{"key":"ca.crt","path":"ca.crt"}],"name":"kube-root-ca.crt"}},
+        {"downwardAPI":{"items":[{"fieldRef":{"apiVersion":"v1","fieldPath":"metadata.namespace"},
+            "path":"namespace"}]}}]}})
+}
+
+/// The admitted projection of a pod without what Kubernetes' own
+/// ServiceAccount admission plugin adds to it, when the program's
+/// projection `declared` did not turn that off: the token volume, exactly
+/// as the plugin writes it, and its read-only mount in each container. A
+/// pod template is not admitted this way: its pods are.
+pub(crate) fn without_token(manifest: &Value, declared: Option<&Value>, admitted: &mut Value) {
+    if manifest["apiVersion"] != "v1"
+        || manifest["kind"] != "Pod"
+        || manifest["spec"]["automountServiceAccountToken"] == false
+    {
+        return;
+    }
+    let Some(volumes) = admitted["volumes"].as_object() else {
+        return;
+    };
+    let injected: Vec<String> = volumes
+        .iter()
+        .filter(|(name, source)| {
+            name.starts_with("kube-api-access-")
+                && declared.is_none_or(|declared| declared["volumes"].get(name.as_str()).is_none())
+                && {
+                    let mut expected = token_volume();
+                    expected["name"] = json!(name);
+                    pruned((*source).clone()) == pruned(expected)
+                }
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &injected {
+        if let Some(volumes) = admitted.get_mut("volumes").and_then(Value::as_object_mut) {
+            volumes.remove(name);
+        }
+        let mount = json!({"mountPath":"/var/run/secrets/kubernetes.io/serviceaccount",
+            "name": name, "readOnly": true});
+        for field in CONTAINERS {
+            let containers = admitted.get_mut(field).and_then(Value::as_object_mut);
+            for (_, container) in containers.into_iter().flatten() {
+                if let Some(mounts) = container["volumeMounts"].as_array_mut() {
+                    mounts.retain(|item| *item != mount);
+                }
+            }
+        }
+    }
+    *admitted = pruned(admitted.clone());
+}
+
 // Compare the entry point as well as its authority. A webhook that changes
 // executable code without changing a single grant still changes who has it.
 // This projection is for admission and drift. Image and command updates
 // belong in the plan's inputs, not in the runtime permissions allowlist.
 pub(crate) fn admission_fields(m: &Value) -> Option<Value> {
+    projection(m).map(pruned)
+}
+
+fn projection(m: &Value) -> Option<Value> {
     if let Some(auth) = authorization(m) {
         return Some(auth);
     }
@@ -449,6 +534,44 @@ pub(crate) fn image(request: &Inspection<'_>) -> Description {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    /// Finding 17 of the guarantee review: a bare pod with the service
+    /// account's token, and one that declares empty lists, deploy. What
+    /// the ServiceAccount plugin adds, exactly, is Kubernetes' own; a
+    /// changed copy of it, or a pod that turned the token off, is not.
+    fn a_bare_pod_is_what_kubernetes_admits() {
+        let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"runner"},
+            "spec":{"containers":[{"name":"c","image":"alpine","volumeMounts":[]}],"volumes":[]}});
+        let mut live = pod.clone();
+        let mut volume = token_volume();
+        volume["name"] = json!("kube-api-access-2l5q7");
+        live["spec"]["volumes"] = json!([volume]);
+        live["spec"]["containers"][0]["volumeMounts"] = json!([{"mountPath":
+            "/var/run/secrets/kubernetes.io/serviceaccount","name":"kube-api-access-2l5q7","readOnly":true}]);
+        let declared = admission_fields(&pod);
+        let admitted = |live: &Value, pod: &Value| {
+            let mut admitted = admission_fields(live).unwrap();
+            without_token(pod, declared.as_ref(), &mut admitted);
+            admitted
+        };
+        assert_eq!(declared, Some(admitted(&live, &pod)));
+        let mut writable = live.clone();
+        writable["spec"]["containers"][0]["volumeMounts"][0]["readOnly"] = json!(false);
+        assert_ne!(declared, Some(admitted(&writable, &pod)));
+        let mut off = pod.clone();
+        off["spec"]["automountServiceAccountToken"] = json!(false);
+        assert_ne!(admission_fields(&off), Some(admitted(&live, &off)));
+        // An empty list the server drops is the same as none.
+        let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
+            "metadata":{"name":"reader"},"rules":[]});
+        let mut stored = role.clone();
+        stored.as_object_mut().unwrap().remove("rules");
+        assert_eq!(admission_fields(&role), admission_fields(&stored));
+        // Or as null, where the field is not optional.
+        stored["rules"] = Value::Null;
+        assert_eq!(admission_fields(&role), admission_fields(&stored));
+    }
 
     #[test]
     fn admission_normalizes_defaults_but_preserves_commands_and_order() {

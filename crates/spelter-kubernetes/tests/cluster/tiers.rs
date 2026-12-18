@@ -4,7 +4,7 @@
 
 use super::*;
 use serde_json::Value;
-use spelter::RemovalPolicy;
+use spelter::{RemovalPolicy, ResourceExt};
 use spelter_kubernetes::{Manifest, Object};
 
 /// Create an object from JSON, as a person would with kubectl.
@@ -703,6 +703,219 @@ async fn a_change_by_admission_is_refused_where_a_default_is_not() -> Result<()>
         "{error}"
     );
     assert!(!error.contains("volumeMode"), "{error}");
+    kubectl(&["delete", "namespace", &ns, "--wait=false"]);
+    Ok(())
+}
+
+/// Finding 2 of the guarantee review. A namespace takes what is in it,
+/// and nothing that names it as owner outside it: Spelter deletes it with
+/// `Orphan`, with the word or without. A ClusterRoleBinding, a ConfigMap
+/// in another namespace and a volume that name it as owner stay, and the
+/// plan names none of them.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_namespace_takes_only_what_is_in_it() -> Result<()> {
+    for word in [false, true] {
+        let ns = format!("alone{}-{}", u8::from(word), std::process::id());
+        let other = format!("{ns}-other");
+        kubectl(&["create", "namespace", &other]);
+        let state = MemoryState::new();
+        let options = Options::stage("test");
+        let name = ns.clone();
+        let app = Stack::new(format!("alone{}", u8::from(word)))
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    let ns = Namespace::dedicated(&cx, name)?;
+                    let ns = if word { ns.destroy() } else { ns };
+                    ns.config_map("page", [("a", "b")])?;
+                    Ok(())
+                }
+            });
+        app.deploy(&options).await?;
+        let owner = owned_by_cluster("v1", "Namespace", "namespace", &ns);
+        create(
+            &json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding",
+            "metadata":{"name":format!("{ns}-tenant"),"ownerReferences":owner},
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"view"},
+            "subjects":[{"kind":"Group","name":"tenant","apiGroup":"rbac.authorization.k8s.io"}]}),
+        );
+        create(&json!({"apiVersion":"v1","kind":"ConfigMap",
+            "metadata":{"name":"copied","namespace":other,"ownerReferences":owner},"data":{"a":"b"}}));
+        create(&json!({"apiVersion":"v1","kind":"PersistentVolume",
+            "metadata":{"name":format!("{ns}-volume"),"ownerReferences":owner},
+            "spec":{"capacity":{"storage":"1Mi"},"accessModes":["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy":"Retain","hostPath":{"path":format!("/tmp/{ns}")}}}));
+        let shown = app_destroy_plan(&app).await?;
+        assert!(
+            !shown.contains("tenant") && !shown.contains("copied") && !shown.contains("volume"),
+            "{shown}"
+        );
+        app.destroy(&options).await?;
+        wait_for("the namespace to go", || {
+            kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty()
+        });
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert!(
+            !kubectl(&[
+                "get",
+                "clusterrolebinding",
+                &format!("{ns}-tenant"),
+                "--ignore-not-found"
+            ])
+            .is_empty()
+        );
+        assert!(present(&other, "cm/copied"));
+        assert!(!kubectl(&["get", "pv", &format!("{ns}-volume"), "--ignore-not-found"]).is_empty());
+        kubectl(&["delete", "clusterrolebinding", &format!("{ns}-tenant")]);
+        kubectl(&["delete", "pv", &format!("{ns}-volume"), "--wait=false"]);
+        kubectl(&["delete", "namespace", &other, "--wait=false"]);
+    }
+    Ok(())
+}
+
+async fn app_destroy_plan(app: &spelter::App) -> Result<String> {
+    Ok(app
+        .plan_destroy(&Options::stage("test"))
+        .await?
+        .render(false))
+}
+
+/// Finding 4 of the guarantee review. A definition takes its custom
+/// resources, and nothing that names the definition itself as owner: the
+/// API server does not honour `Orphan` on a definition's deletion, so
+/// Spelter sets the `orphan` finalizer on it first. A ClusterRole that
+/// names the definition as owner stays.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_definition_leaves_what_names_it_as_owner() -> Result<()> {
+    let group = format!("leaves{}.spelter.test", std::process::id());
+    let crd = format!("widgets.{group}");
+    let role = format!("{group}-editor");
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = |with: bool| {
+        let group = group.clone();
+        Stack::new("leaves")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let group = group.clone();
+                async move {
+                    if with {
+                        cx.add(
+                            Object::new(
+                                "widgets",
+                                Manifest::new(json!({"apiVersion":"apiextensions.k8s.io/v1",
+                                    "kind":"CustomResourceDefinition",
+                                    "metadata":{"name":format!("widgets.{group}")},
+                                    "spec":{"group":group,"scope":"Namespaced",
+                                        "names":{"plural":"widgets","singular":"widget","kind":"Widget"},
+                                        "versions":[{"name":"v1","served":true,"storage":true,
+                                            "schema":{"openAPIV3Schema":{"type":"object",
+                                                "x-kubernetes-preserve-unknown-fields":true}}}]}}))?,
+                            )
+                            .destroy(),
+                        );
+                    }
+                    Ok(())
+                }
+            })
+    };
+    app(true).deploy(&options).await?;
+    create(
+        &json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
+        "metadata":{"name":role,
+            "ownerReferences":owned_by_cluster("apiextensions.k8s.io/v1", "CustomResourceDefinition", "crd", &crd)},
+        "rules":[]}),
+    );
+    let shown = app(false).plan(&options).await?.render(false);
+    assert!(!shown.contains(&role), "{shown}");
+    app(false).deploy(&options).await?;
+    assert!(kubectl(&["get", "crd", &crd, "--ignore-not-found"]).is_empty());
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(!kubectl(&["get", "clusterrole", &role, "--ignore-not-found"]).is_empty());
+    kubectl(&["delete", "clusterrole", &role]);
+    Ok(())
+}
+
+/// Finding 3 of the guarantee review. An admission policy that loosens a
+/// field the API server also defaults, and the program does not declare,
+/// is refused, as one that changes a declared field is: the defaults
+/// Spelter knows stay authoritative, and only fields with no known
+/// default are learned from the server's dry run, which went through the
+/// same admission.
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn a_policy_that_changes_a_known_default_is_refused() -> Result<()> {
+    let ns = format!("loosened-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    kubectl(&["label", "namespace", &ns, &format!("spelter-test={ns}")]);
+    let web = |mode: &str| {
+        json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},
+            "spec":{"replicas":1,"selector":{"matchLabels":{"app":"web"}},
+                "template":{"metadata":{"labels":{"app":"web"}},"spec":{"terminationGracePeriodSeconds":0,
+                    "containers":[{"name":"c","image":ALPINE,"command":["sh","-c",IDLE],
+                        "env":[{"name":"MODE","value":mode}],
+                        "volumeMounts":[{"name":"creds","mountPath":"/creds"}]}],
+                    "volumes":[{"name":"creds","secret":{"secretName":"creds","optional":true}}]}}}})
+    };
+    let state = MemoryState::new();
+    let app = |mode: &'static str| {
+        let name = ns.clone();
+        Stack::new("loosened")
+            .provide(Kubernetes::context(context()))
+            .state(state.clone())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    Namespace::existing(&cx, name).apply("web", web(mode))?;
+                    Ok(())
+                }
+            })
+    };
+    let options = Options::stage("test");
+    app("a").deploy(&options).await?;
+    let policy = format!("{ns}-loosen");
+    create(
+        &json!({"apiVersion":"admissionregistration.k8s.io/v1","kind":"MutatingAdmissionPolicy",
+        "metadata":{"name":policy},
+        "spec":{"matchConstraints":{"resourceRules":[{"apiGroups":["apps"],"apiVersions":["v1"],
+                "operations":["CREATE","UPDATE"],"resources":["deployments"]}]},
+            "failurePolicy":"Fail","reinvocationPolicy":"Never",
+            "mutations":[{"patchType":"JSONPatch","jsonPatch":{"expression":
+                "[JSONPatch{op: \"replace\", path: \"/spec/template/spec/volumes/0/secret/defaultMode\", value: 511}]"}}]}}),
+    );
+    create(
+        &json!({"apiVersion":"admissionregistration.k8s.io/v1","kind":"MutatingAdmissionPolicyBinding",
+        "metadata":{"name":policy},
+        "spec":{"policyName":policy,"matchResources":{"namespaceSelector":{"matchLabels":{"spelter-test":ns}}}}}),
+    );
+    wait_for("the policy to mutate", || {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut probe = web("probe");
+        probe["metadata"]["namespace"] = json!(ns);
+        probe["metadata"]["name"] = json!("probe");
+        serde_json::to_writer(&file, &probe).unwrap();
+        kubectl(&[
+            "create",
+            "--dry-run=server",
+            "-o",
+            "jsonpath={.spec.template.spec.volumes[0].secret.defaultMode}",
+            "-f",
+            file.path().to_str().unwrap(),
+        ]) == "511"
+    });
+    let result = app("b").deploy(&options).await;
+    kubectl(&["delete", "mutatingadmissionpolicybinding", &policy]);
+    kubectl(&["delete", "mutatingadmissionpolicy", &policy]);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("volumes.creds.secret.defaultMode has an undeclared change after admission"),
+        "{error}"
+    );
     kubectl(&["delete", "namespace", &ns, "--wait=false"]);
     Ok(())
 }

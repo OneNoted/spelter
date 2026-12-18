@@ -767,9 +767,12 @@ async fn admission_holds(
 /// Whether the admitted object `live` has what the projection `declared`
 /// of the program's object has, with its known defaults.
 fn check_admission(manifest: &Manifest, declared: Option<&Value>, live: &Value) -> Result<()> {
-    use crate::inspect::admission_fields;
+    use crate::inspect::{admission_fields, without_token};
     let declared = declared.cloned();
-    let admitted = admission_fields(live);
+    let mut admitted = admission_fields(live);
+    if let Some(admitted) = &mut admitted {
+        without_token(manifest.as_json(), declared.as_ref(), admitted);
+    }
     if declared != admitted {
         let field = match (&declared, &admitted) {
             (Some(before), Some(after)) => differing_field(before, after),
