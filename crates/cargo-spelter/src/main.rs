@@ -320,9 +320,12 @@ impl Project<'_> {
         configure_wasm_flags(&mut cargo);
         cargo
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
-            .args(["check", "--quiet", "--target", "wasm32-unknown-unknown"])
+            .args(["check", "--target", "wasm32-unknown-unknown"])
             .args(["--bin", self.entry.binary(), "--manifest-path"])
             .arg(self.dir.join("Cargo.toml"));
+        if machine_output() {
+            cargo.arg("--quiet");
+        }
         if sdk::is_ci() {
             cargo.arg("--locked");
         }
@@ -345,7 +348,10 @@ impl Project<'_> {
             sdk::workspace_target(self.dir)
         };
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        cargo.args([operation, "--quiet"]);
+        cargo.arg(operation);
+        if machine_output() || env::var_os("SPELTER_BUILD_ONLY").is_some() {
+            cargo.arg("--quiet");
+        }
         if standalone || sdk::is_ci() {
             cargo.arg("--locked");
         }

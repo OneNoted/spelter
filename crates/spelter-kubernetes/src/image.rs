@@ -656,10 +656,13 @@ impl RustImage {
             cargo
                 .env("CARGO_TARGET_DIR", &target_dir)
                 .env("CARGO_BUILD_BUILD_DIR", &target_dir);
+            let json = std::env::args_os()
+                .skip(1)
+                .take_while(|arg| arg != "--")
+                .any(|arg| arg == "--json");
             cargo
                 .args([
                     "build",
-                    "--quiet",
                     "--locked",
                     "--bin",
                     self.binary.as_deref().unwrap_or_default(),
@@ -670,6 +673,9 @@ impl RustImage {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            if json {
+                cargo.arg("--quiet");
+            }
             if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
                 cargo.arg("--color=always");
             }

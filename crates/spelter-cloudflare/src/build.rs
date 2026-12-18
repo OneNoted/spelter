@@ -236,10 +236,22 @@ fn compile_command(
     if is_ci() {
         command.arg("--locked");
     }
+    let json = std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json");
+    if json {
+        command.arg("--quiet");
+    }
     command
         .current_dir(manifest_dir)
         .stdin(Stdio::null())
-        .stderr(Stdio::inherit());
+        .stdout(Stdio::piped())
+        .stderr(if json {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        });
     command
 }
 
@@ -292,8 +304,10 @@ fn compile(
     local: bool,
 ) -> Result<PathBuf> {
     let output = compile_command(workspace, manifest_dir, bin, local)
-        .output()
-        .context("running cargo")?;
+        .spawn()
+        .context("running cargo")?
+        .wait_with_output()
+        .context("waiting for cargo")?;
     parse_compile_output(bin, &output)
 }
 
@@ -305,11 +319,12 @@ async fn compile_async(
     let mut command =
         tokio::process::Command::from(compile_command(workspace, manifest_dir, bin, true));
     let output = command
-        .stdout(Stdio::piped())
         .kill_on_drop(true)
-        .output()
+        .spawn()
+        .context("running cargo")?
+        .wait_with_output()
         .await
-        .context("running cargo")?;
+        .context("waiting for cargo")?;
     parse_compile_output(bin, &output)
 }
 
