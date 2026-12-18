@@ -265,12 +265,22 @@ in "Bearer <secret WRITE_TOKEN>"`. A permission statement holding any other
 private value, such as a generated attribute of another resource, cannot
 be approved, because nothing a reviewer reads would say what it is.
 
-Where a statement or a plan shows `<secret ...>`, a secret is there.
-Plain text that would read the same, such as a string that is itself
-`<secret WRITE_TOKEN>`, is shown as `<text <secret WRITE_TOKEN>>`, so a
-policy that allows the secret does not allow the text, and a statement
-written before this version, with `<secret>` for a named secret, no longer
-matches and is approved again.
+Where a statement or a plan shows `<secret ...>`, a secret is there, and
+plain text never reads as one. A plain string that holds a `<`, such as
+one that is itself `<secret WRITE_TOKEN>`, is shown whole as
+`<text <secret WRITE_TOKEN>>`. Inside text joined to a secret, a plain `<`
+is written `<<`. A name that holds anything but letters, digits, `_`, `-`,
+`/` and `:` is quoted. So a policy that allows the secret does not allow
+the text. A statement approved before this version, with `<secret>` for a
+named secret, no longer matches and must be approved again.
+
+Two limits. A policy compares the names of the secrets in a statement, not
+the text they are joined to: a change from `Bearer` to `Basic` around the
+same secret shows in the plan as a different grant and passes a saved
+policy. And what a provider reports as its own access is built from
+values in which a secret reads `<secret>`, so a provider that copies a
+value into its report shows a secret and the plain text `<secret>` alike
+there; the plan's own lines for the value tell them apart.
 
 If an input needs a new resource's output,
 the provider must forecast it accurately or you must deploy the prerequisite

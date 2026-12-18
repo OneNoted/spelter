@@ -22,6 +22,7 @@ mod expr;
 mod naming;
 mod provider;
 mod seal;
+pub mod shown;
 mod state;
 mod tree;
 

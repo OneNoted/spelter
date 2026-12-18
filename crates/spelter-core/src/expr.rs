@@ -148,6 +148,8 @@ impl Expr {
     /// `interpolate!("Bearer {}", ...)`. A named secret reads `<secret
     /// NAME>`, a held one `<secret>`, an attribute `<Resource.path>`, and
     /// what a function of the program computes `<computed>`. Never a value.
+    /// Plain text reads as [`crate::shown`] says, so none of it reads as
+    /// one of these.
     pub fn joined_secrets(&self) -> BTreeMap<String, String> {
         fn holds_secret(expr: &Expr) -> bool {
             let mut found = false;
@@ -164,18 +166,13 @@ impl Expr {
                 Tree::Null => "null".to_owned(),
                 Tree::Bool(value) => value.to_string(),
                 Tree::Number(value) => value.to_string(),
-                Tree::String(value) => value.clone(),
-                Tree::Leaf(Hole::Secret(SecretRef::Named(name))) => format!("<secret {name}>"),
-                Tree::Leaf(Hole::Secret(SecretRef::Held(_))) => "<secret>".to_owned(),
+                Tree::String(value) => crate::shown::joined(value),
+                Tree::Leaf(Hole::Secret(SecretRef::Named(name))) => {
+                    crate::shown::secret([name.as_str()])
+                }
+                Tree::Leaf(Hole::Secret(SecretRef::Held(_))) => crate::shown::secret([]),
                 Tree::Leaf(Hole::Ref(Ref { resource, path })) => {
-                    format!(
-                        "<{}>",
-                        [resource.as_str()]
-                            .into_iter()
-                            .chain(path.iter().map(String::as_str))
-                            .collect::<Vec<_>>()
-                            .join(".")
-                    )
+                    crate::shown::reference(resource, path.iter().map(String::as_str))
                 }
                 Tree::Leaf(Hole::Concat(parts)) => parts.iter().map(text).collect(),
                 Tree::Leaf(Hole::External(_) | Hole::Call(_)) => "<computed>".to_owned(),

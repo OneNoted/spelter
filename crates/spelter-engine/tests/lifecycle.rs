@@ -769,6 +769,8 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
 fn text_that_reads_like_a_secret_is_never_taken_for_one() {
     let world = World::new();
     world.secret("A", "canary");
+    world.secret("B", "canary");
+    world.secret("X>foo", "canary");
     let shown = |text: Value| {
         let plan = world
             .plan(&function(json!({ "token": {
@@ -789,13 +791,38 @@ fn text_that_reads_like_a_secret_is_never_taken_for_one() {
     let (statement, grant, _) = shown(json!({ "$secret": "A" }));
     assert_eq!(statement, json!("<secret A>"));
     assert_eq!(grant, json!("<secret A>"));
-    for text in ["<secret A>", "<secret>", "<known after deploy>"] {
+    for text in [
+        "<secret A>",
+        "<secret>",
+        "<known after deploy>",
+        "Bearer <secret A>",
+    ] {
         let marked = format!("<text {text}>");
         let (statement, grant, plan) = shown(json!(text));
         assert_eq!(statement, json!(marked));
         assert_eq!(grant, json!(marked));
         assert!(plan.contains(&marked), "{plan}");
     }
+    let secret = json!({ "$secret": "A" });
+    let joined = |parts: Value| shown(json!({ "$concat": parts })).1;
+    assert_eq!(joined(json!(["Bearer ", secret])), "Bearer <secret A>");
+    assert_eq!(
+        joined(json!(["<secret B>", secret])),
+        "<<secret B><secret A>"
+    );
+    assert_eq!(
+        joined(json!([{ "$secret": "B" }, secret])),
+        "<secret B><secret A>"
+    );
+    assert_eq!(
+        joined(json!(["<Notes.arn>", secret])),
+        "<<Notes.arn><secret A>"
+    );
+    assert_eq!(
+        joined(json!([reference("Notes", "arn"), secret])),
+        "<Notes.arn><secret A>"
+    );
+    assert_eq!(shown(json!({ "$secret": "X>foo" })).0, "<secret \"X>foo\">");
 }
 
 #[test]

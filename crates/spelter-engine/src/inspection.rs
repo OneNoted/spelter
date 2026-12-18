@@ -204,14 +204,7 @@ pub(crate) fn secret_at(pointer: &str, secrets: &BTreeSet<SecretUse>) -> String 
         .filter(|used| used.pointer == pointer)
         .map(|used| used.name.as_str())
         .collect();
-    if names.is_empty() {
-        crate::SECRET.to_owned()
-    } else {
-        format!(
-            "<secret {}>",
-            names.into_iter().collect::<Vec<_>>().join(", ")
-        )
-    }
+    spelter_core::shown::secret(names)
 }
 
 /// [`public`], with each secret named by [`secret_at`]. `pointer` is where
@@ -238,7 +231,7 @@ pub(crate) fn public_named(value: &Sealed, pointer: &str, secrets: &BTreeSet<Sec
                     .collect(),
             ),
             Tree::Leaf(_) => Value::String(secret_at(pointer, secrets)),
-            Tree::String(text) => Value::String(crate::seal::literal(text)),
+            Tree::String(text) => Value::String(spelter_core::shown::literal(text)),
             plain => public(plain),
         }
     }

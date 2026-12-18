@@ -121,7 +121,7 @@ pub(crate) fn shown<L>(tree: &Tree<L>, leaf: &mut impl FnMut(&L) -> Value) -> Va
         Tree::Null => Value::Null,
         Tree::Bool(value) => Value::Bool(*value),
         Tree::Number(value) => Value::Number(value.clone()),
-        Tree::String(text) => Value::String(literal(text)),
+        Tree::String(text) => Value::String(spelter_core::shown::literal(text)),
         Tree::List(items) => items.iter().map(|item| shown(item, leaf)).collect(),
         Tree::Map(map) => Value::Object(
             map.iter()
@@ -131,16 +131,6 @@ pub(crate) fn shown<L>(tree: &Tree<L>, leaf: &mut impl FnMut(&L) -> Value) -> Va
         Tree::Leaf(value) => leaf(value),
     }
 }
-
-pub(crate) fn literal(text: &str) -> String {
-    if text.starts_with("<secret") || text == UNKNOWN || text.starts_with(LITERAL) {
-        format!("{LITERAL}{text}>")
-    } else {
-        text.to_owned()
-    }
-}
-
-const LITERAL: &str = "<text ";
 
 /// What a plan prints in place of a secret.
 pub const SECRET: &str = "<secret>";
@@ -209,7 +199,8 @@ mod tests {
             json!("<text <known after deploy>>")
         );
         assert_eq!(text("<text <secret>>"), json!("<text <text <secret>>>"));
-        assert_eq!(text("<p>secret</p>"), json!("<p>secret</p>"));
+        assert_eq!(text("Bearer <secret A>"), json!("<text Bearer <secret A>>"));
+        assert_eq!(text("plain"), json!("plain"));
         assert!(complete(&partial).is_none());
     }
 }
