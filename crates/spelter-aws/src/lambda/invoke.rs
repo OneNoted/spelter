@@ -145,9 +145,14 @@ struct Failure {
 /// Match on it to decide what to do: only a throttled call is worth
 /// repeating as it was.
 ///
-/// It converts into a `spelter::Error` with `?`, of the kind the handler's
-/// error had for [`InvokeError::Handler`], `NotReady` for a throttled
-/// call, and `Other` for the rest.
+/// It is a `std::error::Error`, so `?` takes it into `anyhow::Result`,
+/// `Box<dyn std::error::Error>` or a `thiserror` enum with `#[from]`. It
+/// also converts into a `spelter::Error` with `?`, or
+/// `spelter::Error::from(e)`, of the kind the handler's error had for
+/// [`InvokeError::Handler`], `NotReady` for a throttled call, the inner
+/// error's for [`InvokeError::Other`], and `Other` for the rest. The kind
+/// travels as its [`source`](std::error::Error::source), an
+/// [`ErrorKind`](spelter::ErrorKind), which the conversion reads.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InvokeError {
@@ -203,18 +208,15 @@ impl std::fmt::Display for InvokeError {
     }
 }
 
-impl From<InvokeError> for Error {
-    fn from(error: InvokeError) -> Self {
-        let kind = match &error {
+impl std::error::Error for InvokeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        let kind = match self {
             InvokeError::Handler { kind, .. } => super::trigger::error_kind(kind),
             InvokeError::Throttled { .. } => spelter::ErrorKind::NotReady,
             InvokeError::Other(error) => error.kind(),
-            _ => spelter::ErrorKind::Other,
+            _ => return None,
         };
-        match error {
-            InvokeError::Other(error) => error,
-            error => Error::new(kind, error.to_string()),
-        }
+        Some(kind.as_source())
     }
 }
 
@@ -375,6 +377,75 @@ fn failed(function: &str, kind: &str, body: &[u8]) -> InvokeError {
 #[cfg(test)]
 mod tests {
     use super::{InvokeError, failed};
+
+    /// What a caller's own error type does with `#[from]`.
+    #[derive(Debug)]
+    enum Mine {
+        Call(InvokeError),
+    }
+
+    impl From<InvokeError> for Mine {
+        fn from(error: InvokeError) -> Self {
+            Mine::Call(error)
+        }
+    }
+
+    fn not_found() -> InvokeError {
+        let body = serde_json::to_vec(&crate::lambda::diagnose(spelter::Error::not_found(
+            "no such job",
+        )))
+        .unwrap();
+        failed("publish", "Unhandled", &body)
+    }
+
+    #[test]
+    fn an_invoke_error_goes_where_any_error_goes_and_keeps_its_kind() {
+        use std::error::Error as _;
+        fn boxed() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+            Err(not_found())?
+        }
+        fn mine() -> Result<(), Mine> {
+            Err(not_found())?
+        }
+        fn spelter() -> spelter::Result<()> {
+            Err(not_found())?
+        }
+        let error = boxed().unwrap_err();
+        assert!(error.downcast_ref::<InvokeError>().is_some(), "{error}");
+        assert!(matches!(
+            mine(),
+            Err(Mine::Call(InvokeError::Handler { .. }))
+        ));
+        let error = spelter().unwrap_err();
+        assert_eq!(error.kind(), spelter::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            "the handler failed (NotFound): publish failed (Unhandled): no such job"
+        );
+        assert_eq!(
+            not_found().source().unwrap().downcast_ref(),
+            Some(&spelter::ErrorKind::NotFound)
+        );
+        let throttled = InvokeError::Throttled {
+            message: "slow down".into(),
+        };
+        assert_eq!(
+            spelter::Error::from(throttled).kind(),
+            spelter::ErrorKind::NotReady
+        );
+        let other = InvokeError::Other(spelter::Error::conflict("taken").context("calling"));
+        let other = spelter::Error::from(other);
+        assert_eq!(other.kind(), spelter::ErrorKind::Conflict);
+        assert_eq!(other.to_string(), "calling: taken");
+        let timed_out = InvokeError::TimedOut {
+            message: "late".into(),
+        };
+        assert!(timed_out.source().is_none());
+        assert_eq!(
+            spelter::Error::from(timed_out).kind(),
+            spelter::ErrorKind::Other
+        );
+    }
 
     #[test]
     fn a_handler_error_reaches_the_caller_with_its_type_and_message() {

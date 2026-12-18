@@ -306,7 +306,11 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
   `Conflict`, `NotReady` and `Invalid`, and any other error, such as
   `bail!`, as `HandlerError`. `?` turns the `InvokeError` back into a
   `spelter::Error` of the same kind, so a caller can tell a missing job
-  from a broken publisher without reading the message.
+  from a broken publisher without reading the message. It is also an
+  ordinary `std::error::Error`, so `?` takes it into `anyhow::Result` or
+  `Box<dyn Error>` and `thiserror`'s `#[from]` takes it: the kind travels
+  as its `source()`, a `spelter::ErrorKind`, which is how an error type of
+  your own keeps its kind too (`ErrorKind::as_source`).
 
 A queue carries its message type, so `sqs::Send<Jobs>::send` takes a
 `&Job`. The consumer's bindings can hold anything; here it archives each

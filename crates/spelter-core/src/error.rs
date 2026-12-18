@@ -11,6 +11,13 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// [`NotReady`](ErrorKind::NotReady), and a delete that reports
 /// [`NotFound`](ErrorKind::NotFound) has succeeded. A provider says which
 /// kind a service's error is at the one place it talks to that service.
+///
+/// An error type of your own keeps its kind when `?` turns it into an
+/// [`Error`] by returning [`ErrorKind::as_source`] from
+/// `std::error::Error::source`: the conversion takes the kind of the first
+/// one it meets on the chain of sources. The type stays an ordinary
+/// `std::error::Error`, so `anyhow`, `Box<dyn Error>` and `thiserror`'s
+/// `#[from]` take it too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -27,6 +34,35 @@ pub enum ErrorKind {
     #[default]
     Other,
 }
+
+impl ErrorKind {
+    /// This kind as a source of another error, which gives that error
+    /// this kind when it converts into an [`Error`]. Its own text is left
+    /// out of the message.
+    pub fn as_source(self) -> &'static (dyn std::error::Error + 'static) {
+        match self {
+            ErrorKind::NotFound => &ErrorKind::NotFound,
+            ErrorKind::Conflict => &ErrorKind::Conflict,
+            ErrorKind::NotReady => &ErrorKind::NotReady,
+            ErrorKind::Invalid => &ErrorKind::Invalid,
+            ErrorKind::Other => &ErrorKind::Other,
+        }
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ErrorKind::NotFound => "not found",
+            ErrorKind::Conflict => "conflict",
+            ErrorKind::NotReady => "not ready",
+            ErrorKind::Invalid => "invalid",
+            ErrorKind::Other => "other",
+        })
+    }
+}
+
+impl std::error::Error for ErrorKind {}
 
 /// An error with a kind, a message and a stack of context, outermost first.
 ///
@@ -119,19 +155,27 @@ impl fmt::Debug for Error {
     }
 }
 
+/// The message is the error's and its sources', and the kind is that of
+/// the first [`ErrorKind`] among its sources, else
+/// [`Other`](ErrorKind::Other).
 impl<E: std::error::Error> From<E> for Error {
     fn from(error: E) -> Self {
         let mut message = error.to_string();
+        let mut kind = None;
         let mut source = error.source();
         while let Some(cause) = source {
-            let cause_text = cause.to_string();
-            if !message.contains(&cause_text) {
-                message.push_str(": ");
-                message.push_str(&cause_text);
+            if let Some(found) = cause.downcast_ref::<ErrorKind>() {
+                kind.get_or_insert(*found);
+            } else {
+                let cause_text = cause.to_string();
+                if !message.contains(&cause_text) {
+                    message.push_str(": ");
+                    message.push_str(&cause_text);
+                }
             }
             source = cause.source();
         }
-        Error::msg(message)
+        Error::new(kind.unwrap_or_default(), message)
     }
 }
 
@@ -193,6 +237,35 @@ macro_rules! bail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error of a program's own that says its kind through its source.
+    #[derive(Debug)]
+    struct Missing(&'static str);
+
+    impl fmt::Display for Missing {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "no job {}", self.0)
+        }
+    }
+
+    impl std::error::Error for Missing {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(ErrorKind::NotFound.as_source())
+        }
+    }
+
+    #[test]
+    fn an_error_keeps_the_kind_its_sources_name_and_stays_a_std_error() {
+        let error = Error::from(Missing("7"));
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(error.to_string(), "no job 7");
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(Missing("8"));
+        assert_eq!(boxed.to_string(), "no job 8");
+        assert!(boxed.source().unwrap().downcast_ref::<ErrorKind>() == Some(&ErrorKind::NotFound));
+        // Any other error is Other, with its sources' text.
+        let io = std::io::Error::other("disk full");
+        assert_eq!(Error::from(io).kind(), ErrorKind::Other);
+    }
 
     #[test]
     fn context_reads_outermost_first_and_keeps_the_kind() {
