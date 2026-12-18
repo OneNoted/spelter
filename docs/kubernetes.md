@@ -399,10 +399,11 @@ which goes with that one, except a claim, which is always named since it
 holds the data. A saved plan applies only if its deletions take what the
 review showed, and a deploy asks again just before it deletes.
 
-Reading a namespace takes two discovery calls and one list per kind that
-can be in it, at once: 28 lists on a kind cluster of Kubernetes 1.36,
-about 200 ms. Spelter reads it only for a plan that deletes the namespace
-or changes its removal.
+Reading a namespace takes the namespace, its claims, two discovery calls
+and one list for each kind that can be in it, made at once, and one call
+for each bound claim's volume: 31 calls on a kind cluster of Kubernetes
+1.36, where it added 8 ms to a plan (the median of ten). Spelter reads it
+only for a plan that deletes the namespace or changes its removal.
 
 An ID names one object. Changing the name, namespace, kind or API group
 of an object that holds data under its ID is refused, a namespace

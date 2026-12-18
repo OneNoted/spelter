@@ -43,10 +43,11 @@ Retries can change policy, roll back, pick a third target or remove the row.
 The model refuses reuse of a released name. Rust lacks that history.
 The ignored regional retry regression shows where stack ownership falls short.
 
-Rust was tested equal to the model on 57,795 recorded triples and 13,254 enumerated ones.
-The latter cross 141 row shapes with 94 transitions, up to two retired instances.
+Rust was tested equal to the model on 66,118 recorded triples and 26,164 enumerated ones.
+The latter cross 211 row shapes with 124 transitions, up to two retired instances.
+Both cross the three removal choices: delete, retain, and destroy, which the model sees as not retaining.
 The native executable reads one JSON pair per line and returns a row, absence or error.
-The test also checks 75,968 per-resource traces against the event rules.
+The test also checks 81,476 per-resource traces against the event rules.
 This samples writes and provider effects, including interrupted deployments.
 It omits reads, empty traces, output writes and program callbacks.
 It uses the tag for cloud-assigned names and trusts the projection.
