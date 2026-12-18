@@ -591,9 +591,9 @@ overlap. Late arrivals outside the overlap can be missed.
 
 ## Stage keys in AWS KMS
 
-Use an existing symmetric encryption key in the client's region. Supply its
-stable key ARN to the deployer. The Lambda execution role needs no permission
-on this key.
+Use the full ARN of a symmetric encryption key in the client's Region. The
+deployer needs the permissions below. The Lambda execution role needs none
+of them. An alias can change targets, so the client rejects aliases.
 
 ```rust
 let aws = spelter_aws::Aws::from_env();
@@ -601,20 +601,48 @@ let stack = spelter::Stack::new("shop")
     .key_source(aws.kms("arn:aws:kms:us-east-1:123456789012:key/KEY-ID"));
 ```
 
-| Operation | Required KMS actions |
+| Operation | KMS permissions for the deployer |
 | --- | --- |
-| First plan or deploy of a stage without an envelope | [`kms:GenerateDataKey`](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) with `AES_256` |
-| Open an existing stage, including ordinary reads and writes, or apply a saved first plan | [`kms:Decrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html) |
-| `state rotate-key` | `kms:Decrypt` and `kms:GenerateDataKey` |
-| `state rewrap` | `kms:Decrypt` on an old KMS key. [`kms:Encrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html) and `kms:Decrypt` on a new KMS key to wrap and check the same data key |
+| First plan or deploy, `state protect`, or `state rotate-key` | [`kms:GenerateDataKey`](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) with `AES_256` and [`kms:Decrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html) to check the new envelope and open any previous one |
+| Open a protected stage or apply a saved first plan | `kms:Decrypt` |
+| `state rewrap` | `kms:Decrypt` on the old key and [`kms:Encrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html) and `kms:Decrypt` on the destination |
+| Diagnose an invalid key state | [`kms:DescribeKey`](https://docs.aws.amazon.com/kms/latest/APIReference/API_DescribeKey.html) on that key, in a separate statement without encryption context conditions |
 
-The [client](../crates/spelter-aws/src/kms.rs) pins the configured ARN on
-decrypt. It sends both public names as the [encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html)
-on all three calls. Keep secrets out of those names. This IAM statement
-covers deployment and data-key rotation for one stage, assuming the key
-policy allows IAM access. Use both conditions in a key policy too, with
-the deployer's role as principal and `"*"` as the resource of that key
-policy. Remove broader grants that would independently allow access.
+The [client](../crates/spelter-aws/src/kms.rs) pins the ARN on decrypt.
+All three cryptographic operations send the stack and stage as public
+[encryption context](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html).
+Keep secrets out of those names. Following the [AWS condition examples](https://docs.aws.amazon.com/kms/latest/developerguide/conditions-kms.html#conditions-kms-encryption-context-keys),
+`StringEquals` requires both values and `ForAllValues:StringEquals` restricts
+the set of keys to those two exact spellings. The set condition alone would
+allow an empty context. Remove other grants that independently allow these
+operations.
+
+For direct access, add this statement to the [key policy](https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-overview.html).
+Here `*` means the key to which the policy is attached. Keep its existing
+administrative statements.
+
+```json
+{
+  "Effect": "Allow",
+  "Principal": {"AWS": "arn:aws:iam::123456789012:role/Deployer"},
+  "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+  "Resource": "*",
+  "Condition": {
+    "StringEquals": {
+      "kms:EncryptionContext:stack": "shop",
+      "kms:EncryptionContext:stage": "prod"
+    },
+    "ForAllValues:StringEquals": {
+      "kms:EncryptionContextKeys": ["stack", "stage"]
+    }
+  }
+}
+```
+
+If the key policy enables IAM access, the equivalent statement in the
+deployer role's identity policy names the specific key ARN. Cross-account
+access requires permissions on both sides. Add `kms:Encrypt` under the same
+conditions on a rewrap destination.
 
 ```json
 {
@@ -625,14 +653,29 @@ policy. Remove broader grants that would independently allow access.
     "StringEquals": {
       "kms:EncryptionContext:stack": "shop",
       "kms:EncryptionContext:stage": "prod"
+    },
+    "ForAllValues:StringEquals": {
+      "kms:EncryptionContextKeys": ["stack", "stage"]
     }
   }
 }
 ```
 
+Related [multi-Region keys](https://docs.aws.amazon.com/kms/latest/developerguide/multi-region-keys-overview.html)
+can decrypt one another's ciphertext. Spelter records the regional ARN
+in the source ID. Rewrap to the replica before switching Regions while
+both endpoints are available. An outage of the original Region can block
+that rewrap.
+
+The client uses [SDK standard retries](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/retries.html).
+Persistent throttling and server failures are temporary errors. Diagnostics
+retain the service code and omit the response body. Several [key states](https://docs.aws.amazon.com/kms/latest/developerguide/key-state.html)
+can cause `KMSInvalidStateException`. If the diagnostic `DescribeKey` call
+fails, check the key state separately before retrying.
+
 `scripts/check aws` runs [the KMS tests](../crates/spelter-aws/tests/kms.rs)
-against AWS Emulator on loopback. The fixture creates a disposable KMS key.
-Spelter itself never calls `CreateKey` or `DescribeKey`.
+against AWS Emulator and a loopback error server. Only the fixture creates
+keys. These tests do not establish live policy enforcement.
 
 ## Not yet verified on AWS
 
@@ -640,8 +683,8 @@ The emulator and the tests here do not show these. Each needs a check
 against a live account.
 
 - **KMS policy enforcement.** In a disposable account, grant a role only
-  the two context conditions above. Create a stage, reopen and rotate it.
-  Confirm the same calls are denied when either context value changes.
+  the scoped cryptographic permissions above. Create a stage, reopen and rotate it.
+  Check that changing or omitting either pair or adding another pair is denied.
   Grant `Encrypt` and `Decrypt` on a second key, rewrap to it, then confirm
   that reopening succeeds with access to that key alone.
 - **In-flight invocations finish on the old version after the alias

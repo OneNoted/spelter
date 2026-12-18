@@ -2,7 +2,13 @@
 use crate::Aws;
 #[cfg(not(spelter_function))]
 use {
-    aws_sdk_kms::{Client, primitives::Blob, types::DataKeySpec},
+    aws_sdk_kms::{
+        Client,
+        config::retry::RetryConfig,
+        error::{ProvideErrorMetadata, SdkError},
+        primitives::Blob,
+        types::{DataKeySpec, KeyState},
+    },
     base64::{Engine as _, engine::general_purpose::STANDARD},
     serde_json::Value,
     spelter::{BoxFuture, DataKey, Error, KeySource, Result},
@@ -51,10 +57,108 @@ fn context(stack: &str, stage: &str) -> HashMap<String, String> {
 
 #[cfg(not(spelter_function))]
 fn failed() -> Error {
-    // Never propagate SDK diagnostics or a service response containing key bytes.
-    Error::invalid(
-        "KMS stage key operation failed. Check the key ARN, region, permissions and encryption context",
-    )
+    Error::invalid("invalid KMS envelope or response. Check the key record and service endpoint")
+}
+
+#[cfg(not(spelter_function))]
+impl Kms {
+    async fn client(&self) -> Result<Client> {
+        let config = self.aws.config().await;
+        // A source ID must pin a particular regional key, not a mutable alias.
+        // https://docs.aws.amazon.com/kms/latest/developerguide/concepts.html#key-id-key-ARN
+        let parts: Vec<_> = self.key.split(':').collect();
+        let ["arn", _, "kms", region, _, resource] = parts.as_slice() else {
+            return Err(Error::invalid("KMS requires a regional key ARN"));
+        };
+        if !resource.starts_with("key/") || resource.len() == 4 {
+            return Err(Error::invalid(
+                "KMS requires a key ARN. Aliases can change targets",
+            ));
+        }
+        if config.region().map(|r| r.as_ref()) != Some(*region) {
+            return Err(Error::invalid(format!(
+                "wrong KMS region. Configure the client for {region}"
+            )));
+        }
+        // SDK standard exponential backoff and jitter, including throttling.
+        // https://docs.aws.amazon.com/sdk-for-rust/latest/dg/retries.html
+        Ok(Client::from_conf(
+            aws_sdk_kms::config::Builder::from(config)
+                .retry_config(RetryConfig::standard())
+                .build(),
+        ))
+    }
+
+    async fn response<T, E: ProvideErrorMetadata>(
+        &self,
+        client: &Client,
+        response: std::result::Result<T, SdkError<E>>,
+    ) -> Result<T> {
+        let error = match response {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        // Whitelist the shape of the service code. Never render the error,
+        // service message, request, response body or transport diagnostics.
+        // https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html#API_Decrypt_Errors
+        let code = error
+            .as_service_error()
+            .and_then(|e| e.code())
+            .filter(|s| {
+                !s.is_empty() && s.len() <= 80 && s.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
+            .unwrap_or("Unknown");
+        let status = error.raw_response().map(|r| r.status().as_u16());
+        if matches!(status, Some(429 | 500..=599))
+            || matches!(
+                error,
+                SdkError::TimeoutError(_) | SdkError::DispatchFailure(_)
+            )
+            || matches!(
+                code,
+                "ThrottlingException"
+                    | "Throttling"
+                    | "TooManyRequestsException"
+                    | "DependencyTimeoutException"
+                    | "RequestTimeoutException"
+                    | "KeyUnavailableException"
+                    | "KMSInternalException"
+            )
+        {
+            return Err(Error::not_ready(format!(
+                "KMS {code} is temporary. Retry the operation"
+            )));
+        }
+        let reason = match code {
+            "DisabledException" => "key disabled",
+            "IncorrectKeyException" => "wrong key. Use the original key ARN",
+            "InvalidCiphertextException" => {
+                "wrong key, damaged ciphertext or mismatched stack or stage"
+            }
+            "NotFoundException" => "key not found. Check the key ARN and region",
+            "AccessDenied" | "AccessDeniedException" => {
+                "access denied. Check IAM, key policy and encryption context"
+            }
+            "KMSInvalidStateException" => {
+                // InvalidState covers several conditions. Only DescribeKey's
+                // structured KeyState identifies a scheduled deletion reliably.
+                // https://docs.aws.amazon.com/kms/latest/developerguide/key-state.html
+                let description = client.describe_key().key_id(&self.key).send().await.ok();
+                match description
+                    .as_ref()
+                    .and_then(|d| d.key_metadata()?.key_state())
+                {
+                    Some(KeyState::PendingDeletion | KeyState::PendingReplicaDeletion) => {
+                        "key pending deletion"
+                    }
+                    Some(KeyState::Disabled) => "key disabled",
+                    _ => "invalid key state. Check for pending deletion with kms:DescribeKey",
+                }
+            }
+            _ => "stage key operation failed. Check the key ARN and service configuration",
+        };
+        Err(Error::invalid(format!("KMS {code}: {reason}")))
+    }
 }
 
 #[cfg(not(spelter_function))]
@@ -79,6 +183,11 @@ impl KeySource for Kms {
         &self.id
     }
 
+    fn public_error(&self, error: Error) -> Error {
+        // All three operations construct only sanitized public errors.
+        error
+    }
+
     fn generate<'a>(
         &'a self,
         stack: &'a str,
@@ -87,14 +196,15 @@ impl KeySource for Kms {
         Box::pin(async move {
             // KMS generates the random AES_256 key and returns both copies.
             // https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html
-            let response = Client::new(self.aws.config().await)
+            let client = self.client().await?;
+            let response = client
                 .generate_data_key()
                 .key_id(&self.key)
                 .key_spec(DataKeySpec::Aes256)
                 .set_encryption_context(Some(context(stack, stage)))
                 .send()
-                .await
-                .map_err(|_| failed())?;
+                .await;
+            let response = self.response(&client, response).await?;
             Ok((
                 plaintext(response.plaintext())?,
                 ciphertext(response.ciphertext_blob())?,
@@ -111,14 +221,15 @@ impl KeySource for Kms {
         Box::pin(async move {
             // Only rewrap sends an existing data key, never a user's secret.
             // https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html
-            let response = Client::new(self.aws.config().await)
+            let client = self.client().await?;
+            let response = client
                 .encrypt()
                 .key_id(&self.key)
                 .plaintext(Blob::new(key.expose().to_vec()))
                 .set_encryption_context(Some(context(stack, stage)))
                 .send()
-                .await
-                .map_err(|_| failed())?;
+                .await;
+            let response = self.response(&client, response).await?;
             ciphertext(response.ciphertext_blob())
         })
     }
@@ -135,14 +246,15 @@ impl KeySource for Kms {
             let bytes = STANDARD
                 .decode(payload.as_str().ok_or_else(failed)?)
                 .map_err(|_| failed())?;
-            let response = Client::new(self.aws.config().await)
+            let client = self.client().await?;
+            let response = client
                 .decrypt()
                 .key_id(&self.key)
                 .ciphertext_blob(Blob::new(bytes))
                 .set_encryption_context(Some(context(stack, stage)))
                 .send()
-                .await
-                .map_err(|_| failed())?;
+                .await;
+            let response = self.response(&client, response).await?;
             plaintext(response.plaintext())
         })
     }
