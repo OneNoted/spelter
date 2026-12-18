@@ -1429,10 +1429,145 @@ mod secrets {
         else {
             panic!("saved a plan whose permission holds a secret nothing reads again")
         };
-        // The program refuses it before the approval's own check, which
-        // the engine's `only_a_named_secret_is_approved_in_a_permission`
-        // covers.
-        assert!(error.to_string().contains("Api"), "{error}");
+        // Closing the plan refuses it, before the approval's own check,
+        // which `a_private_attribute_in_a_binding_cannot_be_saved_as_a_plan`
+        // reaches.
+        assert!(
+            error.to_string().contains("a held secret is not portable"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("canary"));
+    }
+
+    /// Makes a password and keeps it as a private attribute, as a
+    /// generated credential is kept.
+    #[derive(Default, Clone)]
+    pub struct Generator;
+
+    #[spelter::attrs]
+    pub struct Generated {
+        password: spelter::Secret,
+    }
+
+    #[spelter::resource("Test.Password", attrs=Generated, provider=Generator)]
+    pub struct Password {
+        label: String,
+    }
+
+    spelter::manages!(Generator: Password);
+
+    impl spelter::Provider<Password> for Generator {
+        fn observation(&self) -> spelter::Observation {
+            spelter::Observation::StateOnly
+        }
+
+        fn physical_key(
+            &self,
+            identity: spelter::Identity<'_>,
+            _: &PasswordProps,
+        ) -> spelter::Result<String> {
+            Ok(identity.id.to_owned())
+        }
+
+        async fn observe(
+            &self,
+            _: spelter::Observe<'_, Password>,
+        ) -> spelter::Result<Option<spelter::Found<PublicGenerated>>> {
+            Ok(None)
+        }
+
+        async fn apply(&self, request: spelter::Apply<'_, Password>) -> spelter::Result<Generated> {
+            Ok(Generated {
+                password: spelter::Secret::new(format!("{}-canary-5e1d", request.props.label)),
+            })
+        }
+
+        async fn delete(&self, _: spelter::Delete<'_, Password>) -> spelter::Result<()> {
+            Ok(())
+        }
+    }
+
+    spelter::declare! {
+        pub Vault: Password = Password::new("Vault").label("vault");
+    }
+
+    /// A binding whose text is another resource's private attribute: it
+    /// can be closed into a plan, as a reference, but whoever approves
+    /// could not see what it is.
+    struct FromVault;
+
+    impl spelter::Bindings<Worker> for FromVault {
+        const CONTRACT: spelter::BindingContract = spelter::BindingContract::Label("secret");
+        type Wiring = String;
+
+        fn grant(cx: &spelter::Scope) -> spelter::Result<spelter::Grant<Worker, String>> {
+            let vault = cx.resolve::<Vault>();
+            Ok(
+                spelter::Grant::new("Test.FromVault", "VAULT".to_owned()).allow(
+                    crate::binding::Allow::binding(
+                        "VAULT",
+                        crate::values::SECRET_TEXT,
+                        [("text", spelter::Input::from(&vault.password).erase())],
+                    ),
+                ),
+            )
+        }
+
+        async fn connect(_: String, _: &crate::worker::Env) -> spelter::Result<Self> {
+            Ok(FromVault)
+        }
+    }
+
+    #[derive(spelter::Bindings)]
+    #[allow(dead_code)]
+    struct WithVault {
+        vault: FromVault,
+    }
+
+    async fn vaulted(_: &WithVault, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    /// The approval's own check decides it, through the Worker provider:
+    /// the field passes everything before the approval, and the approval
+    /// refuses a permission that holds a value no reviewer can see.
+    #[tokio::test]
+    async fn a_private_attribute_in_a_binding_cannot_be_saved_as_a_plan() {
+        let (server, _account) = simulator::account().await;
+        let (_with, with) = module_for(&<WithVault as spelter::Bindings<Worker>>::CONTRACT);
+        let state = MemoryState::new();
+        let stack = || {
+            Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .state_key(spelter::Secret::new([7; 32]))
+        };
+        let options = Options::stage("prod");
+        stack()
+            .program(|cx| async move {
+                cx.add(Vault);
+                Ok(())
+            })
+            .deploy(&options)
+            .await
+            .unwrap();
+        let app = stack().program(|cx| async move {
+            cx.add(Vault);
+            cx.add(Worker::new("Api").handler(vaulted));
+            Ok(())
+        });
+        let Err(error) = crate::build::PREBUILT
+            .scope(with, app.save_plan(&options))
+            .await
+        else {
+            panic!("saved a plan whose permission holds a private attribute")
+        };
+        assert!(
+            error.to_string().contains(
+                "Api has private permission statements in vault. Only public permissions and named secrets can be approved"
+            ),
+            "{error}"
+        );
         assert!(!error.to_string().contains("canary"));
     }
 

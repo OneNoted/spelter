@@ -372,6 +372,19 @@ impl Given {
             .collect()
     }
 
+    /// The fields whose grant or wiring holds a secret, or anything made
+    /// from one, in order.
+    pub fn secret_fields(&self) -> Vec<&str> {
+        self.by_field
+            .iter()
+            .filter(|(_, grant)| {
+                crate::value::holds_secret(&grant.wiring)
+                    || grant.allow.iter().any(crate::value::holds_secret)
+            })
+            .map(|(field, _)| field.as_str())
+            .collect()
+    }
+
     /// Lower bindings into a declarative API such as a Kubernetes pod spec.
     /// No callbacks run. References, named secrets and held values fail closed.
     pub fn static_grants<H: Host>(&self) -> Result<BTreeMap<String, StaticGrant<H::Allow>>> {

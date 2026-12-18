@@ -208,7 +208,15 @@ fn describe<B: Bindings<Worker>>(
         ));
     };
     let scope = Scope::detached(stack, "prod");
-    let grants = Given::of::<Worker, B>(&scope)?
+    let given = Given::of::<Worker, B>(&scope)?;
+    // The compiler refuses a secret through `CarriedByARelease`; a
+    // hand-written `Keeps` reaches this.
+    if let Some(field) = given.secret_fields().first() {
+        return Err(Error::invalid(format!(
+            "a Website's Worker cannot be given a secret, and its field {field} holds one: a release carries plain variables and Workers AI only, and a secret must never be written into one. Declare a Worker in a stack to give it a secret"
+        )));
+    }
+    let grants = given
         .static_grants::<Worker>()
         .map_err(|_| {
             Error::invalid(
@@ -617,6 +625,42 @@ mod tests {
         assert!(demo().invalid.is_none());
         let renamed = Website::private("demo", Worker::new("Other").handler(serve));
         assert!(renamed.invalid.unwrap().contains("ID Site"));
+    }
+
+    spelter::secret! {
+        pub Token = "SPELTER_WEBSITE_TOKEN";
+    }
+
+    /// A struct of bindings that claims, by hand, to keep the rule a
+    /// release keeps, although it holds a secret.
+    #[derive(spelter::Bindings)]
+    struct WithSecret {
+        #[allow(dead_code)]
+        token: spelter::SecretValue<Token>,
+    }
+
+    impl spelter::Keeps<crate::CarriedByARelease> for WithSecret {}
+
+    /// The compiler refuses a site given a secret (`website_given_a_secret`
+    /// in the compile-fail tests). A hand-written `Keeps` gets past it, and
+    /// the site is then refused before anything is read or built, saying
+    /// why.
+    #[test]
+    fn a_site_given_a_secret_past_the_compiler_is_refused_and_told_why() {
+        async fn serve(
+            _deps: &WithSecret,
+            _: crate::worker::Request,
+        ) -> spelter::Result<crate::worker::Response> {
+            Ok(crate::worker::Response::ok(""))
+        }
+        let site = Website::private("demo", Worker::new("Site").handler(serve));
+        let refusal = site.invalid.unwrap();
+        assert!(
+            refusal.contains(
+                "a Website's Worker cannot be given a secret, and its field token holds one"
+            ),
+            "{refusal}"
+        );
     }
 
     /// A site deployed before Workers were declared in a stack keeps its
