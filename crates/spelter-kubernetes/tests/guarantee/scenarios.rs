@@ -1118,7 +1118,7 @@ pub fn all() -> Vec<Scenario> {
         let t = book.tag();
         let a = format!("{t}-a");
         book.add(
-            "remove bundle: ConfigMap and Deployment",
+            "remove bundle: ConfigMap and Deployment with an ephemeral volume, no word",
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![Decl::Bundle {
@@ -1132,7 +1132,7 @@ pub fn all() -> Vec<Scenario> {
                 }]),
             ],
             Op::Deploy(vec![]),
-            "go",
+            "(the data in it)",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -1254,7 +1254,7 @@ pub fn all() -> Vec<Scenario> {
             let a = format!("{t}-a");
             book.add(
                 format!(
-                    "replace Deployment (selector change, same name) {}: Secret owned by it",
+                    "replace Deployment (selector change, same name) {}: owned Secret and an ephemeral volume",
                     word(pol)
                 ),
                 vec![
@@ -1285,7 +1285,7 @@ pub fn all() -> Vec<Scenario> {
                     deployment(&t, "web", true, "green"),
                     pol,
                 )]),
-                "go",
+                if pol.is_some() { "go" } else { "(the data in it)" },
             );
         }
         let t = book.tag();
@@ -1325,7 +1325,7 @@ pub fn all() -> Vec<Scenario> {
         let t = book.tag();
         let a = format!("{t}-a");
         book.add(
-            "change kind under one ID: Deployment becomes a Job",
+            "change kind under one ID: Deployment with an ephemeral volume becomes a Job, no word",
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj(
@@ -1349,7 +1349,7 @@ pub fn all() -> Vec<Scenario> {
                 )),
             ],
             Op::Deploy(vec![obj("work", Some(&a), job(&t, "work", "x"), None)]),
-            "go",
+            "(the data in it)",
         );
     }
 
@@ -1523,7 +1523,7 @@ pub fn all() -> Vec<Scenario> {
                     "metadata": meta(&t, &format!("{t}-sidecar"), None, Value::Null),
                     "spec":{"policyName":format!("{t}-sidecar"),"matchResources":{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":a}}}}})),
                 Step::Sleep(2),
-                Step::Deploy(vec![obj("web", Some(&a), deployment(&t, "web", true, "x"), None), obj("runner", Some(&a), pod(&t, "runner", false), None)]),
+                Step::Deploy(vec![obj("web", Some(&a), deployment(&t, "web", true, "x"), Some(Pol::Destroy)), obj("runner", Some(&a), pod(&t, "runner", false), None)]),
             ],
             Op::Deploy(vec![]),
             "go",
