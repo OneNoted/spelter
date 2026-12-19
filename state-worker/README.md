@@ -1,10 +1,8 @@
 # Shared state for one GitHub deployment
 
-A D1 database holds Spelter state. The public application has no binding to
-it. A separate Worker accepts reads, lock claims, conditional writes and
-releases for one stack and stage. It never accepts SQL from the caller.
-The [SQL](../crates/spelter-cloudflare/src/remote/d1/queries.json) is also
-used directly by the Rust client when a maintainer signs in to Cloudflare.
+Keep state in a separate D1 database with no binding from the public app.
+The state Worker accepts only [fixed operations](../crates/spelter-cloudflare/src/remote/d1/queries.json)
+for one stack and stage.
 
 ## Bootstrap
 
@@ -13,10 +11,8 @@ used directly by the Rust client when a maintainer signs in to Cloudflare.
 2. Pause deployments. For an existing local stage, run
    `cargo spelter state export --stage prod --backend local` into a private
    backup. Run `cargo spelter state migrate --from local --stage prod`.
-   Compare the next `cargo spelter state export --stage prod` with that
-   backup. The transfer verifies the destination before clearing the source.
-   If interrupted after the copy, repeat the same migration. Different
-   destination contents block a transfer.
+   Compare the destination export with the backup. After interruption,
+   [repeat the migration](../docs/stacks.md#moving-state) before deploying.
 3. For a new stage, run `cargo spelter deploy --stage prod` interactively.
    The first deployment needs the rights to create the Worker and attach
    the domain. Check `cargo spelter drift --stage prod`.
@@ -85,11 +81,3 @@ cargo spelter plan --stage prod
 Only a local Cloudflare administrator can recover a lock. A blocked local
 deployment reports the required ID. A lock fences state writes. It cannot
 cancel a provider request already in flight. Inspect drift before retrying.
-
-To test two independent clients against a disposable stage in your own D1
-database, run the following command from the Spelter checkout.
-
-```sh
-SPELTER_TEST_ZONE=example.org SPELTER_TEST_D1=website-state \
-  cargo test --locked -p spelter-cloudflare concurrent_deployers -- --ignored
-```

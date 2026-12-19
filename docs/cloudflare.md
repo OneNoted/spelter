@@ -1,107 +1,13 @@
 # Rust Workers on Cloudflare
 
-A Worker is declared in the stack like a Lambda function: a resource built
-from plain `async fn` handlers. What a handler is given is a struct of
-capabilities, and each field is both the binding Cloudflare gives the
-script and the client the code uses. The provider creates what those
-fields name. The same `main` is the deployer and, built to WebAssembly,
-every Worker of the stack.
-
-```rust
-// src/lib.rs
-use spelter::prelude::*;
-use spelter_cloudflare::{kv, queues, worker::{Request, Response, Service, Worker}};
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct Change { key: String }
-
-spelter::secret! {
-    /// Whoever sends this token may write notes.
-    pub WriteToken = "EDGE_WRITE_TOKEN";
-}
-
-vars! {
-    /// The longest note the API keeps, in bytes.
-    pub MaxNoteBytes: usize = 4096;
-}
-
-spelter::declare! {
-    pub Notes: kv::Namespace = kv::Namespace::new("Notes");
-    pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
-    pub Api: Worker<ApiDeps> = Worker::new("Api").handler(fetch).handler(consume);
-    pub Gateway: Worker<GatewayDeps> = Worker::new("Gateway").handler(gateway).public();
-}
-
-#[derive(Bindings)]
-pub struct ApiDeps {
-    notes: kv::Store<Notes>,
-    changes: queues::Send<Changes>,
-    max_note_bytes: Var<MaxNoteBytes>,
-    token: SecretValue<WriteToken>,
-}
-
-#[derive(Bindings)]
-pub struct GatewayDeps {
-    api: Service<Api>,
-}
-
-async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> { /* ... */ }
-async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> { /* ... */ }
-async fn gateway(deps: &GatewayDeps, request: Request) -> Result<Response> {
-    deps.api.fetch(request).await
-}
-
-pub async fn stack(cx: Scope) -> Result<Outputs> {
-    // The API comes with the gateway, which names it.
-    let gateway = cx.add(Gateway);
-    Ok(outputs! { url: gateway.url })
-}
-
-// src/main.rs
-fn main() -> App {
-    Stack::new("edge-notes")
-        .state_passphrase_env("STATE_PASSPHRASE")
-        .program(edge_notes::stack)
-}
-```
-
-The crate's `Cargo.toml` lists `spelter`, `spelter-cloudflare` and what its
-own code uses. It has no `cfg`, no second `main`, no target tables, no
-`crate-type` and no metadata table. [Edge Notes](../examples/edge) is this
-program, with an R2 archive, a D1 history and a nightly schedule added;
-[Triage](../examples/triage) is a Worker given Workers AI. Edge Notes reads
-as [Notes on Lambda](aws.md#notes) does: the same token, the same variable,
-the same handler signature.
-
-A declared Worker takes the bare name, `Api`; the struct of what its
-handlers are given is `ApiDeps`; a handler's first parameter is `deps`.
-
-A type a capability names is declared where it is added, or at the root of
-the stack when nothing adds it, by the same rule in the deployer and in the
-running module (`Scope::settle`). So a Worker the program only names, as
-`Api` above through `Service<Api>`, is deployed and finds its handlers.
+[Edge Notes](../examples/edge/src/lib.rs) uses Worker HTTP types and
+`EDGE_WRITE_TOKEN`. [Lambda Notes](aws.md#notes) uses Lambda HTTP types
+and `NOTES_WRITE_TOKEN`. Both bind storage, a size limit and a secret.
 
 ## Handlers and triggers
 
-The second argument of a handler chooses what starts the Worker:
-
-| Event | Trigger | Returns |
-| --- | --- | --- |
-| `worker::Request` | HTTP: a service binding, a domain, or `workers.dev` | `Result<Response>` |
-| `queues::Batch<Q>` | Messages from the queue `Q`. The Worker becomes its consumer | `Result<()>` |
-| `cron::Tick` | The schedules given with `.cron("0 * * * *")` | `Result<()>` |
-
-`Result` is `spelter::Result`, as on every host: `?` works on the SDK's
-errors and on any `std::error::Error`, and `bail!` returns one with a
-message.
-
-A Worker has one handler per type of event and at least one; it can consume
-several queues, one handler each. A second HTTP handler, a second handler
-for one queue, a Worker with no handler, `.public()` without an HTTP
-handler, `.cron()` without a scheduled handler, and consumer settings
-without a queue handler do not compile. The
-[compile-fail tests](../crates/spelter-cloudflare/tests/ui) hold the
-messages.
+Use one handler per event, including one per consumed queue.
+See [rejected combinations](../crates/spelter-cloudflare/tests/ui).
 
 A failed scheduled handler fails its run: the error rejects the promise
 handed to `waitUntil`, which Cloudflare records as the run's status. A
@@ -113,13 +19,9 @@ log on Cloudflare and in Wrangler, and to standard error in a native test.
 
 ### Queue consumers
 
-A Worker whose handler takes `queues::Batch<Q>` declares the consumer of
-`Q` beside itself, as `ApiChangesConsumer`: a resource that follows the
-Worker's removal policy, adoption, local mode and renames. Right after the
-queue's handler, `.batch_size(n)` (1 to 100), `.batch_window(seconds)` (0
-to 60), `.max_retries(n)` (0 to 100), `.retry_delay(seconds)`,
-`.max_concurrency(n)` (1 to 250) and `.dead_letter_queue::<D>()` set how
-that queue is delivered, with the ranges Cloudflare's API takes.
+A batch handler adds a consumer with the Worker's removal, adoption,
+local and rename settings. Configure batch size, window, concurrency,
+retries, delay and dead-letter queue on that handler. Delivery can repeat.
 
 A batch reads as it does on Lambda. `batch.process(|message| async move {
 ... Ok(()) })` hands each message to the closure, acknowledges it when the
@@ -141,30 +43,11 @@ of the two to write.
 
 ## Testing handlers
 
-`Request` and `Response` are the `http` crate's types with a body a test
-can build from bytes, and every capability has a form in memory with the
-`testing` feature: `kv::Store::memory()`, `queues::Send::memory()` (read
-back with `sent()`), `r2::Objects::memory()`, `d1::Sql::memory()` (SQLite,
-the engine D1 runs), `vectorize::Vectors::memory(metric)` and
-`Service::answering(|request| ...)`. A variable and a secret are built from
-their value, `Var::new(4096)` and `SecretValue::new("token")`, with no
-feature. A test builds a batch with `queues::Batch::new(messages)` and
-reads back what the handler retried with `retried()` on a clone. A handler
-then runs in an ordinary native test; see the tests in
-[Edge Notes](../examples/edge/src/lib.rs) and
-[Triage's test](../examples/triage/tests/route.rs). Lambda has the same
-forms under the same names; see [Testing handlers](aws.md#testing-handlers).
-
-The reference for these tests is local Wrangler, with the documented exceptions below.
-The [parity Worker](../crates/spelter-cloudflare/parity/src/lib.rs) makes
-one fixed list of calls through KV, R2, a queue, D1 and a service binding,
-and its [differential test](../crates/spelter-cloudflare/parity/tests/differential.rs)
-makes the same calls through the forms in memory. `scripts/check edge`
-runs the list in local Wrangler, split across requests so both stores
-can list more than one page. The test compares each value or the error's
-kind and full message. For queue size refusals it checks both messages
-separately. Local Wrangler gives a generic error, and memory explains
-which limit was exceeded.
+Use the `testing` feature from the same SDK source as the application.
+[Edge Notes](../examples/edge/src/lib.rs) shows native tests. The
+[differential suite](../crates/spelter-cloudflare/parity/tests/differential.rs)
+compares memory clients with local Wrangler. Check [known differences](#not-yet-verified-on-cloudflare)
+before relying on boundary behavior.
 
 - [KV](https://developers.cloudflare.com/kv/api/write-key-value-pairs/)
   rejects empty keys, `.`, `..`, keys over 512 bytes and values over 25 MiB.
@@ -203,35 +86,12 @@ Where Cloudflare's documentation and local Wrangler differ, the form in
 memory follows the documentation, and the case is listed under
 [Not yet verified on Cloudflare](#not-yet-verified-on-cloudflare).
 
-Keep the path the starter wrote. With `--sdk bundled` it looks like this.
-
-```toml
-[dev-dependencies]
-spelter-cloudflare = { path = "vendor/crates/spelter-cloudflare", features = ["testing"] }
-tokio = { version = "1", features = ["macros", "rt"] }
-```
-
 ## Capabilities
 
-Each capability is one `impl Bindings<Worker>`: the binding the script gets,
-shown in the plan, and the client. A binding is named after the declaration
-it reaches, so `kv::Store<Notes>` is `NOTES`. A Cloudflare binding gives the
-Worker the whole resource; the capability says so, and none pretends to be
-narrower than the platform enforces.
-
-| Field | Reaches | The Worker may | Client | In memory for tests |
-| --- | --- | --- | --- | --- |
-| `kv::Store<N>` | `kv::Namespace`, created | read and write every key | `get`, `put`, `delete`, `list` | `memory()` |
-| `queues::Send<Q>` | `queues::Queue<T>`, created | send `T` | `send`, `send_batch` | `memory()`, `sent()` |
-| `r2::Objects<B>` | `r2::Bucket`, created | read and write every object | `get`, `put`, `delete`, `list` | `memory()` |
-| `d1::Sql<D>` | `d1::Database`, created | run any SQL | `execute`, `query`, `first` | `memory()`: SQLite |
-| `vectorize::Vectors<I>` | `vectorize::Index`, created | query, insert, upsert and delete | typed client | `memory(metric)` |
-| `worker::Service<W>` | another declared Worker with an HTTP handler | call it | `fetch` | `answering(f)` |
-| `spelter::Var<V>` | a variable declared with `vars!` | read it; it is public | the value | `Var::new(value)` |
-| `spelter::SecretValue<S>` | a secret declared with `secret!`, uploaded with the Worker | read its value | the value, as a `Secret` | `SecretValue::new(value)` |
-| `secrets_store::Read<S>` | a Secrets Store secret someone else keeps, looked up | read its value at run time | `get` | none |
-| `ai::Run` | Workers AI on the account | run any model, billed to the account | typed client | recorded calls |
-| `ai::Search<S>` | an AI Search instance, looked up | search, chat and manage it | typed client | recorded calls |
+Bindings give the Worker access to the whole named KV namespace, queue
+sender, R2 bucket, D1 database, service or Vectorize index. A client method
+list is no restriction on the underlying binding. Review indirect access
+through services. See [AI scope and cost](workers-ai.md).
 
 `binding()` on KV, R2 and D1 gives workers-rs's own binding for what these
 methods leave out, such as expiry or ranges; it is `None` in memory. A
@@ -242,32 +102,12 @@ run, before anything is planned, also when a scope binds another Worker.
 
 ## Variables and secrets
 
-A program declares a variable once with `vars!` and a secret once with
-`spelter::secret!`, and code reads them through `Var<V>` and
-`SecretValue<S>` fields, as on Lambda. A Worker gets each as a binding
-named after its declaration: `MaxNoteBytes` is `MAX_NOTE_BYTES` and
-`WriteToken` is `WRITE_TOKEN`.
+Variables are public `plain_text`. Anyone with settings access can read
+them. Secrets travel as `secret_text` in the upload. The plan, permissions,
+state and upload annotation identify the binding without the value.
+Rotation triggers an upload. Spelter omits Wrangler's `keep_bindings`.
+Removal of undeclared secrets still needs live verification.
 
-- A variable is a `plain_text` binding. The plan shows its value, and a
-  new value is an update of the Worker. Anyone who can read the Worker's
-  settings can read it.
-- A secret's value is read from the deployer's environment or `.env` when
-  the stack is deployed, under the name `secret!` gives it. It travels only
-  in the upload, as a `secret_text` binding, the way
-  `wrangler deploy --secrets-file` sends one (checked against Wrangler
-  4.156's source) and as the
-  [Worker upload reference](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/)
-  lists it. Cloudflare
-  [hides its value](https://developers.cloudflare.com/workers/configuration/secrets/)
-  in Wrangler and the dashboard. The plan, the permission report and state
-  name the secret and never hold its value; the digest of the upload, which
-  state and the script's annotation keep, names the secret's binding and
-  not its value. A new value is an update that the plan shows as "is given
-  a different token", and the deploy uploads it although nothing else
-  changed. Wrangler sends `keep_bindings` for secrets so that a deploy never
-  removes one; Spelter sends none, so by the reference a secret the program
-  stops declaring is gone from the Worker. That last part is not yet
-  verified on a live account.
 - In local development the secret is in a `.dev.vars` file beside the
   Worker's generated configuration, where
   [local Wrangler reads secrets](https://developers.cloudflare.com/workers/configuration/secrets/#local-development-with-secrets),
@@ -278,35 +118,17 @@ named after its declaration: `MaxNoteBytes` is `MAX_NOTE_BYTES` and
   write left. A secret that holds a carriage return is refused for local
   development: Wrangler's `.dev.vars` parser turns `\r` and `\r\n` into
   `\n` wherever they are, so the Worker could not get the value as it is.
-- Every name a Worker is given is checked in one place, with Spelter's
-  own: a secret, a variable and a binding may not share a name, and none
-  may start with `SPELTER_`. Two bindings under one name are compared by
-  what each is declared from, not by a value a deploy supplies, so two KV
-  namespaces, or two secrets from different sources, under one name are
-  refused too. Held secrets with equal values share a binding. The
-  declaration compares them in memory and assigns each distinct value a
-  number for that check. Only the number appears in the comparison.
-  [Binding names](https://developers.cloudflare.com/kv/concepts/kv-bindings/)
-  follow JavaScript identifier syntax, including `$`, `_` and Unicode
-  letters. A digit may follow the first character. For a `secret_text`
-  binding use ASCII letters, digits and underscores only. Wrangler skips
-  names containing `$` or Unicode letters when reading `.dev.vars`.
-  Plain variables and other bindings keep the wider rule. The deployer checks
-  names before writing anything.
-- A `Website` given a secret does not compile: its releases carry plain
-  variables and Workers AI only, which `spelter_cloudflare::CarriedByARelease`
-  names, and the compiler names the field that breaks it.
 
-A Secrets Store secret is something else: one someone else keeps in the
-account's store, which Spelter only looks up. Declare it as a
+Binding, variable and secret names cannot collide or start with `SPELTER_`.
+Different sources conflict even for equal deployed values. Equal held
+secrets share a binding. Use JavaScript identifiers, restricting secret
+names to ASCII letters, digits and underscores for Wrangler. Website
+releases cannot carry secrets.
+
+Spelter can only look up Secrets Store secrets. There is no memory client. Declare it as a
 `secrets_store::Secret` with `cx.lookup` and read it through
 `secrets_store::Read<S>`, whose `get()` asks Cloudflare for the value at
 run time. Local development cannot read it.
-
-Something that exists and that Spelter must not manage is looked up, not
-named by a string: `cx.lookup(Help)` with
-`pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center")`.
-The plan reads it; deploys never change or delete it.
 
 ## Local development
 
@@ -326,12 +148,7 @@ reuse the last successful builds when available.
 Schedules do not run by themselves in local Wrangler, and Wrangler's own
 advice reaches only the first Worker of a session. When it is ready, `dev`
 prints one command per schedule that runs it in the right Worker, through
-Wrangler's local explorer:
-
-```sh
-curl -X POST 'http://127.0.0.1:8788/cdn-cgi/local/explorer/api/local/scheduled?worker=edge-notes-api-dev-…' \
-  -H 'content-type: application/json' -d '{"cron":"0 3 * * *"}'
-```
+Wrangler's local explorer. Copy the printed command for your Worker and port.
 
 `cargo spelter dev --prepare` writes the configurations and prints them.
 `cargo spelter check` type-checks the stack and its WebAssembly build.
@@ -341,19 +158,6 @@ against every Worker's bindings, with local stand-ins and no credentials.
 and Wrangler.
 
 ## How the module is built
-
-The module is the program's own binary, compiled for `wasm32-unknown-unknown`
-with `--cfg spelter_function`, which leaves the deployer out, and processed
-by the wasm-bindgen library pinned to the version the module links. No
-`worker-build` or wasm-bindgen CLI is needed. Where a `wasm-bindgen` of
-exactly that version is installed, `dev` uses it for the local module,
-because it runs faster; a module that is uploaded or written out is always
-made by the library, so it is the same wherever it is built. wasm-bindgen runs one start
-function and workers-rs has one, so the module calls the program's `main` on
-its first event; `main` returns the `App` and keeps it. The stack program then
-runs with scope methods that declare nothing, as the Worker named by its
-`SPELTER_FUNCTION` binding, to find the handlers. One module serves every
-Worker of a stack.
 
 The two builds of one program can disagree, for example through
 `#[cfg(target_arch = "wasm32")]` on a field. `#[derive(Bindings)]` records,
@@ -433,27 +237,8 @@ for consumers still delivering to it. If the plan leaves one in place,
 it names the queue and consumer and refuses before the first deletion.
 Move or remove that consumer first, or keep the Worker.
 
-The upload metadata matches what `wrangler deploy --dry-run` sends for every
-binding kind; [the comparison](../crates/spelter-cloudflare/src/remote/deploy_tests.rs)
-runs in `scripts/check edge`.
-
-### Endpoints deprecated upstream
-
-Cloudflare's API reference marks every `/workers/scripts/{name}` endpoint
-of the old script API deprecated. Spelter reads a Worker's tags and its
-`workers.dev` settings, and deletes a Worker, through the Workers API that
-replaces them (`GET` and `DELETE /workers/workers/{name}`). Two deprecated
-calls remain, because Wrangler 4.156 still makes them for the same
-operations and the reference documents no replacement Wrangler uses:
-
-| Call | What for | Wrangler 4.156 |
-| --- | --- | --- |
-| `PUT /workers/scripts/{name}` | upload the module, its bindings and settings | `deploy` uploads with it; Spelter's upload is compared with Wrangler's dry run |
-| `POST /workers/scripts/{name}/subdomain` | turn the `workers.dev` route on or off | `deploy` sets the route with it |
-
-Not deprecated, and used as they are: a script's `deployments` and
-`schedules`, a Worker's versions in the Workers API, the account's
-`workers.dev` subdomain, and Worker domains.
+Compatibility risk remains in deprecated script upload and subdomain
+endpoints. See the [provider](../crates/spelter-cloudflare/src/remote/worker.rs).
 
 ## Check a token
 
@@ -479,56 +264,20 @@ invocation logging off. Keep secrets and personal data out of log messages.
 
 ## Not yet verified on Cloudflare
 
-Nothing in this guide has run against a Cloudflare account as it is
-now. An earlier version of the provider deployed one live site,
-[Sharing](testing.md), through the `Website` layer, before Workers were
-declared as this guide shows. The calls that create KV namespaces, queues,
-R2 buckets, D1 databases and Vectorize indexes, upload Worker scripts,
-attach domains and set queue consumers have met only a
-[simulated account](../crates/spelter-cloudflare/src/remote/simulator.rs),
-built from Cloudflare's API reference. The Workers AI, AI Search and
-Vectorize clients have met only recorded calls and `workerd`. Each item
-below needs a check against a live account, with a token limited to it.
+Remote provisioning of KV, R2, D1, queues and Vectorize, Worker uploads,
+domains and consumers has [simulator coverage](../crates/spelter-cloudflare/src/remote/simulator.rs).
+Earlier live Website deployments do not validate these paths. Use a
+dedicated account and narrowly scoped token for live tests. The following still need verification.
 
-- **A deploy, replan and destroy of Edge Notes.** Run
-  `cargo spelter deploy`, `plan` and `destroy` in `examples/edge` on a
-  fresh stage: the plan after the deploy should be empty, the Worker
-  should answer through its service binding and deliver through its queue,
-  and nothing named after the stage should be left in the account.
-- **Lists come in pages.** With more than one page of KV namespaces (over
-  20) and of queues (over 100), plan a stack whose namespace and queue are
-  on the last page: both should be found, not created again.
-- **R2's bucket list continues by cursor.** The same with more R2 buckets
-  than one page holds.
-- **D1's list leaves out read replication.** Create a D1 database with
-  read replication on, list databases, and compare with a get of that
-  database: a plan of the stack should show no change.
-- **Deletes of a queue, a consumer and a domain answer without a
-  `result`.** Destroy a stage with each and see that the destroy reports
-  success.
-- **A queue takes one consumer.** Add a second consumer to a queue by hand
-  and see Cloudflare's answer, which the deploy reports.
-- **A bucket that holds an object cannot be deleted.** Put one object in a
-  stage's R2 bucket and destroy the stage: the delete should fail, the
-  object should stay, and the error should say why.
-- **A Worker in use is not deleted.** Delete a Worker that a domain still
-  routes to, then one a queue still delivers to: each should be refused.
-  Delete one another Worker's service binding calls: it should be refused
-  without `force` and deleted with it.
-- **The deprecated version endpoint carries no annotations.** Upload a
-  Worker and read its version from both `/workers/scripts/{name}` and the
-  Workers API: only the second should name the deploy that made it.
-- **Vectorize applies metadata index changes later.** Add a metadata index
-  to an index and read it back at once and a minute later; a plan in
-  between should say it is still to come, not change it twice.
-- **A domain's certificate.** Attach a hostname in an active zone, and time
-  how long until HTTPS answers after the deploy finishes.
-- **A secret uploaded with the Worker.** Deploy Edge Notes with
-  `EDGE_WRITE_TOKEN` and `STATE_PASSPHRASE` set: a write with the token should succeed and one
-  without should answer 401, the Worker's settings should list
-  `WRITE_TOKEN` as a secret without its value, and a deploy with a new
-  token should make the old one fail. Then remove the field and deploy: the
-  secret should be gone from the Worker.
+- Edge Notes service calls, queue delivery, empty replan and teardown.
+- KV and queue pagination, R2 cursors, D1 replication on list versus get,
+  empty delete responses, second consumers and nonempty R2 deletion.
+- Deletion of Workers in use by domains, queues or service bindings,
+  forced deletion, old endpoint annotations and certificate timing.
+- Secret installation, redaction, rotation, removal and unauthorized writes.
+- Persisted application versus invocation logs, AI decisions, Search response
+  shapes, Vectorize mutations and delayed metadata indexing.
+
 - **What the forms in memory are held to.** The
   [parity test](../crates/spelter-cloudflare/parity/tests/differential.rs)
   compares them with local Wrangler 4.156. These observations still need
@@ -558,55 +307,23 @@ below needs a check against a live account, with a token limited to it.
     after a semicolon, duplicate column names and exact refusal text too.
   - A service binding returns a plain 500 for a failed handler. Check the
     response body and headers as well as the status.
-- **Persisted logs.** Deploy a Worker with `.logs(true)`, call it, and find
-  its `log!` line in the dashboard's logs and none of its invocation logs.
-- **Workers AI.** Deploy [Triage](../examples/triage) and send it one
-  message: the model's answer should parse as the typed decision.
-- **AI Search and Vectorize.** Deploy a Worker given `ai::Search<S>` on an
-  existing instance and `vectorize::Vectors<I>`, then search once and
-  insert and query one vector: each answer should parse in the shape the
-  recorded calls have.
 
-## Website: sites deployed before
+## Website compatibility
 
-`Website` is a compatibility layer for sites deployed before Workers were
-declared in a stack. It takes a Worker with the ID `Site` whose fields are
-variables and Workers AI, and deploys it as the `WorkerScript` `Site` and,
-in `prod`, the `CustomDomain` `Apex`, with the same props as before, so an
-existing site plans as unchanged for the same build. Its releases,
-`cargo spelter build --stage prod --out release`, the
-[protected publisher](../crates/spelter-cloudflare/proof) and its Lean
-policy are unchanged.
-
-What the publisher compares does not make a release reviewed.
-`spelter-publish --check` compares the record of bindings the module
-carries, `spelter.bindings.v1` in `index_bg.wasm`, with the record, the
-contract and the bindings in `release.json`. Every one of them comes from
-the release directory, which the application's own build writes. The
-comparison catches an honest mismatch, such as a module built from other
-code than the record beside it. It does not catch a hostile build, which
-can change the module, the record, the contract and the bindings together.
-What protects production does not trust the release: a release may give
-the Worker plain-text variables only, never a store, a queue or another
-Worker, and at publication the Lean policy checks the live plan, under the
-stage's lock, and allows at most one write: an in-place update of the
-existing `Site` Worker's code, assets, variables, limits and compatibility
-date, with its domain unchanged and no `workers.dev` or preview address.
-
-```rust
-vars! { pub ShowDates: bool = true; }
-
-#[derive(Bindings)]
-pub struct SiteDeps { show_dates: Var<ShowDates> }
-
-fn main() -> Website {
-    Website::new("blog", "example.org", Worker::new("Site").handler(serve))
-        .state_d1("blog-state")
-        .assets("public")
-}
-```
+Existing `Website` apps keep the `Site` Worker and production `Apex` domain.
+They support variables and Workers AI. The [protected publisher](../crates/spelter-cloudflare/proof)
+only accepts public variables. Its record comparison catches mismatched
+builds. A hostile build can change the Wasm and every accompanying record
+together. Only the locked policy restricts the production update. Use a
+separate reviewed deployment for provisioning, domain or binding changes.
 
 `Website` keeps `.preview_stages(subdomain)`, `.logs`, `.assets`,
 `.browser`, limits and [shared D1 state](../state-worker). In `cargo spelter
 dev` it runs its Worker like any other. New programs declare Workers in a
 stack. Compare live code and assets with [scripts/verify-worker](../scripts/verify-worker).
+
+
+Public stage URLs require an explicit account subdomain. Review that
+access separately. Withdraw a public preview before deploying private
+changes and destroy the preview stage when finished. Spelter has no hosted
+preview scheduler.

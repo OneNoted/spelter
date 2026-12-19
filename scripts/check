@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Spelter with private local services. Select a suite to run it alone."""
 import argparse
+import json
 import os
 import re
 import secrets
@@ -69,8 +70,21 @@ test "$(cat "$dir/index.txt")" = "$dir/greeting.txt (27 bytes)"
 {destroy} --yes""")
 
 
+def key_policies():
+    key, role = (json.loads(block) for block in re.findall(r"```json\n(.*?)```", (ROOT / "docs/aws.md").read_text(), re.S))
+    assert key["Resource"] == "*" and key["Principal"] == {"AWS": "arn:aws:iam::123456789012:role/Deployer"}
+    assert role["Resource"] == "arn:aws:kms:us-east-1:123456789012:key/KEY-ID" and "Principal" not in role
+    for statement in (key, role):
+        assert statement["Effect"] == "Allow" and set(statement["Action"]) == {"kms:GenerateDataKey", "kms:Decrypt"}
+        assert statement["Condition"] == {
+            "StringEquals": {"kms:EncryptionContext:stack": "shop", "kms:EncryptionContext:stage": "prod"},
+            "ForAllValues:StringEquals": {"kms:EncryptionContextKeys": ["stack", "stage"]},
+        }
+
+
 def core():
     guide_links()
+    key_policies()
     if os.name == "posix":
         first_use()
         run("python3", "scripts/test_cancellation.py")

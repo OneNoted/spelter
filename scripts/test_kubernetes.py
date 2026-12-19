@@ -215,8 +215,20 @@ def restricted_host(env, root, examples):
             doc["resources"][0][key] = value
             invoke(doc, reject=True)
         assert not output(env, *admin, "get", "configmap", "page", "--ignore-not-found", "-o", "name")
+
+        def permit(verbs):
+            run(env, *admin, "patch", "role", "publisher", "--type=json", "-p",
+                json.dumps([{"op": "replace", "path": "/rules/0/verbs", "value": sorted(verbs)}]))
+
+        verbs = {"create", "get", "patch"}
         previous = None
         for title in ["Hello", "A different title"]:
+            for denied in (["get", "create"] if previous is None else ["patch"]):
+                permit(verbs - {denied})
+                invoke(request(title), reject=True)
+                page = output(env, *admin, "get", "configmap", "page", "--ignore-not-found", "-o", "jsonpath={.data.title}")
+                assert page == (previous or "")
+            permit(verbs)
             saved = invoke(request(title))
             assert saved["review"]["changes"][0]["action"] == ("create" if previous is None else "update")
             invoke(saved, "0" * 64, reject=True)
@@ -399,6 +411,9 @@ def starter(env, root):
     assert set(graph["nodes"]) == {"Namespace", "hello-web-image", "page", "web",
                                    "web/Account", "web/Service"}
     assert "web" in read("explain", "page")["affected"]
+    document = json.loads(output(env, "cargo", "spelter", "document", "--closed", "--stage", STAGE, cwd=app))
+    image, = [r for r in document["resources"] if r["id"] == "hello-web-image"]
+    assert re.search(r"@sha256:[0-9a-f]{64}$", image["props"]["reference"]), image["props"].keys()
     entry = root / "start.plan"
     planned = read("plan", "--out", entry)
     namespace = next(c["target"].split("/")[-1] for c in planned["changes"] if c["id"] == "Namespace")
