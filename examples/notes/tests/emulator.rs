@@ -1395,7 +1395,6 @@ impl Rewired {
             wiring["read"].as_str().unwrap(),
         );
         assert_eq!(kill::granted(&iam, &function).await, needs, "{when}");
-        assert!(!kill::managed_logging(&iam, &function).await?, "{when}");
         let parameter = ssm
             .get_parameter()
             .name(format!("/spelter/{function}/secrets"))
@@ -1416,12 +1415,12 @@ impl Rewired {
             .send()
             .await;
         assert!(on_alias.is_ok(), "{when}: the alias has no URL");
-        let on_latest = lambda
+        let unqualified = lambda
             .get_function_url_config()
             .function_name(&function)
             .send()
             .await;
-        assert!(on_latest.is_err(), "{when}: $LATEST has a URL");
+        assert!(unqualified.is_err(), "{when}: $LATEST has a URL");
         Ok(())
     }
 }
@@ -1769,112 +1768,6 @@ fn tempfile_folder() -> std::path::PathBuf {
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn a_function_deployed_with_the_managed_logging_policy_moves_off_it_and_logs_throughout()
--> Result<()> {
-    with_local_bootstrap(move_off_managed_logging()).await?
-}
-
-async fn move_off_managed_logging() -> Result<()> {
-    let config = spelter_aws::emulator::config().await?;
-    let iam = aws_sdk_iam::Client::new(&config);
-    let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
-    let state = MemoryState::new();
-    let stack = unique("notes-logging");
-    let options = Options::stage("test");
-    let app = |memory: u32, config: aws_config::SdkConfig| {
-        Stack::new(stack.as_str())
-            .state(state.clone())
-            .provide(spelter_aws::Aws::from_config(config))
-            .program(move |cx| async move {
-                let logger = cx.add(Function::new("Logger").handler(ignore::<()>).memory(memory));
-                Ok(outputs! { role: logger.role_name, function: logger.name })
-            })
-    };
-    let deployed = app(256, config.clone()).deploy(&options).await?;
-    let role: String = deployed.output("role")?;
-    let function: String = deployed.output("function")?;
-    let group = format!("/aws/lambda/{function}");
-    let managed = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole";
-    let may_log = async || -> Result<bool> {
-        let managed = kill::managed_logging(&iam, &role).await?;
-        let own = granted_or_none(&iam, &role)
-            .await
-            .iter()
-            .any(|(action, resource)| {
-                action == "logs:PutLogEvents" && resource.ends_with(&format!("{group}:*"))
-            });
-        Ok(managed || own)
-    };
-    logs.delete_log_group()
-        .log_group_name(&group)
-        .send()
-        .await?;
-    logs.create_log_group()
-        .log_group_name(&group)
-        .send()
-        .await?;
-
-    let mut memory = 256;
-    for calls in 0usize.. {
-        iam.attach_role_policy()
-            .role_name(&role)
-            .policy_arn(managed)
-            .send()
-            .await?;
-        let _ = iam
-            .delete_role_policy()
-            .role_name(&role)
-            .policy_name("spelter-bindings")
-            .send()
-            .await;
-        assert!(may_log().await?);
-        memory = if memory == 256 { 512 } else { 256 };
-        let kill = kill::after(calls, &config);
-        let killable = app(memory, kill.config.clone());
-        let finished = tokio::select! {
-            result = killable.deploy(&options) => { result?; true }
-            () = kill.hung.notified() => false,
-        };
-        assert!(may_log().await?, "no logging after a kill at call {calls}");
-        if !finished {
-            app(memory, config.clone()).deploy(&options).await?;
-        }
-        let attached = iam
-            .list_attached_role_policies()
-            .role_name(&role)
-            .send()
-            .await?;
-        assert!(attached.attached_policies().is_empty(), "{attached:?}");
-        assert!(may_log().await?);
-        assert!(app(memory, config.clone()).plan(&options).await?.is_noop());
-        if finished {
-            assert!(calls > 3, "killed at {calls} points only");
-            break;
-        }
-    }
-
-    let arn = format!(
-        "{}:log-group:{group}",
-        deployed_role_arn_prefix(&iam, &role).await?
-    );
-    let tags = logs
-        .list_tags_for_resource()
-        .resource_arn(&arn)
-        .send()
-        .await?;
-    assert!(tags.tags().is_none_or(|t| t.is_empty()), "{tags:?}");
-    app(memory, config.clone()).destroy(&options).await?;
-    let left = logs
-        .describe_log_groups()
-        .log_group_name_prefix(&group)
-        .send()
-        .await?;
-    assert!(left.log_groups().is_empty(), "{left:?}");
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "scripts/aws-local --test"]
 async fn a_log_group_changed_or_deleted_by_hand_is_drift_and_one_made_by_someone_else_is_not_taken()
 -> Result<()> {
     with_local_bootstrap(log_group_drift()).await?
@@ -1993,19 +1886,6 @@ async fn deployed_role_arn_prefix(iam: &aws_sdk_iam::Client, role: &str) -> Resu
         .unwrap()
         .to_owned();
     Ok(format!("arn:aws:logs:us-east-1:{account}"))
-}
-
-async fn granted_or_none(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, String)> {
-    match iam
-        .get_role_policy()
-        .role_name(role)
-        .policy_name("spelter-bindings")
-        .send()
-        .await
-    {
-        Ok(_) => granted(iam, role).await,
-        Err(_) => Vec::new(),
-    }
 }
 
 fn logged(
@@ -2176,7 +2056,7 @@ async fn group_of_another_instance() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn an_untagged_group_is_taken_only_under_a_function_spelter_deployed() -> Result<()> {
+async fn an_untagged_group_is_taken_only_with_adopt() -> Result<()> {
     with_local_bootstrap(untagged_group()).await?
 }
 
@@ -2283,13 +2163,14 @@ async fn untagged_group() -> Result<()> {
         assert_eq!(found.log_groups()[0].retention_in_days(), Some(7));
     }
     app().forget_state(&options, "ApiLogs").await?;
-    let plan = app().plan(&options).await?;
-    assert_eq!(
-        plan.change("ApiLogs").map(|c| c.action),
-        Some(Action::Adopt),
-        "{plan}"
-    );
-    app().deploy(&options).await?;
+    let refused = app().deploy(&options).await.map(drop).unwrap_err();
+    assert!(refused.to_string().contains("--adopt"), "{refused}");
+    app()
+        .deploy(&Options {
+            adopt: true,
+            ..Options::stage("test")
+        })
+        .await?;
     let mut keys = tags_of().await?;
     keys.pop();
     assert!(

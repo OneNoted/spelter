@@ -222,10 +222,6 @@ impl Provider<Bucket> for Aws {
         Ok(buckets)
     }
 
-    fn version(&self) -> u32 {
-        1
-    }
-
     fn physical_key(&self, identity: Identity<'_>, props: &BucketProps) -> Result<String> {
         Ok(bucket_name(props, &identity))
     }

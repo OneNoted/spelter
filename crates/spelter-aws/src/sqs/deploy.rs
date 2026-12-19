@@ -291,10 +291,6 @@ async fn mapping(
     {
         return Ok(Some(found));
     }
-    let unqualified = props
-        .function_arn
-        .strip_suffix(&format!(":{}", crate::lambda::ALIAS))
-        .unwrap_or(&props.function_arn);
     let mut pages = client
         .list_event_source_mappings()
         .event_source_arn(&props.queue_arn)
@@ -308,8 +304,7 @@ async fn mapping(
                 .iter()
                 .filter(|m| {
                     m.event_source_arn() == Some(&props.queue_arn)
-                        && m.function_arn()
-                            .is_some_and(|f| f == props.function_arn || f == unqualified)
+                        && m.function_arn() == Some(&props.function_arn)
                 })
                 .cloned(),
         );

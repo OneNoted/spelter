@@ -184,11 +184,8 @@ Direct Lambda uploads must fit the 50 MB limit. Keep the packages in
 
 New URLs and typed invokes target the
 `live` alias. [Unqualified callers](#what-still-reaches-latest) can still
-reach mixed code and configuration. Review queue mappings separately. During an upgrade the provider
-publishes the current version and moves matching queue mappings before
-changing the function. Deleting the alias can interrupt service until
-it is recreated. The URL changes when moving to the alias. Update clients.
-Old and removed URLs stop serving.
+reach mixed code and configuration. Deleting the alias can interrupt service until
+it is recreated. Old and removed URLs stop serving.
 
 The [release sequence](../crates/spelter-aws/src/lambda/deploy/release.rs)
 checks the combined policy against IAM's 10,240-character limit before
@@ -196,7 +193,7 @@ writes. During transition both versions have their combined permissions.
 Unmanaged statements can disappear. The provider publishes code and
 configuration together before moving the alias. At most three published
 versions are needed for serving, draining and staging. Cleanup drops old
-versions, unused permissions, legacy managed logging and obsolete parameters.
+versions, unused permissions and obsolete parameters.
 
 The wait is the old version's timeout, at most a minute. An invocation
 that runs longer than that, on the old version, may lose a permission the
@@ -214,21 +211,15 @@ code and configuration again as a new version.
 
 ### Queue mapping ownership
 
-When changing a function, the alias migration checks the queues it consumes now and those
-it consumed at the last confirmed deploy. A mapping of one of those queues
-must carry this stack, this stage and a nonempty instance tag. A
-subscription keeps the ID it had when it was created, even if the
-function changed names before or since. The function cannot verify that ID
-or the subscription's instance. A second mapping of the same queue with
-matching tags will also move. The plan names each mapping left on
-`$LATEST` and gives the alias to point it at.
+A subscription keeps the ID it had when it was created, even if the
+function changed names before or since.
 
 A subscription update checks the mapping separately. If it starts a
 different function or version, the plan names both the current target
 and the declared one, even for a change to batch size alone.
 
 If the recorded UUID is gone, an update looks for mappings from the queue
-to the alias or unqualified function. It recognizes its own stack, stage,
+to the alias. It recognizes its own stack, stage,
 original or current ID and instance tags. If no mapping exists it creates
 one. A different occupant requires adoption. Check the UUID and owner
 before using `--adopt`. Unlike a queue, a subscription can take over
@@ -248,8 +239,7 @@ stage, which makes the second call first.
 
 This risk recurs on every code and configuration update. Check legacy
 URLs, older callers, hand-made mappings and other stacks, rules, notifications
-and clients. The plan can identify unqualified mappings, not arbitrary
-callers. Invoke the `:live` ARN output or specify the `live` qualifier.
+and clients. Invoke the `:live` ARN output or specify the `live` qualifier.
 
 ## Lambda logs
 
@@ -266,11 +256,7 @@ events are kept with `.log_retention(days)`, one of the values
 without it they are kept for ever.
 
 A group is the stack's by evidence, never by its name alone: its
-`spelter:instance` tag, or its record in state, or, for the untagged group
-Lambda made for a function deployed before the group was a resource, the
-instance tag of that function, if the function's name is the one this stack
-and stage gave it with that instance. That group is taken over on the next
-deploy. A group tagged by another instance is
+`spelter:instance` tag, or its record in state. A group tagged by another instance is
 someone else's, even under the function's name: drift reports it as
 `unowned`, and a deploy or destroy refuses to touch it. The refusal says
 how to go on: give the group back by removing that tag, or have the stack
@@ -286,10 +272,6 @@ the group resource then creates it, as its plan said, by taking it over
 and tagging it. Until then the function answers for the group: if a
 deploy stops in between and the function is removed, the group goes with
 it.
-
-The first deploy after upgrading gives the role its own statement before
-it detaches the managed `AWSLambdaBasicExecutionRole`, which allowed every
-log group in the account.
 
 Run `cargo spelter logs --stage NAME -r Api --since 15m --limit 50` in
 `examples/notes`. Spelter checks the recorded function, then reads its

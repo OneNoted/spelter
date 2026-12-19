@@ -781,12 +781,6 @@ async fn a_destroy_deletes_its_own_mapping_and_leaves_another_of_the_same_queue(
     with_local_bootstrap(left_behind()).await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "scripts/aws-local --test"]
-async fn a_mapping_pointed_back_at_latest_is_named_and_moved_before_latest_changes() {
-    with_local_bootstrap(pointed_back()).await.unwrap();
-}
-
 fn consumer(state: &MemoryState, memory: u32) -> spelter::App {
     consumer_that(state, memory, false)
 }
@@ -935,85 +929,6 @@ async fn left_behind() {
             extra.destroy(&options).await.unwrap();
         }
     }
-}
-
-async fn pointed_back() {
-    let config = spelter_aws::emulator::config().await.unwrap();
-    let client = aws_sdk_lambda::Client::new(&config);
-    let state = MemoryState::new();
-    let options = Options::stage("back");
-    let deployment = consumer(&state, 128).deploy(&options).await.unwrap();
-    let uuid = deployment.resources["ConsumeSubscription"]["uuid"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let alias = deployment.resources["Consume"]["arn"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let target = async || {
-        read_mapping(&client, &uuid)
-            .await
-            .function_arn()
-            .unwrap()
-            .to_owned()
-    };
-    assert_eq!(target().await, alias);
-    point_back(&client, &uuid, &alias).await;
-    assert_ne!(target().await, alias);
-
-    let named = |plan: String| {
-        assert!(
-            plan.contains(&format!(
-                "the event source mapping {uuid} from arn:aws:sqs:"
-            )) && plan.contains(&format!(
-                "carries this stage's tags, so this deploy points it at {alias}"
-            )),
-            "{plan}"
-        );
-    };
-    named(
-        consumer(&state, 192)
-            .plan(&options)
-            .await
-            .unwrap()
-            .to_string(),
-    );
-    consumer(&state, 192).deploy(&options).await.unwrap();
-    assert_eq!(target().await, alias);
-
-    point_back(&client, &uuid, &alias).await;
-    assert_ne!(target().await, alias);
-    named(
-        consumer_that(&state, 192, true)
-            .plan(&options)
-            .await
-            .unwrap()
-            .to_string(),
-    );
-    consumer_that(&state, 192, true)
-        .deploy(&options)
-        .await
-        .unwrap();
-    assert_eq!(target().await, alias);
-    point_back(&client, &uuid, &alias).await;
-    let renamed = Stack::new("jobs")
-        .state(state.clone())
-        .program(|cx| async move {
-            use spelter::ResourceExt;
-            cx.add(jobs::Jobs);
-            cx.scope("inbox").add(
-                lambda::Function::new("Read")
-                    .handler(drain)
-                    .memory(256u32)
-                    .renamed_from("/Consume"),
-            );
-            Ok(())
-        });
-    named(renamed.plan(&options).await.unwrap().to_string());
-    renamed.deploy(&options).await.unwrap();
-    assert_eq!(target().await, alias);
-    renamed.destroy(&options).await.unwrap();
 }
 
 async fn read_mapping(
@@ -1282,39 +1197,6 @@ async fn a_subscription_names_the_move_when_only_batch_size_changes() {
         assert_eq!(mapping.function_arn(), Some(alias));
         assert_eq!(mapping.batch_size(), Some(6));
         app(6).destroy(&options).await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "scripts/aws-local --test"]
-async fn a_recreated_alias_receives_the_mapping() {
-    with_local_bootstrap(async {
-        let config = spelter_aws::emulator::config().await.unwrap();
-        let client = aws_sdk_lambda::Client::new(&config);
-        let state = MemoryState::new();
-        let options = Options::stage("lostalias");
-        let deployment = consumer(&state, 128).deploy(&options).await.unwrap();
-        let uuid = deployment.resources["ConsumeSubscription"]["uuid"]
-            .as_str()
-            .unwrap();
-        let alias = deployment.resources["Consume"]["arn"].as_str().unwrap();
-        point_back(&client, uuid, alias).await;
-        client
-            .delete_alias()
-            .function_name(deployment.resources["Consume"]["name"].as_str().unwrap())
-            .name("live")
-            .send()
-            .await
-            .unwrap();
-        let updated = consumer(&state, 192);
-        updated.deploy(&options).await.unwrap();
-        assert_eq!(
-            read_mapping(&client, uuid).await.function_arn(),
-            Some(alias)
-        );
-        updated.destroy(&options).await.unwrap();
     })
     .await
     .unwrap();
