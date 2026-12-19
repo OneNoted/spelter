@@ -213,6 +213,15 @@ fn cargo_features(
 }
 
 impl Project<'_> {
+    fn runtime_options(&self, cargo: &mut Command) {
+        if sdk::is_ci() {
+            cargo.arg("--locked");
+        }
+        for feature in self.features.iter().flatten() {
+            cargo.arg("--features").arg(feature);
+        }
+    }
+
     /// Build the stack's binary for WebAssembly in local dev mode, to run
     /// beside the native host build on `cargo spelter dev`.
     fn worker_build(&self) -> io::Result<Command> {
@@ -235,12 +244,7 @@ impl Project<'_> {
             ])
             .args(["--bin", self.entry.binary(), "--manifest-path"])
             .arg(self.dir.join("Cargo.toml"));
-        if sdk::is_ci() {
-            cargo.arg("--locked");
-        }
-        for feature in self.features.iter().flatten() {
-            cargo.arg("--features").arg(feature);
-        }
+        self.runtime_options(&mut cargo);
         Ok(cargo)
     }
 
@@ -282,12 +286,7 @@ impl Project<'_> {
             ])
             .args(["--bin", self.entry.binary(), "--manifest-path"])
             .arg(self.dir.join("Cargo.toml"));
-        if sdk::is_ci() {
-            cargo.arg("--locked");
-        }
-        for feature in self.features.iter().flatten() {
-            cargo.arg("--features").arg(feature);
-        }
+        self.runtime_options(&mut cargo);
         Ok(Some(cargo))
     }
 
@@ -307,12 +306,7 @@ impl Project<'_> {
         if machine_output() {
             cargo.arg("--quiet");
         }
-        if sdk::is_ci() {
-            cargo.arg("--locked");
-        }
-        for feature in self.features.iter().flatten() {
-            cargo.arg("--features").arg(feature);
-        }
+        self.runtime_options(&mut cargo);
         Ok(cargo)
     }
 
