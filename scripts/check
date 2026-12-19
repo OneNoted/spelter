@@ -84,8 +84,16 @@ def key_policies():
         }
 
 
+def readme_samples():
+    sources = [path.read_text() for path in (ROOT / "examples/links/src").glob("*.rs")]
+    for sample in re.findall(r"```rust\n(.*?)```", (ROOT / "README.md").read_text(), re.S):
+        if not any(sample in source for source in sources):
+            raise SystemExit(f"README.md shows Rust that examples/links/src does not have:\n{sample}")
+
+
 def core():
     guide_links()
+    readme_samples()
     key_policies()
     if os.name == "posix":
         first_use()

@@ -7,6 +7,44 @@ typed dependency that Spelter can inspect at deployment time and connect at
 runtime. If you know [Alchemy](https://alchemy.run), think of that, but in
 Rust, with a plan you can check before it runs.
 
+Here is the redirect service from [Links](examples/links), a URL shortener
+running on Kubernetes.
+
+```rust
+spelter::declare! {
+    /// Follows a short link and queues the click.
+    pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").handler(serve);
+}
+
+/// What the service is given: a database login that may only read, the
+/// cache, and the right to queue clicks. Nothing else reaches its pod.
+#[derive(Bindings)]
+pub struct Redirect {
+    database: Database<Reader>,
+    cache: Cache,
+    clicks: ClickSender,
+}
+
+async fn serve(redirect: Redirect) -> Result<Router> {
+    Ok(Router::new()
+        .route("/ready", get(ready))
+        .route("/{slug}", get(follow))
+        .with_state(Arc::new(redirect)))
+}
+```
+
+Each field is a typed binding. Spelter grants it at deploy time and
+connects it in the pod. The whole `main`, which deploys the stack and runs
+in every pod, is
+
+```rust
+use spelter::{App, Stack};
+
+fn main() -> App {
+    Stack::new("links").program(links::stack)
+}
+```
+
 ## Try it
 
 From this checkout with Rust 1.100.1, put the local launcher first in
