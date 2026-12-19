@@ -787,6 +787,14 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                     None => catalog.connect(target).await?,
                 };
                 app.migrate_state(&options, destination.as_ref()).await?;
+                let backend = to.map_or_else(String::new, |name| format!(" --backend {name}"));
+                write_report(|out| {
+                    writeln!(
+                        out,
+                        "Migration complete for {}/{stage}. Run cargo spelter{backend} plan --stage {stage}",
+                        app.name()
+                    )
+                })?;
             }
             StateCommand::Unlock { owner, yes } => {
                 let stage = app.stage(&options)?;

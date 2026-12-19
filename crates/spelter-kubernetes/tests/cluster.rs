@@ -2175,7 +2175,10 @@ async fn what_this_stage_still_holds_is_not_called_kept_earlier() -> Result<()> 
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("not created by this stack"), "{error}");
+    assert!(
+        error.contains("no ownership record in this state"),
+        "{error}"
+    );
     assert!(!error.contains("kept by an earlier"), "{error}");
 
     // Said with renamed_from, the move keeps the object as it is.

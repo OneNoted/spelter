@@ -144,7 +144,7 @@ pub struct Options {
     pub selection: Option<crate::Selection>,
     /// Reject remote declarations and remote generations in saved state.
     pub local_only: bool,
-    /// Take over resources that exist but were not created by this stack.
+    /// Take over resources that exist but were no ownership record in this state.
     pub adopt: bool,
     /// Refresh managed objects and rerun actions even with unchanged inputs.
     pub force: bool,
@@ -385,7 +385,7 @@ impl Engine<'_> {
     fn already_exists(&self) -> Error {
         let advice = (self.options.advise)(&Advice::Adopt { kept: false });
         Error::conflict(format!(
-            "it already exists and was not created by this stack; {advice}"
+            "it already exists and has no ownership record in this state; {advice}"
         ))
     }
 

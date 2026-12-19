@@ -1185,7 +1185,7 @@ async fn gone() {
         let error = attempt.unwrap_err().to_string();
         assert!(
             error.contains(
-                "ConsumeSubscription: its recorded object is gone and another is in its place: it already exists and was not created by this stack"
+                "ConsumeSubscription: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state"
             ) && error.contains("adopt"),
             "{error}"
         );

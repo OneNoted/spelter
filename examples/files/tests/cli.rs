@@ -482,12 +482,14 @@ fn postgres_cli(socket: Option<&std::ffi::OsStr>) {
         run(&["state", "migrate", "--to", "local", "--yes"], pg, true);
         assert!(run(&["state", "ls"], pg, true).is_empty());
         assert_eq!(call("local", &["state", "export"], pg, true), snapshot);
-        call(
+        let moved = call(
             "local",
             &["state", "migrate", "--to", "postgres", "--yes"],
             pg,
             true,
         );
+        assert!(moved.contains(&format!("--backend postgres plan --stage {stage}")));
+        assert!(call("local", &["plan"], pg, false).contains("if you moved state"));
         assert!(call("local", &["state", "ls"], pg, true).is_empty());
         assert_eq!(run(&["state", "export"], pg, true), snapshot);
         run(&["destroy", "--yes"], pg, true);
