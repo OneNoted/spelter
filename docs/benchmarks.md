@@ -156,12 +156,12 @@ three warm sessions for `measure-local` loops).
 | --- | --- | --- | --- |
 | Worker starter cold `dev` | 31.688 s (31.113–41.005 s, load 9.90–11.48) | 21.711 s (19.477–22.113 s, load 11.17–11.65) | — |
 | Worker starter warm `dev` | 1.712 s (1.665–1.777 s, load 7.61–8.63) | 1.913 s (1.796–3.020 s, load 8.69–10.85) | — |
-| Worker starter edit (9 edits) | 1.918 s (1.874–2.066 s, load 7.32–8.95) | 0.843 s (0.787–1.860 s, load 8.48–10.92) | 0/9 -> 0/9 |
-| Worker starter recover (3 edits) | 1.936 s (1.846–2.042 s, load 7.32–8.95) | 0.867 s (0.776–0.882 s, load 10.26–10.92) | 0/3 -> 0/3 |
+| Worker starter edit (9 edits) | 1.918 s (1.874–2.066 s, load 7.32–8.95) | 1.093 s (1.056–1.251 s, load 9.29–12.36) | 0/9 -> 0/9 |
+| Worker starter recover (3 edits)† | 1.936 s (1.846–2.042 s, load 7.32–8.95) | 0.867 s (0.776–0.882 s, load 10.26–10.92) | 0/3 -> 0/3 |
 | Multi-worker (`edge`) cold `dev` | 37.077 s (34.272–39.814 s, load 12.10–14.96) | 21.176 s (20.597–22.356 s, load 12.12–12.44) | — |
 | Multi-worker (`edge`) warm `dev` | 2.226 s (2.182–3.574 s, load 10.46–12.35) | 2.518 s (2.410–4.257 s, load 9.25–10.97) | — |
-| Multi-worker (`edge`) edit (9 edits) | 2.914 s (2.738–5.259 s, load 9.55–15.38) | 1.401 s (1.323–1.997 s, load 8.58–11.58) | 0/9 -> 0/9 |
-| Multi-worker (`edge`) recover (3 edits) | 2.978 s (2.831–3.294 s, load 9.55–15.38) | 1.386 s (1.370–1.401 s, load 9.25–11.58) | 0/3 -> 0/3 |
+| Multi-worker (`edge`) edit (9 edits) | 2.914 s (2.738–5.259 s, load 9.55–15.38) | 2.004 s (1.835–2.335 s, load 9.80–12.26) | 0/9 -> 0/9 |
+| Multi-worker (`edge`) recover (3 edits)† | 2.978 s (2.831–3.294 s, load 9.55–15.38) | 1.386 s (1.370–1.401 s, load 9.25–11.58) | 0/3 -> 0/3 |
 | Kubernetes starter fresh `dev` | 69.949 s (66.946–74.203 s, load 8.72–14.33) | 67.760 s (65.962–73.004 s, load 21.15–25.69)* | — |
 | Kubernetes starter warm `dev` (disposable) | 42.185 s (42.033–46.144 s, load 4.39–18.74) | 37.436 s (36.786–38.347 s, load 7.41–9.12) | — |
 | Kubernetes starter warm `dev` (`SPELTER_DEV_CLUSTER`) | 42.185 s (42.033–46.144 s, load 4.39–18.74) | 3.118 s (3.014–3.171 s, load 9.86–15.76) | — |
@@ -172,6 +172,9 @@ three warm sessions for `measure-local` loops).
 | Files edit-and-plan (3 runs) | 0.336 s (0.334–0.351 s, load 12.26–12.98) | 0.361 s (0.335–0.378 s, load 10.26–10.26) | — |
 | Worker fresh first `graph` (3 runs) | 13.763 s (17 Dec, load 7.7–17.0) | 20.621 s (20.013–21.090 s, load 14.52–16.04) | — |
 | Notes (AWS) fresh first `graph` (3 runs) | 46.285 s (17 Dec, load 7.7–17.0) | 62.767 s (60.499–63.337 s, load 16.27–19.15) | — |
+
+†Not measured again after reloads began to wait for both builds on
+19 December 2026. Expect the increase the edit rows show.
 
 \*Single warmup runs of Kubernetes starter fresh `dev` at load 9.36 and 18.50
 measured 58.284 s and 58.735 s; the 3-run fresh series ran under heavy
@@ -193,15 +196,13 @@ concurrent host load (21.15–25.69). Single fresh runs of `links` dropped from
   parallel in `cargo spelter dev` hid the ~14.5 s Wasm build inside the ~20 s
   native build (-10 to -16 s cold). Disabling esbuild bundling for
   self-contained local modules cut Wrangler startup by ~0.5 s.
-- **19 December 2026.** We removed the Rust source scanner that let Wrangler
-  serve a handler edit before the native build finished. Reloads now wait for
-  both parallel builds. Against the 18 December repeat, median edit time
-  rose from 0.839 s to 1.093 s for the Worker starter (+0.254 s, range
-  1.056–1.251 s, load 9.29–12.36) and from 1.414 s to 2.004 s for
-  `edge` (+0.590 s, range 1.835–2.335 s, load 9.80–12.26). Each app
-  had nine edits over three warm sessions and no failed edit polls.
-  For `edge`, put a dummy `EDGE_WRITE_TOKEN` in the scratch project's
-  `.env` so reloads can read it.
+- **Waiting for both builds (19 December 2026)**: a scanner of Rust
+  source used to let Wrangler serve a handler edit before the native build
+  finished. It was 600 lines that had to be right about every edit, so it
+  was removed, and a reload now waits for both parallel builds. Against the
+  18 December repeat, the median edit rose from 0.839 s to 1.093 s for the
+  Worker starter and from 1.414 s to 2.004 s for `edge`. Each app had nine
+  edits over three warm sessions and no failed edit polls.
 - **Caching kind checks, CA bundle and OCI archives, direct `ctr` import,
   and 100 ms initial rollout polling**: eliminated repeated 330 ms `kind get
   kubeconfig` calls, repeated OCI archive packing within a deploy, and the
