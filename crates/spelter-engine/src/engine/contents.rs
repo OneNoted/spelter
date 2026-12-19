@@ -416,7 +416,13 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
         }
         // What it waits for must go in the same plan.
         for waited in &d.contents.waits {
-            if !going.contains(&location(waited, &d.place)) {
+            let at = location(waited, &d.place);
+            if !going.contains(&at)
+                && waited
+                    .with
+                    .iter()
+                    .all(|key| going.contains(&(at.0.clone(), key.clone())))
+            {
                 decision.refuse(index, Refusal::Waits(waited.clone()));
             }
         }
@@ -1103,6 +1109,20 @@ mod tests {
             &BTreeMap::new(),
         );
         assert!(together.refusals.is_empty());
+
+        let mut claim = widget("claim");
+        claim.with = vec!["a".into(), "b".into()];
+        let mut owner = deleting(0, "a", true, vec![claim]);
+        let mut mount = widget("reader");
+        mount.with.push("claim".into());
+        owner.contents.waits.push(mount);
+        let mut owners = vec![owner];
+        assert!(decide(&owners, &BTreeMap::new()).refusals.is_empty());
+        owners.push(deleting(1, "b", true, vec![]));
+        assert!(matches!(
+            decide(&owners, &BTreeMap::new()).refusals[&0].as_slice(),
+            [Refusal::Waits(_)]
+        ));
     }
 
     /// An update does not delete its own object: another deletion's
