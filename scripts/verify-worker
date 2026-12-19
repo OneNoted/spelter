@@ -44,8 +44,6 @@ def verify_modules(build, worker, account):
     print("Verified both deployed Worker modules against the local build.")
 
 
-# Cloudflare may insert a Web Analytics beacon outside the EU. Match only a
-# single external script at the end of the body. Never reserialize the page.
 BEACON = re.compile(
     rb'<script (?:type="module"|defer) '
     rb'src="https://static\.cloudflareinsights\.com/beacon\.min\.js/v[0-9a-f]+" '

@@ -1,4 +1,3 @@
-"""Run real stack policies and make four independent edits to a copy of Notes."""
 import json
 import os
 import secrets
@@ -24,7 +23,6 @@ def cli(project, *args, failure=False, env=None):
 
 
 def restore(policy):
-    """Invert the approval projection after Lean has elaborated the exported term."""
     def imports(routes):
         return [{"reference": json.loads(r["name"]), "pointer": r["pointer"]} for r in routes]
 
@@ -54,7 +52,6 @@ def restore(policy):
 
 def round_trip(project):
     raw = cli(project, "permissions", "--lean")
-    # Use the modules just built and axiom-checked by scripts/check.
     read = raw + """
 open Spelter
 deriving instance Lean.ToJson for Route
@@ -102,7 +99,6 @@ name = "notes"
 debug = 0
 """)
     subprocess.run(["cargo", "tree", "--offline", "--depth", "0"], cwd=root, check=True)
-    # Only the selected file should cross into the clean Lean directory.
     (root / "Spelter.olean").write_bytes(b"invalid")
     (root / "stage.lean").write_text("""
 import Spelter
@@ -143,7 +139,6 @@ if __name__ == "__main__":
     for app in [NOTES, ROOT / "examples/jobs"]:
         print(cli(app, "prove"), end="")
         round_trip(app)
-    # Share compiled dependencies with the examples. The copy has a distinct package name.
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:

@@ -61,7 +61,6 @@ def measure(root, samples, deployed):
     original = handler.read_text()
     route = '.route(crate::READY, get(ready))'
     assert original.count(route) == 1
-    # Build both targets before timing. A graph must work without the cluster.
     _, graph = cli("graph", "--json")
     print(f"{len(graph['nodes'])} resources and {len(graph['edges'])} edges", flush=True)
     _, document = cli("document", "--closed")

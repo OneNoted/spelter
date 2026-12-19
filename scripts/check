@@ -21,7 +21,6 @@ os.environ.setdefault(
 
 
 def built():
-    """Where Cargo puts debug binaries: the build directory can be moved."""
     return (ROOT / os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug"
 
 
@@ -111,7 +110,6 @@ def core():
             "-p", "links", "--bin", "notes", "--bin", "triage", "--bin", "links")
         run("python3", "scripts/test_auth.py")
     runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function")
-    # The run-time half of the SDK, as a Worker would build it.
     run("cargo", "check", "--locked", "-p", "spelter", "--target", "wasm32-unknown-unknown", env=runtime)
     for package in ("notes", "jobs", "links"):
         run("cargo", "check", "--locked", "-p", package, "--bin", package, env=runtime)
@@ -123,8 +121,6 @@ def core():
         crates = {line.split()[0] for line in tree.splitlines() if line}
         unexpected = crates & {"aws-sdk-cloudwatchlogs", "aws-sdk-iam", "aws-sdk-ssm", "spelter-cli", "spelter-engine", "notify", "kube", "k8s-openapi"}
         if package == "links":
-            # A pod's binary has no Kubernetes client, image tools or TLS
-            # stack of the deployer's.
             unexpected |= crates & {"kube-client", "kube-core", "object", "aws-lc-sys", "rustls",
                                     "tar", "flate2", "serde_yaml_ng", "tempfile", "webpki-root-certs"}
         if unexpected:
@@ -198,8 +194,6 @@ def check_lean(crate, module, expected, *, imports=(), native=()):
 
 
 def conformance(build):
-    # Integration tests link the normal library. Enable capture only for
-    # these invocations, with a separate destination per test binary.
     env = dict(os.environ, SPELTER_PROOF=str(build), SPELTER_EVENTS=str(build / "events"))
     env.pop("SIM_SEED", None)
     env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " --cfg spelter_proof --check-cfg=cfg(spelter_proof)"
@@ -289,7 +283,6 @@ def edge():
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
         "remote::deploy_tests::every_binding::worker_upload_matches_wrangler_dry_run_for_every_binding",
         "--", "--ignored", "--exact")
-    # The Worker build: the SDK and both examples as Cloudflare runs them.
     run("cargo", "clippy", "--locked", "-p", "spelter-cloudflare", "--lib",
         "-p", "edge-notes", "--bin", "edge-notes", "-p", "triage", "--bin", "triage",
         "--target", "wasm32-unknown-unknown", "--", "-D", "warnings",
@@ -305,9 +298,6 @@ def edge():
 
 
 def parity():
-    # Every Worker capability's form in memory against local Wrangler: the
-    # parity Worker makes one list of calls, and the test makes them again
-    # in memory and compares.
     scratch = ROOT / "target" / "spelter-tests"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="parity-", dir=scratch) as directory:

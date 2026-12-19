@@ -1,4 +1,3 @@
-"""Compile an edit to a real Lambda through cargo spelter dev."""
 import json
 import os
 import secrets
@@ -28,7 +27,6 @@ def exercise(root):
     for crate in ["spelter", "spelter-aws"]:
         path = json.dumps(str(ROOT / "crates" / crate))
         manifest = manifest.replace(f"{crate}.workspace = true", f"{crate} = {{path = {path}}}")
-        # A dependency that also names features, such as the testing forms.
         manifest = manifest.replace(f"{crate} = {{ workspace = true,", f"{crate} = {{ path = {path},")
     (root / "Cargo.toml").write_text("[workspace]\n" + manifest)
     env = dict(os.environ, STATE_PASSPHRASE=secrets.token_urlsafe(32), NOTES_WRITE_TOKEN="local-reload", AWS_PROFILE="unused",

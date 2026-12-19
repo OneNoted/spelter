@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Install the pinned Lean release for the Linux GitHub Actions runner.
 set -euo pipefail
 version=4.35.0
 archive="lean-$version-linux.tar.zst"

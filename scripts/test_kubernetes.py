@@ -1,4 +1,3 @@
-"""Exercise the provider, registry, recovery and dev launcher on private clusters."""
 import base64
 import json
 import os
@@ -94,8 +93,6 @@ def registry(env, root):
     try:
         address = output(env, runtime, "port", container, "5000/tcp")
         assert re.fullmatch(r"127\.0\.0\.1:[0-9]+", address)
-        # A published port can reset the TLS handshake before the registry
-        # starts listening. Retry only this read-only readiness probe.
         run(env, "curl", "--retry", "5", "--retry-all-errors", "--retry-delay", "1",
             "--max-time", "3", "--retry-max-time", "10", "--noproxy", "*",
             "--cacert", cert, "-fsS", "--output", os.devnull, f"https://{address}/v2/")
@@ -121,8 +118,6 @@ def forward(env, namespace=NAMESPACE, service="gateway"):
 
 
 def interrupt_after_job(env, command):
-    # A real interruption. The database, credentials, image and at least
-    # one Job must exist before the process loses its state lock.
     applying = subprocess.Popen(command, env=env, cwd=APP, start_new_session=True)
     try:
         until = time.monotonic() + 180
@@ -145,15 +140,12 @@ def interrupt_after_job(env, command):
 
 
 def restricted_host(env, root, examples):
-    """Only public text crosses into a separate, least-privilege process."""
     assert env["SPELTER_TEST_CLUSTER"].startswith("kind-spelter-")
     assert output(env, "kubectl", "config", "current-context") == env["SPELTER_TEST_CLUSTER"]
     ns = "publishing"
     admin = ["kubectl", "-n", ns]
     run(env, "kubectl", "create", "namespace", ns)
     try:
-        # Never pass the administrator kubeconfig to the publisher. Only the
-        # fixture creates and removes the namespace and access policy.
         run(env, *admin, "create", "serviceaccount", "publisher")
         run(env, *admin, "create", "role", "publisher", "--verb=create,get,patch", "--resource=configmaps")
         run(env, *admin, "create", "rolebinding", "publisher", "--role=publisher", "--serviceaccount=publishing:publisher")
@@ -177,8 +169,6 @@ def restricted_host(env, root, examples):
             assert status.returncode == 1 and status.stdout.strip() == "no"
 
         def request(title):
-            # No inherited environment or shared working directory. Real
-            # installations use separate author and publisher machines.
             with tempfile.TemporaryDirectory(prefix="spelter-author-") as work:
                 return json.loads(output({"PAGE_TITLE": title}, examples / "settings",
                                          "document", "--closed", "--stage", "preview", cwd=work))
@@ -310,13 +300,10 @@ def links(env, root, binary):
     }
     assert not output(env, "kubectl", "get", "namespace", NAMESPACE, "--ignore-not-found", "-o", "name")
 
-    # A missing approved executable must block even the namespace create.
     images = Path(env["SPELTER_DIR"]) / "images"
     withheld = root / "withheld"
     images.rename(withheld)
     try:
-        # A scoped permission review of the gateway account should not build
-        # an executable, touch the other services or need their credentials.
         account = root / "account.plan"
         scoped = read("plan", "--include", "gateway/Account", "--out", account)
         assert scoped["partial"]
@@ -366,7 +353,6 @@ def links(env, root, binary):
     assert json.loads(followed.stdout)["id"] == "analytics"
     print("Verified log selection, controller ownership, history and bounded tail on Links.", flush=True)
 
-    # Check evidence against the actual test keys without printing their contents.
     secrets = [n["target"].rsplit("/", 1)[-1] for n in graph["nodes"].values()
                if n["kind"] == "Kubernetes.RandomSecret"]
     assert sorted(secrets) == ["cache-auth", "editor", "events-consumer", "events-publisher",
@@ -396,7 +382,6 @@ def links(env, root, binary):
 
 
 def starter(env, root):
-    """Use only the installed launcher and the SDK it bundles."""
     name = "hello-web"
     run(env, "cargo", "spelter", "new", "kubernetes", name, "--sdk", "bundled", cwd=root)
     app = root / name
@@ -427,12 +412,9 @@ def starter(env, root):
     check("Hello from hello-web!")
     original = source.read_text()
     source.write_text(original.replace("Hello from hello-web!", "Updated greeting"))
-    # The program is in the image too, so the edit also rebuilds it.
     changes = {c["id"] for c in read("plan")["changes"] if c["action"] != "noop"}
     assert changes == {"web", "page", "hello-web-image"}, changes
 
-    # First change only the ConfigMap. The running process reads the greeting
-    # once at startup, so the endpoint should keep serving the old value.
     scoped = root / "page.plan"
     page = read("plan", "--include", "page", "--out", scoped)
     assert page["partial"] and {c["id"] for c in page["changes"]} == {"Namespace", "page"}
@@ -473,9 +455,6 @@ def starter(env, root):
     check("Updated greeting")
     assert all(c["action"] == "noop" for c in read("plan")["changes"])
 
-    # A dev session deploys into its cluster and destroys what it deployed,
-    # so it reuses only a cluster made for that. This one was made by the
-    # test: the session refuses it and leaves what is deployed alone.
     made_here = env["SPELTER_TEST_CLUSTER"].removeprefix("kind-")
     refused = subprocess.run(["cargo", "spelter", "dev", "--stage", STAGE], cwd=app,
                              env=dict(env, SPELTER_DEV_CLUSTER=made_here),
@@ -509,8 +488,6 @@ def check(root):
                                     "--no-deps"))["target_directory"])
     run(env, "cargo", "build", "--locked", "-p", "links", "-p", "cargo-spelter", "--bins")
     env["PATH"] = str(target / "debug") + os.pathsep + env["PATH"]
-    # Another dependency can enable ring in the same process as AWS-LC.
-    # This combination used to panic while opening the Kubernetes client.
     run(env, "cargo", "build", "--locked", "-p", "spelter-kubernetes",
         "--examples", "--features", "kube/ring")
     with cluster(env):
@@ -518,13 +495,9 @@ def check(root):
         restricted_host(env, root, target / "debug/examples")
         test = ["cargo", "test", "--locked", "-p", "spelter-kubernetes", "--test"]
         run(env, *test, "cluster", "--", "--ignored")
-        # The guarantee itself: every object by UID before and after each
-        # scenario, eight at a time, then the whole cluster.
         started = time.monotonic()
         run(env, *test, "guarantee", "--", "--ignored", "--nocapture")
         print(f"The guarantee held in every scenario ({time.monotonic() - started:.0f} s).", flush=True)
-        # Alone: while its API service is down, every plan on the cluster
-        # that deletes a namespaced object could not look into it.
         run(env, *test, "unavailable", "--", "--ignored")
         with registry(env, root) as publishing:
             run(publishing, *test, "registry", "--", "--ignored")

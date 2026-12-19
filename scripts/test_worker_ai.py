@@ -1,4 +1,3 @@
-"""Exercise a new Workers AI project with no account, token or remote inference."""
 import json
 import os
 from pathlib import Path
@@ -16,8 +15,6 @@ FIXTURES = ROOT / "crates/spelter-cloudflare/tests/fixtures"
 
 
 def workerd_binding(name, binding):
-    # Match the clients used by Miniflare. Replace only the remote services
-    # with a local WorkerEntrypoint in the test module.
     kind = binding["type"]
     if kind == "ai_search":
         return f'(name = {json.dumps(name)}, service = .backend)'
@@ -31,12 +28,8 @@ def workerd_binding(name, binding):
 
 
 def deployable_module(app, run):
-    """Build the module a deploy would upload, without credentials or a plan:
-    the closed document materializes it. Returns the Worker and the module."""
     document = json.loads(run("document", "--closed", "--stage", "prod"))
     worker, = [r for r in document["resources"] if r["type"] == "Cloudflare.Worker"]
-    # A binding names a declared resource by reference. Here the names are
-    # the declared ones.
     declared = {r["id"]: r["props"] for r in document["resources"]}
     for grant in worker["given"].values():
         for allow in grant["allow"]:
@@ -48,8 +41,6 @@ def deployable_module(app, run):
 
 
 def verify_module(app, env, worker, module, harness):
-    # Load the deployable module itself in workerd, with the clients a
-    # deployed Worker gets. Only the services behind them are replaced.
     bindings = [f'(name = "SPELTER_FUNCTION", text = {json.dumps(worker["id"])})',
                 '(name = "SPELTER_STAGE", text = "prod")']
     for grant in worker["given"].values():
@@ -153,7 +144,6 @@ def check(base):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("SPELTER_", "CLOUDFLARE_", "CF_", "CARGO_TARGET_", "CARGO_BUILD_BUILD_DIR"))}
     env.update(CARGO_NET_OFFLINE="true", CARGO_PROFILE_DEV_DEBUG="0")
-    # The build directory can be moved with CARGO_TARGET_DIR.
     cli = (ROOT / os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug/cargo-spelter"
     app = base / "support-desk"
     subprocess.run([cli, "new", "worker", app.name, "--ai", "--sdk", "bundled"],
@@ -177,11 +167,8 @@ def check(base):
         run("dev", "--", sys.executable, Path(__file__).resolve(), phase)
 
     subprocess.run(["cargo", "fmt", "--all", "--", "--check"], cwd=app, env=env, check=True)
-    # Start with dev so both the native and Wasm builds are cold.
     serve("sample")
-    # The handler's own test runs natively, against the same fixtures.
     subprocess.run(["cargo", "test", "--quiet"], cwd=app, env=env, check=True, timeout=600)
-    # A host-only cargo check skips code that only the Worker build compiles.
     handler = app / "src/lib.rs"
     original = handler.read_text()
     handler.write_text(original + '\n#[cfg(target_arch="wasm32")] fn bad() -> u32 { "source-marker" }\n')
@@ -190,9 +177,6 @@ def check(base):
     diagnostics = [json.loads(line).get("compiler", {}) for line in failure.splitlines()]
     assert any(d.get("code") == "E0308" and d["target"] == "wasm32-unknown-unknown"
                and d["positions"][0]["file"] == "src/lib.rs" for d in diagnostics)
-    # A user who adds a queue needs nothing more in the manifest: the
-    # message type derives serde, and the consumer compiles for both
-    # targets and is tested natively with the queue in memory.
     handler.write_text(original + QUEUE)
     assert json.loads(run("check", "--json"))["checked"] == ["host", "wasm32-unknown-unknown"]
     subprocess.run(["cargo", "test", "--quiet", "--", "queue"], cwd=app, env=env, check=True, timeout=600)
@@ -219,7 +203,6 @@ def check(base):
     serve("empty")
     fixture.write_text("SPELTER_INVALID_LOCAL_FIXTURE_SENTINEL")
     run("dev", "--prepare", expect_success=False)
-    # Building what a deploy uploads must ignore even a malformed local fixture.
     worker, module = deployable_module(app, run)
     verify_module(app, env, worker, module, "release.mjs")
     for path in module.rglob("*"):
@@ -271,8 +254,6 @@ def check(base):
     shutil.copyfile(FIXTURES / "inference.rs", app / "src/lib.rs")
     graph = json.loads(run("permissions", "--json"))
     bindings = graph["resources"]["Inbox"]["access"]["bindings"]
-    # Each binding names the declared resource it reaches; the review
-    # resolves the names.
     assert bindings == {
         "ai": [{"name": "AI", "type": "ai"}],
         "docs": [{"name": "DOCS", "type": "vectorize", "index_name": {"$ref": ["Docs", "name"]}}],
@@ -292,7 +273,6 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         probe(sys.argv[1])
     else:
-        # A whole project builds here: keep it on disk, beside the other builds.
         scratch = ROOT / "target" / "spelter-tests"
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="spelter-ai-", dir=scratch) as directory:

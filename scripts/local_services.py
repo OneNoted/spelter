@@ -1,4 +1,3 @@
-"""Interrupt private service checks without killing their cleanup handlers."""
 import os
 import signal
 import subprocess
@@ -14,8 +13,6 @@ def handle_cancellation():
 
 
 def run_suite(command, *, cwd, env=None):
-    # subprocess.run kills its direct child on cancellation. A service suite
-    # needs time to stop any servers and delete its own cluster in finally.
     if os.name != "posix":
         return subprocess.run(command, cwd=cwd, env=env, check=True)
     with subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True) as child:

@@ -1,4 +1,3 @@
-"""Edit a disposable application while its original dev URL serves requests."""
 import json
 import os
 import re
@@ -79,7 +78,6 @@ def exercise(root):
     handler.write_text(APP)
     stack.write_text(ENTRY)
     (root / ".dev.vars").write_text("ENABLED=true\n")
-    # One crate, one main: no library type, no target tables, no worker.
     (root / "Cargo.toml").write_text(f"""
 [workspace]
 [package]
@@ -90,7 +88,6 @@ edition = "2024"
 spelter = {{path = {json.dumps(str(ROOT / "crates/spelter"))}}}
 spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"))}}}
 """)
-    # Use the same already-fetched dependency versions as Edge Notes.
     shutil.copyfile(ROOT / "Cargo.lock", root / "Cargo.lock")
     env = dict(os.environ, SPELTER_DIR=str(root / ".spelter"), CARGO_PROFILE_DEV_DEBUG="0")
     fixture = root / "data/replies"
@@ -165,8 +162,6 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                 raise SystemExit(f"Worker did not switch to {new!r}.\n{log.read_text()[-1500:]}")
 
             wait(lambda: get() == b"false")
-            # A failing schedule fails: `dev` says how to run it, and the
-            # run reports the handler's error rather than a success.
             advice = wait(lambda: re.search(r"curl -X POST '([^']+)'.*-d '([^']+)'", log.read_text()))
             run = urllib.request.Request(advice.group(1), data=advice.group(2).encode(),
                                          headers={"content-type": "application/json"}, method="POST")
@@ -195,8 +190,6 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true"))
             transition(b"false", b"true")
             assert get("/token") == b"exported", "a reload lost a secret exported in the environment"
-            # This compiles on each target, but the two builds declare
-            # different bindings. The module is refused before Wrangler sees it.
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true").replace(
                 "    pub ai: ai::Run,\n", "    pub ai: ai::Run,\n    #[cfg(target_arch = \"wasm32\")]\n    pub other: Var<Enabled>,\n"))
             wait(lambda: "Worker bindings differ" in log.read_text())
@@ -219,7 +212,6 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                     raise SystemExit("An edit whose program does not build is being served.\n"
                                      + log.read_text()[-1500:])
                 time.sleep(0.05)
-            # Switch only the handler, then return to a previously served digest.
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true"))
             transition(b"edited true", b"true")
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true")
@@ -252,7 +244,6 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
 
 if __name__ == "__main__":
     handle_cancellation()
-    # A whole project builds here: keep it on disk, beside the other builds.
     scratch = ROOT / "target" / "spelter-tests"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="spelter-reload-", dir=scratch) as directory:

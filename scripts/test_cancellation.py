@@ -1,4 +1,3 @@
-"""Cancel a check with local stand-ins. No installed tools or cluster are used."""
 import os
 import signal
 import subprocess

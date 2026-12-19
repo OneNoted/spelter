@@ -1,4 +1,3 @@
-"""Exercise the actual cargo-spelter launcher in a disposable copy of Links."""
 import json
 import os
 import re
@@ -41,14 +40,10 @@ def fixture(root):
 
 
 def contracts(root, env):
-    """The pod's binary is this program without the deployer. A project whose
-    cargo config keeps the runtime flag from the compiler is refused while
-    planning, before anything is deployed, and without a Kubernetes client."""
     offline = dict(env)
     offline.pop("SPELTER_KUBE_REPOSITORY", None)
     config = root / ".cargo/config.toml"
     config.parent.mkdir()
-    # cargo takes target flags instead of the build flags Spelter adds to.
     config.write_text("[target.'cfg(target_env = \"musl\")']\nrustflags = [\"-Cdebuginfo=0\"]\n")
     try:
         result = subprocess.run(
@@ -56,8 +51,6 @@ def contracts(root, env):
             check=False, cwd=root, env=offline, text=True, capture_output=True, timeout=900,
         )
         assert result.returncode and not result.stdout, result.stderr[-2000:]
-        # Links' deployer compiles C, so that is where such a build stops.
-        # Either way the refusal names the flag and where cargo reads it.
         assert "`--cfg spelter_function` may not reach the compiler" in result.stderr, result.stderr[-2000:]
     finally:
         shutil.rmtree(config.parent)
