@@ -29,8 +29,50 @@ def run(*command, env=None):
     run_suite(command, cwd=ROOT, env=env)
 
 
+def guide_links():
+    files = subprocess.check_output(["git", "ls-files", "*.md", "*.rs", "scripts/*"], cwd=ROOT, text=True)
+    for name in files.splitlines():
+        path = ROOT / name
+        source = path.read_text()
+        if path.suffix == ".md":
+            links = re.findall(r'(?:\]\(|^\[[^]]+\]: |src=")([^\s)"]+)', source, re.M)
+        else:
+            links = re.findall(r"\b(?:docs/[\w-]+|README)\.md(?:#[\w-]+)?", source)
+        for link in links:
+            if ":" in link:
+                continue
+            file, _, anchor = link.partition("#")
+            target = ((path.parent if path.suffix == ".md" else ROOT) / file) if file else path
+            if not target.exists():
+                raise SystemExit(f"{name}: missing {link}")
+            if anchor and target.suffix == ".md":
+                headings = re.findall(r"^#+ (.+)$", target.read_text(), re.M)
+                if anchor not in {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings}:
+                    raise SystemExit(f"{name}: missing heading {link}")
+
+
+def first_use():
+    setup, demo = commands("README.md")[:2]
+    subprocess.run(["bash", "-eu", "-c", setup], cwd=ROOT, check=True)
+    cd, graph, explain, plan, deploy, again, destroy = demo.splitlines()
+    files_walkthrough(f"""{cd}
+{graph}
+{explain}
+status=0
+{plan} --check || status=$?
+test "$status" = 2
+{deploy} --yes
+dir=$PWD/target/files-example/demo
+test "$(cat "$dir/greeting.txt")" = 'Hello from the demo stage.'
+test "$(cat "$dir/index.txt")" = "$dir/greeting.txt (27 bytes)"
+{again} --check
+{destroy} --yes""")
+
+
 def core():
+    guide_links()
     if os.name == "posix":
+        first_use()
         run("python3", "scripts/test_cancellation.py")
     run("cargo", "fmt", "--all", "--", "--check")
     run("rustfmt", "--edition", "2024", "--check",
