@@ -465,7 +465,6 @@ impl Engine<'_> {
     async fn review(&self, plan: &Plan) -> Result<Review> {
         let work = &plan.work;
         let document = &work.document;
-        document.check_closed()?;
         let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
         let mut resources = BTreeMap::new();
         let mut cleanup = Vec::new();
