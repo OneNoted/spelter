@@ -410,6 +410,24 @@ async fn worker_logs_are_explicit_and_limited_to_the_confirmed_version() {
             .as_millis(),
         u128::from(now - 1000)
     );
+    cloud.lock().unwrap().log_events = Vec::new();
+    let query = spelter::LogQuery {
+        since: Some(std::time::SystemTime::now() - std::time::Duration::from_secs(100)),
+        limit: Some(1),
+        tail: true,
+    };
+    let stream = program.logs(&options, query).await.unwrap();
+    let arrives_late = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        cloud.lock().unwrap().log_events = vec![event("late", 45_000, "ab12")];
+    };
+    let patience = std::time::Duration::from_secs(20);
+    let (lines, ()) = tokio::join!(
+        tokio::time::timeout(patience, stream.try_collect::<Vec<_>>()),
+        arrives_late
+    );
+    let lines = lines.expect("a line ingested 45 seconds late was skipped");
+    assert_eq!(lines.unwrap().len(), 1);
     cloud.lock().unwrap().log_events = vec![event("c", 10000, "foreign")];
     assert!(program.logs(&options, Default::default()).await.is_err());
     assert!(cloud.lock().unwrap().writes.is_empty());

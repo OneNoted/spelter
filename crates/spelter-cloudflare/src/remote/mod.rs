@@ -618,7 +618,9 @@ impl Provider<WorkerScript> for Cloudflare {
             metadata["annotations"] = json!({"workers/message":format!("spelter:{digest}")});
             let (form, assets) = p.upload_parts()?;
             if self.publication.is_none() && current.is_none() {
-                // Starting an asset session implicitly creates an untagged Worker.
+                // Starting an asset session creates the Worker, untagged, as seen on the
+                // service on 2026-12-19. The reference does not say so:
+                // https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/assets/subresources/upload/methods/create/
                 let url = format!("/accounts/{}/workers/workers", service.account_id);
                 let _: Value = api
                     .send(api.request(Method::POST, &url).json(&json!({

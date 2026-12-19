@@ -276,8 +276,9 @@ impl Cloudflare {
         })
     }
 
-    /// Cloudflare refuses to delete a script that still consumes a queue,
-    /// or that a domain routes to.
+    /// Cloudflare refuses to delete a script that still consumes a queue
+    /// (code 10064, seen on the service on 2026-12-19) unless the request sets
+    /// [`force`](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/delete/).
     pub(crate) async fn worker_delete(&self, identity: Identity<'_>) -> Result<()> {
         self.require_general_deploy()?;
         let account = self.account_id()?;
