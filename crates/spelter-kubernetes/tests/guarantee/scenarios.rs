@@ -151,6 +151,15 @@ fn job(tag: &str, name: &str, word: &str) -> Value {
             "containers":[{"name":"c","image":ALPINE,"command":["echo",word]}]}}}})
 }
 
+fn hpa(tag: &str, name: &str, kind: &str, target: &str, most: u32) -> Value {
+    json!({"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler",
+        "metadata": meta(tag, name, None, Value::Null),
+        "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":kind,"name":target},
+            "minReplicas":1,"maxReplicas":most,
+            "metrics":[{"type":"Resource","resource":{"name":"cpu",
+                "target":{"type":"Utilization","averageUtilization":50}}}]}})
+}
+
 fn group(tag: &str) -> String {
     format!("{tag}.review.example")
 }
@@ -171,7 +180,10 @@ fn cr(tag: &str, kind: &str, name: &str, ns: Option<&str>, own: Vec<Value>) -> V
 }
 
 fn established(tag: &str, plural: &str) -> Step {
-    Step::Established(format!("{plural}.{}", group(tag)))
+    kubectl(&format!(
+        "wait --for=condition=Established --timeout=60s crd/{plural}.{}",
+        group(tag)
+    ))
 }
 
 fn obj(id: &str, ns: Option<&str>, json: Value, pol: Option<Pol>) -> Decl {

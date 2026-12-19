@@ -374,10 +374,6 @@ pub enum Step {
     /// Make a claim bound: a pod mounts it until it is, then goes.
     Bind(String, String),
     Kubectl(Vec<String>),
-    /// Wait until a definition is established, and no longer: the garbage
-    /// collector may not watch its kind yet, and what a plan does must
-    /// hold all the same.
-    Established(String),
     /// Deploy as another stack, with a state of its own.
     DeployAs(String, Vec<Decl>),
     DeployStage(String, Vec<Decl>),
@@ -489,13 +485,29 @@ impl spelter::Approver for Recorder {
 /// tag: it runs on a thread of its own.
 static CONTROLLERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+fn field(ns: &str, resource: &str, path: &str) -> (bool, String, String) {
+    kubectl(&[
+        "-n",
+        ns,
+        "get",
+        resource,
+        "-o",
+        &format!("jsonpath={{{path}}}"),
+    ])
+}
+
 pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut String) {
     match step {
-        Step::Deploy(decls) => {
-            let result = app(stack, state, decls.clone())
-                .deploy(&Options::stage(STAGE))
-                .await;
-            if let Err(error) = result {
+        Step::Deploy(decls) | Step::DeployAs(_, decls) | Step::DeployStage(_, decls) => {
+            let (app, stage) = match step {
+                Step::DeployAs(other, _) => (app(other, &MemoryState::new(), decls.clone()), STAGE),
+                Step::DeployStage(stage, _) => (
+                    app(stack, &MemoryState::new(), decls.clone()),
+                    stage.as_str(),
+                ),
+                _ => (app(stack, state, decls.clone()), STAGE),
+            };
+            if let Err(error) = app.deploy(&Options::stage(stage)).await {
                 log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
             }
         }
@@ -556,15 +568,7 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             }
             let start = Instant::now();
             loop {
-                let (_, phase, _) = kubectl(&[
-                    "-n",
-                    ns,
-                    "get",
-                    "pvc",
-                    claim,
-                    "-o",
-                    "jsonpath={.status.phase}",
-                ]);
+                let (_, phase, _) = field(ns, &format!("pvc/{claim}"), ".status.phase");
                 if phase == "Bound" {
                     break;
                 }
@@ -584,43 +588,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             let (ok, _, err) = kubectl(&args);
             if !ok {
                 log.push_str(&format!("SETUP KUBECTL FAILED {args:?}: {err}\n"));
-            }
-        }
-        Step::Established(definition) => {
-            let start = Instant::now();
-            loop {
-                let (ok, status, err) = kubectl(&[
-                    "get",
-                    &format!("crd/{definition}"),
-                    "-o",
-                    r#"jsonpath={.status.conditions[?(@.type=="Established")].status}"#,
-                ]);
-                if ok && status == "True" {
-                    break;
-                }
-                if start.elapsed() >= Duration::from_secs(60) {
-                    log.push_str(&format!(
-                        "SETUP WAIT FAILED for {definition}: {status} {err}\n"
-                    ));
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-        Step::DeployAs(other, decls) => {
-            let result = app(other, &MemoryState::new(), decls.clone())
-                .deploy(&Options::stage(STAGE))
-                .await;
-            if let Err(error) = result {
-                log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
-            }
-        }
-        Step::DeployStage(stage, decls) => {
-            let result = app(stack, &MemoryState::new(), decls.clone())
-                .deploy(&Options::stage(stage.clone()))
-                .await;
-            if let Err(error) = result {
-                log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
             }
         }
         Step::DeployInterrupted(decls, millis) => {
@@ -664,15 +631,11 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             std::thread::spawn(move || {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(600) {
-                    let (ok, out, _) = kubectl(&[
-                        "-n",
+                    let (ok, out, _) = field(
                         &ns,
-                        "get",
-                        &resource,
-                        &name,
-                        "-o",
-                        "jsonpath={.metadata.deletionTimestamp}",
-                    ]);
+                        &format!("{resource}/{name}"),
+                        ".metadata.deletionTimestamp",
+                    );
                     if !ok {
                         return;
                     }
@@ -1572,14 +1535,7 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
     }
     if let Some(kept) = scenario.check_files {
         let ns = format!("{tag}-a");
-        let policy = kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "statefulset/db",
-            "-o",
-            "jsonpath={.spec.podManagementPolicy}",
-        ]);
+        let policy = field(&ns, "statefulset/db", ".spec.podManagementPolicy");
         if !policy.0 || policy.1 != "Parallel" {
             verdict
                 .unexpected
@@ -1587,22 +1543,14 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         }
         for (index, value) in ["first", "second"].into_iter().enumerate() {
             let claim = format!("pvc/files-db-{index}");
-            let bound = kubectl(&["-n", &ns, "get", &claim, "-o", "jsonpath={.status.phase}"]);
+            let bound = field(&ns, &claim, ".status.phase");
             let check = if kept {
                 format!(r#"test "$(cat /files/value)" = {value}"#)
             } else {
                 "test ! -e /files/value".into()
             };
-            let file = kubectl(&[
-                "-n",
-                &ns,
-                "exec",
-                &format!("db-{index}"),
-                "--",
-                "sh",
-                "-c",
-                &check,
-            ]);
+            let pod = format!("db-{index}");
+            let file = kubectl(&["-n", &ns, "exec", &pod, "--", "sh", "-c", &check]);
             if !bound.0 || bound.1 != "Bound" || !file.0 {
                 verdict.unexpected.push(format!(
                     "{claim} expected Bound and {check}: {bound:?} {file:?}"
@@ -1637,15 +1585,11 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             .objects
             .values()
             .any(|o| o.ns.as_ref() == Some(&ns) && o.kind == "HorizontalPodAutoscaler");
-        let policy = kubectl(&[
-            "-n",
+        let policy = field(
             &ns,
-            "get",
-            "statefulset",
-            "db",
-            "-o",
-            "jsonpath={.spec.persistentVolumeClaimRetentionPolicy.whenScaled}",
-        ]);
+            "statefulset/db",
+            ".spec.persistentVolumeClaimRetentionPolicy.whenScaled",
+        );
         if present != scaler_first
             || !policy.0
             || policy.1 != if scaler_first { "Retain" } else { "Delete" }

@@ -2,8 +2,9 @@ use serde_json::{Value, json};
 
 use super::{
     ALPINE, Book, cm, cr, crd, database, declared_map, dedicated, deploy_one, deployment,
-    established, first_owner, group, kubectl, linger, map_owner, meta, namespace, namespace_owner,
-    obj, owner, pvc, restricted, revised, role_owner, secret, stateful_set, widgets, write_one,
+    established, first_owner, group, hpa, kubectl, linger, map_owner, meta, namespace,
+    namespace_owner, obj, owner, pvc, restricted, revised, role_owner, secret, stateful_set,
+    widgets, write_one,
 };
 use crate::{Decl, Op, Pol, Step};
 
@@ -15,15 +16,6 @@ fn job(tag: &str, name: &str, ns: Option<&str>, seconds: u32) -> Value {
     json!({"apiVersion":"batch/v1","kind":"Job","metadata": meta(tag, name, ns, Value::Null),
         "spec":{"backoffLimit":0,"template":{"spec":{"restartPolicy":"Never","terminationGracePeriodSeconds":0,
             "containers":[{"name":"c","image":ALPINE,"command":["sleep",seconds.to_string()]}]}}}})
-}
-
-fn hpa(tag: &str, name: &str, kind: &str, target: &str, most: u32) -> Value {
-    json!({"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler",
-        "metadata": meta(tag, name, None, Value::Null),
-        "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":kind,"name":target},
-            "minReplicas":1,"maxReplicas":most,
-            "metrics":[{"type":"Resource","resource":{"name":"cpu",
-                "target":{"type":"Utilization","averageUtilization":50}}}]}})
 }
 
 fn chart_dir() -> String {

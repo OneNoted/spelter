@@ -77,14 +77,7 @@ pub(super) fn more(book: &mut Book) {
     // named under the autoscaler.
     {
         let (t, a) = book.names();
-        let hpa = |most: u32| {
-            json!({"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler",
-                "metadata": meta(&t, "db", None, Value::Null),
-                "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"StatefulSet","name":"db"},
-                    "minReplicas":1,"maxReplicas":most,
-                    "metrics":[{"type":"Resource","resource":{"name":"cpu",
-                        "target":{"type":"Utilization","averageUtilization":50}}}]}})
-        };
+        let hpa = |most| super::hpa(&t, "db", "StatefulSet", "db", most);
         let mut set = stateful_set(&t, "db", 2, "Retain", "Delete");
         set["spec"].as_object_mut().unwrap().remove("replicas");
         book.in_namespace(

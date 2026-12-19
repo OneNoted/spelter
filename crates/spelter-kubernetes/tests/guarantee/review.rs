@@ -252,12 +252,7 @@ pub(super) fn more(book: &mut Book) {
         // C4. An HPA bounds a StatefulSet below its replicas: it scales
         // down whatever metrics say, and the claim goes with its data.
         let (t, a) = book.names();
-        let hpa = json!({"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler",
-            "metadata": meta(&t, "db", None, Value::Null),
-            "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"StatefulSet","name":"db"},
-                "minReplicas":1,"maxReplicas":1,
-                "metrics":[{"type":"Resource","resource":{"name":"cpu",
-                    "target":{"type":"Utilization","averageUtilization":50}}}]}});
+        let hpa = super::hpa(&t, "db", "StatefulSet", "db", 1);
         book.in_namespace(
             "create HPA with maxReplicas 1 on a StatefulSet of 2, whenScaled=Delete, no word",
             vec![deploy_one(
