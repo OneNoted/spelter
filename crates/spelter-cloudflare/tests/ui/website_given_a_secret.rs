@@ -10,8 +10,6 @@ vars! {
     pub Greeting: String = "hello";
 }
 
-/// A release of a site carries plain variables and Workers AI only, so a
-/// secret cannot be given to a site's Worker.
 #[derive(Bindings)]
 pub struct SiteDeps {
     greeting: Var<Greeting>,

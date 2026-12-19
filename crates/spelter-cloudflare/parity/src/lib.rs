@@ -1,15 +1,8 @@
-//! One fixed list of calls through every Worker capability, and the
-//! function that makes them. The `Calls` Worker makes them through the
-//! live bindings in local Wrangler and answers with what a handler saw;
-//! `tests/differential.rs` makes them through the forms in memory and
-//! compares. `scripts/check edge` runs it.
-
 use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2};
 
-/// What the queue carries.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Letter {
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -17,17 +10,11 @@ pub struct Letter {
 }
 
 spelter::declare! {
-    /// The namespace the calls use.
     pub Store: kv::Namespace = kv::Namespace::new("Store");
-    /// The bucket the calls use.
     pub Files: r2::Bucket = r2::Bucket::new("Files");
-    /// The database the calls use.
     pub Rows: d1::Database = d1::Database::new("Rows");
-    /// The queue the calls send to, which `Calls` itself consumes.
     pub Letters: queues::Queue<Letter> = queues::Queue::new("Letters");
-    /// What a service binding reaches.
     pub Echo: Worker<()> = Worker::new("Echo").handler(echo);
-    /// Makes the calls.
     pub Calls: Worker<CallsDeps> = Worker::new("Calls")
         .handler(calls)
         .handler(receive)
@@ -71,7 +58,6 @@ impl spelter::SecretSource for TestToken1 {
     }
 }
 
-/// Every capability the calls go through.
 #[derive(Bindings)]
 pub struct CallsDeps {
     pub names: Names,
@@ -83,23 +69,17 @@ pub struct CallsDeps {
     pub echo: Service<Echo>,
 }
 
-/// What a handler saw of one call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "answer", content = "value", rename_all = "snake_case")]
 pub enum Answer {
     Done,
-    /// A number the call returned, such as rows changed.
     Count(u64),
     Text(String),
     Bytes(Vec<u8>),
     Keys(Vec<String>),
     Json(serde_json::Value),
     Missing,
-    /// The error: its kind and its whole message.
-    Refused {
-        kind: String,
-        message: String,
-    },
+    Refused { kind: String, message: String },
 }
 
 impl Answer {
@@ -114,7 +94,6 @@ impl Answer {
     }
 }
 
-/// A value bound to a D1 statement, as the list writes it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Param {
     Null,
@@ -138,30 +117,22 @@ impl From<&Param> for d1::Value {
     }
 }
 
-/// How a query's rows are read.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Read {
-    /// As JSON, whatever the columns.
     Json,
     Columns,
     Boolean,
     Optional,
     Blob,
     Unsigned,
-    /// The column `v` as an `i64`.
     Integer,
-    /// The column `v` as an `f64`.
     Real,
-    /// The column `v` as a `String`.
     Text,
 }
 
-/// One call through a capability. Sizes stand for values too large to
-/// write out.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Call {
     KvPut(String, String),
-    /// A value of this many bytes.
     KvPutSized(String, usize),
     KvPutBytes(String, Vec<u8>),
     KvGet(String),
@@ -175,18 +146,15 @@ pub enum Call {
     R2GetText(String),
     R2Delete(String),
     R2List(String),
-    /// A message whose body is this many `x`s.
     QueueSend(usize),
     QueueDecisions,
     NamesRead,
     BindingRefusal,
     QueueSendText(String),
-    /// This many messages, each with a body of so many `x`s.
     QueueSendBatch(usize, usize),
     D1Execute(String, Vec<Param>),
     D1Query(String, Vec<Param>, Read),
     D1First(String, Vec<Param>, Read),
-    /// A request through the service binding.
     Fetch(String, String, String),
 }
 
@@ -196,13 +164,11 @@ fn s(text: &str) -> String {
     text.to_owned()
 }
 
-/// Every call, in order. Later calls see what earlier ones left.
 pub fn the_calls() -> Vec<Call> {
     let long = |n: usize| "k".repeat(n);
     let sql = |text: &str, params: Vec<Param>| D1Execute(s(text), params);
     let query = |text: &str, params: Vec<Param>, read| D1Query(s(text), params, read);
     let mut calls = vec![
-        // KV: keys and values it takes, and what it refuses.
         KvPut(s("note"), s("bread")),
         KvGet(s("note")),
         KvGet(s("missing")),
@@ -260,7 +226,6 @@ pub fn the_calls() -> Vec<Call> {
         KvList(s("page/")),
         KvDelete(s("page/0999")),
         KvList(s("page/")),
-        // R2.
         R2Put(s("note"), s("bread")),
         R2Get(s("note")),
         R2GetText(s("note")),
@@ -308,7 +273,6 @@ pub fn the_calls() -> Vec<Call> {
         R2Delete(s("page/0999")),
         R2List(s("page/")),
         R2List(s("")),
-        // Queues: the limit is on the message as sent.
         sql("CREATE TABLE deliveries (batch TEXT)", vec![]),
         QueueDecisions,
         QueueSendText(String::new()),
@@ -329,14 +293,12 @@ pub fn the_calls() -> Vec<Call> {
         QueueSendBatch(100, 10),
         QueueSendBatch(101, 10),
         QueueSendBatch(3, 100_000),
-        // 4 of 64,000 bytes as JSON: 256,000 in all, and 4 more bytes.
         QueueSendBatch(4, 64_000 - 12),
         QueueSendBatch(4, 64_000 - 11),
         QueueSendBatch(4, 64_000 - 10),
         QueueSendBatch(1, 128_000 - 12),
         QueueSendBatch(1, 128_000 - 11),
         QueueSendBatch(1, 128_000 - 10),
-        // D1: what a bound value becomes, and what comes back.
         sql(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, n, r REAL, s TEXT, b BLOB)",
             vec![],
@@ -431,8 +393,6 @@ pub fn the_calls() -> Vec<Call> {
         ),
         query("SELECT 1 AS v; SELECT 2 AS v", vec![], Read::Json),
         query("SELECT count(*) AS v FROM a", vec![], Read::Json),
-        // A statement that fails after one that ran, once as it is
-        // prepared and once as it runs.
         sql(
             "INSERT INTO a VALUES (7); INSERT INTO nope VALUES (1)",
             vec![],
@@ -443,7 +403,6 @@ pub fn the_calls() -> Vec<Call> {
             vec![],
         ),
         query("SELECT count(*) AS v FROM a", vec![], Read::Json),
-        // A statement that names what the one before it made.
         sql("CREATE TABLE c (x); INSERT INTO c VALUES (1), (2)", vec![]),
         sql(
             "INSERT INTO c VALUES (3); INSERT INTO c VALUES (?1)",
@@ -482,7 +441,6 @@ pub fn the_calls() -> Vec<Call> {
         sql("INSERT INTO wide VALUES(zeroblob(1000000),zeroblob(1000000))", vec![]),
         sql(&format!("SELECT {}", vec!["1"; 101].join(",")), vec![]),
         sql(&format!("CREATE TABLE many ({})", (0..101).map(|i| format!("c{i}")).collect::<Vec<_>>().join(",")), vec![]),
-        // A service binding: what the bound Worker answers.
         Fetch(s("GET"), s("/hello?x=1"), s("")),
         Fetch(s("POST"), s("/echo"), s("a body")),
         Fetch(s("GET"), s("https://elsewhere.example/full"), s("")),
@@ -689,7 +647,6 @@ impl<'de> Deserialize<'de> for Columns {
     }
 }
 
-/// Make every call, in order, and say what each answered.
 pub async fn run(deps: &CallsDeps, calls: &[Call]) -> Vec<(String, Answer)> {
     let mut answers = Vec::new();
     for call in calls {
@@ -786,8 +743,6 @@ async fn receive(deps: &CallsDeps, batch: queues::Batch<Letters>) -> Result<()> 
     Ok(())
 }
 
-/// What the service binding reaches: the request as it arrived, a status
-/// of its own, or an error.
 pub async fn echo(_: &(), request: Request) -> Result<Response> {
     match request.path() {
         "/created" => {

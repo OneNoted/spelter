@@ -1,6 +1,3 @@
-// Production Rust calls workerd's Workers AI and Vectorize clients. The
-// backing HTTP services and the AI Search RPC service run here, offline.
-// Check the requests even on paths where the Rust handler expects an error.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import Inbox from "./index.js";
 

@@ -1,7 +1,3 @@
-//! Every Workers AI, AI Search and Vectorize call, in one handler. The
-//! test runs it against local fixtures and against the clients workerd
-//! gives a deployed Worker.
-
 use spelter::prelude::*;
 use spelter_cloudflare::ai::{self, Message::System, Message::User};
 use spelter_cloudflare::vectorize::{self, Vector};

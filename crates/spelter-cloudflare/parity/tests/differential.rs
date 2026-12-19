@@ -1,17 +1,3 @@
-//! The definition of correct for every Worker capability's form in memory:
-//! the `Calls` Worker makes each call of [`worker_parity::the_calls`]
-//! through the live bindings in local Wrangler, the same function makes it
-//! here through the forms in memory, and what a handler saw must be the
-//! same: the value, or the error's kind and message.
-//!
-//! Where Cloudflare's documentation says something other than local
-//! Wrangler does, the case carries the documented answer and the page, the
-//! form in memory must give that answer, and `docs/cloudflare.md` lists
-//! the case as not yet verified on Cloudflare.
-//!
-//! Run by `scripts/check edge`, inside `dev`, which serves the Worker and
-//! says where in `SPELTER_URL`.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -20,7 +6,6 @@ use spelter_cloudflare::worker::Service;
 use spelter_cloudflare::{d1, kv, queues, r2};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
-/// The calls' forms in memory.
 fn memory() -> CallsDeps {
     CallsDeps {
         token: spelter::SecretValue::new("local-test-value"),
@@ -34,9 +19,8 @@ fn memory() -> CallsDeps {
 }
 
 // https://developers.cloudflare.com/queues/platform/limits/ uses decimal KB.
-// Local refusals give only a generic error. Check that whole message and
-// the size detail supplied in memory independently, including the batch
-// which the local runtime accepts above the documented limit.
+// Local Wrangler refuses with a generic error, and accepts a batch above
+// the documented limit.
 fn documented_limits(call: &Call) -> Option<(Answer, Answer)> {
     let refusal = |message: String| Answer::Refused {
         kind: "Other".into(),
@@ -87,7 +71,6 @@ fn documented_limits(call: &Call) -> Option<(Answer, Answer)> {
     ))
 }
 
-/// `GET path` on the Worker `dev` serves, and the body.
 fn get(path: &str) -> Vec<u8> {
     let url = std::env::var("SPELTER_URL").expect("run inside dev, which sets SPELTER_URL");
     let address = url
@@ -144,9 +127,6 @@ fn get(path: &str) -> Vec<u8> {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "scripts/check edge runs it inside local Wrangler"]
 async fn every_capability_in_memory_answers_as_local_wrangler_does() {
-    // `SPELTER_PARITY_RECORDED` names a file of answers an earlier run
-    // recorded there, to compare the forms in memory again without a
-    // Worker, as when each is broken in turn to see that this test notices.
     let calls = worker_parity::the_calls();
     let recorded = std::env::var_os("SPELTER_PARITY_RECORDED");
     let (live, arrivals): (_, Option<Vec<Delivery>>) = match recorded
@@ -347,7 +327,6 @@ async fn check_deliveries(
     }
 }
 
-/// The list runs through the forms in memory alone, with no Worker.
 #[tokio::test(flavor = "current_thread")]
 async fn the_calls_run_in_memory() {
     let answers = worker_parity::run(&memory(), &worker_parity::the_calls()).await;

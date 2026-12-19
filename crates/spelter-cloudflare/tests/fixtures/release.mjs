@@ -1,5 +1,3 @@
-// The published entry and Wasm use workerd's AI binding. Only the service
-// that would process the inference request is replaced.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import Inbox from "./index.js";
 

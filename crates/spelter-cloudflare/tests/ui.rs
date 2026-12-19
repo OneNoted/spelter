@@ -1,5 +1,3 @@
-//! What a Worker cannot be, checked by the compiler, and what it can.
-
 #[test]
 fn compile_errors() {
     let cases = trybuild::TestCases::new();
