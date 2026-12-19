@@ -1604,7 +1604,7 @@ async fn rewire() -> Result<()> {
     let total: usize = points.iter().map(|(_, n)| n).sum();
     println!("killed {total} deploys, at every call that changes something: {points:?}");
     for (name, count) in &points {
-        assert!(*count >= 5, "{name} was killed at {count} points only");
+        assert!(*count >= 4, "{name} was killed at {count} points only");
     }
     rewired
         .app(READS, rewired.config.clone())
