@@ -86,9 +86,9 @@ impl Parts {
     }
 }
 
-/// A Deployment: long-running pods, rolled out one revision at a time. With
-/// a port it has a ClusterIP Service of the same name, which other workloads
-/// bind as [`Service<T>`](crate::Service).
+/// A Deployment rolls out long-running pods. [Rollouts can overlap](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rollover-aka-multiple-updates-in-flight).
+/// With a port it has a ClusterIP Service of the same name, which other
+/// workloads bind as [`Service<T>`](crate::Service).
 ///
 /// ```no_run
 /// use axum::{Router, routing::get};
@@ -171,13 +171,14 @@ struct Rollout {
 /// A Job: one run to completion, such as a database migration. Its name
 /// changes with its pod template, so a changed Job runs again. What depends
 /// on it waits until it has completed.
+/// <https://kubernetes.io/docs/concepts/workloads/controllers/job/#running-an-example-job>
 pub struct Job<B = Image> {
     parts: Parts,
     handler: Option<runtime::Process<B>>,
     first: bool,
 }
 
-/// A CronJob: a Job on a schedule. Overlapping runs are forbidden.
+/// A CronJob schedules Jobs with [overlapping runs forbidden](https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#concurrency-policy).
 pub struct CronJob<B = Image> {
     parts: Parts,
     handler: Option<runtime::Process<B>>,
@@ -293,6 +294,7 @@ impl CronJob<NoHandler> {
     /// A CronJob with this ID that runs on `schedule`, in cron syntax. Give
     /// it code with [`handler`](Self::handler) or an image with
     /// [`image`](Self::image).
+    /// <https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#schedule-syntax>
     pub fn new(id: impl Into<String>, schedule: impl Into<String>) -> Self {
         CronJob {
             parts: Parts::new(id),
@@ -345,6 +347,7 @@ impl<B> Deployment<B> {
     /// Own the replica count. Without this, Spelter never declares
     /// `spec.replicas`: Kubernetes starts one pod and `kubectl scale` or
     /// another controller may change the count without causing drift.
+    /// <https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#replicas>
     pub fn replicas(mut self, count: u32) -> Self {
         self.rollout.replicas = Some(count);
         self
@@ -358,13 +361,16 @@ impl<B> Deployment<B> {
         self.rollout.autoscaled = true;
         self
     }
-    /// How long a rollout may stall before Kubernetes marks it failed.
-    /// Must exceed three seconds. By default a rollout has two minutes.
+    /// How long a rollout may stall before Kubernetes reports a lack of progress.
+    /// Must exceed three seconds. Spelter defaults to two minutes.
+    /// <https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#progress-deadline-seconds>
     pub fn progress_deadline_seconds(mut self, seconds: u32) -> Self {
         self.rollout.progress_deadline_seconds = seconds;
         self
     }
-    /// Shut down old pods before starting new ones, for a single writer.
+    /// Terminate old pods before starting new ones during upgrades. This does
+    /// not prevent overlap when a pod is deleted manually.
+    /// <https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#recreate-deployment>
     pub fn recreate(mut self) -> Self {
         self.rollout.recreate = true;
         self
@@ -389,8 +395,9 @@ macro_rules! common {
                 self.parts.env.insert(key.into(), Variable::Plain(value.into()));
                 self
             }
-            /// Allow a single GET on a named ConfigMap through the Kubernetes
-            /// API. A pod that only reads configuration keys needs no API token.
+            /// Allow a single GET on a named ConfigMap through the Kubernetes API.
+            /// A pod that receives keys through environment variables needs no API token for them.
+            /// <https://kubernetes.io/docs/concepts/configuration/configmap/#configmaps-and-pods>
             pub fn read_config_map(mut self, name: &str) -> Self {
                 self.parts.read_maps.insert(name.into());
                 self
@@ -928,6 +935,7 @@ impl Namespace {
     }
 
     /// A named HTTP route. The cluster must have the selected ingress controller.
+    /// <https://kubernetes.io/docs/concepts/services-networking/ingress/#prerequisites>
     #[track_caller]
     pub fn ingress(
         &self,
@@ -1536,6 +1544,7 @@ fn rollout(
         bail!("declare a port for the readiness check");
     }
     // Pod Ready transition timestamps have whole-second precision.
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/time.go#L163-L173
     const MIN_READY: u32 = PROBE_SECONDS + 1;
     if rollout.progress_deadline_seconds <= MIN_READY {
         bail!("progress deadline must exceed {MIN_READY} seconds");
@@ -1552,8 +1561,8 @@ fn rollout(
             "minReadySeconds":min_ready,"progressDeadlineSeconds":rollout.progress_deadline_seconds,
             "selector":{"matchLabels":template["metadata"]["labels"]},"template":template}
     });
-    // Declaring the field makes this stack its owner, and server-side
-    // apply then refuses every plan once kubectl or an autoscaler scales.
+    // Applying replicas claims the field. Reapplying it can conflict after another manager scales.
+    // https://kubernetes.io/docs/reference/using-api/server-side-apply/#transferring-ownership
     match (rollout.replicas, rollout.autoscaled) {
         (Some(_), true) => {
             bail!("autoscaled Deployment {name} cannot also declare replicas")

@@ -72,8 +72,8 @@ pub(crate) struct Session {
     node_architectures: OnceCell<Vec<String>>,
 }
 
-/// A lazy client. Anonymous selections of the current context are intentionally
-/// unsupported. A context name is a selector, not the identity of the cluster.
+/// A lazy client. Select a [context](https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/#context) explicitly. Its name identifies
+/// a set of access parameters and can be reused for a different cluster.
 ///
 /// A program built to run in a pod names this type and never connects.
 #[derive(Clone)]
@@ -141,6 +141,7 @@ impl Kubernetes {
     /// Ask the API server which principal it authenticated and report the
     /// same endpoint and trust roots pinned by saved plans. The review
     /// object is virtual. Kubernetes does not store it.
+    /// <https://kubernetes.io/docs/reference/access-authn-authz/authentication/#self-subject-review-http-api>
     pub async fn identity(&self) -> Result<spelter::AuthIdentity> {
         use k8s_openapi::api::authentication::v1::SelfSubjectReview;
         let session = self.session().await?;

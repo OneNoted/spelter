@@ -5,7 +5,8 @@ use spelter::{Data, Declaration, Error, Input, RemovalPolicy, Resource, Result, 
 use crate::Kubernetes;
 
 pub(crate) const OWNER: &str = "spelter.run/owner";
-// Kubernetes copies a Deployment's annotations onto its ReplicaSets.
+// The Deployment controller copies our annotations to ReplicaSets but skips some built-in keys.
+// https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/deployment/util/deployment_util.go#L295-L328
 pub(crate) const STACK: &str = "spelter.run/stack";
 /// A single, public object with a stable name. There is deliberately no
 /// constructor for Secret bodies. Use a secretKeyRef or a mounted volume.
@@ -22,7 +23,8 @@ pub(crate) fn dns_label(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-/// Kubernetes applies the same syntax to Secret and ConfigMap keys.
+/// Kubernetes uses the same key validator for [Secrets](https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/core/validation/validation.go#L7765-L7776)
+/// and [ConfigMaps](https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/core/validation/validation.go#L7868-L7889).
 pub(crate) fn valid_data_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 253
@@ -175,6 +177,7 @@ impl Manifest {
             .unwrap_or(("", self.version()))
     }
     // Changing the API version of an object does not allocate another object.
+    // https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
     pub(crate) fn key(&self) -> String {
         key(
             self.group_version().0,
@@ -257,6 +260,7 @@ impl Manifest {
 /// Namespace declared as an object, since what is in it is not known here.
 /// A namespace from [`Namespace::dedicated`](crate::Namespace::dedicated)
 /// is kept only when something kept is declared in it.
+/// <https://helm.sh/docs/howto/charts_tips_and_tricks/#tell-helm-not-to-uninstall-a-resource>
 ///
 /// An ID names one object: a change of name, namespace, kind or API group
 /// of one that holds data is refused, and so is a change of kind into one

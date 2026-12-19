@@ -437,7 +437,6 @@ fn repeatable(sent: &[u8]) -> bool {
         && sent.windows(4).filter(|w| w == b"\r\n\r\n").count() == 1
 }
 
-/// most two seconds.
 async fn switched(
     rx: &mut tokio::sync::watch::Receiver<(u64, std::net::SocketAddr)>,
     generation: u64,

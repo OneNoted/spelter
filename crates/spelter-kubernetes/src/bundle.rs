@@ -80,6 +80,7 @@ impl Bundle {
 
     /// Permit CRDs and other cluster-wide resources. Deleting a CRD also
     /// deletes all its instances in other namespaces. This is opt-in.
+    /// <https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#delete-a-customresourcedefinition>
     pub fn allow_cluster_objects(mut self) -> Self {
         self.cluster = true;
         self
@@ -90,8 +91,8 @@ impl Bundle {
     }
 }
 
-/// Helm renders client-side. Spelter tracks the resulting objects, never
-/// treats a chart release as an opaque, all-or-nothing resource.
+/// `helm template` renders charts locally. Spelter tracks each resulting object.
+/// <https://helm.sh/docs/helm/helm_template/#synopsis>
 pub struct Chart {
     release: String,
     source: PathBuf,

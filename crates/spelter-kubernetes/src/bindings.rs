@@ -12,8 +12,8 @@ impl Host for Pod {
     type Env = ();
 }
 
-/// Access requested by one binding. Service discovery does not grant API
-/// access. Secret keys are mounted by kubelet, never read by Spelter.
+/// Access requested by one binding. Service discovery grants no API access.
+/// Kubernetes supplies [Secret keys as environment variables](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-environment-variables).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Access {
@@ -169,7 +169,8 @@ pub(crate) fn named_services() -> BTreeMap<String, String> {
     NAMED.with_borrow_mut(std::mem::take)
 }
 
-/// One mounted key. A client may be generic over the credential it needs.
+/// One [Secret key supplied through the environment](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-environment-variables).
+/// A client may be generic over the credential it needs.
 pub trait SecretKey: Bindings<Pod> {
     /// Whether consuming this key declares a new single-key Secret.
     const GENERATED: bool = false;
