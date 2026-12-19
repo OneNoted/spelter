@@ -166,7 +166,7 @@ struct Target {
 
 const WASM_BINDGEN_VERSION: &str = "0.2.130";
 
-/// Environment variable Cargo reads for `wasm32-unknown-unknown` target flags
+/// Environment variable Cargo reads for `wasm32-unknown-unknown` [target flags](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags)
 /// without applying them to host proc-macros or build scripts.
 const WASM_RUSTFLAGS: &str = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
 

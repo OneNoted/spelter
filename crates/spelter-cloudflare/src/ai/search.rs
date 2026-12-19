@@ -16,7 +16,7 @@ pub struct SearchInstanceAttrs {
     pub name: String,
 }
 
-/// An AI Search instance in the account's default namespace. Spelter
+/// An AI Search instance in the account's [default namespace](https://developers.cloudflare.com/ai-search/api/search/workers-binding/#instance-binding). Spelter
 /// does not create or change it: declare it with `cx.lookup`.
 #[spelter::resource("Cloudflare.AiSearch.Instance", attrs = SearchInstanceAttrs, provider = crate::Cloudflare)]
 pub struct SearchInstance {
@@ -28,7 +28,7 @@ pub struct SearchInstance {
 /// The capability to query the AI Search instance `S`.
 ///
 /// The binding is the whole instance: it also allows the instance's
-/// management operations, even when the handler only searches.
+/// [management operations](https://developers.cloudflare.com/ai-search/api/instances/workers-binding/#instance-methods), even when the handler only searches.
 pub struct Search<S> {
     instance: Instance,
     declared: PhantomData<fn() -> S>,
@@ -90,8 +90,7 @@ extern "C" {
     ) -> std::result::Result<::worker::js_sys::Promise, JsValue>;
 }
 
-/// Configuration reported by the bound instance. Status names can change
-/// as Cloudflare adds indexing phases.
+/// Configuration reported by the bound instance. [Status](https://developers.cloudflare.com/ai-search/api/instances/workers-binding/#info) tracks the indexing phase.
 #[derive(Debug, Deserialize)]
 pub struct SearchInfo {
     pub id: String,
@@ -172,7 +171,7 @@ impl<S> Search<S> {
         )?)
     }
 
-    /// Retrieve up to 50 passages with their scores and source keys.
+    /// Retrieve [up to 50 passages](https://developers.cloudflare.com/ai-search/api/search/workers-binding/#parameters) with their scores and source keys.
     pub async fn search(&self, query: &str, limit: u8) -> spelter::Result<SearchResults> {
         #[derive(Serialize)]
         struct Request<'a> {

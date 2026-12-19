@@ -22,7 +22,7 @@ use crate::worker::{Answer, Respond, Trigger, Worker, slot};
 pub struct Tick {
     /// The schedule that fired, as declared.
     pub cron: String,
-    /// When it was due, in milliseconds since the Unix epoch.
+    /// When it was due, in [milliseconds since the Unix epoch](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/#properties).
     pub scheduled_time: f64,
 }
 

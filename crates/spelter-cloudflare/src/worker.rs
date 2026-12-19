@@ -9,7 +9,7 @@
 //!   `workers.dev` address.
 //! - [`queues::Batch<Q>`](crate::queues::Batch): messages from the queue
 //!   `Q`. Adding the Worker makes it the consumer of `Q`. A Worker can
-//!   consume several queues, with one handler for each.
+//!   [consume several queues](https://developers.cloudflare.com/workers/wrangler/configuration/#queues), with one handler for each.
 //! - [`cron::Tick`](crate::cron::Tick): a schedule, set with
 //!   [`Draft::cron`].
 //!
@@ -160,7 +160,7 @@ impl Worker {
     ///
     /// Everything but the handlers has a default: Cloudflare's
     /// compatibility date that this version of Spelter was checked
-    /// against, private, Cloudflare's default limits.
+    /// against, private, [Cloudflare's default limits](https://developers.cloudflare.com/workers/platform/limits/#account-plan-limits).
     pub fn new<B: Bindings<Worker>>(id: impl Into<String>) -> Draft<B> {
         let mut declaration = Declaration::new(id);
         declaration.set::<String>("compatibility_date", COMPATIBILITY_DATE);
@@ -232,10 +232,9 @@ pub trait Trigger: Sized + 'static {
 /// every host.
 ///
 /// - HTTP: `spelter::Result<T>`, where `T` is a [`Response`] or text. An
-///   error answers 500 and is logged.
-/// - A batch or a tick: `spelter::Result<()>`. An error fails the run; for
-///   a batch, every message the handler did not acknowledge is delivered
-///   again.
+///   error [answers 500 and is logged](https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker-macros/src/event.rs#L109-L150).
+/// - A batch or a tick returns `spelter::Result<()>`. An error fails the run. For
+///   a batch, unacknowledged messages are [retried up to the queue's limit](https://developers.cloudflare.com/queues/configuration/batching-retries/#delivery-failure).
 #[diagnostic::on_unimplemented(
     message = "a handler of `{E}` cannot return `{Self}`",
     label = "not an answer to this event",
@@ -359,7 +358,7 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         draft.fill()
     }
 
-    /// The Cloudflare compatibility date, which pins runtime behavior.
+    /// The Cloudflare [compatibility date](https://developers.cloudflare.com/workers/configuration/compatibility-dates/#setting-compatibility-date), which pins runtime behavior.
     pub fn compatibility_date(mut self, date: &str) -> Self {
         self.worker
             .declaration
@@ -380,7 +379,7 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
     }
 
     /// Keep the Worker's log lines on Cloudflare, or not. Invocation logs
-    /// stay off. Omit to keep Cloudflare's default.
+    /// stay off. Omit to keep [Cloudflare's default](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#enable-workers-logs).
     pub fn logs(mut self, enabled: bool) -> Self {
         self.worker.declaration.set::<bool>("logs", enabled);
         self
@@ -458,9 +457,8 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
 }
 
 impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
-    /// Serve the Worker on the internet at its `workers.dev` address. Only
-    /// a Worker with an HTTP handler can be public. Without this, a
-    /// Worker is reached only through service bindings and its triggers.
+    /// Serve the Worker at its [`workers.dev` address](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/#configure-workersdev).
+    /// This requires an HTTP handler. Custom domains are configured separately.
     pub fn public(mut self) -> Self {
         self.worker.declaration.set::<bool>("public", true);
         self
@@ -468,7 +466,7 @@ impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
 
     /// Serve the Worker at this hostname, in a zone of the account: the
     /// apex of the zone or any name below it, such as `api.example.com`.
-    /// Cloudflare manages the DNS record and the certificate. The plan
+    /// Cloudflare manages the [DNS record and the certificate](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#background). The plan
     /// shows the domain as a resource of its own.
     pub fn domain(mut self, hostname: &str) -> Self {
         self.worker.domains.push(hostname.to_owned());
@@ -512,7 +510,7 @@ pub struct Domain {
 }
 
 impl<B: 'static, F, Q> Draft<B, F, Q, slot::Taken> {
-    /// Run the scheduled handler on this cron schedule, in UTC, such as
+    /// Run the scheduled handler on this cron schedule, [in UTC](https://developers.cloudflare.com/workers/configuration/cron-triggers/#background), such as
     /// `*/5 * * * *`. Call again for more than one schedule; the handler's
     /// [`Tick`] says which one fired.
     pub fn cron(mut self, schedule: &str) -> Self {

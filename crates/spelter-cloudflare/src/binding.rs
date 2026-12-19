@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use spelter::Input;
 
 /// One binding of a Worker, as its upload metadata names it. It carries
-/// identifiers and public text only: a Secrets Store reference names the
+/// identifiers and public text only. A [Secrets Store reference](https://developers.cloudflare.com/secrets-store/integrations/workers/#2-bind-an-account-secret-to-your-worker) names the
 /// store and the secret, never its value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -53,7 +53,7 @@ pub struct Allowed {
 /// What a Worker's trigger asks for beside its bindings. A queue consumer
 /// is not something the code reads from its environment: Cloudflare
 /// delivers the queue's batches to the Worker, and tells it which queue a
-/// batch is from by the queue's name. How the queue is delivered belongs
+/// batch is from by the [queue's name](https://developers.cloudflare.com/queues/configuration/javascript-apis/#messagebatch). How the queue is delivered belongs
 /// to the consumer, a resource of its own, so that changing it changes
 /// only the consumer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

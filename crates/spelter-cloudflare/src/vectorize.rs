@@ -75,7 +75,7 @@ pub enum MetadataType {
 /// A Vectorize v2 index.
 #[spelter::resource("Cloudflare.Vectorize.Index", attrs = IndexAttrs, provider = crate::Cloudflare)]
 pub struct Index {
-    /// The number of values in each vector, from 1 to 1536. Changing it
+    /// The number of values in each vector, from 1 to [1536](https://developers.cloudflare.com/vectorize/platform/limits/). Changing it
     /// replaces the index.
     #[prop(required, immutable)]
     pub dimensions: u32,
@@ -89,14 +89,14 @@ pub struct Index {
     /// A description shown in the dashboard.
     #[prop(immutable)]
     pub description: Option<String>,
-    /// Metadata properties queries can filter on, at most ten. Adding or
+    /// Metadata properties queries can filter on, [at most ten](https://developers.cloudflare.com/vectorize/platform/limits/). Adding or
     /// removing one changes the index in place.
     pub metadata_indexes: BTreeMap<String, MetadataType>,
 }
 
 /// The capability to query and change the vectors of the index `I`.
 ///
-/// A Vectorize binding gives the Worker the whole index, writes included,
+/// A [Vectorize binding](https://developers.cloudflare.com/vectorize/reference/client-api/#operations) gives the Worker the whole index, writes included,
 /// even when the handler only queries it.
 ///
 /// With the `testing` feature, [`Vectors::memory`] gives an index in
@@ -493,7 +493,7 @@ impl<I> Vectors<I> {
         unreachable!("an index is in memory only in a test")
     }
 
-    /// Insert new records without replacing existing IDs.
+    /// [Insert new records](https://developers.cloudflare.com/vectorize/reference/client-api/#insert-vectors) without replacing existing IDs.
     pub async fn insert(&self, vectors: &[Vector<'_, impl Serialize>]) -> spelter::Result<String> {
         check_batch(vectors)?;
         match &self.backend {
@@ -519,7 +519,7 @@ impl<I> Vectors<I> {
     }
 
     /// Replace entire vectors, including their metadata. Returns the accepted
-    /// mutation ID. Remote indexing finishes asynchronously.
+    /// mutation ID. [Remote indexing finishes asynchronously](https://developers.cloudflare.com/vectorize/reference/client-api/#upsert-vectors).
     pub async fn upsert(&self, vectors: &[Vector<'_, impl Serialize>]) -> spelter::Result<String> {
         check_batch(vectors)?;
         match &self.backend {
@@ -542,7 +542,7 @@ impl<I> Vectors<I> {
         }
     }
 
-    /// Queue deletion by vector ID. Returns the accepted mutation ID.
+    /// Queue [deletion by vector ID](https://developers.cloudflare.com/vectorize/reference/client-api/#delete-vectors-by-id). Returns the accepted mutation ID.
     pub async fn delete(&self, ids: &[&str]) -> spelter::Result<String> {
         validate_ids(ids.iter().copied())?;
         match &self.backend {

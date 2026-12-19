@@ -1,5 +1,5 @@
 //! Secrets Store: a secret someone else keeps in the account's store,
-//! which a Worker reads at run time.
+//! which a Worker [reads at run time](https://developers.cloudflare.com/secrets-store/integrations/workers/#3-access-the-secret-on-the-env-object).
 //!
 //! This is not how a program declares a secret of its own. That is
 //! `spelter::secret!`, read through a `spelter::SecretValue<S>` field, on
@@ -64,7 +64,7 @@ pub struct Secret {
 
 /// The capability to read the Secrets Store secret `S` at run time. The
 /// binding names the store and the secret; Cloudflare gives the Worker the
-/// value when it asks, with [`Read::get`].
+/// value [when it asks](https://developers.cloudflare.com/secrets-store/integrations/workers/#call-get-on-the-binding-variable), with [`Read::get`].
 pub struct Read<S> {
     store: ::worker::SecretStore,
     declared: PhantomData<fn() -> S>,

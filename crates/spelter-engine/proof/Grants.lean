@@ -78,6 +78,8 @@ def Statement.allows (st : Statement) (a : Action) (t : Target) : Bool :=
     | _ => false
   | .publicUrl => false -- caller access is checked separately
 
+-- A public Lambda function URL allows callers outside the stack to invoke the function.
+-- https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html#urls-auth-none
 def Grant.allows (g : Grant) (who : String) (a : Action) (t : Target) : Bool :=
   (decide (g.id = who) && g.statement.allows a t) ||
   (g.statement.exposes && t == .resource g.id && (a == .invokeFunctionUrl || a == .invokeFunction))

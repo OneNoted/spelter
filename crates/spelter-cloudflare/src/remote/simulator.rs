@@ -4,16 +4,10 @@
 //! Cloudflare's API reference describes them. Tests inspect and edit its
 //! state directly, as someone out of band would.
 //!
-//! Where the reference says something a careless client gets wrong, the
-//! simulator does it too: lists come in pages, a list of D1 databases
-//! leaves out read replication, a delete of a queue, a consumer or a
-//! domain answers without a `result`, a queue takes one consumer, a
-//! bucket that holds objects cannot be deleted, a Worker that a domain, a
-//! queue or another Worker's service binding still uses cannot be deleted
-//! without `force`, the deprecated script version endpoint carries no
-//! annotations, the list of R2 buckets continues by cursor, and Vectorize
-//! applies metadata index changes later. Of the deprecated script
-//! endpoints it answers only those Spelter still calls.
+//! The [D1 list schema](https://developers.cloudflare.com/api/d1/methods/list/) omits replication settings. [R2 lists](https://developers.cloudflare.com/api/r2/buckets/methods/list/) use cursors.
+//! [Consumer deletion](https://developers.cloudflare.com/api/queues/consumers/methods/delete/) returns no `result`. [Nonempty buckets](https://developers.cloudflare.com/r2/buckets/delete-buckets/#behavior) and
+//! [Workers with service references](https://developers.cloudflare.com/api/workers/methods/delete/) cannot be deleted by default. Vectorize
+//! [applies metadata changes asynchronously](https://developers.cloudflare.com/api/vectorize/metadata-indexes/methods/create/).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -75,8 +69,7 @@ pub struct Index {
 /// A Worker script as uploaded.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
-    /// The metadata of the last upload, without the text of its secrets,
-    /// which Cloudflare never returns.
+    /// The metadata as uploaded, without [secret values](https://developers.cloudflare.com/workers/configuration/secrets/#compare-secrets-and-environment-variables).
     pub metadata: Value,
     /// The text of each secret binding the last upload carried.
     pub secrets: BTreeMap<String, String>,
@@ -113,7 +106,7 @@ impl Script {
 #[derive(Default)]
 pub struct Account {
     pub scripts: BTreeMap<String, Script>,
-    /// Queue ID to the Worker it delivers to. A queue has one consumer.
+    /// Queue ID to the Worker it delivers to. A queue has [one consumer](https://developers.cloudflare.com/queues/reference/how-queues-works/#create-a-consumer-worker).
     pub consumers: BTreeMap<String, Consumer>,
     /// The account's `workers.dev` subdomain.
     pub subdomain: Option<String>,
@@ -707,7 +700,9 @@ impl Account {
                 })),
                 None => fail(404, 10007),
             },
-            // Deprecated, and what Wrangler still calls.
+            // Wrangler still posts to this deprecated endpoint.
+            // https://developers.cloudflare.com/api/workers/legacy/scripts/subdomain/methods/create/
+            // https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/deploy-helpers/src/triggers/deploy.ts#L824-L840
             ("POST", ["workers", "scripts", name, "subdomain"]) => {
                 let Some(script) = self.scripts.get_mut(*name) else {
                     return fail(404, 10007);

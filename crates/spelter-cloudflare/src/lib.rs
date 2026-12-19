@@ -112,10 +112,9 @@ pub use website::{BrowserWasm, Website, WorkerBuild};
 
 /// Write a line to the Worker's log, formatted like `format!`.
 ///
-/// On Cloudflare the line is a `console.log` entry in the Worker's logs,
-/// in local Wrangler it is printed in the terminal, and in a native test
-/// it goes to standard error. `println!` does none of these in a Worker:
-/// WebAssembly has no standard output there.
+/// On Cloudflare the line is a [custom log entry](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#custom-logs). In local Wrangler
+/// it goes to the terminal, and in a native test to standard error.
+/// [`println!` does nothing on this Wasm target](https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html#wasm32-unknown-unknown).
 ///
 /// ```
 /// spelter_cloudflare::log!("{} changed", "shopping");

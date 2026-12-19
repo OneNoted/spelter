@@ -57,24 +57,23 @@ pub enum StorageClass {
 
 #[spelter::resource("Cloudflare.R2.Bucket", attrs = BucketAttrs, provider = crate::Cloudflare)]
 pub struct Bucket {
-    /// The bucket's name: lowercase letters, digits and hyphens. Generated
+    /// The bucket's name: [lowercase letters, digits and hyphens](https://developers.cloudflare.com/r2/buckets/create-buckets/). Generated
     /// from the stack, stage and ID if omitted. Changing it replaces the
     /// bucket.
     #[prop(immutable)]
     pub name: Option<String>,
-    /// Where to place the bucket, such as `weur` or `enam`. Cloudflare
+    /// Where to place the bucket, such as [`weur` or `enam`](https://developers.cloudflare.com/r2/reference/data-location/#location-hints). Cloudflare
     /// chooses if omitted. Changing it replaces the bucket.
     #[prop(immutable)]
     pub location: Option<String>,
-    /// The storage class new objects get. `Standard` if omitted.
+    /// The storage class new objects get. [`Standard`](https://developers.cloudflare.com/r2/buckets/storage-classes/#standard-storage) if omitted.
     pub storage_class: Option<StorageClass>,
 }
 
 /// The capability to read, write, list and delete the objects of the
 /// bucket `B`.
 ///
-/// An R2 binding gives the Worker the whole bucket; Cloudflare has no
-/// narrower binding.
+/// An [R2 binding](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/#bucket-method-definitions) gives the Worker access to the whole bucket.
 ///
 /// With the `testing` feature, [`Objects::memory`] gives a bucket in
 /// memory, so a handler can be called in a native test.
@@ -237,7 +236,7 @@ impl<B> Objects<B> {
         }
     }
 
-    /// workers-rs's binding, for what these methods leave out, such as
+    /// [workers-rs's binding](https://docs.rs/worker/0.9.0/worker/struct.Bucket.html#method.create_multipart_upload), for what these methods leave out, such as
     /// ranges, conditions and multipart uploads. `None` for a bucket in
     /// memory.
     pub fn binding(&self) -> Option<&::worker::Bucket> {

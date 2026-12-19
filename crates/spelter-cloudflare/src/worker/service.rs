@@ -11,7 +11,7 @@ use crate::binding::{Allow, binding_name_of};
 /// The capability to call the Worker `W` over HTTP, and no other.
 ///
 /// `W` is a Worker declared with `declare!`, and it must have an HTTP
-/// handler. The call goes from Worker to Worker inside Cloudflare: `W`
+/// handler. The call goes [from Worker to Worker inside Cloudflare](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/#about-service-bindings): `W`
 /// needs no public address, and nothing else can reach it this way. The
 /// binding is named after `W`, so `Service<Api>` is `API`.
 ///
@@ -48,16 +48,15 @@ use crate::binding::{Allow, binding_name_of};
 /// it is given, so a handler can be called in a native test. It sees the
 /// same URL the Worker would, and the caller sees what a deployed caller
 /// does: an error of the function is a `500` with the body `INTERNAL
-/// SERVER ERROR`, as the runtime answers a failed handler.
+/// SERVER ERROR`, as [workers-rs answers by default](https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker-macros/src/event.rs#L109-L113).
 pub struct Service<W> {
     target: Target,
     worker: PhantomData<fn() -> W>,
 }
 
 /// The origin a request through a service binding gets when it names only
-/// a path. Cloudflare's runtime needs a full URL and hands the request to
-/// the bound Worker whatever its host; `.invalid` is reserved, so it can
-/// never be mistaken for a real address.
+/// a path. A [service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/http/) needs a full URL, but the binding selects
+/// the Worker. The [reserved `.invalid` domain](https://www.rfc-editor.org/rfc/rfc6761.html#section-6.4) cannot name a real host.
 pub const SERVICE_ORIGIN: &str = "https://service.invalid";
 
 fn absolute(mut request: Request) -> Request {
@@ -125,7 +124,7 @@ impl<W> Service<W> {
     /// A service that answers each request with `answer`, for a native
     /// test: `Service::answering(move |request| api(&deps, request))`
     /// calls the target Worker's own handler. An error `answer` returns
-    /// reaches the caller as a `500`, as from a deployed Worker.
+    /// reaches the caller as a `500`, as in [workers-rs](https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker-macros/src/event.rs#L109-L113).
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn answering<F, Fut>(answer: F) -> Self
     where
@@ -152,9 +151,9 @@ impl<W> Service<W> {
                     .map_err(crate::refusal::worker)?;
                 Ok(Response::from(response.map(Body::stream)))
             }
-            // A handler's error reaches the caller as the runtime answers
-            // it: 500, `INTERNAL SERVER ERROR`, no content type. The
-            // error itself stays in the bound Worker.
+            // workers-rs hides the handler error behind a generic 500 with no content type.
+            // https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker-macros/src/event.rs#L109-L113
+            // https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker/src/response.rs#L119-L129
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Target::Answering(answer) => {
                 use http_body::Body as _;

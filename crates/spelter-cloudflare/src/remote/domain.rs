@@ -7,7 +7,7 @@ use spelter::{
 
 use super::{Cloudflare, Service, api::Api, validate_id};
 
-/// A single Worker custom domain. Cloudflare manages its DNS and certificate.
+/// A single Worker custom domain. Cloudflare manages its [DNS and certificate](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#background).
 /// No zone-wide route replacement or DNS override is performed.
 #[spelter::resource("Cloudflare.CustomDomain", attrs=DomainAttrs, provider=Cloudflare)]
 pub struct CustomDomain {
@@ -86,7 +86,8 @@ impl CustomDomainProps {
         if records.next().is_some() {
             return Err(Error::conflict("multiple Workers match this hostname"));
         }
-        // Worker domain IDs are opaque and can differ in length from zone IDs.
+        // The reference specifies no fixed length for the domain ID.
+        // https://developers.cloudflare.com/api/workers/domains/methods/get/
         if record.id.is_empty() || !record.id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::invalid("invalid Worker domain ID"));
         }

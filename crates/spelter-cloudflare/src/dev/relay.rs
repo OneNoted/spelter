@@ -1,7 +1,5 @@
-//! Local Wrangler runs no schedule by itself. Its own advice,
-//! `curl .../cdn-cgi/local/scheduled`, reaches only the first Worker of a
-//! session, so for a stack whose scheduled Worker is another it runs
-//! nothing. Wrangler's local explorer takes the Worker by name.
+//! [Wrangler does not run schedules automatically](https://developers.cloudflare.com/workers/configuration/cron-triggers/#test-cron-triggers-locally). The local port serves
+//! the [first Worker](https://developers.cloudflare.com/workers/local-development/multi-workers/#single-dev-command). [Local Explorer](https://developers.cloudflare.com/workers/configuration/cron-triggers/#use-the-local-explorer-api) can target any Worker by name.
 
 use std::path::Path;
 

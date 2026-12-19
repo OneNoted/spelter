@@ -37,8 +37,8 @@
 //!
 //! A Worker whose handler takes a [`Batch<Q>`] is `Q`'s consumer: adding
 //! it declares the [`Consumer`] beside it, and the plan says it may
-//! consume `Q`. A Worker can consume several queues, one handler each,
-//! and a queue has one consumer. How a queue's messages are delivered is
+//! consume `Q`. A Worker can [consume several queues](https://developers.cloudflare.com/workers/wrangler/configuration/#queues), one handler each,
+//! and a queue has [one consumer](https://developers.cloudflare.com/queues/reference/how-queues-works/#create-a-consumer-worker). How a queue's messages are delivered is
 //! set right after its handler:
 //!
 //! ```no_run
@@ -104,11 +104,11 @@ pub struct QueueProps {
     /// Omit for a name generated from the stack, stage and ID.
     #[serde(default)]
     pub name: Option<String>,
-    /// Seconds every message waits before delivery. Cloudflare's default
+    /// Seconds every message waits before delivery. [Cloudflare's default](https://developers.cloudflare.com/queues/configuration/configure-queues/#queue-configuration)
     /// if omitted.
     #[serde(default)]
     pub delivery_delay: Option<u32>,
-    /// Seconds an unconsumed message is kept. Cloudflare's default if
+    /// Seconds an unconsumed message is kept. [Cloudflare's default](https://developers.cloudflare.com/queues/configuration/configure-queues/#queue-configuration) if
     /// omitted.
     #[serde(default)]
     pub message_retention_period: Option<u32>,
@@ -187,8 +187,8 @@ spelter::__listed!(Queue<()>);
 
 /// The capability to send messages to the queue `Q`, and to no other.
 ///
-/// A Cloudflare producer binding can only send; it cannot read or delete
-/// messages. The binding is named after `Q`.
+/// A [producer binding](https://developers.cloudflare.com/queues/configuration/javascript-apis/#queue) can send messages and read queue metrics.
+/// It cannot read or delete messages. The binding is named after `Q`.
 ///
 /// With the `testing` feature, [`Send::memory`] gives one that keeps what
 /// is sent, for a native test to read back with [`Send::sent`].
@@ -383,13 +383,10 @@ pub struct ConsumerAttrs {
 /// for the queue declares it beside itself, as `ApiChangesConsumer` for
 /// the Worker `Api` and the queue `Changes`; it is never declared by hand.
 ///
-/// A queue has at most one consumer. A program in which two Workers
-/// consume one queue fails when it has finished, before anything is
-/// planned or built, and says which. To move a queue to another Worker
-/// without a moment in which nothing consumes it, rename the Worker with
-/// `renamed_from`, or give the new Worker's handler for the queue
-/// `.consumer_renamed_from("Old")`, naming the Worker that had it: the
-/// consumer is then changed in place to deliver to the new script.
+/// A queue has [at most one consumer](https://developers.cloudflare.com/queues/reference/how-queues-works/#create-a-consumer-worker). A program in which two Workers
+/// consume one queue fails before planning or building. To [update the consumer](https://developers.cloudflare.com/api/queues/consumers/methods/replace/)
+/// in place, rename the Worker with `renamed_from` or call
+/// `.consumer_renamed_from("Old")` on the new handler.
 #[spelter::resource("Cloudflare.Queue.Consumer", attrs = ConsumerAttrs, provider = crate::Cloudflare)]
 pub struct Consumer {
     /// The name of the queue. Changing it replaces the consumer.
@@ -398,17 +395,17 @@ pub struct Consumer {
     /// The Worker script the queue delivers to.
     #[prop(required)]
     pub script: String,
-    /// The most messages in one batch, 1 through 100.
+    /// The most messages in one batch, [1 through 100](https://developers.cloudflare.com/queues/configuration/batching-retries/#batch-settings).
     pub batch_size: Option<u32>,
-    /// The longest a batch waits to fill, in seconds, 0 through 60.
+    /// The longest a batch waits to fill, in seconds, [0 through 60](https://developers.cloudflare.com/queues/configuration/batching-retries/#batch-settings).
     pub batch_window: Option<u32>,
-    /// How often a message is retried, 0 through 100.
+    /// How often a message is retried, [0 through 100](https://developers.cloudflare.com/queues/platform/limits/).
     pub max_retries: Option<u32>,
-    /// How long a retried message waits, in seconds, 0 through 86,400.
+    /// How long a retried message waits, in seconds, [0 through 86,400](https://developers.cloudflare.com/queues/configuration/batching-retries/#delay-messages).
     pub retry_delay: Option<u32>,
-    /// The most batches handled at once, 1 through 250.
+    /// The most batches handled at once, [1 through 250](https://developers.cloudflare.com/queues/configuration/consumer-concurrency/#set-concurrency-settings-in-the-cloudflare-dashboard).
     pub max_concurrency: Option<u32>,
-    /// The name of the queue that receives messages that ran out of
+    /// The name of the [queue](https://developers.cloudflare.com/queues/configuration/batching-retries/#delivery-failure) that receives messages that ran out of
     /// retries.
     pub dead_letter_queue: Option<String>,
 }
@@ -446,8 +443,7 @@ pub(crate) struct Settings {
     former: Vec<String>,
 }
 
-/// Each setting with the range Cloudflare's API reference for queue
-/// consumers and its limits give it.
+/// [Queue limits](https://developers.cloudflare.com/queues/platform/limits/) and [batch settings](https://developers.cloudflare.com/queues/configuration/batching-retries/#batch-settings) constrain consumer configuration.
 const RANGES: [(&str, u32, u32, &str); 5] = [
     ("batch_size", 1, 100, "messages"),
     ("batch_window", 0, 60, "seconds"),
@@ -579,7 +575,7 @@ fn declare_consumer<Q, T>(
 
 /// How the queue of the latest queue handler is delivered. These methods
 /// exist only right after a handler that takes a [`Batch`], and set how
-/// that handler's queue reaches the Worker. Cloudflare's defaults hold for
+/// that handler's queue reaches the Worker. [Cloudflare's defaults](https://developers.cloudflare.com/queues/configuration/configure-queues/#consumer-worker-configuration) hold for
 /// what is not set.
 impl<B, F, Q, Rest, S, T> Draft<B, F, (Q, Rest), S>
 where
@@ -595,7 +591,7 @@ where
             .settings
     }
 
-    /// The most messages in one batch, 1 through 100. Cloudflare's default
+    /// The most messages in one batch, [1 through 100](https://developers.cloudflare.com/queues/configuration/batching-retries/#batch-settings). Cloudflare's default
     /// is 10.
     pub fn batch_size(mut self, messages: u32) -> Self {
         self.settings().batch_size = Some(messages);
@@ -603,14 +599,14 @@ where
     }
 
     /// The longest Cloudflare waits for a batch to fill before it delivers
-    /// it, in seconds, 0 through 60. Cloudflare's default is 5.
+    /// it, in seconds, [0 through 60](https://developers.cloudflare.com/queues/configuration/batching-retries/#batch-settings). Cloudflare's default is 5.
     pub fn batch_window(mut self, seconds: u32) -> Self {
         self.settings().batch_window = Some(seconds);
         self
     }
 
     /// How often a message whose batch failed, or that the handler
-    /// retried, is delivered again, 0 through 100. Cloudflare's default is
+    /// retried, is delivered again, 0 through 100. [Cloudflare's default](https://developers.cloudflare.com/queues/configuration/configure-queues/#consumer-worker-configuration) is
     /// 3. After that it goes to the [dead-letter queue](Self::dead_letter_queue),
     /// or is dropped.
     pub fn max_retries(mut self, retries: u32) -> Self {
@@ -619,21 +615,21 @@ where
     }
 
     /// How long a retried message waits before it is delivered again, in
-    /// seconds, 0 through 86,400.
+    /// seconds, [0 through 86,400](https://developers.cloudflare.com/queues/configuration/batching-retries/#delay-messages).
     pub fn retry_delay(mut self, seconds: u32) -> Self {
         self.settings().retry_delay = Some(seconds);
         self
     }
 
     /// The most batches of this queue the Worker handles at once, 1
-    /// through 250. Without it, Cloudflare scales to its own limit.
+    /// [through 250](https://developers.cloudflare.com/queues/configuration/consumer-concurrency/#limit-concurrency). Without it, Cloudflare scales to its own limit.
     pub fn max_concurrency(mut self, batches: u32) -> Self {
         self.settings().max_concurrency = Some(batches);
         self
     }
 
     /// Send messages that ran out of retries to the queue `D`, which
-    /// carries the same messages. Without one, they are dropped.
+    /// carries the same messages. Without one, [they are dropped](https://developers.cloudflare.com/queues/configuration/batching-retries/#delivery-failure).
     pub fn dead_letter_queue<D>(mut self) -> Self
     where
         D: Declare<Resource = Queue<T>> + Default + 'static,
@@ -647,10 +643,8 @@ where
     /// a leading slash starts at the root of the stack. Call it repeatedly
     /// with the most recent Worker first.
     ///
-    /// The consumer then delivers to this Worker from the moment it is
-    /// deployed, and the queue is never without one. Renaming a Worker
-    /// keeps its consumers without this; it is for another Worker taking
-    /// the queue over.
+    /// Spelter [updates the existing consumer](https://developers.cloudflare.com/api/queues/consumers/methods/replace/) to target this Worker.
+    /// Renaming the same Worker preserves its consumers without this method.
     pub fn consumer_renamed_from(mut self, previous: impl Into<String>) -> Self {
         self.settings().former.push(previous.into());
         self
@@ -700,8 +694,8 @@ impl Delivered {
 ///
 /// A Worker whose handler takes one is `Q`'s consumer. The handler returns
 /// `spelter::Result<()>`. When it returns `Ok`, every message is
-/// acknowledged except those it retried; when it fails, every message it
-/// did not acknowledge is delivered again. Acknowledge or retry one
+/// acknowledged except those it retried. On failure, unacknowledged messages
+/// are [subject to the retry limit](https://developers.cloudflare.com/queues/configuration/batching-retries/#delivery-failure). Acknowledge or retry one
 /// message with [`Message::ack`] and [`Message::retry`]; the first of the
 /// two wins, as [Cloudflare documents](https://developers.cloudflare.com/queues/configuration/batching-retries/).
 /// [`Batch::process`] does this for each message.
@@ -891,7 +885,7 @@ fn retry(item: &Item, marks: &Marks) {
 pub struct Message<'a, T> {
     /// The ID Cloudflare gave the message.
     pub id: String,
-    /// How many times it has been delivered, this time included.
+    /// How many times it has been delivered, [this time included](https://developers.cloudflare.com/queues/configuration/javascript-apis/#message).
     pub attempts: u32,
     /// The message.
     pub body: T,
@@ -901,13 +895,13 @@ pub struct Message<'a, T> {
 
 impl<T> Message<'_, T> {
     /// Acknowledge the message, so that it is not delivered again even if
-    /// the handler later fails. Ignored if the message was retried first.
+    /// the handler later fails. Ignored if the message was [retried first](https://developers.cloudflare.com/queues/configuration/batching-retries/#explicit-acknowledgement-and-retries).
     pub fn ack(&self) {
         ack(self.item, self.marks);
     }
 
     /// Deliver the message again later, even if the handler succeeds.
-    /// Ignored if the message was acknowledged first.
+    /// Ignored if the message was [acknowledged first](https://developers.cloudflare.com/queues/configuration/batching-retries/#explicit-acknowledgement-and-retries).
     pub fn retry(&self) {
         retry(self.item, self.marks);
     }

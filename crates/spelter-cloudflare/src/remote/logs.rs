@@ -122,7 +122,8 @@ pub(super) fn source(
                 }
             }
             if !query.tail { break; }
-            // Workers Logs can arrive after the initial query.
+            // Cloudflare estimates 15–60 seconds of ingestion delay for Workers Logs.
+            // https://developers.cloudflare.com/workers/observability/logs/workers-logs/#view-logs-from-the-dashboard
             from = from.max(to.saturating_sub(30_000));
             seen.retain(|_, time| *time >= from);
             tokio::time::sleep(Duration::from_secs(5)).await;

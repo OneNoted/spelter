@@ -129,7 +129,7 @@ fn attrs(account: &str, queue: &QueueRecord, consumer: &ConsumerRecord) -> Consu
     }
 }
 
-/// A setting left out takes Cloudflare's default.
+/// A setting left out takes [Cloudflare's default](https://developers.cloudflare.com/queues/configuration/configure-queues/#consumer-worker-configuration).
 fn body(props: &ConsumerProps) -> Value {
     let mut settings = json!({});
     for (key, value) in [
@@ -310,8 +310,8 @@ impl Cloudflare {
                 existing
             }
             Some(existing) if recorded == Some(&existing.consumer_id) => {
-                // A queue keeps delivering while its consumer moves to
-                // another script or changes its settings.
+                // The API replaces the consumer by ID in one request.
+                // https://developers.cloudflare.com/api/queues/consumers/methods/replace/
                 api.send(
                     api.request(Method::PUT, &format!("{path}/{}", existing.consumer_id))
                         .json(&body(props)),

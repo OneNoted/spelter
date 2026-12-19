@@ -167,8 +167,9 @@ impl BrowserWasm {
                 "--target".as_ref(),
                 "web".as_ref(),
                 "--no-typescript".as_ref(),
-                // A source install and an official binary can stamp different
-                // build IDs even when the bindgen version and code match.
+                // The producers section can include a build revision alongside the wasm-bindgen version.
+                // https://github.com/wasm-bindgen/wasm-bindgen/blob/c93b8ae848d4d9e6beaeaf9516e18a7cadd818a2/crates/cli-support/src/lib.rs#L508-L510
+                // https://github.com/wasm-bindgen/wasm-bindgen/blob/c93b8ae848d4d9e6beaeaf9516e18a7cadd818a2/crates/shared/src/lib.rs#L405-L413
                 "--remove-producers-section".as_ref(),
                 "--out-dir".as_ref(),
                 dir.as_os_str(),

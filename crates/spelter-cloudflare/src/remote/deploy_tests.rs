@@ -257,8 +257,9 @@ mod every_binding {
         .unwrap();
         let expected =
             super::super::tests::dry_run(path, &config, &["--secrets-file", "secrets.json"]);
-        // Wrangler still names a D1 database with `id`, which Cloudflare's
-        // API reference marks deprecated in favour of `database_id`.
+        // Wrangler sends the D1 binding as `id`. The API reference deprecates it in favor of `database_id`.
+        // https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/deploy-helpers/src/deploy/helpers/create-worker-upload-form.ts#L342-L346
+        // https://developers.cloudflare.com/api/workers/legacy/scripts/methods/update/
         let mut expected_bindings = bindings(&expected);
         for binding in &mut expected_bindings {
             if binding["type"] == "d1" {
@@ -272,6 +273,7 @@ mod every_binding {
             assert_eq!(ours[field], expected[field], "{field}");
         }
         // Wrangler keeps the secrets an upload leaves out.
+        // https://developers.cloudflare.com/workers/configuration/secrets/#upload-secrets-alongside-code
         assert_eq!(
             expected["keep_bindings"],
             json!(["secret_text", "secret_key"])
