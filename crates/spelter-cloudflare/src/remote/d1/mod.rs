@@ -231,8 +231,8 @@ impl Guard {
         let owner = &self.owner;
         let _writing = self.store.write.lock().await;
         let mut cached = self.archive.lock().await;
-        let mut archive = match cached.as_ref() {
-            Some(existing) => existing.clone(),
+        let mut archive = match cached.take() {
+            Some(existing) => existing,
             None => self.store.snapshot(stack, stage, Some(owner)).await?,
         };
         change(&mut archive)?;
@@ -247,14 +247,10 @@ impl Guard {
             .access
             .query("write", &[stack, stage, owner, &data])
             .await;
-        if let Ok(rows) = &result
-            && rows.len() == 1
-        {
+        if result?.len() == 1 {
             *cached = Some(archive);
             return Ok(());
         }
-        *cached = None;
-        result?;
         Err(Error::conflict(format!("lost lock for {stack}/{stage}")))
     }
 }
@@ -743,4 +739,65 @@ async fn d1_caches_archive_across_edits_and_skips_redundant_reads() {
     assert_eq!(noop_plan, 3);
     assert_eq!(noop_deploy, 5);
     assert_eq!(destroy, 27);
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_d1_write_that_was_cancelled_or_failed_is_read_again_before_the_next_edit() {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+    let db = std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap());
+    let server = MockServer::start().await;
+    let committed = Arc::new(tokio::sync::Notify::new());
+    let signal = committed.clone();
+    let writes = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(path("/query"))
+        .respond_with(move |req: &Request| {
+            let body: Value = req.body_json().unwrap();
+            let sql = body["sql"].as_str().unwrap();
+            let params = body["params"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap().to_owned());
+            let results = rest_rows(&db.lock().unwrap(), sql, params);
+            let response = ResponseTemplate::new(200).set_body_json(json!({
+                "success":true,"result":[{"success":true,"results":results}]
+            }));
+            if sql == QUERIES["write"] {
+                match writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    1 => {
+                        signal.notify_one();
+                        return response.set_delay(std::time::Duration::from_secs(10));
+                    }
+                    3 => return ResponseTemplate::new(503),
+                    _ => {}
+                }
+            }
+            response
+        })
+        .mount(&server)
+        .await;
+    let store = D1State::connect(Access::Account {
+        cloud: Cloudflare::mock(server.uri()),
+        name: "test".into(),
+        zone: None,
+        path: OnceCell::new_with(Some("/query".into())),
+    });
+    let guard = store.lock("app", "prod").await.unwrap();
+    let value = |n| serde_json::from_value::<Sealed>(json!({"n":n})).unwrap();
+    let mut stage = StateArchive::empty("app", "prod");
+    stage.outputs = Some(value(1));
+    guard.replace_stage(&stage).await.unwrap();
+    let next = value(2);
+    tokio::select! {
+        _ = committed.notified() => {}
+        _ = guard.put_outputs(Some(&next)) => panic!()
+    }
+    assert_eq!(store.outputs("app", "prod").await.unwrap(), Some(value(2)));
+    guard.remove("absent").await.unwrap();
+    assert_eq!(store.outputs("app", "prod").await.unwrap(), Some(value(2)));
+    assert!(guard.put_outputs(Some(&value(3))).await.is_err());
+    guard.remove("absent").await.unwrap();
+    assert_eq!(store.outputs("app", "prod").await.unwrap(), Some(value(3)));
+    guard.release().await.unwrap();
 }
