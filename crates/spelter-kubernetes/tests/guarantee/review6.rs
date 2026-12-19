@@ -4,7 +4,7 @@ use super::{
     ALPINE, Book, cm, cr, crd, database, declared_map, dedicated, deploy_one, deployment,
     established, first_owner, group, hpa, kubectl, linger, map_owner, meta, namespace,
     namespace_owner, obj, owner, pvc, restricted, revised, role_owner, secret, stateful_set,
-    widgets, write_one,
+    widget_owner, widgets, write_one,
 };
 use crate::{Decl, Op, Pol, Step};
 
@@ -338,19 +338,7 @@ pub(super) fn more(book: &mut Book) {
                 Step::Deploy(vec![widgets(&t)]),
                 established(&t, "widgets"),
                 Step::Create(cr(&t, "Widget", "w", Some(&a), vec![])),
-                Step::Create(secret(
-                    &t,
-                    "note",
-                    &a,
-                    vec![owner(
-                        &format!("{}/v1", group(&t)),
-                        "Widget",
-                        &format!("widgets.{}", group(&t)),
-                        &a,
-                        "w",
-                        false,
-                    )],
-                )),
+                secret(&t, "note", &a, vec![widget_owner(&t, &a, false)]),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -371,8 +359,8 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &b)),
                 Step::Deploy(vec![obj("reader", None, role, None)]),
-                Step::Create(secret(&t, "one", &a, vec![by_role()])),
-                Step::Create(secret(&t, "two", &b, vec![by_role()])),
+                secret(&t, "one", &a, vec![by_role()]),
+                secret(&t, "two", &b, vec![by_role()]),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -418,12 +406,12 @@ pub(super) fn more(book: &mut Book) {
                     cm(t, "parent", None, vec![]),
                     None,
                 )]),
-                Step::Create(secret(
+                secret(
                     t,
                     "note",
                     a,
                     vec![owner("v1", "ConfigMap", "configmaps", a, "parent", false)],
-                )),
+                ),
             ]
         };
         let (t, a) = book.names();
@@ -432,8 +420,8 @@ pub(super) fn more(book: &mut Book) {
             parent_and(&t, &a),
             Op::Saved(vec![], vec![
                 kubectl(&format!("-n {a} delete secret note")),
-                Step::Create(secret(&t, "note", &a,
-                    vec![map_owner(&a, "parent")])),
+                secret(&t, "note", &a,
+                    vec![map_owner(&a, "parent")]),
             ]),
             "go",
         );
@@ -443,7 +431,7 @@ pub(super) fn more(book: &mut Book) {
             parent_and(&t, &a),
             Op::Saved(vec![], vec![
                 kubectl(&format!("-n {a} delete secret note")),
-                Step::Create(secret(&t, "note", &a, vec![])),
+                secret(&t, "note", &a, vec![]),
             ]),
             "which the review showed going with it",
         );
@@ -475,9 +463,9 @@ pub(super) fn more(book: &mut Book) {
                     declared_map(&t, &a, "parent"),
                     declared_map(&t, &a, "keep"),
                 ]),
-                Step::Create(secret(&t, "note", &a, vec![
+                secret(&t, "note", &a, vec![
                     map_owner(&a, "parent"),
-                    map_owner(&a, "keep")])),
+                    map_owner(&a, "keep")]),
             ],
             Op::Saved(vec![declared_map(&t, &a, "keep")], vec![
                 Step::Patch("secret".into(), a.clone(), "note".into(), json!({"metadata":{"ownerReferences":[
@@ -561,12 +549,12 @@ pub(super) fn more(book: &mut Book) {
                     super::pod(&t, "runner", false),
                     Some(Pol::Destroy),
                 )]),
-                Step::Create(secret(
+                secret(
                     &t,
                     "pod-note",
                     &a,
                     vec![owner("v1", "Pod", "pods", &a, "runner", false)],
-                )),
+                ),
             ],
             Op::Deploy(vec![]),
             "go",

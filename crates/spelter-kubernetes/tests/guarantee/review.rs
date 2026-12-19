@@ -1,17 +1,10 @@
-//! Scenarios added by the review of the fifth attempt, by class: what an
-//! `Orphan` deletion leaves when the garbage collector does not watch a new
-//! kind yet, a deployer that may not list a kind, updates that make a
-//! controller delete, controllers that delete by name, owners across
-//! scopes, two stacks, three namespaces, replacements, a cluster that
-//! changes between a saved plan and its apply, and co-owners Kubernetes
-//! puts in every namespace.
-
 use serde_json::{Value, json};
 
 use super::{
-    Book, cm, cr, crd, database, declared_map, dedicated, deploy_one, deployment, established,
-    group, kubectl, linger, map_owner, meta, namespace, namespace_owner, obj, owner, owners, pvc,
-    restricted, revised, role_owner, secret, stateful_set, widgets, write_one,
+    Book, cm, cr, crd, database, declared_map, dedicated, deploy_one, deployment, deployment_owner,
+    established, group, kubectl, linger, map_owner, meta, namespace, namespace_owner, obj, owner,
+    owners, pvc, restricted, revised, role_owner, secret, stateful_set, widget_owner, widgets,
+    write_one,
 };
 use crate::{Decl, Op, Pol, Step};
 
@@ -55,11 +48,7 @@ fn without_replicas(mut set: Value) -> Value {
 }
 
 pub(super) fn more(book: &mut Book) {
-    // A. An Orphan deletion soon after a definition appears: the garbage
-    // collector does not yet watch the kind, so it does not orphan what of
-    // that kind names the deleted owner, and deletes it once it watches.
     {
-        // A1. A stage destroy: the namespace is deleted with Orphan.
         let (t, a) = book.names();
         book.add(
             "namespace no word: cluster-scoped custom resource of a kind defined just before, owned by the namespace",
@@ -82,7 +71,6 @@ pub(super) fn more(book: &mut Book) {
             "go",
         );
         linger(book, 40);
-        // A2. Any other cluster-scoped object is deleted with Orphan.
         let (t, a) = book.names();
         let reader = format!("{t}-reader");
         book.in_namespace(
@@ -97,8 +85,6 @@ pub(super) fn more(book: &mut Book) {
             "go",
         );
         linger(book, 40);
-        // A3. A deployer that may not list the kind deletes alone, with
-        // Orphan, relying on the garbage collector to watch the kind.
         for wait in [false, true] {
             let (t, a) = book.names();
             // Long before: as long as the garbage collector may take to
@@ -137,7 +123,6 @@ pub(super) fn more(book: &mut Book) {
             restricted(book, group(&t));
             linger(book, 40);
         }
-        // A4. A definition is deleted with the orphan finalizer.
         let (t, a) = book.names();
         let g = group(&t);
         book.in_namespace(
@@ -165,8 +150,6 @@ pub(super) fn more(book: &mut Book) {
             "go",
         );
         linger(book, 40);
-        // A5. A rolling Deployment making way for its replacement is
-        // deleted with Orphan.
         let (t, a) = book.names();
         book.in_namespace(
             "replace Deployment (selector change): custom resource of a kind defined just before, owned by it",
@@ -178,7 +161,7 @@ pub(super) fn more(book: &mut Book) {
                     &t,
                     "w",
                     &a,
-                    vec![owner("apps/v1", "Deployment", "deployments", &a, "web", false)],
+                    vec![deployment_owner(&a,"web")],
                 )),
             ],
             write_one("web", &a, deployment(&t, "web", false, "green")),
@@ -187,9 +170,7 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 40);
     }
 
-    // B. A deployer that may not list a kind, the definition long known.
     {
-        // B1. A Secret two deletions own, one of them cluster-scoped.
         let (t, a) = book.names();
         let reader = format!("{t}-reader");
         let both = vec![map_owner(&a, "parent"), role_owner(&reader, false)];
@@ -202,14 +183,13 @@ pub(super) fn more(book: &mut Book) {
                     declared_map(&t, &a, "parent"),
                     obj("reader", None, cluster_role(&t, &reader), None),
                 ]),
-                Step::Create(secret(&t, "both", &a, both.clone())),
+                secret(&t, "both", &a, both.clone()),
             ],
             Op::Deploy(vec![]),
             "go",
         );
         restricted(book, group(&t));
         linger(book, 10);
-        // B1'. The same, with every kind listed.
         let (t, a) = book.names();
         let reader = format!("{t}-reader");
         let both = vec![map_owner(&a, "parent"), role_owner(&reader, false)];
@@ -220,13 +200,12 @@ pub(super) fn more(book: &mut Book) {
                     declared_map(&t, &a, "parent"),
                     obj("reader", None, cluster_role(&t, &reader), None),
                 ]),
-                Step::Create(secret(&t, "both", &a, both)),
+                secret(&t, "both", &a, both),
             ],
             Op::Deploy(vec![]),
             "go",
         );
         linger(book, 10);
-        // B2. Workloads deleted one object at a time.
         let (t, a) = book.names();
         book.in_namespace(
             "restricted deployer removes StatefulSet .destroy() whenDeleted=Delete, a Deployment and a finished Job",
@@ -246,11 +225,8 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 10);
     }
 
-    // C. Updates that make a controller delete.
     {
         book.next = 117;
-        // C4. An HPA bounds a StatefulSet below its replicas: it scales
-        // down whatever metrics say, and the claim goes with its data.
         let (t, a) = book.names();
         let hpa = super::hpa(&t, "db", "StatefulSet", "db", 1);
         book.in_namespace(
@@ -267,8 +243,6 @@ pub(super) fn more(book: &mut Book) {
             "(the data in it)",
         );
         linger(book, 45);
-        // C5. The program leaves replicas to someone else: the forecast
-        // reads them from the program, not from what the update writes.
         let (t, a) = book.names();
         let free = without_replicas(stateful_set(&t, "db", 1, "Retain", "Delete"));
         book.in_namespace(
@@ -282,8 +256,6 @@ pub(super) fn more(book: &mut Book) {
             "go",
         );
         linger(book, 10);
-        // C6. A create that was never confirmed: the next deploy updates
-        // without asking the provider what the update takes.
         let (t, a) = book.names();
         book.in_namespace(
             "StatefulSet whose create was interrupted, then scaled 2 to 1, whenScaled=Delete, no word",
@@ -305,7 +277,6 @@ pub(super) fn more(book: &mut Book) {
             "(the data in it)",
         );
         linger(book, 10);
-        // C7. An immutable ConfigMap whose data changes is replaced.
         let (t, a) = book.names();
         let mut frozen = cm(&t, "conf", None, vec![]);
         frozen["immutable"] = json!(true);
@@ -315,13 +286,11 @@ pub(super) fn more(book: &mut Book) {
             "update an immutable ConfigMap's data (replace): Secret owned by the old one",
             vec![
                 deploy_one("conf", &a, frozen),
-                Step::Create(secret(&t, "note", &a, vec![map_owner(&a, "conf")])),
+                secret(&t, "note", &a, vec![map_owner(&a, "conf")]),
             ],
             write_one("conf", &a, thawed),
             "go",
         );
-        // C8. A scale-down whose claim something kept also owns: the
-        // garbage collector keeps it.
         let (t, a) = book.names();
         book.in_namespace(
             "scale StatefulSet 2 to 1, whenScaled=Delete, .destroy(): the claim also owned by a ConfigMap the plan keeps",
@@ -346,7 +315,6 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 10);
     }
 
-    // D. Controllers that delete by name, whatever else owns the object.
     {
         let (t, a) = book.names();
         book.in_namespace(
@@ -385,10 +353,7 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 5);
     }
 
-    // E. Owner and owned across scopes.
     {
-        // E1. A cluster-scoped object naming a namespaced owner: the
-        // garbage collector cannot resolve it, and leaves it.
         let (t, a) = book.names();
         book.in_namespace(
             "remove ConfigMap: ClusterRole made by hand naming it as owner",
@@ -404,8 +369,6 @@ pub(super) fn more(book: &mut Book) {
             "go",
         );
         linger(book, 5);
-        // E2. A namespace made by hand that names the stage's namespace as
-        // owner, with a claim in it.
         let (t, a) = book.names();
         let child = format!("{t}-child");
         book.add(
@@ -421,8 +384,6 @@ pub(super) fn more(book: &mut Book) {
             "go",
         );
         linger(book, 5);
-        // E3. A PersistentVolume naming a namespaced custom resource as
-        // owner: unresolvable, so it stays.
         let (t, a) = book.names();
         book.in_namespace(
             "remove declared custom resource: PersistentVolume naming it as owner",
@@ -441,9 +402,7 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 5);
     }
 
-    // F. Two stacks in one cluster.
     {
-        // F1. Stack B declares a claim in stack A's namespace.
         let (t, a) = book.names();
         book.add(
             "two stacks: destroy A's namespace .destroy(), holding stack B's declared bound claim",
@@ -461,7 +420,6 @@ pub(super) fn more(book: &mut Book) {
             Op::Destroy,
             "held by stack",
         );
-        // F2. Stack B's object names stack A's as owner.
         let (t, a) = book.names();
         book.in_namespace(
             "two stacks: remove A's ConfigMap, owning stack B's declared ConfigMap",
@@ -480,8 +438,6 @@ pub(super) fn more(book: &mut Book) {
         );
     }
 
-    // G. A stage across three namespaces: one dedicated, two made by
-    // hand (a program declares one dedicated namespace).
     {
         let t = book.tag();
         let (a, b, c) = (format!("{t}-a"), format!("{t}-b"), format!("{t}-c"));
@@ -528,7 +484,7 @@ pub(super) fn more(book: &mut Book) {
                     obj("pc", Some(&c), cm(&t, "page", None, vec![]), None),
                 ]),
                 Step::Create(cm(&t, "copied", Some(&b), by_a())),
-                Step::Create(secret(&t, "copied", &c, by_a())),
+                secret(&t, "copied", &c, by_a()),
             ],
             Op::Deploy(vec![
                 obj("pb", Some(&b), cm(&t, "page", None, vec![]), None),
@@ -538,7 +494,6 @@ pub(super) fn more(book: &mut Book) {
         );
     }
 
-    // H. Replacements.
     {
         let (t, a) = book.names();
         let n: u32 = t.trim_start_matches('g').parse().unwrap_or(1) % 250 + 1;
@@ -570,14 +525,13 @@ pub(super) fn more(book: &mut Book) {
         );
     }
 
-    // I. The cluster changes between a saved plan and its apply.
     {
         let (t, a) = book.names();
         book.in_namespace(
             "saved removal of ConfigMap: the Secret it owned loses that owner before apply",
             vec![
                 Step::Deploy(vec![declared_map(&t, &a, "parent")]),
-                Step::Create(secret(&t, "note", &a, vec![map_owner(&a, "parent")])),
+                secret(&t, "note", &a, vec![map_owner(&a, "parent")]),
             ],
             Op::Saved(
                 vec![],
@@ -641,8 +595,6 @@ pub(super) fn more(book: &mut Book) {
         );
     }
 
-    // K. A co-owner that Kubernetes puts in every namespace, which the
-    // provider passes over as if it went.
     for (kind, resource, name) in [
         ("ServiceAccount", "serviceaccounts", "default"),
         ("ConfigMap", "configmaps", "kube-root-ca.crt"),
@@ -653,7 +605,7 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Deploy(vec![declared_map(&t, &a, "parent")]),
                 Step::Sleep(2),
-                Step::Create(secret(
+                secret(
                     &t,
                     "both",
                     &a,
@@ -661,7 +613,7 @@ pub(super) fn more(book: &mut Book) {
                         map_owner(&a, "parent"),
                         owner("v1", kind, resource, &a, name, false),
                     ],
-                )),
+                ),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -669,9 +621,6 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 5);
     }
 
-    // L. The setups of g47, g68 and g73 to g75 as the original harness
-    // wrote them would now deploy; these check two of the changed ones
-    // still mean what their names say.
     {
         let (t, a) = book.names();
         book.in_namespace(
@@ -691,8 +640,6 @@ pub(super) fn more(book: &mut Book) {
         );
     }
 
-    // M. Adopting a live StatefulSet declared with fewer replicas: a
-    // create takes what its write deletes, and nobody asks.
     {
         let (t, a) = book.names();
         let mut live = stateful_set(&t, "db", 2, "Retain", "Delete");
@@ -717,8 +664,6 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 10);
     }
 
-    // N. What the finalizer decision costs an ordinary program: an
-    // Ingress a cloud's load balancer controller finalizes.
     for (what, op, ns_word, word) in [
         ("remove a declared Ingress", "remove", None, None),
         (
@@ -773,11 +718,9 @@ pub(super) fn more(book: &mut Book) {
         );
     }
 
-    // O. The cluster changes between a deploy's approval and its apply:
-    // the update asks again just before it is made.
     for (made, expect) in [(true, "which the plan did not show"), (false, "go")] {
         let (t, a) = book.names();
-        let note = secret(
+        let note = super::secret_object(
             &t,
             "note",
             &a,
@@ -828,9 +771,6 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 10);
     }
 
-    // P. A claim declared through an input: not retained by default, so
-    // its removal is a plain Delete, and the volume it takes no longer
-    // says a loss of its own.
     {
         let (t, a) = book.names();
         let mut claim = pvc(&t, "files", Some(&a), vec![]);
@@ -849,7 +789,6 @@ pub(super) fn more(book: &mut Book) {
         );
     }
 
-    // Q. A restricted deployer: an owner it may not list is taken for gone.
     {
         let (t, a) = book.names();
         let g = group(&t);
@@ -860,15 +799,15 @@ pub(super) fn more(book: &mut Book) {
                 established(&t, "widgets"),
                 Step::Deploy(vec![declared_map(&t, &a, "parent")]),
                 Step::Create(cr(&t, "Widget", "w", Some(&a), vec![])),
-                Step::Create(secret(
+                secret(
                     &t,
                     "both",
                     &a,
                     vec![
                         map_owner(&a, "parent"),
-                        owner(&format!("{g}/v1"), "Widget", &format!("widgets.{g}"), &a, "w", false),
+                        widget_owner(&t,&a,false),
                     ],
-                )),
+                ),
             ],
             Op::Deploy(vec![]),
             "go",

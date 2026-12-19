@@ -1,8 +1,3 @@
-//! Scenarios for the scope of the guarantee: a scenario for each row of
-//! the table of machinery, that fails if the row is wrong; what other
-//! built-in controllers delete on a change to their own object's spec;
-//! and what the guide puts outside the guarantee, recorded as such.
-
 use serde_json::{Value, json};
 
 use super::{
@@ -18,8 +13,6 @@ fn lease(tag: &str, name: &str, ns: &str, own: Vec<Value>) -> Value {
 }
 
 pub(super) fn more(book: &mut Book) {
-    // A Service with a selector and what serves it: its Endpoints, its
-    // EndpointSlice and its cluster IP go with it, as the rows say.
     {
         let (t, a) = book.names();
         let svc = json!({"apiVersion":"v1","kind":"Service","metadata": meta(&t, "web", None, Value::Null),
@@ -48,9 +41,6 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 5);
     }
 
-    // A Lease a declared ConfigMap controls, and one it only owns: the
-    // first is machinery by its controller owner reference, the second is
-    // named.
     {
         let (t, a) = book.names();
         book.in_namespace(
@@ -72,9 +62,6 @@ pub(super) fn more(book: &mut Book) {
     }
 
     book.next = 152;
-    // An autoscaler whose most is lowered below its StatefulSet's
-    // replicas, with the word on the autoscaler: the claim and its data go,
-    // named under the autoscaler.
     {
         let (t, a) = book.names();
         let hpa = |most| super::hpa(&t, "db", "StatefulSet", "db", most);
@@ -110,18 +97,18 @@ pub(super) fn more(book: &mut Book) {
                     obj("web", Some(&a), deployment(&t, "web", false, "x"), None),
                     declared_map(&t, &a, "parent"),
                 ]),
-                Step::Create(secret(
+                secret(
                     &t,
                     "declared-route",
                     &a,
                     vec![super::map_owner(&a, "parent")],
-                )),
-                Step::Create(secret(
+                ),
+                secret(
                     &t,
                     "pod-note",
                     &a,
                     vec![first_owner(&a, "pods", "v1", "Pod")],
-                )),
+                ),
             ],
             write_one("web", &a, revised(deployment(&t, "web", false, "x"), "2")),
             "go",

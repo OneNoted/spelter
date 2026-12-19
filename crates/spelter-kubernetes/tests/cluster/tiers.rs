@@ -42,9 +42,6 @@ fn claims(ns: &str) -> Vec<String> {
         .collect()
 }
 
-/// Finding 1. A Secret made by hand that names a declared ConfigMap as
-/// its owner goes with that ConfigMap: the plan names it, and nothing it
-/// does not name goes.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_names_a_declared_object_as_owner_is_named_with_it() -> Result<()> {
@@ -85,12 +82,6 @@ async fn what_names_a_declared_object_as_owner_is_named_with_it() -> Result<()> 
     Ok(())
 }
 
-/// Findings 1 and 3. Destroying a stage whose dedicated namespace holds
-/// what someone made by hand, or what a cluster puts in every namespace,
-/// names each once, under what takes it most directly, and goes: a Secret
-/// a declared ConfigMap owns, a loose Secret, a long-lived token, and a
-/// mesh's certificate, a network policy, a quota, limits and a role
-/// binding. What Kubernetes makes by itself is not named.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_someone_put_in_a_namespace_is_named_once_and_goes_with_it() -> Result<()> {
@@ -182,13 +173,6 @@ async fn what_someone_put_in_a_namespace_is_named_once_and_goes_with_it() -> Res
     Ok(())
 }
 
-/// Finding 1, through any number of links. A Deployment's ReplicaSet owns
-/// its pod, a claim made by hand names the pod as owner, a Secret names the
-/// claim and a ConfigMap the Secret. Removing the Deployment takes them
-/// all: the claim holds data, so the removal is refused, with nothing
-/// deleted, until the program says `.destroy()` on the Deployment; then
-/// the plan names the claim, the Secret and the ConfigMap, and not the
-/// ReplicaSet or the pod, and they go.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
@@ -282,10 +266,6 @@ async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
     Ok(())
 }
 
-/// Finding 2. A namespace's `.destroy()` is its own word: a StatefulSet
-/// declared in it without one is kept on removal as before, so removing
-/// it alone deletes no claim, and a destroy of the stage with it declared
-/// is refused, naming both, with advice that the next plan accepts.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
@@ -388,9 +368,6 @@ async fn deleting_a_deployment_names_its_pods_ephemeral_claim_and_volume() -> Re
     Ok(())
 }
 
-/// Finding 3. A dev session on a cluster it reuses deploys into it and
-/// destroys what it deployed when it ends, whatever someone put in its
-/// namespace meanwhile, and the next session starts.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_dev_session_on_a_reused_cluster_cleans_up_and_starts_again() -> Result<()> {
@@ -430,11 +407,6 @@ async fn a_dev_session_on_a_reused_cluster_cleans_up_and_starts_again() -> Resul
     Ok(())
 }
 
-/// Deleting a cluster-scoped object other than a namespace or a definition
-/// takes nothing with it: what names it as owner can be in any namespace,
-/// so Spelter deletes it with `propagationPolicy: Orphan`, and a plan
-/// names nothing. A ConfigMap made by hand that names a declared
-/// ClusterRole as owner stays.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_cluster_scoped_object_takes_nothing_with_it() -> Result<()> {
@@ -484,10 +456,6 @@ async fn a_cluster_scoped_object_takes_nothing_with_it() -> Result<()> {
     Ok(())
 }
 
-/// One read of a namespace serves every deletion in it that a plan asks
-/// about: destroying a stage of twelve ConfigMaps costs about the same
-/// requests to the API server as a stage of one, beyond what each
-/// deletion costs itself. Prints what a plan costs, for the docs.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn one_read_of_a_namespace_serves_every_deletion_in_it() -> Result<()> {
@@ -555,9 +523,6 @@ async fn one_read_of_a_namespace_serves_every_deletion_in_it() -> Result<()> {
     Ok(())
 }
 
-/// Finding 8, the other way: what the API server fills in by default is
-/// not a change after admission, but what an admission policy changes
-/// still is, though it sets a field the program never declared.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_change_by_admission_is_refused_where_a_default_is_not() -> Result<()> {
@@ -612,12 +577,6 @@ async fn a_change_by_admission_is_refused_where_a_default_is_not() -> Result<()>
     Ok(())
 }
 
-/// Finding 3 of the guarantee review. An admission policy that loosens a
-/// field the API server also defaults, and the program does not declare,
-/// is refused, as one that changes a declared field is: the defaults
-/// Spelter knows stay authoritative, and only fields with no known
-/// default are learned from the server's dry run, which went through the
-/// same admission.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_policy_that_changes_a_known_default_is_refused() -> Result<()> {

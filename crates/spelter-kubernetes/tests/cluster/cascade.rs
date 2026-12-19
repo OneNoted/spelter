@@ -43,10 +43,6 @@ fn gone(ns: &str, object: &str) -> bool {
     !present(ns, object)
 }
 
-/// Finding 1, a definition. Deleting a CustomResourceDefinition deletes
-/// every custom resource of it. One the plan keeps refuses the deletion,
-/// naming both, and nothing goes. One the stack does not declare goes only
-/// with the program's word on the definition, and the plan names it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_definition_takes_its_custom_resources_and_refuses_one_it_keeps() -> Result<()> {
@@ -114,10 +110,6 @@ async fn a_definition_takes_its_custom_resources_and_refuses_one_it_keeps() -> R
     Ok(())
 }
 
-/// Finding 1, a StatefulSet that deletes its claims. One the program keeps
-/// refuses the deletion, naming both; once forgotten, it goes only with the
-/// program's word on the StatefulSet, named with the data and the volume
-/// it takes.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result<()> {
@@ -195,10 +187,6 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
     Ok(())
 }
 
-/// Finding 1, a claim an object owns, as an operator's database owns its
-/// claim. Removing the object would have Kubernetes collect the claim: the
-/// plan is refused, naming it, until the program says on the object that it
-/// may go with what it holds; then the plan names the claim, and it goes.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_claim_an_object_owns_goes_with_it_only_with_the_programs_word() -> Result<()> {
@@ -269,10 +257,6 @@ async fn a_claim_an_object_owns_goes_with_it_only_with_the_programs_word() -> Re
     Ok(())
 }
 
-/// Finding 2. Taking back a namespace this stage kept is one write: when
-/// the cluster refuses it, the namespace is as it was, and once the cluster
-/// allows it, `--adopt` takes it back. A policy that refuses the dry run
-/// too refuses the plan, before anything is written.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_take_back_the_cluster_refuses_leaves_the_object_as_it_was() -> Result<()> {
@@ -392,10 +376,6 @@ async fn a_take_back_the_cluster_refuses_leaves_the_object_as_it_was() -> Result
     Ok(())
 }
 
-/// Finding 3. Another stack's object that someone recreated by hand keeps
-/// its annotations and loses the record of who set them. The annotations
-/// still say whose it is: it is refused while planning, with `--adopt` and
-/// without, and nothing else of the deploy is written.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> Result<()> {
@@ -439,12 +419,6 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
     Ok(())
 }
 
-/// What someone made in a namespace goes with it, named, and what holds
-/// data goes only with the program's word on the namespace: a Secret, a
-/// StatefulSet and a custom resource made by hand are named and go; the
-/// StatefulSet's claim holds data, so without the word the destroy is
-/// refused, saying so, and a plan that turns retention off says so first.
-/// What Kubernetes makes by itself is not named.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> Result<()> {
@@ -578,10 +552,6 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     Ok(())
 }
 
-/// Finding 9. Deleting a claim deletes the volume bound to it when the
-/// volume's reclaim policy is Delete. A volume the plan keeps refuses the
-/// claim's deletion, naming both; one the stack does not declare goes with
-/// the claim the program let go, and the plan names it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
@@ -675,11 +645,6 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     Ok(())
 }
 
-/// Finding 7. A deployer that may not list one kind of object cannot see
-/// all that a namespace would take: the plan does not fail on it, it is
-/// refused, saying what could not be read, unless the program said the
-/// namespace may go with whatever it holds; then the plan says that what
-/// could not be read goes too.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> {
@@ -846,9 +811,6 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
     Ok(())
 }
 
-/// A namespace that Spelter did not write takes everything in it with it,
-/// so it is never taken over, with `--adopt` or without, and nothing of the
-/// deploy is written.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
@@ -876,10 +838,6 @@ async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
     Ok(())
 }
 
-/// What goes with an object is read only for the object of the generation
-/// a plan deletes. A namespace whose owner annotation someone changed is
-/// no longer this stage's: the plan says so, and does not list what is in
-/// it as if its deletion would take it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() -> Result<()> {
@@ -906,10 +864,6 @@ async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() 
     Ok(())
 }
 
-/// A saved plan that deletes a namespace applies as it was reviewed. What
-/// is in the namespace is read again when the plan is applied, in another
-/// process or later, and is said in the same order every time, whatever
-/// order the cluster's kinds are discovered in.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_saved_plan_that_deletes_a_namespace_applies_as_reviewed() -> Result<()> {
