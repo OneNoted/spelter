@@ -700,7 +700,10 @@ pub(super) fn more(book: &mut Book) {
     replace_set(book, "Delete", "Delete");
     replace_set(book, "Delete", "Retain");
     book.next = 225;
-    for source in ["Deployment", "StatefulSet", "ConfigMap"] {
+    for source in ["Deployment", "StatefulSet", "ConfigMap", "new reader"] {
+        if source == "new reader" {
+            book.next = 229;
+        }
         let (t, a) = book.names();
         let scale = source == "StatefulSet";
         let initial = match source {
@@ -730,9 +733,13 @@ pub(super) fn more(book: &mut Book) {
             };
             setup.push(Step::Create(pvc(&t, claim, Some(&a), vec![owns])));
         }
-        setup.push(Step::Deploy(vec![parent(initial), reader]));
+        if source == "new reader" {
+            setup.push(Step::Bind(a.clone(), claim.into()));
+        } else {
+            setup.push(Step::Deploy(vec![parent(initial), reader]));
+        }
         book.add(
-            format!("{source} takes a bound claim mounted by a kept Deployment"),
+            format!("remove or scale a parent of a claim mounted by a kept Deployment ({source})"),
             setup,
             Op::Deploy(next),
             if scale {
