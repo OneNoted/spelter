@@ -428,8 +428,9 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     };
     app(Some(RemovalPolicy::Retain)).deploy(&options).await?;
     create(&definition(&group));
-    // A definition has no conditions at all until the API server first
-    // looks at it, which kubectl's wait allows for.
+    // CRDs start without conditions. kubectl wait keeps waiting when the list is absent.
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/strategy.go#L73-L84
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/kubectl/pkg/cmd/wait/condition.go#L53-L60
     kubectl(&[
         "wait",
         "--for=condition=Established",
@@ -634,8 +635,9 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
     let group = format!("{ns}.spelter.test");
     let deployer = format!("deployer-{}", std::process::id());
     create(&definition(&group));
-    // A definition has no conditions at all until the API server first
-    // looks at it, which kubectl's wait allows for.
+    // CRDs start without conditions. kubectl wait keeps waiting when the list is absent.
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/strategy.go#L73-L84
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/kubectl/pkg/cmd/wait/condition.go#L53-L60
     kubectl(&[
         "wait",
         "--for=condition=Established",
@@ -643,6 +645,7 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         "--timeout=120s",
     ]);
     // The garbage collector may not watch the new kind yet.
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/garbagecollector/garbagecollector.go#L184-L219
     let mut rules: Vec<Value> = kubectl(&["api-resources", "-o", "name"])
         .lines()
         .filter(|name| *name != format!("widgets.{group}"))

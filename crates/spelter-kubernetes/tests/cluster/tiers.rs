@@ -534,7 +534,8 @@ async fn a_change_by_admission_is_refused_where_a_default_is_not() -> Result<()>
         Ok(())
     });
     let options = Options::stage("test");
-    // The policy takes a moment to reach admission.
+    // Admission refreshes its policy cache asynchronously.
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiserver/pkg/admission/plugin/policy/generic/policy_source.go#L167-L205
     wait_for("the policy to mutate", || {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut web = with_scratch("one");

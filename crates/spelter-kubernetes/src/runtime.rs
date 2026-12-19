@@ -14,10 +14,10 @@ use crate::{Pod, connect};
 pub(crate) const READY_FILE: &str = "SPELTER_READY";
 pub(crate) const READY_PROBE: &str = "--spelter-ready";
 
-/// Resolves when Kubernetes asks the pod to stop, with SIGTERM, or on
-/// Ctrl-C. A process that is not HTTP can select on it to stop cleanly. A
-/// process that cannot listen for signals starts draining immediately and
-/// reports why.
+/// Resolves on SIGTERM, the usual Kubernetes stop signal, or Ctrl-C.
+/// A non-HTTP process can select on it to stop cleanly. If it cannot listen
+/// for signals, it starts draining immediately and reports why.
+/// <https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination>
 pub async fn shutdown() {
     if let Err(error) = spelter::shutdown_signal().await {
         eprintln!("Cannot listen for shutdown signals: {error}");
@@ -92,6 +92,7 @@ pub(crate) fn process<B: Bindings<Pod>>(name: String, handler: Process<B>) -> Ru
             eprintln!("Starting {name}");
             let mut ready = std::env::var_os(READY_FILE).map(PathBuf::from);
             // The volume outlives a container restart.
+            // https://kubernetes.io/docs/concepts/storage/volumes/#how-volumes-work
             if let Some(path) = &ready
                 && let Err(error) = std::fs::remove_file(path)
                 && error.kind() != std::io::ErrorKind::NotFound

@@ -142,7 +142,8 @@ fn lines(
     query: LogQuery,
 ) -> LogStream {
     stream::once(async move {
-        // pods/log takes a name only.
+        // pods/log identifies the pod by name, without a UID precondition.
+        // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/registry/core/pod/rest/log.go#L81-L102
         if pods.get_metadata(&pod).await?.metadata.uid.as_ref() != Some(&uid) {
             return Err(Error::conflict(
                 "the selected pod was replaced before reading its logs",

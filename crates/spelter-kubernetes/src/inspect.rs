@@ -55,6 +55,7 @@ fn authorization(m: &Value) -> Option<Value> {
         ("rbac.authorization.k8s.io/v1", "Role" | "ClusterRole") => {
             if m["aggregationRule"].is_object() {
                 // The controller computes rules from the aggregation rule.
+                // https://kubernetes.io/docs/reference/access-authn-authz/rbac/#aggregated-clusterroles
                 Some(select(m, &["aggregationRule"]))
             } else {
                 Some(select(m, &["rules"]))
@@ -88,7 +89,8 @@ fn authorization(m: &Value) -> Option<Value> {
     }
 }
 
-// An empty egress list with an explicit Egress type denies all.
+// An empty Egress policy isolates selected pods. Other policies can still allow traffic.
+// https://kubernetes.io/docs/concepts/services-networking/network-policies/#the-two-sorts-of-pod-isolation
 fn network_policy(spec: &Value) -> Value {
     if !spec.is_object() {
         return spec.clone();
@@ -126,7 +128,10 @@ fn network_policy(spec: &Value) -> Value {
     policy
 }
 
-// Kubernetes defaults these fields on both dry runs and persisted objects.
+// Dry runs include the HTTP and gRPC probe defaults.
+// https://kubernetes.io/docs/reference/using-api/api-concepts/#make-a-dry-run-request
+// https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/core/v1/defaults.go#L316-L323
+// https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/core/v1/zz_generated.defaults.go#L323-L345
 fn handler_defaults(handler: &mut Value) {
     if handler["httpGet"].is_object() {
         let get = &mut handler["httpGet"];
@@ -199,8 +204,8 @@ fn executable_fields(container: &Value) -> Value {
     item
 }
 
-/// The API server writes an empty list or map as nothing at all, or as
-/// null where its field is not optional.
+/// Go omits empty maps and slices tagged `omitempty`. A nil slice without that tag encodes as `null`.
+/// <https://pkg.go.dev/encoding/json#Marshal>
 fn pruned(value: Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
@@ -359,6 +364,7 @@ fn projection(m: &Value) -> Option<Value> {
             let name = container["name"].as_str()?;
             let mut item = executable_fields(container);
             // Order matters for $(NAME) expansion.
+            // https://kubernetes.io/docs/tasks/inject-data-application/define-interdependent-environment-variables/#define-an-environment-dependent-variable-for-a-container
             let mut env = Vec::new();
             for mut var in container["env"].as_array().into_iter().flatten().cloned() {
                 if var["valueFrom"].is_null() && var["value"].is_null() {

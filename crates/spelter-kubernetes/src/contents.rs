@@ -1,15 +1,12 @@
-//! - A namespace takes everything in it, owned or not.
-//! - A namespaced object takes every object in its namespace whose owner
-//!   references lead to it, through any number of links; each goes only
-//!   once all its owners go.
-//! - A ServiceAccount takes its long-lived token Secrets, and a Service
-//!   the Endpoints of its name: their controllers delete them by name, not
-//!   by owner reference.
-//! - A definition takes its custom resources everywhere. The API server
-//!   does not honour `Orphan` on a definition's deletion.
-//! - A claim that goes takes its volume when the volume's reclaim policy
-//!   is Delete, and a VolumeSnapshot its content when the content's
-//!   deletion policy is Delete.
+//! - Deleting a [namespace](https://kubernetes.io/docs/tasks/administer-cluster/namespaces/#deleting-a-namespace) deletes everything in it.
+//! - [Dependents](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications) are collected
+//!   once all their owners are gone. This can cascade through several generations.
+//! - Controllers delete a ServiceAccount's [token Secrets](https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/serviceaccount/tokens_controller.go#L334-L347)
+//!   and a Service's [same-name Endpoints](https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/endpoint/endpoints_controller.go#L345-L361) independently of owner references.
+//! - Deleting a CRD [adds a cleanup finalizer](https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go#L135-L151) even with `Orphan`.
+//!   It [deletes the custom resources](https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#delete-a-customresourcedefinition) across namespaces.
+//! - With a `Delete` policy, deleting a claim deletes its [volume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#delete),
+//!   and deleting a snapshot deletes its [content](https://kubernetes.io/docs/concepts/storage/volume-snapshots/#delete).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -514,7 +511,8 @@ pub(crate) async fn discover(client: &Client) -> Result<Discovered> {
     })
 }
 
-/// A group version whose API service is not available answers 503.
+/// The aggregator returns 503 for an unavailable APIService.
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/kube-aggregator/pkg/apiserver/handler_proxy.go#L123-L126>
 async fn discover_by_group(client: &Client) -> Result<Discovered> {
     let mut versions = Vec::new();
     for version in client.list_core_api_versions().await?.versions {

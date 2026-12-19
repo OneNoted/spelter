@@ -44,7 +44,7 @@ pub(crate) struct Keys<R: Resource> {
 
 /// The scope and dependencies of workloads in one Kubernetes namespace.
 ///
-/// [`Namespace::stage`] creates a dedicated namespace. Kubernetes deletes
+/// [`Namespace::stage`] creates a dedicated namespace. Kubernetes [deletes](https://kubernetes.io/docs/tasks/administer-cluster/namespaces/#deleting-a-namespace)
 /// everything in a namespace with it, so a dedicated namespace is kept
 /// when its stage is destroyed if the program declares in it something
 /// that is kept, such as a PersistentVolumeClaim. One that holds only what
@@ -119,6 +119,7 @@ impl Namespace {
     /// that is kept: then it is kept too, since deleting it would delete
     /// that. [`destroy`](Self::destroy) and [`protect`](Self::protect)
     /// choose otherwise.
+    /// <https://kubernetes.io/docs/tasks/administer-cluster/namespaces/#deleting-a-namespace>
     #[track_caller]
     pub fn dedicated(cx: &Scope, name: impl Into<String>) -> Result<Self> {
         let name = name.into();
@@ -244,9 +245,10 @@ impl Namespace {
         Ok(self.applied(handle))
     }
 
-    /// [`apply`](Self::apply), with the object's removal policy chosen
-    /// here. `ns.apply_with("cache", claim, RemovalPolicy::Destroy)`
-    /// deletes a claim, and the data on it, when it is removed.
+    /// [`apply`](Self::apply), with the object's removal policy chosen here.
+    /// `ns.apply_with("cache", claim, RemovalPolicy::Destroy)` deletes the claim
+    /// on removal. The volume's reclaim policy determines what happens to its data.
+    /// <https://kubernetes.io/docs/concepts/storage/persistent-volumes/#reclaiming>
     #[track_caller]
     pub fn apply_with(
         &self,

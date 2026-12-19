@@ -97,8 +97,8 @@ def registry(env, root):
     try:
         address = output(env, runtime, "port", container, "5000/tcp")
         assert re.fullmatch(r"127\.0\.0\.1:[0-9]+", address)
-        # Docker's proxy can close the TLS connection before the registry starts listening.
-        # https://github.com/moby/moby/blob/master/cmd/docker-proxy/tcp_proxy_linux.go#L27-L33
+        # Docker's proxy can drop the TLS handshake on a published port before the registry listens.
+        # https://github.com/moby/moby/blob/v28.5.1/cmd/docker-proxy/tcp_proxy_linux.go#L27-L33
         run(env, "curl", "--retry", "5", "--retry-all-errors", "--retry-delay", "1",
             "--max-time", "3", "--retry-max-time", "10", "--noproxy", "*",
             "--cacert", cert, "-fsS", "--output", os.devnull, f"https://{address}/v2/")
@@ -494,8 +494,8 @@ def check(root):
                                     "--no-deps"))["target_directory"])
     run(env, "cargo", "build", "--locked", "-p", "links", "-p", "cargo-spelter", "--bins")
     env["PATH"] = str(target / "debug") + os.pathsep + env["PATH"]
-    # With ring and AWS-LC enabled, rustls panics if asked to pick a default provider.
-    # https://github.com/rustls/rustls/blob/v/0.23.48/rustls/src/crypto/mod.rs#L245-L255
+    # Opening the Kubernetes client used to panic when rustls had to choose between ring and AWS-LC.
+    # https://github.com/rustls/rustls/blob/v/0.23.48/rustls/src/crypto/mod.rs#L244-L266
     run(env, "cargo", "build", "--locked", "-p", "spelter-kubernetes",
         "--examples", "--features", "kube/ring")
     with cluster(env):

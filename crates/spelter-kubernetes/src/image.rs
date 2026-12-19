@@ -46,7 +46,8 @@ fn blob(archive: &mut tar::Builder<Vec<u8>>, media: &str, data: &[u8]) -> Result
 pub(crate) const EXECUTABLE: &str = "/app";
 
 #[cfg(not(spelter_function))]
-/// Where OpenSSL, Go and rustls-native-certs look for system roots.
+/// On Linux, [Go](https://github.com/golang/go/blob/go1.25.0/src/crypto/x509/root_linux.go#L7-L15) and [rustls-native-certs](https://docs.rs/rustls-native-certs/0.8.5/src/rustls_native_certs/unix.rs.html#3-9)
+/// via [openssl-probe](https://docs.rs/openssl-probe/0.2.2/src/openssl_probe/lib.rs.html#171) look here for system roots.
 const CA_BUNDLE: &str = "etc/ssl/certs/ca-certificates.crt";
 
 #[cfg(not(spelter_function))]
@@ -190,9 +191,11 @@ fn pack(
     manifest["platform"] = json!({"os":"linux","architecture":architecture});
     let mut manifests = vec![manifest];
     if kind {
-        // containerd's CRI lookup needs a real tag in addition to the
-        // immutable digest. Otherwise its synthetic "import-DATE" reference
-        // can fail during container creation, even though crictl lists it.
+        // Containerd sorts a tagged name ahead of a digest-only reference.
+        // CRI opens the first reference when creating a container.
+        // https://github.com/containerd/containerd/blob/v2.2.0/internal/cri/store/image/image.go#L250-L260
+        // https://github.com/distribution/reference/blob/v0.6.0/sort.go#L23-L33
+        // https://github.com/containerd/containerd/blob/v2.2.0/internal/cri/server/helpers.go#L166-L173
         let mut tagged = manifests[0].clone();
         let name = format!("{repository}:sha256-{digest}");
         tagged["annotations"] =
@@ -439,10 +442,9 @@ impl RustImage {
         self.architecture = Some(arch.into());
         self
     }
-    /// Select a linker for the Linux target. By default the build uses
-    /// `rust-lld`, the linker bundled with Rust, which links a pure Rust
-    /// program for musl without a C toolchain, unless
-    /// `CARGO_TARGET_<TRIPLE>_LINKER` chooses one.
+    /// Select a linker for the Linux target. By default, Spelter uses Rust's
+    /// [bundled `rust-lld`](https://doc.rust-lang.org/rustc/codegen-options/index.html#linker-features) for pure Rust musl builds unless
+    /// [`CARGO_TARGET_<TRIPLE>_LINKER`](https://doc.rust-lang.org/cargo/reference/config.html#targettuplelinker) selects a linker.
     pub fn linker(mut self, linker: impl Into<String>) -> Self {
         self.linker = Some(linker.into());
         self
@@ -453,8 +455,8 @@ impl RustImage {
         self.ca_certificates = Some(path.into());
         self
     }
-    /// Select a C compiler for the Linux target, for dependencies that
-    /// compile C code, such as ring. For example `"x86_64-linux-musl-gcc"`.
+    /// Select a C compiler for dependencies such as [ring](https://docs.rs/crate/ring/0.17.14/source/build.rs#56) that compile C
+    /// for the Linux target. For example, `"x86_64-linux-musl-gcc"`.
     pub fn c_compiler(mut self, compiler: impl Into<String>) -> Self {
         self.c_compiler = Some(compiler.into());
         self
@@ -803,12 +805,14 @@ async fn relay(stderr: tokio::process::ChildStderr) -> Result<Option<String>> {
 
 #[cfg(not(spelter_function))]
 fn missing_toolchain(line: &str) -> Option<String> {
-    // cc-rs, for a dependency that compiles C: failed to find tool "x86_64-linux-musl-gcc"
+    // cc-rs reports a missing C compiler by its program name.
+    // https://docs.rs/cc/1.14.0/src/cc/command_helpers.rs.html#658
     if let Some(rest) = line.split("failed to find tool \"").nth(1) {
         let tool = rest.split('"').next().unwrap_or_default();
         return Some(format!("the C compiler {tool} is not installed"));
     }
-    // rustc, when the configured linker does not exist: linker `cc` not found
+    // rustc quotes the missing linker in backticks.
+    // https://github.com/rust-lang/rust/blob/1.96.0/compiler/rustc_codegen_ssa/src/errors.rs#L501-L506
     if let Some(rest) = line.split("linker `").nth(1)
         && let Some((linker, tail)) = rest.split_once('`')
         && tail.trim_start().starts_with("not found")
@@ -1101,8 +1105,9 @@ impl Provider<Delivery> for Kubernetes {
         let delivered = if props.kind {
             self.load_into_kind(props, &archive.bytes).await?
         } else {
-            // skopeo's archive transport may try to restore UID 0 on extraction,
-            // even for an unprivileged user.
+            // Both tar-rs and Skopeo 1.22 skip ownership restoration by default.
+            // https://docs.rs/tar/0.4.47/src/tar/archive.rs.html#150-155
+            // https://github.com/containers/skopeo/blob/v1.22.0/vendor/go.podman.io/image/v5/oci/archive/oci_transport.go#L187-L195
             let layout = tempfile::tempdir()?;
             tar::Archive::new(archive.bytes.as_slice()).unpack(layout.path())?;
             Command::new("skopeo")
@@ -1121,8 +1126,8 @@ impl Provider<Delivery> for Kubernetes {
         };
         let mut verified = delivered && self.loaded(props).await?;
         if delivered && props.kind && !verified {
-            // containerd's CRI image cache updates asynchronously from its
-            // content/image events right after `ctr images import` exits.
+            // CRI processes image events asynchronously, so its cache can lag behind import.
+            // https://github.com/containerd/containerd/blob/v2.2.0/internal/cri/server/events.go#L328-L336
             for _ in 0..10 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 if self.loaded(props).await? {
@@ -1276,13 +1281,13 @@ mod tests {
     fn executable(extra: &[u8]) -> Vec<u8> {
         let mut elf = vec![0; 64 + 56];
         elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        elf[16] = 2; // an executable
-        elf[18] = 62; // x86-64
-        elf[24] = 0x40; // its entry point
-        elf[32] = 64; // program headers right after this header
+        elf[16] = 2; // an executable https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L177
+        elf[18] = 62; // x86-64 https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L247
+        elf[24] = 0x40; // its entry point https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L3497
+        elf[32] = 64; // program headers right after this header https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L3498
         elf[54] = 56;
         elf[56] = 1;
-        elf[64] = 1; // a loadable segment
+        elf[64] = 1; // a loadable segment https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L758
         elf.extend_from_slice(extra);
         elf
     }
@@ -1293,7 +1298,7 @@ mod tests {
         let error = inspect_binary(&executable(b"handlers"), "arm64").unwrap_err();
         assert!(error.to_string().contains("does not target"), "{error}");
         let mut dynamic = executable(b"");
-        dynamic[64] = 3; // an interpreter
+        dynamic[64] = 3; // an interpreter https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L760
         let error = inspect_binary(&dynamic, "amd64").unwrap_err();
         assert!(error.to_string().contains("statically linked"), "{error}");
         let deployer = executable(spelter::DEPLOYER.as_bytes());

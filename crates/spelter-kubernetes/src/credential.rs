@@ -291,8 +291,8 @@ impl Provider<RandomSecret> for Kubernetes {
         <Self as Provider<crate::Object>>::exists(self, destination, addresses).await
     }
 
-    /// What Kubernetes deletes along with the Secret: what names it as
-    /// owner, through any number of links.
+    /// A Secret's [dependents](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications)
+    /// can be collected recursively once they have no remaining owners.
     async fn contents(&self, target: Delete<'_, RandomSecret>) -> Result<spelter::Contents> {
         let read = self.namespace_read(&target.props.namespace);
         let api = self.secret_api(target.props).await?;

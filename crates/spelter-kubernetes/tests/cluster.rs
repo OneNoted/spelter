@@ -276,6 +276,7 @@ data:
     );
     assert!(app(false).plan(&options).await?.is_noop());
     // Removing a CRD deletes every custom resource of its kind, anyone's.
+    // https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#delete-a-customresourcedefinition
     let plan = first.plan_destroy(&options).await?;
     let crd = plan
         .changes
@@ -959,7 +960,8 @@ spec:
     assert_eq!(next.drift(&options).await?.exit_code(), 0);
     assert!(next.plan(&options).await?.is_noop());
 
-    // The API server's message repeats the submitted value.
+    // Validation errors can echo the rejected value.
+    // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apimachinery/pkg/util/validation/field/errors.go#L114-L141
     let invalid = {
         namespaced("invalid", MemoryState::new(), &ns, move |cx, name| {
             Namespace::existing(&cx, name).apply(

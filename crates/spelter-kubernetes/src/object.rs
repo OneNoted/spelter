@@ -92,8 +92,9 @@ fn secret_names(manifest: &Manifest) -> BTreeSet<String> {
     names
 }
 
-// Kubernetes defaults fields and controllers add list elements, labels,
-// annotations and status.
+// Live objects include server defaults and controller updates such as status.
+// https://kubernetes.io/docs/reference/using-api/api-concepts/#make-a-dry-run-request
+// https://kubernetes.io/docs/concepts/overview/working-with-objects/kubernetes-objects/#object-spec-and-status
 fn project(shape: &Value, actual: &Value) -> Value {
     match (shape, actual) {
         (Value::Object(fields), Value::Object(_)) => fields
@@ -121,6 +122,7 @@ fn project(shape: &Value, actual: &Value) -> Value {
 }
 
 // Server-side apply names each contested field and its manager.
+// https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/conflict.go#L32-L42
 fn manager_conflict(manifest: &Manifest, status: &kube::core::Status) -> Option<Error> {
     let causes = status
         .details
@@ -191,25 +193,31 @@ fn recreatable(manifest: &Manifest, live: &Value, cause: &StatusCause) -> bool {
         manifest.kind(),
         cause.reason.as_str(),
     ) {
-        // "spec.clusterIPs[0]: may not change once set".
+        // Changing an assigned ClusterIP can fail at spec.clusterIPs[0].
+        // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/core/validation/validation.go#L9212-L9235
         ("", "Service", "FieldValueInvalid") => {
             live["spec"]["type"] == "ClusterIP"
                 && (field == "spec.clusterIP" || field.starts_with("spec.clusterIPs["))
         }
-        // "spec.selector: field is immutable".
+        // Deployment selectors are immutable.
+        // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/apps/validation/validation.go#L703-L714
         ("apps", "Deployment", "FieldValueInvalid") => field == "spec.selector",
-        // "spec.template", or "spec.template.spec" while suspended.
+        // Suspended Jobs that allow resource updates can report spec.template.spec instead of spec.template.
+        // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/batch/validation/validation.go#L663-L674
         ("batch", "Job", "FieldValueInvalid") => {
             (field == "spec.template" || field.starts_with("spec.template."))
                 && ["Complete", "Failed"]
                     .iter()
                     .any(|kind| condition(&live["status"], kind, "True").is_some())
         }
-        // "data: field is immutable when `immutable` is set".
+        // Immutable ConfigMaps forbid changing either data map or clearing immutable.
+        // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/core/validation/validation.go#L7902-L7913
         ("", "ConfigMap", "FieldValueForbidden") => {
             matches!(field, "data" | "binaryData" | "immutable")
         }
-        // "roleRef: cannot change roleRef".
+        // Neither binding kind permits a roleRef change.
+        // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/rbac/validation/validation.go#L162-L168
+        // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/apis/rbac/validation/validation.go#L206-L212
         (
             "rbac.authorization.k8s.io",
             "RoleBinding" | "ClusterRoleBinding",
@@ -246,7 +254,8 @@ async fn refused(
     }
     Ok(
         match try_create(api, owner.instance, manifest.desired(owner)).await? {
-            // Validation and admission run before the name is checked.
+            // Validation and admission precede the storage check for a duplicate name.
+            // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go#L509-L539
             Err(kube::Error::Api(new)) if new.code == 409 => in_place(manifest, status, ADVICE),
             Err(kube::Error::Api(new)) if new.code == 422 => classify(kube::Error::Api(new)),
             Err(error) => {
@@ -262,8 +271,9 @@ async fn refused(
     )
 }
 
-// The API server's message, and an admission webhook's, can repeat the
-// submitted value.
+// Validation errors and webhook denials can echo submitted values.
+// https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apimachinery/pkg/util/validation/field/errors.go#L109-L142
+// https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/errors/statuserror.go#L45-L50
 fn describe(status: &Status) -> String {
     let details = status.details.as_ref();
     let subject = match details {
@@ -356,8 +366,8 @@ fn in_place(manifest: &Manifest, status: &Status, advice: &str) -> Error {
     ))
 }
 
-/// A Deployment's status and revision describe the previous spec until
-/// its controller has acted on the latest one.
+/// Deployment status can lag behind the spec until the controller observes its generation.
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/kubectl/pkg/polymorphichelpers/rollout_status.go#L67-L87>
 fn observed(object: &DynamicObject) -> bool {
     object.data["status"]["observedGeneration"]
         .as_i64()
@@ -426,9 +436,10 @@ pub(crate) fn owned(object: &DynamicObject, owner: &str, attrs: Option<&ObjectAt
         && attrs.is_none_or(|a| object.metadata.uid.as_deref() == Some(&a.uid))
 }
 
-/// The API server records who set each field. Even a manifest saved with
-/// its managed fields does not carry them over: a create or an update gives
-/// every field it sets to the manager that sent it.
+/// An update can supply managed fields. The writer takes ownership of added or
+/// changed fields, while unchanged annotations can retain their previous manager.
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/fieldmanager.go#L95-L125>
+/// <https://github.com/kubernetes-sigs/structured-merge-diff/blob/v6.3.0/merge/update.go#L162-L179>
 fn written_by(object: &DynamicObject, instance: &str) -> bool {
     let manager = format!("spelter-{instance}");
     let field = format!("f:{OWNER}");
@@ -549,10 +560,10 @@ fn differing_field(before: &Value, after: &Value) -> String {
     String::new()
 }
 
-/// A dry run that creates an object records, under the request's own field
-/// manager, every field the request set once defaulting is done and before
-/// admission runs, and the values the server gave them. What admission
-/// changed is not recorded under any manager.
+/// On create, the server records field paths before mutating admission. A dry run returns
+/// the final values, including any changes admission made to those paths.
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go#L193-L210>
+/// <https://kubernetes.io/docs/reference/using-api/api-concepts/#make-a-dry-run-request>
 async fn defaulted(api: &Api<DynamicObject>, manifest: &Manifest, instance: &str) -> Result<Value> {
     let manager = format!("spelter-{instance}");
     let mut desired = manifest.as_json().clone();
@@ -599,7 +610,9 @@ fn fill(declared: &mut Value, server: &Value) {
                 }
             }
         }
-        // The server keeps the items of a list in the order sent.
+        // Pairing by position assumes admission left the list in order. A JSON patch can move items.
+        // https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#response
+        // https://www.rfc-editor.org/rfc/rfc6902.html#section-4.4
         (Value::Array(declared), Value::Array(server)) if declared.len() == server.len() => {
             for (mine, theirs) in declared.iter_mut().zip(server) {
                 fill(mine, theirs);
@@ -812,8 +825,8 @@ async fn submit(
     Ok(Ok(object))
 }
 
-/// A definition's name is its plural and group, and an API service's its
-/// version and group.
+/// A [CRD](https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation/validation.go#L75-L83) is named `plural.group`.
+/// An [APIService](https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/kube-aggregator/pkg/apis/apiregistration/validation/validation.go#L32-L46) is named `version.group`.
 async fn validate_fresh(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -845,8 +858,8 @@ async fn validate_fresh(
     .await
 }
 
-// Kubernetes considers POST (Update) and SSA (Apply) separate managers,
-// even with identical names.
+// Update and Apply are distinct managers even when their names match.
+// https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/managedfields.go#L133-L154
 async fn finish_create(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -875,8 +888,8 @@ async fn finish_create(
             return Ok(object);
         };
         let path = format!("/metadata/managedFields/{index}");
-        // A scale entry only records the pod count a replacement kept from
-        // its predecessor, which the stack must not own.
+        // The scale subresource transfers only replicas. Leave the inherited count unowned by the stack.
+        // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apimachinery/pkg/util/managedfields/scalehandler.go#L148-L161
         let change = if fields[index]
             .subresource
             .as_deref()
@@ -903,7 +916,8 @@ async fn finish_create(
             .await
         {
             Ok(updated) => object = updated,
-            // Controllers can write status immediately, particularly on CRDs.
+            // The CRD naming controller can update status before this patch lands.
+            // https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiextensions-apiserver/pkg/controller/status/naming_controller.go#L269-L279
             Err(kube::Error::Api(status)) if matches!(status.code, 409 | 422) => {
                 let fresh = api.get(manifest.name()).await.map_err(classify)?;
                 if fresh.metadata.resource_version == object.metadata.resource_version {
@@ -1205,10 +1219,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         self.present(addresses).await
     }
 
-    /// What Kubernetes deletes along with the object: everything in a
-    /// namespace, a definition's custom resources, the claims that go
-    /// with a StatefulSet or follow from the object through owner
-    /// references, and a claim's volume.
+    /// Deletion can cascade through [namespaces](https://kubernetes.io/docs/tasks/administer-cluster/namespaces/#deleting-a-namespace),
+    /// [CRDs](https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#delete-a-customresourcedefinition) and [owner references](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications).
+    /// [StatefulSet retention](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention) and [volume reclamation](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#reclaiming)
+    /// determine which claims and volumes go too.
     async fn contents(&self, request: Delete<'_, R>) -> Result<spelter::Contents> {
         self.contents_of(
             request.props,
@@ -1265,6 +1279,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             )));
         }
         // A planned namespace is not created by dry-run.
+        // https://kubernetes.io/docs/reference/using-api/api-concepts/#dry-run
         let waiting_for_ns = current.is_none()
             && manifest
                 .namespace()
@@ -1490,8 +1505,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let api = self.api(manifest).await?;
         let handover =
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
-        // What names a cluster-scoped object as owner can be in any namespace.
-        // A namespace's own finalization deletes what is in it, whatever the policy.
+        // A cluster-scoped owner can have dependents in any namespace.
+        // Namespace deletion also removes objects without an owner.
+        // https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications
+        // https://kubernetes.io/docs/tasks/administer-cluster/namespaces/#deleting-a-namespace
         let cluster = manifest.namespace().is_none();
         if let Some(object) = existing(&api, manifest.name()).await? {
             if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
@@ -1504,8 +1521,8 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 let group = manifest.group_version().0;
                 let definition = (group, manifest.kind())
                     == ("apiextensions.k8s.io", "CustomResourceDefinition");
-                // What names it as owner stays only once the garbage
-                // collector watches its kind.
+                // The garbage collector can orphan only dependents already in its graph.
+                // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/garbagecollector/garbagecollector.go#L748-L771
                 if (handover || cluster || definition)
                     && let Some(uid) = &object.metadata.uid
                 {

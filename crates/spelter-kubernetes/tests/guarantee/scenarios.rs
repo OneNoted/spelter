@@ -944,6 +944,7 @@ pub fn all() -> Vec<Scenario> {
             ],
             Op::Deploy(vec![]),
             // Kubernetes keeps a volume while a claim is bound to it.
+            // https://kubernetes.io/docs/concepts/storage/persistent-volumes/#storage-object-in-use-protection
             "cannot be deleted while",
         );
 
@@ -1622,7 +1623,8 @@ pub fn all() -> Vec<Scenario> {
                     "spec":{"source":{"volumeSnapshotContentName":content}},
                     "status":{"boundVolumeSnapshotContentName":content,"readyToUse":true}}),
                 ),
-                // The snapshot controller deletes the content as the snapshot goes.
+                // The Delete policy removes the snapshot content with the snapshot.
+                // https://kubernetes.io/docs/concepts/storage/volume-snapshots/#delete
                 Step::Controller(
                     "volumesnapshots.snapshot.storage.k8s.io".into(),
                     a.clone(),

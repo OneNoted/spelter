@@ -28,6 +28,7 @@ pub(crate) type Restarts = BTreeMap<(String, String), i32>;
 
 impl Kubernetes {
     // A Deployment's selector is fixed.
+    // https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#label-selector-updates
 
     pub(crate) async fn left_behind(
         &self,
