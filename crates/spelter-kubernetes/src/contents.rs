@@ -413,14 +413,34 @@ async fn list_kind<T, F: std::future::Future<Output = std::result::Result<T, kub
     .await
 }
 
-fn timed_out(what: String) -> Unseen {
-    Unseen {
-        what,
-        why: format!(
-            "the API server did not answer the list request within {}s. Check the kind's storage and conversion webhook",
-            LIST_LIMIT.as_secs()
-        ),
-    }
+fn read_list<T>(
+    result: std::result::Result<
+        std::result::Result<Vec<T>, kube::Error>,
+        tokio::time::error::Elapsed,
+    >,
+    resource: &ApiResource,
+    namespace: Option<&str>,
+    unseen: &mut Vec<Unseen>,
+) -> Result<Option<Vec<T>>> {
+    let scope =
+        || namespace.map_or_else(|| "every namespace".into(), |ns| format!("namespace {ns}"));
+    let what = || format!("{} in {}", objects_of(resource), scope());
+    unseen.push(match result {
+        Ok(Ok(items)) => return Ok(Some(items)),
+        Ok(Err(kube::Error::Api(status))) if status.code==404 || (status.code==405 && namespace.is_some()) => return Ok(Some(Vec::new())),
+        Ok(Err(error)) => {
+            let what = match namespace {
+                Some(ns) if resource.group.is_empty() && resource.kind == "PersistentVolumeClaim" => format!("the PersistentVolumeClaims in namespace {ns}"),
+                _ => what(),
+            };
+            refused(error,what)?
+        },
+        Err(_) => Unseen {
+            what: what(),
+            why: format!("the API server did not answer the list request within {}s. Check the kind's storage and conversion webhook",LIST_LIMIT.as_secs()),
+        }
+    });
+    Ok(None)
 }
 
 /// What a forbidden read could not see, or the error a failed read is.
@@ -726,32 +746,11 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
     let lists = join_all(lists).await;
     let mut objects = Vec::new();
     for (index, (resource, list)) in kinds.iter().zip(lists).enumerate() {
-        let Ok(list) = list else {
+        let Some(items) = read_list(list, resource, Some(&namespace), &mut unseen)
+            .map_err(|error| error.context(format!("reading namespace {namespace}")))?
+        else {
             forbidden.insert((resource.group.clone(), resource.kind.clone()));
-            unseen.push(timed_out(format!(
-                "{} in namespace {namespace}",
-                objects_of(resource)
-            )));
             continue;
-        };
-        let items = match list {
-            Ok(items) => items,
-            // Not served, or not listable after all.
-            Err(kube::Error::Api(status)) if matches!(status.code, 404 | 405) => continue,
-            Err(error) => {
-                forbidden.insert((resource.group.clone(), resource.kind.clone()));
-                let what = if resource.group.is_empty() && resource.kind == "PersistentVolumeClaim"
-                {
-                    format!("the PersistentVolumeClaims in namespace {namespace}")
-                } else {
-                    format!("{} in namespace {namespace}", objects_of(resource))
-                };
-                unseen
-                    .push(refused(error, what).map_err(|error| {
-                        error.context(format!("reading namespace {namespace}"))
-                    })?);
-                continue;
-            }
         };
         for (meta, data) in items {
             let (group, kind) = (&resource.group, &resource.kind);
@@ -1185,31 +1184,16 @@ impl Going {
         };
         let (group, kind, plural) = (&resource.group, &resource.kind, &resource.plural);
         let api = Api::<DynamicObject>::all_with(self.client.clone(), &resource);
-        let Ok(result) =
-            list_kind(|| async { api.list_metadata(&ListParams::default()).await }).await
-        else {
-            self.unseen.push(timed_out(format!(
-                "{} in every namespace",
-                objects_of(&resource)
-            )));
+        let result = list_kind(|| async {
+            api.list_metadata(&ListParams::default())
+                .await
+                .map(|l| l.items)
+        })
+        .await;
+        let Some(mut list) = read_list(result, &resource, None, &mut self.unseen)? else {
             return Ok(());
         };
-        let mut list = match result {
-            Ok(list) => list.items,
-            // A definition that is not established serves nothing yet.
-            Err(kube::Error::Api(status)) if status.code == 404 => return Ok(()),
-            Err(error) => {
-                let what = format!("{} in every namespace", objects_of(&resource));
-                self.unseen.push(refused(error, what)?);
-                return Ok(());
-            }
-        };
-        list.sort_by(|a, b| {
-            let at = |o: &kube::core::PartialObjectMeta<DynamicObject>| {
-                (o.metadata.namespace.clone(), o.metadata.name.clone())
-            };
-            at(a).cmp(&at(b))
-        });
+        list.sort_by_key(|o| (o.metadata.namespace.clone(), o.metadata.name.clone()));
         let mut roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for object in &list {
             let meta = &object.metadata;
