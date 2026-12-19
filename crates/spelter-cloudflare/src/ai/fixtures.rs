@@ -162,9 +162,9 @@ impl Fixtures {
             .iter()
             .find(|c| c.model == model && c.gateway.as_deref() == gateway && same(&c.input, input))
             .ok_or_else(|| {
-                Error::msg(
-                    "No matching local Workers AI call. Set SPELTER_AI_FIXTURES to a JSON fixture file.",
-                )
+                Error::msg(format!(
+                    "No recorded call for {model} with this input and gateway. Add it to the test fixtures (ai.fixtures.json in the starter)."
+                ))
             })?;
         match &call.reply {
             Reply::Output(output) => Ok(output.clone()),
@@ -281,6 +281,10 @@ mod tests {
         let call = r#"{"model":"test","input":{"prompt":"private"},"output":{"response":"ok"}}"#;
         fs::write(&file, format!(r#"{{"calls":[{call}]}}"#)).unwrap();
         let fixtures = Fixtures::read(&file).unwrap();
+        let error = fixtures
+            .call("missing", None, &Value::from("private"))
+            .unwrap_err();
+        assert!(error.message().contains("missing") && !error.message().contains("private"));
         assert_eq!(
             serde_json::to_value(fixtures).unwrap()["calls"][0]["output"]["response"],
             "ok"

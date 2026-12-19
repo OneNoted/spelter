@@ -12,7 +12,7 @@ function same(a, b) {
 
 function reply(call, service) {
   if (!call) {
-    throw new Error("No matching local " + service + " call. Set SPELTER_AI_FIXTURES to a JSON fixture file.");
+    throw new Error(`No recorded call for ${service} with these arguments. Add it to ${fixtureFile}.`);
   }
   if ("error" in call) throw new Error(call.error);
   if ("bytes" in call) return new Response(new Uint8Array(call.bytes)).body;
@@ -39,7 +39,7 @@ class Ai {
     const gateway = options?.gateway?.id ?? null;
     const call = fixtures.calls.find((c) =>
       c.model === model && c.gateway === gateway && same(c.input, input));
-    return reply(call, "Workers AI");
+    return reply(call, model);
   }
 
   async models(filter = {}) {
