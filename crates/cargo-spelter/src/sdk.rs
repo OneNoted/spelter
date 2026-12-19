@@ -39,10 +39,6 @@ pub fn is_ci() -> bool {
     })
 }
 
-/// True when Cargo's environment or config selects an explicit default build
-/// target (such as `wasm32-unknown-unknown`), so host commands must override it
-/// with `--target host-tuple`. When unset, omitting `--target` lets the
-/// launcher share `target/debug` with the user's `cargo build` and `cargo test`.
 pub fn needs_host_target_flag(dir: &Path) -> bool {
     if std::env::var_os("CARGO_BUILD_TARGET").is_some_and(|value| !value.is_empty()) {
         return true;
@@ -74,10 +70,6 @@ pub fn needs_host_target_flag(dir: &Path) -> bool {
     false
 }
 
-/// The host and conformance suite both run code from the current project.
-/// Pinning the project's workspace target directory overrides any shared
-/// `CARGO_TARGET_DIR` / `CARGO_BUILD_BUILD_DIR` while still sharing build
-/// artifacts with the user's own `cargo build` and `cargo test`.
 pub fn cargo_in(dir: &Path, target_dir: &Path) -> Command {
     let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     spelter_core::cargo_environment(&mut cargo);
@@ -100,8 +92,6 @@ fn install(path: &Path, data: &[u8]) -> io::Result<bool> {
     Ok(true)
 }
 
-/// A copied launcher has no installation checkout. Vendor the public SDK
-/// and only the provider the new app actually uses.
 pub fn vendor(root: &Path, extra: &[&str]) -> io::Result<()> {
     let dir = root.join("vendor");
     let package = WORKSPACE.split_once("[workspace.package]").unwrap().1;
@@ -135,8 +125,6 @@ pub fn vendor(root: &Path, extra: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-/// A generated project never builds the SDK's own tests, whose fixtures
-/// the launcher does not carry.
 fn without_dev_dependencies(manifest: &str) -> String {
     let Some((head, rest)) = manifest.split_once("\n[dev-dependencies]\n") else {
         return manifest.to_owned();
@@ -145,9 +133,6 @@ fn without_dev_dependencies(manifest: &str) -> String {
     format!("{head}{tail}")
 }
 
-/// Keep deployment dependencies, including the native TLS stack, out of the
-/// application's normal builds and lockfile. The entry and its modules are
-/// compiled in place. The generated workspace is disposable.
 pub fn prepare(root: &Path) -> io::Result<PathBuf> {
     let dir = root.join("target/spelter");
     fs::create_dir_all(&dir)?;
@@ -171,8 +156,6 @@ pub fn prepare(root: &Path) -> io::Result<PathBuf> {
             changed |= install(&dir.join(name), contents)? && name.ends_with("Cargo.toml");
         }
     }
-    // Let Cargo prune the SDK lock to the linked providers, retaining the
-    // versions installed with this command. Every build then uses --locked.
     let seed = dir.join("sdk.lock");
     if changed || !dir.join("Cargo.lock").exists() || !fs::read(&seed).is_ok_and(|s| s == LOCK) {
         eprintln!("Preparing the Spelter SDK for this project…");
@@ -182,8 +165,6 @@ pub fn prepare(root: &Path) -> io::Result<PathBuf> {
     Ok(manifest)
 }
 
-/// Seed new projects from the launcher's dependency versions. Cargo prunes
-/// unlinked crates. All subsequent launcher builds run with --locked.
 pub fn prepare_lock(dir: &Path) -> io::Result<()> {
     install(&dir.join("Cargo.lock"), LOCK)?;
     let status = cargo_in(dir, &standalone_target(dir))

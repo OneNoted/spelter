@@ -1,5 +1,3 @@
-//! Create independent Cargo projects. Use the local SDK where available or
-//! vendor the SDK from the installed launcher.
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -99,8 +97,6 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
             )));
         }
     }
-    // Let Cargo validate the generated manifest before claiming the name.
-    // Moving the prepared files keeps the SDK's relative paths intact.
     if out.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -132,7 +128,6 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
         "cargo spelter test-provider\n  cargo run --example site -- plan"
     };
     super::sdk::prepare_lock(root)?;
-    // Exclusive creation even when another process raced the check above.
     fs::create_dir(&out)?;
     for item in fs::read_dir(root)? {
         let item = item?;
@@ -148,13 +143,9 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
 fn new_worker(out: &Path, package: &str, sdk: &Path, ai: bool) -> io::Result<()> {
     let spelter = toml_path(sdk)?;
     let cloud = toml_path(&sdk.with_file_name("spelter-cloudflare"))?;
-    // A queue's messages are serde types, and a handler's unit test uses
-    // the capabilities in memory.
     let tests = format!(
         "\n[dev-dependencies]\nspelter-cloudflare = {{ path = {cloud}, features = [\"testing\"] }}\ntokio = {{ version = \"1\", features = [\"macros\", \"rt\"] }}\n"
     );
-    // One `main`, the same for the deployer and the Worker. No target
-    // tables, no crate type, no metadata.
     let manifest = format!(
         r#"[package]
 name = "{package}"

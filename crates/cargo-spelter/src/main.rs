@@ -1,5 +1,3 @@
-//! Find one entry point. The stack itself is always a normal Rust executable.
-//! In particular, this command never scans the application for resources.
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
@@ -53,11 +51,7 @@ struct Project<'a> {
     dir: &'a Path,
     entry: Entry,
     features: Option<Vec<String>>,
-    /// The program declares Cloudflare Workers: it depends on
-    /// `spelter-cloudflare`, and its binary is also built for WebAssembly.
     worker: bool,
-    /// The program declares Kubernetes workloads: it depends on
-    /// `spelter-kubernetes`, and its binary is also built for Linux musl.
     kubernetes: bool,
 }
 
@@ -87,8 +81,6 @@ fn configured_bin(table: &toml::Table) -> io::Result<Option<String>> {
 
 fn project(start: &Path) -> io::Result<Option<Project<'_>>> {
     for dir in start.ancestors() {
-        // A module called src/spelter.rs (or the bin itself when the user
-        // is in src/bin) is not a standalone stack.
         if !dir.join("Cargo.toml").is_file() {
             if dir.join(".git").exists() {
                 break;
@@ -97,7 +89,6 @@ fn project(start: &Path) -> io::Result<Option<Project<'_>>> {
         }
         let standalone = dir.join("spelter.rs");
         let cargo = dir.join("src/bin/spelter.rs");
-        // Standalone stacks do not require a valid host Cargo manifest.
         let source = std::fs::read_to_string(dir.join("Cargo.toml"))?;
         let table = source.parse::<toml::Table>().unwrap_or_default();
         let found = |entry| {
@@ -129,7 +120,6 @@ fn project(start: &Path) -> io::Result<Option<Project<'_>>> {
             (false, true) => return found(Entry::Cargo),
             _ => {}
         }
-        // A package whose own `main` is the stack: `fn main() -> App`.
         if let Some(name) = main_binary(&table, dir) {
             return found(Entry::Application(name));
         }
@@ -140,8 +130,6 @@ fn project(start: &Path) -> io::Result<Option<Project<'_>>> {
     Ok(None)
 }
 
-/// The binary built from `src/main.rs`, for a package that uses Spelter:
-/// the package's name unless a `[[bin]]` entry names that file.
 fn main_binary(table: &toml::Table, dir: &Path) -> Option<String> {
     if !dir.join("src/main.rs").is_file() || !depends_on(table, "spelter") {
         return None;
@@ -156,8 +144,6 @@ fn main_binary(table: &toml::Table, dir: &Path) -> Option<String> {
     Some(name.to_owned())
 }
 
-/// The manifest lists `package` as a normal dependency, under its own
-/// name or renamed.
 fn depends_on(table: &toml::Table, package: &str) -> bool {
     table
         .get("dependencies")
@@ -174,9 +160,6 @@ fn declares_workers(table: &toml::Table) -> bool {
     depends_on(table, "spelter-cloudflare")
 }
 
-// A root spelter.rs may be a Cargo target when it imports application code.
-// Read only the explicit target. Standalone stacks remain independent of
-// the application lockfile and target toolchain.
 fn cargo_features(
     table: &toml::Table,
     dir: &Path,
@@ -224,8 +207,6 @@ impl Project<'_> {
         }
     }
 
-    /// Build the stack's binary for WebAssembly in local dev mode, to run
-    /// beside the native host build on `cargo spelter dev`.
     fn worker_build(&self) -> io::Result<Command> {
         let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
@@ -250,8 +231,6 @@ impl Project<'_> {
         Ok(cargo)
     }
 
-    /// Build the stack's binary for Linux musl in local dev mode, to run
-    /// beside the native host build on `cargo spelter dev`.
     fn kubernetes_build(&self) -> io::Result<Option<Command>> {
         let target = match env::consts::ARCH {
             "x86_64" => "x86_64-unknown-linux-musl",
@@ -292,10 +271,6 @@ impl Project<'_> {
         Ok(Some(cargo))
     }
 
-    /// Type-check the stack's binary as its Workers are built: for
-    /// WebAssembly, without the deployer. Uses the same target directory,
-    /// target-scoped rustflags and debug setting as local `dev` so the two
-    /// share host and Wasm units.
     fn worker_check(&self) -> io::Result<Command> {
         let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
@@ -384,8 +359,6 @@ fn build(project: &Project<'_>) -> io::Result<PathBuf> {
     compile(project.host("build")?, project.entry.binary(), "bin")
 }
 
-// Keep compilation separate from execution. Pass a test or deployment
-// credential only to the executable that consumes it.
 fn messages(
     mut cargo: Command,
     target: &str,
@@ -411,8 +384,6 @@ fn messages(
         if json && message["reason"] == "compiler-message" {
             let msg = &message["message"];
             reported |= msg["level"] == "error";
-            // Preserve the compiler's code and positions without embedding the
-            // source file or mixing build output with the command's stdout.
             let positions: Vec<_> = msg["spans"]
                 .as_array()
                 .into_iter()
@@ -506,7 +477,6 @@ fn run() -> io::Result<ExitCode> {
     stack
         .current_dir(project.dir)
         .args(args)
-        // Dev can rebuild this exact stack, including its features and SDK.
         .env("SPELTER_CARGO_LAUNCHER", launcher)
         .env_remove("SPELTER_FUNCTION")
         .env_remove("SPELTER_PREBUILT_MODULE");

@@ -1,6 +1,3 @@
-//! A standalone stack uses exactly the Rust SDK this command was built with.
-//! Embed the SDK, its Worker policy and the manifests. Keep application state
-//! and compiler-specific artifacts out of the executable.
 use std::fmt::Write;
 use std::path::Path;
 use std::{env, fs, io};

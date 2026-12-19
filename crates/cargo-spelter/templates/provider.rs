@@ -1,5 +1,3 @@
-//! A project on a disposable in-memory service. Replace the client and the
-//! lifecycle operations together, keeping the conformance test independent.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +9,6 @@ pub struct Client {
     pub projects: Arc<Mutex<BTreeMap<String, Record>>>,
 }
 
-/// Private service data. Only the public attributes belong in state.
 #[derive(Clone)]
 pub struct Record {
     pub attrs: ProjectAttrs,
