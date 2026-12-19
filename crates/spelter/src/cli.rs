@@ -604,7 +604,19 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 return Err(Error::invalid("deploy --json requires --yes or --dry-run"));
             }
             let reporter: &dyn Reporter = if json { &Silent } else { &console };
+            let interrupt = tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    let message = "Deploy stopped. Repeat the same deploy command to finish.";
+                    if json {
+                        failure("interrupted", message, []);
+                    } else {
+                        diagnostic(format_args!("{message}"));
+                    }
+                    std::process::exit(130);
+                }
+            });
             let result = app.deploy_with(&options, reporter, &terminal).await;
+            interrupt.abort();
             let Some(deployment) = cancelled(&terminal, result)? else {
                 return Ok(ExitCode::FAILURE);
             };
