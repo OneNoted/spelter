@@ -1654,10 +1654,7 @@ impl Kubernetes {
         let mut contents = Contents::default();
         let kind = (manifest.group_version().0, manifest.kind());
         if kind == ("", "PersistentVolume") {
-            let Some(live) = live else {
-                return Ok(none());
-            };
-            let before = &live.data["spec"]["claimRef"];
+            let before = live.map_or(&serde_json::Value::Null, |v| &v.data["spec"]["claimRef"]);
             let after = &spec["claimRef"];
             if before != after
                 && [before, after]
@@ -1669,7 +1666,7 @@ impl Kubernetes {
                     manifest.key()
                 )));
             }
-            if !released_volume(&live.data, spec) {
+            if !live.is_some_and(|v| released_volume(&v.data, spec)) {
                 return Ok(none());
             }
             contents.objects.push(Inside {

@@ -602,7 +602,9 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 15);
     }
 
-    for released in [false, true] {
+    for number in [201, 202, 235, 236] {
+        book.next = number;
+        let released = matches!(number, 202 | 235);
         let (t, a) = book.names();
         let name = format!("{t}-disk");
         let mut disk = json!({"apiVersion":"v1","kind":"PersistentVolume",
@@ -612,6 +614,15 @@ pub(super) fn more(book: &mut Book) {
         let mut initial = disk.clone();
         disk["spec"]["claimRef"] = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","namespace":a,
             "name":"gone","uid":"00000000-0000-0000-0000-000000000001"});
+        if number == 236 {
+            book.in_namespace(
+                "create a Delete volume with a missing claim UID",
+                vec![],
+                Op::Deploy(vec![obj("disk", None, disk, Some(Pol::Destroy))]),
+                "under Delete can delete the volume and its data",
+            );
+            continue;
+        }
         if released {
             initial = disk.clone();
             initial["spec"]["persistentVolumeReclaimPolicy"] = json!("Retain");
@@ -625,15 +636,20 @@ pub(super) fn more(book: &mut Book) {
                 "wait --for=jsonpath={{.status.phase}}=Released pv/{name} --timeout=60s"
             )));
         }
+        if number == 235 {
+            disk["spec"].as_object_mut().unwrap().remove("claimRef");
+        }
         book.add(
-            if released {
+            if number == 235 {
+                "clear a claim UID while switching to Delete"
+            } else if released {
                 "switch a released volume from Retain to Delete"
             } else {
                 "set a Delete volume's claimRef to a missing UID"
             },
             setup,
             Op::Deploy(vec![obj("disk", None, disk, Some(Pol::Destroy))]),
-            if released {
+            if number == 202 {
                 "the released volume's reclaim policy changes to Delete"
             } else {
                 "under Delete can delete the volume and its data"

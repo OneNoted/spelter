@@ -365,7 +365,9 @@ not automatically have a readiness or permissions model.
   can force that scale-down by setting a lower maximum. A released volume
   whose reclaim policy becomes `Delete` deletes itself. The plan refuses
   to change a volume’s `claimRef` under `Delete` if either binding names
-  a claim UID. A claim created during this deploy held no data at review.
+  a claim UID. This includes creating a volume with a UID in `claimRef`.
+  Leave the UID out to reserve the volume by claim name, or use `Retain`.
+  A claim created during this deploy held no data at review.
   The deploy checks again before these writes and stops for a new plan
   if an earlier write made another loss possible.
 - **Controller replacement.** A write or the cluster can replace Pods,
