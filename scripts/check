@@ -46,6 +46,8 @@ def guide_links():
             target = ((path.parent if path.suffix == ".md" else ROOT) / file) if file else path
             if not target.exists():
                 raise SystemExit(f"{name}: missing {link}")
+            if anchor and target.is_dir():
+                target /= "README.md"
             if anchor and target.suffix == ".md":
                 headings = re.findall(r"^#+ (.+)$", target.read_text(), re.M)
                 if anchor not in {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings}:
@@ -217,6 +219,9 @@ def files_walkthrough(script):
         project = root / "examples/files"
         shutil.copytree(ROOT / "examples/files/src", project / "src")
         shutil.copyfile(ROOT / "examples/files/Cargo.toml", project / "Cargo.toml")
+        for manifest in (ROOT / "examples").glob("*/Cargo.toml"):
+            if manifest.parent.name != "files":
+                (project.parent / manifest.parent.name).symlink_to(manifest.parent, target_is_directory=True)
         env = dict(os.environ, SPELTER_DIR=str(root / "state"), TMPDIR=directory,
                    PATH=str(built()) + os.pathsep + os.environ["PATH"], CARGO_TARGET_DIR=str(built().parent))
         subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root, env=env, check=True)

@@ -6,21 +6,21 @@ Set up the [launcher](../README.md#try-it) from this checkout. From a
 directory where you keep projects, run
 
 ```sh
-cargo spelter new provider linear
-cd spelter-linear
-cargo spelter test-provider
-cargo run --example site -- plan
+cargo spelter new provider my-cloud --sdk bundled
+cd spelter-my-cloud
+cargo spelter test-provider --locked
+cargo run --locked --example site -- plan --json
 ```
 
 The [sample](../crates/cargo-spelter/templates/site.rs) plans one project
 with the sandbox client. Each invocation starts empty. It never contacts
-Linear. Replace the client and lifecycle together. Keep an independent
+a live service. Replace the client and lifecycle together. Keep an independent
 fixture that can catch the provider returning wrong attributes.
 
 Generation prepares a lockfile. A Cargo rejection leaves the destination
-empty. Require the lockfile with `cargo spelter test-provider --locked`.
+empty.
 
-The command uses the SDK checkout it was built from when available.
+By default the command uses the SDK checkout it was built from when available.
 `--sdk /path/to/spelter` selects another checkout. `--sdk bundled` copies
 the SDK sources into `vendor/`. Use one SDK source across the app.
 Two copies of the same trait are incompatible types. Replace machine-specific
@@ -250,6 +250,11 @@ A host that runs a separately compiled artifact can compare
 `Bindings::CONTRACT` with it. Use only public metadata in the contract. A
 host whose artifact is the same program, as Lambda's and Kubernetes' are,
 needs no such comparison.
+
+Keep runtime clients independent of the deployment engine. A program
+that finds handlers by repeating declarations must replay the same choices
+without deployment credentials. Check custom build flags and the resulting
+artifact. A runtime flag alone cannot exclude arbitrary dependencies.
 
 If your provider compiles an application binary, discover the
 [`CargoWorkspace`](../crates/spelter/src/workspace.rs) in the application

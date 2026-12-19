@@ -227,18 +227,14 @@ A subscription update checks the mapping separately. If it starts a
 different function or version, the plan names both the current target
 and the declared one, even for a change to batch size alone.
 
-A recorded queue mapping that someone deleted is looked for again on the
-next deploy that updates it: a mapping of the queue to the function, by
-its alias or unqualified, is the subscription's only if it carries the
-subscription's own instance tag, and then it is taken. With none, a new
-one is made. Any other mapping of that queue to that function is another
-object, and the subscription's own is gone. Making it again then meets
-what a first deploy would: the plan refuses, "its recorded object is gone
-and another is in its place: it already exists and was not created by
-this stack", and a deploy with `--adopt` takes the other one over.
-Removing the subscription, or destroying the stack, deletes the mapping
-state recorded if it is still there, and no other: not one that reads the
-same queue, and not one that carries a copy of its tags.
+If the recorded UUID is gone, an update looks for mappings from the queue
+to the alias or unqualified function. It recognizes its own stack, stage,
+original or current ID and instance tags. If no mapping exists it creates
+one. A different occupant requires adoption. Check the UUID and owner
+before using `--adopt`. Unlike a queue, a subscription can take over
+a mapping tagged for another stack. A changed UUID stops adoption.
+Removing a recorded subscription deletes only its recorded mapping,
+after checking ownership. A copy with identical tags survives.
 
 ### What still reaches `$LATEST`
 

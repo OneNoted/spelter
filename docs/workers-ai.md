@@ -56,6 +56,8 @@ Spelter can provision a Vectorize index. Changing name, dimensions or metric
 replaces it. Metadata indexes can change in place. The Worker gets the
 whole index including writes. Match embedding model and dimensions to the
 indexed documents. Remote mutations become searchable asynchronously.
+The typed query interface does not expose namespace selection or filters.
+For a custom model response you choose the type and decoding runs at runtime.
 See the [working declarations](../crates/spelter-cloudflare/tests/fixtures/inference.rs).
 
 ## Local fixture format

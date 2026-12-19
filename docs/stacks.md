@@ -28,9 +28,13 @@ CI and prepared standalone projects use locked builds.
 The stack and build scripts run as your user. Review them before running
 any command, including `document`. Ignore `target/` and `.spelter/` in Git.
 Use the existing state for a deployed stage, via `SPELTER_DIR` or a shared
-backend. A fresh checkout alone cannot establish ownership.
+backend.
 
 ## Stages
+
+One deployment holds the stage lock at a time. Keep the same backend
+and provider configurations through cleanup. A fresh checkout with empty
+state cannot recover ownership from names alone.
 
 The CLI uses `--stage`, then `SPELTER_STAGE`
 in the process environment or selected env file, then `live_$USER`.
@@ -38,7 +42,8 @@ With `dev` or `--local`, the fallback is `dev_$USER` and declarations default to
 registered local providers. A missing local provider fails. During
 `--local deploy`, explicit `.remote()` resources use their remote provider
 and cleanup follows the provider recorded in state. The isolated `dev`
-server refuses remote declarations. Keep local and remote deployments
+server refuses remote declarations and checks locked state including
+generations awaiting cleanup. Keep local and remote deployments
 in separate stages to avoid replacing one with the other.
 
 The username keeps its case and unsupported characters become hyphens.
@@ -53,7 +58,7 @@ address. A hard kill can leave resources. Check each host's cleanup rules.
 ## How it works
 
 The stack program records a document. Inspect it with `cargo spelter document`.
-Only selected declarations and dependencies enter the graph. Passing an
+Only selected declarations and dependencies enter the graph. Passing a
 `Output<T>` into another resource orders the two. Stable peer attributes
 can break cycles. A cycle requiring a late output from a peer fails before
 writes. Explicit physical names must be unique wherever stages share them.
@@ -87,13 +92,10 @@ Cleanup of older generations can proceed. Review policy changes even when
 the object is unchanged. Resource settings override scope defaults.
 Conflicting declarations of one ID fail.
 
-A protected generator whose creation was interrupted is the one case
-  where finishing the deploy can require a step outside the tool. If the
-  provider made the credential but the stage has no record of its secret,
-  protection prevents Spelter from replacing it. Check the public ID shown
-  in the refusal. If nothing uses it, revoke it at the provider and deploy
-  again. If anything uses it, leave it live and restore the stage from a
-  trusted backup.
+If a protected generator created a credential before an interruption
+but state lacks its secret, protection prevents replacement. Check the
+public ID in the refusal. If unused, revoke it at the provider and deploy
+again. Otherwise leave it live and restore the stage from a trusted backup.
 
 `.retain()` leaves the object. `.destroy()` consents to deletion including
 data a service takes with it, even undeclared data. A plan can report only
@@ -209,7 +211,9 @@ See [private generator fields](providers.md#observe-objects-that-produce-a-crede
 ### Stored format
 
 Back up a whole stage under lock or use state export. Copying individual
-files can mix generations. The protected archive includes a wrapped key.
+files can mix generations. A protected archive uses `protected-v3` and
+includes a wrapped key. Keep both `key.json` and `resources/$format.json`
+with local state. PostgreSQL reserves the `$key` row. D1 stores the archive.
 See [key sources](../crates/spelter-core/src/key.rs) and [sealing](../crates/spelter-core/src/seal.rs).
 
 A generated attribute record starts with byte 3, followed by a random
@@ -221,7 +225,6 @@ They cannot prove future uniqueness. Track use across processes, machines,
 plans and retries. Rotate each GCM key before [2³² encryptions](https://doi.org/10.6028/NIST.SP.800-38D),
 including a raw wrapping key shared across stages. Spelter has no counter.
 
-Generated attributes authenticate the stack, stage, resource and instance.
 Fingerprints also distinguish paths and domains. Retired properties retain
 their original address. Outputs and saved source pins have separate domains.
 
@@ -327,9 +330,12 @@ show how to include file contents and verify the resulting artifact.
 Both plan and deploy accept `--adopt` and `--force`. Run `drift --json` to
 compare observed attributes with the deployed state. Exit 2 means drift,
 3 means an interrupted deploy and 1 means the check failed. `drift --repair`
-uses the last deployed inputs, checks ownership and leaves stack outputs
+changes live objects under the stage lock. It uses deployed inputs,
+checks ownership and leaves stack outputs
 alone. It skips actions and private generators. Use `deploy` to supply
 missing secrets, recompute mapped outputs or finish interrupted work.
+Repair can rewire direct references. A changed input to a closure needs
+the program. Pending consumers prevent reuse of stale inputs after a stop.
 
 ### Deploy part of a stack
 
@@ -431,7 +437,8 @@ overlong filenames. The next writer moves an old ambiguous file using the
 ID recorded inside it. If two IDs previously overwrote one file, restore
 the missing row from a backup before deploying.
 
-Spelter cannot import Alchemy ownership by name. Start in a fresh stage.
+There is no automatic Alchemy state transfer or general migration rollback.
+Matching names do not establish ownership. Start in a fresh stage.
 Check behavior locally and on the target, grants, separate changes to code,
 dependencies and secrets, an empty second plan, interrupted retry, drift
 repair and teardown. Test rollback with a previous build and compatible

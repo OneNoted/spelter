@@ -425,7 +425,10 @@ existing objects and before creates that showed a loss or requested a
 second check. This includes the writes listed above. The check covers
 what can be seen then. It cannot lock out changes made later by another
 writer. Two failed reads of the same kind count as the same unknown even
-if the reasons differ.
+if the reasons differ. The provider rechecks young kinds before using
+`Orphan`. Scaling down can require another namespace and volume scan.
+Lowering an autoscaler minimum checks the target. Enabling deletion on
+scale-down checks existing autoscalers.
 
 An ID names one object. Changing the name, namespace, kind or API group
 of an object that holds data under its ID is refused, a namespace

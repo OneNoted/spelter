@@ -79,8 +79,8 @@ plan the full stack. An in-place update can still affect callers. Check
 
 ## Follow a dependency
 
-In [Links](../examples/links/README.md), follow the Redis publisher key
-without a cluster.
+From [examples/links](../examples/links/README.md), follow the Redis
+publisher key without a cluster.
 
 ```sh
 cargo spelter explain management/Service --field name
@@ -149,6 +149,11 @@ for exact statements. Apply refuses before writes. An unreadable plan or
 policy may fail before any JSON is available.
 
 ## What gets pinned
+
+Graph inspection can skip building. Reviewing an artifact requires its bytes.
+An open document can refer to callbacks by number within the declaring
+process. State stores their results. Values derived from secrets stay
+private. Pinning a result does not make the native declaration reproducible.
 
 `document --closed` materializes builds and rejects remaining callbacks,
 process-local secret values and native actions. Use named secret sources
@@ -235,4 +240,6 @@ An arbitrary native app can run code at startup, even before a CLI command.
 Never run an untrusted app with deploy credentials. For a stricter
 boundary, run an independently built host with a narrow input format and
 service account. See the [Kubernetes settings host](../crates/spelter-kubernetes/examples/settings_host.rs)
-and the [Cloudflare publisher](cloudflare.md).
+and the [Cloudflare publisher](../crates/spelter-cloudflare/proof). Their
+restrictions depend on independently controlled inputs and credentials.
+A native provider with broader authority can bypass them.

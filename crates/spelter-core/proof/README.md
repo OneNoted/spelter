@@ -35,4 +35,6 @@ Replay omits reads, output writes and program callbacks. It uses the tag
 for cloud-assigned names and trusts the projection. It does not check exact
 planner choices or prove Rust or provider behavior. Cross-resource order,
 dependency graphs, cycles, renames across rows, saved plans and concurrency
-remain simulation coverage only.
+are outside this proof. Simulation does not test concurrent deploys,
+delayed visibility of writes, secret handling or client wiring. Locks
+have separate tests.
