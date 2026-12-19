@@ -1,6 +1,3 @@
-//! A handler whose first parameter is an ordinary struct: nothing says
-//! what the function may touch, so it cannot be declared.
-
 use spelter::prelude::*;
 use spelter_aws::lambda;
 

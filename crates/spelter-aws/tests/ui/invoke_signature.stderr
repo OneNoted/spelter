@@ -1,7 +1,7 @@
 error[E0308]: mismatched types
-  --> tests/ui/invoke_signature.rs:16:19
+  --> tests/ui/invoke_signature.rs:12:19
    |
-16 |     client.invoke(&123).await.unwrap();
+12 |     client.invoke(&123).await.unwrap();
    |            ------ ^^^^ expected `&String`, found `&{integer}`
    |            |
    |            arguments to this method are incorrect
@@ -15,9 +15,9 @@ note: method defined here
    |                  ^^^^^^
 
 error[E0308]: mismatched types
-  --> tests/ui/invoke_signature.rs:17:19
+  --> tests/ui/invoke_signature.rs:13:19
    |
-17 |     let _: bool = client.invoke(&String::new()).await.unwrap();
+13 |     let _: bool = client.invoke(&String::new()).await.unwrap();
    |            ----   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `bool`, found `String`
    |            |
    |            expected due to this

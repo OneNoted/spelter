@@ -1,7 +1,3 @@
-//! Deploying a bucket.
-//!
-//! A program built to run as a function is compiled without this file.
-
 use std::collections::BTreeMap;
 
 use aws_sdk_s3::types::{
@@ -212,8 +208,6 @@ impl Provider<Bucket> for Aws {
                     .name()
                     .ok_or_else(|| Error::invalid("S3 omitted the bucket name"))?;
                 let user_tags = tags(self, name).await?;
-                // ListBuckets and the detail reads are separate requests.
-                // A concurrent destroy can remove the bucket between them.
                 let enabled = match versioning(self, name).await {
                     Ok(enabled) => enabled,
                     Err(error) if error.kind() == spelter::ErrorKind::NotFound => continue,
@@ -236,8 +230,7 @@ impl Provider<Bucket> for Aws {
         Ok(bucket_name(props, &identity))
     }
 
-    /// AWS refuses to delete a bucket that holds objects. Only a bucket
-    /// declared with `force_destroy` is emptied first.
+    /// AWS refuses to delete a bucket that holds objects.
     fn holds(&self, props: &BucketProps) -> Option<String> {
         props
             .force_destroy
@@ -259,8 +252,6 @@ impl Provider<Bucket> for Aws {
         Ok(Some(Found { attrs, holder }))
     }
 
-    /// A bucket's name, ARN and region follow from its identity and props,
-    /// so a plan can say what they will be before the bucket exists.
     async fn plan(&self, request: Planning<'_, Bucket>) -> Result<Forecast<Bucket>> {
         let forecast = request.forecast();
         Ok(match request.props {
@@ -301,8 +292,6 @@ impl Provider<Bucket> for Aws {
                     "bucket {name} disappeared during update"
                 )));
             }
-            // Tag at creation. A crash after CreateBucket must never leave
-            // an untagged bucket that a retry could mistake for a stranger.
             let mut cfg = CreateBucketConfiguration::builder().set_tags(Some(tag_set));
             if identity.region != "us-east-1" {
                 cfg = cfg
@@ -361,8 +350,6 @@ impl Provider<Bucket> for Aws {
             .await
     }
 
-    /// The bucket is found from its identity and props. Nothing here needs
-    /// what an earlier deploy reported.
     async fn delete(&self, request: Delete<'_, Bucket>) -> Result<()> {
         let name = bucket_name(request.props, &request.identity);
         if !exists(self, &name).await? {

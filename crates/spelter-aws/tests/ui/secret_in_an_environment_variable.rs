@@ -1,7 +1,3 @@
-//! A secret built into an environment variable. Anyone who can read the
-//! function's configuration could read it, so text built from a secret is
-//! a secret, and an environment variable does not take one.
-
 use spelter::prelude::*;
 use spelter_aws::lambda;
 

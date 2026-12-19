@@ -1,6 +1,3 @@
-//! Minimal Systems Manager `GetParameter` read using `aws-sigv4` and
-//! `aws-smithy-http-client` so Lambda binaries do not link `aws-sdk-ssm`.
-
 use std::time::{Duration, SystemTime};
 
 use aws_config::SdkConfig;
@@ -21,7 +18,6 @@ const HEADERS: [(&str, &str); 2] = [
     ("x-amz-target", "AmazonSSM.GetParameter"),
 ];
 
-/// Fetch one pinned `SecureString` parameter version with decryption.
 pub(super) async fn get_parameter(cfg: &SdkConfig, name: &str, version: i64) -> Result<String> {
     let tls = tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc);
     let conn = Connector::builder()

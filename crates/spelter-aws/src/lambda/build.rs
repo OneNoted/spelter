@@ -1,5 +1,3 @@
-//! How a function's code is built, and what a build produces.
-
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};

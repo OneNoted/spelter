@@ -1,6 +1,3 @@
-//! An edit runs the new program against the same private emulator. Keep
-//! serving the old handlers until every new runtime reports ready.
-
 use spelter::{CargoWorkspace, SourceChanges};
 use std::{collections::BTreeMap, env, net::Ipv4Addr, path::PathBuf, sync::Arc};
 use tokio::{net::TcpListener, process::Command, sync::watch};
@@ -61,7 +58,6 @@ impl Listeners {
                 .ok_or_else(|| format!("no Lambda function named {id:?} in this stack"))?;
             routes.swap(0, index);
         }
-        // Acquire all new sockets before redirecting any existing traffic.
         let mut new = BTreeMap::new();
         for (i, f) in routes.iter().enumerate() {
             if !self.0.contains_key(&f.id) {

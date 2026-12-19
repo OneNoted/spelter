@@ -33,10 +33,6 @@ async fn queue_holder(
     }))
 }
 
-/// Whether `current` is this subscription's mapping: the one state
-/// recorded, or one that carries this instance's tags. A mapping found in
-/// place of a recorded one that is gone is this subscription's only by its
-/// tags, never because it joins the same queue and function.
 async fn owns_mapping(
     client: &aws_sdk_lambda::Client,
     current: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
@@ -154,9 +150,6 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
             {
                 return Err(Error::invalid("invalid standard queue name"));
             }
-            // IAM policies and Lambda event sources need the ARN before the
-            // queue exists. The sender also needs its URL. Keep the actual
-            // URL when refreshing a queue with a non-standard endpoint.
             let aws = self.identity().await?;
             let arn = format!(
                 "arn:{}:sqs:{}:{}:{name}",
@@ -287,14 +280,6 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
     }
 }
 
-/// The mapping: by the UUID recorded for it, once there is one, so that a
-/// mapping whose function moved, as a function deployed before aliases
-/// moves its mappings to its alias, is still found. When the recorded one
-/// is gone, only a mapping of the queue to the function that carries this
-/// instance's tags: any other is a different object, and the one recorded
-/// is missing. Without a record, whatever joins the queue to the function,
-/// by its alias or unqualified, this instance's first: that is what a new
-/// mapping would meet.
 async fn mapping(
     client: &aws_sdk_lambda::Client,
     id: Identity<'_>,
@@ -306,7 +291,6 @@ async fn mapping(
     {
         return Ok(Some(found));
     }
-    // The function as a mapping made before aliases names it.
     let unqualified = props
         .function_arn
         .strip_suffix(&format!(":{}", crate::lambda::ALIAS))
@@ -342,8 +326,6 @@ async fn mapping(
     })
 }
 
-/// The mapping state recorded, by its UUID, if it is still there and
-/// still reads the queue.
 async fn recorded(
     client: &aws_sdk_lambda::Client,
     props: &SubscriptionProps,
@@ -374,7 +356,6 @@ async fn recorded(
     }
 }
 
-/// The refusal to touch a mapping that is not this subscription's.
 fn not_ours(found: &aws_sdk_lambda::types::EventSourceMappingConfiguration) -> Error {
     Error::conflict(format!(
         "the event source mapping {} from {} to {} is not this stack's",
@@ -384,13 +365,9 @@ fn not_ours(found: &aws_sdk_lambda::types::EventSourceMappingConfiguration) -> E
     ))
 }
 
-/// Where the rules below come from.
 const SQS_EVENT_SOURCE: &str =
     "https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html";
 
-/// Refuse a subscription Lambda would refuse, or one that would deliver a
-/// message twice.
-///
 /// Lambda refuses to create or update a mapping when the function's
 /// timeout exceeds the queue's visibility timeout, and does not check
 /// again when the function's timeout changes later. A message can then
@@ -437,9 +414,8 @@ fn check(props: &SubscriptionProps) -> Result<()> {
     Ok(())
 }
 
-/// Whether a mapping in this state polls its queue, or `None` while it is
-/// being created or updated and Lambda does not say which it will be.
-/// The states are those of
+/// While a mapping is being created or updated, Lambda does not say
+/// whether it will poll. The states are those of
 /// <https://docs.aws.amazon.com/lambda/latest/api/API_GetEventSourceMapping.html>.
 fn polls(state: Option<&str>) -> Option<bool> {
     match state? {
@@ -453,7 +429,6 @@ fn subscription_attrs(
     mapping: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
 ) -> Result<SubscriptionAttrs> {
     Ok(SubscriptionAttrs {
-        // A listing does not wait for a mapping that is still changing.
         enabled: polls(mapping.state()).unwrap_or(true),
         queue_arn: mapping
             .event_source_arn()
@@ -599,11 +574,7 @@ impl Provider<Subscription> for Aws {
             client
                 .update_event_source_mapping()
                 .uuid(&uuid)
-                // A mapping made before aliases named the function
-                // unqualified; it names the alias from here.
                 .function_name(&props.function_arn)
-                // Always say it: a mapping that an earlier local deploy
-                // turned off is turned on again by a live one.
                 .enabled(!self.local_delivery)
                 .batch_size(batch_size as i32)
                 .maximum_batching_window_in_seconds(batch_window as i32)
@@ -622,9 +593,6 @@ impl Provider<Subscription> for Aws {
                 })?;
             uuid
         } else {
-            // Nothing of the queue's reaches the function: make it, also
-            // when the recorded mapping is gone, as a missing object is
-            // made again.
             client
                 .create_event_source_mapping()
                 .event_source_arn(&props.queue_arn)
@@ -655,8 +623,6 @@ impl Provider<Subscription> for Aws {
 
     async fn delete(&self, request: Delete<'_, Subscription>) -> Result<()> {
         let client = aws_sdk_lambda::Client::new(self.config().await);
-        // The mapping state recorded and no other: a delete asks again
-        // until it is gone, and must not then find one that looks alike.
         let existing = match request.attrs {
             Some(known) => recorded(&client, request.props, known).await?,
             None => mapping(&client, request.identity, request.props, None).await?,

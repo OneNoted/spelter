@@ -244,7 +244,6 @@ where
                 accepted(&serde_json::to_string(message)?)?;
                 let mut sent = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 sent.push(serde_json::to_value(message)?);
-                // SQS gives a UUID; this one counts the messages sent.
                 Ok(format!("00000000-0000-4000-8000-{:012x}", sent.len()))
             }
         }
@@ -291,8 +290,6 @@ fn accepted(body: &str) -> Result<()> {
     Ok(())
 }
 
-/// What Lambda's poller needs on the queue a function consumes. It is not
-/// a client: the function is handed the messages.
 struct Consume<Q>(PhantomData<fn() -> Q>);
 
 impl<Q, T> Bindings<Function> for Consume<Q>
@@ -329,8 +326,7 @@ pub struct SubscriptionAttrs {
     pub function_arn: String,
     pub uuid: String,
     pub batch_size: u32,
-    /// Seconds Lambda gathers messages for. Left out at Lambda's default,
-    /// 0, so mappings recorded before it was reported still match.
+    /// Seconds Lambda gathers messages for. Lambda's default is 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub batch_window: u32,
     /// The most invocations the queue may run at once, if limited.
@@ -338,8 +334,7 @@ pub struct SubscriptionAttrs {
     pub max_concurrency: Option<u32>,
     pub partial_failures: bool,
     /// Whether Lambda polls the queue. Off only for a stage whose messages
-    /// `dev` delivers itself. Mappings recorded before it was reported were
-    /// on.
+    /// `dev` delivers itself.
     #[serde(default = "on")]
     pub enabled: bool,
 }
@@ -376,7 +371,6 @@ pub struct Subscription {
     pub visibility_timeout: Option<u32>,
 }
 
-/// One SQS record as Lambda delivers it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Record {
@@ -386,7 +380,6 @@ pub(crate) struct Record {
     pub(crate) attributes: BTreeMap<String, String>,
 }
 
-/// The event Lambda sends a consumer.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Records {
     #[serde(rename = "Records")]
@@ -403,15 +396,12 @@ pub(crate) struct Records {
 /// delivered again. Acknowledge or retry one message with [`Message::ack`]
 /// and [`Message::retry`]; the first of the two wins. [`Batch::process`]
 /// does this for each message.
-///
-/// A Worker's `queues::Batch` reads the same way.
 pub struct Batch<Q> {
     records: Arc<Vec<Record>>,
     marks: Marks,
     queue: PhantomData<fn() -> Q>,
 }
 
-/// What the handler said of each message, by ID: the first call wins.
 #[derive(Clone, Default)]
 struct Marks(Arc<Mutex<Vec<(String, bool)>>>);
 
@@ -426,7 +416,6 @@ impl Marks {
         }
     }
 
-    /// The IDs marked `retry`, or with `unmarked`, also those not marked.
     fn retried(&self, records: &[Record], unmarked: bool) -> Vec<String> {
         let marks = self
             .0
@@ -459,7 +448,6 @@ pub struct Message<'a, T> {
     pub id: String,
     /// How many times SQS has handed out the message, this time included.
     pub attempts: u32,
-    /// The message.
     pub body: T,
     marks: &'a Marks,
 }
@@ -479,12 +467,10 @@ impl<T> Message<'_, T> {
 }
 
 impl<Q> Batch<Q> {
-    /// The number of messages.
     pub fn len(&self) -> usize {
         self.records.len()
     }
 
-    /// True when there are no messages.
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
@@ -718,10 +704,8 @@ where
         cx.add(subscription);
     }
 
-    /// Answer each batch with the messages to retry, from what the handler
-    /// said of each. When the handler fails, the messages it did not
-    /// acknowledge are retried; if it acknowledged none, the invocation
-    /// fails, and Lambda retries the whole batch and counts the error.
+    /// When an invocation fails, Lambda retries the whole batch and counts
+    /// the error.
     fn serve<B: core::marker::Send + Sync + 'static>(
         given: B,
         respond: Respond<B, Self, ()>,
@@ -738,8 +722,6 @@ where
     }
 }
 
-/// What Lambda is told of a batch, from what the handler said of each
-/// message and how it ended.
 fn outcome(
     records: &[Record],
     marks: &Marks,
@@ -783,7 +765,6 @@ pub(crate) struct BatchResponse {
     pub(crate) batch_item_failures: Vec<Failure>,
 }
 
-/// One message to retry.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Failure {
@@ -809,16 +790,12 @@ mod tests {
         Err(lambda::diagnose(spelter::Error::msg("the archive is down")))
     }
 
-    /// Lambda deletes what the answer does not name: a success names the
-    /// retried messages, a failure every message not acknowledged, and a
-    /// failure that acknowledged nothing fails the whole invocation.
     #[test]
     fn a_batch_is_answered_by_what_the_handler_said_of_each_message() {
         let records = records(&["a", "b", "c", "d"]);
         let marks = Marks::default();
         marks.mark("a", false);
         marks.mark("b", true);
-        // The first call wins, as on Cloudflare.
         marks.mark("b", false);
         marks.mark("a", true);
         let answer =

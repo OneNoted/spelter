@@ -1,5 +1,3 @@
-//! What starts a function, chosen by the event its handler takes.
-
 use std::future::Future;
 use std::sync::Arc;
 
@@ -60,12 +58,10 @@ pub type Respond<B, E, O> = Arc<
 /// use spelter::futures::future::LocalBoxFuture;
 /// use spelter_aws::lambda::{self, Answer, Diagnostic, Respond, Trigger};
 ///
-/// /// The time a schedule fired.
 /// pub struct Tick {
 ///     pub time: String,
 /// }
 ///
-/// /// How a tick arrives.
 /// #[derive(Deserialize)]
 /// struct Scheduled {
 ///     time: String,
@@ -97,29 +93,6 @@ pub type Respond<B, E, O> = Arc<
 /// let clock: lambda::Function<(), Tick> = lambda::Function::new("Clock").handler(tick);
 /// # let _ = clock;
 /// ```
-///
-/// # What every host follows
-///
-/// Lambda is the first host built this way, and others copy its shape.
-/// These are the rules, for this trait and for a host's own:
-///
-/// 1. **Companions follow their parent.** What delivers an event is
-///    declared in [`companions`](Trigger::companions), and is declared as
-///    the function is: its removal policy, protection, adoption, provider,
-///    local mode and renames. Its ID begins with the function's.
-/// 2. **A trigger's grant goes under a reserved field.** What the role
-///    needs for the event to arrive is placed beside the handler's
-///    bindings under `@event`. A binding field cannot start with `@`, and
-///    the running code drops those fields before it connects the
-///    handler's bindings.
-/// 3. **Handlers are found by the same rule at deploy and run time.** The
-///    running artifact runs the program, settles the types it names as
-///    the deployer does, and runs the resource whose ID the platform gives
-///    it. A function the program only names is declared by both.
-/// 4. **One handler per event type.** A function's code is a plain
-///    function of its bindings and one event, and the event's type chooses
-///    the trigger. Lambda takes one handler; a host with several takes one
-///    for each type of event.
 #[diagnostic::on_unimplemented(
     message = "a function whose handler takes `{Self}` cannot answer with `{R}`",
     label = "not an event a Lambda function can be started with",
@@ -212,9 +185,6 @@ async fn within<T>(context: Option<Context>, work: impl Future<Output = T>) -> T
     }
 }
 
-/// Only so that declaring a function without a handler fails with one
-/// error, the one that says so. It is never served: such a function is not
-/// a resource.
 #[doc(hidden)]
 impl Trigger for NoHandler {
     type Out = ();
@@ -290,9 +260,6 @@ where
 /// [`ErrorKind::Other`](spelter::ErrorKind::Other), as for `bail!`.
 pub const HANDLER_ERROR: &str = "HandlerError";
 
-/// The error type Lambda reports for a handler's error of this kind. A
-/// caller reads it back into the same kind, so a handler that returns
-/// `Error::not_found(..)` gives its caller a `NotFound` error.
 pub(crate) fn error_type(kind: spelter::ErrorKind) -> &'static str {
     use spelter::ErrorKind;
     match kind {
@@ -304,7 +271,6 @@ pub(crate) fn error_type(kind: spelter::ErrorKind) -> &'static str {
     }
 }
 
-/// The kind of a handler's error, from the type Lambda reported.
 #[cfg(feature = "invoke")]
 pub(crate) fn error_kind(error_type: &str) -> spelter::ErrorKind {
     use spelter::ErrorKind;
@@ -355,8 +321,6 @@ where
                 within(Some(context), respond(&given, decode(payload))).await
             }
         });
-        // Keep the runtime and a deeply nested user future out of the
-        // enclosing future's layout. Allocate once per service.
         let runtime: LocalBoxFuture<'_, _> = Box::pin(lambda_runtime::run(service));
         runtime.await.map_err(serve_failed)
     })

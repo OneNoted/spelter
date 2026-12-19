@@ -9,7 +9,6 @@ license.workspace = true
 [features]
 invoke = ["dep:aws-sdk-lambda"]
 sqs = ["dep:aws-sdk-sqs"]
-# Every capability in memory, for native tests of a handler.
 testing = ["dep:md-5"]
 
 [dependencies]

@@ -1,9 +1,3 @@
-//! A function owns three separately addressable resources: itself, its
-//! role and its secrets parameter. Check all three before touching any of
-//! them, including when a partial deploy left no function. In particular,
-//! never open a parameter by name to infer ownership. Its log group is a
-//! resource of its own, `logs::Group`.
-
 use super::{
     Aws, Error, Identity, Result, code, describe, function_name, is_missing, secrets_parameter,
 };
@@ -17,8 +11,7 @@ pub(super) struct Components {
     pub parameter: bool,
 }
 
-/// The name of a function's log group: Lambda's default, which the
-/// function's role may write to.
+/// Lambda's default log group name.
 pub(crate) fn log_group_name(function: &str) -> String {
     format!("/aws/lambda/{function}")
 }
@@ -107,8 +100,6 @@ async fn parameter(config: &aws_config::SdkConfig, name: &str, instance: &str) -
         .await
     {
         Ok(found) => found,
-        // A missing parameter permits only a conditional create. Never
-        // overwrite or delete after a negative tag lookup.
         Err(error) if is_missing(&error) || code(&error) == Some("InvalidResourceId") => {
             return Ok(false);
         }

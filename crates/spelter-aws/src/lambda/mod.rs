@@ -11,7 +11,6 @@
 //!     pub Photos: s3::Bucket = s3::Bucket::new("Photos");
 //! }
 //!
-//! /// Application dependencies. The execution role also permits logging.
 //! #[derive(Bindings)]
 //! struct ApiDeps {
 //!     photos: s3::GetObject<Photos>,
@@ -80,8 +79,6 @@ pub use lambda_http::{self, Body, Request, RequestExt, Response};
 pub use lambda_runtime::{self, Context, Diagnostic};
 pub use trigger::{Answer, HANDLER_ERROR, Respond, Trigger, context, diagnose, serve_events};
 
-/// The name a declaration type was given: `Publish` for
-/// `declare! { pub Publish: ... }`, or the last segment of its Rust path.
 #[cfg(feature = "invoke")]
 pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
     if D::NAME.is_empty() {

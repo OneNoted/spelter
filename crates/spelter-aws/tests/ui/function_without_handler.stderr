@@ -1,7 +1,7 @@
 error[E0277]: `NoHandler` is not something a `Function` can be given
- --> tests/ui/function_without_handler.rs:8:12
+ --> tests/ui/function_without_handler.rs:6:12
   |
-8 |         cx.add(lambda::Function::new("Api").memory(512u32));
+6 |         cx.add(lambda::Function::new("Api").memory(512u32));
   |            ^^^ not a binding a `Function` can hold
   |
   = help: the trait `Bindings<Function>` is not implemented for `NoHandler`

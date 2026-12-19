@@ -1,6 +1,3 @@
-//! A declared variable and a declared secret, given to a Lambda function:
-//! what the function is granted, and what its code reads when it starts.
-
 use std::collections::HashMap;
 
 use serde_json::json;
@@ -10,9 +7,7 @@ use spelter::Options;
 use spelter_aws::lambda;
 
 vars! {
-    /// The longest note, in bytes.
     pub MaxNoteBytes: usize = 4096;
-    /// The site's title, per stage.
     pub Title: String = |stack| format!("Notes ({})", stack.stage);
 }
 
@@ -54,9 +49,6 @@ fn given(document: &serde_json::Value, id: &str) -> serde_json::Value {
         .clone()
 }
 
-/// A variable is an environment variable named after its declaration,
-/// with the value for the stage, shown as it is. A secret is wired by
-/// name, never by value, and asks the role for nothing of its own.
 #[tokio::test]
 async fn a_variable_is_an_environment_variable_and_a_secret_is_wired_by_name() {
     let document = document(|cx| {
@@ -88,8 +80,6 @@ pub struct LimitDeps {
     max_note_bytes: Var<MaxNoteBytes>,
 }
 
-/// The running code finds a variable by the rule the deployer named it
-/// by, in the environment Lambda starts it with.
 #[tokio::test]
 async fn a_cold_start_reads_the_variable_from_the_environment() {
     let config = aws_config::SdkConfig::builder().build();
@@ -135,7 +125,6 @@ async fn a_cold_start_reads_the_variable_from_the_environment() {
 }
 
 vars! {
-    /// Named like a variable Lambda sets itself.
     pub AwsRegion: String = "elsewhere";
 }
 
@@ -148,8 +137,6 @@ async fn region(deps: &RegionDeps, _: String) -> Result<String> {
     Ok(deps.region.to_string())
 }
 
-/// A variable named like one Lambda or Spelter sets is refused when the
-/// program declares it, before anything is planned.
 #[tokio::test]
 async fn a_variable_named_like_lambdas_own_is_refused() {
     let error = document(|cx| {
@@ -166,9 +153,7 @@ async fn a_variable_named_like_lambdas_own_is_refused() {
 }
 
 vars! {
-    /// Named like the search path the runtime reads.
     pub Path: String = "/opt/bin";
-    /// Named like what the dynamic loader reads.
     pub LdPreload: String = "/tmp/x.so";
 }
 
@@ -192,8 +177,6 @@ async fn preload(_: &PreloadDeps, _: String) -> Result<String> {
     Ok(String::new())
 }
 
-/// A variable named like one the runtime reads, which would change how the
-/// process runs, is refused as Lambda's own names are.
 #[tokio::test]
 async fn a_variable_named_like_one_the_runtime_reads_is_refused() {
     let error = document(|cx| {
@@ -218,13 +201,9 @@ async fn a_variable_named_like_one_the_runtime_reads_is_refused() {
 }
 
 vars! {
-    /// Named like the logging filter a Rust binary reads.
     pub RustLog: String = "debug";
-    /// Named like where TLS finds the certificates it trusts.
     pub SslCertFile: String = "/tmp/ca.pem";
-    /// Named like an X-Ray setting, which the SDK reads.
     pub AwsXrayContextMissing: String = "IGNORE_ERROR";
-    /// Starts like two of Lambda's names, and is none of them.
     pub LambdaStage: String = "blue";
 }
 
@@ -268,10 +247,6 @@ async fn stage(_: &StageDeps, _: String) -> Result<String> {
     Ok(String::new())
 }
 
-/// A declared variable that a Rust binary, the AWS SDK or X-Ray reads
-/// would change logging, trust or tracing without saying so; the refusal
-/// names `Function::env` as the place for it. A name that only starts as
-/// Lambda's do is the program's.
 #[tokio::test]
 async fn a_variable_the_process_reads_is_refused_and_function_env_is_named() {
     for (function, name) in [
@@ -317,9 +292,6 @@ async fn a_variable_the_process_reads_is_refused_and_function_env_is_named() {
     );
 }
 
-/// `Function::env` may set what AWS does not reserve, such as an X-Ray
-/// setting or a logging filter, and nothing Lambda reserves, Spelter
-/// keeps, or Lambda does not take as a name.
 #[tokio::test]
 async fn function_env_takes_what_aws_does_not_reserve() {
     let set = |name: &'static str| async move {
@@ -429,11 +401,7 @@ async fn limits(_: &TwoLimits, _: String) -> Result<String> {
     Ok(String::new())
 }
 
-/// A clash of names is refused while the program runs, so a deploy writes
-/// nothing: not the bucket declared before the function, and no state.
 async fn refused_before_anything_is_written(function: fn(&Scope) -> Result<()>) -> String {
-    // Nothing listens here: a deploy that reached AWS would fail with a
-    // connection error instead.
     let config = aws_config::SdkConfig::builder()
         .endpoint_url("http://127.0.0.1:9")
         .region(aws_config::Region::new("us-east-1"))
@@ -502,7 +470,6 @@ async fn a_variable_function_env_also_sets_is_refused_before_anything_is_written
     );
 }
 
-/// Written as `level-3`, read back only as `3`.
 #[derive(Clone, Copy)]
 pub struct Level(u32);
 
@@ -519,7 +486,6 @@ impl std::str::FromStr for Level {
     }
 }
 
-/// Read back in lower case: `ABC` comes back as another value.
 pub struct Code(String);
 
 impl std::fmt::Display for Code {
@@ -560,9 +526,6 @@ async fn shout(_: &ShoutDeps, _: String) -> Result<String> {
     Ok(String::new())
 }
 
-/// The running code reads a variable back from its text. A value whose
-/// text its type cannot read back, or reads back as another value, is
-/// refused when the program runs at the deployer, not at a cold start.
 #[tokio::test]
 async fn a_variable_whose_text_does_not_read_back_is_refused_at_the_deployer() {
     let error = document(|cx| {

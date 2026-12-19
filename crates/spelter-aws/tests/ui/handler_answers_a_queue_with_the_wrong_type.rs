@@ -1,5 +1,3 @@
-//! A queue consumer answers with the messages to retry, not with text.
-
 use spelter_aws::{lambda, sqs};
 
 spelter::declare! {

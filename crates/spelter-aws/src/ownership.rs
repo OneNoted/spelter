@@ -1,6 +1,3 @@
-//! Ownership metadata shared by the AWS resources. A move changes the
-//! logical ID, while the instance and its original naming ID stay put.
-
 use spelter::{Holder, Identity};
 
 pub(crate) const INSTANCE: &str = "spelter:instance";
@@ -26,9 +23,6 @@ pub(crate) fn subscription<'a>(id: Identity<'_>, tag: impl Fn(&str) -> Option<&'
         && tag(INSTANCE).is_some_and(|instance| !instance.is_empty())
 }
 
-/// Buckets and queues deployed before the instance tag was added had
-/// three logical labels. Honor those only with a recorded generation.
-/// A matching logical name must never override a different instance.
 pub(crate) fn owns<'a>(
     id: Identity<'_>,
     recorded: bool,

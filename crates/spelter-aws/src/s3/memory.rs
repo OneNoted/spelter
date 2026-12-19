@@ -1,10 +1,3 @@
-//! A bucket in memory, for native tests of a handler.
-//!
-//! It answers every call the bucket capabilities make as S3 answers it.
-//! The differential test in `examples/jobs/tests/differential.rs` makes
-//! each call against the AWS Emulator and against this bucket, and is the
-//! definition of what "as S3 answers it" means here.
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -53,8 +46,6 @@ impl Default for Memory {
     }
 }
 
-/// One version of a key: its ID, and its bytes, or `None` for a delete
-/// marker.
 struct Version {
     id: String,
     body: Option<Vec<u8>>,
@@ -62,12 +53,9 @@ struct Version {
 
 struct Objects {
     versioned: bool,
-    /// Each key's versions, oldest first. Without versioning a key has at
-    /// most one, `null`.
     keys: BTreeMap<String, Vec<Version>>,
 }
 
-/// How a read was asked for.
 #[derive(Default)]
 pub(super) struct Read {
     pub(super) version: Option<String>,
@@ -80,8 +68,6 @@ pub(super) struct Read {
 /// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html>.
 const LONGEST_KEY: usize = 1024;
 
-/// Every version ID a bucket in memory gives starts with this, and is as
-/// long as S3's.
 const VERSION_PREFIX: &str = "spelter.memory.";
 
 fn next_version() -> String {
@@ -90,8 +76,6 @@ fn next_version() -> String {
     format!("{VERSION_PREFIX}{n:017}")
 }
 
-/// S3's refusal with this code and message. Every one is of the kind
-/// [`describe`](crate::aws::describe) gives the same code from S3.
 fn refused(code: &str, message: &str) -> Error {
     Error::msg(format!("{code}: {message}"))
 }
@@ -171,9 +155,6 @@ impl Memory {
             .unwrap_or_default()
     }
 
-    /// Delete `key`, as `DeleteObject` without a version does: with
-    /// versioning a marker becomes its current version, whether or not
-    /// there was an object; without, the object goes.
     pub(super) fn delete(&self, key: &str) {
         let mut objects = self.objects();
         if objects.versioned {
@@ -190,8 +171,7 @@ impl Memory {
         }
     }
 
-    /// The keys that have a current object and start with `prefix`, in the
-    /// order of their bytes, as `ListObjectsV2` gives them.
+    /// `ListObjectsV2` gives keys in the order of their bytes.
     pub(super) fn keys(&self, prefix: &str) -> Vec<String> {
         self.objects()
             .keys
@@ -203,18 +183,15 @@ impl Memory {
             .collect()
     }
 
-    /// What a read of `key` returns, in the order S3 decides it: the
-    /// version, then `If-Match`, then `If-None-Match`, then the range.
-    /// `None` is what the live capability returns for S3's `NoSuchKey` and
-    /// `NoSuchVersion`.
+    /// S3 decides a read in this order: the version, then `If-Match`, then
+    /// `If-None-Match`, then the range.
     pub(super) fn read(&self, key: &str, read: &Read) -> Result<Option<Vec<u8>>> {
         let objects = self.objects();
         let versions = objects.keys.get(key);
         let body = match &read.version {
             Some(version) => {
                 // S3 refuses a version ID it could not have given. Which
-                // IDs those are is not documented, so a bucket in memory
-                // takes only its own and `null`.
+                // IDs those are is not documented.
                 if version != "null" && !version.starts_with(VERSION_PREFIX) {
                     return Err(refused("InvalidArgument", "Invalid version id specified"));
                 }
@@ -301,10 +278,8 @@ fn weak_match(listed: &str, etag: &str) -> bool {
         })
 }
 
-/// What a `Range` header selects from `len` bytes.
 #[derive(Debug, PartialEq)]
 enum Selected {
-    /// The range is not one S3 applies, so the whole object is the answer.
     Whole,
     Bytes(usize, usize),
     Unsatisfiable,
@@ -331,7 +306,6 @@ fn select(len: usize, range: &str) -> Selected {
         return Selected::Whole;
     };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    // A number too large for memory is past the end of any object.
     let number = |s: &str| s.parse::<usize>().unwrap_or(usize::MAX);
     match (first.is_empty(), last.is_empty()) {
         (true, false) if digits(last) => match number(last) {

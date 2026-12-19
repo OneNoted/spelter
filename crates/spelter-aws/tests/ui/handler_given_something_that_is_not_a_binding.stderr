@@ -1,13 +1,13 @@
 error[E0277]: `Settings` is not something a `Function` can be given
-  --> tests/ui/handler_given_something_that_is_not_a_binding.rs:17:12
+  --> tests/ui/handler_given_something_that_is_not_a_binding.rs:14:12
    |
-17 |         cx.add(lambda::Function::new("Api").handler(serve));
+14 |         cx.add(lambda::Function::new("Api").handler(serve));
    |            ^^^ not a binding a `Function` can hold
    |
 help: the trait `Bindings<Function>` is not implemented for `Settings`
-  --> tests/ui/handler_given_something_that_is_not_a_binding.rs:7:1
+  --> tests/ui/handler_given_something_that_is_not_a_binding.rs:4:1
    |
- 7 | struct Settings {
+ 4 | struct Settings {
    | ^^^^^^^^^^^^^^^
    = note: every field must be a binding for this kind of function
    = note: for a struct of bindings, add `#[derive(Bindings)]`

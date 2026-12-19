@@ -1,8 +1,3 @@
-//! Deploying a function: its role, its secrets, its code and its URL.
-//!
-//! A program built to run as a function is compiled without this file and
-//! without the AWS control-plane clients it uses.
-
 mod components;
 mod logs;
 mod release;
@@ -75,20 +70,10 @@ const URL_INVOKE_ACTION: &str = "lambda:InvokeFunction";
 const URL_STATEMENT: &str = "FunctionURLAllowPublicAccess";
 const URL_INVOKE_STATEMENT: &str = "FunctionURLInvokeAllowPublicAccess";
 
-/// What every role was given to log before this provider created log
-/// groups: `logs:*` actions on every log group in the account. A role that
-/// still has it loses it once its function's own statement is in place.
 fn basic_execution_role(partition: &str) -> String {
     format!("arn:{partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole")
 }
 
-/// The function may write to its own log group and no other. It cannot
-/// create one: the group is a resource of its own, which a plan shows and
-/// drift finds missing, not something Lambda makes again unseen. See
-/// <https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs.html>.
-/// What a function's bindings ask for, split: the statements its role
-/// needs, and the environment variables it starts with, by name. Two
-/// fields may name one variable only with one value.
 fn split_allowed(allowed: Vec<Allow>) -> Result<(Vec<Statement>, BTreeMap<String, String>)> {
     let mut statements = Vec::new();
     let mut variables = BTreeMap::new();
@@ -111,10 +96,6 @@ fn split_allowed(allowed: Vec<Allow>) -> Result<(Vec<Statement>, BTreeMap<String
     Ok((statements, variables))
 }
 
-/// The environment a function starts with: what `Function::env` sets and
-/// its declared variables, which may not share a name. The program's run
-/// refuses a clash it can see before anything is written; this refuses
-/// one whose values only the deploy knows.
 fn environment(
     set: &BTreeMap<String, String>,
     variables: BTreeMap<String, String>,
@@ -178,19 +159,6 @@ fn logging_policy(partition: &str, region: &str, account: &str, function: &str) 
     }
 }
 
-/// Create the function's log group if it has none, before any version of
-/// the function can be reached, so that none runs without a group to
-/// write to.
-///
-/// The group is a resource of its own, [`logs::Group`](crate::logs::Group),
-/// which the function declares as a companion. A companion is ordered
-/// after the resource it goes with, and the group's name is made from the
-/// function's, so on a first deploy, or on the first after upgrading, the
-/// group would come only after callers could reach the function. This
-/// makes it first, tagged with the function it is for, and the companion
-/// then creates it as its plan said by taking it over (see
-/// `logs::MADE_FOR`). Until it does, the function's delete deletes the
-/// group. It goes once the SDK can order a companion before its parent.
 async fn ensure_log_group(logs: &aws_sdk_cloudwatchlogs::Client, function: &str) -> Result<()> {
     let group = log_group_name(function);
     if crate::logs::find(logs, &group).await?.is_some() {
@@ -209,8 +177,6 @@ async fn ensure_log_group(logs: &aws_sdk_cloudwatchlogs::Client, function: &str)
     }
 }
 
-/// Whether a role has the managed logging policy an earlier version of
-/// this provider gave it.
 async fn has_basic_execution_role(
     iam: &aws_sdk_iam::Client,
     role: &str,
@@ -231,8 +197,6 @@ async fn has_basic_execution_role(
         .any(|p| p.policy_arn() == Some(policy.as_str())))
 }
 
-/// Detach the managed logging policy from a role given it by an earlier
-/// version of this provider, if it is attached.
 async fn detach_basic_execution_role(
     iam: &aws_sdk_iam::Client,
     role: &str,
@@ -305,17 +269,12 @@ async fn ensure_role(
     Ok(arn)
 }
 
-/// What a role's inline policy allows now.
 #[derive(Clone, Default)]
 struct Granted {
-    /// The statements in the shape this provider writes.
     statements: Vec<Statement>,
-    /// The policy also holds something else. No deploy wrote it, so no
-    /// version of the function relies on it, and the next write drops it.
     foreign: bool,
 }
 
-/// What the role's inline policy allows now.
 async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Result<Granted> {
     let document = match iam
         .get_role_policy()
@@ -382,17 +341,12 @@ const ROLE_POLICY_LIMIT: usize = 10_240;
 const IAM_QUOTAS: &str =
     "https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html";
 
-/// The size of the policy allowing `statements`, as IAM counts it.
 fn policy_size(statements: &[Statement]) -> usize {
     policy_document(statements).map_or(0, |document| {
         document.chars().filter(|c| !c.is_whitespace()).count()
     })
 }
 
-/// Refuse, before anything changes, a deploy whose role would at some
-/// moment need a larger policy than IAM allows: while the alias moves, the
-/// role allows what the version callers reach now needs and what the new
-/// one needs, which can be over the limit when each alone is not.
 fn fits(function: &str, needed: &[Statement], widened: &[Statement]) -> Result<()> {
     let alone = policy_size(needed);
     if alone > ROLE_POLICY_LIMIT {
@@ -409,8 +363,6 @@ fn fits(function: &str, needed: &[Statement], widened: &[Statement]) -> Result<(
     Ok(())
 }
 
-/// Make the role's inline policy allow `statements`, writing only if it
-/// does not already.
 async fn sync_policy(
     iam: &aws_sdk_iam::Client,
     role: &str,
@@ -450,11 +402,6 @@ async fn sync_policy(
     Ok(())
 }
 
-/// Store the function's secret wiring, by field, in its parameter, and
-/// return the parameter's version, which changes only when a secret does.
-/// A function without secrets gets `None`, and a parameter it no longer
-/// needs stays: the version callers reach may read it at a cold start.
-/// It goes with the last step of the deploy; see `release`.
 async fn sync_secrets(
     ssm: &aws_sdk_ssm::Client,
     function: &str,
@@ -525,9 +472,6 @@ async fn delete_secrets(ssm: &aws_sdk_ssm::Client, function: &str) -> Result<()>
     }
 }
 
-/// Whether Lambda has finished creating or updating the function. One
-/// still busy is not ready: the engine calls `apply` again, with backoff
-/// and for a bounded time, and the next call starts from what is live.
 fn ready(configuration: &FunctionConfiguration) -> Result<()> {
     let name = configuration.function_name().unwrap_or("the function");
     if configuration.state() == Some(&State::Failed) {
@@ -554,8 +498,6 @@ fn ready(configuration: &FunctionConfiguration) -> Result<()> {
     Ok(())
 }
 
-/// A change Lambda refused because another is still in progress is not
-/// ready; anything else is as `describe` says.
 fn busy<E>(
     error: &aws_sdk_lambda::error::SdkError<E, aws_sdk_lambda::config::http::HttpResponse>,
     doing: String,
@@ -570,8 +512,6 @@ where
     }
 }
 
-/// The statements of a function's resource policy, by ID, for one
-/// qualifier: the alias, or `None` for `$LATEST`.
 async fn statements(
     lambda: &aws_sdk_lambda::Client,
     name: &str,
@@ -620,8 +560,6 @@ async fn url_of(
     }
 }
 
-/// Remove the public URL of one qualifier and the two statements that
-/// open it, reading first so that nothing is written when there is none.
 async fn remove_url(
     lambda: &aws_sdk_lambda::Client,
     name: &str,
@@ -668,8 +606,6 @@ async fn remove_url(
     Ok(())
 }
 
-/// Give the alias a public URL, or take it away. A URL from before
-/// aliases, which reached `$LATEST`, goes either way.
 async fn sync_url(
     lambda: &aws_sdk_lambda::Client,
     name: &str,
@@ -722,7 +658,6 @@ async fn sync_url(
         }
         match permission.send().await {
             Ok(_) => {}
-            // Added since it was read.
             Err(error) if code(&error) == Some("ResourceConflictException") => {}
             Err(error) => {
                 return Err(
@@ -735,16 +670,11 @@ async fn sync_url(
     Ok(Some(url))
 }
 
-/// The name a function, its role and its secrets parameter go by. It
-/// follows from the function's identity alone, so the function can be
-/// found and deleted without anything an earlier deploy reported.
 fn function_name(identity: &Identity<'_>) -> String {
     identity.physical_name_with(&NameOptions::default().max_length(64))
 }
 
 impl Aws {
-    /// Everything about a function that follows from its name: the ARN
-    /// callers use, its alias's, and its role's.
     async fn function_arns(&self, name: &str) -> Result<(String, String)> {
         let identity = self.identity().await?;
         Ok((
@@ -759,9 +689,6 @@ impl Aws {
         ))
     }
 
-    /// What drains once callers have left `version`, whose timeout is
-    /// `timeout` seconds. Handlers that run on this machine leave nothing
-    /// running in Lambda.
     fn draining(&self, version: &str, timeout: u64, full: bool) -> Option<Draining> {
         (!self.local).then(|| Draining {
             version: version.to_owned(),
@@ -770,31 +697,17 @@ impl Aws {
     }
 }
 
-/// The props that, when they change, publish a new version and move
-/// callers to it. Memory and timeout do too, when the value Lambda is
-/// given changes: see [`resized`].
 const VERSIONED: [&str; 3] = ["code", "architecture", "env"];
 
-/// What a function has when its program does not say.
 const DEFAULT_MEMORY: u32 = 256;
 const DEFAULT_TIMEOUT: u32 = 10;
 
-/// Whether a memory or timeout prop that differs changes what Lambda is
-/// given. Writing the default out changes the prop and nothing else. A
-/// record from before the value was kept says 0, and then the prop
-/// decides.
 fn resized(differs: bool, new: u32, recorded: u32) -> bool {
     differs && (recorded == 0 || new != recorded)
 }
 
-/// What a plan says when callers move off a version whose timeout is
-/// `timeout` seconds and the deploy waits less than that before it
-/// removes the version and what it needs. AWS does not document what
-/// deleting a version does to an invocation still running on it.
-///
-/// A record from before the timeout was kept says 0. The deploy reads the
-/// version's own timeout then, which a plan does not have, so the plan
-/// says what happens if it is longer than the wait.
+/// AWS does not document what deleting a version does to an invocation
+/// still running on it.
 fn cut_short(moves: bool, timeout: u32, full: bool) -> Option<String> {
     if !moves {
         return None;
@@ -820,8 +733,6 @@ fn environment_hash(vars: &HashMap<String, String>) -> Result<String> {
         .collect())
 }
 
-/// The configuration of one version of a function, as far as its
-/// attributes go. Two versions alike in it run the same code the same way.
 #[derive(PartialEq)]
 struct Serving {
     code_sha256: Option<String>,
@@ -850,8 +761,6 @@ macro_rules! serving {
     }};
 }
 
-/// What callers of a function reach: the version its alias points at, or
-/// `$LATEST` for one deployed before aliases.
 async fn live_attrs(
     lambda: &aws_sdk_lambda::Client,
     latest: &aws_sdk_lambda::types::FunctionConfiguration,
@@ -966,8 +875,6 @@ where
         self.destination_id().await
     }
 
-    /// 2: callers reach the function through its alias. 3: it logs to
-    /// its own log group only.
     fn version(&self) -> u32 {
         3
     }
@@ -1012,8 +919,6 @@ where
         Ok(Some(Found::ours(attrs)))
     }
 
-    /// A function's name and ARNs follow from its identity, and its code
-    /// hash from its props. Its URL exists only once Lambda has made it.
     async fn plan(
         &self,
         request: Planning<'_, Function<B, E, R>>,
@@ -1046,14 +951,11 @@ where
         let mut forecast = request.forecast();
         if let Some(prior) = request.prior {
             forecast = forecast.attrs(prior.attrs);
-            // A function deployed before aliases gets its URL on the
-            // alias, which is a new one.
             if request.changes.prop("url")
                 || request.changes.unknown("url")
                 || prior.attrs.arn != arn
             {
                 forecast = forecast.unknown(|function| &function.url);
-                // The props show nothing of this, and callers hold the URL.
                 if prior.attrs.url.is_some() {
                     forecast = forecast.note(match request.props.map(|props| props.url) {
                         Some(true) => {
@@ -1132,9 +1034,6 @@ where
         validate(props)?;
         let full = props.finish_old_invocations;
 
-        // The whole of bindings, for this provider: allow what was asked,
-        // and hand the code what was wired. Wiring that is secret goes
-        // into one encrypted parameter; the rest into the environment.
         let (allowed, wired) = spelter::allowed::<Function>(request.given)?;
         let (mut statements, variables) = split_allowed(allowed)?;
         let mut plain = BTreeMap::new();
@@ -1160,13 +1059,10 @@ where
         let artifact = &props.code;
         let zip = artifact.read().await?;
 
-        // Every step is in `release`, with what a caller sees after it.
         let parts = Components::read(self, request.identity).await?;
         if request.prior.is_some() && parts.function.is_none() {
             return Err(Error::conflict("the function disappeared during update"));
         }
-        // What the new version needs: its bindings, its own log group, and
-        // the parameter that holds its secrets, if it has any, and no other.
         let parameter = secrets_parameter(&name);
         statements.push(logging_policy(
             &identity.partition,
@@ -1183,8 +1079,6 @@ where
             ));
         }
 
-        // 0. What the role allows now, which the version callers reach
-        // needs, and the new needs beside it, must fit.
         let granted = match parts.role {
             Some(_) => granted(&iam, &name).await?,
             None => Granted::default(),
@@ -1195,8 +1089,6 @@ where
         };
         fits(&name, &statements, &widened.statements)?;
 
-        // 1. The version is in the environment so that a changed secret
-        // starts fresh instances, which read it again.
         if let Some(version) = sync_secrets(
             &ssm,
             &name,
@@ -1210,8 +1102,6 @@ where
             check_size(&env)?;
         }
 
-        // 2. The role comes first: the function cannot be created without
-        // one.
         let role_arn = ensure_role(&iam, &name, request.identity.instance, parts.role).await?;
         sync_policy(&iam, &name, &widened.statements, &granted).await?;
 
@@ -1225,8 +1115,6 @@ where
             .set_variables(Some(env.clone()))
             .build();
 
-        // Make `$LATEST` what this deploy wants. Each change is one pass:
-        // the next one starts once Lambda has taken it.
         let Some(latest) = parts.function else {
             lambda
                 .create_function()
@@ -1242,8 +1130,6 @@ where
                 .code(FunctionCode::builder().zip_file(Blob::new(zip)).build())
                 .send()
                 .await
-                // A role created moments ago is not usable yet; see
-                // `waits_for_iam`.
                 .map_err(|error| describe(&error).context(format!("creating function {name}")))?;
             return Err(Error::not_ready(format!(
                 "Lambda is creating function {name}"
@@ -1258,11 +1144,6 @@ where
             && latest.role() == Some(role_arn.as_str())
             && latest.environment().and_then(|e| e.variables()) == Some(&env);
 
-        // 3a. Before aliases, callers reached `$LATEST`, which the two calls
-        // below change one after the other. Pin what they reach first:
-        // publish `$LATEST` as it is and point the new alias at it. Then,
-        // on every deploy, point at the alias each mapping of this stage
-        // that starts the function unqualified, as the plan said.
         let before_aliases = request
             .prior
             .is_some_and(|prior| !prior.attrs.arn.ends_with(&format!(":{}", release::ALIAS)));
@@ -1323,10 +1204,8 @@ where
             )));
         }
 
-        // 4.
         ensure_log_group(&logs, &name).await?;
 
-        // 5. Callers reach the new code and configuration together.
         let before = release::alias(&lambda, &name).await?;
         let published = release::publish(&lambda, &name, &latest, &code_sha256).await?;
         let new = published.version().unwrap_or_default().to_owned();
@@ -1339,11 +1218,8 @@ where
         }
         release::prune(&lambda, &name, &versions, &keep).await?;
 
-        // 6 and 7.
         let serving = match &before {
             Some(alias) if alias.version == new => new,
-            // A publish that gave another number for what callers already
-            // reach: they stay, and the new number goes as unreached.
             Some(alias)
                 if version(&alias.version)
                     .is_some_and(|live| serving!(live) == serving!(&published)) =>
@@ -1364,8 +1240,6 @@ where
                 new
             }
             None => {
-                // Before aliases, callers reached `$LATEST`, which had the
-                // timeout last recorded, and now has the new one.
                 let draining = request.prior.and_then(|prior| {
                     let old = Some(prior.attrs.timeout)
                         .filter(|t| *t > 0)
@@ -1378,16 +1252,13 @@ where
             }
         };
 
-        // There was no alias to point them at before.
         if !moved {
             release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn, &queues)
                 .await?;
         }
 
-        // 8.
         let url = sync_url(&lambda, &name, props.url).await?;
 
-        // 9. Each removal only once the version callers left has drained.
         let alias = release::alias(&lambda, &name)
             .await?
             .filter(|alias| alias.version == serving)
@@ -1412,8 +1283,6 @@ where
                 delete_secrets(&ssm, &name).await?;
             }
             if managed {
-                // The function's own logging statement has been in place
-                // since step 2.
                 detach_basic_execution_role(&iam, &name, &identity.partition).await?;
             }
             let versions = release::versions(&lambda, &name).await?;
@@ -1444,8 +1313,6 @@ where
         })
     }
 
-    /// Everything is found from the function's identity: the function, its
-    /// role and its secrets all go by the one name.
     async fn delete(&self, request: Delete<'_, Function<B, E, R>>) -> Result<()> {
         let identity = self.identity().await?;
         let config = self.config().await;
@@ -1471,10 +1338,6 @@ where
         if parts.parameter {
             delete_secrets(&ssm, name).await?;
         }
-        // The log group is a resource of its own, deleted as one, except
-        // one no resource has applied yet: this deploy made it, or Lambda
-        // did before the group was a resource. Until its resource applies
-        // it, the function answers for it.
         crate::logs::delete_unclaimed(&logs, name).await?;
         if parts.role.is_none() {
             return Ok(());
@@ -1521,8 +1384,6 @@ mod tests {
 
     #[test]
     fn a_deploy_whose_role_would_need_more_than_iam_allows_while_the_alias_moves_changes_nothing() {
-        // Each version alone fits; both at once, as while the alias moves,
-        // do not.
         let (old, new) = (reads(0..60), reads(60..120));
         assert!(super::policy_size(&old) < ROLE_POLICY_LIMIT);
         assert!(super::policy_size(&new) < ROLE_POLICY_LIMIT);
@@ -1533,9 +1394,7 @@ mod tests {
             "{refused}"
         );
         assert!(refused.to_string().contains("two steps"), "{refused}");
-        // What is already allowed and needed again counts once.
         assert!(fits("api", &new, &[new.as_slice(), &new].concat()).is_ok());
-        // One version too big for any role says so instead.
         let huge = reads(0..150);
         let refused = fits("api", &huge, &huge).unwrap_err();
         assert!(refused.to_string().contains("split it"), "{refused}");
@@ -1557,15 +1416,11 @@ mod tests {
         let note = cut_short(true, 900, false).unwrap();
         assert!(note.contains("after 60 of its 900 seconds"), "{note}");
         assert!(note.contains(".let_old_invocations_finish()"), "{note}");
-        // Nothing moves, the timeout fits the wait, or the whole timeout
-        // is waited.
         assert_eq!(cut_short(false, 900, false), None);
         assert_eq!(cut_short(true, 60, false), None);
         assert_eq!(cut_short(true, 10, false), None);
         assert_eq!(cut_short(true, 900, true), None);
         assert_eq!(cut_short(true, 1800, true), None);
-        // A record without the timeout: the plan cannot know it, and says
-        // what a longer one would meet.
         let unknown = cut_short(true, 0, false).unwrap();
         assert!(
             unknown.contains("after 60 seconds, if its timeout is longer"),
@@ -1578,13 +1433,10 @@ mod tests {
     #[test]
     fn writing_a_default_out_moves_no_caller() {
         use super::{DEFAULT_MEMORY, DEFAULT_TIMEOUT, resized};
-        // The prop goes from unset to its default: Lambda is given the same.
         assert!(!resized(true, DEFAULT_MEMORY, 256));
         assert!(!resized(true, DEFAULT_TIMEOUT, 10));
-        // Another value, or a record that never kept one.
         assert!(resized(true, 512, 256));
         assert!(resized(true, DEFAULT_TIMEOUT, 0));
-        // The prop does not differ.
         assert!(!resized(false, 512, 256));
     }
 
@@ -1606,8 +1458,6 @@ mod tests {
         assert!(failed.to_string().contains("the zip is broken"), "{failed}");
     }
 
-    /// A function starts with its declared variables beside what `.env`
-    /// sets, and two settings of one name are refused, whoever set them.
     #[test]
     fn declared_variables_join_the_environment_once() {
         use super::{Allow, environment, split_allowed};

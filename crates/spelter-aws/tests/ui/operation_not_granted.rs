@@ -1,5 +1,3 @@
-//! A handler that writes to a bucket it was only given read access to.
-
 use spelter::prelude::*;
 use spelter_aws::{lambda, s3};
 

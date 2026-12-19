@@ -1,19 +1,9 @@
-//! A service is a contract and a type that implements it. The type owns
-//! its resources and its grants, so a function written against the
-//! contract gets both from whichever implementation it is given.
-//!
-//! This file checks the shape compiles with real Lambda and S3 types, and
-//! that the handler runs against an implementation held in memory. What it
-//! deploys is covered against the pretend cloud in
-//! `spelter/tests/functions.rs`.
-
 use std::collections::BTreeMap;
 
 use spelter::prelude::*;
 use spelter_aws::lambda::{self, Body, Request, Response};
 use spelter_aws::s3;
 
-/// The contract. It says nothing about where notes are kept.
 trait NoteStore: Sized + 'static {
     async fn find(&self, name: &str) -> Result<Option<String>>;
 }
@@ -23,7 +13,6 @@ spelter::declare! {
     Archive: s3::Bucket = s3::Bucket::new("Archive");
 }
 
-/// Notes in one bucket.
 #[derive(Bindings)]
 struct NotesInS3 {
     read: s3::GetObject<Notes>,
@@ -35,7 +24,6 @@ impl NoteStore for NotesInS3 {
     }
 }
 
-/// Notes in one bucket, with a second one to fall back on.
 #[derive(Bindings)]
 struct NotesWithArchive {
     read: s3::GetObject<Notes>,
@@ -51,13 +39,11 @@ impl NoteStore for NotesWithArchive {
     }
 }
 
-/// Everything the API is given: some store of notes.
 #[derive(Bindings)]
 struct Api<S> {
     notes: S,
 }
 
-/// Written once, against the contract.
 async fn serve<S: NoteStore>(api: &Api<S>, request: Request) -> spelter::Result<Response<Body>> {
     let name = request.uri().path().trim_start_matches('/').to_string();
     let (status, body) = match api.notes.find(&name).await? {
@@ -74,7 +60,6 @@ fn one_handler_serves_any_implementation_of_the_contract() {
         lambda::Function::new("Api").handler(serve);
 }
 
-/// Notes held in memory. It needs no cloud, so it is not a binding.
 struct NotesInMemory(BTreeMap<&'static str, &'static str>);
 
 impl NoteStore for NotesInMemory {

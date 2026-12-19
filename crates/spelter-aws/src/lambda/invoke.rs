@@ -1,4 +1,3 @@
-//! Calling a declared function with its own event and reply types.
 use std::marker::PhantomData;
 
 use aws_sdk_lambda::{Client, primitives::Blob};
@@ -24,7 +23,6 @@ pub struct Invoke<F> {
     function: PhantomData<fn() -> F>,
 }
 
-/// A function's reply to one event as JSON, from a stand-in in memory.
 #[cfg(all(feature = "testing", not(spelter_function)))]
 type Answer = std::sync::Arc<
     dyn Fn(
@@ -74,7 +72,6 @@ where
 
 #[cfg(test)]
 impl<F> Invoke<F> {
-    /// A caller of `arn` through this client, for tests of what it is told.
     pub(crate) fn through(client: Client, arn: &str) -> Self {
         Self {
             target: Target::Live {
@@ -133,7 +130,6 @@ where
     }
 }
 
-/// What Lambda sends back when the function failed.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Failure {
@@ -246,7 +242,6 @@ fn cannot_start(code: &str) -> bool {
     .any(|prefix| code.starts_with(prefix))
 }
 
-/// What a caller is told when Lambda refused the call.
 fn refused<E>(
     error: &aws_sdk_lambda::error::SdkError<E, aws_sdk_lambda::config::http::HttpResponse>,
 ) -> InvokeError
@@ -345,9 +340,6 @@ where
     }
 }
 
-/// What a caller is told when the function failed: by the error type
-/// Lambda or the function gave, with the message it gave. `function` is
-/// the declared name, the same in memory as deployed.
 fn failed(function: &str, kind: &str, body: &[u8]) -> InvokeError {
     let Failure {
         error_type,
@@ -378,7 +370,6 @@ fn failed(function: &str, kind: &str, body: &[u8]) -> InvokeError {
 mod tests {
     use super::{InvokeError, failed};
 
-    /// What a caller's own error type does with `#[from]`.
     #[derive(Debug)]
     enum Mine {
         Call(InvokeError),
