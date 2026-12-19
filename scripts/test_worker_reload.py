@@ -196,10 +196,6 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                                .replace("Ok(Response::ok(deps.enabled.to_string()))",
                                         'Ok(Response::ok(format!("edited {}", *deps.enabled)))'))
             transition(b"true", b"edited true")
-            # An edit to a handler alone that builds for the Worker and not
-            # for this machine. Its module can be ready, and served, before
-            # the native build fails. An edit is taken whole or not at all:
-            # the session ends up on the last version that built.
             said = len(log.read_text())
             answer = "Ok(Response::ok(deps.enabled.to_string()))"
             assert answer in APP, "the program this test edits no longer has the line it replaces"

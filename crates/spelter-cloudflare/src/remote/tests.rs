@@ -67,6 +67,23 @@ fn upload_metadata(body: &[u8]) -> Value {
         .expect("missing multipart Worker metadata")
 }
 
+pub(super) fn dry_run(path: &std::path::Path, config: &Value, extra: &[&str]) -> Value {
+    fs::write(path.join("wrangler.json"), config.to_string()).unwrap();
+    let mut command = std::process::Command::new("wrangler");
+    spelter::tool_environment(&mut command);
+    let status = command
+        .current_dir(path)
+        .env("HOME", path)
+        .env("USERPROFILE", path)
+        .env("WRANGLER_SEND_METRICS", "false")
+        .args(["deploy", "--dry-run", "--no-bundle", "--outfile", "upload"])
+        .args(extra)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    upload_metadata(&fs::read(path.join("upload")).unwrap())
+}
+
 #[derive(Default)]
 pub(super) struct Cloud {
     metadata: Option<Value>,
@@ -419,20 +436,7 @@ async fn ai_upload_matches_wrangler_dry_run() {
         "vectorize":[{"binding":"DOCS","index_name":"support"}],
         "observability":{"enabled":true,"logs":{"enabled":true,"persist":true,"invocation_logs":false}}
     });
-    fs::write(path.join("wrangler.json"), config.to_string()).unwrap();
-    let mut command = std::process::Command::new("wrangler");
-    spelter::tool_environment(&mut command);
-    let status = command
-        .current_dir(path)
-        .env("HOME", path)
-        .env("USERPROFILE", path)
-        .env("WRANGLER_SEND_METRICS", "false")
-        .args(["deploy", "--dry-run", "--no-bundle", "--outfile", "upload"])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let body = fs::read(path.join("upload")).unwrap();
-    let mut expected = upload_metadata(&body);
+    let mut expected = dry_run(path, &config, &[]);
     let bindings = expected["bindings"].as_array_mut().unwrap();
     assert_eq!(bindings.len(), 3);
     bindings.sort_by_key(|binding| binding["name"].as_str().unwrap().to_owned());

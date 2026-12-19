@@ -863,12 +863,7 @@ async fn left_behind() {
             .unwrap()
             .to_owned();
         let alias = deployment.resources["Consume"]["arn"].as_str().unwrap();
-        let recorded = client
-            .get_event_source_mapping()
-            .uuid(&ours)
-            .send()
-            .await
-            .unwrap();
+        let recorded = read_mapping(&client, &ours).await;
         let mut tags = client
             .list_tags()
             .resource(recorded.event_source_mapping_arn().unwrap())
@@ -928,12 +923,7 @@ async fn left_behind() {
                 "{plan}"
             );
             consumer(&state, 192).deploy(&options).await.unwrap();
-            let found = client
-                .get_event_source_mapping()
-                .uuid(&other)
-                .send()
-                .await
-                .unwrap();
+            let found = read_mapping(&client, &other).await;
             assert_eq!(found.function_arn(), expected);
         }
         if stage == "otherqueue" {
@@ -988,12 +978,8 @@ async fn pointed_back() {
         .unwrap()
         .to_owned();
     let target = async || {
-        client
-            .get_event_source_mapping()
-            .uuid(&uuid)
-            .send()
+        read_mapping(&client, &uuid)
             .await
-            .unwrap()
             .function_arn()
             .unwrap()
             .to_owned()
@@ -1054,6 +1040,18 @@ async fn pointed_back() {
     renamed.deploy(&options).await.unwrap();
     assert_eq!(target().await, alias);
     renamed.destroy(&options).await.unwrap();
+}
+
+async fn read_mapping(
+    client: &aws_sdk_lambda::Client,
+    uuid: &str,
+) -> aws_sdk_lambda::operation::get_event_source_mapping::GetEventSourceMappingOutput {
+    client
+        .get_event_source_mapping()
+        .uuid(uuid)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("mapping {uuid}: {error}"))
 }
 
 /// Delete a mapping and wait until Lambda has.
@@ -1119,12 +1117,7 @@ async fn gone() {
         .as_str()
         .unwrap()
         .to_owned();
-    let mapping = client
-        .get_event_source_mapping()
-        .uuid(&first)
-        .send()
-        .await
-        .unwrap();
+    let mapping = read_mapping(&client, &first).await;
     let tags = client
         .list_tags()
         .resource(mapping.event_source_mapping_arn().unwrap())
@@ -1174,13 +1167,7 @@ async fn gone() {
     let made = recorded(&deployment);
     assert_ne!(made, tagged);
     assert_eq!(on_queue().await, std::slice::from_ref(&made));
-    let batch = client
-        .get_event_source_mapping()
-        .uuid(&made)
-        .send()
-        .await
-        .unwrap()
-        .batch_size();
+    let batch = read_mapping(&client, &made).await.batch_size();
     assert_eq!(batch, Some(7));
     assert!(app(7).plan(&options).await.unwrap().is_noop());
 
@@ -1203,12 +1190,7 @@ async fn gone() {
             "{error}"
         );
     }
-    let left = client
-        .get_event_source_mapping()
-        .uuid(&foreign)
-        .send()
-        .await
-        .unwrap();
+    let left = read_mapping(&client, &foreign).await;
     assert_eq!(left.batch_size(), Some(10));
     let adopting = Options {
         adopt: true,
@@ -1334,12 +1316,7 @@ async fn a_subscription_names_the_move_when_only_batch_size_changes() {
             "{plan}"
         );
         app(6).deploy(&options).await.unwrap();
-        let mapping = client
-            .get_event_source_mapping()
-            .uuid(uuid)
-            .send()
-            .await
-            .unwrap();
+        let mapping = read_mapping(&client, uuid).await;
         assert_eq!(mapping.function_arn(), Some(alias));
         assert_eq!(mapping.batch_size(), Some(6));
         app(6).destroy(&options).await.unwrap();
@@ -1372,13 +1349,7 @@ async fn a_recreated_alias_receives_the_mapping() {
         let updated = consumer(&state, 192);
         updated.deploy(&options).await.unwrap();
         assert_eq!(
-            client
-                .get_event_source_mapping()
-                .uuid(uuid)
-                .send()
-                .await
-                .unwrap()
-                .function_arn(),
+            read_mapping(&client, uuid).await.function_arn(),
             Some(alias)
         );
         updated.destroy(&options).await.unwrap();
@@ -1440,13 +1411,7 @@ async fn a_subscription_added_between_renames_keeps_its_mapping() {
         );
         app(3).deploy(&options).await.unwrap();
         assert_eq!(
-            client
-                .get_event_source_mapping()
-                .uuid(uuid)
-                .send()
-                .await
-                .unwrap()
-                .function_arn(),
+            read_mapping(&client, uuid).await.function_arn(),
             Some(alias)
         );
         app(3).destroy(&options).await.unwrap();

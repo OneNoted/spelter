@@ -80,24 +80,12 @@ fn directory<W: Write>(archive: &mut tar::Builder<W>, name: &str, mode: u32) -> 
 fn ca_bundle(extra: Option<&str>) -> String {
     static MOZILLA: OnceLock<String> = OnceLock::new();
     let base = MOZILLA.get_or_init(|| {
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        use base64::Engine;
         let mut pem = String::new();
         for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-            let mut encoded = Vec::new();
-            for chunk in certificate.as_ref().chunks(3) {
-                let bits = chunk.iter().enumerate().fold(0u32, |bits, (i, byte)| {
-                    bits | u32::from(*byte) << (16 - 8 * i)
-                });
-                for i in 0..4 {
-                    encoded.push(if i <= chunk.len() {
-                        ALPHABET[(bits >> (18 - 6 * i) & 63) as usize]
-                    } else {
-                        b'='
-                    });
-                }
-            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(certificate.as_ref());
             pem.push_str("-----BEGIN CERTIFICATE-----\n");
-            for line in encoded.chunks(64) {
+            for line in encoded.as_bytes().chunks(64) {
                 pem.push_str(std::str::from_utf8(line).unwrap());
                 pem.push('\n');
             }
@@ -650,32 +638,26 @@ impl RustImage {
         } else {
             let workspace =
                 spelter::CargoWorkspace::discover(std::process::Command::new("cargo")).await?;
-            let mut cargo = Command::new("cargo");
-            workspace.runtime_build(cargo.as_std_mut());
-            // Keep musl pod builds in their own output directory so local dev
-            // can compile the native deployer and the pod binary in parallel
-            // without contending on Cargo's target lock.
-            let target_dir = workspace.target_directory().join("spelter/kubernetes");
-            cargo
-                .env("CARGO_TARGET_DIR", &target_dir)
-                .env("CARGO_BUILD_BUILD_DIR", &target_dir);
+            let binary = self.binary.as_deref().unwrap_or_default();
+            let package = match &self.package {
+                Some(name) => name.clone(),
+                None => workspace.package_for_binary(binary)?,
+            };
+            let mut cargo = pod_build(
+                &workspace,
+                binary,
+                &package,
+                target,
+                self.linker.as_deref(),
+                self.release,
+            );
             let json = std::env::args_os()
                 .skip(1)
                 .take_while(|arg| arg != "--")
                 .any(|arg| arg == "--json");
             cargo
-                .args([
-                    "build",
-                    "--locked",
-                    "--bin",
-                    self.binary.as_deref().unwrap_or_default(),
-                    "--target",
-                    target,
-                    "--message-format=json-render-diagnostics",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
+                .arg("--message-format=json-render-diagnostics")
+                .stderr(Stdio::piped());
             if json {
                 cargo.arg("--quiet");
             }
@@ -685,33 +667,8 @@ impl RustImage {
             if !self.defaults {
                 cargo.arg("--no-default-features");
             }
-            let package = match &self.package {
-                Some(name) => name.clone(),
-                None => workspace.package_for_binary(self.binary.as_deref().unwrap_or_default())?,
-            };
-            cargo.args(["--package", &package]);
-            if self.release {
-                cargo.arg("--release");
-            } else {
-                cargo.args([
-                    "--config",
-                    "profile.dev.debug=0",
-                    "--config",
-                    "profile.dev.strip=\"debuginfo\"",
-                ]);
-            }
             for feature in &self.features {
                 cargo.args(["--features", feature]);
-            }
-            let variable = format!(
-                "CARGO_TARGET_{}_LINKER",
-                target.to_ascii_uppercase().replace('-', "_")
-            );
-            if let Some(linker) = linker(
-                self.linker.as_deref(),
-                std::env::var_os(&variable).is_some(),
-            ) {
-                cargo.env(variable, linker);
             }
             if let Some(compiler) = &self.c_compiler {
                 cargo.env(format!("CC_{}", target.replace('-', "_")), compiler);
@@ -725,24 +682,12 @@ impl RustImage {
             if !output.status.success() {
                 if let Some(missing) = missing? {
                     bail!(
-                        "building {} for {target} needs a C toolchain for that target, and {missing}. Install one, such as a musl cross gcc, and select it with RustImage::c_compiler and RustImage::linker. {UNFLAGGED}",
-                        self.binary.as_deref().unwrap_or_default()
+                        "building {binary} for {target} needs a C toolchain for that target, and {missing}. Install one, such as a musl cross gcc, and select it with RustImage::c_compiler and RustImage::linker. {UNFLAGGED}"
                     );
                 }
-                bail!(
-                    "building {} for {target} failed",
-                    self.binary.as_deref().unwrap_or_default()
-                );
+                bail!("building {binary} for {target} failed");
             }
-            output
-                .stdout
-                .split(|byte| *byte == b'\n')
-                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-                .filter(|message| {
-                    message["reason"] == "compiler-artifact"
-                        && message["target"]["name"] == self.binary.as_deref().unwrap_or_default()
-                })
-                .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+            executable_path(&output.stdout, binary)
                 .ok_or_else(|| Error::invalid("cargo did not report a Rust executable"))?
         };
         let bytes = tokio::fs::read(path).await?;
@@ -800,6 +745,63 @@ impl RustImage {
     }
 }
 
+#[cfg(not(spelter_function))]
+fn pod_build(
+    workspace: &spelter::CargoWorkspace,
+    binary: &str,
+    package: &str,
+    target: &str,
+    chosen: Option<&str>,
+    release: bool,
+) -> Command {
+    let mut cargo = Command::new("cargo");
+    workspace.runtime_build(cargo.as_std_mut());
+    let dir = workspace.target_directory().join("spelter/kubernetes");
+    spelter::cargo_output_directory(cargo.as_std_mut(), &dir);
+    cargo
+        .args([
+            "build",
+            "--locked",
+            "--bin",
+            binary,
+            "--package",
+            package,
+            "--target",
+            target,
+        ])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    if release {
+        cargo.arg("--release");
+    } else {
+        cargo.args([
+            "--config",
+            "profile.dev.debug=0",
+            "--config",
+            "profile.dev.strip=\"debuginfo\"",
+        ]);
+    }
+    let variable = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target.to_ascii_uppercase().replace('-', "_")
+    );
+    if let Some(linker) = linker(chosen, std::env::var_os(&variable).is_some()) {
+        cargo.env(variable, linker);
+    }
+    cargo
+}
+
+#[cfg(not(spelter_function))]
+fn executable_path(output: &[u8], binary: &str) -> Option<PathBuf> {
+    output
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == binary
+        })
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+}
+
 /// Prebuild the default musl pod binary for `dev` in parallel with the native
 /// stack binary. Errors are ignored here so `--prepare` can run the full
 /// `RustImage::compile` path and report any custom configuration or diagnostic.
@@ -810,58 +812,21 @@ pub(crate) async fn prebuild_dev_binary(
 ) -> Option<PathBuf> {
     let (target, _) = choose_architecture(None, &[], std::env::consts::ARCH).ok()?;
     let package = workspace.package_for_binary(binary).ok()?;
-    let mut cargo = Command::new("cargo");
-    workspace.runtime_build(cargo.as_std_mut());
-    let target_dir = workspace.target_directory().join("spelter/kubernetes");
-    cargo
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .env("CARGO_BUILD_BUILD_DIR", &target_dir);
+    let mut cargo = pod_build(workspace, binary, &package, target, None, false);
     if let Ok(jobs) = std::env::var("CARGO_BUILD_JOBS")
         && let Ok(n) = jobs.parse::<usize>()
     {
         cargo.env("CARGO_BUILD_JOBS", (n / 2).max(2).to_string());
     }
     cargo
-        .args([
-            "build",
-            "--quiet",
-            "--locked",
-            "--no-default-features",
-            "--bin",
-            binary,
-            "--package",
-            &package,
-            "--target",
-            target,
-            "--message-format=json",
-            "--config",
-            "profile.dev.debug=0",
-            "--config",
-            "profile.dev.strip=\"debuginfo\"",
-        ])
+        .args(["--quiet", "--no-default-features", "--message-format=json"])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let variable = format!(
-        "CARGO_TARGET_{}_LINKER",
-        target.to_ascii_uppercase().replace('-', "_")
-    );
-    if let Some(linker) = linker(None, std::env::var_os(&variable).is_some()) {
-        cargo.env(variable, linker);
-    }
+        .stderr(Stdio::null());
     let output = cargo.output().await.ok()?;
     if !output.status.success() {
         return None;
     }
-    output
-        .stdout
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .filter(|message| {
-            message["reason"] == "compiler-artifact" && message["target"]["name"] == binary
-        })
-        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+    executable_path(&output.stdout, binary)
 }
 
 /// The linker to give cargo for the musl target: the chosen one, otherwise

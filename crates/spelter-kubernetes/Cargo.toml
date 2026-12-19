@@ -23,6 +23,7 @@ socket2 = "0.6"
 # and then the pod's binary has no Kubernetes client, no image packing and
 # no cluster credentials.
 [target.'cfg(not(spelter_function))'.dependencies]
+base64 = "0.22.1"
 serde_yaml_ng = "0.10"
 # Select an explicit TLS provider even when another crate enables ring.
 kube = { version = "=5.0.0", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs", "jsonpatch"] }

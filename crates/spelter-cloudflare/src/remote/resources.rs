@@ -377,19 +377,29 @@ impl KvRecord {
     }
 }
 
+macro_rules! remote_name {
+    ($attrs:ty, $field:ident, $limit:literal) => {
+        fn name(identity: Identity<'_>, props: &Self::Props) -> String {
+            props
+                .$field
+                .clone()
+                .unwrap_or_else(|| generated(identity, $limit))
+        }
+
+        fn generated(props: &Self::Props) -> bool {
+            props.$field.is_none()
+        }
+
+        fn found_name(attrs: &$attrs) -> &str {
+            &attrs.$field
+        }
+    };
+}
+
 impl Remote for Namespace {
     const KIND: &'static str = "kv";
 
-    fn name(identity: Identity<'_>, props: &Self::Props) -> String {
-        props
-            .title
-            .clone()
-            .unwrap_or_else(|| generated(identity, 512))
-    }
-
-    fn generated(props: &Self::Props) -> bool {
-        props.title.is_none()
-    }
+    remote_name!(NamespaceAttrs, title, 512);
 
     fn same(found: &NamespaceAttrs, recorded: &NamespaceAttrs) -> bool {
         found.id == recorded.id
@@ -397,10 +407,6 @@ impl Remote for Namespace {
 
     fn identity(attrs: &NamespaceAttrs) -> String {
         format!("ID {}", attrs.id)
-    }
-
-    fn found_name(attrs: &NamespaceAttrs) -> &str {
-        &attrs.title
     }
 
     /// A namespace keeps its ID when its title changes.
@@ -532,16 +538,7 @@ fn queue_settings(props: &crate::queues::QueueProps) -> Value {
 impl<T: 'static> Remote for Queue<T> {
     const KIND: &'static str = "queue";
 
-    fn name(identity: Identity<'_>, props: &Self::Props) -> String {
-        props
-            .name
-            .clone()
-            .unwrap_or_else(|| generated(identity, 63))
-    }
-
-    fn generated(props: &Self::Props) -> bool {
-        props.name.is_none()
-    }
+    remote_name!(QueueAttrs, name, 63);
 
     fn same(found: &QueueAttrs, recorded: &QueueAttrs) -> bool {
         found.id.is_some() && found.id == recorded.id
@@ -553,10 +550,6 @@ impl<T: 'static> Remote for Queue<T> {
 
     fn identity(attrs: &QueueAttrs) -> String {
         format!("ID {}", attrs.id.as_deref().unwrap_or("unknown"))
-    }
-
-    fn found_name(attrs: &QueueAttrs) -> &str {
-        &attrs.name
     }
 
     async fn find(
@@ -673,16 +666,7 @@ impl BucketRecord {
 impl Remote for Bucket {
     const KIND: &'static str = "r2";
 
-    fn name(identity: Identity<'_>, props: &Self::Props) -> String {
-        props
-            .name
-            .clone()
-            .unwrap_or_else(|| generated(identity, 63))
-    }
-
-    fn generated(props: &Self::Props) -> bool {
-        props.name.is_none()
-    }
+    remote_name!(BucketAttrs, name, 63);
 
     /// A bucket has no ID beside its name; the time it was created tells
     /// it from another of the same name.
@@ -700,10 +684,6 @@ impl Remote for Bucket {
             "created {}",
             attrs.created.as_deref().unwrap_or("at an unknown time")
         )
-    }
-
-    fn found_name(attrs: &BucketAttrs) -> &str {
-        &attrs.name
     }
 
     /// The list of buckets comes in pages a cursor continues; every page
@@ -837,16 +817,7 @@ fn replication_mode(enabled: bool) -> Value {
 impl Remote for Database {
     const KIND: &'static str = "d1";
 
-    fn name(identity: Identity<'_>, props: &Self::Props) -> String {
-        props
-            .name
-            .clone()
-            .unwrap_or_else(|| generated(identity, 64))
-    }
-
-    fn generated(props: &Self::Props) -> bool {
-        props.name.is_none()
-    }
+    remote_name!(DatabaseAttrs, name, 64);
 
     fn same(found: &DatabaseAttrs, recorded: &DatabaseAttrs) -> bool {
         found.id == recorded.id
@@ -854,10 +825,6 @@ impl Remote for Database {
 
     fn identity(attrs: &DatabaseAttrs) -> String {
         format!("ID {}", attrs.id)
-    }
-
-    fn found_name(attrs: &DatabaseAttrs) -> &str {
-        &attrs.name
     }
 
     async fn find(
@@ -988,16 +955,7 @@ async fn metadata_indexes(
 impl Remote for Index {
     const KIND: &'static str = "vectorize";
 
-    fn name(identity: Identity<'_>, props: &Self::Props) -> String {
-        props
-            .name
-            .clone()
-            .unwrap_or_else(|| generated(identity, 64))
-    }
-
-    fn generated(props: &Self::Props) -> bool {
-        props.name.is_none()
-    }
+    remote_name!(IndexAttrs, name, 64);
 
     /// An index has no ID beside its name; the time it was created tells
     /// it from another of the same name.
@@ -1015,10 +973,6 @@ impl Remote for Index {
             "created {}",
             attrs.created.as_deref().unwrap_or("at an unknown time")
         )
-    }
-
-    fn found_name(attrs: &IndexAttrs) -> &str {
-        &attrs.name
     }
 
     async fn find(

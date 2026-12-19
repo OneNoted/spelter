@@ -257,31 +257,14 @@ mod every_binding {
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
         });
-        fs::write(path.join("wrangler.json"), config.to_string()).unwrap();
         // The declared secret, as `wrangler deploy --secrets-file` uploads it.
         fs::write(
             path.join("secrets.json"),
             json!({"TOKEN": spelter::testing::SECRET_CANARY}).to_string(),
         )
         .unwrap();
-        let mut command = std::process::Command::new("wrangler");
-        spelter::tool_environment(&mut command);
-        let status = command
-            .current_dir(path)
-            .env("HOME", path)
-            .env("USERPROFILE", path)
-            .env("WRANGLER_SEND_METRICS", "false")
-            .args(["deploy", "--dry-run", "--no-bundle", "--outfile", "upload"])
-            .args(["--secrets-file", "secrets.json"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let body = fs::read(path.join("upload")).unwrap();
-        let expected = String::from_utf8_lossy(&body)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|json| json.get("main_module").is_some())
-            .expect("Wrangler's metadata");
+        let expected =
+            super::super::tests::dry_run(path, &config, &["--secrets-file", "secrets.json"]);
         // Wrangler still names a D1 database with `id`, which Cloudflare's
         // API reference marks deprecated in favour of `database_id`, the
         // field Spelter sends. That is the one difference, with one value.
@@ -326,6 +309,12 @@ mod consumers {
 
     async fn mail(_: &(), _: queues::Batch<Mail>) -> spelter::Result<()> {
         Ok(())
+    }
+
+    fn replace_consumer(account: &std::sync::Mutex<simulator::Account>) -> usize {
+        let mut account = account.lock().unwrap();
+        account.consumers.values_mut().next().unwrap().id = "replacement".into();
+        account.writes.len()
     }
 
     fn app(
@@ -469,15 +458,7 @@ mod consumers {
             })
         };
         prebuilt(deploy(3).deploy(&options)).await.unwrap();
-        account
-            .lock()
-            .unwrap()
-            .consumers
-            .values_mut()
-            .next()
-            .unwrap()
-            .id = "replacement".into();
-        let before = account.lock().unwrap().writes.len();
+        let before = replace_consumer(&account);
         let error = prebuilt(deploy(5).plan(&options))
             .await
             .unwrap_err()
@@ -510,11 +491,7 @@ mod consumers {
             "queue": attrs.queue, "script":attrs.script, "max_retries":5
         }))
         .unwrap();
-        let before = {
-            let mut account = account.lock().unwrap();
-            account.consumers.values_mut().next().unwrap().id = "replacement".into();
-            account.writes.len()
-        };
+        let before = replace_consumer(&account);
         let provider = Cloudflare::mock(server.uri()).account(ACCOUNT);
         let given = Default::default();
         let error = provider
@@ -555,15 +532,7 @@ mod consumers {
         )
         .await
         .unwrap();
-        account
-            .lock()
-            .unwrap()
-            .consumers
-            .values_mut()
-            .next()
-            .unwrap()
-            .id = "replacement".into();
-        let before = account.lock().unwrap().writes.len();
+        let before = replace_consumer(&account);
         let refusal = prebuilt(app(&server, &state, |_| {}).plan_destroy(&options))
             .await
             .unwrap_err()

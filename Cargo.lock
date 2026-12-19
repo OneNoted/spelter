@@ -2812,6 +2812,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "base64 0.22.1",
+ "percent-encoding",
  "spelter",
  "spelter-aws",
  "tokio",
@@ -4034,6 +4035,7 @@ dependencies = [
  "aws-smithy-types",
  "axum",
  "base64 0.22.1",
+ "jiff",
  "lambda_http",
  "lambda_runtime",
  "md-5",
@@ -4132,6 +4134,7 @@ name = "spelter-kubernetes"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "flate2",
  "futures-util",
  "getrandom 0.4.4",

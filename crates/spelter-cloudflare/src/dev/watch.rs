@@ -123,37 +123,11 @@ impl Session {
             .eq(configs.iter().map(|p| worker_name(Path::new(p))))
     }
 
-    /// What Wrangler has now, to put back with [`Session::restore`].
-    fn served(&self) -> Result<Vec<Vec<u8>>> {
-        Ok(self
-            .files
-            .iter()
-            .map(|file| std::fs::read(file.path()))
-            .collect::<std::io::Result<_>>()?)
-    }
-
-    /// Hand Wrangler back what [`Session::served`] read.
-    fn restore(&mut self, served: Vec<Vec<u8>>) -> Result<()> {
-        for (file, mut bytes) in self.files.iter_mut().zip(served).rev() {
-            let now = std::fs::read(file.path())?;
-            if now.trim_ascii_end() == bytes.trim_ascii_end() {
-                continue;
-            }
-            bytes.resize(bytes.len().max(now.len()), b' ');
-            file.rewind()?;
-            file.write_all(&bytes)?;
-        }
-        Ok(())
-    }
-
-    /// Hand Wrangler the configs that differ from what it has. True if
-    /// any did.
-    fn reload(&mut self, configs: &[String]) -> Result<bool> {
+    fn reload(&mut self, configs: &[String]) -> Result<()> {
         let updates = configs
             .iter()
             .map(std::fs::read)
             .collect::<std::io::Result<Vec<_>>>()?;
-        let mut changed = false;
         for (file, mut bytes) in self.files.iter_mut().zip(updates).rev() {
             let previous = std::fs::read(file.path())?;
             if previous.trim_ascii_end() == bytes.trim_ascii_end() {
@@ -164,9 +138,8 @@ impl Session {
             bytes.resize(bytes.len().max(previous.len()), b' ');
             file.rewind()?;
             file.write_all(&bytes)?;
-            changed = true;
         }
-        Ok(changed)
+        Ok(())
     }
 }
 
@@ -208,13 +181,7 @@ pub(super) async fn serve(
             *path = canon.join(name);
         }
     }
-    // The module Wrangler is serving and the stack binary that prepared it.
-    // A fixture-only edit skips Rust and prepares with both again. Any other
-    // edit builds both sides. The module is usually ready first, and where
-    // the edit looks like one to handler code alone, it is served as soon
-    // as the program as last built accepts it.
     let mut last_module = module_dir_from_configs(&configs);
-    let mut snapshot = super::edits::Snapshot::capture(workspace.package_roots());
     // Cargo replaces the stack binary while this session may still run the
     // one before it, so the session keeps its own name for each build.
     let mut builds = 0u32;
@@ -276,8 +243,6 @@ pub(super) async fn serve(
                 result = session.server.wait() => return super::status(result?),
                 Some(changed) = edits.changed_paths() => {
                     eprintln!("Rebuilding local Workers…");
-                    // Whether this edit's module is already being served.
-                    let mut served_early = false;
                     let fixtures_only = !changed.is_empty()
                         && changed.iter().all(|path| fixture_files.contains(path));
                     let next = if fixtures_only
@@ -287,10 +252,6 @@ pub(super) async fn serve(
                         let mut cmd = prepare_exe(exe, Some(module));
                         prepare(&mut cmd).await
                     } else {
-                        // Compile the native stack binary and the Wasm
-                        // module side by side. Nothing here reads the
-                        // source to guess what an edit touched: the built
-                        // module is checked against a built program.
                         let build_tool = |name: &std::ffi::OsStr| {
                             let mut command = tool(name);
                             for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL"] {
@@ -300,108 +261,21 @@ pub(super) async fn serve(
                             }
                             command
                         };
-                        // A reload is all or nothing: a request must never
-                        // meet new handlers with the settings of the program
-                        // before the edit. So the module, though usually
-                        // ready first, is served early only where the edit
-                        // looks like one to handler code alone, and only if
-                        // the program as last built accepts it: every
-                        // binding the new handlers ask for is then one that
-                        // program declares.
-                        //
-                        // The source is read once, here, before either
-                        // build starts. The guess compares it with the
-                        // source of the last build that succeeded, and if
-                        // the files have moved on by the time a build
-                        // ends, nothing of this round is served: the edit
-                        // that moved them is already waiting its turn.
                         let source = super::edits::Snapshot::capture(workspace.package_roots());
-                        let unmoved = || {
-                            super::edits::Snapshot::capture(workspace.package_roots()) == source
-                        };
-                        let handlers_only = snapshot.is_handler_only_to(&source, &changed);
-                        // Set once the native build has failed: nothing of
-                        // the edit is served after that.
-                        let native_failed = std::cell::Cell::new(false);
-                        let (built, before) = {
-                            // The module, and what was being served before
-                            // it if it was served early: put back if the
-                            // edit turns out not to build.
-                            let early = async {
-                                let module =
-                                    crate::build::build_local_module(&workspace, reloads.path())
-                                        .await?;
-                                let mut before = None;
-                                if handlers_only
-                                    && !native_failed.get()
-                                    && let Some(exe) = &last_exe
-                                {
-                                    let mut cmd = prepare_exe(exe, Some(&module.path));
-                                    cmd.stderr(Stdio::null());
-                                    if let Ok(configs) = prepare(&mut cmd).await
-                                        && session.same_workers(&configs)
-                                        && !native_failed.get()
-                                        && unmoved()
-                                    {
-                                        let served = session.served()?;
-                                        session.reload(&configs)?;
-                                        before = Some(served);
-                                    }
-                                }
-                                Ok::<_, crate::build::Unbuilt>((module, before))
-                            };
-                            let native = workspace.compile_stack(build_tool);
-                            tokio::pin!(native, early);
-                            // Both builds read the same source, so a mistake
-                            // in it is one in both. The native build prints
-                            // as it goes. What the module's build found is
-                            // printed only if the native build found
-                            // nothing, so each error is shown once.
-                            let outcome = tokio::select! {
-                                exe = &mut native => match exe {
-                                    Ok(exe) => match early.await {
-                                        Ok((module, before)) => (Ok((exe, module)), before),
-                                        Err(unbuilt) => {
-                                            eprint!("{}", unbuilt.said);
-                                            (Err(unbuilt.error), None)
-                                        }
-                                    },
-                                    Err(error) => {
-                                        native_failed.set(true);
-                                        // Let the module's build end, so
-                                        // that what it may already have
-                                        // served is known and put back.
-                                        let before = early.await.ok().and_then(|(_, before)| before);
-                                        (Err(error), before)
-                                    }
-                                },
-                                module = &mut early => match module {
-                                    Ok((module, before)) => {
-                                        (native.await.map(|exe| (exe, module)), before)
-                                    }
-                                    Err(unbuilt) => match native.await {
-                                        Ok(_) => {
-                                            eprint!("{}", unbuilt.said);
-                                            (Err(unbuilt.error), None)
-                                        }
-                                        Err(error) => (Err(error), None),
-                                    },
-                                },
-                            };
-                            outcome
-                        };
-                        // The program as it is now has the last word. The
-                        // guess above reads source text and can be wrong;
-                        // what this says replaces what was served wherever
-                        // the two differ.
-                        let prepared = match built {
-                            // The two builds may have read different
-                            // source. Serve neither; the next round has
-                            // the edit that came in between.
-                            Ok(_) if !unmoved() => Err(Error::msg(
+                        let (native, module) = tokio::join!(
+                            workspace.compile_stack(build_tool),
+                            crate::build::build_local_module(&workspace, reloads.path())
+                        );
+                        match (native, module) {
+                            (Err(error), _) => Err(error),
+                            (Ok(_), Err(unbuilt)) => {
+                                eprint!("{}", unbuilt.said);
+                                Err(unbuilt.error)
+                            }
+                            (Ok(_), Ok(_)) if super::edits::Snapshot::capture(workspace.package_roots()) != source => Err(Error::msg(
                                 "the source changed while it was being built; building it again",
                             )),
-                            Ok((exe, module)) => {
+                            (Ok(exe), Ok(module)) => {
                                 let exe = keep(&exe);
                                 let mut cmd = prepare_exe(&exe, Some(&module.path));
                                 let prepared = prepare(&mut cmd).await;
@@ -412,26 +286,10 @@ pub(super) async fn serve(
                                         let _ = std::fs::remove_file(old);
                                     }
                                     last_module = Some(module.path);
-                                    snapshot = source;
                                 }
                                 prepared
                             }
-                            Err(error) => Err(error),
-                        };
-                        match (&prepared, before) {
-                            (Ok(_), Some(_)) => served_early = true,
-                            // The edit does not build, or its program is
-                            // refused, though its handlers were served: an
-                            // edit is taken whole or not at all.
-                            (Err(_), Some(served)) => {
-                                session.restore(served)?;
-                                eprintln!(
-                                    "Went back to the last version that built: this edit's handlers were being served, and its program does not build."
-                                );
-                            }
-                            (_, None) => {}
                         }
-                        prepared
                     };
                     let next = match next {
                         Ok(next) => next,
@@ -441,11 +299,7 @@ pub(super) async fn serve(
                         }
                     };
                     if session.same_workers(&next) {
-                        if session.reload(&next)? && served_early {
-                            eprintln!(
-                                "That edit changed the stack program too; reloaded again with what it now declares."
-                            );
-                        }
+                        session.reload(&next)?;
                     } else {
                         // Wrangler takes the ordered set of Workers at startup.
                         super::stop(&mut session.server).await?;
