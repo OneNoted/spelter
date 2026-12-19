@@ -171,6 +171,7 @@ def kubernetes():
 def edge():
     run("workerd", "--version")
     run("python3", "scripts/test_verify_worker.py")
+    run("cargo", "test", "--locked", "-p", "edge-notes", "--test", "simulated", "--", "--ignored")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
         "remote::tests::ai_upload_matches_wrangler_dry_run", "--", "--ignored", "--exact")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",

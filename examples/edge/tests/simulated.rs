@@ -38,6 +38,7 @@ fn public_part(metadata: &serde_json::Value) -> serde_json::Value {
 }
 
 #[tokio::test]
+#[ignore = "scripts/check edge"]
 async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
     let mut passphrase = [0; 32];
     getrandom::fill(&mut passphrase).unwrap();
