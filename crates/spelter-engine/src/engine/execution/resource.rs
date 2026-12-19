@@ -197,7 +197,10 @@ impl Engine<'_> {
                 access,
                 encrypted_attrs,
                 inputs: sealed.clone(),
-                attrs: attrs.redacted(),
+                attrs: match attrs.redacted() {
+                    serde_json::Value::Null => serde_json::json!({}),
+                    attrs => attrs,
+                },
                 upstream: upstream.clone(),
                 on_removal: resource.on_removal,
                 protect: resource.protect,
@@ -403,7 +406,7 @@ impl Engine<'_> {
             // What a write that lands on an object already there takes
             // with it, asked again just before it is made: only what the
             // plan showed may go.
-            if action != Action::Replace
+            if (action != Action::Replace || !decided.delete_first)
                 && (target.observed.is_some() || decided.takes.recheck || !decided.takes.is_empty())
             {
                 let again = self

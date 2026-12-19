@@ -130,10 +130,10 @@ impl Claims {
             .map(|s| s.kinds(engine.providers));
         for row in rows.values() {
             // An unselected resource can own the same physical address.
-            // Keep those claims without resolving unrelated providers.
-            if kinds.as_ref().is_some_and(|k| !k.contains(row.kind())) {
-                continue;
-            }
+            // Keep those claims without resolving unrelated providers. A
+            // row of another kind still gives its address, so that a
+            // selected write cannot take it unnoticed.
+            let other = kinds.as_ref().is_some_and(|k| !k.contains(row.kind()));
             let cur = row.current();
             let generations = std::iter::once((
                 cur.provider(),
@@ -148,7 +148,7 @@ impl Claims {
             );
             for (config, instance, original, props) in generations {
                 let Some(provider) = engine.providers.select(row.kind(), config) else {
-                    if kinds.is_some() && row.kind() != spelter_core::ACTION {
+                    if kinds.is_some() && !other && row.kind() != spelter_core::ACTION {
                         return Err(Error::conflict(format!(
                             "cannot rule out an ownership conflict with {}. Restore its provider configuration for {} before a partial deployment",
                             row.id(),
@@ -157,7 +157,9 @@ impl Claims {
                     }
                     continue;
                 };
-                claims.resolve(row.kind(), config, provider).await?;
+                if !other {
+                    claims.resolve(row.kind(), config, provider).await?;
+                }
                 let identity = Identity {
                     stack: &doc.stack,
                     stage: &doc.stage,
@@ -171,7 +173,9 @@ impl Claims {
                         .generations
                         .insert((row.id().to_owned(), instance.to_owned()), key.clone());
                 }
-                claims.claim(row.kind(), config, key, row.id())?;
+                if !other {
+                    claims.claim(row.kind(), config, key, row.id())?;
+                }
             }
         }
         for (resource, decision) in doc.resources.iter().zip(decisions) {

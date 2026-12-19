@@ -76,8 +76,15 @@ impl PostgresState {
             SELECT pg_advisory_xact_lock(1799712294,1);
             CREATE TABLE IF NOT EXISTS spelter_state (
                 stack text NOT NULL, stage text NOT NULL, id text NOT NULL,
-                payload jsonb NOT NULL, PRIMARY KEY(stack,stage,id)
+                payload json NOT NULL, PRIMARY KEY(stack,stage,id)
             );
+            DO $$ BEGIN
+                IF (SELECT atttypid FROM pg_attribute
+                    WHERE attrelid = 'spelter_state'::regclass AND attname = 'payload') = 'jsonb'::regtype
+                THEN
+                    ALTER TABLE spelter_state ALTER COLUMN payload TYPE json USING payload::json;
+                END IF;
+            END $$;
             COMMIT;",
             )
             .await

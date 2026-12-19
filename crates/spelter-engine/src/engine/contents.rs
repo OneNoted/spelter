@@ -508,7 +508,7 @@ impl Engine<'_> {
         // another.
         for (index, (resource, decision)) in document.resources.iter().zip(decided).enumerate() {
             let change = &changes[index];
-            if !takes_anything(change.action) || decision.takes.is_empty() {
+            if decision.takes.is_empty() {
                 continue;
             }
             deleting.push(Deleting::new(

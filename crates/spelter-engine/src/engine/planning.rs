@@ -404,11 +404,14 @@ impl Engine<'_> {
                 .await?;
             instance = target.instance;
             // A create that lands on an object already there, or that has
-            // the service act on another, takes what its write deletes; a
-            // replacement makes a new object and takes nothing.
+            // the service act on another, takes what its write deletes, and
+            // so does a replacement written while the old object stands. One
+            // written where the old object was just deleted takes nothing.
             if super::contents::takes_anything(change.action) {
                 takes = forecast.takes;
                 change.lines.extend(notes(change.action, forecast.notes));
+            } else if change.action == Action::Replace && !delete_first {
+                takes = forecast.takes;
             }
             forecast.attrs
         } else if row.is_some_and(|row| interrupted(row) || !row.retired().is_empty()) {
@@ -523,7 +526,7 @@ impl Engine<'_> {
         self.check_targets(document)?;
         self.check_providers(document)?;
         let graph = Graph::new(document)?;
-        let saved = self.read_stage(&document.stack, &document.stage).await?;
+        let (saved, outputs) = self.read_stage(&document.stack, &document.stage).await?;
         // Compare with the original snapshot, before a rename or removal
         // can vacate an address that aliases a declared ID on disk.
         let declared: BTreeMap<_, _> = document
@@ -806,7 +809,7 @@ impl Engine<'_> {
             stage: document.stage.clone(),
             selection: self.options.selection.clone(),
             changes,
-            first_key: self.runtime.installing && !saved.is_empty(),
+            first_key: self.runtime.installing && (!saved.is_empty() || outputs.is_some()),
             work: Work {
                 key: self.runtime.record.clone(),
                 installing: self.runtime.installing,
@@ -814,6 +817,7 @@ impl Engine<'_> {
                 claims,
                 document: document.clone(),
                 rows: saved,
+                outputs,
                 migration,
                 imports,
                 reserved: reserved.into_inner(),

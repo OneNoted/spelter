@@ -45,6 +45,7 @@ struct Rows<'a> {
     /// The objects the plan named going with each generation it deletes
     /// or writes, by resource and generation.
     named: BTreeMap<(String, String), Vec<Going>>,
+    lost: BTreeSet<(Going, String)>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
     secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
 }
@@ -66,6 +67,31 @@ fn shown(changes: &[Change]) -> BTreeSet<Going> {
         shown.extend(change.going());
     }
     shown
+}
+
+fn lost(changes: &[Change]) -> BTreeSet<(Going, String)> {
+    let mut lost = BTreeSet::new();
+    for change in changes {
+        for line in &change.lines {
+            let crate::Line::Goes { generation, what } = line else {
+                continue;
+            };
+            let (place, own) = change.generation(generation);
+            match what {
+                crate::Gone::Loses(loss) => {
+                    lost.insert((Going::Object(place, own), loss.clone()));
+                }
+                crate::Gone::Object(object) => {
+                    if let Some(loss) = &object.loses {
+                        let at = object.destination.clone().or(place);
+                        lost.insert((Going::Object(at, object.address.clone()), loss.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    lost
 }
 
 /// The objects a plan named going with each generation, by resource and
@@ -187,6 +213,33 @@ impl Rows<'_> {
     ) -> Result<()> {
         let now = Going::of(contents, place, own);
         let itself = Going::Object(place.map(str::to_owned), own.to_owned());
+        let at = |inside: &spelter_core::Inside, address: &str| {
+            let place = inside.destination.clone().or(place.map(str::to_owned));
+            Going::Object(place, address.to_owned())
+        };
+        let changed: Vec<&str> = contents
+            .objects
+            .iter()
+            .filter(|inside| {
+                inside
+                    .with
+                    .iter()
+                    .all(|with| self.shown.contains(&at(inside, with)))
+                    && (inside.held.is_some()
+                        || inside.loses.as_ref().is_some_and(|loss| {
+                            !self
+                                .lost
+                                .contains(&(at(inside, &inside.address), loss.clone()))
+                        }))
+            })
+            .map(|inside| inside.address.as_str())
+            .collect();
+        if !changed.is_empty() {
+            return Err(Error::conflict(format!(
+                "{doing} would now take {}, which gained data or a holder after the plan. Plan again",
+                changed.join(", ")
+            )));
+        }
         let unshown: Vec<String> = now
             .iter()
             .filter(|(going, with)| {
@@ -203,7 +256,11 @@ impl Rows<'_> {
                 unshown.join(", ")
             )));
         }
-        let now: BTreeSet<&Going> = now.iter().map(|(going, _)| going).collect();
+        let now: BTreeSet<&Going> = now
+            .iter()
+            .filter(|(_, with)| with.iter().all(|with| self.shown.contains(with)))
+            .map(|(going, _)| going)
+            .collect();
         let left: Vec<Going> = self
             .named
             .get(&(id.to_owned(), generation.to_owned()))
@@ -588,7 +645,7 @@ impl Engine<'_> {
             }
         }
         // A reservation or rename must commit with its reviewed key.
-        if self.runtime.installing {
+        if self.runtime.installing && !self.options.destroying {
             let key = work.key.ok_or_else(crate::keys::invalid)?;
             if checkpoint {
                 let mut archive = spelter_core::StateArchive::empty(&stack, &stage);
@@ -613,6 +670,7 @@ impl Engine<'_> {
             claims: RefCell::new(work.claims),
             shown: shown(&planned),
             named: named(&planned),
+            lost: lost(&planned),
             secret_inputs: document
                 .resources
                 .iter()

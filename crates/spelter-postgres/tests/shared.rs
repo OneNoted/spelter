@@ -210,7 +210,7 @@ async fn postgres_requires_a_versioned_key_even_without_resources() {
             .is_err()
     );
     for sql in [
-        "UPDATE spelter_state SET payload=jsonb_set(payload,'{0}','1') WHERE stack='marker' AND id='$key'",
+        "UPDATE spelter_state SET payload=jsonb_set(payload::jsonb,'{0}','1')::json WHERE stack='marker' AND id='$key'",
         "UPDATE spelter_state SET payload=payload->1 WHERE stack='marker' AND id='$key'",
     ] {
         control.execute(sql, &[]).await.unwrap();
@@ -221,5 +221,39 @@ async fn postgres_requires_a_versioned_key_even_without_resources() {
                 .to_string()
                 .contains("stage key format")
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "scripts/check postgres"]
+async fn values_come_back_as_written_also_in_a_table_from_an_earlier_release() {
+    let mut config = Config::new();
+    config
+        .host_path(std::env::var_os("SPELTER_TEST_PG_SOCKET").unwrap())
+        .dbname("postgres");
+    let (control, connection) = config.connect(NoTls).await.unwrap();
+    tokio::spawn(connection);
+    control
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS earlier CASCADE; CREATE SCHEMA earlier;
+            CREATE TABLE earlier.spelter_state (
+                stack text NOT NULL, stage text NOT NULL, id text NOT NULL,
+                payload jsonb NOT NULL, PRIMARY KEY(stack,stage,id)
+            );",
+        )
+        .await
+        .unwrap();
+    config.options("-c search_path=earlier");
+    let store = PostgresState::connect(config, NoTls).await.unwrap();
+    let options = Options::stage("test");
+    for number in [1.0e16, -0.0, 1.0e-7] {
+        let app = Stack::new("values")
+            .state(store.clone())
+            .program(move |cx| async move {
+                let number = cx.action("Once", number, |number: f64| async move { Ok(number) });
+                Ok(outputs! { number: number, text: "a\0b" })
+            });
+        app.deploy(&options).await.unwrap();
+        assert!(app.plan(&options).await.unwrap().is_noop(), "{number:?}");
     }
 }

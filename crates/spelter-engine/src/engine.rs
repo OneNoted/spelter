@@ -601,7 +601,7 @@ impl<'e> Engine<'e> {
         &self,
         stack: &str,
         stage: &str,
-    ) -> Result<BTreeMap<String, Row>> {
+    ) -> Result<(BTreeMap<String, Row>, Option<spelter_core::Sealed>)> {
         let rows = self
             .state
             .list(stack, stage)
@@ -619,7 +619,8 @@ impl<'e> Engine<'e> {
             ));
         }
         let mut rows = Row::index(rows)?;
-        let mut outputs = self.state.outputs(stack, stage).await?;
+        let stored = self.state.outputs(stack, stage).await?;
+        let mut outputs = stored.clone();
         if self.options.local_only
             && self.runtime.record.is_none()
             && (!rows.is_empty() || outputs.is_some())
@@ -628,15 +629,15 @@ impl<'e> Engine<'e> {
         }
         self.runtime
             .project(stack, stage, &mut rows, &mut outputs, None)?;
-        Ok(rows)
+        Ok((rows, stored))
     }
 
     pub(crate) async fn read_stage(
         &self,
         stack: &str,
         stage: &str,
-    ) -> Result<BTreeMap<String, Row>> {
-        let rows = self
+    ) -> Result<(BTreeMap<String, Row>, Option<spelter_core::Sealed>)> {
+        let (rows, outputs) = self
             .stored_rows(stack, stage)
             .await
             .map_err(|e| self.runtime.opening(e))?;
@@ -669,7 +670,7 @@ impl<'e> Engine<'e> {
                 }
             }
         }
-        Ok(rows)
+        Ok((rows, outputs))
     }
 
     /// Call a provider, trying again for as long as it says it is not
@@ -1345,8 +1346,9 @@ impl<'e> Engine<'e> {
                 ));
             }
             let engine = self.scoped(&runtime);
-            let rows = engine.read_stage(&plan.stack, &plan.stage).await?;
+            let (rows, outputs) = engine.read_stage(&plan.stack, &plan.stage).await?;
             if rows != plan.work.rows
+                || outputs != plan.work.outputs
                 || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
             {
                 return Err(Error::conflict(

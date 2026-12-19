@@ -120,10 +120,24 @@ pub struct PropChange {
     /// Where the value is, for example `tags.team`.
     pub path: String,
     /// The value of the last deploy. A secret reads `<secret>`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub before: Option<Value>,
     /// The new value. A secret reads `<secret>`, and a value that depends
     /// on something not deployed yet reads `<known after deploy>`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub after: Option<Value>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    serde::Deserialize::deserialize(value).map(Some)
 }
 
 /// How what a resource is given changes.
@@ -890,6 +904,7 @@ pub(crate) struct Work {
     pub(crate) imports: crate::imports::Imports,
     pub(crate) migration: Option<crate::rename::Migration>,
     pub(crate) rows: BTreeMap<String, spelter_core::Row>,
+    pub(crate) outputs: Option<spelter_core::Sealed>,
     pub(crate) decided: Vec<Decided>,
     // Plans outlive the resolution pass. Keep no readable credential bytes.
     pub(crate) secret_pins: BTreeMap<String, Sealed>,
