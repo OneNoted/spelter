@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import secrets
 import shutil
 import signal
 import statistics
@@ -233,6 +234,9 @@ def sample_build(pid, stop):
 
 def worker(app, tool, env, edits, measure_memory, fresh, port=8777, scenario="worker"):
     rust = tool == "spelter"
+    if rust and scenario == "edge":
+        env = dict(env, STATE_PASSPHRASE=secrets.token_urlsafe(32))
+        env.setdefault("EDGE_WRITE_TOKEN", "local-edge-token")
     if scenario == "kubernetes":
         source = app / "src/main.rs"
     else:

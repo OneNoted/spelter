@@ -1,13 +1,15 @@
 """Check CLI dispatch with a private home, synthetic context and stand-in tools."""
 import json
 import os
+import secrets
 from pathlib import Path
 import subprocess
 import tempfile
 
 
 def check(root):
-    env = {"HOME": str(root), "PATH": str(root), "APP_SECRET": "not-for-tools",
+    env = {"STATE_PASSPHRASE": secrets.token_urlsafe(32),
+           "HOME": str(root), "PATH": str(root), "APP_SECRET": "not-for-tools",
            "AWS_SECRET_ACCESS_KEY": "not-for-tools", "KUBECONFIG": str(root / "config")}
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug"
     marker = root / "invoked"
@@ -15,7 +17,7 @@ def check(root):
         command = root / name
         command.write_text("""#!/bin/sh
 set -eu
-test -z "${AWS_SECRET_ACCESS_KEY:-}${APP_SECRET:-}${KUBECONFIG:-}" || exit 13
+test -z "${AWS_SECRET_ACCESS_KEY:-}${APP_SECRET:-}${STATE_PASSPHRASE:-}${KUBECONFIG:-}" || exit 13
 printf '%s\\n' "$@" > "$HOME/invoked"
 if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
 """)

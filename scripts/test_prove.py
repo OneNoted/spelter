@@ -139,11 +139,11 @@ async fn other(_deps: &{client}, _: Request) -> Result<Response<Body>> {{
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("STATE_PASSPHRASE", secrets.token_urlsafe(32))
     for app in [NOTES, ROOT / "examples/jobs"]:
         print(cli(app, "prove"), end="")
         round_trip(app)
     # Share compiled dependencies with the examples. The copy has a distinct package name.
-    os.environ.setdefault("STATE_PASSPHRASE", secrets.token_urlsafe(32))
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
