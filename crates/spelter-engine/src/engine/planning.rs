@@ -734,19 +734,19 @@ impl Engine<'_> {
             if change.destination.is_none() {
                 change.destination = claims.destination(&change.kind, &change.provider);
             }
-            // A reviewer tells two secrets apart, and sees what text one is
-            // joined to, never its value.
+            let resource = document.resources.get(index);
+            let previous = prior.map(|r| r.current());
+            let before = previous.map(|old| crate::inspection::previous_access(old, resource));
             crate::inspection::name_secrets_in_grants(
                 &mut change.grants,
-                document.resources.get(index),
-                rows.get(&change.id).map(|r| r.current()),
+                resource,
+                before.as_ref(),
             );
             if change.kind == spelter_core::ACTION
                 || matches!(change.action, Action::Read | Action::Noop | Action::Forget)
             {
                 continue;
             }
-            let previous = rows.get(&change.id).map(|r| r.current());
             let mut unresolved = false;
             let after = if change.action == Action::Delete {
                 None
@@ -788,8 +788,7 @@ impl Engine<'_> {
                 None
             };
             change.access = crate::AccessChange::compare(
-                previous,
-                document.resources.get(index),
+                before,
                 after,
                 unresolved,
                 change.action == Action::Replace,

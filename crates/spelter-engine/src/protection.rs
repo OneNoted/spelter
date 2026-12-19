@@ -340,6 +340,14 @@ impl crate::Providers {
     }
 }
 
+fn refuse(problems: Vec<String>) -> Result<()> {
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::invalid(problems.join("\n")))
+    }
+}
+
 impl Engine<'_> {
     pub(crate) fn check_missing_generators(
         &self,
@@ -372,22 +380,11 @@ impl Engine<'_> {
                 }
             }
         }
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::invalid(problems.join("\n")))
-        }
+        refuse(problems)
     }
 
     pub(crate) fn check_records(&self, rows: &BTreeMap<String, Row>, stage: &str) -> Result<()> {
-        let problems = self.providers.refusals(rows, stage);
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::invalid(
-                problems.into_values().collect::<Vec<_>>().join("\n"),
-            ))
-        }
+        refuse(self.providers.refusals(rows, stage).into_values().collect())
     }
 
     pub(crate) fn scoped<'a>(&'a self, runtime: &'a Runtime) -> Engine<'a> {

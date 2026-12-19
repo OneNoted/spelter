@@ -946,17 +946,19 @@ mod key_tests {
             let Tree::Leaf(seal) = &pins["token"] else {
                 panic!()
             };
-            assert!(
-                runtime
-                    .matches(seal, &value, Location::Source("token"), &[])
-                    .unwrap()
+            let keys = runtime.keys.as_ref().unwrap();
+            let digest = keys.open(seal, Location::Source("token"), &[]).unwrap();
+            assert_eq!(
+                digest.as_slice(),
+                ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(&value).unwrap())
+                    .as_ref()
             );
             for wrong in [
                 Location::Source("other"),
                 Location::Outputs,
                 Location::Inputs("Site", "token"),
             ] {
-                assert!(runtime.matches(seal, &value, wrong, &[]).is_err());
+                assert!(keys.open(seal, wrong, &[]).is_err());
             }
         });
     }

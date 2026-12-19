@@ -295,8 +295,10 @@ impl Engine<'_> {
                     planned.destination.as_deref(),
                 );
                 let access = crate::AccessChange::compare(
-                    Some(row.current()),
-                    Some(resource),
+                    Some(crate::inspection::previous_access(
+                        row.current(),
+                        Some(resource),
+                    )),
                     Some(crate::AccessReport::new(resource, &sealed, &description)),
                     false,
                     settled.action == Action::Replace,
