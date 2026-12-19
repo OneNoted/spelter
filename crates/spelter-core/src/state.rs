@@ -1,11 +1,3 @@
-//! Where the engine remembers what it deployed, and the lifecycle of a
-//! resource as a state machine.
-//!
-//! State is kept per stack and stage, one [`Row`] per resource. The engine
-//! never changes the cloud without first saving the row that says what it
-//! is about to do, so a deploy that dies at any point leaves a record the
-//! next one can finish from.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -85,40 +77,25 @@ impl Attempt {
 /// One instance of a resource in the cloud.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Generation {
-    /// Authenticated ciphertext for a provider's generated secret attributes.
-    /// The public attributes beside it remain redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     encrypted_attrs: Option<Vec<u8>>,
-    /// Provider version last applied to this object.
     #[serde(default, skip_serializing_if = "unversioned")]
     version: u32,
-    /// Identifies the instance. A replacement gets a new one.
     instance: String,
-    /// Original logical ID, when an in-place rename preserved the physical name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     naming_id: Option<String>,
-    /// Select the provider that created this generation for cleanup.
     #[serde(flatten)]
     provider: crate::ProviderConfig,
-    /// Pin the resolved account/region or cluster for future operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
-    /// Additional runtime permissions reported by the provider at the
-    /// last confirmed write. Absent for older or unreported generations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access: Option<Value>,
-    /// Public names and destinations of the last confirmed secret inputs.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     secret_inputs: BTreeSet<crate::SecretUse>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     permission_text: BTreeMap<String, String>,
-    /// The inputs of the last confirmed deploy, or of the create in
-    /// progress. Secrets are fingerprints.
     inputs: Inputs<Seal>,
-    /// The attributes the provider last reported, if it ever did.
     attrs: Option<Value>,
-    /// The resources this generation depends on. While an update is in
-    /// progress this also names what the update will depend on.
     #[serde(default)]
     upstream: Vec<String>,
 }
@@ -180,29 +157,19 @@ impl Generation {
 /// A generation that has been replaced and still has to be deleted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Retired {
-    /// Provider schema last used for the retired properties.
     #[serde(default, skip_serializing_if = "unversioned")]
     version: u32,
-    /// The instance.
     instance: String,
-    /// Original logical ID, when an in-place rename preserved the physical name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     naming_id: Option<String>,
-    /// Select the provider that created this generation for cleanup.
     #[serde(flatten)]
     provider: crate::ProviderConfig,
-    /// Pin the resolved account/region or cluster for future operations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
-    /// The props it was deployed with.
     props: Sealed,
-    /// The attributes the provider last reported for it, if it ever did.
     attrs: Option<Value>,
-    /// The resources it depended on.
     #[serde(default)]
     upstream: Vec<String>,
-    /// It cannot exist beside its replacement, so it is deleted before the
-    /// replacement is created.
     #[serde(default)]
     delete_first: bool,
 }
@@ -243,36 +210,23 @@ impl Retired {
 /// since a snapshot cannot attest to the transitions that produced it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
-    /// Commitment to the reviewed deployment and this exact checkpoint.
-    /// A different deployment or a manual edit invalidates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approval: Option<String>,
-    /// A linked default provider can recover this type without a declaration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     default_provider: bool,
-    /// Where direct and computed resource outputs entered the deployed inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     links: Vec<InputLink>,
-    /// The resource's ID.
     id: String,
-    /// Its type, for example `AWS.S3.Bucket`.
     #[serde(rename = "type")]
     kind: String,
-    /// The package that provides the type, when the program said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
-    /// Where it is in its lifecycle.
     status: Status,
-    /// What becomes of its object when it leaves the stack, as the last
-    /// deploy recorded it. Written as `retain` and `destroy`.
     #[serde(flatten, with = "removal")]
     on_removal: OnRemoval,
-    /// A protected resource cannot be replaced or removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     protect: bool,
-    /// The instance the stack uses.
     current: Generation,
-    /// Replaced instances that still have to be deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retired: Vec<Retired>,
 }
@@ -287,7 +241,6 @@ impl Row {
     ) -> Result<()> {
         self.current.inputs = inputs(&self.current.instance, &self.current.inputs)?;
         for old in &mut self.retired {
-            // Retirement drops bindings, but props keep their original path.
             old.props = inputs(
                 &old.instance,
                 &Inputs {
@@ -343,9 +296,6 @@ impl Row {
     }
 }
 
-/// A row's [`OnRemoval`] in its written form: `retain`, always written,
-/// as rows have had it from the start, and `destroy` when the program said
-/// so on the resource.
 mod removal {
     use super::OnRemoval;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -485,9 +435,6 @@ impl Row {
         Ok(indexed)
     }
 
-    /// Switch the current generation and its cleanup list in a single write.
-    /// A rollback can bring back a retired object. A superseded attempt may
-    /// already have created its object even if the answer never arrived.
     fn start_attempt(
         &self,
         status: Status,
@@ -544,17 +491,12 @@ pub enum Transition {
     /// Start creating a resource that has no row.
     Create {
         default_provider: bool,
-        /// Its ID.
         id: String,
-        /// Its type.
         kind: String,
         /// The package that provides the type.
         origin: Option<String>,
-        /// What becomes of its object when it leaves the stack.
         on_removal: OnRemoval,
-        /// Whether the resource is protected against deletion and replacement.
         protect: bool,
-        /// The generation being created.
         generation: Attempt,
     },
     /// Restart an interrupted attempt, possibly targeting a different object.
@@ -562,9 +504,7 @@ pub enum Transition {
         delete_first: bool,
         /// The attempt to make current, including its physical identity.
         generation: Attempt,
-        /// What becomes of its object when it leaves the stack.
         on_removal: OnRemoval,
-        /// Protection requested by the retry.
         protect: bool,
     },
     /// A refresh established absence. Recreate the same logical generation
@@ -572,32 +512,26 @@ pub enum Transition {
     Recreate {
         /// The attempt at the same physical address.
         generation: Attempt,
-        /// What becomes of its object when it leaves the stack.
         on_removal: OnRemoval,
-        /// Protection requested for the recreated object.
         protect: bool,
     },
     /// Start updating the current generation.
     Update {
         /// What the new inputs depend on.
         upstream: Vec<String>,
-        /// Protection requested by the update.
         protect: bool,
     },
     /// Retire the current generation and start creating its replacement.
     Replace {
-        /// The generation being created.
         generation: Attempt,
         /// Delete the retired generation before creating this one.
         delete_first: bool,
-        /// What becomes of its object when it leaves the stack.
         on_removal: OnRemoval,
     },
     /// The step in progress finished.
     Confirm {
         recorded: Recorded,
         access: Option<Value>,
-        /// The inputs that were applied.
         inputs: Inputs<Seal>,
         /// Authenticated private attributes, if present.
         encrypted_attrs: Option<Vec<u8>>,
@@ -605,9 +539,7 @@ pub enum Transition {
         attrs: Value,
         /// What the inputs depend on.
         upstream: Vec<String>,
-        /// What becomes of its object when it leaves the stack.
         on_removal: OnRemoval,
-        /// Whether the resource is protected against deletion and replacement.
         protect: bool,
     },
     /// Nothing in the cloud changes; record what the program now says.
@@ -617,16 +549,11 @@ pub enum Transition {
         inputs: Inputs<Seal>,
         /// What they depend on.
         upstream: Vec<String>,
-        /// What becomes of its object when it leaves the stack.
         on_removal: OnRemoval,
-        /// Whether the resource is protected against deletion and replacement.
         protect: bool,
     },
     /// A retired generation is gone from the cloud, or is being left there.
-    Drop {
-        /// Its instance.
-        instance: String,
-    },
+    Drop { instance: String },
     /// Start deleting the resource.
     Delete,
     /// The resource is gone from the cloud, or is being left there.
@@ -666,8 +593,6 @@ fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
 /// Fails for a transition the lifecycle does not allow.
 #[allow(unexpected_cfgs)]
 pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
-    // Integration tests link a non-test build of this crate. Only the proof
-    // suite opts that build into capture. No hook or env lookup in deploys.
     #[cfg(spelter_proof)]
     {
         mod capture {
@@ -837,8 +762,6 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
         {
             let mut next = row.clone();
             next.status = Pending(Step::Update);
-            // Either the previous or the requested policy protects a
-            // pending write. Only confirmation can lift that protection.
             next.protect |= protect;
             for id in upstream {
                 if !next.current.upstream.contains(&id) {
@@ -967,8 +890,6 @@ fn local_token() -> String {
     NEXT.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
-/// A string discriminator prevents even a deserialize/serialize round trip
-/// through a reader that expects a u32 and silently drops unknown fields.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ArchiveFormat {
     #[serde(rename = "protected-v3")]
@@ -1384,8 +1305,6 @@ impl Drop for LocalGuard {
     }
 }
 
-// This is deliberately not a Row. A reader predating protected state must
-// fail to list even a stage that holds only an envelope or outputs.
 const MARKER: &str = "$format.json";
 const PROTECTED: &[u8] = br#""protected-v3""#;
 
@@ -1605,8 +1524,6 @@ impl LocalState {
                 path.display()
             )
         })?;
-        // The journal is now the authoritative stage. A failed materialization
-        // is retried under the lock before the next write.
         let _ = self.finish_restore(archive);
         Ok(())
     }
@@ -1638,8 +1555,6 @@ impl LocalState {
         }
     }
 
-    // The snapshot is authoritative from its atomic rename until the last
-    // file has been installed. Replaying under the stage lock is idempotent.
     fn install(&self, stack: &str, stage: &str, rows: &BTreeMap<String, Row>) -> Result<()> {
         let directory = self.stage_directory(stack, stage);
         let mut keep = std::collections::BTreeSet::new();
@@ -1797,7 +1712,6 @@ impl StateStore for LocalState {
         Box::pin(async move {
             let directory = self.stage_directory(stack, stage);
             let held = self.acquire(stack, stage)?;
-            // Only the lock holder can know these are abandoned writes.
             for dir in [&directory, &directory.join("resources")] {
                 for path in read_directory(dir)? {
                     if path
@@ -1905,8 +1819,6 @@ impl StateWriter for LocalGuard {
             let _writer = self.writing()?;
             let (stack, stage) = &self.key;
             StateArchive::check_rows(rows)?;
-            // Old readers consult migration.json before listing resources.
-            // Keep protected migrations behind the archive format barrier.
             if let Some(key) = self.store.read_wrapped_key(stack, stage)? {
                 let mut archive = StateArchive::empty(stack, stage);
                 archive.set_key(key);
@@ -1967,7 +1879,6 @@ pub struct MemoryState {
 }
 
 impl MemoryState {
-    /// An empty store.
     pub fn new() -> Self {
         MemoryState::default()
     }
@@ -2325,10 +2236,6 @@ mod tests {
         assert_eq!(step(Some(&row), Transition::Forget).unwrap(), None);
     }
 
-    /// Every step that starts an attempt records the removal choice it is
-    /// given, the program's own word to destroy included: a deploy that
-    /// stops part way and is resumed, recreated or replaced must leave
-    /// state saying what the program said, since a removal reads it there.
     #[test]
     fn every_attempt_records_the_removal_choice_it_is_given() {
         let live = step(Some(&created()), confirm()).unwrap().unwrap();
@@ -2443,7 +2350,6 @@ mod tests {
         assert_eq!(replacing.retired[0].instance, "one");
         assert_eq!(replacing.retired[0].upstream, ["Base"]);
 
-        // A resource with retired generations cannot be forgotten.
         let deleting = step(Some(&replacing), Transition::Delete).unwrap().unwrap();
         assert!(step(Some(&deleting), Transition::Forget).is_err());
         let dropped = step(
@@ -2461,9 +2367,7 @@ mod tests {
     fn steps_the_lifecycle_does_not_allow_are_refused() {
         let pending = created();
         let live = step(Some(&pending), confirm()).unwrap().unwrap();
-        // Nothing to confirm.
         assert!(step(Some(&live), confirm()).is_err());
-        // A create that was never confirmed cannot be updated or replaced.
         let update = Transition::Update {
             protect: false,
             upstream: Vec::new(),
@@ -2475,7 +2379,6 @@ mod tests {
             on_removal: OnRemoval::Delete,
         };
         assert!(step(Some(&pending), replace).is_err());
-        // A row cannot be created twice, and a missing row cannot move.
         let create = Transition::Create {
             default_provider: false,
             id: "Main".to_string(),
@@ -2524,8 +2427,6 @@ mod tests {
         let pending = serde_json::to_value(created()).unwrap();
         assert_eq!(pending["status"], json!({ "pending": "create" }));
 
-        // The program's own word to destroy it is written beside `retain`,
-        // and a row written before it existed reads as it was.
         let mut destroying = confirm();
         if let Transition::Confirm { on_removal, .. } = &mut destroying {
             *on_removal = OnRemoval::Destroy;
@@ -2548,7 +2449,6 @@ mod tests {
         assert!(serde_json::from_value::<Row>(both).is_err());
     }
 
-    /// These stores answer at once, so one poll is enough.
     pub(super) fn block_on<F: std::future::Future>(future: F) -> F::Output {
         let mut future = std::pin::pin!(future);
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -2565,7 +2465,6 @@ mod tests {
         let file = std::fs::File::create_new(&path).unwrap();
         let next = std::fs::File::options().write(true).open(&path).unwrap();
         std::fs::remove_file(path).unwrap();
-        // A concurrent child process holds such a reference between fork and exec.
         let child = file.try_clone().unwrap();
         let held = lock_file(file, "app", "prod").unwrap();
         assert!(matches!(
@@ -2640,9 +2539,7 @@ mod tests {
                     "another deploy of app stage prod is running; wait for it to finish"
                 );
                 assert_eq!(error.kind(), crate::ErrorKind::Conflict);
-                // Another stage is free.
                 store.lock("app", "dev").await.unwrap();
-                // Simulate losing the underlying lock with the writer still alive.
                 memory.memory().locked.remove(&key("app", "prod"));
                 local.writers.lock().unwrap().remove(&key("app", "prod"));
                 let _next = store.lock("app", "prod").await.unwrap();

@@ -1,4 +1,3 @@
-// Shared by the store tests. Only the way to revoke ownership is store-specific.
 use spelter_core::{Attempt, ErrorKind, StateArchive, StateStore, Transition, Tree, step};
 
 pub async fn check(
@@ -45,7 +44,6 @@ pub async fn check(
     let clear = stale.prepare_clear().unwrap();
     revoke.await;
     let writer = store.lock(stack, stage).await.unwrap();
-    // A restore into an occupied stage would fail even without the fence.
     assert_eq!(
         stale.restore(&archive).await.unwrap_err().kind(),
         ErrorKind::Conflict
@@ -100,7 +98,6 @@ pub async fn check(
             "{name}"
         );
     }
-    // A stale release may itself report a conflict. It cannot release B.
     let _ = stale.release().await;
     assert!(store.lock(stack, stage).await.is_err());
     writer.prepare_clear().unwrap().await.unwrap();

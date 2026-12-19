@@ -1,4 +1,3 @@
-//! CLI discovery uses the same definitions as parsing and --help.
 use std::collections::{BTreeMap, BTreeSet};
 
 use clap::{Arg, ArgAction, Command};

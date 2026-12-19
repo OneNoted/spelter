@@ -1,4 +1,3 @@
-//! Run before project discovery. A broken or missing host must be diagnosable.
 use clap::ValueEnum;
 use std::ffi::OsStr;
 use std::process::{Command, ExitCode, Stdio};
@@ -31,8 +30,6 @@ fn probe(program: impl AsRef<OsStr>, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&result.stdout).into_owned())
 }
 
-// Only report the version. Diagnostics from external commands may include
-// configuration paths, URLs or arbitrary output.
 fn version(text: &str) -> Option<String> {
     text.split_whitespace().find_map(|token| {
         let v = token.trim_start_matches('v').split(['-', '+']).next()?;
@@ -127,9 +124,6 @@ fn checks(target: Option<Target>) -> Vec<Check> {
                 &["--version"],
                 "npm install -g wrangler@4",
             ));
-            // The module is built by Spelter itself, with the wasm-bindgen
-            // library pinned to the version the module links. Local
-            // development runs it in workerd through Wrangler.
             checks.push(
                 Check::program("workerd", &["--version"], "npm install -g wrangler@4").optional(),
             );
@@ -216,9 +210,6 @@ fn checks(target: Option<Target>) -> Vec<Check> {
     checks
 }
 
-/// The kind of project in the current directory or above, by the provider
-/// crate its manifest depends on. A broken or missing manifest is no
-/// project: doctor still checks the toolchain.
 fn detect() -> Option<Target> {
     let mut dir = env::current_dir().ok()?;
     loop {
@@ -248,8 +239,6 @@ fn detect() -> Option<Target> {
 }
 
 pub fn run(target: Option<Target>, json: bool) -> io::Result<ExitCode> {
-    // In a project, check what it deploys with: a Worker project needs the
-    // WebAssembly target and Wrangler.
     let target = target.or_else(detect);
     let checks = checks(target);
     let ready = checks.iter().all(|c| c.ok || !c.required);

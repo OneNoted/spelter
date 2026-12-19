@@ -1,12 +1,3 @@
-//! JSON with leaves of another kind in it.
-//!
-//! A stack document, a resolved value, a plan and a state record all hold
-//! JSON in which some places are not JSON: a reference to another resource,
-//! a secret, a value not known yet, a fingerprint. [`Tree`] is that shape,
-//! and the kind of leaf says which of them a tree may hold. A tree for one
-//! phase cannot hold the leaves of another, so a provider is never handed an
-//! unresolved reference and state is never handed a secret.
-
 use std::collections::BTreeMap;
 
 use serde::de::value::{MapAccessDeserializer, MapDeserializer, SeqDeserializer};
@@ -19,16 +10,11 @@ use crate::error::{Error, Result};
 /// JSON in which some places hold an `L` instead.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Tree<L> {
-    /// JSON `null`.
     #[default]
     Null,
-    /// A boolean.
     Bool(bool),
-    /// A number.
     Number(Number),
-    /// A string.
     String(String),
-    /// A list.
     List(Vec<Tree<L>>),
     /// A map with string keys, in key order.
     Map(BTreeMap<String, Tree<L>>),
@@ -67,7 +53,6 @@ impl<L> From<String> for Tree<L> {
 }
 
 impl<L> Tree<L> {
-    /// An empty map.
     pub fn map() -> Self {
         Tree::Map(BTreeMap::new())
     }
@@ -182,7 +167,6 @@ pub trait Written: Sized {
     }
 }
 
-/// The key that marks a map as data, where its own key would read as a leaf.
 const LITERAL: &str = "$literal";
 
 fn reserved(map: &BTreeMap<String, impl Sized>) -> bool {
@@ -411,7 +395,6 @@ mod tests {
 
     use super::*;
 
-    /// A leaf for these tests: a marked number.
     #[derive(Clone, Debug, PartialEq)]
     struct Star(u32);
 

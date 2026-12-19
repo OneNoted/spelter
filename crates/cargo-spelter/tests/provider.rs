@@ -174,7 +174,6 @@ fn independent_provider_uses_only_public_api_and_passes_conformance() {
     let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(plan["changes"][0]["id"], "Site");
     assert_eq!(plan["changes"][0]["action"], "create");
-    // The sample app must work as an independent consumer of both crates.
     let client = dir.path().join("consumer");
     std::fs::create_dir_all(client.join("src")).unwrap();
     std::fs::copy(path.join("examples/site.rs"), client.join("src/main.rs")).unwrap();

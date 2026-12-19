@@ -2,11 +2,6 @@ import Protocol
 set_option warningAsError true
 namespace Spelter
 
-/- Planning for one resource. A program supplies the provider's proposed
-   target, order and revision. Equal revisions mean equal inputs. Fresh
-   tokens are fixed across comparison runs (alpha-renaming before intent).
-   We assume observation, approval and provider calls eventually succeed.
-   A changed request can select a retired name or a third address. -/
 inductive Mode where
   | create | recreate | update | rename | replace | record | reissue
   deriving DecidableEq
@@ -30,15 +25,10 @@ def dispose (c : Cloud) (s : Saved) (x : Target) (confirmed : Bool) (next : Opti
     then [.abandon x next]
     else [.delete x, .save next]
 
--- The policy itself is observable in each checkpoint. With the same
--- checkpoint to save, the provider effects of disposal are identical.
 theorem deleteOrDestroy (c : Cloud) (s : Saved) (x : Target) (b : Bool) (n : Option Saved) :
     dispose c {s with removal := .delete} x b n =
     dispose c {s with removal := .destroy} x b n := by rfl
 
--- Observe each candidate after the preceding deletes. In particular,
--- removing a half-finished shared-slot replacement first clears the old
--- occupant and then calls delete on the now empty candidate address.
 def drain (c : Cloud) (s : Saved) : List Old → Saved × Cloud × List Event
   | [] => (s, c, [])
   | a :: as =>
@@ -63,8 +53,6 @@ def removeAll (c : Cloud) (s : Saved) : List Event :=
 
 def interrupted (s : Saved) := [.create, .replace, .delete].contains s.status
 
--- Selection precedes all writes, even a delete-first call. The same
--- physical address is not proof of the same generation.
 def intent (s : Saved) (d : Request) : Option Saved := do
   let same := s.current.address == d.target.address
   let retry := interrupted s
@@ -87,8 +75,6 @@ def intent (s : Saved) (d : Request) : Option Saved := do
            revision := if status == .update then s.revision else d.revision,
            removal := if status == .update then s.removal else d.removal }
 
--- Select by address before asking who holds the target. For a shared
--- delete-first slot the probe is for the old generation, never an adoption.
 def prepare (w : World) (s : Saved) (d : Request) : Option Saved := do
   let retiring := s.old.find? fun a => a.first && a.name.address == s.current.address
   let found := w.cloud.find? (·.name.address == s.current.address)
@@ -120,8 +106,6 @@ def recover (w : World) (p : Program) : Option (List Event) := do
     return (if moved == s then [] else [.save (some moved)]) ++
       [.save (some next)] ++ finish c next d
 
--- A complete set of equality patterns for a single action starting
--- quiescent. Names 0 and 1 denote distinct owners, even in the final case.
 inductive Action where
   | create | adopt | takeBack | recreate | recreateAdopt | recreateBack | update | rename | record
   | delete | forget | later | early | reuse | lostReply
@@ -211,8 +195,6 @@ private theorem cutAt {w es p v} (h : cuts p v w es = true) (n : Nat) :
     | zero => exact here
     | succ n => exact ih rest n
 
--- No successful-run premise. The two deployments must exist, pass the
--- event rules and reach exactly the same cloud (including released names).
 theorem recoveryConverges (a : Action) (r : OnRemoval) (b : Bool) (n : Nat) :
     let w := initial a r b
     let p := program a r b
@@ -266,8 +248,6 @@ def replacement (o : Order) (r : OnRemoval) :=
   let w := initial a r false
   (w, (recover w (program a r false)).getD [])
 
--- Compare replacements of an existing object, excluding removal and
--- recreation after external loss. Retaining at a shared key is refused.
 theorem availability (o : Order) (r : OnRemoval) (valid : o = .sameAddress → r.retains = false) :
     let (w, es) := replacement o r
     let missing := gap original (if o == .sameAddress then shared else successor)
@@ -286,8 +266,6 @@ theorem availability (o : Order) (r : OnRemoval) (valid : o = .sameAddress → r
   · rintro ⟨ne,off⟩
     exact ⟨2, by cases o <;> cases r <;> first | contradiction | decide +kernel | simp [OnRemoval.retains] at off⟩
 
--- A retained removal leaves the original tag, but no row. Reserving
--- the address does not transfer it. Retry needs fresh permission.
 def forgotten := run (initial .forget .retain false) [.release original none]
 def returning (p : Adoption) : Program :=
   some ⟨.create,0,1,shared,false,.delete,false,p⟩
@@ -325,8 +303,6 @@ def occupied (k : Kind) : World := ⟨none,[⟨original,k⟩],none⟩
 
 def crashed := run (initial .reuse .delete false) ((replacement .sameAddress .delete).2.take 1)
 def retryKeeping : Program := some ⟨.replace,0,1,shared,true,.retain,false,requested⟩
--- Even with adoption, a replacement cannot overwrite the object it
--- promises to retain. The resumed-target guard must refuse before saving.
 def unsafeRetry : List Event :=
   let s : Saved := ⟨0,1,.replace,shared,[⟨original,true,true⟩],.retain,false,false⟩
   [.save (some s), .release original (some (dropOld s original)), .apply shared requested]
@@ -341,16 +317,11 @@ inductive Edit where
 
 def edited (o : Order) (e : Edit) (removal : OnRemoval) (protect adopt : Bool) : Program :=
   let fixed := o == .sameAddress
-  -- Each plan proposes a fresh token. Only target selection can bring an
-  -- old token back. A rollback asks for the original inputs and address.
   let rev := match e with | .stay => 1 | .rollback => 0 | _ => 2
   let address := if fixed then 0 else rev
   if e == .remove then none else
     some ⟨.replace,0,rev,⟨address,2⟩,o != .createFirst,removal,protect,⟨adopt,none⟩⟩
 
--- In the replacement matrix the only released target is the original
--- address on rollback. Test success as well as safety there: refusing
--- every retry would otherwise pass the empty-trace check.
 def returnsToRelease (u : World) (p : Program) : Bool :=
   p.any fun d => u.cloud.any fun o =>
     o.kind == .released && o.name.address == d.target.address
@@ -385,8 +356,6 @@ private theorem combine {w u v xs ys} (p : Path w xs u) (q : Path u ys v) :
   | more a _ ih => exact .more a (ih q)
   | crash _ ih => exact .crash (ih q)
 
--- Refusal has the empty trace. The previous action need not have made
--- any progress, or may have run its last write and lost the reply.
 theorem editedRetries (o : Order) (r : OnRemoval) (e : Edit) (keep : OnRemoval) (lock adopt : Bool) (n m : Nat) :
     let (w, es) := replacement o r
     let before := es.take n

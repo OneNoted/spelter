@@ -1,33 +1,3 @@
-//! The stack document: what a program declares, as data.
-//!
-//! A program in any language produces one of these, and it is all the
-//! engine is given besides a way to call the program back. The written form
-//! is JSON:
-//!
-//! ```json
-//! {
-//!   "spelter": 1,
-//!   "stack": "notes",
-//!   "stage": "prod",
-//!   "resources": [
-//!     { "id": "Notes", "type": "AWS.S3.Bucket", "props": { "force_destroy": true } },
-//!     { "id": "Api", "type": "AWS.Lambda.Function", "props": { "url": true },
-//!       "given": {
-//!         "read": {
-//!           "capability": "AWS.S3.GetObject", "may": "read", "on": ["Notes"],
-//!           "allow": [{ "actions": ["s3:GetObject"],
-//!                       "resources": [{ "$concat": [{ "$ref": ["Notes", "arn"] }, "/*"] }] }],
-//!           "wiring": { "$ref": ["Notes", "name"] }
-//!         }
-//!       } }
-//!   ],
-//!   "outputs": { "url": { "$ref": ["Api", "url"] } }
-//! }
-//! ```
-//!
-//! Values are [`Expr`]s. An object with exactly one key that starts with
-//! `$` is an expression; everything else is data.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +16,6 @@ pub const FORMAT: u64 = 1;
 /// Everything a program declares for one stage of one stack.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
-    /// The name of the stack.
     pub stack: String,
     /// The stage the program was run for.
     pub stage: String,
@@ -471,7 +440,6 @@ impl Document {
         }
     }
 
-    /// The resource with this ID.
     pub fn resource(&self, id: &str) -> Option<&Resource> {
         self.resources.iter().find(|resource| resource.id == id)
     }

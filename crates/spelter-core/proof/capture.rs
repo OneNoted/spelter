@@ -1,4 +1,3 @@
-// Wire adapter for Lifecycle.lean. Keep optional null distinct from None.
 use super::*;
 use serde_json::json;
 use std::io::Write;

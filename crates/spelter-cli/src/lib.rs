@@ -1,6 +1,3 @@
-//! The application and cargo-spelter share one parser and command catalog.
-//! This crate has no engine or provider dependencies, so the launcher can
-//! answer help and discovery requests even when the application cannot build.
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};

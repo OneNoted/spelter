@@ -1,5 +1,3 @@
-//! Run with `cargo run --example site -- plan`. This client and its state
-//! are in memory. Configure durable state when using a persistent service.
 use spelter::{App, MemoryState, Stack, outputs};
 
 use __CRATE__::{Client, Project};

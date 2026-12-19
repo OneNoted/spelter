@@ -1,15 +1,10 @@
-//! A private Rust Worker. `cargo spelter dev` serves it in local Wrangler;
-//! `cargo spelter deploy` uploads it.
-
 use spelter::prelude::*;
 use spelter_cloudflare::worker::{Request, Response, Worker};
 
 spelter::declare! {
-    /// The Worker. Give it what it needs as fields of `SiteDeps`.
     pub Site: Worker<SiteDeps> = Worker::new("Site").handler(hello);
 }
 
-/// What the Worker is given: nothing yet.
 #[derive(Bindings)]
 pub struct SiteDeps {}
 

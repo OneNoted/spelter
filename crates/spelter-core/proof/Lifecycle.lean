@@ -6,9 +6,6 @@ set_option warningAsError true
 namespace Spelter
 open Lean (FromJson ToJson)
 
-/- Opaque values are canonical JSON strings. step only copies these, or
-   compares them for equality. In particular an absent observation differs
-   from an observation of JSON null. Versions come from Rust u32s. -/
 abbrev Payload := String
 
 inductive Status where
@@ -27,7 +24,7 @@ structure Link where
   deriving BEq, FromJson, ToJson
 
 structure Attempt where
-  key : String -- instance, not physical address
+  key : String
   version : Nat
   naming : Option String
   provider : Payload
@@ -104,8 +101,6 @@ inductive Transition where
   | forget
   deriving FromJson, ToJson
 
--- Compare UTF-8 bytes directly as Rust does. This also keeps String
--- iteration and its dependency on Classical.choice out of the proof.
 def bytes (s : String) := s.toUTF8.data.toList.map UInt8.toNat
 
 def validId (s : String) : Bool :=
@@ -137,7 +132,6 @@ def upgradeOld (key : String) (v : Nat) (p : Payload) : List Retired → Option 
     if a.key == key && a.version < v then some ({ a with version := v, props := p } :: rest)
     else (upgradeOld key v p rest).map (a :: ·)
 
--- The wire format distinguishes rejection, removal and a saved checkpoint.
 inductive Result where
   | error | absent | saved (row : Row)
   deriving ToJson
@@ -209,9 +203,6 @@ def step : Option Row → Transition → Result
   | some r, .delete => if !r.protect then save { r with status := .delete } else .error
   | some r, .forget => if !r.protect && r.retired.isEmpty then .absent else .error
 
--- The row machine stores the policy verbatim. It never branches on it.
--- In particular, substituting Destroy for Delete commutes with every step,
--- including rejected transitions and changes to a different policy.
 def Row.mapRemoval (f : OnRemoval → OnRemoval) (r : Row) : Row :=
   { r with removal := f r.removal }
 
@@ -298,8 +289,6 @@ def policyWrite : Transition → Bool
   | .record .. | .confirm .. => true
   | _ => false
 
--- Protection in the full row machine, independent of the executor
--- projection. Even a failed creation cannot change identities on retry.
 theorem protectedRow {r : Row} (lock : r.protect = true) (t : Transition) :
     match step (some r) t with
     | .error => True

@@ -14,8 +14,6 @@ fn cli(dir: &Path) -> Command {
         .env_remove("SPELTER_DIR")
         .env_remove("SPELTER_STAGE")
         .env("CARGO_NET_OFFLINE", "true")
-        // Projects targeting Workers often have a cross target by default.
-        // The deployment entry point must always run on the host.
         .env("CARGO_BUILD_TARGET", "wasm32-unknown-unknown")
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CLOUDFLARE_API_TOKEN", "test-token")
@@ -36,9 +34,6 @@ fn a_package_whose_main_is_the_stack_builds_only_its_host_binary() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // No metadata table: `src/main.rs` of a package that uses Spelter is
-    // the stack, and depending on spelter-cloudflare makes it declare
-    // Workers.
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(
@@ -87,8 +82,6 @@ esac"#,
         assert_eq!(log.lines().collect::<Vec<_>>(), builds);
         result
     };
-    // The module is the program's business: the stack builds it when it
-    // plans or serves. The launcher builds the host binary alone.
     for args in [&["plan"][..], &["dev"], &["dev", "--prepare"]] {
         let result = launch(args, true, &["native build"]);
         assert_eq!(result.stdout, b"started\n");
@@ -123,8 +116,6 @@ bin = "fresh"
     .unwrap();
     assert!(!root.join("Cargo.lock").exists());
 
-    // Locally, without CI set and without CARGO_BUILD_TARGET, cargo spelter
-    // creates Cargo.lock and compiles into target/debug alongside cargo build.
     let local = cli(root)
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("CI")
@@ -146,7 +137,6 @@ bin = "fresh"
     );
     assert!(!root.join("target/spelter/host").exists());
 
-    // In CI, a missing lockfile still fails because --locked is enforced.
     fs::remove_file(root.join("Cargo.lock")).unwrap();
     let ci = cli(root)
         .env_remove("CARGO_BUILD_TARGET")
@@ -158,8 +148,6 @@ bin = "fresh"
     let stderr = String::from_utf8_lossy(&ci.stderr);
     assert!(stderr.contains("--locked"), "{stderr}");
 
-    // A project whose .cargo/config.toml sets a cross default target still builds
-    // and runs its native host stack binary.
     fs::create_dir(root.join(".cargo")).unwrap();
     fs::write(
         root.join(".cargo/config.toml"),
@@ -249,8 +237,6 @@ fn installed_help_and_command_discovery_never_require_a_working_stack() {
     assert!(!root.join(".spelter").exists());
 }
 
-/// In a Worker project, doctor checks what a Worker needs without being
-/// told: the WebAssembly target and Wrangler.
 #[test]
 fn doctor_checks_a_worker_project_for_the_worker_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -298,8 +284,6 @@ fn doctor_explains_missing_tools_before_trying_to_build_a_broken_project() {
         && c["required"] == true
         && c["ok"] == false
         && c["hint"].as_str().unwrap().contains("npm install")));
-    // Spelter builds the module itself: neither worker-build nor a
-    // wasm-bindgen installation is a prerequisite.
     assert!(
         !checks
             .iter()
@@ -423,7 +407,6 @@ fn standalone_stack_only_collects_selected_resources_and_leaves_the_app_alone() 
     let root = dir.path();
     let src = root.join("src");
     fs::create_dir(&src).unwrap();
-    // The host may not have the application's build toolchain or its credentials.
     fs::write(root.join("Cargo.toml"), "this is not the host manifest").unwrap();
     fs::write(root.join("Cargo.lock"), "leave this alone").unwrap();
     fs::write(
@@ -490,7 +473,6 @@ fn standalone_stack_only_collects_selected_resources_and_leaves_the_app_alone() 
     assert!(!root.join(".spelter").exists());
     assert!(!root.join("build").exists());
 
-    // A module edit is picked up by Cargo on the next invocation.
     let path = src.join("site.rs");
     let source = fs::read_to_string(&path)
         .unwrap()
@@ -534,7 +516,6 @@ fn a_cargo_managed_entry_runs_at_the_project_root_and_preserves_exit_codes() {
     "#,
     )
     .unwrap();
-    // Executing the host here would trip the argument assertion in main.
     let check = run(&nested, &["check", "--json"]);
     assert!(check.status.success());
     assert_eq!(
@@ -575,7 +556,6 @@ fn a_cargo_managed_entry_runs_at_the_project_root_and_preserves_exit_codes() {
     let error = run(root, &["deploy", "--yes"]);
     assert!(!error.status.success());
     assert!(String::from_utf8_lossy(&error.stderr).contains("two Spelter entry points"));
-    // Built-in help remains available even when both entry points exist.
     assert!(run(root, &["--help"]).status.success());
 }
 
@@ -591,7 +571,6 @@ fn nested_repositories_cannot_pick_up_a_parent_stack() {
     assert!(!error.status.success());
     let message = String::from_utf8_lossy(&error.stderr);
     assert!(message.contains("no stack found"), "{message}");
-    // It names where a stack usually is, and how to start one.
     assert!(
         message.contains("src/main.rs") && message.contains("cargo spelter new"),
         "{message}"

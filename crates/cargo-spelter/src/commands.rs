@@ -1,5 +1,3 @@
-//! Parse launcher commands here. Only the application's own SDK parses an
-//! executable stack command, even when it uses a different Spelter version.
 use std::io::{self, Write};
 use std::{ffi::OsString, process::ExitCode};
 
@@ -65,8 +63,6 @@ pub fn dispatch(args: &[OsString]) -> io::Result<Option<ExitCode>> {
         return Ok(Some(result));
     }
 
-    // Avoid even constructing the parser during normal builds. A flag
-    // following -- is for the child process, never the launcher.
     let discovery = args
         .iter()
         .take_while(|a| *a != "--")
