@@ -109,25 +109,9 @@ work outside the plan it displayed.
 
 ### Route support requests with Workers AI
 
-Install the [Worker tools](docs/cloudflare.md#local-development). Start in a
-directory where you keep Rust projects.
-
-```sh
-cargo spelter doctor worker
-cargo spelter new worker support-desk --ai
-cd support-desk
-cargo spelter permissions --json
-cargo spelter dev --port 8787
-```
-
-In another terminal, run `curl --data 'I need a receipt' http://127.0.0.1:8787`.
-The [handler](examples/triage/src/lib.rs) replies `billing`. Its `ai: ai::Run`
-field declares the binding that appears in the permission report.
-The local Worker uses [fixture responses](examples/triage/ai.fixtures.json).
-It needs no account. A missing match fails locally.
-
-See [Workers AI, AI Search and Vectorize](docs/workers-ai.md) for model
-calls, document retrieval, embeddings and the access a Worker receives.
+The [Workers AI walkthrough](docs/workers-ai.md#try-the-application) uses
+local fixtures to route a receipt request to `billing` without an account.
+Its optional `--sdk bundled` flag copies the SDK into the project.
 
 ### The same API on Lambda and on Workers
 
@@ -175,19 +159,8 @@ in memory and calls the handler. See [Notes and Jobs](docs/aws.md) and
 
 ### Run a service on Kubernetes
 
-For a new Rust service, install the [local Kubernetes tools](docs/kubernetes.md#local-development).
-From the parent directory of your new project, run
-
-```sh
-cargo spelter new kubernetes hello-web
-cd hello-web
-cargo spelter dev --port 0
-```
-
-Open the printed address. The [starter](crates/cargo-spelter/templates/kubernetes.rs)
-puts the Axum handler, its typed ConfigMap binding, its Deployment and the
-one `main` that deploys it and runs in its pod in `src/main.rs`. Edit the
-greeting and save. Stop with Ctrl-C.
+[Start a Kubernetes service](docs/kubernetes.md#start-in-an-empty-directory)
+to run an Axum handler locally and see a saved edit roll out.
 
 For the full Links application, run these commands from the repository root.
 
@@ -205,20 +178,9 @@ edit. Links uses disposable storage.
 
 ## Write a provider
 
-Start in a directory where you keep Rust projects.
-
-```sh
-cargo spelter new provider linear
-cd spelter-linear
-cargo spelter test-provider
-cargo run --example site -- plan
-```
-
-The generated project uses an in-memory service. It needs no Linear
-account. Replace the client and the [lifecycle methods](docs/providers.md#define-the-contract)
-with your own implementation. The tests exercise drift, interrupted
-writes, ownership and teardown. Use a disposable service for these tests.
-The [Kubernetes provider](crates/spelter-kubernetes) uses the same public SDK.
+Run `cargo spelter new provider linear` for a project with an in-memory service.
+[Build and test the provider](docs/providers.md#start-with-a-working-crate)
+against an independent, disposable fixture.
 
 ## Choose a guide
 
@@ -235,20 +197,10 @@ The [Kubernetes provider](crates/spelter-kubernetes) uses the same public SDK.
 
 ## What a review covers
 
-- `graph` and `explain` show declarations, source locations and dependencies.
-  A saved plan adds concrete targets, artifacts and provider-reported access.
-  `graph --dot` emits Graphviz input.
-- `plan --out FILE` records a closed declaration and the exact operations
-  available for approval. `apply FILE --expect SHA256` rechecks live targets
-  and state under the stage lock. A retry can finish an interrupted apply.
-- `verify --proof` runs the [Lean checker](crates/spelter-engine/proof) on
-  the effect records. A receipt can be checked against the reviewed plan.
-  Native programs, providers, the Rust projection and the service responses
-  remain trusted. A proof about records cannot attest to a cloud API call.
-- Named secret inputs appear by source and field. A declared variable
-  appears with its value, and a declared secret by its name alone. Public
-  values and public metadata remain visible. Keep private data out of ordinary properties,
-  manifests and logs. See [secret handling](docs/stacks.md#secrets).
+[Apply a saved plan](docs/approvals.md) with its approved digest to recheck it under the stage lock.
+Lean checks effect records. You still trust the program, providers, Rust projection
+and service responses. Keep [secrets](docs/stacks.md#secrets) out of ordinary
+properties, public metadata and logs.
 
 Spelter is under development. The [coverage checklist](docs/parity.md)
 distinguishes local tests, live deployments and open work. Run
