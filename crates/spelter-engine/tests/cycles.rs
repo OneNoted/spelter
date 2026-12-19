@@ -138,7 +138,6 @@ use spelter_engine::{
 };
 use std::sync::Arc;
 
-/// This provider's address is always generated from its instance.
 struct Node {
     cloud: common::Cloud,
 }
@@ -256,8 +255,6 @@ fn a_transfer_of_the_retiring_peer_stops_the_whole_cycle_before_writes() {
         world.cloud.insert_foreign(retiring);
         world.cloud.clear_log();
         let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
-        // A replaced generation: forgetting A would also forget what
-        // replaces it, so the refusal names only the way out that works.
         assert!(
             error.to_string().ends_with(
                 "A no longer owns its object: something else holds it now, so it is not deleted. Give it back to A"

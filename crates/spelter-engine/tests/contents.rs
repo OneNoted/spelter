@@ -1,11 +1,3 @@
-//! What goes with what a plan deletes, decided in four tiers, against a
-//! pretend cloud whose containers hold the widgets named under them.
-//!
-//! What a plan shows is exactly what the deploy deletes: every object that
-//! goes is named once, and nothing else goes. Refusal is a narrower guard
-//! on top: an object the plan keeps, data without the program's word, and
-//! what could not be looked into without it.
-
 mod common;
 
 use std::sync::Arc;
@@ -16,24 +8,20 @@ use serde_json::{Value, json};
 use spelter_core::Document;
 use spelter_engine::{Action, ApproveAll, Gone, Line};
 
-/// A container named `name`: every widget named `{name}/...` goes with it.
 fn container(id: &str, name: &str) -> Value {
     widget(id, json!({"name": name, "container": true}))
 }
 
-/// `resource` with `word` (`destroy`, `retain` or `protect`) on it.
 fn with(mut resource: Value, word: &str) -> Value {
     resource[word] = json!(true);
     resource
 }
 
-/// A widget made by hand at `name`, holding `holds` if it holds data.
 fn stray(world: &World, name: &str, holds: Option<&str>) {
     world.cloud.insert_foreign(name);
     world.cloud.state().widgets.get_mut(name).unwrap().holds = holds.map(str::to_owned);
 }
 
-/// The plan's text, or its refusal's.
 fn said(result: spelter_core::Result<spelter_engine::Plan>) -> String {
     match result {
         Ok(plan) => plan.to_string(),
@@ -41,21 +29,16 @@ fn said(result: spelter_core::Result<spelter_engine::Plan>) -> String {
     }
 }
 
-/// Destroying the stage plans with a document that declares nothing.
 fn destroyed() -> Value {
     document(json!([]))
 }
 
-/// The plan of a destroy of the stage.
 fn destroy_plan(world: &World) -> spelter_core::Result<spelter_engine::Plan> {
     let mut engine = world.engine();
     engine.options.destroying = true;
     block_on(engine.plan(&Document::read(&destroyed()).unwrap()))
 }
 
-/// Tier 1. An object the plan keeps is never deleted with something else,
-/// whatever the program said: the plan is refused, naming both, nothing
-/// is written, and the advice leads to a plan that is accepted.
 #[test]
 fn what_the_plan_keeps_refuses_the_deletion_that_takes_it_whatever_the_word() {
     let world = World::new();
@@ -67,13 +50,11 @@ fn what_the_plan_keeps_refuses_the_deletion_that_takes_it_whatever_the_word() {
     let cloud = world.cloud.names();
     world.cloud.clear_log();
 
-    // Destroying the stage forgets Data and deletes Box, which takes it.
     assert_eq!(
         said(destroy_plan(&world)),
         "Box: this plan deletes box, which takes box/data with it, and the plan keeps that object as Data. Deploy Box saying it is kept on removal first, or deploy Data saying that it may be deleted with whatever it holds first, so that it goes too"
     );
     assert!(world.destroy("unit").is_err());
-    // Box is removed and Data still declared.
     assert_eq!(
         said(world.plan(&document(json!([data("retain")])))),
         "Box: this plan deletes box, which takes box/data with it, and the plan declares that object as Data. Declare Box again, saying it is kept on removal, and deploy that first, or deploy Data saying that it may be deleted with whatever it holds, then stop declaring it"
@@ -81,8 +62,6 @@ fn what_the_plan_keeps_refuses_the_deletion_that_takes_it_whatever_the_word() {
     assert_eq!(world.cloud.names(), cloud);
     assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
 
-    // As advised: Data may go. It has a change of its own, and the plan
-    // does not name it again under Box.
     world
         .deploy(&document(json!([boxed, data("destroy")])))
         .unwrap();
@@ -94,9 +73,6 @@ fn what_the_plan_keeps_refuses_the_deletion_that_takes_it_whatever_the_word() {
     assert!(world.cloud.names().is_empty());
 }
 
-/// Tier 1 counts every generation the plan keeps, a retired one too: here
-/// a replacement that stopped part way moved Data out of the box and left
-/// its old object in it, which the destroy forgets.
 #[test]
 fn a_retired_generation_the_plan_keeps_is_kept() {
     let world = World::new();
@@ -126,9 +102,6 @@ fn a_retired_generation_the_plan_keeps_is_kept() {
     assert!(world.cloud.get("box/data").is_some());
 }
 
-/// Tier 2. What holds data and the stack does not declare goes only with
-/// the program's word on a deletion that takes it. The advice fits the
-/// deletion: a destroy of the stage and a removal read state.
 #[test]
 fn data_the_stack_does_not_declare_goes_only_with_the_word() {
     let world = World::new();
@@ -161,8 +134,6 @@ fn data_the_stack_does_not_declare_goes_only_with_the_word() {
     assert!(world.cloud.names().is_empty());
 }
 
-/// Tier 4. What the stack does not hold and holds no data is named under
-/// the change and goes: approving the plan is the consent.
 #[test]
 fn what_holds_no_data_is_named_and_goes_without_the_word() {
     let world = World::new();
@@ -178,9 +149,6 @@ fn what_holds_no_data_is_named_and_goes_without_the_word() {
     assert!(world.cloud.names().is_empty());
 }
 
-/// Tier 3. What could not be looked into goes only with the word, and the
-/// plan says what and why. A deletion inside one that has the word needs
-/// none of its own: the outer one takes all it would.
 #[test]
 fn what_could_not_be_looked_into_goes_only_with_the_word() {
     let world = World::new();
@@ -233,9 +201,6 @@ fn what_could_not_be_looked_into_goes_only_with_the_word() {
     world.destroy("unit").unwrap();
 }
 
-/// Each object that goes is named once, under the deletion that takes it
-/// most directly, though every deletion that takes it reports it. The word
-/// on the outer deletion is enough for data the inner one takes.
 #[test]
 fn each_object_is_named_once_under_what_takes_it_most_directly() {
     let world = World::new();
@@ -267,14 +232,10 @@ fn each_object_is_named_once_under_what_takes_it_most_directly() {
         })
         .collect();
     assert_eq!(named, ["box/inner/files", "box/inner/note", "box/loose"]);
-    // Each deletion's check just before it deletes finds what the other
-    // named, and lets it go.
     world.destroy("unit").unwrap();
     assert!(world.cloud.names().is_empty());
 }
 
-/// An object that goes is matched at its own destination when its provider
-/// gives one, and at the destination of what it goes with otherwise.
 #[test]
 fn what_goes_is_matched_at_its_own_destination() {
     let mut world = World::new();
@@ -299,8 +260,6 @@ fn what_goes_is_matched_at_its_own_destination() {
         said(world.plan(&document(json!([data.clone()])))),
         "Box: this plan deletes box, which takes box/data at far with it, and the plan declares that object as Data. Declare Box again, saying it is kept on removal, and deploy that first, or deploy Data saying that it may be deleted with whatever it holds, then stop declaring it"
     );
-    // Said to be at the box's own destination, the same address is another
-    // object: not the one Data keeps far away.
     world
         .deploy(&document(json!([far(false), data.clone()])))
         .unwrap();
@@ -310,10 +269,6 @@ fn what_goes_is_matched_at_its_own_destination() {
     );
 }
 
-/// Whose word counts. A replacement's old object goes by the program's
-/// word now, since it still declares the resource; a removal and a stage
-/// destroy go by state's, since the program no longer says. Advice fits
-/// each: a replacement that takes its old object's place cannot keep it.
 #[test]
 fn a_replacement_asks_the_program_and_a_removal_asks_state() {
     let world = World::new();
@@ -328,13 +283,10 @@ fn a_replacement_asks_the_program_and_a_removal_asks_state() {
     world.deploy(&boxed("box", None)).unwrap();
     stray(&world, "box/files", Some("the data in it"));
 
-    // Replaced, without the word now: refused, though keeping the old
-    // object is a way.
     assert_eq!(
         said(world.plan(&boxed("box2", None))),
         "Box: this plan deletes box, which takes with it box/files (the data in it), which this stack does not declare. Say on Box that the object it replaces may be deleted with whatever it holds, or that it is kept"
     );
-    // The program says it now; state does not yet. The program counts.
     let plan = world.plan(&boxed("box2", Some("destroy"))).unwrap();
     let change = plan.change("Box").unwrap();
     assert_eq!(change.action, Action::Replace);
@@ -345,15 +297,11 @@ fn a_replacement_asks_the_program_and_a_removal_asks_state() {
         "{plan}"
     );
 
-    // State says it, the program no longer does: the program counts.
     world.deploy(&boxed("box", Some("destroy"))).unwrap();
     assert!(said(world.plan(&boxed("box2", None))).starts_with("Box: this plan deletes box"));
-    // A removal reads state.
     let plan = said(world.plan(&document(json!([widget("Other", json!({}))]))));
     assert!(plan.contains("this also deletes box/files"), "{plan}");
 
-    // State does not say it: a removal is refused, whatever the program
-    // would say now.
     world.deploy(&boxed("box", None)).unwrap();
     let refusal = said(world.plan(&document(json!([widget("Other", json!({}))]))));
     assert!(
@@ -361,8 +309,6 @@ fn a_replacement_asks_the_program_and_a_removal_asks_state() {
         "{refusal}"
     );
 
-    // A replacement that takes its old object's place cannot keep it, and
-    // the advice does not offer that.
     world.cloud.state().delete_first = true;
     let refusal = said(world.plan(&document(json!([widget(
         "Box",
@@ -376,13 +322,8 @@ fn a_replacement_asks_the_program_and_a_removal_asks_state() {
     );
 }
 
-/// A plan that only changes what a later removal does says what that
-/// removal will do, rightly: what this plan deletes itself is gone by
-/// then, the word another resource will carry at a destroy counts, and
-/// what a partial deploy leaves alone goes by its own word.
 #[test]
 fn a_plan_says_rightly_what_a_later_removal_will_do() {
-    // The word another resource will carry.
     let world = World::new();
     let boxes = |outer: &str| {
         let outer = with(container("Outer", "box"), outer);
@@ -394,8 +335,6 @@ fn a_plan_says_rightly_what_a_later_removal_will_do() {
     stray(&world, "box/loose", None);
     let mut outer = boxes("retain");
     outer["resources"][0]["retain"] = json!(false);
-    // The files go with Inner, which takes them most directly and says the
-    // word: the destroy names them there, and so does what foretells it.
     assert_eq!(
         said(world.plan(&outer)),
         "Plan: 1 state change(s)\n\n• Outer (Test.Widget)\n    deleted on removal\n    target \"box\"\n    removing it then also deletes box/loose, not declared by this stack\n• Inner (Test.Widget)\n"
@@ -411,11 +350,9 @@ fn a_plan_says_rightly_what_a_later_removal_will_do() {
         "{destroy}"
     );
     world.deploy(&outer).unwrap();
-    // As foretold: the destroy goes through.
     world.destroy("unit").unwrap();
     assert!(world.cloud.names().is_empty());
 
-    // What this plan deletes itself.
     let world = World::new();
     world.deploy(&boxes("retain")).unwrap();
     stray(&world, "box/inner/files", Some("the data in it"));
@@ -425,7 +362,6 @@ fn a_plan_says_rightly_what_a_later_removal_will_do() {
         "Plan: 1 to delete, 1 state change(s)\n\n• Outer (Test.Widget)\n    deleted on removal\n    target \"box\"\n- Inner (Test.Widget)\n    target \"box/inner\"\n    this also deletes box/inner/files, not declared by this stack, and the data in it\n"
     );
 
-    // What a partial deploy leaves alone goes by its own word.
     for (word, refused) in [("destroy", false), ("retain", true)] {
         let mut world = World::new();
         let full = document(json!([
@@ -448,11 +384,6 @@ fn a_plan_says_rightly_what_a_later_removal_will_do() {
     }
 }
 
-/// What a saved plan and the check just before a deletion compare is what
-/// goes, by address, and what could not be looked into, by what it is: a
-/// read that gives another reason for the same thing applies as reviewed,
-/// and an object that appears after the review is refused, with nothing
-/// deleted.
 #[test]
 fn a_deletion_takes_only_what_the_review_showed() {
     let world = World::new();
@@ -480,8 +411,6 @@ fn a_deletion_takes_only_what_the_review_showed() {
     );
     assert!(world.cloud.get("box").is_some() && world.cloud.get("box/late").is_some());
 
-    // The same thing could not be looked into, for another reason, and the
-    // late object is gone again.
     let world = World::new();
     world.deploy(&document(json!([boxed_again()]))).unwrap();
     let (_, saved) = block_on(world.engine().save(&empty)).unwrap();
@@ -500,8 +429,6 @@ fn boxed_again() -> Value {
     )
 }
 
-/// What a later destroy will do, foretold under a resource whose removal
-/// this plan changes, as text: the lines that start "removing it then".
 fn foretold(world: &World, document: &Value, id: &str) -> Vec<String> {
     let plan = world.plan(document).unwrap();
     plan.change(id)
@@ -514,12 +441,6 @@ fn foretold(world: &World, document: &Value, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// An update can delete: a provider says so in its forecast, and the plan
-/// decides it as it decides a deletion, by the word the program says now.
-/// Data needs the word; with it, what goes is named under the update and
-/// goes, and the object updated stays. An update that has the service
-/// delete the object itself, which the program still declares, is refused
-/// with the word or without.
 #[test]
 fn an_update_that_deletes_is_decided_as_a_deletion() {
     let world = World::new();
@@ -565,8 +486,6 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
     assert!(world.cloud.get("set-claim-1").is_none() && world.cloud.get("set").is_some());
 }
 
-/// What an update takes is asked again just before the update: an object
-/// that appears in between stops it, before anything is written.
 #[test]
 fn an_update_takes_only_what_the_plan_showed() {
     let world = World::new();
@@ -596,9 +515,6 @@ fn an_update_takes_only_what_the_plan_showed() {
     assert!(world.cloud.get("set-claim-1").is_some() && world.cloud.get("set-claim-2").is_some());
 }
 
-/// An object that goes with two others goes only when both go: removing
-/// one names nothing and leaves it, and removing the other then names it
-/// and deletes it.
 #[test]
 fn what_goes_with_two_goes_only_with_both() {
     let world = World::new();
@@ -638,9 +554,6 @@ fn what_goes_with_two_goes_only_with_both() {
     assert!(world.cloud.names().is_empty());
 }
 
-/// A deletion that waits for an object the plan does not delete would wait
-/// for ever: refused while planning, naming it. Deleted in the same plan,
-/// it goes.
 #[test]
 fn a_deletion_that_would_wait_for_ever_is_refused() {
     let world = World::new();
@@ -662,8 +575,6 @@ fn a_deletion_that_would_wait_for_ever_is_refused() {
     world.destroy("unit").unwrap();
 }
 
-/// A deletion whose provider leaves what it could not look into says so,
-/// and needs no word: only what is named goes.
 #[test]
 fn what_stays_unseen_is_said_and_needs_no_word() {
     let world = World::new();
@@ -681,8 +592,6 @@ fn what_stays_unseen_is_said_and_needs_no_word() {
     world.destroy("unit").unwrap();
 }
 
-/// A saved plan applies though it deletes less than its review showed: an
-/// object the review named is gone already. Never more.
 #[test]
 fn a_saved_plan_takes_less_than_it_showed_but_never_more() {
     let world = World::new();
@@ -699,8 +608,6 @@ fn a_saved_plan_takes_less_than_it_showed_but_never_more() {
     assert!(world.cloud.names().is_empty());
 }
 
-/// A saved destroy is applied as a destroy: what a refusal then advises
-/// is what to do before destroying the stage, not before a removal.
 #[test]
 fn a_saved_destroy_is_applied_as_a_destroy() {
     let world = World::new();
@@ -722,14 +629,9 @@ fn a_saved_destroy_is_applied_as_a_destroy() {
     assert!(world.cloud.get("box").is_some());
 }
 
-/// What a later destroy will do is foretold as the destroy would decide
-/// it: a protected resource is refused in the same words, inside the
-/// resource or itself, also when a partial deploy leaves it alone; a
-/// refusal is said alone, never beside what would go.
 #[test]
 fn a_later_destroy_is_foretold_in_its_own_words() {
     let protected = "cannot delete a protected resource";
-    // The resource itself is protected.
     let world = World::new();
     world
         .deploy(&document(json!([with(container("Box", "box"), "retain")])))
@@ -746,8 +648,6 @@ fn a_later_destroy_is_foretold_in_its_own_words() {
         "{refusal}"
     );
 
-    // What is in it is protected, declared now or left alone by a
-    // partial deploy.
     for partial in [false, true] {
         let mut world = World::new();
         let data = with(widget("Data", json!({"name": "box/data"})), "protect");
@@ -770,7 +670,6 @@ fn a_later_destroy_is_foretold_in_its_own_words() {
             )),
             "{partial}: {text}"
         );
-        // Refused, so what would go with it is not said beside it.
         assert!(
             !text.contains("removing it then also deletes"),
             "{partial}: {text}"
@@ -778,8 +677,6 @@ fn a_later_destroy_is_foretold_in_its_own_words() {
     }
 }
 
-/// What could not be looked into is covered by the word alone: foretold as
-/// a refusal without it, and as what goes with it.
 #[test]
 fn a_later_destroy_needs_the_word_for_what_could_not_be_looked_into() {
     let world = World::new();
@@ -809,8 +706,6 @@ fn a_later_destroy_needs_the_word_for_what_could_not_be_looked_into() {
     );
 }
 
-/// Two resources inside each other both change their removal: what is in
-/// the inner one is foretold once, under it.
 #[test]
 fn a_later_destroy_names_each_object_once() {
     let world = World::new();
@@ -838,9 +733,6 @@ fn a_later_destroy_names_each_object_once() {
     );
 }
 
-/// A replacement that also changes its removal foretells nothing: the
-/// object a later removal would delete does not exist yet, though the old
-/// one at the same address holds what it would take.
 #[test]
 fn a_replacement_foretells_nothing() {
     let world = World::new();
@@ -863,9 +755,6 @@ fn a_replacement_foretells_nothing() {
     assert!(!plan.to_string().contains("removing it then"), "{plan}");
 }
 
-/// The word another resource carries counts in what is foretold: data in
-/// a resource that goes inside one whose destroy has the word goes with
-/// that one, and the later removal is not refused for it.
 #[test]
 fn a_later_destroy_counts_the_word_of_what_it_goes_with() {
     let world = World::new();
@@ -887,9 +776,6 @@ fn a_later_destroy_counts_the_word_of_what_it_goes_with() {
     );
 }
 
-/// What could not be looked into, reported by an inner deletion without
-/// the word and an outer one with it, is said under the one that has the
-/// word.
 #[test]
 fn what_could_not_be_looked_into_is_said_under_the_word() {
     let world = World::new();
@@ -918,8 +804,6 @@ fn what_could_not_be_looked_into_is_said_under_the_word() {
     );
 }
 
-/// An object at the destination of what it goes with is said without a
-/// destination; one elsewhere, with its own.
 #[test]
 fn a_destination_is_said_only_where_it_differs() {
     let world = World::new();
@@ -937,8 +821,6 @@ fn a_destination_is_said_only_where_it_differs() {
     );
 }
 
-/// What the plan retains is never taken by a deletion it did not show
-/// taking it, though the plan names its address as kept.
 #[test]
 fn a_retained_object_is_not_taken_by_a_late_deletion() {
     let world = World::new();
@@ -964,8 +846,6 @@ fn a_retained_object_is_not_taken_by_a_late_deletion() {
     assert!(world.cloud.get("elsewhere/data").is_some());
 }
 
-/// Many objects of one kind are counted in the plan's text beyond a
-/// handful; the plan as data names every one.
 #[test]
 fn many_objects_of_one_kind_are_counted() {
     let world = World::new();
@@ -988,11 +868,6 @@ fn many_objects_of_one_kind_are_counted() {
     assert_eq!(json.to_string().matches("\"address\":\"box/s").count(), 9);
 }
 
-/// A deletion that lets go of an object another deletion takes goes
-/// first: the object goes only once both are gone, and the one that takes
-/// it can only take it last. Here the box takes box/shared, which the
-/// other widget also holds but does not take with it, so the other goes
-/// first, and the plan says so.
 #[test]
 fn a_deletion_that_lets_go_goes_first() {
     let world = World::new();
@@ -1028,9 +903,6 @@ fn a_deletion_that_lets_go_goes_first() {
     assert!(world.cloud.names().is_empty(), "{:?}", world.cloud.names());
 }
 
-/// An object another stack holds is never deleted with this one's, with
-/// the program's word or without, and a later destroy is said to be
-/// refused for it.
 #[test]
 fn what_another_stack_holds_is_never_taken() {
     let world = World::new();
@@ -1056,11 +928,6 @@ fn what_another_stack_holds_is_never_taken() {
     assert!(foretold.is_empty(), "{foretold:?}");
 }
 
-/// What acts on a declared object as it goes is named under its removal
-/// and refuses nothing; what acts on an object that goes along with
-/// another could not be looked into, and needs the word on a deletion
-/// that takes it. The word on the inner object covers what is said about
-/// it when the plan deletes it itself.
 #[test]
 fn a_controller_that_acts_is_named_on_its_own_object_and_unseen_on_another() {
     let world = World::new();
@@ -1090,8 +957,6 @@ fn a_controller_that_acts_is_named_on_its_own_object_and_unseen_on_another() {
         said(world.plan(&document(json!([])))),
         "Box: this plan deletes box, which takes with it what could not be looked into: what the controller of finalizer example.org/drop does when box/inner goes (a controller acts on the object as it goes, and no plan can see what that does). Declare Box again, saying on it that it may be deleted with whatever it holds or that it is kept, and deploy that first: a removal reads that choice from state"
     );
-    // Declared and deleted by the plan itself, with the word on it: its
-    // own removal names the controller, and the box needs no word for it.
     let inner = with(widget("Inner", json!({"name": "box/inner"})), "destroy");
     let world = World::new();
     world
@@ -1112,8 +977,6 @@ fn a_controller_that_acts_is_named_on_its_own_object_and_unseen_on_another() {
     );
 }
 
-/// A deletion's own object may report a loss of its own, decided like any
-/// other: refused without the word, said with it.
 #[test]
 fn a_deletion_that_loses_data_of_its_own_needs_the_word() {
     let world = World::new();
@@ -1144,9 +1007,6 @@ fn a_deletion_that_loses_data_of_its_own_needs_the_word() {
     assert!(world.cloud.get("disk").is_none());
 }
 
-/// Less than the plan showed means gone already, and nothing else: an
-/// object the plan named that the deletion no longer takes, and that is
-/// still there, stops it, in a saved plan and in a deploy.
 #[test]
 fn less_than_the_plan_showed_is_refused_unless_gone() {
     let world = World::new();
@@ -1199,10 +1059,6 @@ fn less_than_the_plan_showed_is_refused_unless_gone() {
     assert!(world.cloud.get("box").is_some() && world.cloud.get("loose").is_some());
 }
 
-/// The check just before a deletion refuses an object that appeared since
-/// the plan, when it would go: that is, when everything it goes with goes,
-/// as the plan showed. One that something staying holds back stays, and
-/// is not refused.
 #[test]
 fn an_object_with_several_holders_that_appears_is_refused_only_if_it_goes() {
     for (holder, refused) in [("other", true), ("keeper", false)] {
@@ -1233,8 +1089,6 @@ fn an_object_with_several_holders_that_appears_is_refused_only_if_it_goes() {
     }
 }
 
-/// What an update takes at a destination of its own is shown there, and
-/// the check just before the update finds it there.
 #[test]
 fn what_an_update_takes_is_shown_at_its_destination() {
     let mut world = World::new();
@@ -1268,7 +1122,6 @@ fn what_an_update_takes_is_shown_at_its_destination() {
     assert!(world.cloud.get("set-claim-1").is_none());
 }
 
-/// What holds data is said, never counted away with others of its kind.
 #[test]
 fn data_is_never_counted() {
     let world = World::new();
@@ -1286,8 +1139,6 @@ fn data_is_never_counted() {
     assert!(!text.contains("more core/PersistentVolume"), "{text}");
 }
 
-/// An update that takes only what could not be looked into needs the word
-/// as one that takes an object does.
 #[test]
 fn an_update_that_takes_only_what_could_not_be_looked_into_needs_the_word() {
     let world = World::new();
@@ -1308,9 +1159,6 @@ fn an_update_that_takes_only_what_could_not_be_looked_into_needs_the_word() {
     );
 }
 
-/// The provider is told why a replaced object goes: one that makes way
-/// for its replacement goes first, and another goes once the replacement
-/// is in place.
 #[test]
 fn a_replacement_tells_the_provider_why_the_old_object_goes() {
     for (first, reason) in [
@@ -1334,9 +1182,6 @@ fn a_replacement_tells_the_provider_why_the_old_object_goes() {
     }
 }
 
-/// A create can take too: a write that has the service delete something,
-/// such as an autoscaler's bound, is decided by the tiers like an update,
-/// and asked again just before it is made.
 #[test]
 fn a_create_that_takes_is_decided_as_an_update() {
     let world = World::new();

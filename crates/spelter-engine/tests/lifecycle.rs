@@ -1,5 +1,3 @@
-//! The engine's lifecycle, driven by documents against a pretend cloud.
-
 mod common;
 
 use std::sync::Arc;
@@ -73,7 +71,6 @@ fn second_deploy_with_no_changes_calls_no_provider() {
 #[test]
 fn a_reference_orders_the_deploy_and_carries_the_value() {
     let world = World::new();
-    // Declared in the wrong order on purpose.
     let app = document_with(
         json!([
             widget(
@@ -154,10 +151,6 @@ fn create_plans_show_requested_permissions_and_redact_secrets_and_wiring() {
     }
 }
 
-/// Two secrets in one statement are told apart by their sources' names,
-/// and text joined to a secret shows beside its name, in the plan and in
-/// the permission report, from the declaration; a record of the deploy
-/// names them too, so planning the same program again asks nothing.
 #[test]
 fn a_reviewer_sees_which_secret_and_what_text_it_is_joined_to() {
     let world = World::keyed();
@@ -203,8 +196,6 @@ fn a_reviewer_sees_which_secret_and_what_text_it_is_joined_to() {
 
     world.deploy(&function(given("Put"))).unwrap();
     assert!(world.plan(&function(given("Put"))).unwrap().is_noop());
-    // A changed statement shows what it was, with the secrets the record
-    // names.
     let plan = world.plan(&function(given("Get"))).unwrap();
     let grant = &plan.change("Api").unwrap().grants[0];
     let previous = grant.previous_allow.as_ref().unwrap();
@@ -339,8 +330,6 @@ fn a_replacement_moves_dependents_before_the_old_one_is_deleted() {
     let old_base = output_text(&world.deploy(&base_and_user("eu")).unwrap(), "base");
     world.cloud.clear_log();
 
-    // The provider says what the new widget will be called, so the plan
-    // knows what User's label becomes before anything is created.
     let plan = world.plan(&base_and_user("us")).unwrap();
     assert_eq!(plan.change("Base").unwrap().action, Action::Replace);
     let user = plan.change("User").unwrap();
@@ -384,8 +373,6 @@ fn what_is_not_known_yet_is_shown_as_such_and_the_deploy_stays_within_the_plan()
     world.cloud.state().foresees_nothing = true;
     world.deploy(&base_and_user("eu")).unwrap();
 
-    // The provider says nothing about the replacement, so User's new label
-    // is not known until Base exists.
     let plan = world.plan(&base_and_user("us")).unwrap();
     let user = plan.change("User").unwrap();
     assert_eq!((user.action, user.conditional), (Action::Update, true));
@@ -416,7 +403,6 @@ fn what_is_not_known_yet_is_shown_as_such_and_the_deploy_stays_within_the_plan()
             .starts_with("Plan: 1 to replace, 1 may update\n")
     );
 
-    // An update is within what the plan showed, so nothing is asked.
     let deployment = world
         .deploy_with(&base_and_user("us"), &ApprovePlanned)
         .unwrap();
@@ -440,7 +426,6 @@ fn a_conditional_update_does_nothing_when_the_value_turns_out_unchanged() {
     let user = plan.change("User").unwrap();
     assert_eq!((user.action, user.conditional), (Action::Update, true));
 
-    // Updating Base did not change its name.
     let deployment = world.deploy_with(&app(2), &ApprovePlanned).unwrap();
     assert_eq!(deployment.action("User"), Some(Action::Noop));
     assert_eq!(world.cloud.log(), ["update Base"]);
@@ -450,8 +435,6 @@ fn a_conditional_update_does_nothing_when_the_value_turns_out_unchanged() {
 fn a_deploy_stops_and_asks_before_doing_more_than_the_plan_showed() {
     let world = World::new();
     world.cloud.state().foresees_nothing = true;
-    // User's region follows Base's name, and a region cannot change in
-    // place.
     let app = |region: &str| {
         document(json!([
             widget("Base", json!({ "region": region })),
@@ -464,8 +447,6 @@ fn a_deploy_stops_and_asks_before_doing_more_than_the_plan_showed() {
     let user = plan.change("User").unwrap();
     assert_eq!((user.action, user.conditional), (Action::Update, true));
 
-    // Once Base is replaced its name is known, and User turns out to need
-    // a replacement. That is more than was approved.
     let error = world
         .deploy_with(&app("us"), &ApprovePlanned)
         .unwrap_err()
@@ -477,14 +458,12 @@ fn a_deploy_stops_and_asks_before_doing_more_than_the_plan_showed() {
     assert_eq!(world.row("User").unwrap().status(), Status::Live);
     assert_eq!(world.cloud.names().len(), 3, "the old Base is still there");
 
-    // The next plan knows everything, and says so.
     let plan = world.plan(&app("us")).unwrap();
     let user = plan.change("User").unwrap();
     assert_eq!((user.action, user.conditional), (Action::Replace, false));
     let base = plan.change("Base").unwrap();
     assert_eq!((base.action, base.leftovers), (Action::Noop, 1));
     assert!(!plan.is_noop());
-    // The generation left over is listed once, as what goes.
     let text = plan.to_string();
     let under = &text[text.find("• Base").unwrap_or_else(|| panic!("{text}"))..];
     assert!(under.contains("    delete after deployment \""), "{text}");
@@ -675,8 +654,6 @@ fn an_interrupted_update_runs_again_even_if_the_props_now_match_state() {
         "state keeps the last good props during an update"
     );
 
-    // Back to the original props: state says size 1, but the cloud may be
-    // half updated, so the engine must apply again.
     world.cloud.fail(&[]);
     world.cloud.clear_log();
     assert_eq!(
@@ -699,7 +676,6 @@ fn a_plan_prints_what_a_provider_says_about_a_change() {
     };
     world.deploy(&site(1)).unwrap();
 
-    // A change: the note sits under it, and the JSON plan carries it.
     let plan = world.plan(&site(2)).unwrap();
     let change = plan.change("Site").unwrap();
     assert_eq!(change.action, Action::Update);
@@ -714,7 +690,6 @@ fn a_plan_prints_what_a_provider_says_about_a_change() {
         "{text}"
     );
 
-    // Nothing changes: nothing is said.
     let plan = world.plan(&site(1)).unwrap();
     assert!(!plan.to_string().contains("public address"), "{plan}");
 }
@@ -731,8 +706,6 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
     world.deploy(&archive("eu")).unwrap();
     let loss = "    this also deletes every record in it";
 
-    // Replaced: the line sits under the generation that goes, and says
-    // that the replacement does not inherit what it held.
     let plan = world.plan(&archive("us")).unwrap();
     let text = plan.to_string();
     let lines: Vec<&str> = text.lines().collect();
@@ -753,7 +726,6 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
             what: Gone::Loses("every record in it".into()),
         }]
     );
-    // The JSON plan says the same, and reads back as it was written.
     let json = serde_json::to_value(change).unwrap();
     assert_eq!(
         json["lines"],
@@ -765,7 +737,6 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
     let read: spelter_engine::Change = serde_json::from_value(json).unwrap();
     assert_eq!(&read, change);
 
-    // Removed from the program: the line sits under the heading.
     let plan = world.plan(&document(json!([]))).unwrap();
     let text = plan.to_string();
     assert!(text.contains("- Archive (Test.Widget)"), "{text}");
@@ -775,7 +746,6 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
         "{text}"
     );
 
-    // Kept in the cloud: nothing goes, and the plan does not say it does.
     let mut kept = archive("eu");
     kept["resources"][0]["retain"] = json!(true);
     world.deploy(&kept).unwrap();
@@ -783,7 +753,6 @@ fn a_plan_says_what_goes_with_an_object_it_deletes_or_replaces() {
     assert!(!plan.to_string().contains("this also deletes"), "{plan}");
     assert!(plan.change("Archive").unwrap().lines.is_empty());
 
-    // An object that holds nothing says nothing.
     let world = World::new();
     world
         .deploy(&document(json!([widget("Plain", json!({}))])))
@@ -827,7 +796,6 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
         json!({ "name": "legacy-widget", "size": 9 })
     )]));
 
-    // The plan fails, so nothing at all has been changed.
     let error = world.plan(&app).unwrap_err().to_string();
     assert_eq!(
         error,
@@ -1011,9 +979,6 @@ fn an_object_this_stack_kept_is_taken_back_only_with_adopt_and_the_refusal_says_
         }
         document(json!([kept]))
     };
-    // Disabling adoption on the resource refuses what this stack did not
-    // create. What it created and let go is refused for the same reason
-    // as anything else without --adopt, and the refusal says what it is.
     for adopt in [None, Some(false)] {
         let error = world.plan(&declared(adopt)).unwrap_err().to_string();
         assert_eq!(
@@ -1029,8 +994,6 @@ fn an_object_this_stack_kept_is_taken_back_only_with_adopt_and_the_refusal_says_
     world.deploy(&declared(Some(false))).unwrap();
     assert_eq!(world.cloud.get("kept-widget").unwrap().size, 9);
 
-    // What another stack kept is that stack's, and adoption that the
-    // resource disables stays disabled for it.
     let mut world = World::new();
     world.options.adopt = true;
     world.cloud.insert_released("kept-widget", "another");
@@ -1041,10 +1004,6 @@ fn an_object_this_stack_kept_is_taken_back_only_with_adopt_and_the_refusal_says_
     );
 }
 
-/// The provider says who holds an object as far as the object tells, and
-/// the engine decides the rest from the rows of the stage. Each answer has
-/// its own refusal, made while planning, with or without adoption, and
-/// before anything is written.
 #[test]
 fn who_holds_an_object_decides_what_a_plan_may_do_with_it() {
     let mut world = World::new();
@@ -1055,8 +1014,6 @@ fn who_holds_an_object_decides_what_a_plan_may_do_with_it() {
     for adopt in [false, true] {
         world.options.adopt = adopt;
 
-        // Another resource of the stage holds it, and the program no
-        // longer declares that one: a rename that forgot renamed_from.
         let error = world
             .plan(&document(json!([fixed("Moved")])))
             .unwrap_err()
@@ -1066,7 +1023,6 @@ fn who_holds_an_object_decides_what_a_plan_may_do_with_it() {
             "Moved: it is held by Data, another resource of this stack and stage, and one object cannot belong to two. If Moved is Data under a new ID, declare Moved as renamed from Data"
         );
 
-        // The program still declares the one that holds it.
         let error = world
             .plan(&document(json!([fixed("Data"), fixed("Copy")])))
             .unwrap_err()
@@ -1079,8 +1035,6 @@ fn who_holds_an_object_decides_what_a_plan_may_do_with_it() {
     assert_eq!(world.cloud.names(), cloud);
     assert_eq!(world.rows("unit"), rows);
 
-    // Something that must not be displaced, such as another stack's live
-    // object, is refused whatever the deploy asks.
     world.cloud.insert_held("theirs", "other", "their-instance");
     let theirs = document(json!([widget("Theirs", json!({ "name": "theirs" }))]));
     for adopt in [false, true] {
@@ -1094,7 +1048,6 @@ fn who_holds_an_object_decides_what_a_plan_may_do_with_it() {
     }
     assert_eq!(world.cloud.get("theirs").unwrap().label, "made by hand");
 
-    // A rename that says so moves the object, which stays as it is.
     let mut moved = fixed("Moved");
     moved["renamedFrom"] = json!(["Data"]);
     world.options.adopt = false;
@@ -1104,7 +1057,6 @@ fn who_holds_an_object_decides_what_a_plan_may_do_with_it() {
     assert_eq!(world.cloud.get("fixed").unwrap().size, 2);
 }
 
-/// The advice in a refusal is data, and the program's language words it.
 #[test]
 fn a_refusal_says_what_to_write_in_the_words_it_is_given() {
     let mut world = World::new();
@@ -1143,7 +1095,6 @@ fn opting_out_of_keeping_an_object_says_what_its_removal_then_deletes() {
         lines[at..].contains(&"    removing it then also deletes every record in it"),
         "{text}"
     );
-    // Keeping it again says nothing about what would go.
     world.deploy(&archive(false)).unwrap();
     let text = world.plan(&archive(true)).unwrap().to_string();
     assert!(
@@ -1163,7 +1114,6 @@ fn a_plan_says_in_words_that_content_a_provider_names_changed() {
     let lines: Vec<&str> = text.lines().collect();
     let heading = lines.iter().position(|l| l.starts_with("~ Site")).unwrap();
     assert!(lines[heading..].contains(&"    code changed"), "{text}");
-    // Another change leaves the content alone and says nothing about it.
     let text = world.plan(&site("aaa", 2)).unwrap().to_string();
     assert!(!text.contains("changed"), "{text}");
 }
@@ -1174,7 +1124,6 @@ fn a_resource_whose_state_was_lost_is_found_again_not_duplicated() {
     let app = document(json!([widget("Named", json!({ "name": "fixed-name" }))]));
     world.deploy(&app).unwrap();
 
-    // Same cloud, empty state: as if state had been lost.
     let again = World::on(world.cloud.clone(), MemoryState::new());
     world.cloud.clear_log();
     let deployment = again.deploy(&app).unwrap();
@@ -1183,7 +1132,6 @@ fn a_resource_whose_state_was_lost_is_found_again_not_duplicated() {
     assert_eq!(world.cloud.names(), ["fixed-name"]);
 }
 
-/// Everything a stage has in state, as text: rows and outputs.
 fn everything_recorded(world: &World) -> String {
     let outputs = block_on(world.state.outputs("test", "unit")).unwrap();
     format!(
@@ -1217,13 +1165,11 @@ fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
     );
     assert!(recorded.contains("$sealed"), "{recorded}");
 
-    // Unchanged, the secret is recognized from its fingerprint alone.
     world.cloud.clear_log();
     assert!(world.plan(&app).unwrap().is_noop());
     world.deploy(&app).unwrap();
     assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
 
-    // Changed, it is an update that shows that it changed and not what to.
     world.secret("TOKEN", "second-token");
     let plan = world.plan(&app).unwrap();
     assert_eq!(
@@ -1270,7 +1216,6 @@ fn a_resource_in_state_whose_provider_is_gone_is_reported_not_ignored() {
         .deploy(&document(json!([widget("Main", json!({}))])))
         .unwrap();
 
-    // The same state, opened by a program without the provider.
     let mut without = World::on(world.cloud.clone(), world.state.clone());
     without.providers = spelter_engine::Providers::new();
     let error = without
@@ -1343,8 +1288,6 @@ fn the_plan_says_what_a_function_may_do_in_words() {
     );
     let deployment = world.deploy(&first).unwrap();
 
-    // The function's provider was handed both halves of each capability,
-    // filled in: what to allow and what to wire.
     let notes = deployment.resources["Notes"].clone();
     assert_eq!(
         output(&deployment, "given"),
@@ -1356,7 +1299,6 @@ fn the_plan_says_what_a_function_may_do_in_words() {
             "token": { "allow": null, "wiring": "<secret>" },
         })
     );
-    // The function depends on what its capabilities are on.
     assert_eq!(world.row("Api").unwrap().current().upstream(), ["Notes"]);
 
     let second = function(json!({
@@ -1403,7 +1345,6 @@ fn a_provider_that_is_not_ready_is_tried_again_until_patience_runs_out() {
         ]
     );
 
-    // An error of any other kind is not retried, and patience has an end.
     world.options.patience = Duration::from_millis(600);
     world.slept.lock().unwrap().clear();
     world
@@ -1466,7 +1407,6 @@ fn a_plan_is_not_applied_to_state_it_was_not_made_for() {
     );
     assert_eq!(world.cloud.names().len(), 1);
 
-    // A plan made for the state as it is applies.
     let plan = block_on(world.engine().plan(&first)).unwrap();
     let deployment = block_on(world.engine().apply(plan, &ApproveAll)).unwrap();
     assert_eq!(deployment.action("Main"), Some(Action::Create));
@@ -1486,7 +1426,6 @@ fn mistakes_in_a_document_are_reported_while_planning() {
         "Main: it was deployed as Test.Widget and is now declared as Test.Func; give the new resource a different ID"
     );
 
-    // The same problem of several resources is said once, naming them.
     world
         .deploy(&document(json!([
             widget("Main", json!({})),
@@ -1508,7 +1447,6 @@ fn mistakes_in_a_document_are_reported_while_planning() {
         "Thing: this program has no provider for Other.Thing"
     );
 
-    // Several resources with one problem make one line that names them.
     let unknown = document(json!([
         { "id": "Thing", "type": "Other.Thing", "props": {} },
         { "id": "Other", "type": "Other.Thing", "props": {} },
@@ -1518,7 +1456,6 @@ fn mistakes_in_a_document_are_reported_while_planning() {
         "Thing and Other: this program has no provider for Other.Thing"
     );
 
-    // Local kinds without a local provider are one line, with what to do.
     let local = document(json!([
         { "id": "Main", "type": "Test.Widget", "local": true, "props": {} },
         { "id": "Spare", "type": "Test.Widget", "local": true, "props": {} },
@@ -1531,7 +1468,6 @@ fn mistakes_in_a_document_are_reported_while_planning() {
         ),
         "{error}"
     );
-    // In the engine's own words: no language and no command line.
     assert!(error.contains("a local development session"), "{error}");
     assert_eq!(error.lines().count(), 1, "{error}");
 
@@ -1583,7 +1519,6 @@ fn local_state_round_trips_through_the_disk() {
 
 #[test]
 fn a_cloud_is_shared_between_worlds_but_state_is_not() {
-    // Guards the helpers the tests above rely on.
     let cloud = Cloud::default();
     let one = World::on(cloud.clone(), MemoryState::new());
     let two = World::on(cloud.clone(), MemoryState::new());
@@ -1767,9 +1702,6 @@ fn a_late_replacement_cannot_override_protection_even_with_approval() {
     assert_eq!(world.row("Data").unwrap().status(), Status::Live);
 }
 
-/// Something else took the object of a resource the stack removes. The
-/// refusal deletes nothing and names both ways out, since forgetting the
-/// resource leaves nothing else of it behind.
 #[test]
 fn removing_a_resource_whose_object_changed_hands_names_both_ways_out() {
     let world = World::new();
@@ -1921,7 +1853,6 @@ fn a_replacement_at_the_same_address_needs_delete_first_and_cannot_retain() {
         if delete_first {
             world.deploy(&changed).unwrap();
             assert_eq!(world.cloud.log(), ["delete Data", "create Data"]);
-            // Never hand the replacement attributes of the deleted object.
             assert!(world.cloud.state().applied_with_attrs.is_empty());
             assert!(world.plan(&changed).unwrap().is_noop());
         } else {
@@ -1960,8 +1891,6 @@ fn the_resource_adoption_policy_wins_over_the_deploy_flag() {
             world.cloud.get("target").unwrap().owner.as_deref(),
             Some("test")
         );
-        // The adopted address is distinct from the object we delete.
-        // Its attributes are required to verify the transfer at apply.
         assert_eq!(world.cloud.state().applied_with_attrs, ["Data"]);
     }
 }
@@ -2205,7 +2134,6 @@ fn rename_preserves_the_physical_name_of_a_replacement_awaiting_cleanup() {
     world.deploy(&app("Old", "eu")).unwrap();
     let old = world.row("Old").unwrap();
     let original = old.current().attrs().unwrap()["name"].as_str().unwrap();
-    // The client still uses the old generation, so cleanup must wait.
     world.cloud.fail(&["Client"]);
     assert!(world.deploy(&app("Old", "us")).is_err());
     let replacing = world.row("Old").unwrap();
@@ -2225,10 +2153,6 @@ fn rename_preserves_the_physical_name_of_a_replacement_awaiting_cleanup() {
     assert!(world.plan(&moved).unwrap().is_noop());
 }
 
-/// Everything a plan says under a change beside its props and grants is
-/// one list, printed in one place, each thing once, with one word for
-/// what it keeps: create, update, replace, delete, forget, rename, an
-/// opt-out of retention, and a delete with a generation left over.
 #[test]
 fn a_plan_says_each_thing_under_a_change_once_from_one_list() {
     let world = World::new();
@@ -2241,7 +2165,6 @@ fn a_plan_says_each_thing_under_a_change_once_from_one_list() {
         archive["retain"] = json!(retain);
         archive
     };
-    // The plan, without the line on permissions, which other tests own.
     let expect = |doc: &Value, expected: &str| {
         let text = world.plan(doc).unwrap().to_string();
         let shown: Vec<_> = text
@@ -2294,8 +2217,6 @@ fn a_plan_says_each_thing_under_a_change_once_from_one_list() {
         "Plan: 1 to forget\n\n- Records (Test.Widget) retained\n    target \"two\"",
     );
 
-    // A generation that a stopped deploy left over holds the same as the
-    // current one: what goes is said once, under both.
     let world = World::new();
     world.cloud.state().foresees_nothing = true;
     let app = |region: &str| {
@@ -2326,11 +2247,6 @@ fn a_plan_says_each_thing_under_a_change_once_from_one_list() {
     );
 }
 
-/// The one way an object can be held by another generation of the same
-/// resource: the resource moves to another provider configuration that
-/// reaches the same object. A replacement cannot be what it replaces, so
-/// the plan is refused, with or without adoption, and says how to go on;
-/// doing so plans no change.
 #[test]
 fn a_resource_cannot_be_replaced_by_its_own_object_through_another_configuration() {
     let mut world = World::new();
@@ -2372,9 +2288,6 @@ fn a_resource_cannot_be_replaced_by_its_own_object_through_another_configuration
     assert!(world.plan(&data(Some("east"))).unwrap().is_noop());
 }
 
-/// What goes, what a later removal does, content that changes and what the
-/// provider says are one list in that order, whatever order they were
-/// found in.
 #[test]
 fn a_change_says_what_goes_before_content_that_changes_and_the_providers_note() {
     let world = World::new();
@@ -2412,7 +2325,6 @@ fn a_change_says_what_goes_before_content_that_changes_and_the_providers_note() 
     assert!(goes < changed && changed < note, "{text}");
 }
 
-/// A provider's note on a change that turns out to do nothing is not said.
 #[test]
 fn a_providers_note_on_a_change_that_does_nothing_is_not_said() {
     let world = World::new();
@@ -2430,9 +2342,6 @@ fn a_providers_note_on_a_change_that_does_nothing_is_not_said() {
     assert!(!plan.to_string().contains("public address"), "{plan}");
 }
 
-/// Just before it writes, a deploy asks again who holds the address, with
-/// the rows as they are then: an object of another resource of the stage
-/// that appeared there since the plan is refused, even with adoption.
 #[test]
 fn a_deploy_rechecks_who_holds_an_address_with_the_rows_it_has_then() {
     let mut world = World::new();
