@@ -828,7 +828,8 @@ impl Namespaced {
                 }
                 let Some(parent) = keeper
                     .owners
-                    .first()
+                    .iter()
+                    .find(|owner| owner.controller)
                     .and_then(|owner| self.by_uid(&owner.uid))
                 else {
                     keeper = pod;
@@ -1779,7 +1780,10 @@ impl Kubernetes {
         if let Some(uid) = uid {
             for pod in &read.objects {
                 if pod.kind == "Pod"
-                    && pod.owners.iter().any(|owner| owner.uid == uid)
+                    && pod
+                        .owners
+                        .iter()
+                        .any(|owner| owner.controller && owner.uid == uid)
                     && removed
                         .iter()
                         .any(|claim| claim.ends_with(&format!("-{}", pod.name)))

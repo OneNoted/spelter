@@ -365,10 +365,9 @@ not automatically have a readiness or permissions model.
   can force that scale-down by setting a lower maximum. A released volume
   whose reclaim policy becomes `Delete` deletes itself. The plan refuses
   to change a volume’s `claimRef` under `Delete` if either binding names
-  a claim UID. A claim created during this
-  deploy held no data at review. The deploy checks again before these
-  writes and stops for a new plan if an earlier write made another loss
-  possible.
+  a claim UID. A claim created during this deploy held no data at review.
+  The deploy checks again before these writes and stops for a new plan
+  if an earlier write made another loss possible.
 - **Controller replacement.** A write or the cluster can replace Pods,
   ReplicaSets, ControllerRevisions, a CronJob's Jobs and a Job's Pods.
   What has only that machinery as owner goes with it. This includes a
@@ -484,8 +483,10 @@ For each object the plan finds, the first applicable tier decides.
 | 4 | Anything else the stack does not hold. | Name it once. Approval is consent. A Pod’s generic ephemeral claim and the volume reclaimed with it are scratch space and need no word. |
 
 An object held by another stack or stage always stops the plan. A deletion
-blocked by an object that would stay also stops it. A declared object the
-plan deletes has its own change. Objects already being deleted go anyway.
+blocked by an object that would stay also stops it. If a Pod that stays
+mounts a claim, the plan refuses the deletion or write that would take
+that claim. A declared object the plan deletes has its own change.
+Objects already being deleted go anyway.
 The text counts objects beyond five of one kind, except those that hold
 data. JSON names each one.
 
