@@ -596,7 +596,6 @@ impl<'e> Engine<'e> {
             .stored_rows(stack, stage)
             .await
             .map_err(|e| self.runtime.opening(e))?;
-        self.providers.recover(&rows)?;
         self.check_records(&rows, stage)?;
         let kinds = self
             .options

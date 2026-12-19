@@ -345,11 +345,18 @@ impl App {
         scope
     }
 
+    async fn scope(&self, stage: &str, options: &Options) -> Result<Scope> {
+        let scope = self.configured_scope(stage, options, Phase::Plan);
+        let rows = self.deploy.state.list(&self.name, stage).await?;
+        scope.recover_providers(&rows)?;
+        Ok(scope)
+    }
+
     pub(super) async fn collect(&self, stage: &str, options: &Options) -> Result<Collected> {
         if options.filtered() {
             return self.declaration(options).await;
         }
-        let scope = self.configured_scope(stage, options, Phase::Plan);
+        let scope = self.scope(stage, options).await?;
         let outputs = (self.program)(scope.clone()).await?;
         scope.collect(outputs.0)
     }
@@ -431,7 +438,7 @@ impl App {
                 "the saved stack or stage does not match this invocation",
             ));
         }
-        let scope = self.configured_scope(&document.stage, options, Phase::Plan);
+        let scope = self.scope(&document.stage, options).await?;
         for resource in &document.resources {
             if resource.provider.name.is_none() {
                 scope.ensure_kind(&resource.kind, resource.provider.local)?;
@@ -576,9 +583,7 @@ impl App {
     pub async fn drift(&self, options: &Options) -> Result<crate::DriftReport> {
         options.require_full("drift")?;
         let stage = self.stage(options)?;
-        let collected = self
-            .configured_scope(&stage, options, Phase::Plan)
-            .collect(Vec::new())?;
+        let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
         self.engine(&collected, options, &Silent)
             .drift(&self.name, &stage)
             .await
@@ -588,9 +593,7 @@ impl App {
     pub async fn repair(&self, options: &Options) -> Result<crate::DriftReport> {
         options.require_full("repair")?;
         let stage = self.stage(options)?;
-        let collected = self
-            .configured_scope(&stage, options, Phase::Plan)
-            .collect(Vec::new())?;
+        let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
         self.engine(&collected, options, &Silent)
             .repair(&self.name, &stage)
             .await

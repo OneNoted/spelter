@@ -734,11 +734,11 @@ async fn d1_caches_archive_across_edits_and_skips_redundant_reads() {
     println!(
         "D1_BENCH n=20 | fresh_plan={fresh_plan} fresh_deploy={fresh_deploy} noop_plan={noop_plan} noop_deploy={noop_deploy} destroy={destroy}"
     );
-    assert_eq!(fresh_plan, 3);
-    assert_eq!(fresh_deploy, 48);
-    assert_eq!(noop_plan, 3);
-    assert_eq!(noop_deploy, 5);
-    assert_eq!(destroy, 27);
+    assert_eq!(fresh_plan, 4);
+    assert_eq!(fresh_deploy, 49);
+    assert_eq!(noop_plan, 4);
+    assert_eq!(noop_deploy, 6);
+    assert_eq!(destroy, 28);
 }
 
 #[cfg(feature = "testing")]
@@ -800,4 +800,37 @@ async fn a_d1_write_that_was_cancelled_or_failed_is_read_again_before_the_next_e
     guard.remove("absent").await.unwrap();
     assert_eq!(store.outputs("app", "prod").await.unwrap(), Some(value(3)));
     guard.release().await.unwrap();
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_saved_plan_applies_through_a_new_d1_client() {
+    use spelter::{Options, Stack};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+    let server = MockServer::start().await;
+    let db = std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap());
+    Mock::given(any()).respond_with(move |req: &Request| {
+        let result = if req.url.path() == "/zones" {
+            json!([{"id":"b".repeat(32),"name":"example.org","status":"active","account":{"id":"a".repeat(32)}}])
+        } else if req.url.path().ends_with("/d1/database") {
+            json!([{"name":"state","uuid":"c".repeat(36)}])
+        } else {
+            assert!(req.url.path().ends_with("/query"));
+            let body: Value = req.body_json().unwrap();
+            let sql = body["sql"].as_str().unwrap();
+            let params = body["params"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_owned());
+            json!([{"success":true,"results":rest_rows(&db.lock().unwrap(), sql, params)}])
+        };
+        ResponseTemplate::new(200).set_body_json(json!({"success":true,"result":result}))
+    }).mount(&server).await;
+    let store = || D1State::new(Cloudflare::mock(server.uri()), "example.org", "state");
+    let app = |store| Stack::new("web").state(store).program(|_| async { Ok(()) });
+    let (_, saved) = app(store())
+        .save_plan(&Options::stage("prod"))
+        .await
+        .unwrap();
+    app(store())
+        .apply_saved(&saved, saved.digest(), false)
+        .await
+        .unwrap();
 }
