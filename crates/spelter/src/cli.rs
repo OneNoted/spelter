@@ -1,5 +1,3 @@
-//! The command line every spelter program has.
-
 mod inspect;
 mod list;
 mod logs;
@@ -27,14 +25,12 @@ fn select(options: &mut Options, selection: SelectionArgs) {
     options.exclude = selection.exclude;
 }
 
-/// Prints progress lines to the terminal.
 struct Console {
     paint: Paint,
 }
 
 impl Reporter for Console {
     fn event(&self, event: Event<'_>) {
-        // Once approved, losing a progress reader must not interrupt a write.
         if let Err(error) = write_report(|out| self.render(out, event)) {
             diagnostic(format_args!("Could not show deployment progress. {error}"));
         }
@@ -102,8 +98,6 @@ impl Console {
     }
 }
 
-/// Ask a yes-or-no question. Without a terminal there is nobody to ask, so
-/// the answer is no and the reason is printed.
 fn ask(question: &str) -> bool {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         diagnostic(format_args!(
@@ -121,7 +115,6 @@ fn ask(question: &str) -> bool {
     matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
-/// Shows the plan, asks, and remembers a refusal.
 struct Terminal<'a> {
     stack: &'a str,
     color: bool,
@@ -167,8 +160,6 @@ impl Approver for Terminal<'_> {
                 return false;
             }
             if self.yes {
-                // Noninteractive approval covers the original plan only.
-                // Propagate the engine's conflict so the caller sees a failure.
                 return false;
             }
             let approved = ask("Go on?");
@@ -178,8 +169,6 @@ impl Approver for Terminal<'_> {
     }
 }
 
-/// Preflight a private, same-directory destination before effects begin.
-/// Only publish a complete recording, without replacing an existing file.
 struct Recording<'a> {
     path: &'a Path,
     file: tempfile::NamedTempFile,
@@ -248,8 +237,6 @@ fn read_saved(path: &Path, app: &App, options: &Options) -> Result<SavedPlan> {
     Ok(saved)
 }
 
-// stderr may share the same closed pipe as stdout. Never replace the
-// command's exit status with a panic while reporting a failure.
 fn diagnostic(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "{message}");
 }
@@ -283,8 +270,6 @@ fn write_stdout(render: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Re
     out.flush()
 }
 
-/// A report reader such as `head` can finish early. Backups and approval
-/// prompts require a complete write and use `write_stdout` directly.
 fn write_report(render: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<()> {
     match write_stdout(render) {
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -918,7 +903,6 @@ fn failure<'a>(
     diagnostic(format_args!("{error}"));
 }
 
-/// Parse the command line and run it against `app`.
 pub(crate) async fn run(app: &mut App) -> ExitCode {
     let json = spelter_cli::machine_output();
     let cli = match Cli::try_parse() {
@@ -933,7 +917,6 @@ pub(crate) async fn run(app: &mut App) -> ExitCode {
             } else {
                 let _ = error.print();
             }
-            // Code 2 is reserved for a successful check that found changes.
             return ExitCode::FAILURE;
         }
     };

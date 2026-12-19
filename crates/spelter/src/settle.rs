@@ -1,22 +1,3 @@
-//! Which resource a capability that names a declared type uses.
-//!
-//! A type lives where it is added: the scope that adds it and every scope
-//! below use that one. If no scope on the way to the root adds it, it is
-//! declared at the root. Nothing is decided while the program runs, so the
-//! order of its calls does not matter. A capability gets a placeholder,
-//! and the answer is settled once the program has finished.
-//!
-//! The deployer and the running artifact both settle with this rule, in
-//! [`Scope::settle`]. A function that the program only names is declared
-//! at the root by the deployer, and the same step declares it inside the
-//! artifact, where that declaration is how the artifact finds its handler.
-//!
-//! Falling to the root is right when nothing on the way asked for more. It
-//! is refused when the scope that names the type has settings the root
-//! does not, or when a resource of the same kind and name was added
-//! somewhere the scope cannot see: either way the program meant another
-//! resource than the root's.
-
 use std::any::TypeId;
 use std::collections::{BTreeSet, HashMap};
 use std::panic::Location;
@@ -24,15 +5,10 @@ use std::panic::Location;
 use crate::resource::{Declare, Resource, StackInfo};
 use crate::scope::Scope;
 
-/// What each scope added and what each scope named, by declared type.
 #[derive(Default)]
 pub(crate) struct Targets {
-    /// The IDs each scope gave each declared type.
     added: HashMap<(TypeId, Vec<String>), BTreeSet<String>>,
-    /// What scopes below the root added, by kind and by the ID it has
-    /// within its scope.
     below_root: HashMap<(&'static str, String), BTreeSet<String>>,
-    /// What was asked for, in order. The index is the placeholder.
     wanted: Vec<Wanted>,
     asked: HashMap<(TypeId, Vec<String>), usize>,
 }
@@ -44,18 +20,12 @@ struct Wanted {
     path: Vec<String>,
     local: fn(&StackInfo) -> String,
     declare: fn(&Scope) -> String,
-    /// What the scopes that named it would have given it and the root
-    /// does not.
     settings: BTreeSet<String>,
     origins: Vec<&'static Location<'static>>,
 }
 
-/// What a placeholder stands for, once the program has finished.
 pub(crate) enum Outcome {
-    /// The ID of what a scope added.
     Added(String),
-    /// Nothing on the way to the root adds the type. Declare it there, and
-    /// report what is wrong with that, if anything is.
     Declare {
         declare: fn(&Scope) -> String,
         origins: Vec<&'static Location<'static>>,
@@ -78,7 +48,6 @@ fn place(path: &[String]) -> String {
     }
 }
 
-/// The type's name without its module path, as a program writes it.
 fn short(name: &str) -> &str {
     let plain = name.split('<').next().unwrap_or(name);
     let start = plain.rfind("::").map_or(0, |at| at + 2);
@@ -86,14 +55,10 @@ fn short(name: &str) -> &str {
 }
 
 impl Targets {
-    /// The ID a capability is handed until the program has finished. No
-    /// declared ID can look like it.
     pub(crate) fn placeholder(index: usize) -> String {
         format!("?{index}")
     }
 
-    /// Remember that the scope at `path` added `D`, a resource of the kind
-    /// `kind`, as `id`.
     pub(crate) fn added(
         &mut self,
         declared_as: TypeId,
@@ -114,8 +79,6 @@ impl Targets {
         }
     }
 
-    /// A capability in the scope at `path` names `D`. `settings` says what
-    /// that scope gives what it adds and the root does not.
     pub(crate) fn want<D: Declare + Default + 'static>(
         &mut self,
         path: &[String],
@@ -146,9 +109,6 @@ impl Targets {
         Self::placeholder(index)
     }
 
-    /// Settle the placeholder `index`: the nearest scope at or above the
-    /// one that asked that adds the type, or the root. `None` once every
-    /// placeholder is settled.
     pub(crate) fn settle(
         &mut self,
         index: usize,

@@ -1,4 +1,3 @@
-//! Cargo workspace discovery, stack re-entry and local source monitoring.
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
@@ -23,8 +22,6 @@ pub const RUNTIME_FLAGS: [&str; 2] = ["--cfg", "spelter_function"];
 /// future that waits for it is dropped.
 pub struct Build {
     child: Option<tokio::process::Child>,
-    /// The group to kill if the wait is abandoned: the build's own ID,
-    /// from when it starts until it has been waited for.
     group: Option<u32>,
 }
 
@@ -45,8 +42,6 @@ impl Build {
     pub async fn output(mut self) -> std::io::Result<std::process::Output> {
         let child = self.child.take().expect("a build is waited for once");
         let output = child.wait_with_output().await?;
-        // It has ended and been waited for: nothing of it is left to kill,
-        // and its number may be given to another process.
         self.group = None;
         Ok(output)
     }
@@ -54,8 +49,6 @@ impl Build {
 
 impl Drop for Build {
     fn drop(&mut self) {
-        // Still set only if the wait was abandoned. The process has not
-        // been waited for, so its number is still its own.
         #[cfg(unix)]
         if let Some(group) = self
             .group
@@ -134,8 +127,6 @@ impl CargoWorkspace {
     pub fn runtime_build(&self, command: &mut Command) {
         spelter_core::cargo_environment(command);
         spelter_core::cargo_output_directory(command, &self.target_directory());
-        // cargo reads flags from the first of these that is set and ignores
-        // the rest, so the flag goes where the others are.
         if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
             let mut flags: Vec<&str> = encoded
                 .split('\x1f')
@@ -146,7 +137,6 @@ impl CargoWorkspace {
         } else if let Ok(flags) = std::env::var("RUSTFLAGS") {
             command.env("RUSTFLAGS", format!("{flags} {}", RUNTIME_FLAGS.join(" ")));
         } else {
-            // This one is added to the flags in cargo's config files.
             let existing = std::env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default();
             command.env(
                 "CARGO_BUILD_RUSTFLAGS",

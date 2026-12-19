@@ -1,9 +1,3 @@
-//! The providers of a deploy.
-//!
-//! This is the deploying half of providers: which types each one manages,
-//! and the typed provider of a resource behind the interface the engine
-//! calls. A program built to run as a function does not have it.
-
 use std::any::{Any, TypeId};
 use std::collections::{BTreeSet, HashMap};
 use std::marker::PhantomData;
@@ -31,7 +25,6 @@ pub trait Manages: Default + Clone + Send + Sync + 'static {
     fn register(&self, registry: &mut Registry);
 }
 
-/// `Self` is a list of resource types that holds `T`.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{T}` is not in the list of resource types its provider manages",
@@ -50,7 +43,6 @@ impl<T, Rest> Listed<T, Here> for (T, Rest) {}
 
 impl<T, Head, Rest: Listed<T, Position>, Position> Listed<T, Further<Position>> for (Head, Rest) {}
 
-/// Fails to compile unless `R` is in its provider's list.
 #[doc(hidden)]
 pub const fn listed<R, Position>()
 where
@@ -63,16 +55,13 @@ where
 /// built for what it declared, and the engine's view of both.
 #[derive(Default)]
 pub struct Registry {
-    /// Providers by their own type.
     instances: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    /// Provider types whose resource types are all registered.
     complete: BTreeSet<TypeId>,
     explicit: BTreeSet<TypeId>,
     pub(crate) by_kind: spelter_engine::Providers,
 }
 
 impl Registry {
-    /// Use this provider wherever its type is needed.
     pub(crate) fn configure<P: Manages>(
         &mut self,
         config: spelter_core::ProviderConfig,
@@ -98,8 +87,6 @@ impl Registry {
         provider.register(self);
     }
 
-    /// Make sure the provider of `R` is known, building one if the program
-    /// did not hand one over.
     #[doc(hidden)]
     pub fn ensure<R: Resource>(&mut self) {
         let id = TypeId::of::<R::Provider>();
@@ -138,8 +125,6 @@ impl Registry {
     }
 }
 
-/// The typed provider of `R` behind the untyped interface the engine
-/// calls.
 struct Typed<R: Resource> {
     provider: R::Provider,
     resource: PhantomData<fn() -> R>,
@@ -158,9 +143,6 @@ fn props<R: Resource, L: spelter_core::Marked + Clone>(
     })
 }
 
-// A confirmed record must never look like a new resource just because its
-// old shape or a secret attribute cannot be decoded. Schema upgrades run
-// before this boundary. Private fields are absent from the generated view.
 fn public<R: Resource>(json: &Json) -> Result<crate::PublicAttrs<R>> {
     serde_json::from_value(json.clone()).map_err(|_| {
         Error::invalid(format!(
@@ -170,8 +152,6 @@ fn public<R: Resource>(json: &Json) -> Result<crate::PublicAttrs<R>> {
     })
 }
 
-// Drift compares public metadata against the redacted state record. Preserve
-// its markers for fields the service cannot return, including optional ones.
 fn observed<R: Resource>(attrs: crate::PublicAttrs<R>, known: Option<&Json>) -> Result<Json> {
     let mut value = serde_json::to_value(attrs)?;
     if let Some(known) = known {
@@ -189,7 +169,6 @@ fn top(path: &str) -> &str {
     &path[..end]
 }
 
-/// Which props of filled-in inputs differ from the recorded ones.
 fn changes_between(prior: &Inputs<Seal>, inputs: &Inputs<Seal>) -> Changes {
     let mut changes = Changes::default();
     let empty = std::collections::BTreeMap::new();
@@ -492,8 +471,6 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
     }
 }
 
-/// Resource constructors linked into the deployer. This lets state-only
-/// operations recover a default provider after its last declaration goes away.
 #[doc(hidden)]
 pub struct Registration {
     pub kind: &'static str,

@@ -29,7 +29,6 @@ pub(super) async fn run(app: &App, mut options: Options, args: LogArgs) -> Resul
             }
             item.to_string()
         } else {
-            // Terminal control sequences are data, even when printed by a deployed app.
             let mut line = format!("{timestamp} [{}", entry.id);
             if let Some(source) = entry.source {
                 line.push(' ');

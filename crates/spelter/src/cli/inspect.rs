@@ -1,4 +1,3 @@
-//! Offline inspection. All three commands share the public graph projection.
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -280,8 +279,6 @@ pub(super) fn permissions(g: &Graph, json: bool) -> Result<()> {
 mod tests {
     use crate::{AccessReport, SecretUse};
 
-    /// The permission report names each secret where its value would be,
-    /// and shows the text one is joined to beside it.
     #[test]
     fn the_permission_report_names_secrets_and_their_joined_text() {
         let report = AccessReport {

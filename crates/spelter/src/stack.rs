@@ -1,5 +1,3 @@
-//! The stack: a program that declares resources, deployed as a unit.
-
 use std::future::Future;
 use std::process::ExitCode;
 #[cfg(not(spelter_function))]
@@ -94,7 +92,6 @@ impl Stack {
         self
     }
 
-    /// A program built to run as a function has no use for a provider.
     #[cfg(spelter_function)]
     pub fn provide<P>(self, _: P) -> Self {
         self
@@ -167,7 +164,6 @@ impl Stack {
         self
     }
 
-    /// Local providers are used only during deployment.
     #[cfg(spelter_function)]
     pub fn provide_local<P>(self, _: P) -> Self {
         self
@@ -394,7 +390,6 @@ impl App {
         ))
     }
 
-    /// The name of the stack.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -404,8 +399,6 @@ impl App {
         let stage = options.stage.clone().unwrap_or_else(|| {
             default_stage(STAGE_ENV, if options.local { "dev" } else { "live" })
         });
-        // The same check the document gets, made early so that operations
-        // that only read state report a bad name too.
         Document::empty(&self.name, &stage).check()?;
         Ok(stage)
     }
@@ -478,7 +471,6 @@ impl App {
 
     #[cfg(not(all(target_family = "wasm", spelter_function)))]
     fn run_main(self) -> ExitCode {
-        // WebAssembly has one thread.
         #[cfg(not(target_family = "wasm"))]
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         #[cfg(target_family = "wasm")]
@@ -509,7 +501,6 @@ impl App {
         crate::cli::run(&mut self).await
     }
 
-    /// A program built to run as a function is only that.
     #[cfg(spelter_function)]
     async fn command_line(&self) -> ExitCode {
         eprintln!(

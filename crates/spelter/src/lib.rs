@@ -48,8 +48,6 @@
 //! [`App::apply_saved`] checks the approved work against live observations
 //! without evaluating the declaration again.
 
-// A program built to run as a function builds its declarations and never
-// reads them: it only looks for the function it is.
 #![cfg_attr(spelter_function, allow(dead_code))]
 
 extern crate self as spelter;
@@ -126,8 +124,6 @@ pub use spelter_core::{
     bail, physical_name,
 };
 
-// What only a deploy needs. A program built to run as a function is
-// compiled without the engine, the command line and everything below.
 #[cfg(not(spelter_function))]
 pub use cli::DEPLOYER;
 #[cfg(not(spelter_function))]

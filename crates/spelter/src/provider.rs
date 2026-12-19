@@ -1,10 +1,3 @@
-//! Providers teach spelter how to manage one kind of resource.
-//!
-//! Anything with an API can be a resource. Declare its props and attributes
-//! with [`#[spelter::resource]`](crate::resource) and
-//! [`#[spelter::attrs]`](crate::attrs), implement [`Provider`] for it, and
-//! the engine plans, deploys and destroys it like any built-in resource.
-
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -42,9 +35,7 @@ impl<R: Resource, A> Copy for Prior<'_, R, A> {}
 /// Which props differ from the last deploy.
 #[derive(Clone, Debug, Default)]
 pub struct Changes {
-    /// Props known to differ.
     pub(crate) changed: BTreeSet<String>,
-    /// Props whose new value is not known yet.
     pub(crate) unknown: BTreeSet<String>,
     pub(crate) given: bool,
     everything: bool,
@@ -79,7 +70,6 @@ impl Changes {
 pub struct Observe<'a, R: Resource> {
     /// Which instance of which resource.
     pub identity: Identity<'a>,
-    /// Its props.
     pub props: &'a R::Props,
     /// The attributes last reported for it, if any were. They may be out
     /// of date, and they are missing after a crash: finding the resource

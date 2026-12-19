@@ -1,70 +1,3 @@
-//! Values a program declares once and every host delivers: plain
-//! variables and secrets.
-//!
-//! A variable is declared with [`vars!`](crate::vars!) and read through a
-//! [`Var<V>`] field. A secret is declared with
-//! [`secret!`](crate::secret!) and read through a [`SecretValue<S>`] field.
-//! Both are fields of the struct a handler is given, on every host:
-//!
-//! ```
-//! use spelter::prelude::*;
-//!
-//! vars! {
-//!     /// The longest note, in bytes.
-//!     pub MaxNoteBytes: usize = 4096;
-//!     /// The site's title, per stage.
-//!     pub Title: String = |stack| format!("Notes ({})", stack.stage);
-//! }
-//!
-//! spelter::secret! {
-//!     /// Whoever sends this token may write notes.
-//!     pub WriteToken = "NOTES_WRITE_TOKEN";
-//! }
-//!
-//! # struct Site;
-//! # impl spelter::Host for Site { type Allow = String; type Env = (); }
-//! # impl<V: spelter::Variable> spelter::Bindings<Site> for Var<V> {
-//! #     type Wiring = String;
-//! #     fn grant(_: &Scope) -> Result<spelter::Grant<Site, String>> { Ok(spelter::Grant::new("Var", Var::<V>::name())) }
-//! #     async fn connect(_: String, _: &()) -> Result<Self> { unimplemented!() }
-//! # }
-//! # impl<S: spelter::SecretSource> spelter::Bindings<Site> for SecretValue<S> {
-//! #     type Wiring = String;
-//! #     fn grant(_: &Scope) -> Result<spelter::Grant<Site, String>> { Ok(spelter::Grant::new("Secret", SecretValue::<S>::name())) }
-//! #     async fn connect(_: String, _: &()) -> Result<Self> { unimplemented!() }
-//! # }
-//! #[derive(Bindings)]
-//! pub struct ApiDeps {
-//!     max_note_bytes: Var<MaxNoteBytes>,
-//!     title: Var<Title>,
-//!     token: SecretValue<WriteToken>,
-//! }
-//!
-//! fn too_long(deps: &ApiDeps, note: &str) -> bool {
-//!     note.len() > *deps.max_note_bytes
-//! }
-//!
-//! // In a test, each is built from its value.
-//! let deps = ApiDeps {
-//!     max_note_bytes: Var::new(4),
-//!     title: Var::new("Notes (test)".to_string()),
-//!     token: SecretValue::new("test-token"),
-//! };
-//! assert!(too_long(&deps, "milk and eggs"));
-//! assert_eq!(deps.token.expose(), "test-token");
-//! ```
-//!
-//! Each host's provider delivers them in its own way, by the name
-//! [`host_name`] derives from the declaration: `MaxNoteBytes` is
-//! `MAX_NOTE_BYTES`. A Lambda function gets a variable as an environment
-//! variable of that name and a secret from an encrypted parameter; a Worker
-//! gets a plain text binding and a secret binding of that name.
-//!
-//! A variable is public: anyone who can read the host's settings can read
-//! it, and a plan shows its value. A secret's value is read from the
-//! deployer when the stack is deployed and never appears in a plan or in
-//! state.
-
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -139,9 +72,6 @@ macro_rules! vars {
     };
 }
 
-/// What a value in [`vars!`](crate::vars!) may be written as: the
-/// variable's type, or text for a `String`. An integer literal takes the
-/// variable's type, which `Into` would not let it.
 #[doc(hidden)]
 pub trait __VarValue<T> {
     fn __into(self) -> T;
@@ -223,7 +153,6 @@ impl<V: Variable> Var<V> {
         })
     }
 
-    /// The value, by ownership.
     pub fn into_inner(self) -> V::Value {
         self.value
     }
@@ -314,8 +243,6 @@ impl<S: SecretSource> fmt::Debug for SecretValue<S> {
     }
 }
 
-/// The last segment of a type's path, without its parameters: `WriteToken`
-/// for `notes::WriteToken`.
 fn type_name<T>() -> &'static str {
     let full = std::any::type_name::<T>();
     let base = full.split('<').next().unwrap_or(full);

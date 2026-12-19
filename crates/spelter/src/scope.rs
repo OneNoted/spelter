@@ -1,5 +1,3 @@
-//! Where resources are declared.
-
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,43 +34,29 @@ pub enum Phase {
 }
 
 struct Shared {
-    // Handles belong to one evaluation of a stack, even when two stacks
-    // use identical logical IDs.
     owner: Arc<()>,
     info: StackInfo,
     phase: Phase,
     default_local: bool,
-    /// The code of the function this process is, once the program has
-    /// declared it.
     run: Mutex<Option<Run>>,
     #[cfg(not(spelter_function))]
     declared: Mutex<Declared>,
-    /// What the program added and named, to settle once it has finished.
     targets: Mutex<Targets>,
-    /// Resources claimed for one holder alone, checked once they settle.
     #[cfg(not(spelter_function))]
     alone: Mutex<Vec<Alone>>,
-    /// What capabilities require of the resources they settle on.
     #[cfg(not(spelter_function))]
     required: Mutex<Vec<Requirement>>,
-    /// Work left for the settle step, in the order it was asked for.
     settling: Mutex<Vec<Settling>>,
-    /// The first mistake that work found while running as a function.
     failed: Mutex<Option<crate::Error>>,
     #[cfg(not(spelter_function))]
     registry: Mutex<Registry>,
 }
 
-/// Work a provider runs once the program has finished, with where it was
-/// asked for. See [`Scope::on_settle`].
 type Settling = (
     Box<dyn FnOnce() -> crate::Result<()> + Send>,
     &'static std::panic::Location<'static>,
 );
 
-/// How many rounds of work the settle step runs before it stops.
-/// Real work asks once or twice: a workload completes and declares what
-/// goes with it. Work that asks for itself again never ends.
 const SETTLE_ROUNDS: usize = 64;
 
 /// The stack a program is declaring resources on.
@@ -89,30 +73,22 @@ pub struct Scope {
     removal: Option<RemovalPolicy>,
     local: bool,
     adopt: Option<bool>,
-    /// Set while a resource declares its companions: what they follow.
     parent: Option<Arc<Parent>>,
 }
 
-/// What a resource's companions follow: the resource as it was declared,
-/// once its scope's policies were applied to it.
 struct Parent {
-    /// Its ID in the stack.
     id: String,
-    /// The IDs it had before, from the root of the stack.
     former: Vec<String>,
     removal: Option<RemovalPolicy>,
     destroys: bool,
     retains: bool,
     adopt: Option<bool>,
     local: bool,
-    /// Its kind of provider and the configuration it selected, which a
-    /// companion managed by the same kind of provider selects too.
     #[cfg(not(spelter_function))]
     provider: (TypeId, Option<String>),
 }
 
 impl Parent {
-    // A program built to run as a function has no provider to name.
     #[cfg_attr(spelter_function, allow(clippy::extra_unused_type_parameters))]
     fn of<R: Resource>(id: &str, declaration: &Declaration) -> Self {
         Parent {
@@ -132,9 +108,6 @@ impl Parent {
         }
     }
 
-    /// Declare a companion the way its parent is declared. See
-    /// [`Resource::companions`] for the rules.
-    // A program built to run as a function has no provider to name.
     #[cfg_attr(spelter_function, allow(clippy::extra_unused_type_parameters))]
     fn lend<R: Resource>(
         &self,
@@ -186,7 +159,6 @@ impl Parent {
             }
             declaration.adopt = self.adopt;
         }
-        // A rename of the parent is a rename of the companion.
         declaration
             .former
             .extend(self.former.iter().map(|old| format!("/{old}{suffix}")));
@@ -201,8 +173,6 @@ impl Parent {
     }
 }
 
-/// A resource that `holder` claims for itself alone; see
-/// [`Scope::claim_alone`].
 #[cfg(not(spelter_function))]
 struct Alone {
     target: String,
@@ -210,13 +180,9 @@ struct Alone {
     refusal: fn(&str, &str, &str) -> String,
 }
 
-/// A check of the prop a capability requires of the resource it settles
-/// on, given that resource's ID: a refusal, or `None`.
 #[cfg(not(spelter_function))]
 type Check = Box<dyn Fn(&str, Option<&serde_json::Value>) -> Option<String> + Send>;
 
-/// What a capability requires of the resource it settles on; see
-/// [`Scope::require`].
 #[cfg(not(spelter_function))]
 struct Requirement {
     target: String,
@@ -224,9 +190,6 @@ struct Requirement {
     check: Check,
 }
 
-/// The removal policy a resource gets from its scope and its type's
-/// default, whichever keeps more: protect over retain over destroy. A
-/// resource's own choice comes before either.
 fn stronger(scope: Option<RemovalPolicy>, default: RemovalPolicy) -> Option<RemovalPolicy> {
     use RemovalPolicy::{Destroy, Protect, Retain};
     match (scope, default) {
@@ -303,12 +266,10 @@ impl Scope {
         }
     }
 
-    /// The stack and stage.
     pub fn info(&self) -> &StackInfo {
         &self.shared.info
     }
 
-    /// The name of the stack.
     pub fn stack(&self) -> &str {
         &self.shared.info.name
     }
@@ -460,9 +421,6 @@ impl Scope {
         Handle::named(&placeholder, named, &self.shared.owner)
     }
 
-    /// What this scope gives a resource of type `R` that it adds, and the
-    /// root of the stack does not.
-    // A program built to run as a function has no provider to name.
     #[cfg_attr(spelter_function, allow(clippy::extra_unused_type_parameters))]
     fn settings<R: Resource>(&self) -> Vec<String> {
         let mut settings = Vec::new();
@@ -650,7 +608,6 @@ impl Scope {
         }
         let handle = Handle::new(&id, &self.shared.owner);
         let lookup = resource.declaration().lookup;
-        // Where the resource was added, for what its code is given.
         #[cfg(not(spelter_function))]
         let at = Scope {
             origin: Some(self.origin.unwrap_or(std::panic::Location::caller())),
@@ -662,7 +619,6 @@ impl Scope {
             parent: None,
             ..self.clone()
         };
-        // What goes with the resource is declared as the resource was.
         let companions = Scope {
             parent: Some(Arc::new(Parent::of::<R>(&id, resource.declaration()))),
             ..at.clone()
@@ -671,11 +627,7 @@ impl Scope {
         match &self.shared.phase {
             Phase::Runtime { function } => {
                 if !lookup {
-                    // What the code is given names declared types. The
-                    // deployer declares those that nothing adds when it
-                    // settles them, so the function must name them too.
                     let _ = resource.given(&at);
-                    // A companion can be code that runs too.
                     resource.companions(&companions, &handle);
                 }
                 let mut run = locked(&self.shared.run);
@@ -693,13 +645,11 @@ impl Scope {
         handle
     }
 
-    /// A program built to run as a function has nothing to record.
     #[cfg(spelter_function)]
     fn record<R: Resource>(&self, _: String, _: &str, _: &R) {
         let _ = invalid_id;
     }
 
-    /// Record a declaration for the document.
     #[cfg(not(spelter_function))]
     #[track_caller]
     fn record<R: Resource>(&self, id: String, local: &str, resource: &R) {
@@ -721,8 +671,6 @@ impl Scope {
             ));
             return;
         }
-        // Asked before anything is locked: what a resource's code is given
-        // may declare other resources. Those remember where it was declared.
         let caller = self.origin.unwrap_or(std::panic::Location::caller());
         let given = if resource.declaration().lookup {
             Ok(crate::Given::default())
@@ -789,8 +737,6 @@ impl Scope {
         locked(&self.shared.registry).for_state(rows)
     }
 
-    /// Everything declared, as a document, with what the program keeps for
-    /// the engine and the providers of what it declared.
     #[cfg(not(spelter_function))]
     pub(crate) fn collect(
         &self,
@@ -842,23 +788,12 @@ impl Scope {
         locked(&self.shared.settling).push((Box::new(work), at));
     }
 
-    /// Decide which resource each capability named by type uses, now that
-    /// the program has said everything it adds. A type that no scope on the
-    /// way to the root adds is declared at the root, and what that declares
-    /// is settled in turn. Work left with [`Scope::on_settle`] runs first.
-    ///
-    /// This is the one place the rule is applied. The deployer calls it
-    /// before it writes the document, and the running artifact calls it
-    /// before it looks for its handler, so a function that the program
-    /// only names is declared by the one and found by the other.
     pub(crate) fn settle(&self) -> std::collections::HashMap<String, String> {
         let root = self.root();
         let mut settled = std::collections::HashMap::new();
         let mut next = 0;
         let mut rounds = 0;
         loop {
-            // What a provider left for this step may add what capabilities
-            // name, so it goes before them. Never hold a lock while it runs.
             let work = std::mem::take(&mut *locked(&self.shared.settling));
             if !work.is_empty() {
                 rounds += 1;
@@ -881,7 +816,6 @@ impl Scope {
                 }
                 continue;
             }
-            // Never hold the lock while declaring: that asks for more.
             let Some(step) = locked(&self.shared.targets).settle(next, self.info()) else {
                 break;
             };
@@ -893,8 +827,6 @@ impl Scope {
                     origins,
                     problems,
                 }) => {
-                    // The root gets the type whatever is wrong, as it does
-                    // inside a function, and the deployer says what is.
                     for problem in problems {
                         self.refuse(problem);
                     }
@@ -936,7 +868,6 @@ impl Scope {
     /// with `refusal(first holder, second holder, target)`, given their
     /// IDs, before anything is planned or built. Claiming it again for the
     /// same holder changes nothing.
-    // A program built to run as a function checks nothing.
     #[cfg_attr(spelter_function, allow(unused_variables))]
     pub fn claim_alone<R: Resource, S>(
         &self,
@@ -970,7 +901,6 @@ impl Scope {
     /// checked; a saved plan cannot be edited without its approval failing.
     /// What must hold for every document, whoever wrote it, the provider
     /// refuses while planning or applying.
-    // A program built to run as a function checks nothing.
     #[cfg_attr(spelter_function, allow(unused_variables))]
     pub fn require<R: Resource, S>(
         &self,
@@ -986,8 +916,6 @@ impl Scope {
         });
     }
 
-    /// Refuse the program for each requirement the resource it settled on
-    /// does not meet.
     #[cfg(not(spelter_function))]
     fn check_required(&self, settled: &std::collections::HashMap<String, String>) {
         let required = std::mem::take(&mut *locked(&self.shared.required));
@@ -997,7 +925,6 @@ impl Scope {
                 .get(&requirement.target)
                 .unwrap_or(&requirement.target);
             let prop = locked(&self.shared.declared).prop(target, requirement.prop);
-            // A grant asked for twice asks the same of its target.
             if let Some(refusal) = (requirement.check)(target, prop.as_ref())
                 && refused.insert(refusal.clone())
             {
@@ -1006,8 +933,6 @@ impl Scope {
         }
     }
 
-    /// Refuse a resource claimed alone by two holders, now that every
-    /// target has settled.
     #[cfg(not(spelter_function))]
     fn check_alone(&self, settled: &std::collections::HashMap<String, String>) {
         let mut holders: BTreeMap<String, String> = BTreeMap::new();
@@ -1026,8 +951,6 @@ impl Scope {
         }
     }
 
-    /// Record a mistake in the program, for the deployer to report. A
-    /// function only runs what a deploy accepted, so it reports none.
     fn refuse(&self, error: String) {
         #[cfg(not(spelter_function))]
         locked(&self.shared.declared).errors.push(error);
@@ -1035,9 +958,6 @@ impl Scope {
         let _ = error;
     }
 
-    /// A mistake that work at the settle step found. The deployer reports
-    /// it with the others. A running function stops with it, since what it
-    /// would run is not what was deployed.
     fn fail(&self, error: crate::Error) {
         if self.is_runtime() {
             locked(&self.shared.failed).get_or_insert(error);
@@ -1050,8 +970,6 @@ impl Scope {
         }
     }
 
-    /// The code of the function this process is, if the program declared
-    /// it. If settling failed, running it fails with the reason.
     pub(crate) fn take_run(&self) -> Option<Run> {
         if let Some(error) = locked(&self.shared.failed).take() {
             return Some(Box::new(move || Box::pin(async move { Err(error) })));
@@ -1060,9 +978,6 @@ impl Scope {
     }
 }
 
-/// The first prop built from a secret that the resource reads as plain
-/// data. Types keep most of these out; this catches a secret exposed by
-/// hand, for example inside `Output::map`.
 #[cfg(not(spelter_function))]
 fn plain_prop_with_secret<R: Resource>(resource: &R) -> Option<&str> {
     use spelter_core::{Data, Hidden, Marked, Tree};
@@ -1073,7 +988,6 @@ fn plain_prop_with_secret<R: Resource>(resource: &R) -> Option<&str> {
         .filter(|(_, value)| crate::value::holds_secret(value))
         .map(|(name, _)| name.as_str())
         .find(|name| {
-            // Hand the props one secret and see whether they refuse it.
             let probe: Data = Tree::Map(
                 [(
                     name.to_string(),

@@ -1,6 +1,3 @@
-//! CLI extensions available before a program declares any resources.
-//! Providers register static metadata. Only the selected callback runs.
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -144,8 +141,6 @@ pub struct ProviderBuild {
 
 inventory::collect!(ProviderBuild);
 
-/// Run every linked provider's standalone build, and say whether any of
-/// them built something.
 pub(crate) async fn provider_builds(
     app: &crate::App,
     stage: &str,

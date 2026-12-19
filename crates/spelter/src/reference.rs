@@ -1,6 +1,3 @@
-//! Typed reads of another deployed stack. Neither a reference nor its
-//! outputs register an owned resource in the consumer.
-
 use crate::value::Later;
 use crate::{Attrs, Output, Resource};
 use spelter_core::{External, Source, Tree};

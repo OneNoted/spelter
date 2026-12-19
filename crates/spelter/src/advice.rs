@@ -1,9 +1,5 @@
-//! What a refusal tells a Rust program to write. The engine says what is
-//! wrong and hands the advice over as data; these are its words in Rust.
-
 use spelter_engine::{Advice, Deletion};
 
-/// The advice in the words of this SDK and its command line.
 pub(crate) fn rust(advice: &Advice) -> String {
     match advice {
         Advice::Rename { id, old } => format!(
@@ -89,7 +85,6 @@ pub(crate) fn rust(advice: &Advice) -> String {
     }
 }
 
-/// A sentence that begins with `words`.
 fn sentence(words: &str) -> String {
     let mut chars = words.chars();
     match chars.next() {
@@ -98,8 +93,6 @@ fn sentence(words: &str) -> String {
     }
 }
 
-/// How `renamed_from` on the resource `id` names the ID `old`: relative to
-/// the scope of `id` where they share it, from the root otherwise.
 fn relative(id: &str, old: &str) -> String {
     let scope = |id: &str| id.rsplit_once('/').map(|(scope, _)| scope.to_owned());
     match (scope(id), scope(old)) {
@@ -126,7 +119,6 @@ mod tests {
         assert!(advice("moved", "old/data").ends_with(".renamed_from(\"/old/data\")"));
     }
 
-    /// Every kind of advice, with each deletion it can be about.
     fn every() -> Vec<Advice> {
         let deletions = [
             Deletion::Replaced { keep: true },
@@ -182,8 +174,6 @@ mod tests {
         all
     }
 
-    /// The engine's own words name no language's syntax and no command
-    /// line; these name Rust's and the command line's.
     #[test]
     fn the_engine_speaks_plainly_and_the_sdk_in_rust() {
         for advice in &every() {
@@ -198,7 +188,6 @@ mod tests {
                     && !plain.contains("elan"),
                 "{plain}"
             );
-            // The same words only where nothing is to be written.
             if rust(advice) == plain {
                 for written in ["say", "kept", "protection", "adoption", "state"] {
                     assert!(!plain.contains(written), "{plain}");
@@ -207,11 +196,6 @@ mod tests {
         }
     }
 
-    /// Advice never offers what the next plan refuses: a replacement that
-    /// takes its old object's place cannot keep that object, and what
-    /// state decides must be deployed before a removal or destroy reads
-    /// it. A destroy of the stage does not ask to declare again what the
-    /// program may still declare.
     #[test]
     fn advice_offers_only_what_the_next_plan_accepts() {
         for advice in every() {
@@ -227,8 +211,6 @@ mod tests {
                         assert!(!words.contains("Declare"), "{words}");
                         assert!(words.contains("before destroying the stage"), "{words}");
                     }
-                    // The program declares it and says now: nothing to
-                    // deploy first, and nothing to keep but by the update.
                     Deletion::Updated => {
                         assert!(
                             !words.contains("first") && !words.contains(".retain()"),
@@ -252,7 +234,6 @@ mod tests {
                         }
                         Deletion::Updated => assert!(!words.contains(".retain()"), "{words}"),
                     }
-                    // What state keeps goes only once its word is deployed.
                     if !declared {
                         assert!(words.contains(".destroy() first"), "{words}");
                     }
@@ -265,8 +246,6 @@ mod tests {
                 ..
             } = &advice
             {
-                // Stopping to declare what is retained forgets it, and the
-                // plan would still keep it.
                 assert!(words.contains(".destroy(), then stop declaring"), "{words}");
             }
         }

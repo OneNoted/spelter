@@ -1,14 +1,3 @@
-//! A binding declares the access and configuration a runtime client needs.
-//!
-//! During declaration the provider reads the grants for each field. At
-//! startup, the runtime supplies those fields to the handler. For example,
-//! a Lambda given `s3::GetObject<Photos>` can call `get` on that field.
-//! A call to `put` fails to compile. Code that constructs a separate SDK
-//! client uses the credentials available to that process.
-//!
-//! A grant's `allow` statements are what the host must enforce. Its
-//! human-readable label helps explain the request.
-
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -33,7 +22,6 @@ pub trait Host: 'static {
     type Env: 'static;
 }
 
-/// One capability as a program declared it.
 #[derive(Clone)]
 pub(crate) struct Granted {
     owner: Option<Arc<()>>,
@@ -131,7 +119,6 @@ impl<H: Host> Grant<H, Group> {
         self.field_at(name, grant, std::panic::Location::caller())
     }
 
-    /// The derive macro supplies the location of the field identifier.
     #[doc(hidden)]
     pub fn field_at<W>(
         mut self,
@@ -159,9 +146,6 @@ impl<H: Host> Grant<H, Group> {
     }
 }
 
-/// Field names that start with this are a host's: a handler's bindings
-/// cannot use them, and a host puts what it adds beside them under one,
-/// with [`Given::nest`].
 const RESERVED: &str = "@";
 
 /// What a resource's code is given: every capability, by the path of the
@@ -260,7 +244,6 @@ impl Given {
         Ok(given)
     }
 
-    /// True when nothing is given.
     pub fn is_empty(&self) -> bool {
         self.by_field.is_empty()
     }
@@ -565,7 +548,6 @@ impl Wiring for Group {
     fn from_part(part: Option<PartHandle>, path: String) -> Result<Self> {
         match part {
             Some(PartHandle(Part::Many(fields))) => Ok(Group { fields, path }),
-            // A struct with no bindings beneath it has nothing wired.
             None => Ok(Group {
                 fields: BTreeMap::new(),
                 path,
@@ -649,8 +631,6 @@ pub fn allowed<H: Host>(
     Ok((allow, wiring))
 }
 
-/// The bytes of a struct's field list, for the section a WebAssembly
-/// build of `#[derive(Bindings)]` records.
 #[doc(hidden)]
 pub const fn __contract_bytes<const N: usize>(text: &str) -> [u8; N] {
     let bytes = text.as_bytes();
@@ -684,7 +664,6 @@ pub enum BindingContract {
 }
 
 impl BindingContract {
-    // Check the whole tree before a connector can open its first client.
     fn check(&self, part: Option<&Part>, path: &str) -> Result<()> {
         let join = |field: &str| {
             if path.is_empty() {
@@ -811,16 +790,6 @@ pub trait Bindings<H: Host>: Sized + 'static {
 )]
 pub trait Keeps<Rule>: 'static {}
 
-/// That every field of a struct that derives [`Bindings`] is a binding, as
-/// the derive writes it. Not for use by hand; a compiler message names it
-/// only in the chain that leads to the field that is not one.
-///
-/// The derive puts what each field must be in this trait's implementation,
-/// and the struct's `Bindings` asks only for this. When a field's type does
-/// not resolve, such as one behind a feature that is off, the compiler
-/// reports that once, here, and the struct's `Bindings` stays whole: its
-/// signatures need nothing worked out from the broken field, so no second
-/// error points elsewhere.
 #[doc(hidden)]
 pub trait BindingFields<H: Host>: Sized + 'static {
     const __CONTRACT: BindingContract;
