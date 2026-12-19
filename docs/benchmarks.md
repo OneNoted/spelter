@@ -193,19 +193,15 @@ concurrent host load (21.15–25.69). Single fresh runs of `links` dropped from
   parallel in `cargo spelter dev` hid the ~14.5 s Wasm build inside the ~20 s
   native build (-10 to -16 s cold). Disabling esbuild bundling for
   self-contained local modules cut Wrangler startup by ~0.5 s.
-- **Serving a handler edit before the native rebuild finishes**: the native
-  program and the Wasm module are always both rebuilt. Where a scan of the
-  source says the edit lies inside Worker handler bodies or `#[cfg(test)]`
-  blocks, the module is served as soon as it is ready, after the program as
-  last built has been run against it (`SPELTER_PREBUILT_MODULE`) to check
-  every binding. The scan is a hint: the rebuilt program then runs too, and
-  what it declares replaces what was served if the two differ. This cut
-  Worker starter edits from ~1.09 s to 0.84 s and `edge` edits from ~1.88 s
-  to 1.40 s (0.839 s and 1.414 s measured again on 18 December with the
-  rebuild always run, nine edits each, no failed poll). Serving early on
-  every edit would be as fast, but an edit to a handler and the program
-  together would then answer requests with new code and old settings; the
-  reload test refuses that.
+- **19 December 2026.** We removed the Rust source scanner that let Wrangler
+  serve a handler edit before the native build finished. Reloads now wait for
+  both parallel builds. Against the 18 December repeat, median edit time
+  rose from 0.839 s to 1.093 s for the Worker starter (+0.254 s, range
+  1.056–1.251 s, load 9.29–12.36) and from 1.414 s to 2.004 s for
+  `edge` (+0.590 s, range 1.835–2.335 s, load 9.80–12.26). Each app
+  had nine edits over three warm sessions and no failed edit polls.
+  For `edge`, put a dummy `EDGE_WRITE_TOKEN` in the scratch project's
+  `.env` so reloads can read it.
 - **Caching kind checks, CA bundle and OCI archives, direct `ctr` import,
   and 100 ms initial rollout polling**: eliminated repeated 330 ms `kind get
   kubeconfig` calls, repeated OCI archive packing within a deploy, and the

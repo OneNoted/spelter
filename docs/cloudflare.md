@@ -314,8 +314,10 @@ and Workers AI, AI Search and Vectorize answer from
 [recorded calls](workers-ai.md#local-fixture-format). Wrangler serves the
 Worker named after `dev`, else a public one, on the port; the others are
 reached through their service bindings. No credentials, no account, no
-application `wrangler.toml` or `.dev.vars`. Edits rebuild the module and
-reload Wrangler on the same URL; editing the fixtures reloads too.
+application `wrangler.toml` or `.dev.vars`. Source edits rebuild the native
+program and the Wasm module in parallel. Wrangler reloads on the same URL
+once both builds succeed and the source still matches. Fixture-only edits
+reuse the last successful builds when available.
 
 Schedules do not run by themselves in local Wrangler, and Wrangler's own
 advice reaches only the first Worker of a session. When it is ready, `dev`
