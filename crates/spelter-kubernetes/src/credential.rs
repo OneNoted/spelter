@@ -16,7 +16,7 @@ use spelter::{Apply, Delete, Forecast, Found, Identity, Observe, Planning, Provi
 use spelter::{Error, Handle, ResourceExt, Result, bail};
 
 #[cfg(not(spelter_function))]
-use crate::manifest::OWNER;
+use crate::manifest::{OWNER, STACK};
 use crate::{Kubernetes, Namespace};
 
 #[spelter::resource("Kubernetes.RandomSecret", attrs = RandomSecretAttrs, provider = Kubernetes)]
@@ -268,10 +268,13 @@ impl Provider<RandomSecret> for Kubernetes {
             string_data: Some(keys),
             metadata: ObjectMeta {
                 name: Some(name.clone()),
-                annotations: Some(BTreeMap::from([(
-                    OWNER.to_owned(),
-                    req.identity.instance.to_owned(),
-                )])),
+                annotations: Some(BTreeMap::from([
+                    (OWNER.to_owned(), req.identity.instance.to_owned()),
+                    (
+                        STACK.to_owned(),
+                        crate::object::Owner::from(req.identity).stack(),
+                    ),
+                ])),
                 ..Default::default()
             },
             ..Default::default()
@@ -289,6 +292,10 @@ impl Provider<RandomSecret> for Kubernetes {
                 .uid()
                 .ok_or_else(|| Error::invalid("missing Secret UID"))?,
         })
+    }
+
+    async fn exists(&self, destination: Option<&str>, addresses: &[String]) -> Result<Vec<bool>> {
+        <Self as Provider<crate::Object>>::exists(self, destination, addresses).await
     }
 
     /// What Kubernetes deletes along with the Secret: what names it as
@@ -317,7 +324,7 @@ impl Provider<RandomSecret> for Kubernetes {
             &target.props.name,
         );
         let finalizers = meta.metadata.finalizers.clone().unwrap_or_default();
-        let stack = format!("{}/{}", target.identity.stack, target.identity.stage);
+        let stack = crate::object::Owner::from(target.identity).stack();
         self.owned_contents(read, stack, (&uid, &address, &finalizers))
             .await
     }

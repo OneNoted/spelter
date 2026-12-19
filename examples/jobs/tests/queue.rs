@@ -1484,3 +1484,41 @@ async fn replacing_a_queue_moves_the_old_mapping_despite_environment_drift() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn adoption_respects_the_stack_and_stage_on_aws_resources() -> spelter::Result<()> {
+    use spelter::ResourceExt;
+    use spelter_aws::{logs, s3};
+    let config = spelter_aws::emulator::config().await?;
+    let name = format!("owned-{}", std::process::id());
+    let app = |stack: &str| {
+        let name = name.clone();
+        Stack::new(stack)
+            .provide(spelter_aws::Aws::from_config(config.clone()))
+            .state(MemoryState::new())
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    cx.add(s3::Bucket::new("Bucket").name(name.clone()));
+                    cx.add(sqs::Queue::<String>::new("Queue").name(name.clone()));
+                    cx.add(logs::Group::new("Group", name).destroy());
+                    Ok(())
+                }
+            })
+    };
+    let options = Options::stage("test");
+    let owner = app("first");
+    owner.deploy(&options).await?;
+    for (stack, stage) in [("second", "test"), ("first", "other")] {
+        let mut adopt = Options::stage(stage);
+        adopt.adopt = true;
+        let error = app(stack).plan(&adopt).await.err().unwrap().to_string();
+        for resource in ["Bucket", "Queue", "Group"] {
+            assert!(error.contains(resource), "{error}");
+        }
+        assert!(error.contains("held by stack first, stage test"), "{error}");
+    }
+    owner.destroy(&options).await?;
+    Ok(())
+}

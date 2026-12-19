@@ -351,6 +351,115 @@ mod consumers {
     use std::future::Future;
 
     #[tokio::test]
+    async fn saved_destroy_allows_a_delivery_that_already_ended() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(jobs));
+        });
+        let options = Options::stage("prod");
+        prebuilt(app.deploy(&options)).await.unwrap();
+        let (plan, saved) = prebuilt(app.review_destroy(&options)).await.unwrap();
+        assert!(plan.render(false).contains("delivery from queue"));
+        let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+        let script = account
+            .lock()
+            .unwrap()
+            .scripts
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let waits = cloud.worker_contents(Some(&script)).await.unwrap().waits;
+        let addresses = [waits[0].address.clone()];
+        let exists =
+            || <Cloudflare as spelter::Provider<Worker<()>>>::exists(&cloud, None, &addresses);
+        assert_eq!(exists().await.unwrap(), [true]);
+        account.lock().unwrap().consumers.clear();
+        assert_eq!(exists().await.unwrap(), [false]);
+        prebuilt(app.apply_saved(&saved, saved.digest(), false))
+            .await
+            .unwrap();
+        assert!(account.lock().unwrap().scripts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn adoption_refuses_a_namespace_replaced_after_review() {
+        use spelter::futures::future::BoxFuture;
+        struct Swap(std::sync::Arc<std::sync::Mutex<simulator::Account>>);
+        impl spelter::Approver for Swap {
+            fn plan<'a>(&'a self, plan: &'a spelter::Plan) -> BoxFuture<'a, bool> {
+                assert_eq!(plan.change("Data").unwrap().action, Action::Adopt);
+                let mut account = self.0.lock().unwrap();
+                let original = account.kv.remove("original").unwrap();
+                account.kv.insert("replacement".into(), original);
+                Box::pin(async { true })
+            }
+            fn amendment<'a>(&'a self, _: spelter::Amendment<'a>) -> BoxFuture<'a, bool> {
+                panic!()
+            }
+        }
+        let (server, account) = simulator::account().await;
+        account.lock().unwrap().kv.insert(
+            "original".into(),
+            simulator::Kv {
+                title: "shared".into(),
+                jurisdiction: None,
+            },
+        );
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(kv::Namespace::new("Data").title("shared"));
+        });
+        let mut options = Options::stage("prod");
+        options.adopt = true;
+        let error = app
+            .deploy_with(&options, &spelter::Silent, &Swap(account.clone()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Plan again"), "{error}");
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn adoption_refuses_an_existing_worker_at_plan_time() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"success":true,"result":{"tags":[],"deployments":[]}}),
+            ))
+            .mount(&server)
+            .await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(serve).adopt());
+        });
+        let error = prebuilt(app.plan(&Options::stage("prod")))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("another name"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn drift_reports_a_private_worker_exposed_on_workers_dev() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(serve));
+        });
+        let options = Options::stage("prod");
+        prebuilt(app.deploy(&options)).await.unwrap();
+        account
+            .lock()
+            .unwrap()
+            .scripts
+            .values_mut()
+            .next()
+            .unwrap()
+            .workers_dev = true;
+        let drift = prebuilt(app.drift(&options)).await.unwrap();
+        assert_eq!(drift.resources["Api"], spelter::Drift::Changed);
+    }
+
+    #[tokio::test]
     async fn one_worker_consumes_two_queues_each_with_its_own_settings() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();

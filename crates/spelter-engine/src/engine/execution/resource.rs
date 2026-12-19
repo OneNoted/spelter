@@ -372,6 +372,9 @@ impl Engine<'_> {
                 _ => action,
             };
             let adopting = target.observed.as_ref().is_some_and(|obj| !obj.is_ours());
+            if decided.adoption.is_some() && !adopting {
+                return Err(Error::conflict("the adoption target changed. Plan again"));
+            }
             if adopting && rows.repair.is_some() {
                 let kept = target.observed.as_ref().is_some_and(|found| {
                     matches!(found.holder, spelter_core::Holder::Generation(_))
@@ -471,7 +474,10 @@ impl Engine<'_> {
                             identity: identity(&target.instance),
                             inputs: &inputs,
                             prior: None,
-                            attrs: target.observed.as_ref().map(|found| &found.attrs),
+                            attrs: decided
+                                .adoption
+                                .as_ref()
+                                .or_else(|| target.observed.as_ref().map(|found| &found.attrs)),
                         },
                     )
                 })

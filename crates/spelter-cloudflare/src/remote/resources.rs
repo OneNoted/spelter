@@ -279,12 +279,22 @@ impl Cloudflare {
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
         match R::find(api, &account, &name, request.attrs).await? {
-            None if request.prior.is_some() => Err(Error::not_found(format!(
+            None if request.prior.is_some() || request.adopting => Err(Error::not_found(format!(
                 "{name} no longer exists. Plan again to create it"
             ))),
             None => R::create(api, &account, &name, request.props).await,
             Some(found) => {
-                let owned = Self::owns::<R>(
+                if request.adopting {
+                    if request
+                        .attrs
+                        .is_none_or(|recorded| !R::same(&found, recorded))
+                    {
+                        return Err(Error::conflict(format!(
+                            "{} {name} changed since adoption was approved. Plan again",
+                            R::TYPE
+                        )));
+                    }
+                } else if !Self::owns::<R>(
                     api,
                     &account,
                     request.identity,
@@ -292,8 +302,8 @@ impl Cloudflare {
                     &found,
                     request.attrs,
                 )
-                .await?;
-                if !owned && !request.adopting {
+                .await?
+                {
                     return Err(replaced::<R>(&found, request.attrs)
                         .unwrap_or_else(|| not_ours::<R>(R::found_name(&found))));
                 }

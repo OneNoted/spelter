@@ -430,7 +430,13 @@ impl Service {
         Ok(Some(if owned {
             Found::ours(attrs)
         } else {
-            Found::foreign(attrs)
+            Found {
+                attrs,
+                holder: Holder::Claimed(format!(
+                    "the owner of Worker {} (choose another name or remove the existing script first)",
+                    self.name
+                )),
+            }
         }))
     }
 }

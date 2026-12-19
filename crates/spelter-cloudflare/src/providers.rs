@@ -336,6 +336,17 @@ impl Provider<Consumer> for Cloudflare {
         self.consumer_apply(request).await
     }
 
+    async fn exists(&self, destination: Option<&str>, addresses: &[String]) -> Result<Vec<bool>> {
+        if self.is_local() || destination.is_some() {
+            return Ok(vec![true; addresses.len()]);
+        }
+        let deliveries = self.worker_contents(None).await?.waits;
+        Ok(addresses
+            .iter()
+            .map(|address| deliveries.iter().any(|d| d.address == *address))
+            .collect())
+    }
+
     async fn contents(&self, request: Delete<'_, Consumer>) -> Result<spelter::Contents> {
         if self.is_local() {
             return Ok(Default::default());
@@ -435,11 +446,15 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         Ok(forecast)
     }
 
+    async fn exists(&self, destination: Option<&str>, addresses: &[String]) -> Result<Vec<bool>> {
+        <Self as Provider<Consumer>>::exists(self, destination, addresses).await
+    }
+
     async fn contents(&self, request: Delete<'_, Worker<B>>) -> Result<spelter::Contents> {
         if self.is_local() {
             return Ok(Default::default());
         }
-        self.worker_contents(&crate::remote::script_name(request.identity))
+        self.worker_contents(Some(&crate::remote::script_name(request.identity)))
             .await
     }
 

@@ -602,7 +602,9 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 15);
     }
 
-    for released in [false, true] {
+    for number in [201, 202, 235, 236] {
+        book.next = number;
+        let released = matches!(number, 202 | 235);
         let (t, a) = book.names();
         let name = format!("{t}-disk");
         let mut disk = json!({"apiVersion":"v1","kind":"PersistentVolume",
@@ -612,6 +614,15 @@ pub(super) fn more(book: &mut Book) {
         let mut initial = disk.clone();
         disk["spec"]["claimRef"] = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","namespace":a,
             "name":"gone","uid":"00000000-0000-0000-0000-000000000001"});
+        if number == 236 {
+            book.in_namespace(
+                "create a Delete volume with a missing claim UID",
+                vec![],
+                Op::Deploy(vec![obj("disk", None, disk, Some(Pol::Destroy))]),
+                "under Delete can delete the volume and its data",
+            );
+            continue;
+        }
         if released {
             initial = disk.clone();
             initial["spec"]["persistentVolumeReclaimPolicy"] = json!("Retain");
@@ -625,15 +636,20 @@ pub(super) fn more(book: &mut Book) {
                 "wait --for=jsonpath={{.status.phase}}=Released pv/{name} --timeout=60s"
             )));
         }
+        if number == 235 {
+            disk["spec"].as_object_mut().unwrap().remove("claimRef");
+        }
         book.add(
-            if released {
+            if number == 235 {
+                "clear a claim UID while switching to Delete"
+            } else if released {
                 "switch a released volume from Retain to Delete"
             } else {
                 "set a Delete volume's claimRef to a missing UID"
             },
             setup,
             Op::Deploy(vec![obj("disk", None, disk, Some(Pol::Destroy))]),
-            if released {
+            if number == 202 {
                 "the released volume's reclaim policy changes to Delete"
             } else {
                 "under Delete can delete the volume and its data"
@@ -700,7 +716,10 @@ pub(super) fn more(book: &mut Book) {
     replace_set(book, "Delete", "Delete");
     replace_set(book, "Delete", "Retain");
     book.next = 225;
-    for source in ["Deployment", "StatefulSet", "ConfigMap"] {
+    for source in ["Deployment", "StatefulSet", "ConfigMap", "new reader"] {
+        if source == "new reader" {
+            book.next = 229;
+        }
         let (t, a) = book.names();
         let scale = source == "StatefulSet";
         let initial = match source {
@@ -730,9 +749,13 @@ pub(super) fn more(book: &mut Book) {
             };
             setup.push(Step::Create(pvc(&t, claim, Some(&a), vec![owns])));
         }
-        setup.push(Step::Deploy(vec![parent(initial), reader]));
+        if source == "new reader" {
+            setup.push(Step::Bind(a.clone(), claim.into()));
+        } else {
+            setup.push(Step::Deploy(vec![parent(initial), reader]));
+        }
         book.add(
-            format!("{source} takes a bound claim mounted by a kept Deployment"),
+            format!("remove or scale a parent of a claim mounted by a kept Deployment ({source})"),
             setup,
             Op::Deploy(next),
             if scale {
@@ -742,6 +765,94 @@ pub(super) fn more(book: &mut Book) {
             },
         );
     }
+    let reader = |tag: &str, ns: &str| {
+        let mut pod = super::pod(tag, "reader", false);
+        pod["metadata"]["namespace"] = json!(ns);
+        pod["spec"]["volumes"] =
+            json!([{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]);
+        pod["spec"]["containers"] = json!([super::container(&["data"])]);
+        pod
+    };
+    let ready = |ns: &str| {
+        kubectl(&format!(
+            "-n {ns} wait --for=condition=Ready pod/reader --timeout=120s"
+        ))
+    };
+    book.next = 230;
+    let (t, a) = book.names();
+    book.in_namespace(
+        "remove a mounted claim without permission to list Pods",
+        vec![
+            Step::Deploy(vec![obj(
+                "data",
+                Some(&a),
+                pvc(&t, "data", None, vec![]),
+                Some(Pol::Destroy),
+            )]),
+            Step::Create(reader(&t, &a)),
+            ready(&a),
+        ],
+        Op::Deploy(vec![]),
+        "cannot list Pods",
+    );
+    restricted(book, "=pods");
+    book.next = 233;
+    let (t, a) = book.names();
+    let mut reader = reader(&t, &a);
+    reader["metadata"]["ownerReferences"] = json!([
+        owner("v1", "ConfigMap", "configmaps", &a, "gone", true),
+        map_owner(&a, "stay")
+    ]);
+    book.in_namespace(
+        "a kept second owner keeps the Pod mounting a claim",
+        vec![
+            Step::Deploy(vec![obj(
+                "gone",
+                Some(&a),
+                cm(&t, "gone", None, vec![]),
+                Some(Pol::Destroy),
+            )]),
+            Step::Create(cm(&t, "stay", Some(&a), vec![])),
+            Step::Create(pvc(&t, "data", Some(&a), vec![map_owner(&a, "gone")])),
+            Step::Create(reader),
+            ready(&a),
+        ],
+        Op::Deploy(vec![]),
+        "data cannot be deleted while core/ConfigMap/",
+    );
+    book.next = 231;
+    let generated = |ns: &str| Decl::Generated {
+        name: "creds".into(),
+        ns: ns.into(),
+    };
+    let (t, a) = book.names();
+    book.add(
+        "destroy a namespace holding another stack's generated Secret",
+        vec![
+            Step::Deploy(vec![dedicated(&a, Some(Pol::Destroy))]),
+            Step::DeployAs(format!("{t}b"), vec![generated(&a)]),
+        ],
+        Op::Destroy,
+        "held by stack",
+    );
+    let (t, a) = book.names();
+    book.in_namespace(
+        "a generated Secret's child disappears before saved removal",
+        vec![
+            Step::Deploy(vec![generated(&a)]),
+            secret(
+                &t,
+                "child",
+                &a,
+                vec![owner("v1", "Secret", "secrets", &a, "creds", false)],
+            ),
+        ],
+        Op::Saved(
+            vec![],
+            vec![kubectl(&format!("-n {a} delete secret child"))],
+        ),
+        "go",
+    );
 }
 
 fn replace_set(book: &mut Book, initial: &str, policy: &str) {

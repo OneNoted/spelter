@@ -347,6 +347,7 @@ impl Engine<'_> {
                 after: Vec::new(),
             });
             decided.push(Decided {
+                adoption: None,
                 takes: Default::default(),
                 instance: row.current().instance().to_owned(),
                 delete_first: false,

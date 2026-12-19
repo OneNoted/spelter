@@ -617,19 +617,25 @@ pub fn all() -> Vec<Scenario> {
             Op::Deploy(vec![]),
             "go",
         );
-        let (t, a) = book.names();
-        book.in_namespace(
-            "remove Pod: bound claim it owns, made by hand",
-            vec![
-                Step::Create(pvc(&t, "data", Some(&a), vec![])),
-                Step::Bind(a.clone(), "data".into()),
-                deploy_one("runner", &a, pod(&t, "runner", false)),
-                Step::Patch("pvc".into(), a.clone(), "data".into(),
-                    json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false)]}})),
-            ],
-            Op::Deploy(vec![]),
-            "(the data in it)",
-        );
+        for controller in [false, true] {
+            if controller {
+                book.next = 234;
+            }
+            let (t, a) = book.names();
+            book.in_namespace(
+                format!("remove Pod: bound claim it owns, made by hand, controller = {controller}"),
+                vec![
+                    Step::Create(pvc(&t, "data", Some(&a), vec![])),
+                    Step::Bind(a.clone(), "data".into()),
+                    deploy_one("runner", &a, pod(&t, "runner", false)),
+                    Step::Patch("pvc".into(), a.clone(), "data".into(),
+                        json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",controller)]}})),
+                ],
+                Op::Deploy(vec![]),
+                "(the data in it)",
+            );
+        }
+        book.next = 27;
         let (t, a) = book.names();
         book.in_namespace(
             "remove Pod with ephemeral volume",

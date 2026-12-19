@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use spelter::{Artifact, Error, Found, Identity, Result};
 
 use super::api::Api;
-use super::{Cloudflare, ScriptAttrs, Service};
+use super::{Cloudflare, Service};
 use crate::binding::{Allow, Binding, QUEUES_VAR, Secrets, queue_handlers};
 use crate::worker::{WorkerAttrs, WorkerProps};
 
@@ -191,24 +191,21 @@ impl Cloudflare {
         let Some(found) = service.observe(api).await? else {
             return Ok(None);
         };
-        let attrs = |script: ScriptAttrs| -> Result<WorkerAttrs> {
-            Ok(WorkerAttrs {
-                url: None,
-                digest: script.digest.unwrap_or_default(),
-                owner: service.owner.clone(),
-                service: service_name(&service.name, props),
-                version: script.version,
-                account_id: Some(account.clone()),
-                config: None,
-                public: script.workers_dev && props.public,
-                fixtures: None,
-                name: service.name.clone(),
-            })
+        let script = found.attrs;
+        let attrs = WorkerAttrs {
+            url: self
+                .worker_url(&service.name, props.public && script.workers_dev)
+                .await?,
+            digest: script.digest.unwrap_or_default(),
+            owner: service.owner,
+            service: service_name(&service.name, props),
+            version: script.version,
+            account_id: Some(account),
+            config: None,
+            public: script.workers_dev,
+            fixtures: None,
+            name: service.name,
         };
-        let mut attrs = attrs(found.attrs)?;
-        if attrs.public {
-            attrs.url = self.worker_url(&attrs.name, true).await?;
-        }
         Ok(Some(Found {
             attrs,
             holder: found.holder,

@@ -217,6 +217,20 @@ impl Rows<'_> {
             let place = inside.destination.clone().or(place.map(str::to_owned));
             Going::Object(place, address.to_owned())
         };
+        for wait in &contents.waits {
+            if !self.shown.contains(&at(wait, &wait.address))
+                && wait
+                    .with
+                    .iter()
+                    .all(|with| self.shown.contains(&at(wait, with)))
+            {
+                let blocked = wait.with.first().map_or(own, String::as_str);
+                return Err(Error::conflict(format!(
+                    "{blocked} cannot be deleted while {} is still there. Plan again",
+                    wait.address
+                )));
+            }
+        }
         let changed: Vec<&str> = contents
             .objects
             .iter()

@@ -880,6 +880,7 @@ impl Change {
 /// One declared resource, as the plan decided it.
 #[derive(Clone, Debug)]
 pub(crate) struct Decided {
+    pub(crate) adoption: Option<Value>,
     /// Fresh instance to use unless the resolved address belongs to a saved generation.
     pub(crate) instance: String,
     /// For a replacement: delete the old generation first.
