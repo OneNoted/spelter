@@ -2,6 +2,8 @@
 import json
 import os
 import secrets
+import signal
+import socket
 from pathlib import Path
 import subprocess
 import tempfile
@@ -40,6 +42,20 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
         error = run("notes", *args, ok=False, AWS_REGION=region, AWS_EC2_METADATA_DISABLED="true",
                     AWS_ENDPOINT_URL="http://127.0.0.1:1", NOTES_WRITE_TOKEN="test")
         assert "Check the selected AWS profile and region" in error and "no credentials found" not in error, error
+
+    with socket.create_server(("127.0.0.1", 0)) as local:
+        local.settimeout(10)
+        pending = dict(env, NOTES_WRITE_TOKEN="test", AWS_REGION="eu-north-1", AWS_ACCESS_KEY_ID="test",
+                       AWS_ENDPOINT_URL=f"http://127.0.0.1:{local.getsockname()[1]}")
+        with subprocess.Popen([target / "notes", "deploy", "--yes"], cwd=root, env=pending,
+                              stderr=subprocess.PIPE, text=True) as deploy:
+            try:
+                with local.accept()[0]:
+                    deploy.send_signal(signal.SIGINT)
+                    error = deploy.communicate(timeout=10)[1]
+                assert deploy.returncode == 130 and "Repeat the same deploy" in error, error
+            finally:
+                deploy.kill()
 
     metadata = json.loads(run("notes", "providers"))
     assert metadata["auth"]["aws"]["profiles"] and metadata["auth"]["aws"]["login"]
