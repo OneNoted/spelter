@@ -55,18 +55,6 @@ impl Providers {
         self.defaults.contains(kind)
     }
 
-    /// Register a separate local implementation. A missing local provider
-    /// must never silently select the live one.
-    pub fn add_local(&mut self, providers: Providers) -> Result<()> {
-        self.configure(
-            ProviderConfig {
-                local: true,
-                name: None,
-            },
-            providers,
-        )
-    }
-
     /// Install a full set of resource implementations for an explicit target.
     pub fn configure(&mut self, config: ProviderConfig, providers: Providers) -> Result<()> {
         self.configure_with(config, providers, crate::Advice::plain)
