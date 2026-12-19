@@ -144,35 +144,6 @@ impl Runtime {
         )
     }
 
-    pub(crate) fn rebind_props(
-        &self,
-        id: &str,
-        instance: &str,
-        before: &Sealed,
-        after: &mut Sealed,
-    ) -> Result<()> {
-        let Some(keys) = self.keys.as_ref().filter(|_| before != after) else {
-            return Ok(());
-        };
-        let location = Location::Inputs(id, instance);
-        let property = |path: &[Value]| {
-            let mut full = vec![Value::from("props")];
-            full.extend_from_slice(path);
-            full
-        };
-        let mut original = BTreeMap::new();
-        at_paths(before, &mut |seal, path| {
-            let digest = keys.open(seal, location, &property(path))?;
-            original.insert(seal.encoded().to_owned(), digest);
-            Ok(())
-        })?;
-        *after = at_paths(after, &mut |seal, path| {
-            let digest = original.get(seal.encoded()).ok_or_else(invalid)?;
-            keys.protect(digest, location, &property(path))
-        })?;
-        Ok(())
-    }
-
     fn transform(
         &self,
         seal: &Seal,
@@ -315,11 +286,7 @@ impl Runtime {
 
 impl crate::Providers {
     pub fn generator(&self, row: &Row) -> bool {
-        let config = row.current().provider();
-        self.canonical(row.kind(), config)
-            .ok()
-            .flatten()
-            .and_then(|kind| self.select(kind, config))
+        self.select(row.kind(), row.current().provider())
             .is_some_and(|provider| provider.generates_secrets())
     }
 
@@ -451,66 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_property_must_authenticate_before_a_provider_rename() -> Result<()> {
-        use spelter_core::{
-            Apply, BoxFuture, Data, Delete, Document, Observe, Observed, PlanRequest, Planned,
-            Provider, Upgrade,
-        };
-        struct Rename;
-        impl Provider for Rename {
-            fn version(&self) -> u32 {
-                1
-            }
-            fn upgrade(&self, mut record: Upgrade<'_>) -> Result<()> {
-                record.rename("legacy_token", "token")
-            }
-            fn observe<'a>(&'a self, _: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
-                unreachable!()
-            }
-            fn plan<'a>(&'a self, _: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
-                unreachable!()
-            }
-            fn apply<'a>(&'a self, _: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
-                unreachable!()
-            }
-            fn delete<'a>(&'a self, _: Delete<'a>) -> BoxFuture<'a, Result<()>> {
-                unreachable!()
-            }
-        }
-        let mut providers = crate::Providers::new();
-        providers.insert("Test", None, Arc::new(Rename));
-        let doc = Document::empty("app", "prod");
-        let runtime = futures::executor::block_on(
-            Runtime::instant()
-                .state_key([3; 32])
-                .generate("app", "prod"),
-        )?;
-        let location = Location::Inputs("Site", "retired");
-        let value = json!("value");
-        let migrate = |name| -> Result<_> {
-            let seal = runtime.fingerprint(&value, location, &[json!("props"), json!(name)])?;
-            let row = serde_json::from_value(json!({
-                "id":"Site","type":"Test","status":"live","retain":false,
-                "current":{"instance":"live","version":1,"attrs":{},"inputs":{"props":{}}},
-                "retired":[{"instance":"retired","props":{"legacy_token":{"$sealed":seal.encoded()}}}]
-            }))?;
-            crate::rename::resolve(&doc, &Row::index(vec![row])?, &providers, &runtime)
-        };
-        assert!(migrate("wrong").is_err());
-        let next = migrate("legacy_token")?.unwrap();
-        let props = next.rows["Site"].retired()[0].props();
-        let Tree::Leaf(seal) = props.get("token").unwrap() else {
-            panic!()
-        };
-        assert_eq!(
-            seal,
-            &runtime.fingerprint(&value, location, &[json!("props"), json!("token")])?
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn moves_and_schema_upgrades_require_the_original_authenticated_path() -> Result<()> {
+    fn a_move_requires_the_original_authenticated_path() -> Result<()> {
         let runtime = futures::executor::block_on(
             Runtime::instant()
                 .state_key([7; 32])
@@ -525,25 +433,6 @@ mod tests {
                 Tree::Leaf(seal.clone()),
             )]))
         };
-        let mut next = props("new");
-        assert!(
-            runtime
-                .rebind_props("Old", "a", &props("wrong"), &mut next)
-                .is_err()
-        );
-        assert!(
-            runtime
-                .rebind_props("Other", "a", &props("token"), &mut next)
-                .is_err()
-        );
-        runtime.rebind_props("Old", "a", &props("token"), &mut next)?;
-        let Tree::Leaf(after) = next.get("new").unwrap() else {
-            panic!()
-        };
-        assert_eq!(
-            after,
-            &runtime.fingerprint(&json!("private"), loc, &[json!("props"), json!("new")])?
-        );
         for to in ["New", "Scope/New"] {
             let mut row: Row = serde_json::from_value(json!({
                 "id":"Old","type":"Test","status":"live","retain":false,

@@ -471,19 +471,8 @@ pub struct Recorded {
 pub enum Transition {
     /// Move the logical address while preserving physical identities.
     Rename { id: String },
-    /// Migrate the current provider schema and reconcile the upgraded object.
-    Upgrade {
-        kind: String,
-        version: u32,
-        props: Sealed,
-        links: Vec<InputLink>,
-    },
-    /// Migrate only the properties needed to clean up an old generation.
-    UpgradeRetired {
-        instance: String,
-        version: u32,
-        props: Sealed,
-    },
+    /// Record a newer provider version and reconcile the object once.
+    Upgrade { version: u32 },
     /// Rewrite dependency edges simultaneously after a set of renames.
     Redirect { ids: Arc<BTreeMap<String, String>> },
     /// Bind an approval to an exact checkpoint, or strip it for hashing.
@@ -564,7 +553,6 @@ fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
     let name = match transition {
         Transition::Rename { .. } => "rename",
         Transition::Upgrade { .. } => "upgrade",
-        Transition::UpgradeRetired { .. } => "upgrade retired",
         Transition::Redirect { .. } => "redirect",
         Transition::Checkpoint { .. } => "checkpoint",
         Transition::Create { .. } => "create",
@@ -628,44 +616,12 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             }
             next
         }
-        (
-            Some(row),
-            Transition::Upgrade {
-                kind,
-                version,
-                props,
-                links,
-            },
-        ) if !kind.is_empty()
-            && version >= row.current.version
-            && (kind != row.kind || version > row.current.version) =>
-        {
+        (Some(row), Transition::Upgrade { version }) if version > row.current.version => {
             let mut next = row.clone();
-            next.kind = kind;
             next.current.version = version;
-            next.current.inputs.props = props;
-            next.links = links;
             if row.status == Live {
                 next.status = Pending(Step::Update);
             }
-            next
-        }
-        (
-            Some(row),
-            Transition::UpgradeRetired {
-                instance,
-                version,
-                props,
-            },
-        ) => {
-            let mut next = row.clone();
-            let old = next
-                .retired
-                .iter_mut()
-                .find(|old| old.instance == instance && old.version < version)
-                .ok_or_else(|| Error::invalid("invalid retired generation upgrade"))?;
-            old.props = props;
-            old.version = version;
             next
         }
         (Some(row), Transition::Redirect { ids }) => {

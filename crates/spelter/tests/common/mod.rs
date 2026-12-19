@@ -156,16 +156,6 @@ impl Provider<Widget> for Cloud {
             .collect())
     }
 
-    fn aliases(&self) -> &'static [&'static str] {
-        &["Legacy.Widget"]
-    }
-    fn upgrade(&self, mut record: spelter::Upgrade<'_>) -> Result<()> {
-        if record.from == 0 {
-            record.rename("legacy_name", "name")?;
-            record.rename("legacy_token", "token")?;
-        }
-        Ok(())
-    }
     fn version(&self) -> u32 {
         1
     }

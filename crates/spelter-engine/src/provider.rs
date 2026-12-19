@@ -94,35 +94,6 @@ impl Providers {
         self.entries(config)?.get(kind).map(|p| &*p.provider)
     }
 
-    pub(crate) fn aliases_for(&self, kinds: &BTreeSet<&str>) -> BTreeSet<&'static str> {
-        std::iter::once(&self.by_kind)
-            .chain(self.configurations.values())
-            .flatten()
-            .filter(|(kind, _)| kinds.contains(kind.as_str()))
-            .flat_map(|(_, entry)| entry.provider.aliases().iter().copied())
-            .collect()
-    }
-
-    pub(crate) fn canonical<'a>(
-        &'a self,
-        kind: &str,
-        config: &ProviderConfig,
-    ) -> Result<Option<&'a str>> {
-        let Some(entries) = self.entries(config) else {
-            return Ok(None);
-        };
-        let mut aliases = entries
-            .iter()
-            .filter(|(name, p)| name.as_str() == kind || p.provider.aliases().contains(&kind));
-        let result = aliases.next().map(|(name, _)| name.as_str());
-        if aliases.next().is_some() {
-            return Err(Error::invalid(format!(
-                "multiple providers claim resource type {kind}"
-            )));
-        }
-        Ok(result)
-    }
-
     /// List without adopting, modifying state, or evaluating the stack.
     pub async fn list(&self, kind: &str, local: bool) -> Result<Vec<Value>> {
         self.list_config(kind, &ProviderConfig { local, name: None })

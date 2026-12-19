@@ -215,9 +215,7 @@ Fingerprints also distinguish paths and domains. Retired properties retain
 their original address. Outputs and saved source pins have separate domains.
 
 A declared rename or scope move authenticates the old address, preserves
-the instance and seals the data at the new ID. A provider schema upgrade
-can move only fingerprints authenticated in the original properties.
-Rotation can re-encrypt retired fingerprints without the original secret.
+the instance and seals the data at the new ID. Rotation can re-encrypt retired fingerprints without the original secret.
 
 ### Inspecting and rotating keys
 
@@ -271,9 +269,8 @@ before proceeding.
   The address does not attest to the provider type, public links, physical
   target, current or retired status, or chronological order. Replaying a
   whole generation with its original ID and instance can still succeed.
-  Lowering a generation's recorded provider version can trigger a
-  schema upgrade again. The provider can move fingerprints only within
-  that generation's authenticated properties. Check the program,
+  Lowering a generation's recorded provider version makes the next
+  deploy reapply it. Check the program,
   deployment targets and state together.
 - A writer can make a stage look new by removing **all** its state.
   A generator with no surviving dependency, input link or retired

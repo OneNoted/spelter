@@ -474,44 +474,6 @@ impl Unseen {
     }
 }
 
-/// A schema upgrade sees only the recorded properties. Identity, ownership,
-/// credentials and private attributes are outside the migration API.
-pub struct Upgrade<'a> {
-    pub from: u32,
-    pub props: &'a mut Sealed,
-    pub links: &'a mut [crate::InputLink],
-}
-
-impl Upgrade<'_> {
-    /// Move a top-level property, preserving fingerprints and dependency links.
-    /// Missing fields are ignored. Refuse to overwrite an existing value.
-    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
-        let crate::Tree::Map(props) = self.props else {
-            return Err(crate::Error::invalid("expected resource properties"));
-        };
-        if !props.contains_key(from) || from == to {
-            return Ok(());
-        }
-        if props.contains_key(to) {
-            return Err(crate::Error::conflict(format!(
-                "cannot migrate {from:?} over existing property {to:?}"
-            )));
-        }
-        let field = props.remove(from).unwrap();
-        props.insert(to.into(), field);
-        let path = |name: &str| format!("/props/{}", name.replace('~', "~0").replace('/', "~1"));
-        let prefix = path(from);
-        for link in &mut *self.links {
-            if let Some(tail) = link.pointer.strip_prefix(&prefix)
-                && (tail.is_empty() || tail.starts_with('/'))
-            {
-                link.pointer = format!("{}{tail}", path(to));
-            }
-        }
-        Ok(())
-    }
-}
-
 /// When a provider checks for changes to a confirmed object.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Observation {
@@ -571,18 +533,9 @@ pub trait Provider: Send + Sync + 'static {
     fn generates_secrets(&self) -> bool {
         false
     }
-    /// Previously used type names that this provider can still reconcile.
-    fn aliases(&self) -> &'static [&'static str] {
-        &[]
-    }
     /// Increment to reapply a resource once after a provider change.
     fn version(&self) -> u32 {
         0
-    }
-
-    /// Transform an older record without performing provider effects.
-    fn upgrade(&self, _record: Upgrade<'_>) -> Result<()> {
-        Ok(())
     }
 
     /// Attributes that can be reserved without any side effects. These

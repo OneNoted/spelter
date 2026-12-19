@@ -118,10 +118,9 @@ fn cases() -> Vec<Edit> {
     };
     add("action-create", empty(), action(1), Deploy);
     add("action-update", action(1), action(2), Deploy);
-    let legacy = json!({"id":"Data","type":"Sim.Thing","props":{"region":1,"oldSize":2}});
     add(
         "upgrade",
-        app(json!([legacy])),
+        app(json!([thing("Data", 1, 2)])),
         app(json!([thing("Data", 1, 2)])),
         Upgrade,
     );

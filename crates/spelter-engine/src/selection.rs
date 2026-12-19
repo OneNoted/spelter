@@ -114,10 +114,8 @@ impl Selection {
         self.selected.contains_key(id)
     }
 
-    pub(crate) fn kinds(&self, providers: &crate::Providers) -> BTreeSet<&str> {
-        let mut kinds: BTreeSet<_> = self.selected.values().map(String::as_str).collect();
-        kinds.extend(providers.aliases_for(&kinds));
-        kinds
+    pub(crate) fn kinds(&self) -> BTreeSet<&str> {
+        self.selected.values().map(String::as_str).collect()
     }
 
     pub(crate) fn protect(

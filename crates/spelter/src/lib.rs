@@ -122,8 +122,8 @@ pub use spelter_core::{
     Contents, Data, DeleteReason, Description, Document, Error, ErrorKind, External, Hidden,
     Holder, Identity, Inside, Inspection, LocalState, LogLine, LogQuery, LogStream, MemoryState,
     NameOptions, Observation, OnRemoval, ProviderConfig, Result, ResultExt, Row, SecretUse,
-    Source as ImportSource, StateArchive, StateStore, StateWriter, Status, Step, Unseen, Upgrade,
-    bail, physical_name,
+    Source as ImportSource, StateArchive, StateStore, StateWriter, Status, Step, Unseen, bail,
+    physical_name,
 };
 
 #[cfg(not(spelter_function))]

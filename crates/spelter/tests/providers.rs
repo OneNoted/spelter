@@ -64,7 +64,7 @@ async fn local_never_silently_uses_a_live_provider() {
 }
 
 #[tokio::test]
-async fn a_type_alias_and_new_provider_version_reconcile_once_and_keep_the_same_object() {
+async fn a_new_provider_version_reconciles_once_and_keeps_the_same_object() {
     let cloud = Cloud::default();
     let state = MemoryState::new();
     let app = Stack::new("demo")
@@ -76,39 +76,47 @@ async fn a_type_alias_and_new_provider_version_reconcile_once_and_keep_the_same_
         });
     app.deploy(&options()).await.unwrap();
     let row = app.resources(&options()).await.unwrap().pop().unwrap();
-    let row = schema(&row, "Legacy.Widget", 0, false);
-    state
-        .lock("demo", "unit")
-        .await
-        .unwrap()
-        .put(&row)
-        .await
-        .unwrap();
+    let save = |version| {
+        let (state, row) = (state.clone(), schema(&row, version));
+        async move {
+            state
+                .lock("demo", "unit")
+                .await
+                .unwrap()
+                .put(&row)
+                .await
+                .unwrap();
+            row
+        }
+    };
+    let row = save(0).await;
     cloud.clear_log();
+    assert_eq!(
+        app.plan(&options())
+            .await
+            .unwrap()
+            .change("Data")
+            .unwrap()
+            .action,
+        Action::Update
+    );
+    assert!(app.resources(&options()).await.unwrap().contains(&row));
     assert_eq!(
         app.deploy(&options()).await.unwrap().action("Data"),
         Some(Action::Update)
     );
     let new = app.resources(&options()).await.unwrap().pop().unwrap();
-    assert_eq!(new.kind(), "Test.Widget");
     assert_eq!(new.current().instance(), row.current().instance());
     assert_eq!(new.current().version(), 1);
     assert_eq!(cloud.log(), ["observe Data"]);
     assert!(app.plan(&options()).await.unwrap().is_noop());
-    let row = schema(&row, row.kind(), 2, false);
-    state
-        .lock("demo", "unit")
-        .await
-        .unwrap()
-        .put(&row)
-        .await
-        .unwrap();
+    save(2).await;
     assert!(
         app.plan(&options())
             .await
             .unwrap_err()
             .to_string()
-            .contains("version")
+            .contains("version 2 of the Test.Widget provider")
     );
 }
 
@@ -373,53 +381,6 @@ async fn an_alias_cannot_silently_change_its_account_or_mask_a_collision() {
 }
 
 #[tokio::test]
-async fn upgrades_preserve_references_and_only_commit_after_approval() {
-    let service = Cloud::default();
-    let state = MemoryState::new();
-    let app = Stack::new("demo")
-        .provide(service.clone())
-        .state(state.clone())
-        .program(|cx| async move {
-            let a = cx.add(Widget::new("A").name("a"));
-            cx.add(Widget::new("B").name(&a.arn));
-            Ok(())
-        });
-    let opts = options();
-    app.deploy(&opts).await.unwrap();
-    let row = app
-        .resources(&opts)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|r| r.id() == "B")
-        .unwrap();
-    let row = schema(&row, row.kind(), 0, true);
-    assert_eq!(row.links()[0].pointer, "/props/legacy_name");
-    state
-        .lock("demo", "unit")
-        .await
-        .unwrap()
-        .put(&row)
-        .await
-        .unwrap();
-    let plan = app.plan(&opts).await.unwrap();
-    assert_eq!(plan.change("B").unwrap().action, Action::Update);
-    assert!(app.resources(&opts).await.unwrap().contains(&row));
-    app.deploy(&opts).await.unwrap();
-    let new = app
-        .resources(&opts)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|r| r.id() == "B")
-        .unwrap();
-    assert_eq!(new.current().version(), 1);
-    assert_eq!(new.current().instance(), row.current().instance());
-    assert_eq!(new.links()[0].pointer, "/props/name");
-    assert!(app.plan(&opts).await.unwrap().is_noop());
-}
-
-#[tokio::test]
 async fn aliases_do_not_split_a_globally_addressed_object() {
     let provider = Cloud::default();
     for local in [false, true] {
@@ -534,25 +495,16 @@ async fn delete_first_does_not_discard_ownership_information_for_a_different_add
     assert!(cloud.get("replacement").unwrap().owner.is_some());
 }
 
-fn schema(row: &spelter::Row, kind: &str, version: u32, legacy_name: bool) -> spelter::Row {
+fn schema(row: &spelter::Row, version: u32) -> spelter::Row {
     let current = row.current();
-    let mut inputs = current.inputs().clone();
-    let mut recorded = row.recorded();
-    if legacy_name {
-        spelter::Upgrade {
-            from: version,
-            props: &mut inputs.props,
-            links: &mut recorded.links,
-        }
-        .rename("name", "legacy_name")
-        .unwrap();
-    }
+    let inputs = current.inputs().clone();
+    let recorded = row.recorded();
     let pending = spelter_core::step(
         None,
         spelter_core::Transition::Create {
             default_provider: row.default_provider(),
             id: row.id().to_owned(),
-            kind: kind.to_owned(),
+            kind: row.kind().to_owned(),
             origin: row.origin().map(str::to_owned),
             on_removal: row.on_removal(),
             protect: row.protect(),

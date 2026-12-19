@@ -597,11 +597,7 @@ impl<'e> Engine<'e> {
             .await
             .map_err(|e| self.runtime.opening(e))?;
         self.check_records(&rows, stage)?;
-        let kinds = self
-            .options
-            .selection
-            .as_ref()
-            .map(|s| s.kinds(self.providers));
+        let kinds = self.options.selection.as_ref().map(|s| s.kinds());
         for row in rows.values() {
             if kinds.as_ref().is_some_and(|k| !k.contains(row.kind())) {
                 continue;

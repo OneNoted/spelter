@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use spelter_core::{Attempt, Inputs, OnRemoval, Recorded, Row, Transition, Tree, step};
+use spelter_core::{Attempt, Inputs, OnRemoval, Recorded, Row, Transition, step};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -40,27 +40,13 @@ fn changes() -> Vec<Transition> {
     for id in ["", "R", "Other/Ok", "bad//path", "å"] {
         ts.push(Rename { id: id.into() });
     }
-    for kind in ["", "K", "Other"] {
-        for version in 0..=2 {
-            ts.push(Upgrade {
-                kind: kind.into(),
-                version,
-                props: Tree::from(json!({"v":version})),
-                links: vec![],
-            });
-        }
+    for version in 0..=2 {
+        ts.push(Upgrade { version });
     }
     for key in ["a", "b", "c"] {
         ts.push(Drop {
             instance: key.into(),
         });
-        for version in 0..=2 {
-            ts.push(UpgradeRetired {
-                instance: key.into(),
-                version,
-                props: Tree::from(json!({"n":1})),
-            });
-        }
     }
     for protect in [false, true] {
         let upstream = vec!["B".into(), "A".into(), "A".into()];

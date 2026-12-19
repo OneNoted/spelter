@@ -86,19 +86,7 @@ fn change(t: &Transition) -> Value {
     };
     match t {
         Rename { id } => json!({"rename":{"id":id}}),
-        Upgrade {
-            kind,
-            version,
-            props,
-            links: ls,
-        } => {
-            json!({"upgrade":{"kind":kind,"version":version,"props":opaque(props),"links":links(ls)}})
-        }
-        UpgradeRetired {
-            instance,
-            version,
-            props,
-        } => json!({"upgradeRetired":{"key":instance,"version":version,"props":opaque(props)}}),
+        Upgrade { version } => json!({"upgrade":{"version":version}}),
         Redirect { ids } => json!({"redirect":{"ids":ids.iter().collect::<Vec<_>>()}}),
         Checkpoint { approval } => json!({"checkpoint":{"approval":approval}}),
         Create {

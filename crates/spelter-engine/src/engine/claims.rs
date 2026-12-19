@@ -113,11 +113,7 @@ impl Claims {
         decisions: &[Decided],
     ) -> Result<Self> {
         let mut claims = Self::default();
-        let kinds = engine
-            .options
-            .selection
-            .as_ref()
-            .map(|s| s.kinds(engine.providers));
+        let kinds = engine.options.selection.as_ref().map(|s| s.kinds());
         for row in rows.values() {
             let other = kinds.as_ref().is_some_and(|k| !k.contains(row.kind()));
             let cur = row.current();

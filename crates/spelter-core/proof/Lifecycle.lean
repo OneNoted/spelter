@@ -84,8 +84,7 @@ structure RecordData where
 
 inductive Transition where
   | rename (id : String)
-  | upgrade (kind : String) (version : Nat) (props : Payload) (links : List Link)
-  | upgradeRetired (key : String) (version : Nat) (props : Payload)
+  | upgrade (version : Nat)
   | redirect (ids : List (String × String))
   | checkpoint (approval : Option String)
   | create (defaultProvider : Bool) (id kind : String) (origin : Option String)
@@ -126,12 +125,6 @@ def record (r : Row) (d : RecordData) : Row :=
   { r with links := d.links, defaultProvider := d.defaultProvider, removal := d.removal
            protect := d.protect, current := { r.current with data := a, joined := d.joined } }
 
-def upgradeOld (key : String) (v : Nat) (p : Payload) : List Retired → Option (List Retired)
-  | [] => none
-  | a :: rest =>
-    if a.key == key && a.version < v then some ({ a with version := v, props := p } :: rest)
-    else (upgradeOld key v p rest).map (a :: ·)
-
 inductive Result where
   | error | absent | saved (row : Row)
   deriving ToJson
@@ -150,16 +143,11 @@ def step : Option Row → Transition → Result
       save { r with id, status := reconcile r.status, current := { r.current with data := a }
                     retired := r.retired.map fun x => { x with naming := name x.naming } }
     else .error
-  | some r, .upgrade kind v props links =>
-    if !kind.isEmpty && v >= r.current.data.version &&
-        (kind != r.kind || v > r.current.data.version) then
-      let a := { r.current.data with version := v, props }
-      save { r with kind, links, status := reconcile r.status, current := { r.current with data := a } }
+  | some r, .upgrade v =>
+    if v > r.current.data.version then
+      let a := { r.current.data with version := v }
+      save { r with status := reconcile r.status, current := { r.current with data := a } }
     else .error
-  | some r, .upgradeRetired key v props =>
-    match upgradeOld key v props r.retired with
-    | none => .error
-    | some retired => save { r with retired }
   | some r, .redirect ids =>
     let redirect := fun id => (ids.lookup id).getD id
     let edges := fun (xs : List String) => (xs.map redirect).eraseDups.mergeSort (fun a b => !(bytes b).lex (bytes a))
@@ -228,18 +216,6 @@ theorem stepPolicy (f : OnRemoval → OnRemoval) (r : Option Row) (t : Transitio
 def WellFormed (r : Row) : Prop :=
   (r.current.data.key :: r.retired.map Retired.key).Nodup
 
-private theorem upgraded {xs ys : List Retired} {k v p} (h : upgradeOld k v p xs = some ys) :
-    ys.map Retired.key = xs.map Retired.key := by
-  induction xs generalizing ys with
-  | nil => simp [upgradeOld] at h
-  | cons a xs ih =>
-    simp only [upgradeOld] at h
-    split at h
-    · cases h; rfl
-    · cases e : upgradeOld k v p xs <;> simp [e] at h
-      subst ys
-      simp [ih e]
-
 private theorem filtered (xs : List Retired) (k : String) :
     (xs.filter (·.key != k)).map Retired.key = (xs.map Retired.key).filter (· != k) := by
   rw [List.filter_map]; rfl
@@ -273,7 +249,6 @@ theorem wellFormed {row : Option Row} {t : Transition} {next : Row}
       | simp only [WellFormed, List.map_map, Function.comp_def] at *; exact hr
       | rw [WellFormed, filtered, List.nodup_cons]
         exact ⟨fun a => (List.nodup_cons.mp hr).1 (List.mem_filter.mp a).1, nd.filter _⟩
-      | rename_i e; rw [WellFormed, upgraded e]; exact hr
 
 end Spelter
 

@@ -390,20 +390,9 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Previously used type names that this provider can still reconcile.
-    fn aliases(&self) -> &'static [&'static str] {
-        &[]
-    }
     /// Increment to reapply a resource once after a provider change.
     fn version(&self) -> u32 {
         0
-    }
-
-    /// Transform saved properties from an earlier version. This runs on
-    /// a private snapshot during planning, including for pending cleanup.
-    /// Keep upgrades deterministic and free of service calls.
-    fn upgrade(&self, _record: crate::Upgrade<'_>) -> Result<()> {
-        Ok(())
     }
 
     /// Stable attributes available before any of the object's bindings.
