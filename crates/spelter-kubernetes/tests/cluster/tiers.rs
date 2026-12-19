@@ -4,7 +4,7 @@
 
 use super::*;
 use serde_json::Value;
-use spelter::{RemovalPolicy, ResourceExt};
+use spelter::RemovalPolicy;
 use spelter_kubernetes::{Manifest, Object};
 
 /// An owner reference to the object `kind/name` in `ns`, as a person
@@ -36,17 +36,10 @@ fn with_scratch(selector: &str) -> Value {
 
 /// The names of the claims in a namespace.
 fn claims(ns: &str) -> Vec<String> {
-    kubectl(&[
-        "-n",
-        ns,
-        "get",
-        "pvc",
-        "-o",
-        "jsonpath={.items[*].metadata.name}",
-    ])
-    .split_whitespace()
-    .map(str::to_owned)
-    .collect()
+    in_ns(ns, "get pvc -o jsonpath={.items[*].metadata.name}")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Finding 1. A Secret made by hand that names a declared ConfigMap as
@@ -122,16 +115,8 @@ async fn what_someone_put_in_a_namespace_is_named_once_and_goes_with_it() -> Res
         "metadata":{"name":"precious","namespace":ns,
             "ownerReferences":owned_by(&ns, "v1", "ConfigMap", "parent")},
         "stringData":{"password":"only-copy"}}));
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "secret",
-        "generic",
-        "loose",
-        "--from-literal=a=b",
-    ]);
-    kubectl(&["-n", &ns, "create", "serviceaccount", "builder"]);
+    in_ns(&ns, "create secret generic loose --from-literal=a=b");
+    in_ns(&ns, "create serviceaccount builder");
     create(
         &json!({"apiVersion":"v1","kind":"Secret","type":"kubernetes.io/service-account-token",
         "metadata":{"name":"builder-token","namespace":ns,
@@ -244,16 +229,10 @@ async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
     };
     app(Some(false)).deploy(&options).await?;
     let pod = || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pod",
-            "-l",
-            "app=web",
-            "-o",
-            "jsonpath={.items[*].metadata.name}",
-        ])
+            "get pod -l app=web -o jsonpath={.items[*].metadata.name}",
+        )
     };
     wait_for("the pod", || pod().split_whitespace().count() == 1);
     let pod = pod();
@@ -352,16 +331,10 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     };
     app(true).deploy(&options).await?;
     wait_for("the claim", || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pvc",
-            "files-db-0",
-            "--ignore-not-found",
-            "-o",
-            "jsonpath={.status.phase}",
-        ]) == "Bound"
+            "get pvc files-db-0 --ignore-not-found -o jsonpath={.status.phase}",
+        ) == "Bound"
     });
     let error =
         refused_and_nothing_goes(&app(true), &ns, &["pvc/files-db-0", "statefulset/db"]).await;
@@ -382,15 +355,7 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     // Now it is the stack's no longer, and the namespace's word takes it,
     // named, with the claim the StatefulSet owns and its volume.
     let shown = app(false).plan_destroy(&options).await?.render(false);
-    let volume = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "pvc",
-        "files-db-0",
-        "-o",
-        "jsonpath={.spec.volumeName}",
-    ]);
+    let volume = in_ns(&ns, "get pvc files-db-0 -o jsonpath={.spec.volumeName}");
     for address in [
         format!("apps/StatefulSet/{ns}/db, not declared by this stack"),
         format!("core/PersistentVolumeClaim/{ns}/files-db-0, not declared by this stack\n"),
@@ -479,15 +444,7 @@ async fn a_dev_session_on_a_reused_cluster_cleans_up_and_starts_again() -> Resul
     app.deploy_dev("dev", Kubernetes::context(context()), &session)
         .await?;
     wait_for("the claim", || claims(&ns).len() == 1);
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "secret",
-        "generic",
-        "scratch",
-        "--from-literal=a=b",
-    ]);
+    in_ns(&ns, "create secret generic scratch --from-literal=a=b");
     app.destroy_dev_document("dev", Kubernetes::context(context()), &session)
         .await?;
     wait_for("the namespace to go", || {
@@ -547,15 +504,10 @@ async fn a_cluster_scoped_object_takes_nothing_with_it() -> Result<()> {
     app(false).deploy(&options).await?;
     assert!(kubectl(&["get", "clusterrole", &role, "--ignore-not-found"]).is_empty());
     wait_for("the owner reference to be dropped", || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "cm",
-            "follower",
-            "-o",
-            "jsonpath={.metadata.ownerReferences}",
-        ])
+            "get cm follower -o jsonpath={.metadata.ownerReferences}",
+        )
         .is_empty()
     });
     assert_eq!(uid(&ns, "cm/follower"), follower);

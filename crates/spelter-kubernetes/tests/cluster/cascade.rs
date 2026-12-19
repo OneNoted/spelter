@@ -181,15 +181,7 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
         )),
         "{shown}"
     );
-    let volume = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "pvc",
-        "files-db-0",
-        "-o",
-        "jsonpath={.spec.volumeName}",
-    ]);
+    let volume = in_ns(&ns, "get pvc files-db-0 -o jsonpath={.spec.volumeName}");
     // One disk is one loss, said where the data is: on the volume's line,
     // and not on the claim's.
     assert!(
@@ -433,8 +425,7 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
         })
     };
     stack("first", false).deploy(&options).await?;
-    let mut exported: Value =
-        serde_json::from_str(&kubectl(&["-n", &ns, "get", "cm", "shared", "-o", "json"]))?;
+    let mut exported: Value = serde_json::from_str(&in_ns(&ns, "get cm shared -o json"))?;
     for field in [
         "uid",
         "resourceVersion",
@@ -443,7 +434,7 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
     ] {
         exported["metadata"].as_object_mut().unwrap().remove(field);
     }
-    kubectl(&["-n", &ns, "delete", "cm", "shared"]);
+    in_ns(&ns, "delete cm shared");
     create(&exported);
     let second = stack("second", true);
     for options in [&options, &adopting] {
@@ -497,41 +488,19 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
         "--timeout=120s",
     ]);
     create(&widget("theirs", &ns, &group));
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "secret",
-        "generic",
-        "token",
-        "--from-literal=a=b",
-    ]);
+    in_ns(&ns, "create secret generic token --from-literal=a=b");
     let mut set = stateful_set(None);
     set["metadata"]["namespace"] = json!(ns);
     create(&set);
     wait_for("the StatefulSet's claim to be bound", || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pvc",
-            "files-db-0",
-            "--ignore-not-found",
-            "-o",
-            "jsonpath={.status.phase}",
-        ]) == "Bound"
+            "get pvc files-db-0 --ignore-not-found -o jsonpath={.status.phase}",
+        ) == "Bound"
     });
     let volume = format!(
         "core/PersistentVolume/-/{}",
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "pvc",
-            "files-db-0",
-            "-o",
-            "jsonpath={.spec.volumeName}",
-        ])
+        in_ns(&ns, "get pvc files-db-0 -o jsonpath={.spec.volumeName}")
     );
     let named = [
         format!("core/Secret/{ns}/token"),
@@ -662,15 +631,10 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     };
     app(true, true).deploy(&options).await?;
     let phase = |claim: &str| {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pvc",
-            claim,
-            "-o",
-            "jsonpath={.status.phase}",
-        ])
+            &format!("get pvc {claim} -o jsonpath={{.status.phase}}"),
+        )
     };
     wait_for("the claim to bind its volume", || phase("bound") == "Bound");
     let error = app(false, true)
@@ -702,16 +666,8 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
         &format!("--overrides={overrides}"),
     ]);
     wait_for("the claim to be bound", || phase("later") == "Bound");
-    kubectl(&["-n", &ns, "delete", "pod", "binder", "--wait=false"]);
-    let made = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "pvc",
-        "later",
-        "-o",
-        "jsonpath={.spec.volumeName}",
-    ]);
+    in_ns(&ns, "delete pod binder --wait=false");
+    let made = in_ns(&ns, "get pvc later -o jsonpath={.spec.volumeName}");
     let plan = app(true, false).plan(&options).await?;
     let shown = plan.render(false);
     // The volume holds the data, and says it; the claim does not.
@@ -767,7 +723,7 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         &json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
         "metadata":{"name":deployer},"rules":rules}),
     );
-    kubectl(&["-n", "default", "create", "serviceaccount", &deployer]);
+    in_ns("default", &format!("create serviceaccount {deployer}"));
     kubectl(&[
         "create",
         "clusterrolebinding",
@@ -777,14 +733,7 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         "--serviceaccount",
         &format!("default:{deployer}"),
     ]);
-    let token = kubectl(&[
-        "-n",
-        "default",
-        "create",
-        "token",
-        &deployer,
-        "--duration=1h",
-    ]);
+    let token = in_ns("default", &format!("create token {deployer} --duration=1h"));
     let cluster: Value = serde_json::from_str(&kubectl(&[
         "config", "view", "--raw", "--minify", "-o", "json",
     ]))?;
@@ -904,7 +853,7 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
     });
     kubectl(&["delete", "clusterrolebinding", &deployer]);
     kubectl(&["delete", "clusterrole", &deployer]);
-    kubectl(&["-n", "default", "delete", "serviceaccount", &deployer]);
+    in_ns("default", &format!("delete serviceaccount {deployer}"));
     kubectl(&["delete", "crd", &format!("widgets.{group}"), "--wait=false"]);
     Ok(())
 }
@@ -962,15 +911,7 @@ async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() 
     });
     let options = Options::stage("test");
     app.deploy(&options).await?;
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "secret",
-        "generic",
-        "token",
-        "--from-literal=a=b",
-    ]);
+    in_ns(&ns, "create secret generic token --from-literal=a=b");
     kubectl(&[
         "annotate",
         "namespace",
@@ -1005,34 +946,13 @@ async fn a_saved_plan_that_deletes_a_namespace_applies_as_reviewed() -> Result<(
     let options = Options::stage("test");
     app.deploy(&options).await?;
     // Objects of several API groups, made by hand.
-    kubectl(&[
-        "-n",
+    in_ns(&ns, "create secret generic token --from-literal=a=b");
+    in_ns(&ns, "create role reader --verb=get --resource=pods");
+    in_ns(
         &ns,
-        "create",
-        "secret",
-        "generic",
-        "token",
-        "--from-literal=a=b",
-    ]);
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "role",
-        "reader",
-        "--verb=get",
-        "--resource=pods",
-    ]);
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "poddisruptionbudget",
-        "budget",
-        "--selector=app=x",
-        "--min-available=1",
-    ]);
-    kubectl(&["-n", &ns, "create", "serviceaccount", "builder"]);
+        "create poddisruptionbudget budget --selector=app=x --min-available=1",
+    );
+    in_ns(&ns, "create serviceaccount builder");
     create(
         &json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
         "metadata":{"name":"quiet","namespace":ns},"spec":{"podSelector":{}}}),

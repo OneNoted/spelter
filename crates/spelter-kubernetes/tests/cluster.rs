@@ -30,6 +30,12 @@ fn context() -> String {
     context
 }
 
+fn in_ns(ns: &str, command: &str) -> String {
+    let mut args = vec!["-n", ns];
+    args.extend(command.split_ascii_whitespace());
+    kubectl(&args)
+}
+
 fn kubectl(args: &[&str]) -> String {
     let output = Command::new("kubectl")
         .arg("--context")
@@ -62,17 +68,7 @@ async fn ownership_drift_dry_run_and_recovery() -> Result<()> {
             }
         })
     };
-    let get = || {
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "configmap",
-            "theme",
-            "-o",
-            "jsonpath={.data.color}",
-        ])
-    };
+    let get = || in_ns(&ns, "get configmap theme -o jsonpath={.data.color}");
     let first = app("blue");
     first.plan(&options).await?;
     assert!(kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty());
@@ -86,39 +82,20 @@ async fn ownership_drift_dry_run_and_recovery() -> Result<()> {
     );
     assert_eq!(get(), "blue");
     let (_, updating) = next.save_plan(&options).await?;
-    kubectl(&["-n", &ns, "delete", "configmap", "theme"]);
+    in_ns(&ns, "delete configmap theme");
     assert!(
         next.apply_saved(&updating, updating.digest(), false)
             .await
             .is_err()
     );
-    assert!(
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "configmap",
-            "theme",
-            "--ignore-not-found",
-            "-o",
-            "name"
-        ])
-        .is_empty()
-    );
+    assert!(in_ns(&ns, "get configmap theme --ignore-not-found -o name").is_empty());
     assert_eq!(
         next.plan(&options).await?.change("theme").unwrap().action,
         Action::Create
     );
     next.deploy(&options).await?;
     assert_eq!(get(), "green");
-    kubectl(&[
-        "-n",
-        &ns,
-        "annotate",
-        "configmap",
-        "theme",
-        "controller=test",
-    ]);
+    in_ns(&ns, "annotate configmap theme controller=test");
     assert!(next.plan(&options).await?.is_noop());
     kubectl(&[
         "-n",
@@ -139,7 +116,7 @@ async fn ownership_drift_dry_run_and_recovery() -> Result<()> {
     );
     assert!(next.deploy(&options).await.is_err());
     assert_eq!(get(), "red");
-    kubectl(&["-n", &ns, "delete", "configmap", "theme"]);
+    in_ns(&ns, "delete configmap theme");
     assert_eq!(next.drift(&options).await?.exit_code(), 2);
     let (plan, saved) = next.save_plan(&options).await?;
     assert_eq!(plan.change("theme").unwrap().action, Action::Create);
@@ -195,51 +172,31 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
     first.deploy(&options).await?;
     assert!(first.plan(&options).await?.is_noop());
     assert_eq!(
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "deployment",
-            "web",
-            "-o",
-            "jsonpath={.status.availableReplicas}"
-        ]),
+            "get deployment web -o jsonpath={.status.availableReplicas}"
+        ),
         "2"
     );
     assert_eq!(
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "deployment",
-            "web",
-            "-o",
-            "jsonpath={.spec.template.spec.automountServiceAccountToken}"
-        ]),
+            "get deployment web -o jsonpath={.spec.template.spec.automountServiceAccountToken}"
+        ),
         "false"
     );
     assert_eq!(
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "role",
-            "housekeeping",
-            "-o",
-            "jsonpath={.rules[0].resourceNames}"
-        ]),
+            "get role housekeeping -o jsonpath={.rules[0].resourceNames}"
+        ),
         r#"["settings"]"#
     );
     let next = app("two");
     let plan = next.plan(&options).await?;
     assert_eq!(plan.change("migrate").unwrap().action, Action::Replace);
     next.deploy(&options).await?;
-    assert_eq!(
-        kubectl(&["-n", &ns, "get", "jobs", "-o", "name"])
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(in_ns(&ns, "get jobs -o name").lines().count(), 1);
     assert_eq!(next.drift(&options).await?.exit_code(), 0);
     assert!(next.plan(&options).await?.is_noop());
     next.destroy(&options).await?;
@@ -305,18 +262,7 @@ data:
     let first = app(true);
     first.plan(&options).await?;
     first.deploy(&options).await?;
-    assert_eq!(
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "cm",
-            "theme",
-            "-o",
-            "jsonpath={.data.color}"
-        ]),
-        "blue"
-    );
+    assert_eq!(in_ns(&ns, "get cm theme -o jsonpath={.data.color}"), "blue");
     assert_eq!(
         kubectl(&[
             "-n",
@@ -371,18 +317,14 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
     assert_eq!(delivery.on_removal, Some(spelter::OnRemoval::Retain));
     app.deploy(&opts).await?;
     assert!(
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pods",
-            "-o",
-            "jsonpath={.items[0].spec.containers[0].image}"
-        ])
+            "get pods -o jsonpath={.items[0].spec.containers[0].image}"
+        )
         .contains("@sha256:")
     );
     // The image is this package's program, which found the job by its ID.
-    let logs = kubectl(&["-n", &ns, "logs", "-l", "app.kubernetes.io/name=hello"]);
+    let logs = in_ns(&ns, "logs -l app.kubernetes.io/name=hello");
     assert!(logs.contains("hello from the image"), "{logs}");
     assert_eq!(app.drift(&opts).await?.exit_code(), 0);
     assert!(app.plan(&opts).await?.is_noop());
@@ -411,7 +353,7 @@ async fn missing_generated_credentials_require_explicit_rotation() -> Result<()>
     let first = app("account");
     first.deploy(&options).await?;
     let (_, review) = first.save_plan(&options).await?;
-    kubectl(&["-n", &ns, "delete", "secret", "account"]);
+    in_ns(&ns, "delete secret account");
     assert_eq!(first.drift(&options).await?.exit_code(), 2);
     for failure in [
         first.repair(&options).await.unwrap_err(),
@@ -424,19 +366,7 @@ async fn missing_generated_credentials_require_explicit_rotation() -> Result<()>
     ] {
         assert!(failure.to_string().contains("rotate"), "{failure}");
     }
-    assert!(
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "secret",
-            "account",
-            "--ignore-not-found",
-            "-o",
-            "name"
-        ])
-        .is_empty()
-    );
+    assert!(in_ns(&ns, "get secret account --ignore-not-found -o name").is_empty());
     let next = app("replacement");
     next.deploy(&options).await?;
     assert_eq!(next.drift(&options).await?.exit_code(), 0);
@@ -483,15 +413,8 @@ async fn a_copied_annotation_does_not_authorize_changes_to_a_new_uid() -> Result
     let owner = cm(r".metadata.annotations.spelter\.run/owner");
     assert!(!owner.is_empty());
     let uid = cm(".metadata.uid");
-    kubectl(&["-n", &ns, "delete", "cm", "theme"]);
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "cm",
-        "theme",
-        "--from-literal=color=foreign",
-    ]);
+    in_ns(&ns, "delete cm theme");
+    in_ns(&ns, "create cm theme --from-literal=color=foreign");
     kubectl(&[
         "-n",
         &ns,
@@ -565,17 +488,7 @@ async fn a_failed_rollout_can_be_corrected_in_place() -> Result<()> {
         reason.contains("exit code 2") || reason.contains("progress deadline"),
         "{reason}"
     );
-    let uid = || {
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "deploy",
-            "api",
-            "-o",
-            "jsonpath={.metadata.uid}",
-        ])
-    };
+    let uid = || in_ns(&ns, "get deploy api -o jsonpath={.metadata.uid}");
     let before = uid();
     let repaired = app(false);
     repaired.deploy(&options).await?;
@@ -623,14 +536,7 @@ async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -
         "-p",
         &extra.to_string(),
     ]);
-    kubectl(&[
-        "-n",
-        &ns,
-        "rollout",
-        "status",
-        "deployment/web",
-        "--timeout=15s",
-    ]);
+    in_ns(&ns, "rollout status deployment/web --timeout=15s");
     let drift = app.drift(&options).await?.exit_code();
     let plan = app.plan(&options).await;
     let stale = app.apply_saved(&saved, saved.digest(), false).await;
@@ -708,14 +614,7 @@ async fn access_added_by_other_managers_is_visible_even_outside_declared_fields(
         "deployment",
         json!({"spec":{"template":{"spec":{"securityContext":{"runAsGroup":65532}}}}}),
     );
-    kubectl(&[
-        "-n",
-        &ns,
-        "rollout",
-        "status",
-        "deployment/web",
-        "--timeout=15s",
-    ]);
+    in_ns(&ns, "rollout status deployment/web --timeout=15s");
     let drift = app.drift(&options).await?;
     let next = app.plan(&options).await;
     let stale = app.apply_saved(&review, review.digest(), false).await;
@@ -773,28 +672,11 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
             }
         })
     };
-    let replicas = || {
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "deploy",
-            "api",
-            "-o",
-            "jsonpath={.spec.replicas}",
-        ])
-    };
+    let replicas = || in_ns(&ns, "get deploy api -o jsonpath={.spec.replicas}");
     let free = app(None, false);
     free.deploy(&options).await?;
-    kubectl(&["-n", &ns, "scale", "deploy/api", "--replicas=2"]);
-    kubectl(&[
-        "-n",
-        &ns,
-        "rollout",
-        "status",
-        "deploy/api",
-        "--timeout=60s",
-    ]);
+    in_ns(&ns, "scale deploy/api --replicas=2");
+    in_ns(&ns, "rollout status deploy/api --timeout=60s");
     assert!(free.plan(&options).await?.is_noop());
     free.deploy(&options).await?;
     assert_eq!(free.drift(&options).await?.exit_code(), 0);
@@ -813,14 +695,7 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
     kubectl(&["create", "-f", file.path().to_str().unwrap()]);
     wait_for("the autoscaler", || replicas() == "3");
     // Readiness is observed, so a scale-up in progress is reported as drift.
-    kubectl(&[
-        "-n",
-        &ns,
-        "rollout",
-        "status",
-        "deploy/api",
-        "--timeout=60s",
-    ]);
+    in_ns(&ns, "rollout status deploy/api --timeout=60s");
     let scaled = app(None, true);
     let plan = scaled.plan(&options).await?;
     assert!(plan.is_noop(), "{}", plan.render(false));
@@ -887,15 +762,10 @@ async fn a_typed_worker_is_ready_only_once_its_bindings_connect() -> Result<()> 
 
     let steady = app(false);
     steady.deploy(&options).await?;
-    let probe = kubectl(&[
-        "-n",
+    let probe = in_ns(
         &ns,
-        "get",
-        "deploy",
-        "idle",
-        "-o",
-        "jsonpath={.spec.template.spec.containers[0].readinessProbe.exec.command}",
-    ]);
+        "get deploy idle -o jsonpath={.spec.template.spec.containers[0].readinessProbe.exec.command}",
+    );
     assert!(probe.contains("--spelter-ready"), "{probe}");
     assert!(steady.plan(&options).await?.is_noop());
     assert_eq!(steady.drift(&options).await?.exit_code(), 0);
@@ -1085,15 +955,10 @@ spec:
             })
     };
     let uid = |kind: &str, name: &str| {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            kind,
-            name,
-            "-o",
-            "jsonpath={.metadata.uid}",
-        ])
+            &format!("get {kind} {name} -o jsonpath={{.metadata.uid}}"),
+        )
     };
     let objects = [
         ("job", "once"),
@@ -1128,15 +993,7 @@ spec:
         assert_ne!(before[i], after[i], "{kind} {name} was not replaced");
     }
     assert_eq!(
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "service",
-            "lookup",
-            "-o",
-            "jsonpath={.spec.clusterIP}"
-        ]),
+        in_ns(&ns, "get service lookup -o jsonpath={.spec.clusterIP}"),
         "None"
     );
     assert_eq!(next.drift(&options).await?.exit_code(), 0);
@@ -1228,7 +1085,7 @@ async fn changes_that_would_delete_data_fail_the_plan_and_leave_the_object() -> 
             "statefulset/db".to_owned(),
             format!("frozens.{group}/frozen"),
         ]
-        .map(|object| kubectl(&["-n", &ns, "get", &object, "-o", "jsonpath={.metadata.uid}"]))
+        .map(|object| in_ns(&ns, &format!("get {object} -o jsonpath={{.metadata.uid}}")))
     };
     let original = app(None);
     original.deploy(&options).await?;
@@ -1267,14 +1124,10 @@ async fn changes_that_would_delete_data_fail_the_plan_and_leave_the_object() -> 
 async fn a_change_refused_in_place_is_named_before_what_a_new_object_would_meet() -> Result<()> {
     let ns = format!("quota-{}", std::process::id());
     kubectl(&["create", "namespace", &ns]);
-    kubectl(&[
-        "-n",
+    in_ns(
         &ns,
-        "create",
-        "quota",
-        "claims",
-        "--hard=count/persistentvolumeclaims=1",
-    ]);
+        "create quota claims --hard=count/persistentvolumeclaims=1",
+    );
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |class: &'static str| {
@@ -1351,16 +1204,10 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
     };
     app("data").deploy(&options).await?;
     let exists = |kind: &str, name: &str| {
-        !kubectl(&[
-            "-n",
+        !in_ns(
             &ns,
-            "get",
-            kind,
-            name,
-            "--ignore-not-found",
-            "-o",
-            "name",
-        ])
+            &format!("get {kind} {name} --ignore-not-found -o name"),
+        )
         .is_empty()
     };
     wait_for("the StatefulSet's claim", || exists("pvc", "files-db-0"));
@@ -1498,34 +1345,21 @@ fn bind(ns: &str, name: &str) -> String {
         &format!("--overrides={overrides}"),
     ]);
     wait_for("the claim to be bound", || {
-        kubectl(&[
-            "-n",
-            ns,
-            "get",
-            "pvc",
-            name,
-            "-o",
-            "jsonpath={.status.phase}",
-        ]) == "Bound"
+        in_ns(ns, &format!("get pvc {name} -o jsonpath={{.status.phase}}")) == "Bound"
     });
-    kubectl(&["-n", ns, "delete", "pod", &pod, "--wait=true"]);
-    kubectl(&[
-        "-n",
+    in_ns(ns, &format!("delete pod {pod} --wait=true"));
+    in_ns(
         ns,
-        "get",
-        "pvc",
-        name,
-        "-o",
-        "jsonpath={.spec.volumeName}",
-    ])
+        &format!("get pvc {name} -o jsonpath={{.spec.volumeName}}"),
+    )
 }
 
 fn uid(ns: &str, object: &str) -> String {
-    kubectl(&["-n", ns, "get", object, "-o", "jsonpath={.metadata.uid}"])
+    in_ns(ns, &format!("get {object} -o jsonpath={{.metadata.uid}}"))
 }
 
 fn present(ns: &str, object: &str) -> bool {
-    !kubectl(&["-n", ns, "get", object, "--ignore-not-found", "-o", "name"]).is_empty()
+    !in_ns(ns, &format!("get {object} --ignore-not-found -o name")).is_empty()
 }
 
 /// An ID names one object. Turning a StatefulSet into a Deployment under
@@ -1897,15 +1731,10 @@ async fn a_kept_stage_is_taken_back_with_adopt_and_its_data() -> Result<()> {
         });
     let running = || {
         wait_for("one running pod", || {
-            kubectl(&[
-                "-n",
+            in_ns(
                 &ns,
-                "get",
-                "pods",
-                "--field-selector=status.phase=Running",
-                "-o",
-                "name",
-            ])
+                "get pods --field-selector=status.phase=Running -o name",
+            )
             .lines()
             .count()
                 == 1
@@ -1962,7 +1791,7 @@ async fn a_kept_stage_is_taken_back_with_adopt_and_its_data() -> Result<()> {
     ];
     assert_eq!(after, before);
     running();
-    let marker = kubectl(&["-n", &ns, "exec", "deploy/app", "--", "cat", "/data/marker"]);
+    let marker = in_ns(&ns, "exec deploy/app -- cat /data/marker");
     assert_eq!(marker.trim(), "kept");
     assert!(app.plan(&options).await?.is_noop());
     app.destroy(&options).await?;
@@ -2275,16 +2104,10 @@ async fn a_stateful_set_claim_goes_with_its_namespace_only_when_it_is_declared_t
     let kept = app(false);
     kept.deploy(&options).await?;
     let bound = || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pvc",
-            "files-db-0",
-            "--ignore-not-found",
-            "-o",
-            "jsonpath={.spec.volumeName}",
-        ])
+            "get pvc files-db-0 --ignore-not-found -o jsonpath={.spec.volumeName}",
+        )
     };
     wait_for("the StatefulSet's claim to be bound", || {
         !bound().is_empty()
@@ -2416,7 +2239,7 @@ async fn what_this_stage_still_holds_is_not_called_kept_earlier() -> Result<()> 
         ])
     };
     let (owner, stack) = (annotation("owner"), annotation("stack"));
-    kubectl(&["-n", &ns, "create", "cm", "copied", "--from-literal=a=b"]);
+    in_ns(&ns, "create cm copied --from-literal=a=b");
     kubectl(&[
         "-n",
         &ns,
@@ -2475,17 +2298,10 @@ async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes()
         })
     };
     let greeting = || {
-        let pods = kubectl(&[
-            "-n",
+        let pods = in_ns(
             &ns,
-            "get",
-            "pods",
-            "-l",
-            "app.kubernetes.io/name=web",
-            "--field-selector=status.phase=Running",
-            "-o",
-            "name",
-        ]);
+            "get pods -l app.kubernetes.io/name=web --field-selector=status.phase=Running -o name",
+        );
         let pods = pods.lines().collect::<Vec<_>>();
         assert_eq!(pods.len(), 1, "{pods:?}");
         kubectl(&["-n", &ns, "exec", pods[0], "--", "printenv", "GREETING"])
@@ -2503,10 +2319,7 @@ async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes()
     );
     next.deploy(&options).await?;
     wait_for("the old pod to stop", || {
-        kubectl(&["-n", &ns, "get", "pods", "-o", "name"])
-            .lines()
-            .count()
-            == 1
+        in_ns(&ns, "get pods -o name").lines().count() == 1
     });
     assert_eq!(greeting().trim(), "hi");
     next.destroy(&options).await?;
@@ -2521,15 +2334,10 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
     use spelter_kubernetes::Deployment;
     let ns = format!("rotate-{}", std::process::id());
     kubectl(&["create", "namespace", &ns]);
-    kubectl(&[
-        "-n",
+    in_ns(
         &ns,
-        "create",
-        "secret",
-        "generic",
-        "api-token",
-        "--from-literal=token=first",
-    ]);
+        "create secret generic api-token --from-literal=token=first",
+    );
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |rotation: Option<u32>| {
@@ -2553,16 +2361,7 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
         })
     };
     let env = |variable: &str| {
-        let pods = kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "pods",
-            "-l",
-            "app.kubernetes.io/name=web",
-            "-o",
-            "name",
-        ]);
+        let pods = in_ns(&ns, "get pods -l app.kubernetes.io/name=web -o name");
         let pods = pods.lines().collect::<Vec<_>>();
         assert_eq!(pods.len(), 1, "{pods:?}");
         kubectl(&["-n", &ns, "exec", pods[0], "--", "printenv", variable])
@@ -2571,10 +2370,7 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
     };
     let settle = || {
         wait_for("one pod", || {
-            kubectl(&["-n", &ns, "get", "pods", "-o", "name"])
-                .lines()
-                .count()
-                == 1
+            in_ns(&ns, "get pods -o name").lines().count() == 1
         })
     };
     let first = app(None);
@@ -2702,17 +2498,8 @@ fn ready_endpoints(ns: &str) -> Vec<String> {
 /// The web pods, apart from an intruder, as (name, labelled by Spelter,
 /// being removed).
 fn web_pods(ns: &str) -> Vec<(String, bool, bool)> {
-    let pods: serde_json::Value = serde_json::from_str(&kubectl(&[
-        "-n",
-        ns,
-        "get",
-        "pods",
-        "-l",
-        "app.kubernetes.io/name=web",
-        "-o",
-        "json",
-    ]))
-    .unwrap();
+    let pods: serde_json::Value =
+        serde_json::from_str(&in_ns(ns, "get pods -l app.kubernetes.io/name=web -o json")).unwrap();
     pods["items"]
         .as_array()
         .unwrap()
@@ -2737,8 +2524,7 @@ async fn one_generation(ns: &str, app: &spelter::App, count: usize) -> Result<()
     wait_for("only the new pods and their ReplicaSets", || {
         let pods = web_pods(ns);
         let sets: serde_json::Value =
-            serde_json::from_str(&kubectl(&["-n", ns, "get", "replicasets", "-o", "json"]))
-                .unwrap();
+            serde_json::from_str(&in_ns(ns, "get replicasets -o json")).unwrap();
         pods.len() == count
             && pods
                 .iter()
@@ -2819,21 +2605,13 @@ async fn spelter_labels_keep_foreign_pods_out_and_upgrade_without_downtime() -> 
         lowest.load(Ordering::SeqCst) >= 1,
         "the Service had no ready endpoint during the upgrade"
     );
-    let selector = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "service",
-        "web",
-        "-o",
-        "jsonpath={.spec.selector}",
-    ]);
+    let selector = in_ns(&ns, "get service web -o jsonpath={.spec.selector}");
     assert!(selector.contains("spelter.run/workload"), "{selector}");
     one_generation(&ns, &new, 2).await?;
     assert!(!ready_endpoints(&ns).iter().any(|pod| pod == "intruder"));
     new.destroy(&options).await?;
     assert!(
-        kubectl(&["-n", &ns, "get", "replicasets", "-o", "name"]).is_empty(),
+        in_ns(&ns, "get replicasets -o name").is_empty(),
         "destroy left a ReplicaSet"
     );
     kubectl(&["delete", "namespace", &ns, "--wait=false"]);
@@ -2882,16 +2660,10 @@ async fn a_recreate_successor_stops_the_old_pods_before_its_own_start() -> Resul
     // The count that kubectl or an autoscaler chose is kept, and nobody
     // owns it, so declaring one later does not conflict with Spelter.
     one_generation(&ns, &new, 2).await?;
-    let deployment: serde_json::Value = serde_json::from_str(&kubectl(&[
-        "-n",
+    let deployment: serde_json::Value = serde_json::from_str(&in_ns(
         &ns,
-        "get",
-        "deployment",
-        "web",
-        "--show-managed-fields",
-        "-o",
-        "json",
-    ]))?;
+        "get deployment web --show-managed-fields -o json",
+    ))?;
     for entry in deployment["metadata"]["managedFields"].as_array().unwrap() {
         assert!(
             entry["fieldsV1"]["f:spec"]["f:replicas"].is_null(),
@@ -2948,7 +2720,7 @@ fn web_behind_its_service(ns: &str, state: &MemoryState, workload: bool) -> spel
 
 fn web_replica_sets(ns: &str) -> usize {
     let sets: serde_json::Value =
-        serde_json::from_str(&kubectl(&["-n", ns, "get", "replicasets", "-o", "json"])).unwrap();
+        serde_json::from_str(&in_ns(ns, "get replicasets -o json")).unwrap();
     sets["items"].as_array().unwrap().len()
 }
 
@@ -3060,23 +2832,14 @@ async fn stop_after_the_handover(ns: &str, next: &spelter::App) {
         r#"{"metadata":{"finalizers":["spelter.test/hold"]}}"#,
     ]);
     let orphaned = || {
-        let deleting = kubectl(&[
-            "-n",
+        let deleting = in_ns(
             ns,
-            "get",
-            "deployment",
-            "web",
-            "-o",
-            "jsonpath={.metadata.deletionTimestamp}",
-        ]);
-        let sets = kubectl(&[
-            "-n",
+            "get deployment web -o jsonpath={.metadata.deletionTimestamp}",
+        );
+        let sets = in_ns(
             ns,
-            "get",
-            "replicasets",
-            "-o",
-            "jsonpath={.items[*].metadata.ownerReferences}",
-        ]);
+            "get replicasets -o jsonpath={.items[*].metadata.ownerReferences}",
+        );
         !deleting.is_empty() && sets.is_empty()
     };
     let options = Options::stage("test");
@@ -3104,7 +2867,7 @@ async fn stop_after_the_handover(ns: &str, next: &spelter::App) {
         r#"[{"op":"remove","path":"/metadata/finalizers"}]"#,
     ]);
     wait_for("the old Deployment to go", || {
-        kubectl(&["-n", ns, "get", "deployments", "-o", "name"]).is_empty()
+        in_ns(ns, "get deployments -o name").is_empty()
     });
 }
 
@@ -3200,22 +2963,11 @@ async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
         }
     });
     let deployed = app.deploy(&options).await;
-    let logs = kubectl(&[
-        "-n",
+    let logs = in_ns(&ns, "logs -l app.kubernetes.io/name=probe --tail=20");
+    let root = in_ns(
         &ns,
-        "logs",
-        "-l",
-        "app.kubernetes.io/name=probe",
-        "--tail=20",
-    ]);
-    let root = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "jobs",
-        "-o",
-        "jsonpath={.items[0].spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem}",
-    ]);
+        "get jobs -o jsonpath={.items[0].spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem}",
+    );
     app.destroy(&options).await?;
     deployed?;
     assert!(logs.contains("wrote /tmp/spelter-probe"), "{logs}");
@@ -3278,16 +3030,10 @@ mod conformance {
         async fn check(&self, revision: Option<Revision>) -> Result<()> {
             let wanted = revision.map(expected);
             for name in ["theme", "palette", "view"] {
-                let current = kubectl(&[
-                    "-n",
+                let current = in_ns(
                     &self.0,
-                    "get",
-                    "configmap",
-                    name,
-                    "--ignore-not-found",
-                    "-o",
-                    "json",
-                ]);
+                    &format!("get configmap {name} --ignore-not-found -o json"),
+                );
                 if let Some((_, color)) = wanted.filter(|(target, _)| *target == name) {
                     let object: serde_json::Value = serde_json::from_str(&current)?;
                     assert_eq!(object["data"], json!({ "color": color }));
@@ -3321,27 +3067,16 @@ mod conformance {
         }
 
         async fn create_foreign(&self) -> Result<()> {
-            kubectl(&[
-                "-n",
+            in_ns(
                 &self.0,
-                "create",
-                "configmap",
-                "theme",
-                "--from-literal=color=foreign",
-            ]);
+                "create configmap theme --from-literal=color=foreign",
+            );
             Ok(())
         }
 
         async fn check_foreign_and_remove(&self) -> Result<()> {
-            let object: serde_json::Value = serde_json::from_str(&kubectl(&[
-                "-n",
-                &self.0,
-                "get",
-                "configmap",
-                "theme",
-                "-o",
-                "json",
-            ]))?;
+            let object: serde_json::Value =
+                serde_json::from_str(&in_ns(&self.0, "get configmap theme -o json"))?;
             assert_eq!(object["data"], json!({"color":"foreign"}));
             assert!(object["metadata"]["annotations"]["spelter.run/owner"].is_null());
             self.remove(Revision::Initial).await
@@ -3476,14 +3211,7 @@ async fn admission_substitution(
     }
     let fresh = app.save_plan(&options).await;
     let stale = app.apply_saved(&review, review.digest(), false).await;
-    let remaining = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "deployment,serviceaccount,configmap",
-        "-o",
-        "name",
-    ]);
+    let remaining = in_ns(&ns, "get deployment,serviceaccount,configmap -o name");
     kubectl(&["delete", "-f", path]);
     kubectl(&["delete", "namespace", &ns, "--wait=false"]);
     assert!(active, "the policy did not run");
