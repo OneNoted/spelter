@@ -6,6 +6,19 @@ use spelter::serde_json::json;
 use spelter_aws::lambda::testing::LocalLambda;
 use spelter_aws::lambda::{self, Function};
 
+fn start_handler(local: &LocalLambda, test: &str, flag: &str, name: &str) -> tokio::process::Child {
+    tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(flag, "1")
+        .envs(local.env(name, "test"))
+        .envs(local.wiring(&json!({})))
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
 #[derive(Deserialize)]
 struct Order {
     quantity: u32,
@@ -42,16 +55,12 @@ async fn checkout_survives_bad_input() {
         return;
     }
     let local = LocalLambda::start().await.unwrap();
-    let mut handler = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "checkout_survives_bad_input", "--nocapture"])
-        .env("SPELTER_TEST_CHECKOUT", "1")
-        .envs(local.env("Checkout", "test"))
-        .envs(local.wiring(&json!({})))
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut handler = start_handler(
+        &local,
+        "checkout_survives_bad_input",
+        "SPELTER_TEST_CHECKOUT",
+        "Checkout",
+    );
 
     let invocations = async {
         let receipt = local
@@ -122,20 +131,12 @@ async fn a_function_the_program_only_names_answers() {
     assert_eq!(ids, ["Echo", "Call", "CallLogs", "EchoLogs"]);
 
     let local = LocalLambda::start().await.unwrap();
-    let mut handler = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_function_the_program_only_names_answers",
-            "--nocapture",
-        ])
-        .env("SPELTER_TEST_NAMED", "1")
-        .envs(local.env("Echo", "test"))
-        .envs(local.wiring(&json!({})))
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut handler = start_handler(
+        &local,
+        "a_function_the_program_only_names_answers",
+        "SPELTER_TEST_NAMED",
+        "Echo",
+    );
     let hello = json!("hello");
     tokio::select! {
         reply = local.invoke(&hello) => assert_eq!(reply.unwrap(), json!("echo hello")),
@@ -162,20 +163,12 @@ async fn a_handler_error_reaches_the_caller_by_name() {
         return;
     }
     let local = LocalLambda::start().await.unwrap();
-    let mut handler = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_handler_error_reaches_the_caller_by_name",
-            "--nocapture",
-        ])
-        .env("SPELTER_TEST_REFUSE", "1")
-        .envs(local.env("Refuse", "test"))
-        .envs(local.wiring(&json!({})))
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut handler = start_handler(
+        &local,
+        "a_handler_error_reaches_the_caller_by_name",
+        "SPELTER_TEST_REFUSE",
+        "Refuse",
+    );
     let order = json!("tea");
     tokio::select! {
         reply = local.invoke(&order) => {
@@ -240,20 +233,12 @@ async fn a_trigger_of_another_crate_serves_and_sees_its_invocation() {
         return;
     }
     let local = LocalLambda::start().await.unwrap();
-    let mut handler = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_trigger_of_another_crate_serves_and_sees_its_invocation",
-            "--nocapture",
-        ])
-        .env("SPELTER_TEST_TICK", "1")
-        .envs(local.env("Clock", "test"))
-        .envs(local.wiring(&json!({})))
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut handler = start_handler(
+        &local,
+        "a_trigger_of_another_crate_serves_and_sees_its_invocation",
+        "SPELTER_TEST_TICK",
+        "Clock",
+    );
     let event = json!({ "time": "noon" });
     tokio::select! {
         reply = local.invoke(&event) => assert_eq!(reply.unwrap(), json!("noon local-1")),
