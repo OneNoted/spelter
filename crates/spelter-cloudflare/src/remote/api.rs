@@ -73,7 +73,7 @@ impl Cloudflare {
     }
 
     /// Check a token using the account or user verification endpoint.
-    /// An active token does not imply access to a particular Worker or zone.
+    /// An active token does not imply [access to a particular Worker or zone](https://developers.cloudflare.com/fundamentals/api/how-to/create-via-api/#permission-groups).
     pub async fn verify_token(&self, account: Option<&str>) -> Result<spelter::AuthIdentity> {
         #[derive(Deserialize)]
         struct Verification {
@@ -169,7 +169,9 @@ fn login(scopes: &[String]) -> Result<()> {
             "omit --profile and unset CLOUDFLARE_API_TOKEN before signing into Wrangler",
         ));
     }
-    // An empty scope list asks Wrangler for every available permission.
+    // Omitting --scopes requests all default scopes. An empty --scopes just lists them.
+    // https://developers.cloudflare.com/workers/wrangler/commands/general/#login
+    // https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/wrangler/src/user/commands.ts#L145-L167
     if scopes.is_empty()
         || scopes.iter().any(|scope| {
             scope.is_empty()
@@ -262,8 +264,8 @@ impl Api {
         self.send(self.request(Method::GET, path)).await
     }
 
-    /// Cloudflare answers a successful delete with or without a `result`;
-    /// neither carries anything.
+    /// The API reference shows a `result` for [R2 bucket deletion](https://developers.cloudflare.com/api/r2/buckets/methods/delete/) and
+    /// none for [queue consumer deletion](https://developers.cloudflare.com/api/queues/consumers/methods/delete/).
     pub(super) async fn delete(&self, path: &str) -> Result<()> {
         let _: Value = self.send(self.request(Method::DELETE, path)).await?;
         Ok(())

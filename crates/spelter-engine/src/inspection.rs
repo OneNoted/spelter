@@ -124,6 +124,8 @@ pub(crate) fn joined_in_permissions(resource: &Resource) -> BTreeMap<String, Str
 }
 
 pub(crate) fn canonical_statement(value: &Value) -> String {
+    // Applications can enable serde_json's preserve_order feature to keep insertion order.
+    // https://docs.rs/serde_json/latest/serde_json/map/index.html
     let mut sorted = value.clone();
     sorted.sort_all_objects();
     sorted.to_string()

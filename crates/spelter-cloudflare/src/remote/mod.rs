@@ -82,8 +82,8 @@ impl Service {
         )
     }
 
-    /// The Workers API replaces the deprecated script settings, subdomain
-    /// and delete endpoints.
+    /// The Workers API replaces the deprecated [script settings](https://developers.cloudflare.com/api/workers/legacy/scripts/settings/methods/get/),
+    /// [subdomain](https://developers.cloudflare.com/api/workers/legacy/scripts/subdomain/methods/create/) and [delete](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/delete/) endpoints.
     fn worker_path(&self) -> String {
         format!(
             "/accounts/{}/workers/workers/{}",
@@ -437,8 +437,9 @@ impl Service {
                         "expected one active Worker version serving all traffic",
                     ));
                 }
-                // The script's own version endpoint is deprecated and
-                // leaves out the annotations; the Workers API keeps them.
+                // The deprecated script version schema omits annotations. The Workers version schema includes them.
+                // https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/get/
+                // https://developers.cloudflare.com/api/workers/versions/methods/get/
                 let info: Value = api
                     .get(&format!(
                         "/accounts/{}/workers/workers/{}/versions/{id}",

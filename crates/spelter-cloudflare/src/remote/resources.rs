@@ -369,7 +369,7 @@ impl Remote for Namespace {
         format!("ID {}", attrs.id)
     }
 
-    /// A namespace keeps its ID when its title changes.
+    /// A namespace [keeps its ID](https://developers.cloudflare.com/api/kv/namespaces/methods/update/) when its title changes.
     fn address(identity: Identity<'_>, _: &Self::Props) -> String {
         identity.instance.to_owned()
     }
@@ -626,7 +626,7 @@ impl Remote for Bucket {
 
     remote_name!(BucketAttrs, name, 63);
 
-    /// An R2 bucket has no ID beside its name.
+    /// The [R2 API](https://developers.cloudflare.com/api/r2/buckets/methods/get/) identifies a bucket by name.
     fn same(found: &BucketAttrs, recorded: &BucketAttrs) -> bool {
         found.name == recorded.name
             && (recorded.created.is_none() || found.created == recorded.created)
@@ -643,7 +643,7 @@ impl Remote for Bucket {
         )
     }
 
-    /// The list of buckets comes in pages a cursor continues.
+    /// The list of buckets comes in pages a [cursor](https://developers.cloudflare.com/api/r2/buckets/methods/list/) continues.
     async fn find(
         api: &Api,
         account: &str,
@@ -717,8 +717,7 @@ impl Remote for Bucket {
         })
     }
 
-    /// Cloudflare refuses to delete a bucket that holds objects, and the
-    /// error says so.
+    /// [Deleting a nonempty bucket](https://developers.cloudflare.com/r2/buckets/delete-buckets/#behavior) returns an error.
     async fn delete(api: &Api, account: &str, found: &BucketAttrs) -> Result<()> {
         api.delete(&format!("/accounts/{account}/r2/buckets/{}", found.name))
             .await
@@ -798,8 +797,9 @@ impl Remote for Database {
         let Some(listed) = all.into_iter().find(|db| db.name == name) else {
             return Ok(None);
         };
-        // A list leaves out read replication; only the database itself
-        // says it.
+        // The D1 list JSON schema omits read_replication. The database detail schema includes it.
+        // https://developers.cloudflare.com/api/d1/methods/list/
+        // https://developers.cloudflare.com/api/d1/methods/get/
         let database: D1Record = api
             .get(&format!("/accounts/{account}/d1/database/{}", listed.uuid))
             .await?;
@@ -913,7 +913,7 @@ impl Remote for Index {
 
     remote_name!(IndexAttrs, name, 64);
 
-    /// A Vectorize index has no ID beside its name.
+    /// The [Vectorize API](https://developers.cloudflare.com/api/vectorize/methods/get/) identifies an index by name.
     fn same(found: &IndexAttrs, recorded: &IndexAttrs) -> bool {
         found.name == recorded.name
             && (recorded.created.is_none() || found.created == recorded.created)
@@ -1012,8 +1012,9 @@ impl Remote for Index {
                 changed = true;
             }
         }
-        // Vectorize applies these changes later: each answers with the ID
-        // of a mutation.
+        // Vectorize returns a mutation ID before applying a metadata index change.
+        // https://developers.cloudflare.com/api/vectorize/metadata-indexes/methods/create/
+        // https://developers.cloudflare.com/api/vectorize/metadata-indexes/methods/delete/
         let mut pause = std::time::Duration::from_millis(250);
         while changed && metadata_indexes(api, account, name).await? != props.metadata_indexes {
             if pause > std::time::Duration::from_secs(8) {
@@ -1186,8 +1187,10 @@ impl Remote for Domain {
     ) -> Result<DomainAttrs> {
         valid_hostname(name)?;
         let (zone_id, zone_name) = zone_for(api, account, name).await?;
-        // The reference lists `enabled` and `previews_enabled` as required,
-        // with defaults. Cloudflare issues the certificate after it answers.
+        // The JSON schema requires `enabled` and `previews_enabled` despite their defaults.
+        // Cloudflare provisions the certificate for the hostname.
+        // https://developers.cloudflare.com/api/workers/domains/methods/update/
+        // https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#certificates
         let path = format!("/accounts/{account}/workers/domains");
         let created: DomainRecord = api
             .send(api.request(Method::PUT, &path).json(&json!({

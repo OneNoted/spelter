@@ -11,6 +11,8 @@ const REPORT: &str = include_str!("../../../../proof/Report.lean");
 impl Permissions {
     /// Export the same lossless projection used by the approval checker.
     pub fn lean_module(&self) -> Result<String> {
+        // Quoting the JSON again escapes its quotes and backslashes for a Lean string literal.
+        // https://github.com/leanprover/lean4/blob/v4.35.0/src/Lean/Parser/Basic.lean#L674-L688
         let literal = serde_json::to_string(&self.projection()?.to_string())?;
         Ok(format!(
             "import Report\n\ndef stack : Spelter.Stack := permissions% {literal}\n"
@@ -67,6 +69,8 @@ impl Permissions {
     }
 }
 
+// Lean locates a tactic failure at the tactic itself. Look back for the declaration.
+// https://github.com/leanprover/lean4/blob/v4.35.0/src/Lean/Elab/Tactic/Basic.lean#L191-L195
 fn diagnostic(file: &Path, policy: &str, line: &str) -> String {
     let Ok(message) = serde_json::from_str::<Value>(line) else {
         return line.to_owned();

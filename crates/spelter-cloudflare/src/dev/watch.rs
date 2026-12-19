@@ -74,7 +74,8 @@ async fn fork_stage(stack: &str, stage: &str, configs: &[String], root: &Path) -
     .await
 }
 
-// Replacing a configuration file by rename can detach Wrangler's watcher.
+// On Linux and macOS, fs.watch can keep watching the old inode after a rename.
+// https://nodejs.org/api/fs.html#inodes
 struct Session {
     files: Vec<NamedTempFile>,
     server: Child,
@@ -171,6 +172,7 @@ pub(super) async fn serve(
     let mut last_module = module_dir_from_configs(&configs);
     // Cargo replaces the stack binary while this session may still run the
     // one before it.
+    // https://github.com/rust-lang/cargo/blob/90c04b82a0ee9d87ceccf9f0549c2c5fc5338a15/crates/cargo-util/src/paths.rs#L617-L636
     let mut builds = 0u32;
     let mut keep = |exe: &Path| -> PathBuf {
         builds += 1;
@@ -280,6 +282,7 @@ pub(super) async fn serve(
                         session.reload(&next)?;
                     } else {
                         // Wrangler takes the ordered set of Workers at startup.
+                        // https://developers.cloudflare.com/workers/local-development/multi-workers/#single-dev-command
                         super::stop(&mut session.server).await?;
                         session = Session::start(&next, port, home.path())?;
                     }

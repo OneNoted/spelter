@@ -7,8 +7,8 @@
 //! number is stored as `REAL` or `INTEGER` and that integers are safe only
 //! up to `Number.MAX_SAFE_INTEGER`
 //! (<https://developers.cloudflare.com/d1/worker-api/#type-conversion>).
-//! A statement may hold several statements, all of which run. A refusal
-//! reads as D1's: SQLite's message, then its code.
+//! workerd [runs multiple statements](https://github.com/cloudflare/workerd/blob/12d79f4236ce9115700f348e7fb9dbd31246c6fc/src/workerd/util/sqlite.c++#L933-L939) in one call. It reports
+//! [SQLite's message followed by its error code](https://github.com/cloudflare/workerd/blob/12d79f4236ce9115700f348e7fb9dbd31246c6fc/src/workerd/util/sqlite.c++#L175-L187).
 
 use std::collections::BTreeMap;
 
@@ -231,8 +231,7 @@ fn refused(error: rusqlite::Error) -> spelter::Error {
     spelter::Error::msg(format!("D1_ERROR: {message}"))
 }
 
-/// D1 gives the parameters to the last statement and refuses them on any
-/// other.
+/// In [workerd's multi-statement mode](https://github.com/cloudflare/workerd/blob/12d79f4236ce9115700f348e7fb9dbd31246c6fc/src/workerd/util/sqlite.c++#L933-L939), only the last statement can take parameters.
 fn each<T>(
     connection: &rusqlite::Connection,
     sql: &str,

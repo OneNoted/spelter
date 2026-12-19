@@ -49,14 +49,13 @@ pub use search::{
     SearchResults, SearchStats,
 };
 
-/// Cloudflare allows one Workers AI binding per Worker.
+/// Cloudflare allows [one Workers AI binding](https://developers.cloudflare.com/workers/wrangler/configuration/#workers-ai) per Worker.
 const BINDING: &str = "AI";
 
 /// The capability to run Workers AI models.
 ///
-/// The binding is account-wide: it allows every model and gateway the
-/// account has, whichever the code names, and inference is billed to the
-/// account. The plan shows it as one `ai` binding.
+/// The binding is account-wide. The Worker chooses the [model](https://developers.cloudflare.com/workers-ai/configuration/bindings/#methods) and [gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/workersai/#workers-binding) at run time.
+/// [Inference usage](https://developers.cloudflare.com/workers-ai/platform/pricing/) counts against the account. The plan shows one `ai` binding.
 pub struct Run(Backend);
 
 enum Backend {
@@ -99,7 +98,7 @@ impl Run {
         )?))))
     }
 
-    /// Query the catalog. Pass a serializable object with fields such as
+    /// Query the [catalog](https://github.com/cloudflare/workerd/blob/12d79f4236ce9115700f348e7fb9dbd31246c6fc/src/cloudflare/internal/ai-api.ts#L409-L419). Pass a serializable object with [filters](https://github.com/cloudflare/workerd/blob/12d79f4236ce9115700f348e7fb9dbd31246c6fc/src/cloudflare/internal/ai-api.ts#L78-L86) such as
     /// `task`, `search`, `page`, and `per_page`.
     pub async fn models(&self, filter: impl Serialize) -> spelter::Result<Vec<ModelInfo>> {
         match &self.0 {
@@ -126,8 +125,9 @@ impl Run {
     }
 }
 
-// workers-rs exposes the two-argument call. Cloudflare also accepts
-// gateway options as the third argument and exposes a model catalog.
+// workers-rs takes two arguments. workerd accepts a third for gateway options.
+// https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker/src/ai.rs#L21-L31
+// https://github.com/cloudflare/workerd/blob/12d79f4236ce9115700f348e7fb9dbd31246c6fc/src/cloudflare/internal/ai-api.ts#L309-L313
 #[wasm_bindgen]
 extern "C" {
     type NativeAi;
@@ -194,7 +194,7 @@ pub struct Model<'a> {
 }
 
 impl<'a> Model<'a> {
-    /// Route these calls through an existing Cloudflare AI Gateway.
+    /// Route these calls through an existing [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/usage/providers/workersai/#workers-binding).
     pub fn gateway(mut self, id: &'a str) -> Self {
         self.gateway = Some(id);
         self
@@ -283,7 +283,7 @@ impl<'a> Model<'a> {
         .await
     }
 
-    /// Ask Clef or Clef Flash to choose one of 2–255 named options.
+    /// Ask [Clef or Clef Flash](https://developers.cloudflare.com/workers-ai/concepts/decision-models/#how-decision-models-work) to choose one of 2–255 named options.
     /// The state and instructions travel in separate fields.
     pub async fn choose(
         &self,

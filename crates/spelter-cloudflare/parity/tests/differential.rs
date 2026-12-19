@@ -19,8 +19,8 @@ fn memory() -> CallsDeps {
 }
 
 // https://developers.cloudflare.com/queues/platform/limits/ uses decimal KB.
-// Local Wrangler refuses with a generic error, and accepts a batch above
-// the documented limit.
+// Local Wrangler can return a generic error. Miniflare allows batches up to 288 KB.
+// https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/miniflare/src/workers/queues/broker.worker.ts#L38-L40
 fn documented_limits(call: &Call) -> Option<(Answer, Answer)> {
     let refusal = |message: String| Answer::Refused {
         kind: "Other".into(),

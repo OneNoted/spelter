@@ -43,34 +43,34 @@ pub struct DatabaseAttrs {
     /// The account it is in. `None` in local Wrangler.
     #[serde(default)]
     pub account_id: Option<String>,
-    /// Whether Cloudflare places read replicas around the world.
+    /// Whether Cloudflare places [read replicas](https://developers.cloudflare.com/d1/configuration/data-location/#read-replica-locations) around the world.
     #[serde(default)]
     pub read_replication: Option<bool>,
 }
 
 #[spelter::resource("Cloudflare.D1.Database", attrs = DatabaseAttrs, provider = crate::Cloudflare)]
 pub struct Database {
-    /// The database's name, unique in the account. Generated from the
+    /// The database's name, [unique in the account](https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/wrangler/src/d1/create.ts#L32-L55). Generated from the
     /// stack, stage and ID if omitted. Changing it replaces the database.
     #[prop(immutable)]
     pub name: Option<String>,
     /// Where to place the primary, such as `weur` or `enam`. Cloudflare
-    /// chooses if omitted. Changing it replaces the database.
+    /// [chooses if omitted](https://developers.cloudflare.com/d1/configuration/data-location/#automatic-recommended). Changing it replaces the database.
     #[prop(immutable)]
     pub location: Option<String>,
-    /// Let Cloudflare place read replicas around the world. Off if
+    /// Let Cloudflare place [read replicas](https://developers.cloudflare.com/d1/best-practices/read-replication/#enable-read-replication) around the world. Off if
     /// omitted.
     pub read_replication: Option<bool>,
 }
 
 /// The capability to run SQL against the database `D`: reads, writes and
-/// schema changes alike, as a D1 binding allows.
+/// schema changes alike, as a [D1 binding](https://developers.cloudflare.com/d1/worker-api/d1-database/#exec) allows.
 ///
-/// Parameters are numbered, `?1`, `?2`, and given as [`Value`]s. Rows
+/// Parameters are [numbered](https://developers.cloudflare.com/d1/worker-api/prepared-statements/#bind), `?1`, `?2`, and given as [`Value`]s. Rows
 /// come back as any type that deserializes from columns by name.
 ///
 /// With the `testing` feature, [`Sql::memory`] gives a SQLite database in
-/// memory, the engine D1 runs, so a handler can be called in a native
+/// memory, the [engine D1 runs](https://developers.cloudflare.com/d1/worker-api/#type-conversion), so a handler can be called in a native
 /// test.
 pub struct Sql<D> {
     backend: Backend,
@@ -160,6 +160,7 @@ fn statement(
         .map(|value| match value {
             Value::Null => JsValue::NULL,
             // A D1 number is a JavaScript number.
+            // https://developers.cloudflare.com/d1/worker-api/#type-conversion
             Value::Integer(n) => JsValue::from_f64(*n as f64),
             Value::Real(n) => JsValue::from_f64(*n),
             Value::Text(text) => JsValue::from_str(text),
@@ -236,7 +237,7 @@ impl<D> Sql<D> {
         Ok(self.query(sql, params).await?.into_iter().next())
     }
 
-    /// workers-rs's binding, for what these methods leave out, such as
+    /// [workers-rs's binding](https://docs.rs/worker/0.9.0/worker/d1/struct.D1Database.html#method.batch), for what these methods leave out, such as
     /// batches and sessions. `None` for a database in memory.
     pub fn binding(&self) -> Option<&::worker::D1Database> {
         match &self.backend {

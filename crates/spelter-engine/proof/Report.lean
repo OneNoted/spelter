@@ -64,6 +64,8 @@ private def arnRef (j : Json) : Read String := do
   requireShape (!id.isEmpty) "empty ARN reference"
   return id
 
+-- The service determines the resource part of an ARN.
+-- https://docs.aws.amazon.com/IAM/latest/UserGuide/reference-arns.html#arns-syntax
 private def literal (arn : String) : Read Target := do
   let invalid := s!"unsupported ARN {repr arn}"
   let (kind, name, objects) ← match arn.splitOn ":" with
@@ -72,11 +74,15 @@ private def literal (arn : String) : Read Target := do
       else pure ("AWS.S3.Bucket", path, false)
     | ["arn", _, "sqs", _, _, name] => pure ("AWS.SQS.Queue", name, false)
     | ["arn", _, "lambda", _, _, "function", name] => pure ("AWS.Lambda.Function", name, false)
+    -- A qualifier selects a version or alias of the same function.
+    -- https://docs.aws.amazon.com/lambda/latest/dg/lambda-api-permissions-ref.html#function-resources
     | ["arn", _, "lambda", _, _, "function", name, _] => pure ("AWS.Lambda.Function", name, false)
     | _ => throw invalid
   requireShape (!name.isEmpty && name.toList.all fun c => c.isAlphanum || ['-', '_', '.'].contains c) invalid
   return .physical kind name objects
 
+-- S3 object actions target object ARNs, even when a prefix restricts the keys.
+-- https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html#using-with-s3-policy-actions-related-to-objects
 def resource (resolved : Bool) (j : Json) : Read Pattern := do
   if j == .str "*" then return .any
   if let .str arn := j then

@@ -155,6 +155,8 @@ impl LocalKey {
     }
 
     fn binding(&self, stack: &str, stage: &str, kdf: Option<&Derivation>) -> Result<Aad<Vec<u8>>> {
+        // The JSON tuple makes the associated data unambiguously parseable.
+        // https://www.rfc-editor.org/rfc/rfc5116.html#section-3.3
         Ok(Aad::from(serde_json::to_vec(&(
             "stage-key-v1",
             self.id(),
@@ -259,6 +261,8 @@ impl hkdf::KeyType for Length {
 
 impl Keys {
     pub fn derive(data: DataKey, stack: &str, stage: &str) -> Result<Self> {
+        // Distinct HKDF info labels bind each key to its purpose, stack and stage.
+        // https://www.rfc-editor.org/rfc/rfc5869.html#section-2 and https://www.rfc-editor.org/rfc/rfc5869.html#section-3.2
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"stage-v1").extract(data.expose());
         let derive = |purpose: &str, out: &mut [u8]| -> Result<()> {
             let info = serde_json::to_vec(&(purpose, stack, stage))?;

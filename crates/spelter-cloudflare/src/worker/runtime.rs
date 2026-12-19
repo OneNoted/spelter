@@ -1,5 +1,5 @@
-//! wasm-bindgen runs one start function per module and workers-rs already
-//! has one.
+//! [workers-rs registers a start function](https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker/src/init.rs#L31-L33), so wasm-bindgen
+//! [skips automatic discovery of `main`](https://github.com/wasm-bindgen/wasm-bindgen/blob/c93b8ae848d4d9e6beaeaf9516e18a7cadd818a2/crates/cli-support/src/wit/mod.rs#L219-L221).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -155,9 +155,8 @@ async fn queue(
     ready.queue(&key, batch).await.map_err(failed)
 }
 
-/// Cloudflare records a scheduled run as failed when the first promise
-/// handed to `waitUntil` rejects, and as a success otherwise. workers-rs's
-/// own scheduled entry cannot fail.
+/// Cloudflare records the [first `waitUntil` failure](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/#methods).
+/// The [workers-rs scheduled wrapper](https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker-macros/src/event.rs#L185-L195) discards the handler's return value.
 mod scheduled_export {
     use ::worker::js_sys::{Error as JsError, Promise};
     use ::worker::wasm_bindgen::JsValue;

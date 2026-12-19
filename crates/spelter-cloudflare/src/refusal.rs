@@ -1,6 +1,5 @@
-//! workers-rs writes some JavaScript errors with their `Debug` form, which
-//! carries the stack: the paths of the module on the machine that built
-//! it, and the runtime's internals.
+//! workers-rs formats some JavaScript errors with [`Debug`](https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker/src/error.rs#L248-L255). wasm-bindgen
+//! [includes the stack](https://github.com/wasm-bindgen/wasm-bindgen/blob/c93b8ae848d4d9e6beaeaf9516e18a7cadd818a2/crates/cli-support/src/js/mod.rs#L7179-L7181), which can expose build paths and runtime internals.
 
 use ::worker::js_sys;
 use ::worker::wasm_bindgen::JsValue;

@@ -59,6 +59,7 @@ impl Assets {
                 )));
             }
             // Wrangler uses the first 128 bits of BLAKE3(base64 + extension).
+            // https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/deploy-helpers/src/deploy/helpers/hash.ts#L5-L13
             let base64 = STANDARD.encode(&bytes);
             let extension = path
                 .extension()

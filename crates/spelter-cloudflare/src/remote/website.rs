@@ -75,7 +75,8 @@ struct Site {
     subrequests: Option<u32>,
 }
 
-// Serde's default map deserializer silently keeps the last duplicate.
+// Serde's BTreeMap deserializer keeps the last value for a duplicate key.
+// https://github.com/serde-rs/serde/blob/v1.0.228/serde_core/src/de/impls.rs#L1536-L1546
 fn unique_bindings<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<BTreeMap<String, Binding>, D::Error> {

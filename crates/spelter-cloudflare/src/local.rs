@@ -42,7 +42,7 @@ fn dev_vars(config: &Path) -> PathBuf {
 const DEV_VARS_HEADER: &str =
     "# The secrets of this Worker in local development, written by Spelter. Do not edit.\n";
 
-/// The dotenv parser Wrangler uses keeps everything inside single quotes or
+/// The [dotenv parser](https://github.com/motdotla/dotenv/blob/v16.3.1/lib/main.js#L18-L41) Wrangler uses keeps everything inside single quotes or
 /// backticks, and turns `\n` and `\r` inside double quotes into line breaks.
 fn dev_vars_body(secrets: &Secrets) -> Result<String> {
     let mut body = String::new();
@@ -50,6 +50,7 @@ fn dev_vars_body(secrets: &Secrets) -> Result<String> {
         let value = secret.expose();
         // The parser turns every `\r\n` and `\r` in the file into `\n`
         // before it reads a line, quoted or not.
+        // https://github.com/motdotla/dotenv/blob/v16.3.1/lib/main.js#L18-L22
         if value.contains('\r') {
             return Err(Error::invalid(format!(
                 "the secret {name} holds a carriage return, which local Wrangler reads from a .dev.vars file as a line break; local development cannot give the Worker this value exactly"

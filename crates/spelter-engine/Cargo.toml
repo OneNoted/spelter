@@ -12,6 +12,8 @@ globset = "0.4"
 ring = "0.17.14"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 aes-siv = { version = "0.8", default-features = false, features = ["alloc", "zeroize"] }
+# aes-siv does not enable zeroize on aes or cmac.
+# https://github.com/RustCrypto/AEADs/blob/e1b1e6e312b00f2ce7a2fc02d208681fb5d25f64/aes-siv/Cargo.toml#L18-L29
 aes = { version = "0.9", features = ["zeroize"] }
 cmac = { version = "0.8", features = ["zeroize"] }
 zeroize = "1.9"

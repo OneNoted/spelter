@@ -53,10 +53,10 @@ pub struct NamespaceAttrs {
 /// ```
 #[spelter::resource("Cloudflare.KV.Namespace", attrs = NamespaceAttrs, provider = crate::Cloudflare)]
 pub struct Namespace {
-    /// The namespace's title, unique in the account. Generated from the
+    /// The namespace's title, [unique in the account](https://developers.cloudflare.com/api/kv/namespaces/methods/create/). Generated from the
     /// stack, stage and ID if omitted. Changing it renames the namespace.
     pub title: Option<String>,
-    /// Keep the data in this jurisdiction: `eu`, `fedramp` or `us`.
+    /// Keep the data in this [jurisdiction](https://developers.cloudflare.com/api/kv/namespaces/methods/create/): `eu`, `fedramp` or `us`.
     /// Changing it replaces the namespace.
     #[prop(immutable)]
     pub jurisdiction: Option<String>,
@@ -65,8 +65,8 @@ pub struct Namespace {
 /// The capability to read, write, list and delete the keys of the
 /// namespace `N`.
 ///
-/// A KV binding gives the Worker the whole namespace; Cloudflare has no
-/// read-only binding. The plan says the Worker may read and write `N`.
+/// A [KV binding](https://developers.cloudflare.com/kv/api/) grants read and write access to the whole namespace.
+/// The plan shows both permissions for `N`.
 ///
 /// With the `testing` feature, [`Store::memory`] gives one that keeps its
 /// keys in memory, so a handler can be called in a native test.
@@ -238,7 +238,7 @@ impl<N> Store<N> {
         }
     }
 
-    /// workers-rs's binding, for what these methods leave out, such as
+    /// [workers-rs's binding](https://docs.rs/worker/0.9.0/worker/kv/struct.PutOptionsBuilder.html#method.metadata), for what these methods leave out, such as
     /// expiry and metadata. `None` for a store in memory.
     pub fn binding(&self) -> Option<&::worker::kv::KvStore> {
         match &self.backend {

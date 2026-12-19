@@ -108,6 +108,7 @@ async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<Stri
     }
     // Wrangler serves the first configuration on the port and reaches the
     // others through their bindings.
+    // https://developers.cloudflare.com/workers/local-development/multi-workers/#single-dev-command
     let mut ordered: Vec<_> = workers.into_iter().collect();
     ordered.sort_by_key(|(id, attrs)| (Some(*id) != first, !attrs.public, id.to_string()));
     ordered
@@ -222,6 +223,7 @@ fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
 
 // Wrangler's npm launcher spawns the actual server. Killing only the
 // launcher can leave workerd listening after a test or during a restart.
+// https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/wrangler/bin/wrangler.js#L20-L36
 async fn stop(server: &mut Child) -> Result<()> {
     if server.try_wait()?.is_some() {
         return Ok(());

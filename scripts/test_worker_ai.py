@@ -15,8 +15,8 @@ FIXTURES = ROOT / "crates/spelter-cloudflare/tests/fixtures"
 
 
 def workerd_binding(name, binding):
-    # Match Miniflare's AI and Vectorize bindings with a local service behind each fetcher.
-    # https://github.com/cloudflare/workers-sdk/tree/main/packages/miniflare/src/plugins
+    # Match Miniflare's AI and Vectorize clients with local fetchers. https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/miniflare/src/plugins/ai/index.ts#L17-L32
+    # https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/miniflare/src/plugins/vectorize/index.ts#L18-L46 and https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/miniflare/src/plugins/ai-search/index.ts#L23-L32
     kind = binding["type"]
     if kind == "ai_search":
         return f'(name = {json.dumps(name)}, service = .backend)'
