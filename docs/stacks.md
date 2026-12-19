@@ -18,11 +18,9 @@ cargo build --release --locked -p cargo-spelter
 export PATH="$PWD/target/release:$PATH"
 ```
 
-In the app, put the resource declarations in ordinary Rust modules. Give
-one entry point responsibility for selecting them, configuring providers
-and state, and returning outputs. Choose one layout. Run `cargo check` to
-update the project's lockfile after changing dependencies. The launcher
-builds with `--locked`.
+Choose one entry point to configure providers and state, declare resources
+and return outputs. Run `cargo check` after changing dependencies. The
+launcher builds the host with `--locked` in CI and for prepared standalone projects.
 
 Run `cargo spelter` to see commands and `cargo spelter plan --help` to
 inspect a command. Both work outside a project and skip compilation.
@@ -265,32 +263,12 @@ the deployer in it.
 
 ## What the compiler checks
 
-Each of these is a mistake that does not compile. Every row is a test: a
-small program under `tests/ui` with the error the compiler must give.
+Rust checks handler signatures, grants, declared variables and secrets,
+host support and provider membership. The [SDK](../crates/spelter/tests/ui)
+and [AWS](../crates/spelter-aws/tests/ui) tests show rejected programs and
+their diagnostics. Use `#![deny(dead_code)]` to reject unused private grant fields.
 
-| Mistake | The error (paths shortened) |
-| --- | --- |
-| Declaring a function that has no handler | `` `NoHandler` is not something a `Function` can be given `` |
-| A handler whose first parameter is not a set of bindings | `` `Settings` is not something a `Function` can be given `` |
-| Calling an operation that was not granted, such as `put` on a `GetObject` | ``no method named `put` found for struct `GetObject<B>` `` |
-| [Invoking a function with the wrong event, or reading the wrong reply](../crates/spelter-aws/tests/ui/invoke_signature.rs) | ``expected `&String`, found `&{integer}` `` or ``expected `bool`, found `String` `` |
-| [Giving a URL to a function that does not serve HTTP](../crates/spelter-aws/tests/ui/url_on_a_function_that_is_not_http.rs) | ``no method named `url` found for struct `Function<(), String, String>` `` |
-| [Answering a queue with something other than the messages to retry](../crates/spelter-aws/tests/ui/handler_answers_a_queue_with_the_wrong_type.rs) | ``a handler of `Batch<Jobs>` cannot return `std::string::String` `` |
-| Granting something no code uses, with `#![deny(dead_code)]` | ``field `uploads` is never read`` |
-| Printing a secret | `` `spelter::Secret` doesn't implement `std::fmt::Display` `` |
-| Writing a secret out as JSON | ``the trait bound `spelter::Secret: serde::Serialize` is not satisfied`` |
-| Passing a secret to a prop that holds an ordinary value | ``the trait bound `Input<String>: From<Secret>` is not satisfied`` |
-| [Building text from a secret](../crates/spelter/tests/ui/secret_interpolated_into_a_plain_prop.rs) and passing it there | ``the trait bound `Input<String>: From<Output<Secret>>` is not satisfied`` |
-| [Building a Lambda environment variable from a secret](../crates/spelter-aws/tests/ui/secret_in_an_environment_variable.rs) | `` `Output<Secret>` cannot be an environment variable ``, with the note to use `spelter::SecretValue` |
-| [Reading a secret that was never declared](../crates/spelter/tests/ui/secret_never_declared.rs) | `` `WriteToken` is not a declared secret ``, with the `secret!` line to write |
-| [Reading a variable that was never declared](../crates/spelter/tests/ui/variable_never_declared.rs) | `` `MaxNoteBytes` is not a declared variable ``, with the `vars!` line to write |
-| [Giving a secret to a host that cannot deliver one](../crates/spelter/tests/ui/secret_on_a_host_that_cannot_deliver_it.rs) | `` `SecretValue<WriteToken>` is not something a `Site` can be given `` |
-| [Pointing an S3 capability's request at another bucket](../crates/spelter-aws/tests/ui/capability_addresses_another_bucket.rs) | ``no method named `bucket` found for struct `Get<'a>` `` |
-| A provider reading a secret while it plans or deletes | ``no field `token` on type `&WidgetProps` `` |
-| A forecast reading a generated password | ``no field `password` on type `&PublicIssued` `` |
-| A resource type its provider does not list | `` `Pencil` is not in the list of resource types its provider manages `` |
-
-Two more hold by construction and need no error.
+Two guarantees follow from how a stack is declared.
 
 - **Planning a function records its grants.** The handler receives its
   clients at startup. After a deploy, `Aws::client` can also connect to a
@@ -493,34 +471,10 @@ until the next writer finishes installing its files. If it is damaged,
 preserve the directory and restore a complete backup. Deleting the journal
 can leave a mixture of two stages. Keep the sources needed for backups.
 
-### What the tests check
-
-| Guarantee | Test |
-| --- | --- |
-| The local marker and archive must agree with the envelope, including during row replacement. The old numeric reader rejects the protected format. PostgreSQL also versions a key-only stage. | `protected_format_blocks_old_readers_even_without_rows`, `protected_row_replacement_keeps_the_archive_barrier_during_recovery`, `postgres_requires_a_versioned_key_even_without_resources` |
-| A first key on existing rows gets a warning. A missing key stops writes if protected values remain. | `supplied_secrets_require_a_key_before_planning_or_writing`, `first_protection_is_atomic_and_missing_records_stop_all_writes` |
-| Drift, repair, export and rewrap authenticate output seals even with no resources. Rewrap checks before contacting the destination. | `drift_and_export_authenticate_outputs_even_without_rows` |
-| The first protected cycle records both reservations and the envelope before provider writes. Saved first deploys install the reviewed envelope. Changing the reviewed key or installation state fails the corresponding approval check. | `the_first_protected_deploy_commits_both_reservations_with_the_key`, `a_saved_unkeyed_first_deploy_cannot_install_a_source`, `approval_and_in_memory_apply_check_the_exact_key_transition` |
-| A different resource ID fails authentication for both records and fingerprints even when the instance travels with the data. Empty instances and duplicates across rows or within a row are refused. | `relabelled_records_fail_even_when_the_original_row_is_gone`, `histories_refuse_repeated_instances_before_a_move` |
-| Interrupted creates, updates and replacements must be valid checkpoints. New generator credentials are disclosed in the plan. | `every_status_and_record_edit_is_rejected_or_has_a_lifecycle_witness`, `generator_attempts_require_history_or_disclose_the_new_secret`, `adopting_a_generator_discloses_the_new_secret` |
-| A current dependency, retired dependency or input link to a missing generator blocks recreation for remote and state-only generators. Former IDs count. | `a_remote_generator_requires_its_row_only_after_a_consumer_refers_to_it`, `missing_referenced_generator_stops_before_regeneration` |
-| Replacement and retirement preserve readable fingerprints. Substitution at a different instance or path fails. | `seals_follow_replacements_and_refuse_other_rows_or_paths`, `working_keys_and_fingerprint_addresses_separate_domains` |
-| Declared moves and provider property renames authenticate the old address before resealing, including retired properties. | `a_retired_property_must_authenticate_before_a_provider_rename`, `a_copied_state_restores_generated_secrets_and_authenticates_the_record`, `declared_scope_moves_reseal_inputs_at_the_new_address`, `moves_and_schema_upgrades_require_the_original_authenticated_path` |
-| Reusing a data key across stacks or stages changes both working keys. Typed paths, output and named source domains are distinct. | `working_keys_and_fingerprint_addresses_separate_domains`, `traversal_distinguishes_list_indices_from_numeric_map_keys`, `saved_source_pins_only_open_for_the_named_source` |
-| Local sources generate distinct test keys. Copied envelopes and edits to the bound attribute address fail authentication. | `local_sources_bind_the_stage_and_keep_the_two_keys_separate`, `attributes_authenticate_the_complete_generation_address`, `copied_envelopes_and_attributes_fail_authentication` |
-| The Worker checks the owner, stored envelope and last row in the write. It rejects duplicate top-level labels and explicit null keys. A policy refusal is distinct from a stale owner. | [the SQL fences every write, hides the owner and releases by exact ID](../state-worker/index.test.js), `worker_refusal_is_distinct_from_a_lost_lock` |
-| Empty passphrases and unrecognized profiles are refused. Local wrapping authenticates the complete profile and source. | `only_the_published_profile_and_nonempty_passphrases_are_accepted`, `envelope_authenticates_the_source_and_the_complete_profile` |
-| Two encryptions of the same bytes use distinct nonces from the OS random source. | `repeated_gcm_writes_use_fresh_os_nonces` |
-| A source that cannot reopen its generated or rewrapped key, a repeated rotation key and a failed final verification prevent publication. Rewrap rejects a mismatched archive format. | `rotation_checks_the_format_before_opening_a_key`, `every_install_checks_the_source_before_publishing` |
-| The CLI reports wrapping metadata and rotates passphrases without printing the test credentials. Failed custom source diagnostics are redacted. | `state_commands_show_only_metadata_and_rotate_passphrases`, `a_failed_source_change_preserves_the_old_key_and_redacts_errors` |
-| Rewrap preserves rows and outputs. Data-key rotation changes both. Each tested local write interruption leaves the old or committed stage readable. A damaged journal names the recovery path. | `rotation_recovers_at_every_file_write`, `a_damaged_restore_journal_names_the_file_and_recovery` |
-| PostgreSQL rolls back either rotation at every injected statement failure. | `rotation_rolls_back_after_each_postgres_write` |
-| The four stores preserve envelopes across row replacement and reject superseded writers in the shared checks. | [Fencing suite](../crates/spelter-core/src/state/fencing.rs), including `d1_fences_envelopes_and_replaces_the_complete_stage` on SQLite |
-| Loopback KMS checks both context names, rejects wrong keys and Regions, distinguishes disabled and pending keys, and retries throttling and service errors without displaying response bodies. | `kms_binds_both_paths_to_the_stage`, `kms_distinguishes_wrong_key_region_disabled_and_pending_deletion`, `kms_retries_temporary_failures_and_only_reports_public_codes` |
-
-The dev and build checks are `dev_deploy_reload_and_teardown_never_read_the_configured_source`,
-`cached_dev_uses_only_its_own_private_key_across_rebuilds` and
-`a_stack_without_a_worker_has_nothing_to_build`.
+See the [encrypted stage tests](../crates/spelter/tests/encrypted.rs),
+[store fencing checks](../crates/spelter-core/src/state/fencing.rs) and
+[PostgreSQL tests](../crates/spelter-postgres/tests/shared.rs). The
+[testing guide](testing.md) explains how to run them.
 
 ### What protection leaves exposed
 
