@@ -37,6 +37,14 @@ impl Written for Seal {
             _ => Err(Error::invalid(format!("unknown expression `{key}`"))),
         }
     }
+
+    fn into_tree(self) -> Tree<Self> {
+        if self.0.starts_with("v1:") {
+            Tree::Null
+        } else {
+            Tree::Leaf(self)
+        }
+    }
 }
 
 impl Marked for Seal {

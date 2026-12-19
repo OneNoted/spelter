@@ -169,6 +169,10 @@ pub trait Written: Sized {
     /// The leaf written as `{key: value}`. Fails for a key this kind of
     /// leaf does not have, and for a value of the wrong shape.
     fn read(key: &str, value: &Value) -> Result<Self>;
+
+    fn into_tree(self) -> Tree<Self> {
+        Tree::Leaf(self)
+    }
 }
 
 /// The key that marks a map as data, where its own key would read as a leaf.
@@ -237,9 +241,9 @@ impl<L: Written> Tree<L> {
                     Some((key, _)) if key == LITERAL => {
                         return Err(Error::invalid("`$literal` must hold an object"));
                     }
-                    Some((key, value)) => {
-                        Tree::Leaf(L::read(key, value).map_err(|error| error.context(key.clone()))?)
-                    }
+                    Some((key, value)) => L::read(key, value)
+                        .map_err(|error| error.context(key.clone()))?
+                        .into_tree(),
                     None => read_map(map)?,
                 }
             }

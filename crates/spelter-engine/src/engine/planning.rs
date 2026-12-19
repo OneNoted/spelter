@@ -815,6 +815,7 @@ impl Engine<'_> {
             stage: document.stage.clone(),
             selection: self.options.selection.clone(),
             changes,
+            first_key: self.runtime.installing && !saved.is_empty(),
             work: Work {
                 key: self.runtime.record.clone(),
                 installing: self.runtime.installing,

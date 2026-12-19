@@ -27,12 +27,6 @@ fn record(source: &dyn KeySource, payload: Value) -> Result<WrappedKey> {
     })
 }
 
-fn missing(source: &str) -> Error {
-    Error::invalid(format!(
-        "this stage needs {source}. Configure the original Stack::key_source, passphrase or Stack::state_key"
-    ))
-}
-
 impl Runtime {
     fn scoped(
         &self,
@@ -56,7 +50,12 @@ impl Runtime {
         envelope: &WrappedKey,
         installing: bool,
     ) -> Result<Self> {
-        let source = self.source().ok_or_else(|| missing(&envelope.source))?;
+        let source = self.source().ok_or_else(|| {
+            Error::invalid(format!(
+                "this stage needs {}. Configure a key source",
+                envelope.source
+            ))
+        })?;
         if source.id() != envelope.source {
             return Err(Error::invalid(format!(
                 "stage key was wrapped by {}, configured source is {}. Configure the original source before opening or rewrapping the stage",
@@ -72,7 +71,9 @@ impl Runtime {
     }
 
     pub(crate) async fn generate(&self, stack: &str, stage: &str) -> Result<Self> {
-        let source = self.source().ok_or_else(|| missing("a key source"))?;
+        let source = self
+            .source()
+            .ok_or_else(|| Error::invalid("Configure a key source"))?;
         let (key, payload) = source
             .generate(stack, stage)
             .await
@@ -100,23 +101,6 @@ impl Runtime {
             .as_ref()
             .ok_or_else(StateArchive::missing_key)?
             .protect(digest.as_ref(), location, path)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn matches(
-        &self,
-        seal: &Seal,
-        value: &Value,
-        location: Location<'_>,
-        path: &[Value],
-    ) -> Result<bool> {
-        let actual = self
-            .keys
-            .as_ref()
-            .ok_or_else(invalid)?
-            .open(seal, location, path)?;
-        Ok(actual.as_slice()
-            == ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(value)?).as_ref())
     }
 
     pub(crate) fn rebind(
@@ -206,7 +190,11 @@ impl Runtime {
             .as_ref()
             .filter(|_| !self.installing)
             .ok_or_else(StateArchive::missing_key)?
-            .open(seal, location, path)?;
+            .open(seal, location, path)
+            .map_err(|error| match location {
+                Location::Inputs(id, _) => error.context(id.to_owned()),
+                _ => error,
+            })?;
         match target {
             Some(keys) => keys.protect(&digest, location, path),
             None => Ok(seal.clone()),
@@ -229,7 +217,6 @@ impl Runtime {
                 |instance, inputs| {
                     Inputs::from_tree(at_paths(&inputs.to_tree(), &mut |seal, path| {
                         self.transform(seal, keys, Location::Inputs(&id, instance), path)
-                            .map_err(|error| error.context(id.clone()))
                     })?)
                 },
                 |generation| {
@@ -241,7 +228,7 @@ impl Runtime {
                         naming_id: generation.naming_id(),
                     };
                     if self.installing || self.record.is_none() {
-                        return Err(StateArchive::missing_key().context(id.clone()));
+                        return Err(StateArchive::missing_key());
                     }
                     let data = self
                         .restore(identity, generation)
@@ -281,17 +268,6 @@ impl Runtime {
             &mut archive.outputs.clone(),
             None,
         )
-    }
-
-    pub async fn protect(&self, writer: &dyn StateWriter, archive: StateArchive) -> Result<()> {
-        if archive.key.is_some() {
-            return Err(Error::conflict(
-                "this stage is already protected. Use rewrap to change the source or rotate-key to change the data key",
-            ));
-        }
-        self.verify_archive(&archive).await?;
-        let new = self.generate(&archive.stack, &archive.stage).await?;
-        writer.put_key(&new.record.ok_or_else(invalid)?).await
     }
 
     /// The caller holds the lock from the snapshot through the single
@@ -444,24 +420,14 @@ impl Engine<'_> {
                 "the stage key changed since planning. Plan again",
             ));
         }
-        // Reject unprotected private state before invoking a new source, even
-        // for a saved first deploy or a plan that waited outside the lock.
-        if stored.is_none() && self.options.local_only {
-            if !self.stored_rows(stack, stage).await?.is_empty()
-                || self.state.outputs(stack, stage).await?.is_some()
-            {
+        if stored.is_none() && self.runtime.source.is_some() {
+            let mut rows = self.stored_rows(stack, stage).await?;
+            let mut outputs = self.state.outputs(stack, stage).await?;
+            if self.options.local_only && (!rows.is_empty() || outputs.is_some()) {
                 return Err(Error::invalid("dev state has no scratch key record"));
             }
-        } else if stored.is_none() && self.runtime.source.is_some() {
-            let mut archive = StateArchive::empty(stack, stage);
-            archive.rows = self.stored_rows(stack, stage).await?;
-            archive.outputs = self.state.outputs(stack, stage).await?;
-            if !archive.is_empty() {
-                self.runtime.verify_archive(&archive).await?;
-                return Err(Error::invalid(format!(
-                    "this stage has no key yet. Run cargo spelter state protect --stage {stage} to give it one. If it ever had a key, restore a complete protected backup instead"
-                )));
-            }
+            self.runtime
+                .project(stack, stage, &mut rows, &mut outputs, None)?;
         }
         let pending = reviewed.and_then(Option::as_ref);
         match stored.as_ref().or(pending) {
@@ -548,7 +514,10 @@ mod tests {
         let Tree::Leaf(seal) = props.get("token").unwrap() else {
             panic!()
         };
-        assert!(runtime.matches(seal, &value, location, &[json!("props"), json!("token")])?);
+        assert_eq!(
+            seal,
+            &runtime.fingerprint(&value, location, &[json!("props"), json!("token")])?
+        );
         Ok(())
     }
 
@@ -583,12 +552,10 @@ mod tests {
         let Tree::Leaf(after) = next.get("new").unwrap() else {
             panic!()
         };
-        assert!(runtime.matches(
+        assert_eq!(
             after,
-            &json!("private"),
-            loc,
-            &[json!("props"), json!("new")]
-        )?);
+            &runtime.fingerprint(&json!("private"), loc, &[json!("props"), json!("new")])?
+        );
         for to in ["New", "Scope/New"] {
             let mut row: Row = serde_json::from_value(json!({
                 "id":"Old","type":"Test","status":"live","retain":false,

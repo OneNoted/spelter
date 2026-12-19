@@ -873,12 +873,12 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
     cloud.clear_log();
     // Interrupted before commit, then after publication but before any row.
     fs::create_dir(dir.join("restore.json.tmp"))?;
-    assert!(keyed.protect_state(&opts).await.is_err());
+    assert!(keyed.deploy(&opts).await.is_err());
     fs::remove_dir(dir.join("restore.json.tmp"))?;
     assert_eq!(fs::read(&row)?, old);
     let stop = dir.join("resources/$format.json.tmp");
     fs::create_dir(&stop)?;
-    keyed.protect_state(&opts).await?;
+    assert!(keyed.deploy(&opts).await.is_err());
     assert!(dir.join("restore.json").exists());
     fs::remove_dir(stop)?;
     keyed.export_state(&opts).await?;
@@ -887,20 +887,33 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
     cloud.clear_log();
     let new = fs::read(&row)?;
     fs::remove_file(dir.join("key.json"))?;
+    let never = supplied(
+        stack().key_source(spelter::LocalKey::passphrase(|| {
+            panic!("contacted new source")
+        })),
+        &cloud,
+    );
     for marker in [true, false] {
         if !marker {
             fs::remove_file(dir.join("resources/$format.json"))?;
         }
-        for app in [&plain, &keyed] {
+        for app in [&plain, &keyed, &never] {
             for error in [
                 app.deploy(&opts).await.unwrap_err(),
                 app.export_state(&opts).await.unwrap_err(),
-                app.protect_state(&opts).await.unwrap_err(),
             ] {
                 assert!(
                     error.to_string().contains("complete protected backup"),
                     "{error}"
                 );
+                if !marker {
+                    assert!(
+                        error.to_string().starts_with(
+                            "This stage holds secret fingerprints or encrypted records"
+                        ),
+                        "{error}"
+                    );
+                }
             }
         }
         assert_eq!(fs::read(&row)?, new);
@@ -912,14 +925,19 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
     earlier["current"]["inputs"]["props"]["token"] =
         spelter::serde_json::json!({"$sealed":"v1:opaque"});
     fs::write(&row, spelter::serde_json::to_vec(&earlier)?)?;
-    for error in [
-        keyed.plan(&opts).await.unwrap_err(),
-        plain.export_state(&opts).await.unwrap_err(),
-        keyed.protect_state(&opts).await.unwrap_err(),
-    ] {
-        assert!(error.to_string().contains("If an earlier build wrote it without a key, use that build to destroy the stage or to remove its secrets first. Otherwise restore a complete protected backup."), "{error}");
+    let exported = plain.export_state(&opts).await?;
+    assert!(!spelter::serde_json::to_string(&exported)?.contains("v1:"));
+    let (plan, saved) = keyed.save_plan(&opts).await?;
+    assert_eq!(plan.change("Site").unwrap().action, spelter::Action::Update);
+    for text in [plan.render(false), saved.render(false)] {
+        assert!(text.contains("gives this stage its first key"), "{text}");
     }
     assert!(!dir.join("key.json").exists());
+    let (result, _) = keyed.apply_saved(&saved, saved.digest(), false).await?;
+    assert_eq!(result.action("Site"), Some(spelter::Action::Update));
+    let written = fs::read_to_string(&row)?;
+    assert!(!written.contains("v1:") && written.contains("v3:"));
+    assert!(keyed.plan(&opts).await?.is_noop());
 
     // A surviving v3 attribute is sufficient even with no seals left.
     let generated = program(root.path(), &cloud, Some(7), "First");
@@ -954,14 +972,6 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
             .to_string()
             .contains("complete protected backup")
     );
-    assert!(
-        restored
-            .protect_state(&opts)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("key record")
-    );
 
     Ok(())
 }
@@ -986,7 +996,7 @@ async fn drift_and_export_authenticate_outputs_even_without_rows() -> Result<()>
     for error in [
         app.plan(&opts).await.unwrap_err(),
         app.export_state(&opts).await.unwrap_err(),
-        app.protect_state(&opts).await.unwrap_err(),
+        app.deploy(&opts).await.unwrap_err(),
     ] {
         assert!(
             error.to_string().contains("complete protected backup"),
@@ -1083,17 +1093,10 @@ async fn every_install_checks_the_source_before_publishing() -> Result<()> {
     let good = app(slot(1, 0, false));
     assert!(app(slot(1, 0, true)).deploy(&opts).await.is_err());
     assert!(good.state_protection(&opts).await?.is_none());
-    assert!(app(slot(1, 1, false)).protect_state(&opts).await.is_err());
+    assert!(app(slot(1, 1, false)).deploy(&opts).await.is_err());
     assert!(good.state_protection(&opts).await?.is_none());
     good.deploy(&opts).await?;
     let before = good.export_state(&opts).await?;
-    assert!(
-        good.protect_state(&opts)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("already protected")
-    );
     assert!(good.rewrap_state(&opts, &slot(1, 0, true)).await.is_err());
     assert!(good.rotate_state_key(&opts).await.is_err());
     // Opening the old key and checking generate succeed. Reopening the
@@ -1335,45 +1338,28 @@ async fn missing_referenced_generator_stops_before_regeneration() -> Result<()> 
 }
 
 #[tokio::test]
-async fn nonempty_unkeyed_stages_stop_before_source_contact() -> Result<()> {
-    for output_only in [false, true] {
-        let store = spelter::MemoryState::new();
-        let opts = options();
-        let stack = || Stack::new("app").state(store.clone());
-        stack()
-            .program(move |cx| async move {
-                if !output_only {
-                    cx.action("Once", 0, |n: i32| async move { Ok(n) });
-                }
-                Ok(outputs! { public: "value" })
+async fn only_a_first_key_on_existing_rows_needs_a_warning() -> Result<()> {
+    let store = spelter::MemoryState::new();
+    let cloud = Cloud::default();
+    let opts = options();
+    let app = |stack: Stack| {
+        stack
+            .state(store.clone())
+            .provide(cloud.clone())
+            .program(|cx| async move {
+                cx.add(Widget::new("Site").name("demo"));
+                Ok(())
             })
-            .deploy(&opts)
-            .await?;
-        if !output_only {
-            store.lock("app", "unit").await?.put_outputs(None).await?;
-        }
-        let never = spelter::LocalKey::passphrase(|| panic!("contacted new source"));
-        let keyed = stack().key_source(never).program(|_| async { Ok(()) });
-        assert!(
-            keyed
-                .plan(&opts)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("backup")
-        );
-        assert!(keyed.deploy(&opts).await.is_err());
-        let before = keyed.export_state(&opts).await?;
-        assert!(before.key.is_none());
-        let next = stack()
-            .state_key(Secret::new([1; 32]))
-            .program(|_| async { Ok(()) });
-        next.protect_state(&opts).await?;
-        let mut after = next.export_state(&opts).await?;
-        assert!(after.key.take().is_some());
-        assert_eq!(before.rows, after.rows);
-        assert_eq!(before.outputs, after.outputs);
-    }
+    };
+    let keyed = app(Stack::new("app").state_key(Secret::new([1; 32])));
+    assert!(!keyed.plan(&opts).await?.first_key);
+    app(Stack::new("app")).deploy(&opts).await?;
+    let plan = keyed.plan(&opts).await?;
+    assert!(plan.first_key && !plan.is_noop());
+    assert!(keyed.state_protection(&opts).await?.is_none());
+    keyed.deploy(&opts).await?;
+    assert!(keyed.state_protection(&opts).await?.is_some());
+    assert!(keyed.plan(&opts).await?.is_noop());
     Ok(())
 }
 

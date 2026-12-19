@@ -634,15 +634,13 @@ let stack = spelter::Stack::new("shop")
 
 | Operation | KMS permissions for the deployer |
 | --- | --- |
-| First plan or deploy on an empty stage, `state protect`, or `state rotate-key` | [`kms:GenerateDataKey`](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) with `AES_256` and [`kms:Decrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html) to check the new envelope and open any previous one |
+| Plan or deploy on a plain stage, or `state rotate-key` | [`kms:GenerateDataKey`](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKey.html) with `AES_256` and [`kms:Decrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html) to check the new envelope and open any previous one |
 | Open a protected stage or apply a saved first plan | `kms:Decrypt` |
 | `state rewrap` | `kms:Decrypt` on the old key and [`kms:Encrypt`](https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html) and `kms:Decrypt` on the destination |
 | Diagnose an invalid key state | [`kms:DescribeKey`](https://docs.aws.amazon.com/kms/latest/APIReference/API_DescribeKey.html) on that key, in a separate statement without encryption context conditions |
 
-On a populated stage without an envelope, planning and deploying stop
-before contacting KMS. For a stage that has always held only plain state,
-run `cargo spelter state protect --stage prod` once. If it had a key,
-restore a complete protected backup.
+Deploy installs the first envelope. A stage missing its envelope but
+still holding protected fingerprints or records stops before contacting KMS.
 
 The [client](../crates/spelter-aws/src/kms.rs) pins the ARN on decrypt.
 All three cryptographic operations send the stack and stage as public

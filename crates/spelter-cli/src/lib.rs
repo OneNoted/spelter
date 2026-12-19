@@ -278,11 +278,6 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum StateCommand {
-    /// Protect a trusted stage with its first key source.
-    Protect {
-        #[arg(long, short)]
-        yes: bool,
-    },
     /// Show which source wrapped the stage key and when.
     Protection,
     /// Wrap the current data key with the configured next source or a passphrase.

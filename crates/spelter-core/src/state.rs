@@ -1044,7 +1044,7 @@ impl StateArchive {
 
     pub fn missing_key() -> Error {
         Error::invalid(
-            "This stage holds secret data but has no key record. If an earlier build wrote it without a key, use that build to destroy the stage or to remove its secrets first. Otherwise restore a complete protected backup.",
+            "This stage holds secret fingerprints or encrypted records but has no key record. Restore a complete protected backup.",
         )
     }
 

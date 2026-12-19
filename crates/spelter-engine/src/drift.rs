@@ -378,6 +378,7 @@ impl Engine<'_> {
             stage: stage.into(),
             selection: None,
             changes,
+            first_key: false,
             work: Work {
                 key: self.runtime.record.clone(),
                 installing: self.runtime.installing,
