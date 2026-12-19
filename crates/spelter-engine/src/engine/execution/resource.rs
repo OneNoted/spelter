@@ -253,7 +253,14 @@ impl Engine<'_> {
         {
             let current = identity(row.current().instance());
             let settled = self
-                .settle(current, provider, row, &veiled, resource, None)
+                .settle(
+                    current,
+                    provider,
+                    row,
+                    &veiled,
+                    resource,
+                    (planned.action == Action::Create).then_some(crate::Drift::Missing),
+                )
                 .await?;
             if settled.action == Action::Replace && (row.protect() || resource.protect) {
                 return Err(self.protected("replace"));

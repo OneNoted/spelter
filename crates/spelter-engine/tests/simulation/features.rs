@@ -567,6 +567,34 @@ fn feature_crashes_and_takeovers() {
 }
 
 #[test]
+fn a_missing_client_is_recreated_even_when_its_late_input_is_unchanged() -> Result<()> {
+    let m = Machine::new(
+        73,
+        Shape {
+            naming: Naming::Service,
+            forecast: Forecast::Nothing,
+            faults: false,
+            delete_first: false,
+        },
+    );
+    let engine = m.engine();
+    let service = |n| app(json!([thing("Source", 1, n), client("Source")]));
+    block_on(m.deploy_document(&engine, &service(1), &ApproveAll))?;
+    let mut broken = m.snapshot();
+    let old = broken.cloud.remove("Client").unwrap();
+    m.restore(&broken, None);
+    let next = service(2);
+    let plan = block_on(engine.plan(&next))?;
+    assert_eq!(plan.change("Client").unwrap().action, Action::Create);
+    block_on(m.deploy_document(&engine, &next, &ApproveAll))?;
+    let after = m.snapshot();
+    assert_ne!(after.cloud["Client"].uid, old.uid);
+    assert_eq!(after.cloud["Client"].instance, old.instance);
+    assert!(block_on(engine.plan(&next))?.is_noop());
+    Ok(())
+}
+
+#[test]
 fn a_service_key_distinguishes_a_missing_object_from_the_next_occupant() -> Result<()> {
     let m = Machine::new(
         72,
