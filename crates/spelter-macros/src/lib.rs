@@ -599,6 +599,13 @@ pub fn derive_bindings(input: TokenStream) -> TokenStream {
         .into()
 }
 
+fn keep_bindings_record_linked(record: &Ident) -> TokenStream2 {
+    quote! {
+        #[cfg(target_arch = "wasm32")]
+        ::core::hint::black_box(&#record);
+    }
+}
+
 fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
     let syn::Data::Struct(data) = &input.data else {
@@ -667,10 +674,7 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
             "\0"
         ));
     };
-    let keep = quote! {
-        #[cfg(target_arch = "wasm32")]
-        ::core::hint::black_box(&#record);
-    };
+    let keep_record_linked = keep_bindings_record_linked(&record);
 
     let mut outer = input.generics.clone();
     outer
@@ -708,7 +712,7 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
                 wiring: ::spelter::Group,
                 env: &<__Host as ::spelter::Host>::Env,
             ) -> ::spelter::Result<Self> {
-                #keep
+                #keep_record_linked
                 <Self as ::spelter::BindingFields<__Host>>::__connect(wiring, env).await
             }
         }
