@@ -232,15 +232,46 @@ def files_walkthrough(script):
 
 def review():
     run("cargo", "build", "--locked", "-p", "cargo-spelter", "-p", "links")
-    plan, apply, retry, remove, graph, query = commands("docs/approvals.md")
-    files_walkthrough(plan + apply + """
-jq -e '.effects | length == 2 and all(.action == "create")' "$review/result.json"
-""" + retry + """
-jq -e '.effects == [] and (.previous | length == 2)' "$review/retry.json"
-jq -e '.effects | length == 2 and all(.action == "delete")' "$review/remove.json"
-""" + remove)
+    files_walkthrough("""
+cd examples/files
+review=$(mktemp -d)
+cargo spelter plan --stage review --out "$review/files.plan" --json > "$review/summary.json"
+jq '{approval, effects}' "$review/summary.json"
+cargo spelter graph --plan "$review/files.plan"
+cargo spelter explain Greeting --field bytes --plan "$review/files.plan"
+cargo spelter permissions "$review/files.plan" --json > "$review/access.json"
+jq . "$review/access.json"
+planned=$(jq -e '.effects | length | select(. > 0)' "$review/summary.json")
+
+approved=$(jq -r .approval "$review/summary.json")
+cargo spelter verify "$review/files.plan" --expect "$approved" --policy "$review/access.json" --proof
+cargo spelter apply "$review/files.plan" --expect "$approved" --policy "$review/access.json" --proof --receipt "$review/result.json"
+cargo spelter verify "$review/files.plan" --expect "$approved" --policy "$review/access.json" --proof --receipt "$review/result.json"
+jq '.effects | map({action, target})' "$review/result.json"
+jq -e --argjson planned "$planned" '.effects | length == $planned and all(.action == "create")' "$review/result.json"
+
+cargo spelter apply "$review/files.plan" --expect "$approved" --policy "$review/access.json" --proof --receipt "$review/retry.json"
+cargo spelter plan --stage review --destroy --out "$review/remove.plan" --json > "$review/remove.json"
+jq '.effects | map({action, target})' "$review/remove.json"
+jq -e --argjson planned "$planned" '.effects == [] and (.previous | length == $planned)' "$review/retry.json"
+jq -e --argjson planned "$planned" '.effects | length == $planned and all(.action == "delete")' "$review/remove.json"
+cargo spelter apply "$review/remove.plan" --expect "$(jq -r .approval "$review/remove.json")" --proof
+""")
     env = dict(os.environ, PATH=str(built()) + os.pathsep + os.environ["PATH"])
-    row = subprocess.check_output(["bash", "-euo", "pipefail", "-c", "{ " + graph + "} >/dev/null\n" + query],
+    script = """
+{
+cargo spelter explain management/Service --field name
+cargo spelter permissions --json
+} >/dev/null
+cargo spelter graph --json | jq -r '
+  .nodes as $nodes
+  | .edges[] | select(.to == "events-publisher")
+  | .from as $workload | .bindings[] as $field
+  | $nodes[$workload].sources[] | select(.binding == $field)
+  | [$workload, $field, .file, .line] | @tsv
+'
+"""
+    row = subprocess.check_output(["bash", "-euo", "pipefail", "-c", script],
                                   cwd=ROOT / "examples/links", env=env, text=True)
     workload, field, source, line = row.strip().split("\t")
     assert (workload, field) == ("redirect", "clicks.password"), row

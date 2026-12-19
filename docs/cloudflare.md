@@ -13,9 +13,6 @@ A failed scheduled handler fails its run: the error rejects the promise
 handed to `waitUntil`, which Cloudflare records as the run's status. A
 failed queue handler has every message it did not acknowledge delivered
 again; a failed HTTP handler answers 500.
-`spelter_cloudflare::log!("{key} changed")` writes a line to the Worker's
-log on Cloudflare and in Wrangler, and to standard error in a native test.
-`println!` writes nowhere in a Worker.
 
 ### Queue consumers
 
@@ -134,38 +131,33 @@ run time. Local development cannot read it.
 
 ## Local development
 
-`cargo spelter dev` deploys the stack against local stand-ins and serves
-every Worker in Wrangler: a KV namespace, D1 database, R2 bucket or queue
-is a local name and identifier that Wrangler keeps its data under, a
-declared secret is in a `.dev.vars` file beside the Worker's configuration,
-and Workers AI, AI Search and Vectorize answer from
+Wrangler keeps data under a local name and identifier for each KV
+namespace, D1 database, R2 bucket or queue. A declared secret is in a
+`.dev.vars` file beside the Worker's configuration. Workers AI, AI Search
+and Vectorize answer from
 [recorded calls](workers-ai.md#local-fixture-format). Wrangler serves the
 Worker named after `dev`, else a public one, on the port; the others are
 reached through their service bindings. No credentials, no account, no
-application `wrangler.toml` or `.dev.vars`. Source edits rebuild the native
-program and the Wasm module in parallel. Wrangler reloads on the same URL
-once both builds succeed and the source still matches. Fixture-only edits
-reuse the last successful builds when available.
+application `wrangler.toml` or `.dev.vars`.
+
+Wrangler reloads once the native and Wasm builds succeed and the source
+still matches. Fixture-only edits reuse the last successful builds when
+available.
 
 Schedules do not run by themselves in local Wrangler, and Wrangler's own
 advice reaches only the first Worker of a session. When it is ready, `dev`
 prints one command per schedule that runs it in the right Worker, through
 Wrangler's local explorer. Copy the printed command for your Worker and port.
 
-`cargo spelter dev --prepare` writes the configurations and prints them.
-`cargo spelter check` type-checks the stack and its WebAssembly build.
-`cargo spelter build --out DIR` builds the module for upload and checks it
-against every Worker's bindings, with local stand-ins and no credentials.
 `cargo spelter doctor` in a Worker project checks the wasm32 target, Node
 and Wrangler.
 
-## How the module is built
+## Wasm build constraints
 
 The two builds of one program can disagree, for example through
-`#[cfg(target_arch = "wasm32")]` on a field. `#[derive(Bindings)]` records,
-in a WebAssembly build, each struct's fields and their types, and each Worker
-checks the built module against what the deployer declared before anything
-is uploaded or served. A module built with the deployer inside is refused.
+`#[cfg(target_arch = "wasm32")]` on a field. Each Worker checks
+the built module against what the deployer declared before anything is
+uploaded or served. A module built with the deployer inside is refused.
 Everything the program links must build for `wasm32-unknown-unknown`; when a
 dependency does not, the build names it.
 
@@ -260,6 +252,10 @@ to `cargo spelter auth login cloudflare`. Spelter refuses an empty list
 because [Wrangler requests every scope by default](https://developers.cloudflare.com/workers/wrangler/commands/general/).
 
 ## Logs
+
+`spelter_cloudflare::log!("{key} changed")` writes a line to the Worker's
+log on Cloudflare and in Wrangler, and to standard error in a native test.
+`println!` writes nowhere in a Worker.
 
 `.logs(true)` on a Worker enables persistent application logs and leaves
 invocation logging off. Keep secrets and personal data out of log messages.
