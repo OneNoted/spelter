@@ -18,7 +18,6 @@ async fn separate_sessions_exclude_other_writers_and_restore_the_same_deployment
     let lock = a.lock(&stack, "test").await.unwrap();
     assert!(b.lock(&stack, "test").await.is_err());
     let other = b.lock(&stack, "other").await.unwrap();
-    // A writer cannot address another stage, even through an archive.
     assert!(
         other
             .restore(&spelter::StateArchive::empty(&stack, "test"))
@@ -58,7 +57,6 @@ async fn separate_sessions_exclude_other_writers_and_restore_the_same_deployment
     assert!(first.stages().await.unwrap().is_empty());
 }
 
-// End only the session holding this test's advisory lock on the private server.
 async fn disconnect(config: &Config, stack: &str, stage: &str) {
     let (control, connection) = config.connect(NoTls).await.unwrap();
     tokio::spawn(connection);
@@ -113,8 +111,6 @@ async fn rotation_rolls_back_after_each_postgres_write() {
     let options = Options::stage("test");
     app(1).deploy(&options).await.unwrap();
     let before = app(1).export_state(&options).await.unwrap();
-    // Fail *after* each statement has affected its row. Only this test's
-    // stack trips the trigger on the private server shared by these tests.
     control
         .batch_execute(
             "CREATE FUNCTION interrupt_rotation() RETURNS trigger LANGUAGE plpgsql AS $$

@@ -42,7 +42,6 @@ fn db(error: tokio_postgres::Error) -> Error {
     Error::msg(format!("PostgreSQL state: {detail}"))
 }
 
-// Neither '' (outputs) nor '$key' (envelope) is a valid resource ID.
 const WRITE: &str = "INSERT INTO spelter_state (stack,stage,id,payload) VALUES ($1,$2,$3,$4)
     ON CONFLICT(stack,stage,id) DO UPDATE SET payload=EXCLUDED.payload";
 
@@ -69,7 +68,6 @@ impl PostgresState {
             })
         });
         let reader = connect().await?;
-        // Serialize first-use schema creation across processes.
         reader
             .batch_execute(
                 "BEGIN;
@@ -194,8 +192,6 @@ impl StateStore for PostgresState {
                 .await
                 .map_err(db)?
                 .map(|r| {
-                    // A standalone envelope must also fence older deployers
-                    // when the stage has no private values or rows yet.
                     match r.try_get::<_, Json<(ArchiveFormat, WrappedKey)>>(0) {
                         Ok(Json((ArchiveFormat::Protected, key))) => Ok(key),
                         _ => Err(Error::invalid("unsupported PostgreSQL stage key format. Use the original deployer or restore a complete backup")),
@@ -402,8 +398,6 @@ impl spelter_core::StateWriter for Guard {
     }
 }
 
-/// Linking this crate supplies a local Unix socket backend to the CLI.
-/// For network connections use `PostgresState::connect` with a TLS connector.
 #[cfg(all(unix, not(spelter_function)))]
 mod cli {
     use super::*;
