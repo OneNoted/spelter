@@ -1,34 +1,24 @@
 # Deploying a Rust stack
 
-## Run a stack from the app
-
-Set up the [launcher](../README.md#try-it). From the app or a subdirectory,
-run `cargo spelter check`. It compiles the nearest project's host and, for
-Cloudflare, Wasm. Cargo still runs build scripts and macros. This skips
-linking, binding comparison and provider calls. `cargo spelter doctor`
-checks tools, never an account. Missing optional tools can still exit zero.
-
-- A package whose `src/main.rs` returns `spelter::App` and which depends on
-  `spelter` is found as it is. See [Edge Notes](../examples/edge/Cargo.toml).
-- If another binary returns `spelter::App`, set `bin = "notes"` under
-  `[package.metadata.spelter]`, substituting your binary name. See
-  [Notes](../examples/notes/Cargo.toml).
-- Use a Cargo target named `spelter` to import application types. Either put it
-  in `src/bin/spelter.rs` or declare a `[[bin]]` pointing to `spelter.rs` at
-  the root. The launcher passes the target's `required-features`, which
-  lets the application keep deployment dependencies optional.
-- A standalone `spelter.rs` with no Cargo target can use the installed
-  command's SDK and Cloudflare provider. Cargo compiles these sources
-  under `target/spelter`, leaving the app's manifest and lockfile alone.
-
-The launcher runs the entry point from its project root. Host builds stay
-under `target/spelter/host`. Moving a checkout can trigger fresh builds.
-CI and prepared standalone projects use locked builds.
+## What the launcher runs
 
 The stack and build scripts run as your user. Review them before running
 any command, including `document`. Ignore `target/` and `.spelter/` in Git.
 Use the existing state for a deployed stage, via `SPELTER_DIR` or a shared
 backend.
+
+`cargo spelter check` still runs build scripts and macros. It skips
+linking, binding comparison and provider calls. `cargo spelter doctor`
+checks tools, never an account. Missing optional tools can still exit zero.
+
+The launcher runs the entry point from its project root. It passes the
+Cargo target's `required-features`, which lets the application keep
+deployment dependencies optional. Moving a checkout can trigger fresh
+builds. CI and prepared standalone projects use locked builds.
+
+A standalone `spelter.rs` with no Cargo target can use the installed
+command's SDK and Cloudflare provider. Cargo compiles these sources
+under `target/spelter`, leaving the app's manifest and lockfile alone.
 
 ## Stages
 
@@ -50,27 +40,24 @@ The username keeps its case and unsupported characters become hyphens.
 Existing state stays in its original stage. Use `state stages` to find
 the previous name and pass it explicitly, for example `--stage dev_sam`.
 
-Run `cargo spelter dev` for one provider at a time. Use `dev NAME` to choose
-a service or `dev -- COMMAND` to run a trusted child with local access.
+Run `cargo spelter dev` for one provider at a time.
+Use `dev -- COMMAND` to run a trusted child with local access.
 Treat the child as having the session’s authority. Use the printed listener
 address. A hard kill can leave resources. Check each host's cleanup rules.
 
-## How it works
+## Dependencies and scopes
 
-The stack program records a document. Inspect it with `cargo spelter document`.
-Only selected declarations and dependencies enter the graph. Passing a
-`Output<T>` into another resource orders the two. Stable peer attributes
-can break cycles. A cycle requiring a late output from a peer fails before
-writes. Explicit physical names must be unique wherever stages share them.
+Stable peer attributes can break cycles. A cycle requiring a late output
+from a peer fails before writes. Explicit physical names must be unique
+wherever stages share them.
 
-A handler's `Bindings` fields request grants and supply connected clients
-at startup. Nested structs compose under field names. The same program
-runs again in the host built with `--cfg spelter_function`. Keep constructors
-and declarations safe to repeat. Move migrations to actions. Do not rely on
-arbitrary dependencies disappearing. The [core suite](../scripts/check)
-checks specific deployer dependencies.
+The stack program runs again in the host built with `--cfg spelter_function`.
+Keep constructors and declarations safe to repeat. Move migrations to
+actions. Do not rely on arbitrary dependencies disappearing. The
+[core suite](../scripts/check) checks specific deployer dependencies.
 
-A binding resolves the nearest ancestor or local declaration of its type,
+Nested `Bindings` structs compose under field names. A binding resolves
+the nearest ancestor or local declaration of its type,
 regardless of order. Otherwise it adds that type at the root. Spelter
 refuses fallback when that would discard a scope policy, adoption, client
 or local mode, or hide a declaration by value or in a sibling or child.
@@ -129,12 +116,11 @@ including implicit provider access. Keep the provider linked with
 
 ## Planning and approval
 
-`deploy` replans under the stage lock. Use [saved plans](approvals.md) for
-independent review. Unknown outputs can mean conditional updates. Known
-addresses are rechecked before writes. Even resolving a relative path
-elsewhere can invalidate a plan. Late names may resolve after upstream
-changes. A new takeover or larger action needs confirmation. `--yes`
-stops. Earlier changes remain. Review again before proceeding.
+`deploy` replans under the stage lock. Unknown outputs can mean conditional
+updates. Known addresses are rechecked before writes. Even resolving a
+relative path elsewhere can invalidate a plan. Late names may resolve
+after upstream changes. A new takeover or larger action needs confirmation.
+`--yes` stops. Earlier changes remain. Review again before proceeding.
 
 ## Secrets
 
@@ -337,15 +323,11 @@ missing secrets, recompute mapped outputs or finish interrupted work.
 Repair can rewire direct references. A changed input to a closure needs
 the program. Pending consumers prevent reuse of stale inputs after a stop.
 
-### Deploy part of a stack
-
-Select one resource by path, unique leaf name, or a quoted glob. Repeat
-`--include` to add another match. A single `*` matches within one path
-component. Use `**` across scopes. In Files, `cargo spelter plan --stage demo --include Index`
-includes Greeting. Excluding Greeting explicitly fails with the dependency path.
+### Partial deployments
 
 `plan`, `deploy`, `graph`, and `permissions` include dependencies of the
-selected resources. The program still runs to declare the graph.
+selected resources. Excluding a dependency explicitly fails with the
+dependency path. The program still runs to declare the graph.
 Spelter skips deferred builds and secret resolution outside the selection.
 `state ls` matches the stored IDs directly. A partial deploy leaves omitted
 resources and stack outputs alone. Use a full deploy for renames and

@@ -1,56 +1,11 @@
 # Review a deployment
 
-Use `deploy` for a change you can review in your terminal. Use `plan --out`
-when another person or process needs to inspect an exact set of operations
-before they run. The same [provider](providers.md) implements both paths.
+## Protecting plans and approvals
 
-## Try it on two files
-
-Install the [Cargo command](../README.md#try-it) first. This example uses
-`jq` and [Lean 4.35.0](../crates/spelter-engine/proof/lean-toolchain).
-With elan, install the pinned toolchain with
-`elan toolchain install leanprover/lean4:v4.35.0`. Omit `--proof` to run the
-Rust checks alone.
-
-From the repository root, choose a fresh stage and a private review directory.
-
-```sh
-cd examples/files
-review=$(mktemp -d)
-cargo spelter plan --stage review --out "$review/files.plan" --json > "$review/summary.json"
-jq '{approval, effects}' "$review/summary.json"
-cargo spelter graph --plan "$review/files.plan"
-cargo spelter explain Greeting --field bytes --plan "$review/files.plan"
-cargo spelter permissions "$review/files.plan" --json > "$review/access.json"
-jq . "$review/access.json"
-```
-
-Read the two absolute paths, actions, proposed inputs and grants. In this
-local example, you produced the plan yourself. After reviewing it, keep
-the approved digest and access policy separately from the plan.
-
-```sh
-approved=$(jq -r .approval "$review/summary.json")
-cargo spelter verify "$review/files.plan" --expect "$approved" --policy "$review/access.json" --proof
-cargo spelter apply "$review/files.plan" --expect "$approved" --policy "$review/access.json" --proof --receipt "$review/result.json"
-cargo spelter verify "$review/files.plan" --expect "$approved" --policy "$review/access.json" --proof --receipt "$review/result.json"
-jq '.effects | map({action, target})' "$review/result.json"
-```
-
-Expect two creates. Apply the same file again. Expect zero operations. Use a fresh path for each plan and receipt.
-Spelter refuses to overwrite either.
-
-```sh
-cargo spelter apply "$review/files.plan" --expect "$approved" --policy "$review/access.json" --proof --receipt "$review/retry.json"
-cargo spelter plan --stage review --destroy --out "$review/remove.plan" --json > "$review/remove.json"
-jq '.effects | map({action, target})' "$review/remove.json"
-```
-
-After reviewing both deletions, clean up the stage.
-
-```sh
-cargo spelter apply "$review/remove.plan" --expect "$(jq -r .approval "$review/remove.json")" --proof
-```
+For a trial run, choose a fresh stage and a private review directory.
+Use a fresh path for each plan and receipt. Spelter refuses to overwrite
+either. After reviewing the plan, keep the approved digest and access
+policy separately from the plan.
 
 In CI, take `--expect` from a trusted approval record. A digest supplied
 by the same untrusted party as the plan proves nothing about who approved
@@ -59,6 +14,8 @@ Keep the reviewed policy in a protected location and compare future plans
 against it. Keep the plan and artifacts available to the applying host.
 Treat plans as private. They contain public inputs, addresses, source
 paths and credential fingerprints.
+
+## Receipts and closed pipes
 
 For automation, use `--receipt FILE` to keep a complete result even when
 a reader of stdout exits early. A closed report pipe does not undo a
@@ -69,51 +26,30 @@ pipe closes before the archive is written.
 
 ## Review a partial deployment
 
-Use `plan --include Greeting --out FILE` to review a
-[selection](stacks.md#deploy-part-of-a-stack). The digest pins that selection
+The digest pins the [selection](stacks.md#partial-deployments)
 and information about other consumers. Apply cannot widen it. Omission
 never requests deletion here. Stored and declared dependencies block
 replacement, cleanup or removal under an omitted consumer. Include it or
 plan the full stack. An in-place update can still affect callers. Check
 `explain ID` on the full graph first. Destroy always covers the stage.
 
-## Follow a dependency
+## Dependencies and removals
 
-From [examples/links](../examples/links/README.md), follow the Redis
-publisher key without a cluster.
-
-```sh
-cargo spelter explain management/Service --field name
-cargo spelter permissions --json
-```
-
-```sh
-cargo spelter graph --json | jq -r '
-  .nodes as $nodes
-  | .edges[] | select(.to == "events-publisher")
-  | .from as $workload | .bindings[] as $field
-  | $nodes[$workload].sources[] | select(.binding == $field)
-  | [$workload, $field, .file, .line] | @tsv
-'
-```
-
-This finds `clicks.password` on redirect in [storage.rs](../examples/links/src/storage.rs).
+In [Links](../examples/links/README.md), redirect receives the Redis
+publisher key as `clicks.password` in [storage.rs](../examples/links/src/storage.rs).
 Redis itself needs the key to configure users. Keep edges without bindings
 too. They can carry inputs or impose startup order.
 
-Edges point from consumers to dependencies. Inputs map attribute paths
-to JSON pointers. Sources identify declarations and binding fields.
-`explain --field` follows matching references on the first hop, then
-all downstream consumers and outputs. A declaration graph runs the program
-and shows possible impact. Use the saved plan for concrete targets and
-changes without invoking the declaration closure.
+A declaration graph runs the program and shows possible impact. Use the
+saved plan for concrete targets and changes without invoking the
+declaration closure.
 
 Check `access.requires_review` and unresolved grants in `plan --json`.
 Review `changes[].removals` separately from the desired graph. It lists
 physical generations, destinations and disposition. A deletion before
 replacement can mean downtime. An old generation may be in another account.
 
-### What the policy permits
+## What the policy permits
 
 A `spelter.permissions.v1` policy applies to one stack and stage. Both
 sides must be resolved. Each requested resource must have the approved
@@ -218,6 +154,11 @@ store. It cannot prevent replay after restoring an older state snapshot
 or discarding the stage.
 
 ## What Lean checks
+
+Use [Lean 4.35.0](../crates/spelter-engine/proof/lean-toolchain).
+With elan, install the pinned toolchain with
+`elan toolchain install leanprover/lean4:v4.35.0`. Omit `--proof` to run the
+Rust checks alone.
 
 With `--proof`, the [host](../crates/spelter-engine/src/engine/approval/proof.rs)
 sends data to the [Lean checker](../crates/spelter-engine/proof/Approval.lean).
