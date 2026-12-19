@@ -27,10 +27,8 @@ async fn setup() -> (Cloud, MemoryState, spelter::App) {
         ("second".into(), vec![line(6), line(2), line(3)]),
     ]);
     cloud.clear_log();
-    let host = app(&cloud, &state, |_| async {
-        panic!("logs evaluated the program");
-        #[allow(unreachable_code)]
-        Ok(())
+    let host = app(&cloud, &state, async |_| -> spelter::Result<()> {
+        panic!("logs evaluated the program")
     });
     (cloud, state, host)
 }
