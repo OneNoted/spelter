@@ -1,5 +1,3 @@
-//! Rebuild both sides of the binding contract. A new native stack prepares
-//! the local configs and exits. Wrangler keeps serving during compilation.
 use super::{local_dir, local_server, state};
 use crate::local::worker_config;
 use spelter::{CargoWorkspace, Error, Result, StateArchive, StateStore};
@@ -48,8 +46,6 @@ fn module_dir_from_configs(configs: &[String]) -> Option<PathBuf> {
         .flatten()
 }
 
-// The parent directory is the physical Worker name. Preserve it across the
-// persistent stage and the private copy used to build a live session.
 fn worker_name(path: &Path) -> Option<&std::ffi::OsStr> {
     path.parent().and_then(Path::file_name)
 }
@@ -62,9 +58,6 @@ fn config_at(root: &Path, config: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-// Keep reloads from publishing temporary module paths into a prepared stage.
-// Seed the session with the existing identities so local bindings, including
-// KV and D1, still refer to the same data after the first edit.
 async fn fork_stage(stack: &str, stage: &str, configs: &[String], root: &Path) -> Result<()> {
     let source = state(&local_dir());
     let destination = state(root);
@@ -81,9 +74,7 @@ async fn fork_stage(stack: &str, stage: &str, configs: &[String], root: &Path) -
     .await
 }
 
-// The provider atomically replaces its configs, which can detach Wrangler's
-// watcher. Give each dev session stable files next to the originals so local
-// storage persists and Wrangler only sees fully validated builds.
+// Replacing a configuration file by rename can detach Wrangler's watcher.
 struct Session {
     files: Vec<NamedTempFile>,
     server: Child,
@@ -133,8 +124,6 @@ impl Session {
             if previous.trim_ascii_end() == bytes.trim_ascii_end() {
                 continue;
             }
-            // Pad a shorter JSON document so the watcher never reads a
-            // truncated file or the tail of the previous configuration.
             bytes.resize(bytes.len().max(previous.len()), b' ');
             file.rewind()?;
             file.write_all(&bytes)?;
@@ -156,8 +145,6 @@ pub(super) async fn serve(
         command
     };
     let workspace = CargoWorkspace::discover(tool("cargo".as_ref())).await?;
-    // Keep every revision Wrangler could still be reading until the listener
-    // stops. A session owns only its own reloads, never a saved release.
     let cache = workspace.target_directory().join("spelter/workers");
     std::fs::create_dir_all(&cache)?;
     let reloads = tempfile::Builder::new()
@@ -183,7 +170,7 @@ pub(super) async fn serve(
     }
     let mut last_module = module_dir_from_configs(&configs);
     // Cargo replaces the stack binary while this session may still run the
-    // one before it, so the session keeps its own name for each build.
+    // one before it.
     let mut builds = 0u32;
     let mut keep = |exe: &Path| -> PathBuf {
         builds += 1;

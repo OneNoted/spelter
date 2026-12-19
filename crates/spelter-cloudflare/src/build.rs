@@ -1,17 +1,3 @@
-//! Build the program into the module every Worker of the stack runs.
-//!
-//! The module is the program's own binary, compiled for WebAssembly with
-//! `--cfg spelter_function` so that it carries no deployer. wasm-bindgen
-//! runs its `main` when the module starts, and `main` returns the `App`;
-//! the module's entry points then serve whichever Worker Cloudflare says
-//! it is. A user's crate needs no library target, no `crate-type` and no
-//! second `main` for this.
-//!
-//! The module is built once per plan and shared by every Worker. Each
-//! Worker then checks it: the module records, for every struct of
-//! bindings it was compiled with, the fields it has, and those must be
-//! the fields the deployer declared.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,17 +9,12 @@ use spelter::{Artifact, BindingContract, Bindings, Error, Output, Result, Result
 
 use crate::worker::Worker;
 
-/// The custom section `#[derive(Bindings)]` writes in a WebAssembly build.
 const SECTION: &str = "spelter.bindings.v1";
 
 tokio::task_local! {
-    /// Set while a local development session deploys: build quickly, for
-    /// debugging, instead of optimized for upload.
     pub(crate) static LOCAL: bool;
 }
 
-/// The module of the Worker whose handlers are given `B`, checked against
-/// what `B` declares.
 pub(crate) fn module<B: Bindings<Worker>>() -> Output<Artifact> {
     let contract = B::CONTRACT;
     Output::shared(Module).try_map(move |module: Artifact| {
@@ -42,13 +23,11 @@ pub(crate) fn module<B: Bindings<Worker>>() -> Output<Artifact> {
     })
 }
 
-/// Every Worker of a stack runs the same module, so the build is shared.
 #[derive(PartialEq, Eq)]
 struct Module;
 
 #[cfg(test)]
 tokio::task_local! {
-    /// A module built beforehand, for tests whose binary is not a stack.
     pub(crate) static PREBUILT: Artifact;
 }
 
@@ -65,13 +44,9 @@ impl spelter::Computation for Module {
     }
 }
 
-/// Pre-built local Wasm binary from a parallel `cargo spelter dev` startup.
 pub(crate) const PREBUILT_WASM: &str = "SPELTER_PREBUILT_WASM";
-/// Pre-packaged local Worker module from a parallel `dev` reload.
 pub(crate) const PREBUILT_MODULE: &str = "SPELTER_PREBUILT_MODULE";
 
-/// Build the running program's binary into a Worker module. `local`
-/// builds for debugging instead of for upload. This blocks.
 pub(crate) fn build_program(local: bool) -> Result<Artifact> {
     if local
         && let Some(dir) = std::env::var_os(PREBUILT_MODULE)
@@ -90,8 +65,6 @@ pub(crate) fn build_program(local: bool) -> Result<Artifact> {
         Some(path) => path,
         None => compile(&workspace, &manifest_dir, &bin, local)?,
     };
-    // A development session keeps what its reloads build apart, so that
-    // a reload never replaces the module a prepared configuration names.
     let cache = std::env::var_os(crate::dev::RELOAD_DIR)
         .filter(|_| local)
         .map(PathBuf::from)
@@ -107,8 +80,6 @@ fn manifest_dir() -> Result<PathBuf> {
 }
 
 fn worker_bin() -> Result<String> {
-    // The binary that is running is the stack, unless a test deploys a
-    // stack's program from elsewhere and names it.
     std::env::var("SPELTER_WORKER_BIN")
         .ok()
         .or_else(|| {
@@ -120,8 +91,6 @@ fn worker_bin() -> Result<String> {
         .ok_or_else(|| Error::msg("could not determine the name of the running binary"))
 }
 
-/// Compile and package the local Worker module asynchronously so `dev` can
-/// run it in parallel with the native stack rebuild and cancel it on drop.
 pub(crate) async fn build_local_module(
     workspace: &spelter::CargoWorkspace,
     cache: &Path,
@@ -136,7 +105,6 @@ pub(crate) async fn build_local_module(
     Ok(packaged?)
 }
 
-/// The Cargo workspace of the package, as `cargo metadata` reports it.
 fn workspace(manifest_dir: &Path) -> Result<spelter::CargoWorkspace> {
     let mut cargo = std::process::Command::new("cargo");
     spelter::cargo_environment(&mut cargo);
@@ -173,8 +141,6 @@ struct Diagnostic {
     rendered: Option<String>,
 }
 
-/// Why building `bin` for WebAssembly failed, from the crates the compiler
-/// reported errors in.
 fn failure(bin: &str, failed: &[String]) -> String {
     let theirs: Vec<&String> = failed.iter().filter(|name| *name != bin).collect();
     if theirs.is_empty() {
@@ -198,7 +164,6 @@ struct Target {
     kind: Vec<String>,
 }
 
-/// Pinned `wasm-bindgen` version matching `Cargo.toml`.
 const WASM_BINDGEN_VERSION: &str = "0.2.130";
 
 /// Environment variable Cargo reads for `wasm32-unknown-unknown` target flags
@@ -213,9 +178,6 @@ fn compile_command(
 ) -> std::process::Command {
     let mut command = std::process::Command::new("cargo");
     spelter::cargo_environment(&mut command);
-    // Keep Worker Wasm artifacts in their own target directory so `dev` can
-    // compile host and Wasm in parallel without contending on `.cargo-lock`,
-    // while `dev`, `check`, `plan`, and `build` share the same host units.
     spelter::cargo_output_directory(
         &mut command,
         &workspace.target_directory().join("spelter/worker"),
@@ -227,9 +189,6 @@ fn compile_command(
         bin,
         "--target",
         "wasm32-unknown-unknown",
-        // Diagnostics come as JSON, so a failure can name the crate; each
-        // is printed as the compiler rendered it, in colour only where
-        // colour will be shown.
         if colour() {
             "--message-format=json-diagnostic-rendered-ansi"
         } else {
@@ -263,17 +222,11 @@ fn compile_command(
     command
 }
 
-/// Whether diagnostics should carry colour: the terminal shows it and the
-/// user has not asked for none (<https://no-color.org>).
 fn colour() -> bool {
     use std::io::IsTerminal;
     std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
-/// A module that did not build: what the compiler said, not yet printed,
-/// and the error. Local dev builds the native program beside the module
-/// from the same source, and the native build prints as it goes, so what
-/// both would say is printed once.
 pub(crate) struct Unbuilt {
     pub said: String,
     pub error: Error,
@@ -288,7 +241,6 @@ impl From<Error> for Unbuilt {
     }
 }
 
-/// The module Cargo built, and everything the compiler said on the way.
 fn parse_compile_output(bin: &str, output: &std::process::Output) -> (Result<PathBuf>, String) {
     let mut module = None;
     let mut failed = Vec::new();
@@ -333,7 +285,6 @@ fn parse_compile_output(bin: &str, output: &std::process::Output) -> (Result<Pat
     (module, said)
 }
 
-/// Compile `bin` for WebAssembly and return the path of the module.
 fn compile(
     workspace: &spelter::CargoWorkspace,
     manifest_dir: &Path,
@@ -372,10 +323,6 @@ fn is_ci() -> bool {
     })
 }
 
-/// Pass `--cfg spelter_function` (and `--remap-path-prefix` for uploads)
-/// to the `wasm32-unknown-unknown` target without splitting host proc-macros
-/// or build scripts. Local development omits path remapping so `dev` and
-/// `cargo spelter check` share compiled Wasm units.
 fn configure_wasm_flags(command: &mut std::process::Command, root: &Path, local: bool) {
     let mut flags: Vec<String> = spelter::RUNTIME_FLAGS
         .iter()
@@ -391,7 +338,8 @@ fn configure_wasm_flags(command: &mut std::process::Command, root: &Path, local:
         }
     }
     // Cargo ignores target-specific rustflags when CARGO_ENCODED_RUSTFLAGS or
-    // RUSTFLAGS is set, so append there if present; otherwise target wasm32.
+    // RUSTFLAGS is set.
+    // https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags
     if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
         let mut all: Vec<String> = encoded
             .split('\x1f')
@@ -411,16 +359,11 @@ fn configure_wasm_flags(command: &mut std::process::Command, root: &Path, local:
     }
 }
 
-/// Only a program that can deploy contains this text. See
-/// `spelter::DEPLOYER`.
 fn carries_the_deployer(module: &[u8]) -> bool {
     let needle = spelter::DEPLOYER.as_bytes();
     module.windows(needle.len()).any(|window| window == needle)
 }
 
-/// The matching `wasm-bindgen` CLI on `PATH`, if installed, for local
-/// modules. It runs compiled with optimizations, whereas the in-process
-/// library runs at the stack's own dev optimization level.
 fn bindgen_cli() -> Option<&'static Path> {
     static CLI: OnceLock<Option<PathBuf>> = OnceLock::new();
     CLI.get_or_init(|| {
@@ -508,10 +451,6 @@ fn package_in_process(bytes: Vec<u8>, dir: &Path, local: bool) -> Result<()> {
     Ok(())
 }
 
-/// Turn the compiled module into what a Worker uploads: wasm-bindgen's
-/// glue as `bindings.js`, the module as `index_bg.wasm`, any JavaScript
-/// snippets, and `index.js`, the entry that hands Cloudflare's events to
-/// the module. The directory is named by its content.
 fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
     let bytes = fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
     if carries_the_deployer(&bytes) {
@@ -524,11 +463,6 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
     fs::create_dir_all(cache)?;
     let staging = tempfile::tempdir_in(cache)?;
     let dir = staging.path();
-    // A module that is uploaded, pinned or written out must not depend on
-    // what happens to be installed: the tool writes the same Wasm as the
-    // library and lays its JavaScript out differently, which changes the
-    // module's digest. Only a local module, which nothing records, takes
-    // the faster tool.
     match bindgen_cli().filter(|_| local) {
         Some(cli) => package_with_cli(cli, wasm, dir)?,
         None => package_in_process(bytes, dir, local)?,
@@ -537,9 +471,6 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
     pin(staging, cache)
 }
 
-/// The module as one JavaScript file and the WebAssembly, the two files
-/// a `Website` release holds. The WebAssembly keeps the record of its
-/// bindings that the derive wrote, which the publisher checks.
 pub(crate) fn single_file(module: &Artifact, into: &Path) -> Result<()> {
     let files = module.read_dir()?;
     let glue = std::str::from_utf8(
@@ -573,12 +504,6 @@ pub(crate) fn single_file(module: &Artifact, into: &Path) -> Result<()> {
     Ok(())
 }
 
-/// wasm-bindgen's glue with its JavaScript snippets inlined, for a release
-/// that holds one JavaScript file. A snippet is a small module of its own
-/// whose exports the glue imports; each becomes an object the glue reads
-/// them from. Only the shapes wasm-bindgen writes are accepted: named
-/// `export const`, `function`, `class` or `let`, and imports from the
-/// runtime's own `cloudflare:` modules.
 fn inline_snippets(glue: &str, snippets: &BTreeMap<String, String>) -> Result<String> {
     let mut imports: Vec<String> = Vec::new();
     let mut objects = String::new();
@@ -672,7 +597,6 @@ fn inline_snippets(glue: &str, snippets: &BTreeMap<String, String>) -> Result<St
     Ok(format!("{}\n{objects}{out}", imports.join("\n")))
 }
 
-/// Append a custom section to a WebAssembly module.
 #[cfg(test)]
 fn custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
     use wasm_encoder::{CustomSection, Encode, Section};
@@ -684,8 +608,6 @@ fn custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
     section.encode(wasm);
 }
 
-/// Keep the staged module under its digest. A module with the same
-/// content is reused as it is.
 fn pin(staging: tempfile::TempDir, cache: &Path) -> Result<Artifact> {
     let staged = Artifact::from_path(staging.path())?;
     let dest = cache.join(&staged.digest);
@@ -705,8 +627,6 @@ fn pin(staging: tempfile::TempDir, cache: &Path) -> Result<Artifact> {
     Ok(pinned)
 }
 
-/// The structs of bindings the module was compiled with: by Rust path,
-/// each field and the spelling of its type.
 pub(crate) fn compiled_fields(wasm: &[u8]) -> Result<BTreeMap<String, Vec<(String, String)>>> {
     use wasmparser::{Parser, Payload};
     let mut structs = BTreeMap::new();
@@ -734,7 +654,6 @@ pub(crate) fn compiled_fields(wasm: &[u8]) -> Result<BTreeMap<String, Vec<(Strin
                     Ok((field.to_owned(), ty.to_owned()))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            // A struct compiled into two crates must have one shape.
             if let Some(previous) = structs.insert(name.to_owned(), fields.clone())
                 && previous != fields
             {
@@ -749,11 +668,6 @@ pub(crate) fn compiled_fields(wasm: &[u8]) -> Result<BTreeMap<String, Vec<(Strin
 
 type CompiledContracts = BTreeMap<String, Vec<(String, String)>>;
 
-/// The module must have been compiled with the bindings the deployer
-/// declares: the same struct, the same fields, the same types, all the
-/// way down. A field that only one of the two builds has, for example
-/// behind `#[cfg(target_arch = "wasm32")]`, is caught here, before an
-/// upload.
 pub(crate) fn check(module: &Artifact, contract: &BindingContract) -> Result<()> {
     static CACHE: OnceLock<Mutex<Option<(String, CompiledContracts)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
@@ -789,8 +703,6 @@ pub(crate) fn compare(
         .map(|(field, ty, _)| ((*field).to_owned(), (*ty).to_owned()))
         .collect();
     let Some(built) = compiled.get(*name) else {
-        // `()` and tuples have no derive. A struct of bindings always
-        // records itself, so its absence means the module lacks it.
         if name.contains("::") {
             return Err(Error::invalid(format!(
                 "the Worker module was not compiled with {name}; it declares different bindings than the deployer"
@@ -818,8 +730,6 @@ pub(crate) fn compare(
     Ok(())
 }
 
-/// A module whose only content is this record of bindings, as
-/// `#[derive(Bindings)]` writes it, for tests.
 #[cfg(test)]
 pub(crate) fn record_module(text: &str) -> Vec<u8> {
     let mut wasm = b"\0asm\x01\0\0\0".to_vec();
@@ -827,8 +737,6 @@ pub(crate) fn record_module(text: &str) -> Vec<u8> {
     wasm
 }
 
-/// A module carrying the record `#[derive(Bindings)]` would write for
-/// `contract` and everything under it, for tests with a prebuilt module.
 #[cfg(test)]
 pub(crate) fn evidence(contract: &BindingContract) -> Vec<u8> {
     fn record(contract: &BindingContract, out: &mut String) {
@@ -882,11 +790,8 @@ mod tests {
         ]);
         compare(&compiled_fields(&good).unwrap(), &OUTER).unwrap();
         for bad in [
-            // A field that only the WebAssembly build has.
             "app::Outer\nnotes=kv :: Store < Notes >\ninner=Inner\nextra=u8\n\0app::Inner\nflag=Var < Flag >\n\0",
-            // A nested struct that lost a field.
             "app::Outer\nnotes=kv :: Store < Notes >\ninner=Inner\n\0app::Inner\n\0",
-            // The struct itself is missing.
             "app::Inner\nflag=Var < Flag >\n\0",
         ] {
             let compiled = compiled_fields(&module(&[bad])).unwrap();

@@ -1,13 +1,3 @@
-//! What a production Worker is given, as its code records it and as the
-//! plan reviewed it.
-//!
-//! The code's own record is the section `spelter.bindings.v1`, which
-//! `#[derive(Bindings)]` writes into the WebAssembly the module was
-//! compiled to: for each struct of bindings, its fields and their types.
-//! The publisher reads it from the module it is about to release and
-//! compares it with the record the reviewed release holds, struct by
-//! struct, before it names the bindings the module wants. A module that
-//! wants a binding the review lacks is refused there.
 use std::collections::BTreeMap;
 
 use crate::Binding;
@@ -15,14 +5,8 @@ use serde::{Deserialize, Serialize};
 use spelter::{Error, Result};
 use wasmparser::Validator;
 
-/// The structs of bindings a reviewed Worker's handler is given, from its
-/// own down to every struct inside it: for each, its fields as the derive
-/// records them, and what each field is.
 pub(crate) type Record = BTreeMap<String, Vec<RecordField>>;
 
-/// One field of a struct of bindings: its name and type as the derive
-/// records them, and either the struct it holds or the binding it is
-/// given and that binding's kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordField {
@@ -86,14 +70,6 @@ impl Contract {
         })
     }
 
-    /// What the module wants: the binding of every field the module's own
-    /// record lists for the reviewed handler, all the way down, named and
-    /// of the kind the reviewed record gives it. The caller checks that
-    /// against the reviewed contract, `declared`.
-    ///
-    /// Every struct the review describes must be in the module with
-    /// exactly the reviewed fields and types. A field the module has and
-    /// the review lacks is a binding the plan did not grant.
     pub(crate) fn required(wasm: &[u8], declared: &Self, reviewed: &Record) -> Result<Self> {
         Validator::new()
             .validate_all(wasm)
@@ -166,9 +142,6 @@ impl Contract {
     }
 }
 
-/// The bindings of the struct `name` and every struct inside it, as the
-/// module's record `compiled` has them, once each struct matches the
-/// reviewed record.
 fn wanted(
     compiled: &BTreeMap<String, Vec<(String, String)>>,
     reviewed: &Record,
@@ -275,13 +248,9 @@ mod tests {
         let required = Contract::required(&module, &declared, &reviewed).unwrap();
         required.check(&declared).unwrap();
         for wrong in [
-            // A field the review lacks: a binding the plan did not grant.
             "test::App\nn=Var < N >\nt=Var < T >\nextra=Var < Extra >\n\0",
-            // A field whose type changed, and so its binding.
             "test::App\nn=Var < N >\nt=Var < Other >\n\0",
-            // A field the module no longer has.
             "test::App\nn=Var < N >\n\0",
-            // Another handler.
             "test::Other\nn=Var < N >\nt=Var < T >\n\0",
         ] {
             let module = crate::build::record_module(wrong);
@@ -302,13 +271,11 @@ mod tests {
             error.to_string().contains("extra: Var < Extra >"),
             "{error}"
         );
-        // A kind the reviewed contract does not give the binding.
         let mut retyped = reviewed.clone();
         retyped.get_mut("test::App").unwrap()[0].kind = Some("String".into());
         let module = crate::build::record_module("test::App\nn=Var < N >\nt=Var < T >\n\0");
         let required = Contract::required(&module, &declared, &retyped).unwrap();
         assert!(required.check(&declared).is_err());
-        // A binding the reviewed contract does not list is refused too.
         let unlisted = record(&[("n", "Var < N >", "N"), ("t", "Var < T >", "EXTRA")]);
         assert!(Contract::required(&module_of(&unlisted), &declared, &unlisted).is_err());
         assert!(Contract::required(b"test::App\nN=u8\n", &declared, &reviewed).is_err());

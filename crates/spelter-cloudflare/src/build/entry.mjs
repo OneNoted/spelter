@@ -1,4 +1,3 @@
-// Wrangler bundles the generated JavaScript and all its inline snippets.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import * as bindings from "./bindings.js";
 export * from "./bindings.js";

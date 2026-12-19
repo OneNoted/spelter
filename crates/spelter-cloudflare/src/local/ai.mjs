@@ -57,8 +57,7 @@ class Ai {
   }
 }
 
-// Exact cosine similarity, scoped to this local isolate. Writes are immediately
-// visible and reset on reload. Remote Vectorize indexing is asynchronous.
+// Remote Vectorize indexing is asynchronous.
 class LocalIndex {
   constructor(seed) {
     this.dimensions = seed?.dimensions;
