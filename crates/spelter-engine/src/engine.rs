@@ -1121,7 +1121,7 @@ impl<'e> Engine<'e> {
                 }
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
-                    if !delete_first && !(credential && forecast.is_some()) {
+                    if !(delete_first || credential && forecast.is_some()) {
                         return Err(Error::conflict(
                             "the replacement would overwrite its current physical object; choose a different name",
                         ));

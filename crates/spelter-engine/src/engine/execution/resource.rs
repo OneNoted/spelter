@@ -296,6 +296,7 @@ impl Engine<'_> {
                 );
                 let access = crate::AccessChange::compare(
                     Some(row.current()),
+                    Some(resource),
                     Some(crate::AccessReport::new(resource, &sealed, &description)),
                     false,
                     settled.action == Action::Replace,

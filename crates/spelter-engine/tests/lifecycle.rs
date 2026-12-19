@@ -231,6 +231,8 @@ fn permissions_compare_the_text_around_a_secret_but_not_its_value() {
     let basic = service("Basic ");
     world.secret("TOKEN", "never-print");
     world.deploy(&bearer).unwrap();
+    block_on(world.engine().repair("test", "unit")).unwrap();
+    assert!(world.plan(&bearer).unwrap().is_noop());
     let allowed = permissions(&bearer);
     world.secret("TOKEN", "rotated-material");
     let rotated = world.plan(&bearer).unwrap();
@@ -271,12 +273,15 @@ fn permissions_compare_the_text_around_a_secret_but_not_its_value() {
     let again = world.plan(&basic).unwrap();
     assert!(
         again
-            .change("Api")
-            .unwrap()
-            .access
-            .as_ref()
-            .unwrap()
-            .requires_review
+            .to_string()
+            .contains("previous permission text was not recorded"),
+        "{again}"
+    );
+    let access = again.change("Api").unwrap().access.as_ref().unwrap();
+    assert!(access.requires_review);
+    assert_eq!(
+        access.before.as_ref().unwrap().bindings["token"][0]["auth"],
+        "<secret TOKEN> (text was not recorded)"
     );
     world.deploy(&basic).unwrap();
     assert!(world.plan(&basic).unwrap().is_noop());
@@ -1794,6 +1799,16 @@ fn removing_a_resource_whose_object_changed_hands_names_both_ways_out() {
         world.cloud.log()
     );
     assert_eq!(world.cloud.get("target").unwrap().owner, None);
+    let mut pending = json!(world.row("Data").unwrap());
+    pending["status"] = json!({"pending":"update"});
+    block_on(
+        block_on(world.state.lock("test", "unit"))
+            .unwrap()
+            .put(&serde_json::from_value(pending).unwrap()),
+    )
+    .unwrap();
+    let error = world.destroy("unit").unwrap_err().to_string();
+    assert!(error.ends_with("Give it back to Data"), "{error}");
 }
 
 #[test]
@@ -2125,8 +2140,21 @@ fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
     let app = document(json!([widget("Main", json!({"name":"main","size":3}))]));
     world.deploy(&app).unwrap();
     let original = world.row("Main").unwrap();
+    let mut saved = json!(&original);
+    saved["current"]["permission_text"] = json!({"/given/token/allow": "Bearer <secret TOKEN>"});
+    let row = serde_json::from_value(saved).unwrap();
+    block_on(
+        block_on(world.state.lock("test", "unit"))
+            .unwrap()
+            .put(&row),
+    )
+    .unwrap();
     world.cloud.state().widgets.get_mut("main").unwrap().size = 8;
     block_on(world.engine().repair("test", "unit")).unwrap();
+    assert_eq!(
+        world.row("Main").unwrap().current().permission_text(),
+        row.current().permission_text()
+    );
     assert_eq!(world.cloud.state().updates_with_prior, ["Main"]);
     assert_eq!(world.cloud.get("main").unwrap().size, 3);
 

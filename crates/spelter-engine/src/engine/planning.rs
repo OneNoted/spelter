@@ -316,6 +316,15 @@ impl Engine<'_> {
                         result.diff.takes = forecast.takes;
                     }
                 }
+                if row.current().permission_text().is_empty()
+                    && !row.current().secret_inputs().is_empty()
+                    && !crate::inspection::joined_in_permissions(resource).is_empty()
+                {
+                    result
+                        .diff
+                        .notes
+                        .push("The previous permission text was not recorded.".into());
+                }
                 if result.action != Action::Replace {
                     // A write that lands on the object takes what its
                     // provider foresaw; nothing else does.
@@ -780,6 +789,7 @@ impl Engine<'_> {
             };
             change.access = crate::AccessChange::compare(
                 previous,
+                document.resources.get(index),
                 after,
                 unresolved,
                 change.action == Action::Replace,
