@@ -58,16 +58,3 @@ diff.
   shared profile manager, general external secret service, hosted preview
   scheduler or distributed trace viewer. One dev session handles one
   provider. Verify indirect access through bound services separately.
-
-## Edit to plan
-
-[Local benchmarks](benchmarks.md) measure specific edits and checked results.
-Separate cold builds from warm edits. Toolchains, caches and hardware matter.
-The [Links benchmark](../scripts/measure-links) targets an older example.
-Update its route and resource checks before collecting new samples.
-
-## Provider inventory
-
-The [inventory script](../scripts/alchemy_inventory.py) counts direct source
-declarations on demand. Counts cannot establish operation coverage,
-especially for indirect factories.
