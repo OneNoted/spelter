@@ -182,8 +182,16 @@ impl CargoWorkspace {
         if let Some(launcher) = env::var_os("SPELTER_CARGO_LAUNCHER") {
             return Ok(tool(&launcher));
         }
-        // Direct 'cargo run' has no launcher. Only re-enter a unique Cargo
-        // binary with this name and its declared required features.
+        let (mut cargo, _) = self.stack_cargo(tool, "run")?;
+        cargo.arg("--");
+        Ok(cargo)
+    }
+
+    fn stack_cargo(
+        &self,
+        tool: impl Fn(&OsStr) -> Command,
+        action: &str,
+    ) -> Result<(Command, String)> {
         let executable = env::current_exe()?;
         let stem = executable.file_stem().unwrap_or_default().to_string_lossy();
         let stem = stem.strip_suffix(" (deleted)").unwrap_or(&stem);
@@ -195,16 +203,19 @@ impl CargoWorkspace {
         };
         let mut cargo = tool(OsStr::new("cargo"));
         spelter_core::cargo_output_directory(&mut cargo, &self.target_directory());
+        cargo.args([action, "--quiet", "--locked"]);
+        if action == "build" {
+            cargo.arg("--message-format=json-render-diagnostics");
+        }
         cargo
-            .args(["run", "--quiet", "--locked", "--manifest-path"])
+            .arg("--manifest-path")
             .arg(&package.manifest_path)
             .arg("--bin")
             .arg(&target.name);
         for feature in &target.features {
             cargo.arg("--features").arg(feature);
         }
-        cargo.arg("--");
-        Ok(cargo)
+        Ok((cargo, target.name.clone()))
     }
 
     /// Compile the running stack binary without executing it, returning the
@@ -234,31 +245,7 @@ impl CargoWorkspace {
             }
             return Ok(PathBuf::from(path));
         }
-        let executable = env::current_exe()?;
-        let stem = executable.file_stem().unwrap_or_default().to_string_lossy();
-        let stem = stem.strip_suffix(" (deleted)").unwrap_or(&stem);
-        let mut matches = self.binaries(OsStr::new(stem));
-        let (Some((package, target)), None) = (matches.next(), matches.next()) else {
-            return Err(Error::invalid(
-                "cannot identify this stack's Cargo target. Run cargo spelter dev",
-            ));
-        };
-        let mut cargo = tool(OsStr::new("cargo"));
-        spelter_core::cargo_output_directory(&mut cargo, &self.target_directory());
-        cargo
-            .args([
-                "build",
-                "--quiet",
-                "--locked",
-                "--message-format=json-render-diagnostics",
-                "--manifest-path",
-            ])
-            .arg(&package.manifest_path)
-            .arg("--bin")
-            .arg(&target.name);
-        for feature in &target.features {
-            cargo.arg("--features").arg(feature);
-        }
+        let (cargo, target) = self.stack_cargo(tool, "build")?;
         let mut command = tokio::process::Command::from(cargo);
         command
             .stdin(Stdio::null())
@@ -281,7 +268,7 @@ impl CargoWorkspace {
                 continue;
             };
             if message["reason"] == "compiler-artifact"
-                && message["target"]["name"] == target.name.as_str()
+                && message["target"]["name"] == target.as_str()
                 && message["target"]["kind"][0] == "bin"
                 && let Some(path) = message["executable"].as_str()
             {
