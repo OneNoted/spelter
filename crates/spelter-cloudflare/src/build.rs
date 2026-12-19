@@ -441,7 +441,7 @@ fn bindgen_cli() -> Option<&'static Path> {
     .as_deref()
 }
 
-fn package_with_cli(cli: &Path, wasm: &Path, dir: &Path, local: bool) -> Result<()> {
+fn package_with_cli(cli: &Path, wasm: &Path, dir: &Path) -> Result<()> {
     let mut command = std::process::Command::new(cli);
     spelter::tool_environment(&mut command);
     command
@@ -458,9 +458,6 @@ fn package_with_cli(cli: &Path, wasm: &Path, dir: &Path, local: bool) -> Result<
         ])
         .arg("--out-dir")
         .arg(dir);
-    if !local {
-        command.arg("--remove-name-section");
-    }
     command.arg(wasm).stdin(Stdio::null()).stdout(Stdio::null());
     let output = command.output().context("running wasm-bindgen")?;
     if !output.status.success() {
@@ -533,7 +530,7 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
     // module's digest. Only a local module, which nothing records, takes
     // the faster tool.
     match bindgen_cli().filter(|_| local) {
-        Some(cli) => package_with_cli(cli, wasm, dir, local)?,
+        Some(cli) => package_with_cli(cli, wasm, dir)?,
         None => package_in_process(bytes, dir, local)?,
     }
     fs::write(dir.join("index.js"), include_str!("build/entry.mjs"))?;
