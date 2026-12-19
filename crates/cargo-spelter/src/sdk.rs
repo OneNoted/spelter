@@ -39,39 +39,71 @@ pub fn is_ci() -> bool {
     })
 }
 
-/// True when Cargo's environment or config selects an explicit default build
-/// target (such as `wasm32-unknown-unknown`), so host commands must override it
-/// with `--target host-tuple`. When unset, omitting `--target` lets the
-/// launcher share `target/debug` with the user's `cargo build` and `cargo test`.
-pub fn needs_host_target_flag(dir: &Path) -> bool {
-    if std::env::var_os("CARGO_BUILD_TARGET").is_some_and(|value| !value.is_empty()) {
-        return true;
-    }
-    let sets_target = |path: &Path| {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|text| text.parse::<toml::Table>().ok())
-            .and_then(|table| table.get("build")?.get("target").cloned())
+fn parse_toml(path: &Path) -> Option<toml::Table> {
+    fs::read_to_string(path).ok()?.parse().ok()
+}
+
+fn cargo_configs(dir: &Path) -> Vec<toml::Table> {
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    let paths = dir
+        .ancestors()
+        .flat_map(|a| [a.join(".cargo/config.toml"), a.join(".cargo/config")])
+        .chain(
+            home.into_iter()
+                .flat_map(|h| [h.join("config.toml"), h.join("config")]),
+        );
+    paths.filter_map(|p| parse_toml(&p)).collect()
+}
+
+pub fn has_dev_debug_config(dir: &Path) -> bool {
+    let sets_debug = |t: &toml::Table| {
+        t.get("profile")
+            .and_then(|p| p.get("dev"))
+            .and_then(|d| d.get("debug"))
             .is_some()
     };
-    for ancestor in dir.ancestors() {
-        for name in [".cargo/config.toml", ".cargo/config"] {
-            if sets_target(&ancestor.join(name)) {
-                return true;
-            }
-        }
-    }
-    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
-    {
-        for name in ["config.toml", "config"] {
-            if sets_target(&cargo_home.join(name)) {
-                return true;
-            }
-        }
-    }
-    false
+    std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_some()
+        || std::env::var_os("CARGO_PROFILE_DEV_STRIP").is_some()
+        || dir
+            .ancestors()
+            .take_while(|a| *a == dir || !a.join(".git").exists() || a.join("Cargo.toml").is_file())
+            .filter_map(|a| parse_toml(&a.join("Cargo.toml")))
+            .any(|t| sets_debug(&t))
+        || cargo_configs(dir).iter().any(sets_debug)
+}
+
+pub fn has_linker_config(dir: &Path) -> bool {
+    std::env::vars_os().any(|(k, _)| {
+        let k = k.to_string_lossy();
+        matches!(
+            k.as_ref(),
+            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
+        ) || (k.starts_with("CARGO_TARGET_")
+            && (k.ends_with("_RUSTFLAGS") || k.ends_with("_LINKER")))
+    }) || cargo_configs(dir).iter().any(|t| {
+        t.get("build").and_then(|b| b.get("rustflags")).is_some()
+            || t.get("target")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|m| {
+                    m.values()
+                        .any(|v| v.get("linker").is_some() || v.get("rustflags").is_some())
+                })
+    })
+}
+
+pub fn has_lld() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("lld").is_file()))
+}
+
+pub fn needs_host_target_flag(dir: &Path) -> bool {
+    std::env::var_os("CARGO_BUILD_TARGET").is_some_and(|v| !v.is_empty())
+        || cargo_configs(dir)
+            .iter()
+            .any(|t| t.get("build").and_then(|b| b.get("target")).is_some())
 }
 
 /// The host and conformance suite both run code from the current project.
@@ -194,4 +226,38 @@ pub fn prepare_lock(dir: &Path) -> io::Result<()> {
         return Err(io::Error::other("could not prepare the Spelter SDK"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_host_defaults_respect_user_profile_and_linker_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"a\"\n[profile.dev.package.\"*\"]\ndebug = 0\n",
+        )
+        .unwrap();
+        assert!(!has_dev_debug_config(root));
+        assert!(!has_linker_config(root));
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"a\"\n[profile.dev]\ndebug = true\n",
+        )
+        .unwrap();
+        assert!(has_dev_debug_config(root));
+
+        fs::create_dir(root.join(".cargo")).unwrap();
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[target.x86_64-unknown-linux-gnu]\nlinker = \"mold\"\n",
+        )
+        .unwrap();
+        assert!(has_linker_config(root));
+    }
 }
