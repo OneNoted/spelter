@@ -1,6 +1,3 @@
-//! Resolve all rename claims against the saved rows before any provider
-//! plans. The same projection is committed under the stage lock at apply.
-
 use std::collections::BTreeMap;
 
 use spelter_core::{Document, Error, Result, Row, Transition, step};
@@ -115,7 +112,6 @@ pub(crate) fn resolve(
     }
     let mut sources = BTreeMap::new();
     let mut redirects = BTreeMap::new();
-    // In a shift A -> B -> C, B must vacate its slot before A can move.
     while !pending.is_empty() {
         let next = pending
             .keys()
@@ -146,8 +142,6 @@ pub(crate) fn resolve(
     if redirects.is_empty() && !upgraded {
         return Ok(None);
     }
-    // Substitute edges simultaneously. Chasing A -> B -> C here would
-    // attach A's dependents to the wrong generation.
     if !redirects.is_empty() {
         let ids = std::sync::Arc::new(redirects);
         for row in rows.values_mut() {

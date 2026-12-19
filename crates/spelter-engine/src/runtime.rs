@@ -1,8 +1,3 @@
-//! What the engine needs from its surroundings: time and randomness.
-//!
-//! Both are passed in, so a test can run thousands of deploys without
-//! waiting and get the same instance IDs every time.
-
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -104,7 +99,6 @@ impl Runtime {
         (self.entropy)(bytes)
     }
 
-    /// Random bytes as lowercase hex.
     pub(crate) fn random_hex(&self, length: usize) -> Result<String> {
         let mut bytes = vec![0u8; length];
         self.random(&mut bytes)?;

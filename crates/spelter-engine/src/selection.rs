@@ -1,5 +1,3 @@
-//! A partial deployment is a closed subgraph plus the dependency evidence
-//! needed to protect its other consumers. Absence never means deletion.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -122,9 +120,6 @@ impl Selection {
         kinds
     }
 
-    /// Check both current declarations and every outstanding generation.
-    /// Following edges from the outside in catches transitive users and
-    /// consumers no longer present in the program, before any write.
     pub(crate) fn protect(
         &self,
         doc: &Document,

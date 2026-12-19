@@ -1,6 +1,3 @@
-//! Read a single snapshot per referenced stage when planning. A separately
-//! applied plan checks the referenced values again before starting work.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;

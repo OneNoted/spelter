@@ -1,5 +1,3 @@
-//! Filling in a document's expressions.
-
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -12,8 +10,6 @@ use spelter_core::{
 
 use crate::seal::{complete, known};
 
-/// The attributes of the resources a value may refer to, as far as they
-/// are known.
 pub(crate) type Attrs = HashMap<String, Rc<Partial>>;
 
 pub(crate) fn secret_key(secret: &SecretRef) -> String {
@@ -62,7 +58,6 @@ fn has_unknown(partial: &Partial) -> bool {
     found
 }
 
-/// The part of a resource's attributes a reference points at.
 fn pick(attrs: &Partial, path: &[String]) -> Partial {
     let mut current = attrs;
     for (index, key) in path.iter().enumerate() {
@@ -97,8 +92,6 @@ fn plain_text(value: &Value) -> Result<String> {
     }
 }
 
-/// Fills in expressions from what is known about other resources, the
-/// program's secrets and the program's functions.
 pub(crate) struct Resolver<'a> {
     pub(crate) approval: Option<&'a crate::SavedPlan>,
     pub(crate) imports: &'a crate::imports::Imports,
@@ -107,7 +100,6 @@ pub(crate) struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
-    /// The value of an expression, as far as it is known.
     pub(crate) fn resolve<'b>(
         &'b self,
         expr: &'b Expr,
@@ -199,7 +191,6 @@ impl Resolver<'_> {
                     resolved.push(data);
                 }
                 let result = self.program.call(*closure, resolved).await?;
-                // What is made from a secret is a secret.
                 Ok(if secret {
                     Tree::Leaf(Opaque::Secret(Hidden::new(result.expose())))
                 } else {
@@ -209,7 +200,6 @@ impl Resolver<'_> {
         }
     }
 
-    /// A resource's inputs, as far as they are known.
     pub(crate) async fn inputs(
         &self,
         inputs: &Inputs<Hole>,
@@ -239,7 +229,6 @@ impl Resolver<'_> {
     }
 }
 
-/// The inputs with nothing left unknown, if that is so.
 pub(crate) fn complete_inputs(inputs: &Inputs<Opaque>) -> Option<Inputs<Hidden>> {
     inputs
         .try_map(&mut |leaf| match leaf {
@@ -249,8 +238,6 @@ pub(crate) fn complete_inputs(inputs: &Inputs<Opaque>) -> Option<Inputs<Hidden>>
         .ok()
 }
 
-/// Where two forecasts of the same value agree, that value; elsewhere
-/// unknown.
 pub(crate) fn agree(a: &Partial, b: &Partial) -> Partial {
     match (a, b) {
         (a, b) if a == b => a.clone(),
@@ -338,7 +325,6 @@ mod tests {
             resolve(json!({ "$ref": ["Base", "missing"] }), &attrs),
             Tree::Null
         );
-        // A resource nothing is known about yet.
         assert_eq!(
             resolve(json!({ "$ref": ["Other", "name"] }), &attrs),
             unknown()

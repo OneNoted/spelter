@@ -1,4 +1,3 @@
-//! Local envelope sources and independent per-stage working keys.
 use crate::seal::Location;
 use aes_siv::{KeyInit, siv::Aes256Siv};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -88,7 +87,6 @@ impl Derivation {
     }
 
     fn key(&self, passphrase: &str) -> Result<LessSafeKey> {
-        // Allow known profiles only. Never allocate an amount chosen by a store.
         if (
             self.algorithm.as_str(),
             self.version,
@@ -157,8 +155,6 @@ impl LocalKey {
     }
 
     fn binding(&self, stack: &str, stage: &str, kdf: Option<&Derivation>) -> Result<Aad<Vec<u8>>> {
-        // RFC 5116 §3.3: the JSON tuple unambiguously authenticates the
-        // envelope domain, source, location and KDF parameters as associated data.
         Ok(Aad::from(serde_json::to_vec(&(
             "stage-key-v1",
             self.id(),
@@ -263,8 +259,6 @@ impl hkdf::KeyType for Length {
 
 impl Keys {
     pub fn derive(data: DataKey, stack: &str, stage: &str) -> Result<Self> {
-        // RFC 5869 §§2, 3.2: independent info labels bind each derived
-        // key to its purpose and stage even if a source repeats a data key.
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"stage-v1").extract(data.expose());
         let derive = |purpose: &str, out: &mut [u8]| -> Result<()> {
             let info = serde_json::to_vec(&(purpose, stack, stage))?;
@@ -366,7 +360,6 @@ mod tests {
             ("passes", json!(1)),
             ("lanes", json!(1)),
         ] {
-            // Each alternative is individually valid for the underlying KDF.
             let mut altered = json!(profile);
             altered[field] = other;
             assert!(
@@ -383,8 +376,6 @@ mod tests {
 
     #[test]
     fn envelope_authenticates_the_source_and_the_complete_profile() {
-        // Check the wire AAD independently. A round trip alone would miss
-        // dropping the same field on both sides.
         let source = LocalKey::passphrase(|| Ok("pass".into()));
         let kdf = Derivation::new().unwrap();
         let aad = source.binding("shop", "prod", Some(&kdf)).unwrap();

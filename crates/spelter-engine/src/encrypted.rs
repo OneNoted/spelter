@@ -1,5 +1,3 @@
-//! Generated attributes need to be recoverable. Encrypt the typed tree as
-//! one authenticated record so its secret markings survive serialization.
 use crate::keys::{decrypt, encrypt, invalid};
 use ring::aead::{Aad, LessSafeKey};
 use serde_json::Value;
@@ -45,8 +43,6 @@ impl Runtime {
         data: &Data,
         private: bool,
     ) -> Result<Option<Vec<u8>>> {
-        // Authenticate optional secret fields even when all are currently
-        // absent. A missing record must be distinguishable from None.
         if !private && data.is_plain() {
             return Ok(None);
         }

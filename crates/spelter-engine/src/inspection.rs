@@ -1,5 +1,3 @@
-//! The declaration graph. A graph may contain unresolved expressions. Only
-//! a saved plan supplies concrete targets for checking a permission policy.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -113,9 +111,6 @@ pub(crate) fn name_secrets_in_grants(
     }
 }
 
-/// The text each secret in a permission statement is joined to, by
-/// pointer. Only permissions: a secret in a prop or in wiring is not
-/// something a reviewer approves as access.
 pub(crate) fn joined_in_permissions(resource: &Resource) -> BTreeMap<String, String> {
     resource
         .inputs
@@ -128,9 +123,6 @@ pub(crate) fn joined_in_permissions(resource: &Resource) -> BTreeMap<String, Str
         .collect()
 }
 
-/// The policy treats provider statements as opaque JSON. Compare exactly
-/// the representation given to Lean, including the sign of a floating zero.
-/// Applications can enable serde_json's preserve_order feature.
 pub(crate) fn canonical_statement(value: &Value) -> String {
     let mut sorted = value.clone();
     sorted.sort_all_objects();
@@ -148,10 +140,6 @@ fn public(value: &Sealed) -> Value {
         .unwrap_or_default()
 }
 
-/// What a reviewer reads in place of a secret at `pointer`: the names of
-/// the secrets that flow there, as `<secret TOKEN>`, so that two secrets
-/// in one statement are told apart. `<secret>` where none is named, as
-/// for a value the program holds.
 pub(crate) fn secret_at(pointer: &str, secrets: &BTreeSet<SecretUse>) -> String {
     let names: BTreeSet<&str> = secrets
         .iter()
@@ -246,8 +234,6 @@ impl AccessReport {
     }
 }
 
-/// Record what the provider actually requested at confirmation. Recomputing
-/// old access with a newer provider can hide changes in implicit grants.
 pub(crate) fn confirmed(
     provider: &dyn Provider,
     identity: spelter_core::Identity<'_>,

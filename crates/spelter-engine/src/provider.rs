@@ -1,5 +1,3 @@
-//! The providers of a deploy, and a program that answers nothing.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
