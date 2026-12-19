@@ -300,21 +300,10 @@ impl Project<'_> {
             sdk::workspace_target(self.dir)
         };
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        if dev_defaults && operation == "build" {
-            let mut chosen = Vec::new();
-            if !sdk::has_dev_debug_config(self.dir) {
-                cargo.env("CARGO_PROFILE_DEV_DEBUG", "0");
-                chosen.push("debug=0");
-            }
-            if !sdk::has_linker_config(self.dir) && sdk::has_lld() {
-                cargo.env("CARGO_BUILD_RUSTFLAGS", "-C link-arg=-fuse-ld=lld");
-                chosen.push("linker=lld");
-            }
-            if announce && !machine_output() && !chosen.is_empty() {
-                eprintln!(
-                    "Dev host build: {} (set CARGO_PROFILE_DEV_DEBUG or RUSTFLAGS to override)",
-                    chosen.join(", ")
-                );
+        if dev_defaults && operation == "build" && !sdk::has_dev_debug_config(self.dir) {
+            cargo.env("CARGO_PROFILE_DEV_DEBUG", "0");
+            if announce && !machine_output() {
+                eprintln!("Dev host build: debug=0 (set CARGO_PROFILE_DEV_DEBUG to override)");
             }
         }
         cargo.arg(operation);

@@ -140,9 +140,9 @@ include command startup and the wait for results. They exclude package
 installation, toolchain setup and generating the projects.
 
 The script clears inherited `CARGO_PROFILE_DEV_DEBUG` and `CARGO_INCREMENTAL`
-overrides. When a project and environment leave them unset, `cargo spelter`
-defaults host dev builds to `debug = 0` and `-fuse-ld=lld` (when `lld` is on
-`PATH`), and the [Worker builder](../crates/spelter-cloudflare/src/build.rs)
+overrides. When no Cargo setting, manifest or environment variable names
+`profile.dev.debug` or `strip`, `cargo spelter` builds the host for `dev` with
+`debug = 0`, and the [Worker builder](../crates/spelter-cloudflare/src/build.rs)
 disables debug information for Wasm in development. `--no-debug` also forces
 `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=1` explicitly.
 

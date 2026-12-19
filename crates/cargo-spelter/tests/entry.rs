@@ -791,3 +791,69 @@ path = "spelter.rs"
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn dev_builds_keep_every_debug_and_flag_setting_the_user_made() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = root.join("group/app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    let workspace = "[workspace]\nmembers=['group/app']\nresolver='3'\n";
+    fs::write(
+        root.join("Cargo.toml"),
+        format!("{workspace}[profile.dev]\ndebug=2\n"),
+    )
+    .unwrap();
+    fs::write(app.join("Cargo.toml"), "[package]\nname='tiny'\nversion='1.0.0'\nedition='2024'\n[package.metadata.spelter]\nbin='tiny'\n").unwrap();
+    fs::write(app.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(
+        app.join("build.rs"),
+        r#"fn main() {
+        let debug = std::env::var("DEBUG").unwrap();
+        let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap().replace('\x1f', " ");
+        std::fs::write("options",format!("debug={debug} flags={flags}")).unwrap();
+    }"#,
+    )
+    .unwrap();
+    let run = |envs: &[(&str, &str)]| {
+        let mut c = cli(&app);
+        c.env_remove("CI")
+            .env_remove("CARGO_BUILD_TARGET")
+            .env_remove("CARGO_PROFILE_DEV_DEBUG")
+            .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("SPELTER_BUILD_ONLY", "1")
+            .envs(envs.iter().copied())
+            .arg("dev");
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read_to_string(app.join("options")).unwrap()
+    };
+    assert_eq!(run(&[]), "debug=true flags=");
+    fs::create_dir(root.join("group/.git")).unwrap();
+    assert_eq!(run(&[]), "debug=true flags=");
+    assert_eq!(
+        run(&[
+            ("CARGO_PROFILE_DEV_DEBUG", "1"),
+            ("RUSTFLAGS", "--cfg mine")
+        ]),
+        "debug=true flags=--cfg mine"
+    );
+    fs::write(root.join("Cargo.toml"), workspace).unwrap();
+    let config = root.join(".cargo/config.toml");
+    fs::write(
+        root.join(".cargo/extra.toml"),
+        "[profile.dev]\ndebug=2\n[build]\nrustflags=['--cfg','included']\n",
+    )
+    .unwrap();
+    fs::write(&config, "include=['extra.toml']\n").unwrap();
+    assert_eq!(run(&[]), "debug=true flags=--cfg included");
+    fs::remove_file(config).unwrap();
+    assert_eq!(run(&[]), "debug=false flags=");
+}
