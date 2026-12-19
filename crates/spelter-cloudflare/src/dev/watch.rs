@@ -195,7 +195,7 @@ pub(super) async fn serve(
     };
     let mut last_exe = env::current_exe().ok().map(|exe| keep(&exe));
     let prepare_exe = |exe: &Path, module: Option<&Path>| {
-        let mut command = Command::from(tool(exe.as_os_str()));
+        let mut command = Command::new(exe);
         command
             .args([
                 "dev",
@@ -215,15 +215,6 @@ pub(super) async fn serve(
             command.env(crate::build::PREBUILT_MODULE, module);
         } else {
             command.env_remove(crate::build::PREBUILT_MODULE);
-        }
-        for key in [
-            "CARGO_PROFILE_DEV_DEBUG",
-            "CARGO_INCREMENTAL",
-            "SPELTER_AI_FIXTURES",
-        ] {
-            if let Some(value) = env::var_os(key) {
-                command.env(key, value);
-            }
         }
         command
     };

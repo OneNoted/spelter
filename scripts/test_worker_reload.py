@@ -21,6 +21,10 @@ vars! {
     pub Enabled: bool = false;
 }
 
+secret! {
+    pub Token = "RELOAD_TOKEN";
+}
+
 spelter::declare! {
     pub Pages: kv::Namespace = kv::Namespace::new("Pages");
     pub Site: Worker<SiteDeps> = Worker::new("Site").handler(fetch).public().handler(tick).cron("0 5 * * *");
@@ -29,11 +33,15 @@ spelter::declare! {
 #[derive(Bindings)]
 pub struct SiteDeps {
     pub enabled: Var<Enabled>,
+    pub token: SecretValue<Token>,
     pub pages: kv::Store<Pages>,
     pub ai: ai::Run,
 }
 
 async fn fetch(deps: &SiteDeps, request: Request) -> Result<Response> {
+    if request.path() == "/token" {
+        return Ok(Response::ok(deps.token.expose().to_string()));
+    }
     if request.path() == "/infer" {
         return Ok(Response::ok(deps.ai.model("fixture").prompt("test").await?));
     }
@@ -88,6 +96,7 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
     fixture = root / "data/replies"
     fixture.parent.mkdir()
     env["SPELTER_AI_FIXTURES"] = str(fixture)
+    env["RELOAD_TOKEN"] = "exported"
 
     def reply(value):
         trial = fixture.with_suffix(".tmp")
@@ -185,6 +194,7 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             wait(lambda: get("/read") == b"local page")
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true"))
             transition(b"false", b"true")
+            assert get("/token") == b"exported", "a reload lost a secret exported in the environment"
             # This compiles on each target, but the two builds declare
             # different bindings. The module is refused before Wrangler sees it.
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true").replace(
