@@ -130,7 +130,7 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
                 while server.poll() is None and time.monotonic() < deadline:
                     if value := check():
                         return value
-                    time.sleep(0.2)
+                    time.sleep(0.025)
                 raise SystemExit(f"Worker did not reload.\n{log.read_text()[-6000:]}")
 
             ready = r"Ready on (http://127\.0\.0\.1:[0-9]+)"
@@ -187,8 +187,13 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             transition(b"changed", b"original", "/infer")
             assert get("/read") == b"" and get("/store") == b"stored"
             wait(lambda: get("/read") == b"local page")
+            said = len(log.read_text())
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true"))
+            wait(lambda: "Rebuilding local Workers" in log.read_text()[said:])
+            reply("during-source-build")
+            wait(lambda: "the source changed while it was being built" in log.read_text()[said:])
             transition(b"false", b"true")
+            assert get("/infer") == b"during-source-build"
             assert get("/token") == b"exported", "a reload lost a secret exported in the environment"
             handler.write_text(APP.replace("Enabled: bool = false", "Enabled: bool = true").replace(
                 "    pub ai: ai::Run,\n", "    pub ai: ai::Run,\n    #[cfg(target_arch = \"wasm32\")]\n    pub other: Var<Enabled>,\n"))

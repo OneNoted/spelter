@@ -181,6 +181,7 @@ pub(super) async fn serve(
         }
     };
     let mut last_exe = env::current_exe().ok().map(|exe| keep(&exe));
+    let mut source_dirty = false;
     let prepare_exe = |exe: &Path, module: Option<&Path>| {
         let mut command = Command::new(exe);
         command
@@ -221,7 +222,8 @@ pub(super) async fn serve(
                 result = session.server.wait() => return super::status(result?),
                 Some(changed) = edits.changed_paths() => {
                     eprintln!("Rebuilding local Workers…");
-                    let fixtures_only = !changed.is_empty()
+                    let fixtures_only = !source_dirty
+                        && !changed.is_empty()
                         && changed.iter().all(|path| fixture_files.contains(path));
                     let next = if fixtures_only
                         && let (Some(exe), Some(module)) = (&last_exe, &last_module)
@@ -235,30 +237,16 @@ pub(super) async fn serve(
                             spelter::cargo_environment(&mut command);
                             command
                         };
-                        let mut native = std::pin::pin!(workspace.compile_stack(build_tool));
-                        let mut module = std::pin::pin!(crate::build::build_local_module(
-                            &workspace,
-                            reloads.path()
-                        ));
-                        let built = tokio::select! {
-                            res = &mut native => match res {
-                                Ok(exe) => match module.await {
-                                    Ok(module) => Ok((exe, module)),
-                                    Err(unbuilt) => {
-                                        eprint!("{}", unbuilt.said);
-                                        Err(unbuilt.error)
-                                    }
-                                },
-                                Err(error) => Err(error),
-                            },
-                            res = &mut module => match res {
-                                Ok(module) => native.await.map(|exe| (exe, module)),
-                                Err(unbuilt) => {
+                        source_dirty = true;
+                        let module = async {
+                            crate::build::build_local_module(&workspace, reloads.path())
+                                .await
+                                .map_err(|unbuilt| {
                                     eprint!("{}", unbuilt.said);
-                                    Err(unbuilt.error)
-                                }
-                            },
+                                    unbuilt.error
+                                })
                         };
+                        let built = tokio::try_join!(workspace.compile_stack(build_tool), module);
                         match built {
                             Err(error) => Err(error),
                             Ok(_) if edits.has_pending() => Err(Error::msg(
@@ -269,6 +257,7 @@ pub(super) async fn serve(
                                 let mut cmd = prepare_exe(&exe, Some(&module.path));
                                 let prepared = prepare(&mut cmd).await;
                                 if prepared.is_ok() {
+                                    source_dirty = false;
                                     if let Some(old) = last_exe.replace(exe)
                                         && old.starts_with(reloads.path())
                                     {
