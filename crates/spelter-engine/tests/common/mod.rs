@@ -54,6 +54,7 @@ pub struct CloudState {
     pub fail: Vec<String>,
     /// How many more times an ID's apply says it is not ready.
     pub not_ready: HashMap<String, u32>,
+    pub observes: usize,
     /// Say nothing about what the attributes will be.
     pub foresees_nothing: bool,
     pub short_answer: bool,
@@ -352,7 +353,8 @@ impl Provider for Cloud {
     fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
         Box::pin(async move {
             let name = name_of(request.props, &request.identity);
-            let cloud = self.state();
+            let mut cloud = self.state();
+            cloud.observes += 1;
             if request.attrs.is_some() && cloud.replaced.contains(&name) {
                 return Ok(None);
             }

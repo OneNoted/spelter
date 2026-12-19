@@ -52,6 +52,10 @@ def environment(root):
             env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus}")
     env["KIND_EXPERIMENTAL_PROVIDER"] = runtime(env)
     env.setdefault("SPELTER_KIND_IMAGE", NODE)
+    env.setdefault(
+        "RUSTUP_TOOLCHAIN",
+        re.search(r'channel = "(.+)"', (ROOT / "rust-toolchain.toml").read_text())[1],
+    )
     name = "spelter-check-" + secrets.token_hex(6)
     env.update(KUBECONFIG=str(root / "config"), SPELTER_TEST_CLUSTER="kind-" + name,
                SPELTER_KUBE_CONTEXT="kind-" + name, SPELTER_DIR=str(root / "state"))

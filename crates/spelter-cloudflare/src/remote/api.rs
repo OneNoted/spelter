@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -218,10 +222,13 @@ spelter::contribute!(spelter::AuthProvider {
     }),
 });
 
+type PassCache = Mutex<(u64, BTreeMap<String, Arc<OnceCell<(Value, Value)>>>)>;
+
 pub(crate) struct Api {
     http: Client,
     pub(super) base: String,
     token: String,
+    cache: PassCache,
 }
 
 impl Api {
@@ -231,7 +238,12 @@ impl Api {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(90))
             .build()?;
-        Ok(Self { http, base, token })
+        Ok(Self {
+            http,
+            base,
+            token,
+            cache: Mutex::default(),
+        })
     }
 
     pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -271,17 +283,53 @@ impl Api {
         &self,
         request: RequestBuilder,
     ) -> Result<(T, Value)> {
-        let response = request.send().await?;
+        let built = request.build()?;
+        let path = built.url().path().to_owned();
+        let (result, info) = match (built.method(), spelter::pass_id(), cache_prefix(&path)) {
+            (&Method::GET, Some(pass), Some((_, true))) => {
+                let cell = {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.0 != pass {
+                        *cache = (pass, BTreeMap::new());
+                    }
+                    cache
+                        .1
+                        .entry(built.url().as_str().to_owned())
+                        .or_default()
+                        .clone()
+                };
+                cell.get_or_try_init(|| self.send_raw(built)).await?.clone()
+            }
+            (method, _, Some((prefix, _))) if *method != Method::GET => {
+                let prefix = prefix.to_owned();
+                self.evict(&prefix);
+                let outcome = self.send_raw(built).await;
+                self.evict(&prefix);
+                outcome?
+            }
+            _ => self.send_raw(built).await?,
+        };
+        serde_json::from_value(result)
+            .map(|result| (result, info))
+            .map_err(|_| Error::msg(format!("unexpected Cloudflare response for {path}")))
+    }
+
+    fn evict(&self, prefix: &str) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .retain(|url, _| !url.contains(prefix));
+    }
+
+    async fn send_raw(&self, request: reqwest::Request) -> Result<(Value, Value)> {
+        let path = request.url().path().to_owned();
+        let response = self.http.execute(request).await?;
         let status = response.status();
-        let path = response.url().path().to_owned();
         if status == StatusCode::NO_CONTENT {
-            return Ok((serde_json::from_value(Value::Null)?, Value::Null));
+            return Ok((Value::Null, Value::Null));
         }
         let mut envelope: Value = response.json().await.unwrap_or_default();
-        // A successful delete of a queue, a consumer or a domain has no
-        // `result` at all, and other deletes have `"result": null`. Both
-        // read as nothing; a caller that expects a value is told it is
-        // missing.
         if status.is_success() && envelope["success"] == true {
             let result = envelope
                 .get_mut("result")
@@ -291,11 +339,8 @@ impl Api {
                 .get_mut("result_info")
                 .map(Value::take)
                 .unwrap_or(Value::Null);
-            return serde_json::from_value(result)
-                .map(|result| (result, info))
-                .map_err(|_| Error::msg(format!("unexpected Cloudflare response for {path}")));
+            return Ok((result, info));
         }
-        // Error messages from uploads can include user code or binding values.
         let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
         let message = format!("Cloudflare {path} returned {status} (code {code})");
         Err(match (status, code) {
@@ -305,4 +350,26 @@ impl Api {
             _ => Error::msg(message),
         })
     }
+}
+
+fn cache_prefix(path: &str) -> Option<(&str, bool)> {
+    let rest = path.find("/accounts/").map(|i| i + 10)?;
+    let base = rest + path[rest..].find('/')? + 1;
+    let tail = &path[base..];
+    [
+        "workers/subdomain",
+        "storage/kv/namespaces",
+        "r2/buckets",
+        "queues",
+        "d1/database",
+        "vectorize/v2/indexes",
+    ]
+    .into_iter()
+    .find_map(|kind| {
+        let exact = tail == kind;
+        let sub = tail.starts_with(kind)
+            && tail.as_bytes().get(kind.len()) == Some(&b'/')
+            && !tail.ends_with("/query");
+        (exact || sub).then(|| (&path[..base + kind.len()], exact))
+    })
 }

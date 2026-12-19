@@ -244,29 +244,40 @@ pub(super) async fn serve(
                         prepare(&mut cmd).await
                     } else {
                         let build_tool = |name: &std::ffi::OsStr| {
-                            let mut command = tool(name);
-                            for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL"] {
-                                if let Some(value) = env::var_os(key) {
-                                    command.env(key, value);
-                                }
-                            }
+                            let mut command = std::process::Command::new(name);
+                            spelter::cargo_environment(&mut command);
                             command
                         };
-                        let source = super::edits::Snapshot::capture(workspace.package_roots());
-                        let (native, module) = tokio::join!(
-                            workspace.compile_stack(build_tool),
-                            crate::build::build_local_module(&workspace, reloads.path())
-                        );
-                        match (native, module) {
-                            (Err(error), _) => Err(error),
-                            (Ok(_), Err(unbuilt)) => {
-                                eprint!("{}", unbuilt.said);
-                                Err(unbuilt.error)
-                            }
-                            (Ok(_), Ok(_)) if super::edits::Snapshot::capture(workspace.package_roots()) != source => Err(Error::msg(
+                        let mut native = std::pin::pin!(workspace.compile_stack(build_tool));
+                        let mut module = std::pin::pin!(crate::build::build_local_module(
+                            &workspace,
+                            reloads.path()
+                        ));
+                        let built = tokio::select! {
+                            res = &mut native => match res {
+                                Ok(exe) => match module.await {
+                                    Ok(module) => Ok((exe, module)),
+                                    Err(unbuilt) => {
+                                        eprint!("{}", unbuilt.said);
+                                        Err(unbuilt.error)
+                                    }
+                                },
+                                Err(error) => Err(error),
+                            },
+                            res = &mut module => match res {
+                                Ok(module) => native.await.map(|exe| (exe, module)),
+                                Err(unbuilt) => {
+                                    eprint!("{}", unbuilt.said);
+                                    Err(unbuilt.error)
+                                }
+                            },
+                        };
+                        match built {
+                            Err(error) => Err(error),
+                            Ok(_) if edits.has_pending() => Err(Error::msg(
                                 "the source changed while it was being built; building it again",
                             )),
-                            (Ok(exe), Ok(module)) => {
+                            Ok((exe, module)) => {
                                 let exe = keep(&exe);
                                 let mut cmd = prepare_exe(&exe, Some(&module.path));
                                 let prepared = prepare(&mut cmd).await;

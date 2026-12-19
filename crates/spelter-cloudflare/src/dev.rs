@@ -13,7 +13,6 @@ use crate::Cloudflare;
 use crate::local::root as local_dir;
 use crate::worker::Worker;
 
-mod edits;
 mod relay;
 mod watch;
 

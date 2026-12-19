@@ -469,7 +469,7 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
         coverage.releases += clean.released.difference(&base.released).count();
         coverage.deploys += 1;
         let effects = machine.sim.world().effects;
-        assert!(effects > 0);
+        assert!(effects > 0 || plan.is_noop());
         coverage.edits += 1;
         for point in 0..effects {
             machine.restore(&base, Some(point));

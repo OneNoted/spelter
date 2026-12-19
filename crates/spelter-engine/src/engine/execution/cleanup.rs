@@ -73,17 +73,20 @@ impl Engine<'_> {
         let place = destination
             .map(str::to_owned)
             .or_else(|| rows.claims.borrow().destination(row.kind(), config));
-        let contents = self
-            .patiently(row.id(), || provider.contents(request))
-            .await?;
-        rows.ask_again(
-            provider,
-            (row.id(), old),
-            (&format!("deleting {own}"), &own),
-            &contents,
-            place.as_deref(),
-            true,
-        )
+        crate::with_pass(0, async {
+            let contents = self
+                .patiently(row.id(), || provider.contents(request))
+                .await?;
+            rows.ask_again(
+                provider,
+                (row.id(), old),
+                (&format!("deleting {own}"), &own),
+                &contents,
+                place.as_deref(),
+                true,
+            )
+            .await
+        })
         .await
     }
 

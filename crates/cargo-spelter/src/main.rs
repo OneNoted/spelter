@@ -287,7 +287,7 @@ impl Project<'_> {
         Ok(cargo)
     }
 
-    fn host(&self, operation: &str) -> io::Result<Command> {
+    fn host(&self, operation: &str, dev_defaults: bool, announce: bool) -> io::Result<Command> {
         let standalone = matches!(self.entry, Entry::Standalone if self.features.is_none());
         let manifest = if standalone {
             sdk::prepare(self.dir)?
@@ -300,6 +300,23 @@ impl Project<'_> {
             sdk::workspace_target(self.dir)
         };
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
+        if dev_defaults && operation == "build" {
+            let mut chosen = Vec::new();
+            if !sdk::has_dev_debug_config(self.dir) {
+                cargo.env("CARGO_PROFILE_DEV_DEBUG", "0");
+                chosen.push("debug=0");
+            }
+            if !sdk::has_linker_config(self.dir) && sdk::has_lld() {
+                cargo.env("CARGO_BUILD_RUSTFLAGS", "-C link-arg=-fuse-ld=lld");
+                chosen.push("linker=lld");
+            }
+            if announce && !machine_output() && !chosen.is_empty() {
+                eprintln!(
+                    "Dev host build: {} (set CARGO_PROFILE_DEV_DEBUG or RUSTFLAGS to override)",
+                    chosen.join(", ")
+                );
+            }
+        }
         cargo.arg(operation);
         if machine_output() || env::var_os("SPELTER_BUILD_ONLY").is_some() {
             cargo.arg("--quiet");
@@ -339,7 +356,7 @@ fn check(worker: bool, json: bool) -> io::Result<ExitCode> {
         checked.push(target);
         Ok(())
     };
-    inspect(project.host("check")?, "host")?;
+    inspect(project.host("check", false, false)?, "host")?;
     if worker || project.worker {
         inspect(project.worker_check()?, "wasm32-unknown-unknown")?;
     }
@@ -355,8 +372,12 @@ fn check(worker: bool, json: bool) -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn build(project: &Project<'_>) -> io::Result<PathBuf> {
-    compile(project.host("build")?, project.entry.binary(), "bin")
+fn build(project: &Project<'_>, dev_defaults: bool, announce: bool) -> io::Result<PathBuf> {
+    compile(
+        project.host("build", dev_defaults, announce)?,
+        project.entry.binary(),
+        "bin",
+    )
 }
 
 fn messages(
@@ -450,23 +471,23 @@ fn run() -> io::Result<ExitCode> {
     let cwd = env::current_dir()?;
     let project = stack(&cwd)?;
     let build_only = env::var_os("SPELTER_BUILD_ONLY").is_some();
+    let is_dev = args.first().is_some_and(|a| a == "dev")
+        && !args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--prepare" || a == "--help" || a == "-h");
     if build_only {
-        let exe = build(&project)?;
+        let exe = build(&project, is_dev, false)?;
         println!("{}", exe.display());
         return Ok(ExitCode::SUCCESS);
     }
     // Cargo may replace this executable during a long first build. Linux
     // reports a deleted inode as "/path (deleted)" once that happens.
     let launcher = env::current_exe()?;
-    let is_dev = args.first().is_some_and(|a| a == "dev")
-        && !args
-            .iter()
-            .take_while(|a| *a != "--")
-            .any(|a| a == "--prepare" || a == "--help" || a == "-h");
     let (exe, prebuilt) = if is_dev && (project.worker || project.kubernetes) {
         build_dev(&project)?
     } else {
-        (build(&project)?, None)
+        (build(&project, is_dev, is_dev)?, None)
     };
     let (prebuilt_wasm, prebuilt_kube) = if project.worker {
         (prebuilt, None)
@@ -506,7 +527,7 @@ fn build_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
     } else if let Some(command) = project.kubernetes_build()? {
         command
     } else {
-        return Ok((build(project)?, None));
+        return Ok((build(project, true, true)?, None));
     };
     let bin = project.entry.binary().to_owned();
     let mut runtime = command
@@ -544,7 +565,7 @@ fn build_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
             artifact
         })
     });
-    let exe = match build(project) {
+    let exe = match build(project, true, true) {
         Ok(exe) => exe,
         Err(err) => {
             if let Some(child) = runtime.as_mut() {

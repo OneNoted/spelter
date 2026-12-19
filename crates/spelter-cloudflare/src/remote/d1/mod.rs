@@ -238,7 +238,11 @@ impl Guard {
         let (stack, stage) = &self.key;
         let owner = &self.owner;
         let _writing = self.store.write.lock().await;
-        let mut archive = self.store.snapshot(stack, stage, Some(owner)).await?;
+        let mut cached = self.archive.lock().await;
+        let mut archive = match cached.as_ref() {
+            Some(existing) => existing.clone(),
+            None => self.store.snapshot(stack, stage, Some(owner)).await?,
+        };
         change(&mut archive)?;
         archive.check(stack, stage)?;
         let data = if archive.is_empty() {
@@ -246,17 +250,20 @@ impl Guard {
         } else {
             serde_json::to_string(&archive)?
         };
-        if self
+        let result = self
             .store
             .access
             .query("write", &[stack, stage, owner, &data])
-            .await?
-            .len()
-            != 1
+            .await;
+        if let Ok(rows) = &result
+            && rows.len() == 1
         {
-            return Err(Error::conflict(format!("lost lock for {stack}/{stage}")));
+            *cached = Some(archive);
+            return Ok(());
         }
-        Ok(())
+        *cached = None;
+        result?;
+        Err(Error::conflict(format!("lost lock for {stack}/{stage}")))
     }
 }
 
@@ -264,6 +271,7 @@ struct Guard {
     store: D1State,
     key: Key,
     owner: String,
+    archive: tokio::sync::Mutex<Option<StateArchive>>,
     finished: bool,
 }
 impl Guard {
@@ -326,6 +334,7 @@ impl StateStore for D1State {
                 store: self.clone(),
                 key,
                 owner: owner.clone(),
+                archive: tokio::sync::Mutex::new(None),
                 finished: false,
             };
             let claim = self.access.query("claim", &[stack, stage, &owner]).await?;
@@ -521,7 +530,8 @@ mod tests {
                 store: first.clone(),
                 key: (stack.into(), stage.clone()),
                 owner: "0".repeat(32),
-                finished: true
+                archive: tokio::sync::Mutex::new(None),
+                finished: true,
             }
             .put_outputs(Some(&value))
             .await
@@ -683,6 +693,7 @@ async fn worker_refusal_is_distinct_from_a_lost_lock() {
             )),
             key: ("app".into(), "prod".into()),
             owner,
+            archive: tokio::sync::Mutex::new(None),
             finished: true,
         };
         let error = guard.edit(|_| Ok(())).await.unwrap_err().to_string();
@@ -691,4 +702,53 @@ async fn worker_refusal_is_distinct_from_a_lost_lock() {
             "{error}"
         );
     }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn d1_caches_archive_across_edits_and_skips_redundant_reads() {
+    use spelter::{Options, Stack};
+    let (server, store) = test_store(rusqlite::Connection::open_in_memory().unwrap()).await;
+    let opts = Options::stage("prod");
+    let app = |n: usize| {
+        let store = store.clone();
+        Stack::new("d1bench")
+            .state(store)
+            .program(move |cx| async move {
+                for i in 0..n {
+                    cx.action(&format!("a{i}"), i as u64, move |v| async move { Ok(v) });
+                }
+                Ok(())
+            })
+    };
+    let reqs = || async { server.received_requests().await.unwrap().len() };
+
+    let b = reqs().await;
+    app(20).plan(&opts).await.unwrap();
+    let fresh_plan = reqs().await - b;
+
+    let b = reqs().await;
+    app(20).deploy(&opts).await.unwrap();
+    let fresh_deploy = reqs().await - b;
+
+    let b = reqs().await;
+    app(20).plan(&opts).await.unwrap();
+    let noop_plan = reqs().await - b;
+
+    let b = reqs().await;
+    app(20).deploy(&opts).await.unwrap();
+    let noop_deploy = reqs().await - b;
+
+    let b = reqs().await;
+    app(20).destroy(&opts).await.unwrap();
+    let destroy = reqs().await - b;
+
+    println!(
+        "D1_BENCH n=20 | fresh_plan={fresh_plan} fresh_deploy={fresh_deploy} noop_plan={noop_plan} noop_deploy={noop_deploy} destroy={destroy}"
+    );
+    assert_eq!(fresh_plan, 3);
+    assert_eq!(fresh_deploy, 48);
+    assert_eq!(noop_plan, 3);
+    assert_eq!(noop_deploy, 5);
+    assert_eq!(destroy, 27);
 }

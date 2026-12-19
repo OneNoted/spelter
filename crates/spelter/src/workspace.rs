@@ -360,6 +360,10 @@ impl CargoWorkspace {
     }
 }
 impl SourceChanges {
+    pub fn has_pending(&self) -> bool {
+        !self.changed.lock().unwrap().is_empty()
+    }
+
     pub async fn changed(&mut self) -> Option<()> {
         self.changed_paths().await.map(|_| ())
     }

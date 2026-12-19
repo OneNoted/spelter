@@ -1845,3 +1845,46 @@ mod secrets {
         );
     }
 }
+
+#[tokio::test]
+async fn pass_cache_shares_kv_lists_within_a_pass_and_drops_across_passes() {
+    use crate::kv::Namespace;
+    let (server, account) = simulator::account().await;
+    {
+        let mut acct = account.lock().unwrap();
+        for i in 0..120 {
+            acct.kv.insert(
+                format!("pre-{i:03}"),
+                simulator::Kv {
+                    title: format!("pre-title-{i:03}"),
+                    jurisdiction: None,
+                },
+            );
+        }
+    }
+    let state = MemoryState::new();
+    let app = Stack::new("kvpass")
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(state)
+        .program(|cx| async move {
+            for i in 0..10 {
+                cx.add(Namespace::new(format!("k{i}")));
+            }
+            Ok(())
+        });
+    let opts = Options::stage("prod");
+    let before = server.received_requests().await.unwrap().len();
+    app.plan(&opts).await.unwrap();
+    let first_plan = server.received_requests().await.unwrap().len() - before;
+    assert_eq!(first_plan, 2);
+
+    let before = server.received_requests().await.unwrap().len();
+    app.plan(&opts).await.unwrap();
+    let second_plan = server.received_requests().await.unwrap().len() - before;
+    assert_eq!(second_plan, 2);
+
+    let before = server.received_requests().await.unwrap().len();
+    app.deploy(&opts).await.unwrap();
+    let deploy = server.received_requests().await.unwrap().len() - before;
+    assert!(deploy <= 18, "deploy={deploy}");
+}
