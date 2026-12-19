@@ -86,8 +86,8 @@ pub(super) fn dry_run(path: &std::path::Path, config: &Value, extra: &[&str]) ->
 
 #[derive(Default)]
 pub(super) struct Cloud {
-    metadata: Option<Value>,
-    domain: Option<Value>,
+    pub(super) metadata: Option<Value>,
+    pub(super) domain: Option<Value>,
     pub(super) expected_bindings: Option<Value>,
     log_events: Vec<Value>,
     pub(super) writes: Vec<String>,

@@ -663,6 +663,66 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_website_from_a273684_updates_only_rebuilt_code() -> spelter::Result<()> {
+        let data = include_str!("d1/website-a273684.json");
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE spelter_v1 (stack TEXT NOT NULL, stage TEXT NOT NULL, data TEXT,
+             owner TEXT, locked_at INTEGER, PRIMARY KEY(stack,stage))",
+        )?;
+        db.execute(
+            "INSERT INTO spelter_v1(stack,stage,data) VALUES ('demo','prod',?)",
+            [data],
+        )?;
+        let (_database, state) = crate::remote::d1::test_store(db).await;
+        let (server, live) = mock_cloud().await;
+        {
+            let mut cloud = live.lock().unwrap();
+            (cloud.metadata, cloud.domain, cloud.public_dev_url) =
+                serde_json::from_str(include_str!("d1/cloud-a273684.json"))?;
+        }
+        let assets = tempfile::tempdir()?;
+        fs::create_dir(assets.path().join("pkg"))?;
+        fs::write(assets.path().join("pkg/browser.wasm"), b"\0asm")?;
+        let site = demo().cpu_ms(20).subrequests(8).site;
+        let app = |modules: &std::path::Path| -> spelter::Result<_> {
+            Ok(site.clone().app(
+                Cloudflare::mock(server.uri()),
+                Some(state.clone()),
+                Source::Pinned(Package {
+                    modules: Artifact::from_path(modules)?,
+                    assets: Some(Artifact::from_path(assets.path())?),
+                }),
+            ))
+        };
+        let old = bundle();
+        let mut wasm = wasm_encoder::Module::new();
+        wasm.section(&wasm_encoder::CustomSection {
+            name: "spelter.worker.v1".into(),
+            data: site.contract.as_bytes().into(),
+        });
+        fs::write(old.path().join("index_bg.wasm"), wasm.finish())?;
+        let opts = Options::stage("prod");
+        let original = app(old.path())?;
+        assert_eq!(original.resources(&opts).await?.len(), 2);
+        assert_eq!(
+            serde_json::to_value(original.export_state(&opts).await?)?,
+            serde_json::from_str::<serde_json::Value>(data)?
+        );
+        assert!(original.plan(&opts).await?.is_noop());
+        assert_eq!(original.drift(&opts).await?.exit_code(), 0);
+        let rebuilt = built();
+        site.check(&Artifact::from_path(rebuilt.path())?)?;
+        let plan = app(rebuilt.path())?.plan(&opts).await?;
+        assert_eq!(plan.changes.len(), 2);
+        assert_eq!(plan.change("Site").unwrap().action, Action::Update);
+        assert_eq!(plan.change("Apex").unwrap().action, Action::Noop);
+        assert!(live.lock().unwrap().writes.is_empty());
+        Ok(())
+    }
+
     /// A site deployed before Workers were declared in a stack keeps its
     /// resources: the same IDs, kinds, physical names and props, so with
     /// the same build its plan is empty. The props below are what that

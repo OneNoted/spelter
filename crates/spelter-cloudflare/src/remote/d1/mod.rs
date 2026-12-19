@@ -610,12 +610,11 @@ fn rest_rows(
         .unwrap()
 }
 
-#[cfg(feature = "testing")]
-#[tokio::test]
-async fn d1_fences_envelopes_and_replaces_the_complete_stage() {
+#[cfg(all(test, feature = "testing"))]
+pub(super) async fn test_store(db: rusqlite::Connection) -> (wiremock::MockServer, D1State) {
     use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
     let server = MockServer::start().await;
-    let db = std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap());
+    let db = std::sync::Mutex::new(db);
     Mock::given(path("/query"))
         .respond_with(move |req: &Request| {
             let body: Value = req.body_json().unwrap();
@@ -638,6 +637,13 @@ async fn d1_fences_envelopes_and_replaces_the_complete_stage() {
         zone: None,
         path: OnceCell::new_with(Some("/query".into())),
     });
+    (server, store)
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn d1_fences_envelopes_and_replaces_the_complete_stage() {
+    let (_server, store) = test_store(rusqlite::Connection::open_in_memory().unwrap()).await;
     fencing::check(&store, "app", "prod", async {
         let locked = store.access.query("read", &["app", "prod"]).await.unwrap();
         store
