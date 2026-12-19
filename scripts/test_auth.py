@@ -25,7 +25,8 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
 
     def run(app, *args, ok=True, **extra):
         marker.unlink(missing_ok=True)
-        result = subprocess.run([target / app, *args], cwd=root, env={k: v for k, v in (env | extra).items() if v is not None},
+        variables = {k: v for k, v in (env | extra).items() if v is not None}
+        result = subprocess.run([target / app, *args], cwd=root, env=variables,
                                 timeout=10, capture_output=True, text=True)
         assert (result.returncode == 0) == ok, (args, result.stderr)
         assert "not-for-tools" not in result.stdout + result.stderr
@@ -35,8 +36,7 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
         error = run("notes", "plan", ok=False, STATE_PASSPHRASE=value)
         assert "could not read secret STATE_PASSPHRASE. Export it or add it to .env" in error, error
 
-    for action, region in [("plan", "eu-north-1"), ("deploy", None)]:
-        args = ["plan"] if action == "plan" else ["deploy", "--yes"]
+    for args, region in [(["plan"], "eu-north-1"), (["deploy", "--yes"], None)]:
         error = run("notes", *args, ok=False, AWS_REGION=region, AWS_EC2_METADATA_DISABLED="true",
                     AWS_ENDPOINT_URL="http://127.0.0.1:1", NOTES_WRITE_TOKEN="test")
         assert "Check the selected AWS profile and region" in error and "no credentials found" not in error, error
@@ -67,6 +67,8 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
     (root / "wrangler").unlink()
     error = run("triage", "auth", "login", "cloudflare", "--scope", "account:read", ok=False)
     assert "npm install -g wrangler@4" in error, error
+    error = run("links", "dev", "--port", "0", ok=False)
+    assert "Install kind" in error and "removing the disposable cluster" not in error, error
     (root / "config").write_text(json.dumps({
         "kind": "Config", "apiVersion": "v1", "current-context": "unselected",
         "contexts": [{"name": "dev", "context": {"cluster": "test", "user": "exec"}}],

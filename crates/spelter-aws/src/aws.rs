@@ -214,11 +214,7 @@ impl Aws {
                     .get_caller_identity()
                     .send()
                     .await
-                    .map_err(|error| {
-                        describe(&error).context(
-                            "could not use your AWS credentials; sign in (for example `aws sso login`) or set AWS_PROFILE",
-                        )
-                    })?;
+                    .map_err(|error| describe(&error).context("checking AWS identity"))?;
                 let account_id = caller
                     .account()
                     .ok_or_else(|| {

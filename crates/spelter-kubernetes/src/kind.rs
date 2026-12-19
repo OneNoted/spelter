@@ -2,7 +2,7 @@
 //! become unavailable after cluster creation. Never switch during cleanup.
 use std::{env, process::Stdio, time::Duration};
 
-use spelter::{Result, ResultExt, bail};
+use spelter::{Result, bail};
 use tokio::{process::Command, time::timeout};
 
 use crate::Kubernetes;
@@ -27,9 +27,6 @@ impl Kind {
     }
 
     pub(crate) async fn dev() -> Result<Self> {
-        Command::new("kind").arg("version").output().await.context(
-            "Could not start kind. Install kind and run cargo spelter doctor kubernetes",
-        )?;
         Self::choose(Self::configured()?, Self::available).await
     }
 

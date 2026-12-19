@@ -144,7 +144,7 @@ pub struct Options {
     pub selection: Option<crate::Selection>,
     /// Reject remote declarations and remote generations in saved state.
     pub local_only: bool,
-    /// Take over resources that exist but were no ownership record in this state.
+    /// Take over resources that exist but were not created by this stack.
     pub adopt: bool,
     /// Refresh managed objects and rerun actions even with unchanged inputs.
     pub force: bool,
