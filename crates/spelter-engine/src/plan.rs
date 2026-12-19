@@ -1042,15 +1042,10 @@ pub(crate) fn render_changes(
     if leftovers != 0 {
         counts.push(format!("{leftovers} pending cleanup"));
     }
-    let headline = if counts.is_empty() {
-        if first_key {
-            "no resource changes"
-        } else {
-            "no changes"
-        }
-        .to_string()
-    } else {
-        counts.join(", ")
+    let headline = match (counts.is_empty(), first_key) {
+        (true, true) => "no resource changes".into(),
+        (true, false) => "no changes".into(),
+        _ => counts.join(", "),
     };
     text.push_str(&format!("{}: {headline}\n", paint.underline("Plan")));
     let common = changes

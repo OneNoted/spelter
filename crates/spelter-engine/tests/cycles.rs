@@ -74,6 +74,16 @@ fn the_first_protected_deploy_commits_both_reservations_with_the_key() {
         }
     }
     let mut world = World::new();
+    world
+        .deploy(&common::document_with(
+            json!([]),
+            json!({"previous": "kept"}),
+        ))
+        .unwrap();
+    let outputs = block_on(StateArchive::read(&world.state, "test", "unit"))
+        .unwrap()
+        .outputs;
+    assert!(outputs.is_some());
     world.runtime = world.runtime.state_key([3; 32]);
     world.options.concurrency = 1;
     let cycle = |fail| {
@@ -93,6 +103,7 @@ fn the_first_protected_deploy_commits_both_reservations_with_the_key() {
     assert!(err.to_string().contains("interrupted function"));
     let pending = first.snapshot.get().unwrap();
     assert!(pending.key.is_some());
+    assert_eq!(pending.outputs, outputs);
     assert_eq!(pending.rows.len(), 2);
     world.deploy(&cycle(false)).unwrap();
     let live = block_on(StateArchive::read(&world.state, "test", "unit")).unwrap();

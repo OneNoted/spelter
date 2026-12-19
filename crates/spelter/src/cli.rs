@@ -599,18 +599,18 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 question: "Proceed?",
                 declined: AtomicBool::new(false),
             };
-            if json {
-                if !yes {
-                    return Err(Error::invalid("deploy --json requires --yes or --dry-run"));
-                }
-                let result = app.deploy_with(&options, &Silent, &terminal).await?;
-                deployment_json(app, &options, result)?;
-                return Ok(ExitCode::SUCCESS);
+            if json && !yes {
+                return Err(Error::invalid("deploy --json requires --yes or --dry-run"));
             }
-            let result = app.deploy_with(&options, &console, &terminal).await;
+            let reporter: &dyn Reporter = if json { &Silent } else { &console };
+            let result = app.deploy_with(&options, reporter, &terminal).await;
             let Some(deployment) = cancelled(&terminal, result)? else {
                 return Ok(ExitCode::FAILURE);
             };
+            if json {
+                deployment_json(app, &options, deployment)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let outputs = deployment.outputs.redacted();
             if outputs
                 .as_object()
@@ -965,6 +965,7 @@ mod tests {
                 "{stdout} {stderr}"
             );
             assert!(stdout.contains("passphrase") && stdout.contains("wrapped_at"));
+            assert!(stdout.contains(Plan::FIRST_KEY), "{stdout}");
             return Ok(());
         }
         struct Original;
@@ -980,7 +981,15 @@ mod tests {
         let mut original = stack()
             .state_passphrase::<Original>()
             .program(|_| async { Ok(()) });
-        original.deploy(&opts).await?;
+        stack()
+            .program(|cx| async move {
+                cx.action("Once", 0, |n: i32| async move { Ok(n) });
+                Ok(())
+            })
+            .deploy(&opts)
+            .await?;
+        let deploy = Cli::parse_from(["app", "deploy", "--stage", "unit", "--yes"]);
+        execute(&mut original, deploy, false).await?;
         let before = original.export_state(&opts).await?;
         let kdf = &before.key.as_ref().unwrap().payload["kdf"];
         assert_eq!(kdf["algorithm"], "argon2id");
