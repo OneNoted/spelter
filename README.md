@@ -69,7 +69,7 @@ cargo spelter destroy --stage demo
 ```
 
 The second plan should have no changes. For a dedicated review step, follow
-the [saved plan walkthrough](docs/approvals.md). In scripts, `deploy` and
+the [saved plan guide](docs/approvals.md). In scripts, `deploy` and
 `destroy` require `--yes`. Review a new plan if either command stops for
 work outside the plan it displayed.
 
