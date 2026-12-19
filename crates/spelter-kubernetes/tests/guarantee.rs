@@ -216,6 +216,12 @@ pub fn restricted(tag: &str, group: &str, log: &mut String) -> Kubernetes {
         })
         .collect();
     rules.push(json!({"nonResourceURLs":["*"],"verbs":["get"]}));
+    let others: Vec<String> = scenarios::all()
+        .iter()
+        .filter(|other| other.tag != tag)
+        .map(|other| format!("{}.review.example", other.tag))
+        .collect();
+    rules.push(json!({"apiGroups":others,"resources":["*"],"verbs":["*"]}));
     let label = json!({"review-scenario": tag});
     for value in [
         json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":sys,"labels":label}}),
