@@ -13,6 +13,13 @@ pub use catalog::describe;
 pub use list::ListArgs;
 pub use logs::LogArgs;
 
+pub fn machine_output() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json")
+}
+
 /// The function builder rejects binaries that still contain this CLI marker.
 pub const DEPLOYER: &str = "spelter: this binary can plan and deploy its stack";
 

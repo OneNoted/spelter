@@ -891,11 +891,7 @@ fn failure<'a>(
 
 /// Parse the command line and run it against `app`.
 pub(crate) async fn run(app: &mut App) -> ExitCode {
-    // Arguments after -- belong to the child command.
-    let json = std::env::args_os()
-        .skip(1)
-        .take_while(|arg| arg != "--")
-        .any(|arg| arg == "--json");
+    let json = spelter_cli::machine_output();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) if !error.use_stderr() => {

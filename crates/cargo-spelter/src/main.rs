@@ -6,6 +6,8 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use spelter_cli::machine_output;
+
 mod commands;
 mod doctor;
 mod scaffold;
@@ -380,13 +382,6 @@ fn check(worker: bool, json: bool) -> io::Result<ExitCode> {
 
 fn build(project: &Project<'_>) -> io::Result<PathBuf> {
     compile(project.host("build")?, project.entry.binary(), "bin")
-}
-
-fn machine_output() -> bool {
-    env::args_os()
-        .skip(1)
-        .take_while(|arg| arg != "--")
-        .any(|arg| arg == "--json")
 }
 
 // Keep compilation separate from execution. Pass a test or deployment
