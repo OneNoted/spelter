@@ -11,8 +11,8 @@ use crate::seal::{known, seal, settled};
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
-    Apply, Attempt, Data, Document, Error, Identity, Inputs, Observe, Provider, Resource, Result,
-    ResultExt, Row, Sealed, Transition, Tree, step,
+    Apply, Attempt, Data, Document, Error, Identity, Inputs, Provider, Resource, Result, ResultExt,
+    Row, Sealed, Transition, Tree, step,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,25 +157,6 @@ impl Rows<'_> {
         inputs: &Inputs<spelter_core::Seal>,
         request: Apply<'_>,
     ) -> Result<Data> {
-        // A target can disappear between the locked preflight and its
-        // individual write, including while another resource is in flight.
-        if action == Action::Update
-            && let Some(previous) = request.prior
-            && provider.observation() != spelter_core::Observation::StateOnly
-        {
-            let current = provider
-                .observe(Observe {
-                    identity: request.identity,
-                    props: &previous.inputs.props,
-                    attrs: Some(previous.attrs),
-                })
-                .await?;
-            if !current.is_some_and(|object| object.is_ours()) {
-                return Err(Error::conflict(
-                    "the update lost its target or ownership. Plan again",
-                ));
-            }
-        }
         let Some(guard) = self.guard else {
             return provider.apply(request).await;
         };

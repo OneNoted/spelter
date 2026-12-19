@@ -2488,3 +2488,17 @@ fn a_retained_replacement_explains_the_provider_consequence_even_on_resume() {
         assert!(world.cloud.get("fixed").is_some());
     }
 }
+
+#[test]
+fn update_retries_do_not_repeat_pre_update_observe() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget("Main", json!({"size": 1}))])))
+        .unwrap();
+    world.cloud.state().observes = 0;
+    world.cloud.state().not_ready.insert("Main".to_string(), 3);
+    world
+        .deploy(&document(json!([widget("Main", json!({"size": 2}))])))
+        .unwrap();
+    assert_eq!(world.cloud.state().observes, 2);
+}

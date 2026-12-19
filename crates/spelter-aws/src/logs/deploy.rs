@@ -196,10 +196,10 @@ async fn owner(
     props: &GroupProps,
     recorded: bool,
     group: &LogGroup,
-) -> Result<Owner> {
+) -> Result<(Owner, HashMap<String, String>)> {
     let tags = tags(logs, &arn(group)?).await?;
     let function = props.function.as_deref();
-    Ok(match evidence(identity, function, recorded, &tags) {
+    let owner = match evidence(identity, function, recorded, &tags) {
         Evidence::Is(owner) => owner,
         Evidence::MadeByLambda => {
             let function = function.unwrap_or_default();
@@ -209,7 +209,8 @@ async fn owner(
                 Owner::Other
             }
         }
-    })
+    };
+    Ok((owner, tags))
 }
 
 /// Whether the group of `function` with these tags is one its function
@@ -302,7 +303,7 @@ impl Provider<Group> for Aws {
         let Some(group) = find(&logs, &request.props.name).await? else {
             return Ok(None);
         };
-        let owner = owner(
+        let (owner, _) = owner(
             self,
             &logs,
             request.identity,
@@ -347,7 +348,7 @@ impl Provider<Group> for Aws {
         let tags: HashMap<String, String> = ownership::tags(request.identity).collect();
         let group = match find(&logs, name).await? {
             Some(group) => {
-                let owner = owner(
+                let (owner, current) = owner(
                     self,
                     &logs,
                     request.identity,
@@ -361,8 +362,8 @@ impl Provider<Group> for Aws {
                         "log group {name} belongs to something else; deploy with --adopt to take it over"
                     )));
                 }
-                let arn = arn(&group)?;
-                if self::tags(&logs, &arn).await? != tags {
+                if current != tags {
+                    let arn = arn(&group)?;
                     logs.tag_resource()
                         .resource_arn(&arn)
                         .set_tags(Some(tags))
@@ -440,7 +441,7 @@ impl Provider<Group> for Aws {
             &group,
         )
         .await?
-            == Owner::Other
+        .0 == Owner::Other
         {
             return Err(Error::conflict(format!("no longer own log group {name}")));
         }
