@@ -19,6 +19,10 @@ async fn serve(_: &(), _: Request) -> spelter::Result<Response> {
     Ok(Response::ok("site"))
 }
 
+fn stack_with_key() -> Stack {
+    Stack::new("web").state_key(spelter::Secret::new([7; 32]))
+}
+
 fn module() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
@@ -201,7 +205,7 @@ mod every_binding {
         )
         .unwrap();
         let prebuilt = Artifact::from_path(dir.path()).unwrap();
-        let app = Stack::new("web")
+        let app = stack_with_key()
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(MemoryState::new())
             .program(|cx| async move {
@@ -1377,10 +1381,6 @@ mod secrets {
 
     async fn without(_: &(), _: Request) -> spelter::Result<Response> {
         Ok(Response::ok(""))
-    }
-
-    fn stack_with_key() -> Stack {
-        Stack::new("web").state_key(spelter::Secret::new([7; 32]))
     }
 
     fn module_for(contract: &spelter::BindingContract) -> (tempfile::TempDir, Artifact) {
