@@ -1084,7 +1084,7 @@ pub fn all() -> Vec<Scenario> {
                     deployment(&t, "web", true, "green"),
                     pol,
                 )]),
-            "go",
+                "go",
             );
         }
         let (t, a) = book.names();

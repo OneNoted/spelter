@@ -640,25 +640,32 @@ pub(super) fn more(book: &mut Book) {
             },
         );
     }
-    for number in [203, 228] {
+    for (number, enabled) in [(203, false), (228, true)] {
         book.next = number;
         let (t, a) = book.names();
         let set = |count, scaled| database(&t, &a, count, "Retain", scaled, None);
         let mut scaler = hpa(&t, "bound", "StatefulSet", "db", 1);
-        scaler["metadata"]["namespace"] = json!(a);
+        let mut smaller = vec![set(1, "Retain")];
+        let mut larger = vec![set(2, "Delete")];
+        if !enabled {
+            let bound = obj("bound", Some(&a), scaler.clone(), None);
+            smaller.push(bound.clone());
+            larger.push(bound);
+        }
         let mut setup = vec![
-            Step::Create(namespace(&t, &a)),
             Step::Deploy(vec![set(2, "Retain")]),
-            Step::Deploy(vec![set(1, "Retain")]),
+            Step::Deploy(smaller),
             until(&format!("-n {a} wait --for=delete pod/db-1 --timeout=5s")),
         ];
-        if number == 228 {
+        if enabled {
             setup.push(Step::Deploy(vec![set(1, "Delete")]));
+            scaler["metadata"]["namespace"] = json!(a);
+            setup.push(Step::Create(scaler));
         }
-        setup.push(Step::Create(scaler));
-        book.add(
-            format!("raise replicas under an autoscaler with a retained claim, already deletes on scale-down = {}",number == 228),
-            setup, Op::Deploy(vec![set(2,"Delete")]),
+        book.in_namespace(
+            format!("raise replicas under an autoscaler with a retained claim, already deletes on scale-down = {enabled}"),
+            setup,
+            Op::Deploy(larger),
             "autoscaler bound scales StatefulSet db from 2 to 1 replicas",
         );
     }
