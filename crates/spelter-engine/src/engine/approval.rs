@@ -609,7 +609,7 @@ impl Engine<'_> {
             ));
         }
         let lock = self.state.lock(&document.stack, &document.stage).await?;
-        lock.run(async |writer| {
+        let applied = lock.run(async |writer| {
             let mut outer = Engine {
                 options: self.options.clone(),
                 ..*self
@@ -650,8 +650,8 @@ impl Engine<'_> {
                 .map_err(|e| e.context("deployment finished but receipt verification failed"))?;
             }
             Ok((deployed, receipt))
-        })
-        .await
+        });
+        crate::with_pass(0, applied).await
     }
 }
 
