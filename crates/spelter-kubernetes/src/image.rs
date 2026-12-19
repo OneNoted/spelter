@@ -80,24 +80,12 @@ fn directory<W: Write>(archive: &mut tar::Builder<W>, name: &str, mode: u32) -> 
 fn ca_bundle(extra: Option<&str>) -> String {
     static MOZILLA: OnceLock<String> = OnceLock::new();
     let base = MOZILLA.get_or_init(|| {
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        use base64::Engine;
         let mut pem = String::new();
         for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-            let mut encoded = Vec::new();
-            for chunk in certificate.as_ref().chunks(3) {
-                let bits = chunk.iter().enumerate().fold(0u32, |bits, (i, byte)| {
-                    bits | u32::from(*byte) << (16 - 8 * i)
-                });
-                for i in 0..4 {
-                    encoded.push(if i <= chunk.len() {
-                        ALPHABET[(bits >> (18 - 6 * i) & 63) as usize]
-                    } else {
-                        b'='
-                    });
-                }
-            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(certificate.as_ref());
             pem.push_str("-----BEGIN CERTIFICATE-----\n");
-            for line in encoded.chunks(64) {
+            for line in encoded.as_bytes().chunks(64) {
                 pem.push_str(std::str::from_utf8(line).unwrap());
                 pem.push('\n');
             }
