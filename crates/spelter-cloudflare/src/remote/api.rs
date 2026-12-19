@@ -44,7 +44,6 @@ impl Cloudflare {
         self
     }
 
-    /// The account resources are managed in.
     pub(crate) fn account_id(&self) -> Result<String> {
         match &self.account {
             Some(id) => {
@@ -216,8 +215,6 @@ spelter::contribute!(spelter::AuthProvider {
                 return Ok(identity);
             }
         }
-        // A zone may pin the account even with a user-owned token. A
-        // successful user-token check makes no claim about that account.
         cloud.verify_token(None).await
     }),
 });
@@ -265,8 +262,8 @@ impl Api {
         self.send(self.request(Method::GET, path)).await
     }
 
-    /// Delete what `path` names. Cloudflare answers a successful delete
-    /// with or without a `result`; neither carries anything.
+    /// Cloudflare answers a successful delete with or without a `result`;
+    /// neither carries anything.
     pub(super) async fn delete(&self, path: &str) -> Result<()> {
         let _: Value = self.send(self.request(Method::DELETE, path)).await?;
         Ok(())
@@ -276,9 +273,6 @@ impl Api {
         Ok(self.send_listing(request).await?.0)
     }
 
-    /// Send a request for one page of a list, and return the page with
-    /// `result_info`, which holds the cursor of the next page where the
-    /// list has one.
     pub(super) async fn send_listing<T: DeserializeOwned>(
         &self,
         request: RequestBuilder,

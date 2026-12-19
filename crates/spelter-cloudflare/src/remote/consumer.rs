@@ -1,6 +1,3 @@
-//! A queue's consumer on Cloudflare: which Worker the queue delivers to,
-//! and how.
-
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,7 +10,6 @@ use super::Cloudflare;
 use super::api::Api;
 use crate::queues::{Consumer, ConsumerAttrs, ConsumerProps};
 
-/// Every prop of a consumer.
 const CONSUMER_PROPS: [&str; 8] = [
     "queue",
     "script",
@@ -40,7 +36,6 @@ struct ConsumerRecord {
     script_name: Option<String>,
 }
 
-/// The queue called `name`, if the account has one.
 async fn find_queue(api: &Api, account: &str, name: &str) -> Result<Option<QueueRecord>> {
     let request = api
         .request(Method::GET, &format!("/accounts/{account}/queues"))
@@ -49,8 +44,6 @@ async fn find_queue(api: &Api, account: &str, name: &str) -> Result<Option<Queue
     Ok(found.into_iter().find(|queue| queue.queue_name == name))
 }
 
-/// The Worker consumer of the queue, if it has one. A queue has at most
-/// one.
 async fn worker_consumer(
     api: &Api,
     account: &str,
@@ -63,10 +56,6 @@ async fn worker_consumer(
         .find(|consumer| consumer.kind.as_deref().is_none_or(|kind| kind == "worker")))
 }
 
-/// The ID of the Worker of this stack and stage whose script is `script`,
-/// if it is one: its name begins with the stack's, Spelter tagged it, and
-/// the plain variables Spelter gives every Worker say this stage and
-/// which Worker it is. Only a refusal's wording rests on it.
 async fn stack_worker(
     api: &Api,
     account: &str,
@@ -116,8 +105,6 @@ async fn stack_worker(
     Ok(text("SPELTER_FUNCTION").map(str::to_owned))
 }
 
-/// The refusal of a new consumer whose queue already delivers to the
-/// Worker `worker` of this stack.
 fn held_by(queue: &str, worker: &str) -> Error {
     let named = if worker.contains('/') {
         format!("/{worker}")
@@ -139,9 +126,7 @@ fn attrs(account: &str, queue: &QueueRecord, consumer: &ConsumerRecord) -> Consu
     }
 }
 
-/// What Cloudflare's API takes for a Worker consumer: the script, its
-/// settings, and the dead-letter queue. A setting left out takes
-/// Cloudflare's default.
+/// A setting left out takes Cloudflare's default.
 fn body(props: &ConsumerProps) -> Value {
     let mut settings = json!({});
     for (key, value) in [
@@ -282,9 +267,6 @@ impl Cloudflare {
                     .then(|| Found::ours(found)),
             );
         }
-        // A consumer this resource never recorded, that delivers to another
-        // Worker of this stack: adopting it would leave two resources with
-        // one consumer, so say what the program means instead.
         if consumer.script_name.as_deref() != Some(request.props.script.as_str())
             && let Some(script) = &consumer.script_name
             && let Some(worker) = stack_worker(api, &account, script, request.identity).await?
@@ -316,8 +298,6 @@ impl Cloudflare {
                 api.send(api.request(Method::POST, &path).json(&body(props)))
                     .await?
             }
-            // Moved in state only, as when its Worker is renamed: the
-            // consumer is as it was deployed.
             Some(existing)
                 if existing.script_name.as_deref() == Some(props.script.as_str())
                     && recorded == Some(&existing.consumer_id)
@@ -327,8 +307,8 @@ impl Cloudflare {
                 existing
             }
             Some(existing) if recorded == Some(&existing.consumer_id) => {
-                // In place: a queue keeps delivering while its consumer
-                // moves to another script or changes its settings.
+                // A queue keeps delivering while its consumer moves to
+                // another script or changes its settings.
                 api.send(
                     api.request(Method::PUT, &format!("{path}/{}", existing.consumer_id))
                         .json(&body(props)),

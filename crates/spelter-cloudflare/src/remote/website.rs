@@ -1,12 +1,3 @@
-//! A compatibility layer: one Worker, deployed as the `WorkerScript` and
-//! `CustomDomain` resources sites made before Workers were declared in a
-//! stack. One site owns the apex only on prod. A release uses the same
-//! composition with already-built, verified artifacts, and the publisher
-//! checks it unchanged.
-//!
-//! New programs declare a [`Worker`](crate::worker::Worker) in a stack.
-//! A `Website` keeps the resource IDs (`Site`, `Apex`), kinds and props of
-//! a site deployed before, so it plans as unchanged against that state.
 use std::collections::BTreeMap;
 use std::process::{ExitCode, Termination};
 use std::sync::Arc;
@@ -27,8 +18,6 @@ mod release;
 pub(super) use proof::Permit;
 pub use release::Release;
 
-/// What adds the site's Worker to a scope: where the module finds its
-/// handlers, and where local development runs it.
 type AddWorker = Arc<dyn Fn(&Scope) + Send + Sync>;
 
 /// A Rust Worker with an optional production domain and shared D1 state.
@@ -75,9 +64,6 @@ struct Site {
     domain: Option<String>,
     compatibility_date: String,
     contract: String,
-    /// The structs of bindings the handler is given, as the derive records
-    /// them in the module. The publisher compares the module's own record
-    /// with this one.
     record: Record,
     #[serde(deserialize_with = "unique_bindings")]
     bindings: BTreeMap<String, Binding>,
@@ -117,8 +103,6 @@ fn unique_bindings<'de, D: serde::Deserializer<'de>>(
     de.deserialize_map(Bindings)
 }
 
-/// The kind of value a binding holds, as the publisher's contract names
-/// it: a variable's Rust type, or the kind of resource.
 fn kind(binding: &Binding, label: &str) -> String {
     match binding {
         Binding::PlainText { .. } => label,
@@ -135,7 +119,6 @@ fn kind(binding: &Binding, label: &str) -> String {
     .to_owned()
 }
 
-/// The label the contract of `B` gives the field at `path`.
 fn label(contract: &BindingContract, path: &str) -> String {
     let mut node = *contract;
     for segment in path.split('.').filter(|s| !s.is_empty()) {
@@ -153,9 +136,6 @@ fn label(contract: &BindingContract, path: &str) -> String {
     }
 }
 
-/// The record of the structs of bindings under `contract`: each struct's
-/// fields as the derive records them, and for each field the struct it
-/// holds or the binding and kind `binding` gives its path.
 fn record(
     contract: &BindingContract,
     path: &str,
@@ -196,9 +176,6 @@ fn record(
     Ok(())
 }
 
-/// What the Worker given `B` is bound to, the contract the publisher
-/// checks, and the record the module must match, worked out from the
-/// declarations alone.
 fn describe<B: Bindings<Worker>>(
     stack: &str,
 ) -> spelter::Result<(String, BTreeMap<String, Binding>, Record)> {
@@ -209,8 +186,6 @@ fn describe<B: Bindings<Worker>>(
     };
     let scope = Scope::detached(stack, "prod");
     let given = Given::of::<Worker, B>(&scope)?;
-    // The compiler refuses a secret through `CarriedByARelease`; a
-    // hand-written `Keeps` reaches this.
     if let Some(field) = given.secret_fields().first() {
         return Err(Error::invalid(format!(
             "a Website's Worker cannot be given a secret, and its field {field} holds one: a release carries plain variables and Workers AI only, and a secret must never be written into one. Declare a Worker in a stack to give it a secret"
@@ -430,8 +405,6 @@ impl Source {
 }
 
 impl Site {
-    /// Check the module's own record of its bindings against the reviewed
-    /// one, and what it wants against the reviewed contract.
     fn check(&self, modules: &spelter::Artifact) -> spelter::Result<(Contract, Contract)> {
         let files = modules.read_dir()?;
         let wasm = files
@@ -450,8 +423,6 @@ impl Site {
     }
 
     fn worker_name(&self, stage: &str) -> String {
-        // The old custom domain can still be attached when a replacement
-        // uploads. Keep private builds off its production Worker.
         if stage == "prod" && self.domain.is_some() {
             return self.stack.clone();
         }
@@ -464,8 +435,6 @@ impl Site {
         {
             return name;
         }
-        // Normalizing a stage can otherwise make preview_42 and preview-42
-        // deploy to the same Worker.
         let digest = spelter::Artifact::content_digest(&name);
         let prefix: String = name
             .chars()
@@ -490,9 +459,6 @@ impl Site {
         self.app_with(cloud, state, source, None, None)
     }
 
-    /// The stack. Planning and deploying declare the `WorkerScript` and
-    /// the domain. Local development, and the module looking for its
-    /// handlers, declare the Worker itself.
     fn app_with(
         self,
         cloud: Cloudflare,
@@ -569,8 +535,6 @@ mod tests {
         pub Flag: bool = false;
     }
 
-    /// Named `App` as when the sites these tests stand for were deployed:
-    /// the name is in the contract their releases recorded.
     #[derive(spelter::Bindings)]
     struct App {
         flag: spelter::Var<Flag>,
@@ -631,8 +595,6 @@ mod tests {
         pub Token = "SPELTER_WEBSITE_TOKEN";
     }
 
-    /// A struct of bindings that claims, by hand, to keep the rule a
-    /// release keeps, although it holds a secret.
     #[derive(spelter::Bindings)]
     struct WithSecret {
         #[allow(dead_code)]
@@ -641,10 +603,6 @@ mod tests {
 
     impl spelter::Keeps<crate::CarriedByARelease> for WithSecret {}
 
-    /// The compiler refuses a site given a secret (`website_given_a_secret`
-    /// in the compile-fail tests). A hand-written `Keeps` gets past it, and
-    /// the site is then refused before anything is read or built, saying
-    /// why.
     #[test]
     fn a_site_given_a_secret_past_the_compiler_is_refused_and_told_why() {
         async fn serve(
@@ -723,11 +681,6 @@ mod tests {
         Ok(())
     }
 
-    /// A site deployed before Workers were declared in a stack keeps its
-    /// resources: the same IDs, kinds, physical names and props, so with
-    /// the same build its plan is empty. The props below are what that
-    /// version recorded for `Website::new("demo", HOST, App { flag: false })`
-    /// with `#[derive(Worker)] struct App { flag: bool }`.
     #[tokio::test]
     async fn a_site_deployed_before_plans_as_unchanged() {
         let (server, live) = mock_cloud().await;
@@ -766,7 +719,6 @@ mod tests {
         assert_eq!(props["compatibility_date"], "2026-10-01");
         assert!(props.get("resources").is_none());
         assert_eq!(resources[1]["props"]["hostname"], HOST);
-        // The domain's first reply is lost, as in the release test.
         assert!(app().deploy(&opts).await.is_err());
         app().deploy(&opts).await.unwrap();
         live.lock().unwrap().writes.clear();
@@ -961,8 +913,6 @@ mod tests {
                 {"name":"HELP","type":"ai_search","instance_name":"help-center"}
             ]));
         }
-        // The site as a Worker given Workers AI, an index and an AI Search
-        // instance describes itself: three bindings, one contract.
         let mut site = demo().preview_stages("team").logs(true).site;
         site.contract = "contract::Search\nAI=Ai\nDOCS=Vectorize\nHELP=AiSearch\n".into();
         let fields = [
@@ -1091,16 +1041,11 @@ mod tests {
         manifest["site"]["bindings"] = serde_json::json!({});
         fs::write(&path, manifest.to_string()).unwrap();
         assert!(Release::load(&release, "demo", HOST).is_err());
-        // Even editing both the host schema and its values cannot erase
-        // the field the Wasm handler reads.
         manifest["site"]["contract"] = contract().replace("FLAG=bool\n", "").into();
         fs::write(&path, manifest.to_string()).unwrap();
         assert!(Release::load(&release, "demo", HOST).is_err());
     }
 
-    /// The publisher reads what the module wants from the module's own
-    /// record, not from what its build wrote beside it: a module that
-    /// wants a binding the reviewed plan lacks is refused.
     #[test]
     fn a_release_whose_module_wants_an_unreviewed_binding_is_refused() {
         let modules = bundle();
@@ -1109,7 +1054,6 @@ mod tests {
         ))
         .into_owned();
         let handler = demo().site.record.keys().next().unwrap().clone();
-        // The record the derive writes for App, with one field more.
         let wants_more = format!(
             "{handler}\nflag=crate :: vars :: Var < Flag >\nsecret=crate :: vars :: Var < Flag >\n\0"
         );
@@ -1134,7 +1078,6 @@ mod tests {
             "{error}"
         );
 
-        // The module the reviewed plan describes is accepted.
         let modules = built();
         let package = Package {
             modules: Artifact::from_path(modules.path()).unwrap(),
@@ -1203,7 +1146,6 @@ mod tests {
             Source::Pinned(package()),
         );
         let opts = Options::stage("prod");
-        // The server simulates a lost reply when attaching the domain.
         assert!(app.deploy(&opts).await.is_err());
         app.deploy(&opts).await.unwrap();
         live.lock().unwrap().writes.clear();
@@ -1218,9 +1160,6 @@ mod tests {
             .await;
         assert!(publish("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await.is_err());
         assert!(live.lock().unwrap().writes.is_empty());
-        // The locked plan still describes a code-only update. An independent
-        // change to the live URL settings must stop the actual upload, including
-        // creation of the asset upload session, without silently repairing it.
         live.lock().unwrap().public_dev_url = true;
         let error = publish(ACCOUNT).await.err().unwrap();
         assert!(
@@ -1241,8 +1180,6 @@ mod tests {
         );
         assert!(live.lock().unwrap().writes.is_empty());
 
-        // Simulate a stage previously managed through the full SDK. A release
-        // must never clear its lifecycle policy, even on a resource no-op.
         use spelter::StateStore;
         let rows = state.list("demo", "prod").await.unwrap();
         for row in rows {

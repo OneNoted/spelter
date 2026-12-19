@@ -1,5 +1,3 @@
-//! Trusted GitHub Actions entry point. Run from a pinned Spelter checkout
-//! with a release directory as the sole input from the application build.
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 use reqwest::{Client, Url, redirect};

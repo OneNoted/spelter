@@ -1,7 +1,3 @@
-//! The provider conformance suite, for every resource the Cloudflare
-//! provider creates, against the simulated account. Each fixture checks
-//! the account directly, never through the provider.
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -50,15 +46,6 @@ fixture!(Buckets);
 fixture!(Databases);
 fixture!(Indexes);
 
-// Every revision but one is named by Spelter: a name generated for the
-// instance is how the provider knows its own object when the reply to its
-// creation was lost, and nothing outside the engine can know it, so the
-// suite places no foreign object there. The foreign object of each fixture
-// sits at a name the program fixes by hand, where Spelter claims nothing
-// it cannot show.
-
-/// True when `name` is one Spelter generated for the resource `id` of the
-/// conformance stack: `conformance-{id}-test-` and the instance's suffix.
 fn generated(id: &str, name: &str) -> bool {
     name.strip_prefix(&format!("conformance-{id}-test-"))
         .is_some_and(|suffix| !suffix.is_empty())
@@ -78,7 +65,6 @@ impl ProviderFixture for Namespaces {
         let namespace = kv::Namespace::new("Notes");
         match revision {
             Revision::Initial => namespace,
-            // A rename keeps the namespace: it is found by its ID.
             Revision::Updated => namespace.title(KV_RENAMED),
             Revision::Replaced => namespace.jurisdiction("eu"),
         }
@@ -142,8 +128,6 @@ impl ProviderFixture for Namespaces {
     }
 }
 
-/// A queue is replaced only when its name changes, so its replacement has
-/// a name fixed by hand.
 const QUEUE_REPLACED: &str = "conformance-jobs-2";
 const QUEUE_FOREIGN: &str = "conformance-jobs";
 
@@ -530,7 +514,6 @@ async fn vectorize_indexes_conform() -> Result<()> {
     check_approvals(Indexes(fixture)).await
 }
 
-/// What a stack only looks up is read, never written, and never owned.
 #[tokio::test]
 async fn looked_up_resources_are_only_read() -> Result<()> {
     use spelter::prelude::*;
@@ -567,8 +550,6 @@ async fn looked_up_resources_are_only_read() -> Result<()> {
     Ok(())
 }
 
-/// A fixture that says a generated name is fixed by hand, to be let off
-/// recovering a lost create, is refused by the suite before it starts.
 #[derive(Clone)]
 struct Lenient<F>(F);
 

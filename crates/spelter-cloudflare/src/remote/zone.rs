@@ -149,7 +149,6 @@ mod tests {
             .unwrap();
         assert_eq!(found.account, ACCOUNT);
 
-        // With both identifiers pinned there is no zone-list permission to request.
         let found = cloud
             .resolve_zone("example.org", Some(ACCOUNT.into()), Some(ZONE.into()))
             .await

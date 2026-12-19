@@ -1,8 +1,3 @@
-//! A Worker on Cloudflare: the stack's module uploaded under the Worker's
-//! name, with its bindings, its schedules and, if the program asked, its
-//! `workers.dev` address. The consumers of the queues it handles are
-//! resources of their own, declared beside it (see `consumer`).
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -19,12 +14,10 @@ use super::{Cloudflare, Service};
 use crate::binding::{Allow, Binding, QUEUES_VAR, Secrets, queue_handlers};
 use crate::worker::{WorkerAttrs, WorkerProps};
 
-/// The name of a Worker on Cloudflare, from the stack, stage and ID.
 pub(crate) fn script_name(identity: Identity<'_>) -> String {
     crate::local::name(identity)
 }
 
-/// The tag that marks a Worker script as this instance's.
 pub(crate) fn owner_tag(identity: Identity<'_>) -> String {
     format!("spelter-owner-{}", identity.instance)
 }
@@ -37,8 +30,6 @@ fn service(identity: Identity<'_>, account: &str) -> Service {
     }
 }
 
-/// The name a service binding calls a Worker by, when it has an HTTP
-/// handler.
 pub(crate) fn service_name(name: &str, props: &WorkerProps) -> Option<String> {
     props
         .events
@@ -47,12 +38,6 @@ pub(crate) fn service_name(name: &str, props: &WorkerProps) -> Option<String> {
         .then(|| name.to_owned())
 }
 
-/// The upload's metadata, without what names this upload or its secrets:
-/// the same for the same module, settings and bindings. Which handler
-/// each consumed queue's batches go to is a plain variable; the consumers
-/// themselves are resources of their own. Each secret is named, as a
-/// `secret_text` binding without its text; [`with_secrets`] adds the text
-/// to the upload alone.
 pub(crate) fn metadata(
     identity: Identity<'_>,
     props: &WorkerProps,
@@ -109,7 +94,6 @@ pub(crate) fn metadata(
     Ok(metadata)
 }
 
-/// Every file of the module, as the modules of one upload.
 fn modules(module: &Artifact) -> Result<Form> {
     let mut form = Form::new();
     for (path, bytes) in module.read_dir()? {
@@ -138,14 +122,12 @@ pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
     Artifact::content_digest(json!([metadata, props.module.digest, props.crons]).to_string())
 }
 
-/// The metadata of the upload itself: each secret binding with its text,
-/// as `wrangler deploy --secrets-file` sends it and the upload reference
-/// lists it, <https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/>.
+/// A secret binding carries its text, as `wrangler deploy --secrets-file`
+/// sends it and the upload reference lists it,
+/// <https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/>.
 /// There, `keep_bindings` lists the kinds of binding kept from the previous
 /// upload, and Wrangler sends it for secrets so that a deploy never removes
-/// one. Spelter sends none, so a secret the program no longer declares
-/// should be gone from the Worker; that is not yet checked on a live
-/// account. The result holds secrets: send it, and never print or store it.
+/// one.
 fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
     if let Some(bindings) = metadata["bindings"].as_array_mut() {
         for binding in bindings {
@@ -212,11 +194,6 @@ impl Cloudflare {
         }))
     }
 
-    /// Upload the Worker when what it runs, its settings or its bindings
-    /// differ from what Cloudflare reports, or when it is given a secret
-    /// and what it is given changed: the digest names its secrets and not
-    /// their values, so a new value of a secret is known only from the
-    /// engine's fingerprints.
     pub(crate) async fn worker_apply(
         &self,
         identity: Identity<'_>,
@@ -297,9 +274,8 @@ impl Cloudflare {
         })
     }
 
-    /// Delete the script. The consumers of the queues it handled are
-    /// resources of their own and go first; a script that still consumes
-    /// a queue, or that a domain routes to, Cloudflare refuses to delete.
+    /// Cloudflare refuses to delete a script that still consumes a queue,
+    /// or that a domain routes to.
     pub(crate) async fn worker_delete(&self, identity: Identity<'_>) -> Result<()> {
         self.require_general_deploy()?;
         let account = self.account_id()?;

@@ -1,6 +1,3 @@
-//! Pin the two upload modules of a `Website`: the program's Worker module
-//! as one JavaScript file and its WebAssembly, which keeps the record of
-//! its bindings that the publisher checks.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,15 +7,11 @@ use spelter::{Artifact, BindingContract, Error, Input, Output, Result, ResultExt
 
 use super::WorkerScript;
 
-/// Which build a tool runs for: the Worker, or a crate for the browser.
 enum Target {
     Worker,
     Browser,
 }
 
-// Use one prefix for every package. Changing it invalidates all
-// dependencies, and unremapped panic locations can ship the developer's
-// paths in Wasm.
 fn configure(command: &mut Command, dir: &Path, target: Target) -> Result<()> {
     #[derive(Deserialize)]
     struct Workspace {
@@ -58,7 +51,6 @@ fn configure(command: &mut Command, dir: &Path, target: Target) -> Result<()> {
     Ok(())
 }
 
-/// Local AI fixtures must never become public assets.
 pub(super) fn check_assets(cache: &Path, assets: &Path) -> Result<()> {
     let assets = assets.canonicalize()?;
     let cache = cache.canonicalize()?;
@@ -133,7 +125,6 @@ impl BrowserWasm {
             return Err(Error::invalid("invalid Rust package or profile name"));
         }
         let dir = assets.join(self.output.parent().unwrap());
-        // Reject symlinked subdirectories before generating public assets.
         let mut current = worker.cwd.join(assets);
         for component in self.output.parent().unwrap().components() {
             current.push(component);
@@ -226,7 +217,6 @@ impl WorkerBuild {
         }
     }
 
-    /// Check the module against the bindings the program declares.
     pub(super) fn contract(mut self, declared: BindingContract) -> Self {
         self.contract = Some(declared);
         self
@@ -344,7 +334,6 @@ impl WorkerBuild {
         }
         let pins = &cache;
         let modules = pin_directory(staging, pins)?;
-        // A rejected Worker must leave the last browser build alone.
         check(&modules)?;
         for browser in &self.browser {
             browser.build(
@@ -385,7 +374,6 @@ impl WorkerBuild {
         if self.command.is_none() {
             configure(&mut command, &self.cwd, target)?;
         }
-        // Keep stdout reserved for the CLI's JSON result.
         let status = command
             .stdin(Stdio::null())
             .args(args)

@@ -75,8 +75,6 @@ fn valid_label(name: &str) -> bool {
 }
 
 impl Service {
-    /// The script, for what only the script endpoints do: an upload, its
-    /// deployments and schedules, and its `workers.dev` route.
     fn path(&self) -> String {
         format!(
             "/accounts/{}/workers/scripts/{}",
@@ -84,8 +82,8 @@ impl Service {
         )
     }
 
-    /// The Worker in the Workers API, which replaces the deprecated
-    /// script settings, subdomain and delete endpoints.
+    /// The Workers API replaces the deprecated script settings, subdomain
+    /// and delete endpoints.
     fn worker_path(&self) -> String {
         format!(
             "/accounts/{}/workers/workers/{}",
@@ -93,7 +91,6 @@ impl Service {
         )
     }
 
-    /// The Worker as the Workers API reports it, or `None` without one.
     async fn worker(&self, api: &Api) -> Result<Option<WorkerRecord>> {
         self.validate()?;
         match api.get(&self.worker_path()).await {
@@ -102,7 +99,6 @@ impl Service {
         }
     }
 
-    /// Delete the Worker.
     async fn delete(&self, api: &Api) -> Result<()> {
         let _: Value = api
             .send(api.request(Method::DELETE, &self.worker_path()))
@@ -319,8 +315,6 @@ impl WorkerScriptProps {
         metadata
     }
 
-    /// Use the same authenticated module and asset readers for the plan
-    /// and the actual upload. Bytes may have changed between the two.
     fn upload_parts(&self) -> Result<(Form, Option<Assets>)> {
         Ok((
             assets::modules(&self.bundle)?,
@@ -457,7 +451,6 @@ struct Version {
     percentage: f64,
 }
 
-/// A Worker as the Workers API reports it: what Spelter reads of it.
 #[derive(Deserialize)]
 struct WorkerRecord {
     #[serde(default)]
@@ -513,8 +506,6 @@ impl Provider<WorkerScript> for Cloudflare {
             }
             let public = props.workers_dev_subdomain.is_some();
             let digest = props.digest();
-            // A checkout's location isn't part of a Worker deployment. The
-            // engine still records the new paths for a future drift repair.
             if let Some(prior) = req.prior
                 && prior.props.account_id == props.account_id
                 && prior.props.name == props.name
@@ -563,7 +554,6 @@ impl Provider<WorkerScript> for Cloudflare {
                 .ok_or_else(|| Error::conflict("the production Worker no longer exists"))?;
             permit.check_upload(&service, p, &digest, active).await?;
         }
-        // Close any route we are revoking before sending a private build.
         if current
             .as_ref()
             .is_some_and(|a| a.preview_urls || (a.workers_dev && !public))
@@ -590,7 +580,6 @@ impl Provider<WorkerScript> for Cloudflare {
             let (form, assets) = p.upload_parts()?;
             if self.publication.is_none() && current.is_none() {
                 // Starting an asset session implicitly creates an untagged Worker.
-                // Reserve the name first so a crash leaves a recoverable owner.
                 let url = format!("/accounts/{}/workers/workers", service.account_id);
                 let _: Value = api
                     .send(api.request(Method::POST, &url).json(&json!({
@@ -603,8 +592,6 @@ impl Provider<WorkerScript> for Cloudflare {
             if let Some(assets) = assets {
                 let jwt = assets.upload(api, &service).await?;
                 metadata["assets"] = json!({"jwt":jwt,"config":{}});
-                // Asset upload can take several requests. Recheck the target
-                // before publishing any code to the name we observed earlier.
                 let latest = service
                     .managed(api)
                     .await?
@@ -638,7 +625,6 @@ impl Provider<WorkerScript> for Cloudflare {
         let mut attrs = deployed().await?;
         if attrs.workers_dev != public || attrs.preview_urls {
             self.require_general_deploy()?;
-            // Only expose the owned version we just verified.
             if let Some(subdomain) = &p.workers_dev_subdomain {
                 service.check_subdomain(api, subdomain).await?;
             }

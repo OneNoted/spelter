@@ -246,7 +246,6 @@ impl Cloud {
                 assert_eq!(domain["zone_id"], ZONE);
                 domain["id"] = json!(DOMAIN);
                 self.domain = Some(domain);
-                // The binding exists but the client never received confirmation.
                 ResponseTemplate::new(502)
             }
             ("DELETE", name) if name == format!("domains/{DOMAIN}") => {
@@ -382,8 +381,6 @@ async fn worker_logs_are_explicit_and_limited_to_the_confirmed_version() {
     };
     let stream = program.logs(&options, query).await.unwrap();
     assert_eq!(stream.try_collect::<Vec<_>>().await.unwrap().len(), 1);
-    // Neither an out-of-window event nor an event without a message
-    // should use up the caller's requested line count.
     let mut empty = event("empty", 2000, "ab12");
     empty["$metadata"]["message"] = Value::Null;
     cloud.lock().unwrap().log_events = vec![
@@ -421,8 +418,6 @@ async fn worker_logs_are_explicit_and_limited_to_the_confirmed_version() {
 #[tokio::test]
 #[ignore = "compares a multipart upload with Wrangler. Use scripts/check edge"]
 async fn ai_upload_matches_wrangler_dry_run() {
-    // Let Wrangler translate an independent config into the same wire format.
-    // The dry run only packages a stub. It never serves or calls a model.
     let dir = bundle();
     let root = dir.path();
     let code = Artifact::from_path(root).unwrap();

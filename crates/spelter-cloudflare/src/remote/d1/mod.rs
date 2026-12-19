@@ -1,7 +1,3 @@
-//! Shared state for small stacks. A stage is one atomic D1 record. Claim it
-//! before observing targets, then fence each write and release by its owner.
-//! A process that dies leaves a visible lock. A timeout alone cannot prove
-//! that the old deployer stopped writing to cloud providers.
 use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
@@ -41,8 +37,6 @@ enum Access {
         name: String,
         path: OnceCell<String>,
     },
-    // The state Worker accepts a small set of operations on one stage.
-    // CI never receives an account-wide D1 API token.
     Github(Api),
 }
 
@@ -176,7 +170,6 @@ impl D1State {
         }
     }
 
-    // A read-only plan on an empty database must not need schema writes.
     async fn has_table(&self) -> Result<bool> {
         if self.initialized.get().is_some() || matches!(*self.access, Access::Github(_)) {
             return Ok(true);
@@ -234,7 +227,6 @@ impl D1State {
 
 impl Guard {
     async fn edit(&self, change: impl FnOnce(&mut StateArchive) -> Result<()>) -> Result<()> {
-        // A stage can apply several independent resources concurrently.
         let (stack, stage) = &self.key;
         let owner = &self.owner;
         let _writing = self.store.write.lock().await;
