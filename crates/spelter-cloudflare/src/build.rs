@@ -678,24 +678,13 @@ fn inline_snippets(glue: &str, snippets: &BTreeMap<String, String>) -> Result<St
 /// Append a custom section to a WebAssembly module.
 #[cfg(test)]
 fn custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
-    fn leb(mut n: usize, out: &mut Vec<u8>) {
-        loop {
-            let byte = (n & 0x7f) as u8;
-            n >>= 7;
-            if n == 0 {
-                out.push(byte);
-                return;
-            }
-            out.push(byte | 0x80);
-        }
-    }
-    let mut payload = Vec::new();
-    leb(name.len(), &mut payload);
-    payload.extend_from_slice(name.as_bytes());
-    payload.extend_from_slice(data);
-    wasm.push(0);
-    leb(payload.len(), wasm);
-    wasm.extend_from_slice(&payload);
+    use wasm_encoder::{CustomSection, Encode, Section};
+    let section = CustomSection {
+        name: name.into(),
+        data: data.into(),
+    };
+    wasm.push(section.id());
+    section.encode(wasm);
 }
 
 /// Keep the staged module under its digest. A module with the same
@@ -860,9 +849,7 @@ pub(crate) fn evidence(contract: &BindingContract) -> Vec<u8> {
     }
     let mut text = String::new();
     record(contract, &mut text);
-    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-    custom_section(&mut wasm, SECTION, text.as_bytes());
-    wasm
+    record_module(&text)
 }
 
 #[cfg(test)]
