@@ -1,6 +1,3 @@
-//! A read granted on one bucket, pointed at another. The capability hands
-//! out a request for its own bucket only.
-
 use spelter::prelude::*;
 use spelter_aws::{lambda, s3};
 

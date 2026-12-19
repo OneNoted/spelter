@@ -80,8 +80,6 @@ async fn a_failed_initialization_wakes_waiters_and_rejects_later_calls() {
     );
 }
 
-/// A second poll is a second execution environment. It waits for an
-/// invocation of its own and never gets one that is outstanding.
 #[tokio::test]
 async fn a_second_poll_cannot_steal_an_outstanding_reply() {
     let runtime = LocalLambda::start().await.unwrap();
@@ -103,7 +101,6 @@ async fn a_second_poll_cannot_steal_an_outstanding_reply() {
         let first = json!(1);
         let (reply, ()) = tokio::join!(runtime.invoke(&first), exchange);
         assert_eq!(reply.unwrap(), json!(42));
-        // The waiting environment gets the next invocation, not the first.
         let exchange = async {
             let next = (&mut other).await;
             assert!(next.ends_with('2'), "{next}");

@@ -1,5 +1,3 @@
-//! A function that was never given a handler.
-
 use spelter::prelude::*;
 use spelter_aws::lambda;
 

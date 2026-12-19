@@ -131,8 +131,6 @@ async fn kms_retries_temporary_failures_and_only_reports_public_codes() {
         atomic::{AtomicUsize, Ordering},
     };
 
-    // Test the whole deployer error path, including the source error boundary.
-    // The stand-in always fails. Supply no real credentials or SDK defaults.
     for (status, code, reason, attempts) in [
         (400, "AccessDeniedException", "access denied", 1),
         (400, "IncorrectKeyException", "wrong key", 1),
@@ -174,8 +172,6 @@ async fn kms_retries_temporary_failures_and_only_reports_public_codes() {
             .build();
         let source = Aws::from_config(config).kms("arn:aws:kms:us-east-1:000000000000:key/test");
         let store = MemoryState::new();
-        // Exercise both the new-stage GenerateDataKey path and Decrypt of
-        // an existing envelope. The SDK config above disables global retries.
         if code == "ThrottlingException" || code == "AccessDeniedException" {
             let envelope = WrappedKey {
                 source: source.id().into(),

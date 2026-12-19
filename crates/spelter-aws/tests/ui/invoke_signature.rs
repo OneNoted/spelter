@@ -1,7 +1,3 @@
-//! Invoking a declared function with the wrong event, or reading the wrong
-//! reply. The declaration fixes both: `Echo` takes a `String` and answers
-//! with a `String`.
-
 use spelter_aws::lambda;
 
 spelter::declare! {

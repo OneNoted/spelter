@@ -1,5 +1,3 @@
-//! Exercise the runtime API in a separate handler process without an AWS account.
-
 use serde::{Deserialize, Serialize};
 use spelter::Stack;
 use spelter::serde_json::json;
@@ -28,12 +26,9 @@ struct Order {
 #[derive(Serialize)]
 struct Receipt {
     total: u32,
-    /// The invocation's request ID, from its context.
     request: String,
 }
 
-/// The handler is given nothing: `()` is the empty set of bindings. It is
-/// invoked with an `Order` and answers with a `Receipt`.
 async fn checkout(_: &(), order: Order) -> spelter::Result<Receipt> {
     let Some(context) = lambda::context() else {
         spelter::bail!("a handler runs within an invocation");
@@ -78,7 +73,6 @@ async fn checkout_survives_bad_input() {
             .to_string();
         assert!(error.contains("the function failed"), "{error}");
 
-        // The function survives a bad invocation and serves the next one.
         let receipt = local
             .invoke(&json!({ "quantity": 1, "price": 9 }))
             .await
@@ -110,8 +104,6 @@ async fn call(caller: &Caller, text: String) -> spelter::Result<String> {
     Ok(caller.echo.invoke(&text).await?)
 }
 
-/// The program adds only `Call`. `Echo` is declared because `Call` may
-/// invoke it, and the process Lambda starts as `Echo` finds its handler.
 #[tokio::test]
 async fn a_function_the_program_only_names_answers() {
     let app = Stack::new("named").program(|cx| async move {
@@ -127,7 +119,6 @@ async fn a_function_the_program_only_names_answers() {
         .await
         .unwrap();
     let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
-    // Each function brings its log group.
     assert_eq!(ids, ["Echo", "Call", "CallLogs", "EchoLogs"]);
 
     let local = LocalLambda::start().await.unwrap();
@@ -150,8 +141,6 @@ async fn refuse(_: &(), order: String) -> spelter::Result<String> {
     spelter::bail!("{order} is out of stock")
 }
 
-/// A handler's error reaches its caller with a type the caller can match
-/// on and the message the handler gave.
 #[tokio::test]
 async fn a_handler_error_reaches_the_caller_by_name() {
     if std::env::var_os("SPELTER_TEST_REFUSE").is_some() {
@@ -184,8 +173,6 @@ async fn a_handler_error_reaches_the_caller_by_name() {
     handler.kill().await.unwrap();
 }
 
-/// An event of this crate's own: the time a schedule fired. A trigger
-/// written outside `spelter-aws`, the way its documentation says.
 struct Tick {
     time: String,
 }
@@ -220,8 +207,6 @@ async fn tock(_: &(), tick: Tick) -> spelter::Result<String> {
     Ok(format!("{} {}", tick.time, context.request_id))
 }
 
-/// A trigger defined outside the crate serves its event, and its handler
-/// sees the invocation it answers.
 #[tokio::test]
 async fn a_trigger_of_another_crate_serves_and_sees_its_invocation() {
     if std::env::var_os("SPELTER_TEST_TICK").is_some() {
@@ -248,8 +233,6 @@ async fn a_trigger_of_another_crate_serves_and_sees_its_invocation() {
     handler.kill().await.unwrap();
 }
 
-/// A long-lived host can review the same stack twice after a source edit.
-/// Compile a real executable in an isolated workspace with no AWS calls.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 #[tokio::test]
 async fn lambda_builds_are_shared_only_within_the_current_declaration() -> spelter::Result<()> {
@@ -316,7 +299,6 @@ async fn lambda_builds_are_shared_only_within_the_current_declaration() -> spelt
     Ok(())
 }
 
-/// An HTTP answer as a client reads it off the wire.
 struct Wire {
     status: u16,
     headers: Vec<(String, String)>,
@@ -337,7 +319,6 @@ impl Wire {
     }
 }
 
-/// Send one HTTP/1.1 request and read the whole answer.
 async fn send(url: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Wire {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let address = url.trim_start_matches("http://");
@@ -348,7 +329,6 @@ async fn send(url: &str, method: &str, path: &str, headers: &[(&str, &str)], bod
     }
     head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
     stream.write_all(head.as_bytes()).await.unwrap();
-    // A refused request may close the connection before all is sent.
     let _ = stream.write_all(body).await;
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw).await;
@@ -392,7 +372,6 @@ async fn send(url: &str, method: &str, path: &str, headers: &[(&str, &str)], bod
     }
 }
 
-/// Reports what it was handed, or answers as the path asks.
 async fn inspect(
     _: &(),
     request: lambda::Request,
@@ -436,9 +415,6 @@ async fn inspect(
     })
 }
 
-/// Each difference that was found between the local URL and a function
-/// URL: what Lambda does, checked against the local one, with a function
-/// process behind it as Lambda would run it.
 #[tokio::test]
 async fn a_local_function_url_answers_as_lambdas_does() {
     if std::env::var_os("SPELTER_TEST_URL").is_some() {
@@ -470,7 +446,6 @@ async fn a_local_function_url_answers_as_lambdas_does() {
             .unwrap()
     };
     let mut first = start();
-    // More execution environments, as Lambda starts them.
     let mut wanted = local.more_environments().unwrap();
     let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let grown = started.clone();
@@ -482,8 +457,6 @@ async fn a_local_function_url_answers_as_lambdas_does() {
     });
     local.ready().await.unwrap();
 
-    /// What differs, what Lambda does, the path, headers and body sent,
-    /// and the check of the answer.
     type Case = (
         &'static str,
         &'static str,
@@ -586,7 +559,6 @@ async fn a_local_function_url_answers_as_lambdas_does() {
         println!("{what}: {lambda}: {}", wire.status);
         check(&wire);
     }
-    // The oversized reply left the function serving.
     assert_eq!(
         send(&served.url, "GET", "/echo", &[], b"").await.status,
         200

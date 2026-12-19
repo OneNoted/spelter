@@ -1,7 +1,3 @@
-//! A function given write access its code never uses. The compiler's own
-//! unused-field lint finds the grant; a project that denies it cannot ship
-//! a wider role than its code needs.
-
 #![deny(dead_code)]
 
 use spelter::prelude::*;
