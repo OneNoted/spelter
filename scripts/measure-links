@@ -59,7 +59,7 @@ def measure(root, samples, deployed):
 
     handler = app / "src/gateway.rs"
     original = handler.read_text()
-    route = '.route(crate::READY, get(ready))'
+    route = '.route("/ready", get(ready))'
     assert original.count(route) == 1
     # Build both targets before timing. A graph must work without the cluster.
     _, graph = cli("graph", "--json")
@@ -85,10 +85,10 @@ def measure(root, samples, deployed):
             edits.append(elapsed)
             if deployed:
                 assert changes(plan) == {
-                    "links-image": "replace", "migrate/Workload": "replace",
-                    "gateway/Workload": "update", "management/Workload": "update",
-                    "redirect/Workload": "update", "analytics/Workload": "update",
-                    "cleanup/Workload": "update",
+                    "links-image": "replace", "migrate": "replace",
+                    "gateway": "update", "management": "update",
+                    "redirect": "update", "analytics": "update",
+                    "cleanup": "update",
                 }
         report("Handler edit to plan", edits)
         if deployed:

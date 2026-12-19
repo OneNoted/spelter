@@ -7,6 +7,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -19,9 +20,11 @@ APP = ROOT / "examples/links"
 def fixture(root):
     shutil.copytree(APP / "src", root / "src")
     shutil.copyfile(ROOT / "Cargo.lock", root / "Cargo.lock")
+    shutil.copyfile(ROOT / "rust-toolchain.toml", root / "rust-toolchain.toml")
+    package = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]
     manifest = (APP / "Cargo.toml").read_text()
-    for key, value in (("edition", "2024"), ("rust-version", "1.94.1"), ("version", "0.1.0")):
-        manifest = manifest.replace(f"{key}.workspace = true", f'{key} = "{value}"')
+    for key in ("edition", "rust-version", "version", "license"):
+        manifest = manifest.replace(f"{key}.workspace = true", f"{key} = {json.dumps(package[key])}")
     sdk = json.dumps(str(ROOT / "crates/spelter"))
     provider = json.dumps(str(ROOT / "crates/spelter-kubernetes"))
     manifest = manifest.replace('spelter.workspace = true', f'spelter = {{path = {sdk}}}')
