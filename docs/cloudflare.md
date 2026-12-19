@@ -203,9 +203,11 @@ Where Cloudflare's documentation and local Wrangler differ, the form in
 memory follows the documentation, and the case is listed under
 [Not yet verified on Cloudflare](#not-yet-verified-on-cloudflare).
 
+Keep the path the starter wrote. With `--sdk bundled` it looks like this.
+
 ```toml
 [dev-dependencies]
-spelter-cloudflare = { version = "0.1", features = ["testing"] }
+spelter-cloudflare = { path = "vendor/crates/spelter-cloudflare", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 

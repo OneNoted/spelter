@@ -99,7 +99,7 @@ the names Workers uses, so a handler runs in an ordinary native test:
 
 ```toml
 [dev-dependencies]
-spelter-aws = { version = "0.1", features = ["testing"] }
+spelter-aws = { workspace = true, features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
@@ -220,7 +220,7 @@ between functions are behind two features of `spelter-aws`, which the
 example enables:
 
 ```toml
-spelter-aws = { version = "0.1", features = ["invoke", "sqs"] }
+spelter-aws = { workspace = true, features = ["invoke", "sqs"] }
 ```
 
 Without `sqs`, `spelter_aws::sqs` does not exist, and without `invoke`,
