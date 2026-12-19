@@ -23,28 +23,31 @@ pub(crate) fn secret_key(secret: &SecretRef) -> String {
     }
 }
 
-fn secrets_in(expr: &Expr, into: &mut Vec<SecretRef>) {
-    expr.visit_sources(|source, _, _| {
-        if let Hole::Secret(secret) = source
-            && !into.contains(secret)
-        {
-            into.push(secret.clone());
-        }
-    });
-}
-
-/// Every secret a document uses, once each.
-pub(crate) fn secrets_of(document: &Document) -> Vec<SecretRef> {
+pub(crate) fn secrets_of(document: &Document) -> Vec<(SecretRef, String)> {
     let mut secrets = Vec::new();
+    let mut collect = |expr: &Expr, owner: &str| {
+        expr.visit_sources(|source, path, _| {
+            if let Hole::Secret(secret) = source
+                && !secrets.iter().any(|(s, _)| s == secret)
+            {
+                let name = match secret {
+                    SecretRef::Named(name) => name.clone(),
+                    SecretRef::Held(_) => format!("{owner}{}", path.replace('/', ".")),
+                };
+                secrets.push((secret.clone(), name));
+            }
+        });
+    };
     for resource in &document.resources {
-        secrets_in(&resource.inputs.props, &mut secrets);
-        for given in resource.inputs.given.values() {
-            secrets_in(&given.allow, &mut secrets);
-            secrets_in(&given.wiring, &mut secrets);
+        collect(&resource.inputs.props, &resource.id);
+        for (field, given) in &resource.inputs.given {
+            let owner = format!("{}.{field}", resource.id);
+            collect(&given.allow, &owner);
+            collect(&given.wiring, &owner);
         }
     }
-    for output in document.outputs.values() {
-        secrets_in(output, &mut secrets);
+    for (name, output) in &document.outputs {
+        collect(output, &format!("output {name}"));
     }
     secrets
 }

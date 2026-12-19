@@ -547,8 +547,8 @@ impl<'e> Engine<'e> {
             return Ok(());
         }
         let mut names = secrets_of(document)
-            .iter()
-            .map(secret_key)
+            .into_iter()
+            .map(|(_, name)| name)
             .chain(
                 document
                     .resources
@@ -690,7 +690,7 @@ impl<'e> Engine<'e> {
     async fn secrets(&self, document: &Document) -> Result<BTreeMap<String, Hidden>> {
         let mut values = BTreeMap::new();
         let mut missing = Vec::new();
-        for secret in secrets_of(document) {
+        for (secret, name) in secrets_of(document) {
             match self.program.secret(&secret).await {
                 Ok(value) => {
                     values.insert(secret_key(&secret), value);
@@ -704,8 +704,8 @@ impl<'e> Engine<'e> {
                         }
                         missing.push(message);
                     }
-                    spelter_core::SecretRef::Held(index) => {
-                        missing.push(format!("could not read held secret {index}"))
+                    spelter_core::SecretRef::Held(_) => {
+                        missing.push(format!("could not read the secret for {name}"))
                     }
                 },
             }
@@ -1034,6 +1034,11 @@ impl<'e> Engine<'e> {
                                 "the provider found credential {credential} for this protected generator, but the stage has no record of its secret. If nothing uses it, revoke it at the provider and run cargo spelter deploy --stage {} again. If anything uses it, the stage record was lost or changed. Do not revoke it. Restore the stage from a trusted backup",
                                 current.stage
                             )));
+                        }
+                        if resource.protect && row.status() == Status::Pending(Step::Create) {
+                            return Err(Error::conflict(
+                                "the first create did not finish. Deploy once without .protect() to finish it, then add protection",
+                            ));
                         }
                         resume = false;
                     } else {

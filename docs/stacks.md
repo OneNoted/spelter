@@ -498,7 +498,7 @@ can leave a mixture of two stages. Keep the sources needed for backups.
 | Guarantee | Test |
 | --- | --- |
 | The local marker and archive must agree with the envelope, including during row replacement. The old numeric reader rejects the protected format. PostgreSQL also versions a key-only stage. | `protected_format_blocks_old_readers_even_without_rows`, `protected_row_replacement_keeps_the_archive_barrier_during_recovery`, `postgres_requires_a_versioned_key_even_without_resources` |
-| A first key on existing rows gets a warning. A missing key stops writes if protected values remain. | `supplied_secrets_require_a_key_before_planning_or_writing`, `only_a_first_key_on_existing_rows_needs_a_warning`, `first_protection_is_atomic_and_missing_records_stop_all_writes` |
+| A first key on existing rows gets a warning. A missing key stops writes if protected values remain. | `supplied_secrets_require_a_key_before_planning_or_writing`, `first_protection_is_atomic_and_missing_records_stop_all_writes` |
 | Drift, repair, export and rewrap authenticate output seals even with no resources. Rewrap checks before contacting the destination. | `drift_and_export_authenticate_outputs_even_without_rows` |
 | The first protected cycle records both reservations and the envelope before provider writes. Saved first deploys install the reviewed envelope. Changing the reviewed key or installation state fails the corresponding approval check. | `the_first_protected_deploy_commits_both_reservations_with_the_key`, `a_saved_unkeyed_first_deploy_cannot_install_a_source`, `approval_and_in_memory_apply_check_the_exact_key_transition` |
 | A different resource ID fails authentication for both records and fingerprints even when the instance travels with the data. Empty instances and duplicates across rows or within a row are refused. | `relabelled_records_fail_even_when_the_original_row_is_gone`, `histories_refuse_repeated_instances_before_a_move` |
@@ -707,7 +707,7 @@ refused rows on standard error. Prefer a trusted backup. To give up
 management, run `cargo spelter state delete ID --stage prod`. Check every
 current and retired object and revoke any old credential still live.
 If the resource is still declared and its object exists, the next plan
-asks you to take it back with `deploy --adopt`.
+or deploy asks you to take it back with `deploy --adopt`.
 
 A missing generator blocks its consumers. Forget each named consumer,
 then run `cargo spelter deploy --adopt --stage prod`. If creating the

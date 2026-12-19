@@ -333,7 +333,7 @@ impl crate::Providers {
         let mut problems = StateArchive::refusals(rows, |row| self.generator(row));
         for (id, reason) in &mut problems {
             *reason = format!(
-                "{id}: {reason}. Restore the complete stage from a trusted backup or run cargo spelter state delete {id} --stage {stage} to leave its objects unmanaged. If the resource is still declared and its object exists, the next plan asks you to take it back with deploy --adopt"
+                "{id}: {reason}. Restore the complete stage from a trusted backup or run cargo spelter state delete {id} --stage {stage} to leave its objects unmanaged. If the resource is still declared and its object exists, the next plan or deploy asks you to take it back with deploy --adopt"
             );
         }
         problems
