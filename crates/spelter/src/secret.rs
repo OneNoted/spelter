@@ -132,6 +132,11 @@ fn dotenv() -> &'static Path {
         .map_or_else(|| Path::new(".env"), |p| p.as_path())
 }
 
+#[cfg(not(spelter_function))]
+pub(crate) fn passphrase(name: String) -> crate::LocalKey {
+    crate::LocalKey::named_passphrase(name, configured, help)
+}
+
 pub(crate) fn help() -> String {
     format!("Export it or add it to {}", dotenv().display())
 }

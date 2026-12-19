@@ -28,12 +28,16 @@ running and, in another terminal:
 curl --data 'I need a receipt' http://127.0.0.1:8787
 ```
 
-You should see `billing`. Try `The app crashed` to get `bug`. Edit the
-message in the first call in `ai.fixtures.json`, save, and send that exact
-message: the Worker reloads with the new fixtures. An unrecorded message
-fails the call.
+You should see `billing`. Try `The app crashed` to get `bug`. To try another
+message, copy the first object in the `calls` array in `ai.fixtures.json`.
+Change only `input.state` in the copy to `Send my invoice`. Save the file.
+The Worker reloads and this request should return `billing`.
 
-`cargo test` runs the handler natively against the same fixtures.
+```sh
+curl --data 'Send my invoice' http://127.0.0.1:8787
+```
+
+Keep the original calls. Run `cargo test` to check the handler against them.
 `cargo spelter check` type-checks the stack and its WebAssembly build.
 
 ## How the binding works

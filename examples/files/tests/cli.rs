@@ -18,12 +18,22 @@ fn agents_can_discover_flags_and_tell_changed_unchanged_and_failed_plans_apart()
         let bytes = if code == 1 { &out.stderr } else { &out.stdout };
         spelter::serde_json::from_slice::<spelter::serde_json::Value>(bytes).unwrap()
     };
+    let error = |args: &[&str]| {
+        run(args, 1)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     let help = run(&["commands"], 0);
+    let apply = &help["commands"]["apply"]["options"];
+    assert!(apply["--expect"]["help"].is_string() && apply["--json"]["help"].is_string());
+    assert!(!error(&["apply", "saved.plan", "--json"]).contains("--stage <NAME>"));
     let plan = &help["commands"]["plan"];
     assert_eq!(plan["options"]["--include"]["repeatable"], true);
     assert_eq!(plan["options"]["--check"]["takes_value"], false);
     assert_eq!(help["options"]["--stage"]["takes_value"], true);
     assert!(help["commands"]["state"]["commands"]["list"].is_object());
+    assert!(error(&["destroy", "--yes", "--json"]).contains("stage check has no state"));
     assert!(!root.path().join("state").exists());
     let failed = run(&["plan", "--include", "Typo", "--check", "--json"], 1);
     assert_eq!(failed["error"]["kind"], "invalid");
@@ -45,7 +55,15 @@ fn agents_can_discover_flags_and_tell_changed_unchanged_and_failed_plans_apart()
         1,
     );
     assert_eq!(usage["error"]["kind"], "usage");
-    let plan = run(&["plan", "--check", "--json"], 2);
+    let plan = run(&["plan", "--check", "--json", "--out", "saved.plan"], 2);
+    let mismatch = [
+        "apply",
+        "saved.plan",
+        "--stage=other",
+        "--expect=wrong",
+        "--json",
+    ];
+    assert!(error(&mismatch).contains("files/check"));
     assert_eq!(plan["changes"].as_array().unwrap().len(), 2);
     assert!(
         !root
@@ -482,12 +500,14 @@ fn postgres_cli(socket: Option<&std::ffi::OsStr>) {
         run(&["state", "migrate", "--to", "local", "--yes"], pg, true);
         assert!(run(&["state", "ls"], pg, true).is_empty());
         assert_eq!(call("local", &["state", "export"], pg, true), snapshot);
-        call(
+        let moved = call(
             "local",
             &["state", "migrate", "--to", "postgres", "--yes"],
             pg,
             true,
         );
+        assert!(moved.contains(&format!("--backend postgres plan --stage {stage}")));
+        assert!(call("local", &["plan"], pg, false).contains("if you moved state"));
         assert!(call("local", &["state", "ls"], pg, true).is_empty());
         assert_eq!(run(&["state", "export"], pg, true), snapshot);
         run(&["destroy", "--yes"], pg, true);

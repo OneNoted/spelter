@@ -831,7 +831,7 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
     let error = world.plan(&app).unwrap_err().to_string();
     assert_eq!(
         error,
-        "Legacy: it already exists and was not created by this stack; deploy allowing adoption to take it over"
+        "Legacy: it already exists and has no ownership record in this state; deploy allowing adoption to take it over"
     );
     assert!(world.deploy(&app).is_err());
     assert_eq!(world.cloud.get("legacy-widget").unwrap().size, 1);
@@ -925,7 +925,7 @@ fn a_recorded_object_that_is_gone_is_made_again_only_over_nothing_or_with_adopt(
     ] {
         assert_eq!(
             attempt.unwrap_err().to_string(),
-            "Main: its recorded object is gone and another is in its place: it already exists and was not created by this stack; deploy allowing adoption to take it over"
+            "Main: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state; deploy allowing adoption to take it over"
         );
     }
     assert_eq!(world.cloud.get(&name).unwrap().owner, None);

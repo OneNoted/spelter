@@ -33,10 +33,11 @@ A provider name alone says little about which operations and options work.
   Refuse deletion, destroy and replacement while protected.
   A failed update cannot lift protection. Finishing cleanup of an older
   generation can proceed while the current one is protected.
-- [x] [Namespaced bindings][namespaces]. Instantiate the notes application
-  twice, each adding its bucket. Each API reads and writes its own bucket.
-  Bind both to an explicit handle and verify that a sibling that adds no
-  bucket uses the one at the root, whatever the order of the calls.
+- [x] [Namespaced bindings][namespaces]. The [Notes tests](../examples/notes/tests/scopes.rs)
+  check read and write grants for separate buckets, an explicit shared
+  bucket and a root bucket declared before or after its consumers.
+- [ ] Deploy both copies and test reads and writes in each scope. Vary the
+  declaration order with an explicit binding.
 - [x] **Spelter recovery check.** Deploy A, attempt B, then request A again.
   Keep A's original identity, remove B if owned, and get an empty next plan.
   Exercise failure both before B exists and after B has been created.
@@ -113,12 +114,14 @@ a cloud reports a write or whether IAM accepts a policy.
   [Search for a bucket by name and tag](../examples/notes/tests/emulator.rs).
 - [ ] Combine several providers' dev services in one session. Push
   search filters down to providers where their APIs support it.
-- [x] **[Drift](https://alchemy.run/cli/drift/).** Detect missing, modified,
-  foreign and interrupted resources. Repair from recorded inputs without
+- [x] **[Drift](https://alchemy.run/cli/drift/).** Detect missing, modified
+  and interrupted resources. Repair from recorded inputs without
   evaluating the program or refreshing outputs. Rewire direct references
   after recreation even if the consumer still exists. Skip actions and
   private generators. A fingerprinted secret, a changed input to a closure
   or an interrupted repair requires a deploy.
+- [x] **Spelter ownership check.** [Report a foreign object as Unowned](../crates/spelter/tests/drift.rs)
+  and refuse to repair it.
 - [x] **[State](https://alchemy.run/state-store/).** Bootstrap a PostgreSQL
   store, exclude a second writer, deploy to another stage and roll back a
   failed migration. Move the same stage between stores via a trusted archive.
@@ -253,10 +256,12 @@ creates billable resources and exposes a public Notes URL. See the
 ### 3. Repeat on Cloudflare, then expand coverage
 
 - [x] Run [two Rust Workers](../examples/edge) with Wrangler. Verify a
-  service call, KV persistence, a queue receipt and an unchanged second
-  plan with `scripts/edge-local --test`. Repair a modified configuration
+  service call, KV persistence, a queue receipt and unchanged gateway
+  configuration on a second `dev --prepare` with [the local test](../scripts/edge-local).
+  Repair a modified configuration
   and a deleted one. The provider manages local
   configuration. Wrangler supplies the KV and queue bindings.
+- [ ] Run a second Edge Notes plan and check that it has no changes.
 - [x] Deploy [Sharing](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs) on Cloudflare with pinned Worker
   modules, static assets, limits, a public text binding and an exact custom
   domain. Check HTTPS responses, public assets and both deployed modules
@@ -297,8 +302,11 @@ creates billable resources and exposes a public Notes URL. See the
   and refuse a larger change. Exercise the CLI on Files, Notes, Jobs and Links.
 - [ ] Verify the projection from Rust, the executor and the provider effects.
   These remain trusted.
-- [x] Migrate a production stage from disk to [D1](../state-worker).
-  Compare full archives, plans and drift. Test concurrent writers and stale locks.
+- [x] Check [state writes and lock ownership](../state-worker/index.test.js)
+  against in-memory SQLite.
+- [ ] Verify a migration from disk to D1 by comparing archives, plans and
+  drift. The [concurrent writer and stale lock tests](../crates/spelter-cloudflare/src/remote/d1/mod.rs)
+  require a live account and are skipped by the local suite.
 - [x] Separate the [publisher](../crates/spelter-cloudflare/src/remote/website/release.rs)
   from the build. Reject an incorrect account or domain, altered bytes,
   a new grant, a creation and changes outside the approved plan.

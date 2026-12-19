@@ -2,6 +2,8 @@
 import json
 import os
 import secrets
+import signal
+import socket
 from pathlib import Path
 import subprocess
 import tempfile
@@ -25,11 +27,35 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
 
     def run(app, *args, ok=True, **extra):
         marker.unlink(missing_ok=True)
-        result = subprocess.run([target / app, *args], cwd=root, env={**env, **extra},
+        variables = {k: v for k, v in (env | extra).items() if v is not None}
+        result = subprocess.run([target / app, *args], cwd=root, env=variables,
                                 timeout=10, capture_output=True, text=True)
         assert (result.returncode == 0) == ok, (args, result.stderr)
         assert "not-for-tools" not in result.stdout + result.stderr
-        return result.stdout
+        return result.stdout if ok else result.stderr
+
+    for value in (None, ""):
+        error = run("notes", "plan", ok=False, STATE_PASSPHRASE=value)
+        assert "could not read secret STATE_PASSPHRASE. Export it or add it to .env" in error, error
+
+    for args, region in [(["plan"], "eu-north-1"), (["deploy", "--yes"], None)]:
+        error = run("notes", *args, ok=False, AWS_REGION=region, AWS_EC2_METADATA_DISABLED="true",
+                    AWS_ENDPOINT_URL="http://127.0.0.1:1", NOTES_WRITE_TOKEN="test")
+        assert "Check the selected AWS profile and region" in error and "no credentials found" not in error, error
+
+    with socket.create_server(("127.0.0.1", 0)) as local:
+        local.settimeout(10)
+        pending = dict(env, NOTES_WRITE_TOKEN="test", AWS_REGION="eu-north-1", AWS_ACCESS_KEY_ID="test",
+                       AWS_ENDPOINT_URL=f"http://127.0.0.1:{local.getsockname()[1]}")
+        with subprocess.Popen([target / "notes", "deploy", "--yes"], cwd=root, env=pending,
+                              stderr=subprocess.PIPE, text=True) as deploy:
+            try:
+                with local.accept()[0]:
+                    deploy.send_signal(signal.SIGINT)
+                    error = deploy.communicate(timeout=10)[1]
+                assert deploy.returncode == 130 and "Repeat the same deploy" in error, error
+            finally:
+                deploy.kill()
 
     metadata = json.loads(run("notes", "providers"))
     assert metadata["auth"]["aws"]["profiles"] and metadata["auth"]["aws"]["login"]
@@ -54,6 +80,11 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
         assert not marker.exists()
     run("triage", "auth", "login", "cloudflare", "--scope", "account:read", "--scope", "workers:write")
     assert marker.read_text().splitlines() == ["login", "--scopes", "account:read", "workers:write"]
+    (root / "wrangler").unlink()
+    error = run("triage", "auth", "login", "cloudflare", "--scope", "account:read", ok=False)
+    assert "npm install -g wrangler@4" in error, error
+    error = run("links", "dev", "--port", "0", ok=False)
+    assert "Install kind" in error and "removing the disposable cluster" not in error, error
     (root / "config").write_text(json.dumps({
         "kind": "Config", "apiVersion": "v1", "current-context": "unselected",
         "contexts": [{"name": "dev", "context": {"cluster": "test", "user": "exec"}}],

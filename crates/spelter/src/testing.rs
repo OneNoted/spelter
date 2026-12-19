@@ -29,6 +29,7 @@ pub const SECRET_CANARY: &str = "spelter-conformance-synthetic-value";
 /// Use `.token(Canary)` and check for [SECRET_CANARY] at the service.
 pub struct Canary;
 
+#[diagnostic::do_not_recommend]
 impl SecretSource for Canary {
     const NAME: &'static str = "SPELTER_FIXTURE_CANARY";
 

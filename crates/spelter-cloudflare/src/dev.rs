@@ -151,7 +151,7 @@ async fn serve(app: &App, dev: Dev) -> Result<()> {
         DevTarget::Command { program, args } => (program, args),
     };
     let home = tempfile::tempdir()?;
-    let mut server = local_server(&configs, 0, home.path()).spawn()?;
+    let mut server = local_server(&configs, 0, home.path())?;
     let ready = relay::relay(&mut server, relay::schedules(&configs));
     let result = tokio::select! {
         result = run_command(&mut server, ready, dev.stage, program, args) => result,
@@ -192,7 +192,13 @@ fn status(result: std::process::ExitStatus) -> Result<()> {
     Ok(())
 }
 
-fn local_server(configs: &[String], port: u16, home: &Path) -> Command {
+pub(crate) fn wrangler_error(error: std::io::Error) -> Error {
+    Error::msg(format!(
+        "Could not start wrangler ({error}). Run npm install -g wrangler@4"
+    ))
+}
+
+fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
     let mut wrangler = Command::new("wrangler");
     #[cfg(unix)]
     wrangler.process_group(0);
@@ -227,7 +233,7 @@ fn local_server(configs: &[String], port: u16, home: &Path) -> Command {
             wrangler.env(key, value);
         }
     }
-    wrangler
+    wrangler.spawn().map_err(wrangler_error)
 }
 
 // Wrangler's npm launcher spawns the actual server. Killing only the

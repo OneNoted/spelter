@@ -681,8 +681,14 @@ async fn session(
 }
 
 async fn run(app: &App, dev: Dev) -> Result<()> {
+    let prepare = matches!(dev.target, DevTarget::Prepare { .. });
+    if !prepare {
+        Command::new("kind").arg("version").output().await.context(
+            "Could not start kind. Install kind and run cargo spelter doctor kubernetes",
+        )?;
+    }
     let document = app.dev_document(&dev.stage).await?;
-    if matches!(dev.target, DevTarget::Prepare { .. }) {
+    if prepare {
         println!("{}", document.write());
         return Ok(());
     }

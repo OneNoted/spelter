@@ -228,12 +228,21 @@ fn write_private(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 fn read_saved(path: &Path, app: &App, options: &Options) -> Result<SavedPlan> {
     let saved = SavedPlan::read(serde_json::from_slice(&std::fs::read(path)?)?)?;
     let document = saved.document()?;
+    if let Some(stage) = &options.stage
+        && stage != &document.stage
+    {
+        return Err(Error::invalid(format!(
+            "saved plan is for {}/{}. You selected {}/{stage}. Review that stage with cargo spelter plan --stage {stage}",
+            document.stack,
+            document.stage,
+            app.name()
+        )));
+    }
     if document.stack != app.name()
-        || options.stage.as_ref().is_some_and(|s| s != &document.stage)
         || (options.local && document.resources.iter().any(|r| !r.provider.local))
     {
         return Err(Error::invalid(
-            "saved plan does not match this stack, stage or mode",
+            "saved plan does not match this stack or mode",
         ));
     }
     Ok(saved)
@@ -604,7 +613,19 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 return Err(Error::invalid("deploy --json requires --yes or --dry-run"));
             }
             let reporter: &dyn Reporter = if json { &Silent } else { &console };
+            let interrupt = tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    let message = "Deploy stopped. Repeat the same deploy command to finish.";
+                    if json {
+                        failure("interrupted", message, []);
+                    } else {
+                        diagnostic(format_args!("{message}"));
+                    }
+                    std::process::exit(130);
+                }
+            });
             let result = app.deploy_with(&options, reporter, &terminal).await;
+            interrupt.abort();
             let Some(deployment) = cancelled(&terminal, result)? else {
                 return Ok(ExitCode::FAILURE);
             };
@@ -650,6 +671,12 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             }
         }
         Command::Destroy { yes, json } => {
+            let stage = app.stage(&options)?;
+            if !app.stages().await?.contains(&stage) {
+                return Err(Error::invalid(format!(
+                    "stage {stage} has no state. Run cargo spelter state stages"
+                )));
+            }
             if json {
                 let result = app.destroy_with(&options, &Silent, &ApprovePlanned).await?;
                 deployment_json(app, &options, result)?;
@@ -665,7 +692,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             Some(outputs) => print_json(&serde_json::to_value(&outputs)?)?,
             None => {
                 return Err(Error::msg(format!(
-                    "stage {} has not been deployed",
+                    "stage {} has no recorded outputs. Run cargo spelter state stages",
                     app.stage(&options)?
                 )));
             }
@@ -787,6 +814,14 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                     None => catalog.connect(target).await?,
                 };
                 app.migrate_state(&options, destination.as_ref()).await?;
+                let backend = to.map_or_else(String::new, |name| format!(" --backend {name}"));
+                write_report(|out| {
+                    writeln!(
+                        out,
+                        "Migration complete for {}/{stage}. Run cargo spelter{backend} plan --stage {stage}",
+                        app.name()
+                    )
+                })?;
             }
             StateCommand::Unlock { owner, yes } => {
                 let stage = app.stage(&options)?;

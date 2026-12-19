@@ -350,16 +350,25 @@ impl LocalWorker {
         let entry = if stand_ins.is_empty() {
             None
         } else {
-            let fixtures = fixtures_path()?
-                .map(|path| Fixtures::read(&path))
+            let path = fixtures_path()?;
+            let fixtures = path
+                .as_deref()
+                .map(Fixtures::read)
                 .transpose()?
                 .unwrap_or_default();
             // Fixture data is parsed as JSON at run time: even
             // "__proto__" is data. It lives only in this local entry.
             let source = format!(
-                "const bindings = {};\nconst fixtures = JSON.parse({});\n{}",
+                "const bindings = {};\nconst fixtures = JSON.parse({});\nconst fixtureFile = {};\n{}",
                 serde_json::to_string(&stand_ins)?,
                 serde_json::to_string(&serde_json::to_string(&fixtures)?)?,
+                serde_json::to_string(
+                    &path
+                        .as_deref()
+                        .and_then(Path::file_name)
+                        .unwrap_or("ai.fixtures.json".as_ref())
+                        .to_string_lossy()
+                )?,
                 include_str!("local/ai.mjs")
                     .replace("./handler.js", &module.to_string_lossy().replace('\\', "/"))
             );
