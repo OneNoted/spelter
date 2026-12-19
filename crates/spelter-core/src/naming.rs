@@ -1,10 +1,7 @@
-//! Physical names: what the cloud calls a resource.
-
 use sha2::{Digest, Sha256};
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-/// Lowercase base32 without padding.
 pub(crate) fn base32(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len() * 8 / 5 + 1);
     let mut buffer = 0u32;

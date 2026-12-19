@@ -1,5 +1,3 @@
-//! The error type every spelter API returns.
-
 use std::fmt;
 
 /// `Result` with [`Error`] as the default error type.
@@ -31,7 +29,6 @@ pub enum ErrorKind {
     NotReady,
     /// The request is wrong and will stay wrong.
     Invalid,
-    /// Anything else.
     #[default]
     Other,
 }
@@ -93,7 +90,6 @@ impl Error {
         Error::new(ErrorKind::Other, message)
     }
 
-    /// An error of this kind.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Error {
             kind,
@@ -122,7 +118,6 @@ impl Error {
         Error::new(ErrorKind::Invalid, message)
     }
 
-    /// What kind of failure this is.
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
@@ -240,7 +235,6 @@ macro_rules! bail {
 mod tests {
     use super::*;
 
-    /// An error of a program's own that says its kind through its source.
     #[derive(Debug)]
     struct Missing(&'static str);
 
@@ -272,7 +266,6 @@ mod tests {
             boxed.source().unwrap().downcast_ref::<KindSource>()
                 == Some(&KindSource(ErrorKind::NotFound))
         );
-        // Any other error is Other, with its sources' text.
         let io = std::io::Error::other("disk full");
         assert_eq!(Error::from(io).kind(), ErrorKind::Other);
     }

@@ -1,7 +1,3 @@
-//! Environment passed to trusted compilers and build scripts. Keep deployment
-//! credentials and application variables out of the default child environment.
-//! This is hygiene, not a sandbox. Build code can still open files and sockets.
-
 use std::{env, path::Path, process::Command};
 
 /// Keep Cargo's outputs and freshness records in the same project-specific

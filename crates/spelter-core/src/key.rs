@@ -1,4 +1,3 @@
-//! Client-side envelopes. A store handles only the public key record.
 use crate::{BoxFuture, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,8 +7,6 @@ pub struct DataKey([u8; 32]);
 
 impl Drop for DataKey {
     fn drop(&mut self) {
-        // zeroize uses volatile writes and a compiler fence. This clears
-        // this allocation only, not copies made by the compiler or callers.
         zeroize::Zeroize::zeroize(&mut self.0);
         #[cfg(test)]
         assert!(self.0 == [0; 32]);

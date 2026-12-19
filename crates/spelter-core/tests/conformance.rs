@@ -1,5 +1,3 @@
-//! Run by scripts/check proof. Feed the native model the actual Rust
-//! requests. Compare the entire projected result, including illegal steps.
 use serde_json::{Value, json};
 use spelter_core::{Attempt, Inputs, OnRemoval, Recorded, Row, Transition, Tree, step};
 use std::collections::BTreeSet;
@@ -156,8 +154,6 @@ fn enumerate() -> usize {
         }
     };
     cross(None);
-    // Canonical instance names up to renaming. Include structurally valid
-    // but unreachable status/policy/cleanup combinations to exercise guards.
     for status in [
         json!("live"),
         json!({"pending":"create"}),
@@ -165,7 +161,6 @@ fn enumerate() -> usize {
         json!({"pending":"replace"}),
         json!({"pending":"delete"}),
     ] {
-        // The wire flags encode three policies. Retain and destroy are exclusive.
         for bits in 0..8 {
             if bits & 1 != 0 && bits & 4 != 0 {
                 continue;

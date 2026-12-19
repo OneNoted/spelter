@@ -1,5 +1,3 @@
-//! Sealing: what state holds in place of a secret.
-
 use serde_json::{Value, json};
 
 use crate::data::Hidden;
@@ -73,7 +71,6 @@ pub enum Veil {
 /// A transient leaf while the engine resolves and seals inputs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Opaque {
-    /// A secret.
     Secret(Hidden),
     /// Not known until something else has been deployed.
     Unknown,

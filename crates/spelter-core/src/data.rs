@@ -1,5 +1,3 @@
-//! Resolved values: JSON in which some parts are secret.
-
 use std::fmt;
 
 use serde::de::DeserializeOwned;

@@ -3,11 +3,6 @@ set_option warningAsError true
 namespace Spelter
 open Lean (FromJson)
 
-/- The single-resource projection keeps the plan's identity and policy.
-   Provider keys and instance ids are independently interned. Logical ids
-   survive for rename. Inputs, provider replies and random bytes are opaque.
-   Release is the Drop or Forget write itself. There is no separate provider
-   call and hence no crash between release and that write. -/
 structure Target where
   address : Nat
   owner : Nat
@@ -21,7 +16,7 @@ structure Old where
 
 structure Saved where
   id : Nat
-  revision : Nat -- index of the last confirmed or attempted inputs
+  revision : Nat
   status : Status
   current : Target
   old : List Old
@@ -30,8 +25,6 @@ structure Saved where
   confirmed : Bool
   deriving DecidableEq, FromJson
 
--- A resource can decline foreign objects even under --adopt. That
--- override does not prevent taking back this stage's own released object.
 structure Adoption where
   global : Bool
   resource : Option Bool
@@ -56,10 +49,6 @@ structure Object where
   kind : Kind
   deriving DecidableEq, FromJson
 
--- The provider reports a tag. Stage ownership is a separate lookup.
--- A matching generation of this resource has already been selected by
--- address (or is probed for delete-first). A different tag still held
--- by this row, including via another configuration, is a conflict too.
 inductive Holder where
   | ours | generation (tag : Nat) | foreign | claimed
 
@@ -83,14 +72,11 @@ theorem ownership (p : Adoption) (owned : Nat → Bool) (i : Nat) :
     mayTake p owned .claimed = false := by
   exact ⟨rfl,rfl,rfl,rfl⟩
 
--- A finite map. Every write shadows all objects at its physical address.
 abbrev Cloud := List Object
 
 structure World where
   row : Option Saved
   cloud : Cloud
-  -- Volatile evidence for the next checkpoint. Retry repeats a delete,
-  -- including when the previous delete succeeded and lost its reply.
   deleted : Option Target := none
   deriving DecidableEq, FromJson
 
@@ -99,8 +85,6 @@ def names (r : Option Saved) : List Target :=
   | none => []
   | some s => s.current :: s.old.map Old.name
 
--- The other rows are projected onto the objects they hold. A pending
--- attempt can share an address with a release without owning its tag.
 def authorized (w : World) (x : Target) (p : Adoption) : Prop :=
   ∀ o ∈ w.cloud, o.name.address = x.address →
     mayTake p (fun i => o.kind == .held || (names w.row).any (·.owner == i)) (holder x o) = true
@@ -123,8 +107,6 @@ def run (w : World) (es : List Event) := es.foldl perform w
 def holds (w : World) (x : Target) := ⟨x, .managed⟩ ∈ w.cloud
 def kept (w : World) (x : Target) := ⟨x, .released⟩ ∈ w.cloud
 
--- A checkpoint either rewrites the row (including restoring an older
--- instance), drops one debt, or removes the last generation.
 def dropOld (s : Saved) (x : Target) : Saved :=
   { s with old := s.old.filter (·.name != x) }
 
@@ -143,9 +125,6 @@ def protects (r : Option Saved) (x : Target) : Prop :=
 
 def retaining (r : Option Saved) : Prop := ∃ s, r = some s ∧ s.removal.retains = true
 
--- Address reservation on an intent. Only a delete-first candidate may
--- share a slot. A released address can be reserved by a new instance.
--- Only apply transfers ownership, and checks permission again.
 def exclusive (r : Option Saved) : Prop :=
   ∀ x ∈ names r, ∀ y ∈ names r, x.address = y.address → x = y
 
@@ -157,8 +136,6 @@ def reserve (c : Cloud) (s : Saved) : Prop :=
   (∀ x ∈ names (some s), ∀ o ∈ c, o.kind = .released → x ≠ o.name) ∧
   layout (some s)
 
--- Cleanup can drop an unconfirmed attempt without a delete only
--- when observation finds a different occupant. No release occurs.
 def unconfirmed (r : Option Saved) (x : Target) : Prop :=
   ∃ s, r = some s ∧ ((s.current = x ∧ s.confirmed = false) ∨
     ∃ a ∈ s.old, a.name = x ∧ a.confirmed = false)
@@ -167,8 +144,6 @@ def writing (r : Option Saved) (x : Target) : Prop :=
   ∃ s, r = some s ∧ s.current = x ∧ s.status ≠ .delete ∧ s.status ≠ .live ∧
     ∀ a ∈ s.old, a.first = false
 
--- Every intent either keeps the generation or moves it to the back of
--- cleanup, canceling a debt if the new target was previously retired.
 def switching (prior : Option Saved) (s : Saved) : Prop :=
   match prior with
   | none => s.status = .create ∧ s.old = []
@@ -196,8 +171,6 @@ private theorem carried {r s} (move : switching r s) (x : Target) (h : x ∈ nam
         · obtain ⟨a,m,rfl⟩ := List.mem_map.mp old
           exact .inl (List.mem_map.mpr ⟨a,List.mem_filter.mpr ⟨m,bne_iff_ne.mpr eq⟩,rfl⟩)
 
--- The event language overapproximates scheduling and policy-only writes.
--- The planner below generates actual ordered lists for each action.
 def allows (w : World) : Event → Prop
   | .save next =>
     ((∃ s, next = some s ∧ reserve w.cloud s ∧
@@ -213,8 +186,6 @@ def allows (w : World) : Event → Prop
       (∀ o ∈ w.cloud, o.name.address = x.address → o.name = x ∧ o.kind = .managed)
   | .release x r => cleanup w.row x true ∧ remove w.row x r
 
--- All prefixes, with arbitrary restarts. A restart loses the volatile
--- receipt. There is no restriction that a new program match an old one.
 inductive Path : World → List Event → World → Prop
   | nil (w) : Path w [] w
   | more {w v es e} : allows w e → Path (perform w e) es v → Path w (e :: es) v
@@ -334,7 +305,6 @@ private theorem releaseStep {w e x} (ok : allows w e)
     · exact False.elim (old p)
     · exact ⟨⟨s,eq,k⟩, h, _, rfl⟩
 
--- Exhibit the actual event and its preceding durable checkpoint.
 theorem releaseOnly {w v es x} (ok : Path w es v) (old : ¬kept w x) (new : kept v x) :
     ∃ before after n u, es = before ++ .release x n :: after ∧ Path w before u ∧
         retaining u.row ∧ holds u x := by
@@ -350,8 +320,6 @@ theorem releaseOnly {w v es x} (ok : Path w es v) (old : ¬kept w x) (new : kept
     obtain ⟨b,c,n,u,eq,p,q⟩ := ih old new
     exact ⟨b,c,n,u,eq,.crash p,q⟩
 
--- A deploy must ask for adoption AND write this address. Neither a
--- reservation, nor another resource's successful adoption, suffices.
 def takesBack (x : Target) : Event → Prop
   | .apply y p => y.address = x.address ∧ p.takeBack = true
   | _ => False
@@ -375,8 +343,6 @@ theorem releasedSurvives {w v es x} (ok : Path w es v) (k : kept w x)
   | more a _ ih => exact ih (stays a k (no _ (.head _))) (fun e he => no e (.tail _ he))
   | crash _ ih => exact ih k no
 
--- A change to retain is effective when saved. In particular a retry can
--- deliberately turn it off. A same-owner apply is an in-place write.
 def liftsRetention : Event → Prop
   | .save (some s) => s.removal.retains = false
   | _ => False
@@ -441,8 +407,6 @@ theorem retainedSurvives {w v es x} (ok : Path w es v) (h : Sound w)
     · exact .inr (releasedSurvives p released (fun f mem => back f (.tail _ mem)))
   | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k m no back
 
--- Abandoning a reservation never suffices for a managed object. Even
--- with adoption enabled, another instance cannot displace it in place.
 theorem managedExit {w v es x} (ok : Path w es v) (h : Sound w)
     (live : holds w x) (gone : ¬holds v x) :
     .delete x ∈ es ∨ ∃ n, .release x n ∈ es := by
@@ -482,8 +446,6 @@ theorem managedExit {w v es x} (ok : Path w es v) (h : Sound w)
 def discharge (x : Target) (e : Event) : Prop :=
   e = .delete x ∨ ∃ n, e = .release x n ∨ e = .abandon x n
 
--- A promotion leaves the instance named. Disappearance from *both*
--- positions consumes evidence of a cleanup, even across a crash.
 theorem retiredExit {w v es x} (ok : Path w es v) (old : x ∈ names w.row)
     (gone : x ∉ names v.row) :
     w.deleted = some x ∨ ∃ e ∈ es, discharge x e := by
@@ -569,7 +531,6 @@ theorem protectedCurrent {w v es x} (ok : Path w es v) (p : protects w.row x)
     exact ⟨last,by simp [ne]; exact all⟩
   | crash _ ih => exact ih p no
 
--- The native trace checker runs the same predicate the induction uses.
 instance (r x n) : Decidable (remove r x n) := by unfold remove; infer_instance
 instance (r x b) : Decidable (cleanup r x b) := by unfold cleanup; infer_instance
 instance (r) : Decidable (exclusive r) := by unfold exclusive; infer_instance
@@ -592,9 +553,6 @@ theorem acceptedPath {w es} (ok : accepted w es = true) : Path w es (run w es) :
     simp only [accepted, Bool.and_eq_true, decide_eq_true_eq] at ok
     exact .more ok.1 (ih ok.2)
 
--- Observational constraints beyond safety. A retry can repeat a call.
--- A pending row cannot turn live until apply returns. A delete of a
--- retired object before confirmation requires the delete-first flag.
 def ordered (r : Option Saved) (applied : Option Target) : List Event → Bool
   | [] => true
   | .apply x _ :: es => ordered r (some x) es
@@ -609,8 +567,6 @@ def ordered (r : Option Saved) (applied : Option Target) : List Event → Bool
 def admissible (w : World) (es : List Event) : Bool :=
   accepted w es && ordered w.row none es
 
--- This is stronger than testing for the object's presence at the end.
--- Even a transient overwrite followed by restoration counts as loss.
 def destroys (x : Target) : Event → Prop
   | .delete y => y.address = x.address
   | .apply y _ => y.address = x.address ∧ y.owner ≠ x.owner
@@ -658,8 +614,6 @@ theorem noDestruction {w v es x} (p : Path w es v) (h : Sound w) (g : guarded w 
     · exact .inl released
   | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ g policy back
 
--- A recorded trace starts on lock acquisition. Validate the starting
--- assumptions too, including the absence of a cached delete receipt.
 def ready (w : World) : Prop :=
   w.deleted = none ∧ layout w.row ∧
   (∀ o ∈ w.cloud, o.kind = .managed → o.name ∈ names w.row) ∧
@@ -674,8 +628,6 @@ theorem traceSound {w es} (ok : checkTrace w es = true) : Sound w ∧ Path w es 
   obtain ⟨⟨d,l,m,r⟩,a,_⟩ := ok
   exact ⟨⟨fun _ h => m _ h rfl, fun x hx _ hy => r _ hy rfl x hx, l, by simp [d]⟩, acceptedPath a⟩
 
--- Prefixes include the instant before anything was saved and the
--- instant after the last reply. Crash steps emit no durable event.
 theorem splitPath {w v es} (ok : Path w es v) (n : Nat) :
     ∃ u, Path w (es.take n) u ∧ Path u (es.drop n) v := by
   induction ok generalizing n with

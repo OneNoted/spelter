@@ -1,12 +1,3 @@
-//! What the engine asks of a provider, and of the program.
-//!
-//! These are contracts, kept apart from the engine that calls them: a
-//! program built to run as a function knows them and does not carry the
-//! engine.
-//!
-//! Everything here is data in and data out, so a provider or a program in
-//! another language can answer the same questions over a wire.
-
 use std::future::Future;
 use std::pin::Pin;
 
@@ -71,11 +62,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Which instance of which resource a request is about.
 #[derive(Clone, Copy, Debug)]
 pub struct Identity<'a> {
-    /// The name of the stack.
     pub stack: &'a str,
-    /// The stage.
     pub stage: &'a str,
-    /// The resource's ID.
     pub id: &'a str,
     /// Identifies the instance. It is the same on every call until the
     /// resource is replaced, and the replacement gets a new one.
@@ -116,7 +104,6 @@ pub struct Prior<'a> {
 /// Find a resource in the cloud.
 #[derive(Clone, Copy, Debug)]
 pub struct Observe<'a> {
-    /// Which resource.
     pub identity: Identity<'a>,
     /// Its props, with secrets as fingerprints.
     pub props: &'a Sealed,
@@ -301,7 +288,6 @@ pub struct Apply<'a> {
     pub protected: bool,
     /// Previously generated attributes restored during an in-place update.
     pub previous: Option<&'a Data>,
-    /// Which resource.
     pub identity: Identity<'a>,
     /// What it should have. Nothing is unknown here.
     pub inputs: &'a Inputs<Hidden>,
@@ -331,9 +317,7 @@ pub enum DeleteReason {
 /// Delete a resource.
 #[derive(Clone, Copy, Debug)]
 pub struct Delete<'a> {
-    /// Why it is deleted.
     pub reason: DeleteReason,
-    /// Which resource.
     pub identity: Identity<'a>,
     /// The props it was deployed with, with secrets as fingerprints.
     pub props: &'a Sealed,

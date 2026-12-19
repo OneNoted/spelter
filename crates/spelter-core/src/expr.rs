@@ -1,5 +1,3 @@
-//! Expressions: values in a stack document that are not known yet.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -31,9 +29,7 @@ pub enum Hole {
 /// A value exported by a different stack or stage.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct External {
-    /// Owning stack.
     pub stack: String,
-    /// Owning stage.
     pub stage: String,
     /// Value to read from the owner.
     pub source: Source,
@@ -57,7 +53,6 @@ pub enum Source {
 /// An attribute of a resource in the same document.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Ref {
-    /// The ID of the resource.
     pub resource: String,
     /// The path into its attributes. Empty means all of them.
     pub path: Vec<String>,
@@ -72,7 +67,6 @@ pub struct Ref {
 pub struct Call {
     /// Which function, by the number the program gave it.
     pub closure: u32,
-    /// What to apply it to.
     pub args: Vec<Expr>,
 }
 
