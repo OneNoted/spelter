@@ -80,18 +80,22 @@ edit time covers nine edits across three warm sessions.
 
 | Application | Operation | Median | Measured |
 | --- | --- | ---: | --- |
-| Worker starter | Cold `dev` | 21.711 s | 18 December 2026 |
-| Worker starter | Warm `dev` | 1.913 s | 18 December 2026 |
-| Worker starter | Edit | 1.093 s | 19 December 2026 |
-| Two Workers (`edge`) | Cold `dev` | 21.176 s | 18 December 2026 |
-| Two Workers (`edge`) | Warm `dev` | 2.518 s | 18 December 2026 |
-| Two Workers (`edge`) | Edit | 2.004 s | 19 December 2026 |
+| Worker starter | Cold `dev` | 18.719 s | 19 December 2026 |
+| Worker starter | Warm `dev` | 1.126 s | 19 December 2026 |
+| Worker starter | Edit | 0.807 s | 19 December 2026 |
+| Two Workers (`edge`) | Cold `dev` | 18.571 s | 19 December 2026 |
+| Two Workers (`edge`) | Warm `dev` | 1.369 s | 19 December 2026 |
+| Two Workers (`edge`) | Edit | 1.382 s | 19 December 2026 |
 | Kubernetes starter | Cold `dev` | 67.760 s | 18 December 2026 |
 | Kubernetes starter | Warm `dev`, disposable cluster | 37.436 s | 18 December 2026 |
 | Kubernetes starter | Warm `dev`, `SPELTER_DEV_CLUSTER` | 3.118 s | 18 December 2026 |
 | Kubernetes starter | Edit | 2.993 s | 18 December 2026 |
-| Files | First plan | 8.716 s | 18 December 2026 |
-| Files | Edit and plan | 0.361 s | 18 December 2026 |
+| Links (Kubernetes, empty) | Warm `graph` / `document` / `plan` | 0.117 / 0.330 / 0.722 s | 19 December 2026 |
+| Links (Kubernetes, empty) | Handler edit to plan | 1.958 s | 19 December 2026 |
+| Links (Kubernetes, deployed) | Warm `graph` / `document` / `plan` | 0.114 / 0.322 / 0.739 s | 19 December 2026 |
+| Links (Kubernetes, deployed) | Handler edit to plan | 1.655 s | 19 December 2026 |
+| Files | First plan | 8.782 s | 19 December 2026 |
+| Files | Edit and plan | 0.286 s | 19 December 2026 |
 
 ## Run it
 
@@ -136,12 +140,11 @@ include command startup and the wait for results. They exclude package
 installation, toolchain setup and generating the projects.
 
 The script clears inherited `CARGO_PROFILE_DEV_DEBUG` and `CARGO_INCREMENTAL`
-overrides. Generated projects keep debug information for the application crate
-and omit it for dependencies (`[profile.dev.package."*"] debug = 0`). The
-[Worker builder](../crates/spelter-cloudflare/src/build.rs) disables debug
-information for Wasm in development. For comparisons with earlier runs,
-`--no-debug` disables dev debug information for the whole application and
-enables incremental builds.
+overrides. When a project and environment leave them unset, `cargo spelter`
+defaults host dev builds to `debug = 0` and `-fuse-ld=lld` (when `lld` is on
+`PATH`), and the [Worker builder](../crates/spelter-cloudflare/src/build.rs)
+disables debug information for Wasm in development. `--no-debug` also forces
+`CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=1` explicitly.
 
 ### Worker
 
