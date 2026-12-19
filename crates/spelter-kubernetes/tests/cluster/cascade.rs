@@ -64,26 +64,22 @@ async fn a_definition_takes_its_custom_resources_and_refuses_one_it_keeps() -> R
     let options = Options::stage("test");
     let app = |keep: bool| {
         let (ns, group) = (ns.clone(), group.clone());
-        Stack::new("defs")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let (ns, group) = (ns.clone(), group.clone());
-                async move {
-                    let definition = cx.add(
-                        Object::new("definition", Manifest::new(definition(&group))?).destroy(),
+        test_stack("defs", state.clone()).program(move |cx| {
+            let (ns, group) = (ns.clone(), group.clone());
+            async move {
+                let definition =
+                    cx.add(Object::new("definition", Manifest::new(definition(&group))?).destroy());
+                if keep {
+                    cx.add(
+                        Object::new("widget", Manifest::new(widget("kept", &ns, &group))?)
+                            .after([definition.name.clone()])
+                            .definition(definition.name.clone())
+                            .retain(),
                     );
-                    if keep {
-                        cx.add(
-                            Object::new("widget", Manifest::new(widget("kept", &ns, &group))?)
-                                .after([definition.name.clone()])
-                                .definition(definition.name.clone())
-                                .retain(),
-                        );
-                    }
-                    Ok(())
                 }
-            })
+                Ok(())
+            }
+        })
     };
     app(true).deploy(&options).await?;
     let crd = format!("apiextensions.k8s.io/CustomResourceDefinition/-/widgets.{group}");
@@ -138,20 +134,17 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
     let options = Options::stage("test");
     let app = |declared: bool| {
         let name = ns.clone();
-        Stack::new("stsclaims")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::existing(&cx, name);
-                    if declared {
-                        ns.apply("files", claim("files-db-0"))?;
-                    }
-                    ns.apply_with("db", stateful_set(Some("Delete")), RemovalPolicy::Destroy)?;
-                    Ok(())
+        test_stack("stsclaims", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::existing(&cx, name);
+                if declared {
+                    ns.apply("files", claim("files-db-0"))?;
                 }
-            })
+                ns.apply_with("db", stateful_set(Some("Delete")), RemovalPolicy::Destroy)?;
+                Ok(())
+            }
+        })
     };
     app(true).deploy(&options).await?;
     let owners = || {
@@ -235,28 +228,23 @@ async fn a_claim_an_object_owns_goes_with_it_only_with_the_programs_word() -> Re
     let options = Options::stage("test");
     let app = |database: Option<bool>| {
         let (ns, group) = (ns.clone(), group.clone());
-        Stack::new("owned")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let (ns, group) = (ns.clone(), group.clone());
-                async move {
-                    let definition = cx.add(Object::new(
-                        "definition",
-                        Manifest::new(definition(&group))?,
-                    ));
-                    if let Some(destroy) = database {
-                        let object = Object::new(
-                            "database",
-                            Manifest::new(widget("database", &ns, &group))?,
-                        )
-                        .after([definition.name.clone()])
-                        .definition(definition.name.clone());
-                        cx.add(if destroy { object.destroy() } else { object });
-                    }
-                    Ok(())
+        test_stack("owned", state.clone()).program(move |cx| {
+            let (ns, group) = (ns.clone(), group.clone());
+            async move {
+                let definition = cx.add(Object::new(
+                    "definition",
+                    Manifest::new(definition(&group))?,
+                ));
+                if let Some(destroy) = database {
+                    let object =
+                        Object::new("database", Manifest::new(widget("database", &ns, &group))?)
+                            .after([definition.name.clone()])
+                            .definition(definition.name.clone());
+                    cx.add(if destroy { object.destroy() } else { object });
                 }
-            })
+                Ok(())
+            }
+        })
     };
     app(Some(false)).deploy(&options).await?;
     let owner = uid(&ns, &format!("widgets.{group}/database"));
@@ -314,17 +302,14 @@ async fn a_take_back_the_cluster_refuses_leaves_the_object_as_it_was() -> Result
         adopt: true,
         ..Options::stage("test")
     };
-    let app = Stack::new("stuck")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?;
-                ns.apply("data", claim("data"))?;
-                Ok(())
-            }
-        });
+    let app = test_stack("stuck", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let ns = Namespace::dedicated(&cx, name)?;
+            ns.apply("data", claim("data"))?;
+            Ok(())
+        }
+    });
     app.deploy(&options).await?;
     app.destroy(&options).await?;
     let namespace = namespace_uid(&ns);
@@ -442,20 +427,17 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
     };
     let stack = |name: &'static str, side: bool| {
         let namespace = ns.clone();
-        Stack::new(name)
-            .provide(Kubernetes::context(context()))
-            .state(MemoryState::new())
-            .program(move |cx| {
-                let namespace = namespace.clone();
-                async move {
-                    let ns = Namespace::existing(&cx, namespace);
-                    if side {
-                        ns.config_map("side", [("a", "b")])?;
-                    }
-                    ns.config_map("shared", [("a", "b")])?;
-                    Ok(())
+        test_stack(name, MemoryState::new()).program(move |cx| {
+            let namespace = namespace.clone();
+            async move {
+                let ns = Namespace::existing(&cx, namespace);
+                if side {
+                    ns.config_map("side", [("a", "b")])?;
                 }
-            })
+                ns.config_map("shared", [("a", "b")])?;
+                Ok(())
+            }
+        })
     };
     stack("first", false).deploy(&options).await?;
     let mut exported: Value =
@@ -496,23 +478,20 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     let options = Options::stage("test");
     let app = |removal: Option<RemovalPolicy>| {
         let name = ns.clone();
-        Stack::new("undeclared")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
-                    let ns = match removal {
-                        Some(RemovalPolicy::Destroy) => ns.destroy(),
-                        Some(RemovalPolicy::Retain) => ns.retain(),
-                        Some(RemovalPolicy::Protect) => ns.protect(),
-                        None => ns,
-                    };
-                    ns.config_map("page", [("greeting", "hello")])?;
-                    Ok(())
-                }
-            })
+        test_stack("undeclared", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?;
+                let ns = match removal {
+                    Some(RemovalPolicy::Destroy) => ns.destroy(),
+                    Some(RemovalPolicy::Retain) => ns.retain(),
+                    Some(RemovalPolicy::Protect) => ns.protect(),
+                    None => ns,
+                };
+                ns.config_map("page", [("greeting", "hello")])?;
+                Ok(())
+            }
+        })
     };
     app(Some(RemovalPolicy::Retain)).deploy(&options).await?;
     create(&definition(&group));
@@ -663,33 +642,30 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     let volume = format!("{ns}-volume");
     let app = |bound: bool, later: bool| {
         let (name, volume) = (ns.clone(), volume.clone());
-        Stack::new("volumes")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let (name, volume) = (name.clone(), volume.clone());
-                async move {
-                    cx.add(Object::new(
-                        "volume",
-                        Manifest::new(json!({"apiVersion":"v1","kind":"PersistentVolume",
+        test_stack("volumes", state.clone()).program(move |cx| {
+            let (name, volume) = (name.clone(), volume.clone());
+            async move {
+                cx.add(Object::new(
+                    "volume",
+                    Manifest::new(json!({"apiVersion":"v1","kind":"PersistentVolume",
                             "metadata":{"name":volume},
                             "spec":{"capacity":{"storage":"1Mi"},"accessModes":["ReadWriteOnce"],
                                 "persistentVolumeReclaimPolicy":"Delete","storageClassName":"",
                                 "hostPath":{"path":format!("/tmp/{volume}")}}}))?,
-                    ));
-                    let ns = Namespace::existing(&cx, name);
-                    if bound {
-                        let mut bound = claim("bound");
-                        bound["spec"]["volumeName"] = json!(volume);
-                        bound["spec"]["storageClassName"] = json!("");
-                        ns.apply_with("bound", bound, RemovalPolicy::Destroy)?;
-                    }
-                    if later {
-                        ns.apply_with("later", claim("later"), RemovalPolicy::Destroy)?;
-                    }
-                    Ok(())
+                ));
+                let ns = Namespace::existing(&cx, name);
+                if bound {
+                    let mut bound = claim("bound");
+                    bound["spec"]["volumeName"] = json!(volume);
+                    bound["spec"]["storageClassName"] = json!("");
+                    ns.apply_with("bound", bound, RemovalPolicy::Destroy)?;
                 }
-            })
+                if later {
+                    ns.apply_with("later", claim("later"), RemovalPolicy::Destroy)?;
+                }
+                Ok(())
+            }
+        })
     };
     app(true, true).deploy(&options).await?;
     let phase = |claim: &str| {
@@ -949,17 +925,14 @@ async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
     let ns = format!("notmine-{}", std::process::id());
     kubectl(&["create", "namespace", &ns]);
     let name = ns.clone();
-    let app = Stack::new("notmine")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?;
-                ns.config_map("page", [("greeting", "hello")])?;
-                Ok(())
-            }
-        });
+    let app = test_stack("notmine", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let ns = Namespace::dedicated(&cx, name)?;
+            ns.config_map("page", [("greeting", "hello")])?;
+            Ok(())
+        }
+    });
     let adopting = Options {
         adopt: true,
         ..Options::stage("test")
@@ -986,17 +959,14 @@ async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
 async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() -> Result<()> {
     let ns = format!("changed-{}", std::process::id());
     let name = ns.clone();
-    let app = Stack::new("changed")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?;
-                ns.config_map("page", [("greeting", "hello")])?;
-                Ok(())
-            }
-        });
+    let app = test_stack("changed", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let ns = Namespace::dedicated(&cx, name)?;
+            ns.config_map("page", [("greeting", "hello")])?;
+            Ok(())
+        }
+    });
     let options = Options::stage("test");
     app.deploy(&options).await?;
     kubectl(&[
@@ -1031,17 +1001,14 @@ async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() 
 async fn a_saved_plan_that_deletes_a_namespace_applies_as_reviewed() -> Result<()> {
     let ns = format!("saved-{}", std::process::id());
     let name = ns.clone();
-    let app = Stack::new("saved")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?.destroy();
-                ns.config_map("page", [("greeting", "hello")])?;
-                Ok(())
-            }
-        });
+    let app = test_stack("saved", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let ns = Namespace::dedicated(&cx, name)?.destroy();
+            ns.config_map("page", [("greeting", "hello")])?;
+            Ok(())
+        }
+    });
     let options = Options::stage("test");
     app.deploy(&options).await?;
     // Objects of several API groups, made by hand.

@@ -68,18 +68,15 @@ async fn what_names_a_declared_object_as_owner_is_named_with_it() -> Result<()> 
     let options = Options::stage("test");
     let app = |with: bool| {
         let name = ns.clone();
-        Stack::new("owner")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    if with {
-                        Namespace::existing(&cx, name).config_map("parent", [("a", "b")])?;
-                    }
-                    Ok(())
+        test_stack("owner", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                if with {
+                    Namespace::existing(&cx, name).config_map("parent", [("a", "b")])?;
                 }
-            })
+                Ok(())
+            }
+        })
     };
     app(true).deploy(&options).await?;
     create(&json!({"apiVersion":"v1","kind":"Secret",
@@ -119,17 +116,14 @@ async fn what_someone_put_in_a_namespace_is_named_once_and_goes_with_it() -> Res
     let state = MemoryState::new();
     let options = Options::stage("test");
     let name = ns.clone();
-    let app = Stack::new("injected")
-        .provide(Kubernetes::context(context()))
-        .state(state.clone())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?;
-                ns.config_map("parent", [("a", "b")])?;
-                Ok(())
-            }
-        });
+    let app = test_stack("injected", state.clone()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let ns = Namespace::dedicated(&cx, name)?;
+            ns.config_map("parent", [("a", "b")])?;
+            Ok(())
+        }
+    });
     app.deploy(&options).await?;
     create(&json!({"apiVersion":"v1","kind":"Secret",
         "metadata":{"name":"precious","namespace":ns,
@@ -234,31 +228,26 @@ async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
     let options = Options::stage("test");
     let app = |web: Option<bool>| {
         let name = ns.clone();
-        Stack::new("chain")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::existing(&cx, name);
-                    let labels = json!({"app": "web"});
-                    let web_object = json!({"apiVersion":"apps/v1","kind":"Deployment",
+        test_stack("chain", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::existing(&cx, name);
+                let labels = json!({"app": "web"});
+                let web_object = json!({"apiVersion":"apps/v1","kind":"Deployment",
                         "metadata":{"name":"web"},
                         "spec":{"replicas":1,"selector":{"matchLabels":labels},
                             "template":{"metadata":{"labels":labels},"spec":{
                                 "terminationGracePeriodSeconds":1,
                                 "containers":[{"name":"web","image":ALPINE,
                                     "command":["sh","-c",IDLE]}]}}}});
-                    match web {
-                        Some(true) => {
-                            drop(ns.apply_with("web", web_object, RemovalPolicy::Destroy)?)
-                        }
-                        Some(false) => drop(ns.apply("web", web_object)?),
-                        None => {}
-                    }
-                    Ok(())
+                match web {
+                    Some(true) => drop(ns.apply_with("web", web_object, RemovalPolicy::Destroy)?),
+                    Some(false) => drop(ns.apply("web", web_object)?),
+                    None => {}
                 }
-            })
+                Ok(())
+            }
+        })
     };
     app(Some(false)).deploy(&options).await?;
     let pod = || {
@@ -345,9 +334,7 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     let options = Options::stage("test");
     let app = |db: bool| {
         let name = ns.clone();
-        Stack::new("ownword")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
+        test_stack("ownword", state.clone())
             .program(move |cx| {
                 let name = name.clone();
                 async move {
@@ -436,20 +423,17 @@ async fn deleting_a_deployment_names_its_pods_ephemeral_claim_and_volume() -> Re
     let options = Options::stage("test");
     let app = |web: Option<&'static str>| {
         let name = ns.clone();
-        Stack::new("scratch")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?.destroy();
-                    ns.config_map("page", [("a", "b")])?;
-                    if let Some(selector) = web {
-                        ns.apply_with("web", with_scratch(selector), RemovalPolicy::Destroy)?;
-                    }
-                    Ok(())
+        test_stack("scratch", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?.destroy();
+                ns.config_map("page", [("a", "b")])?;
+                if let Some(selector) = web {
+                    ns.apply_with("web", with_scratch(selector), RemovalPolicy::Destroy)?;
                 }
-            })
+                Ok(())
+            }
+        })
     };
     app(Some("one")).deploy(&options).await?;
     wait_for("the scratch claim", || claims(&ns).len() == 1);
@@ -542,9 +526,7 @@ async fn a_cluster_scoped_object_takes_nothing_with_it() -> Result<()> {
     let options = Options::stage("test");
     let app = |with: bool| {
         let role = role.clone();
-        Stack::new("orphan")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
+        test_stack("orphan", state.clone())
             .program(move |cx| {
                 let role = role.clone();
                 async move {
@@ -675,16 +657,13 @@ async fn a_change_by_admission_is_refused_where_a_default_is_not() -> Result<()>
         "spec":{"policyName":policy,"matchResources":{"namespaceSelector":{"matchLabels":{"spelter-test":ns}}}}}),
     );
     let name = ns.clone();
-    let app = Stack::new("mutated")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                Namespace::existing(&cx, name).apply("web", with_scratch("one"))?;
-                Ok(())
-            }
-        });
+    let app = test_stack("mutated", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            Namespace::existing(&cx, name).apply("web", with_scratch("one"))?;
+            Ok(())
+        }
+    });
     let options = Options::stage("test");
     // The policy takes a moment to reach admission.
     wait_for("the policy to mutate", || {
@@ -805,9 +784,7 @@ async fn a_definition_leaves_what_names_it_as_owner() -> Result<()> {
     let options = Options::stage("test");
     let app = |with: bool| {
         let group = group.clone();
-        Stack::new("leaves")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
+        test_stack("leaves", state.clone())
             .program(move |cx| {
                 let group = group.clone();
                 async move {
@@ -872,16 +849,13 @@ async fn a_policy_that_changes_a_known_default_is_refused() -> Result<()> {
     let state = MemoryState::new();
     let app = |mode: &'static str| {
         let name = ns.clone();
-        Stack::new("loosened")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    Namespace::existing(&cx, name).apply("web", web(mode))?;
-                    Ok(())
-                }
-            })
+        test_stack("loosened", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                Namespace::existing(&cx, name).apply("web", web(mode))?;
+                Ok(())
+            }
+        })
     };
     let options = Options::stage("test");
     app("a").deploy(&options).await?;

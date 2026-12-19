@@ -11,6 +11,12 @@ mod cascade;
 #[path = "cluster/tiers.rs"]
 mod tiers;
 
+fn test_stack(name: impl Into<String>, state: MemoryState) -> Stack {
+    Stack::new(name)
+        .provide(Kubernetes::context(context()))
+        .state(state)
+}
+
 fn context() -> String {
     let context = std::env::var("SPELTER_TEST_CLUSTER").expect("scripts/check kubernetes");
     assert!(context.starts_with("kind-spelter-"));
@@ -41,17 +47,14 @@ async fn ownership_drift_dry_run_and_recovery() -> Result<()> {
     let ns = format!("config-{}", std::process::id());
     let app = |color: &'static str| {
         let name = ns.clone();
-        Stack::new("settings")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                    namespace.config_map("theme", [("color", color)])?;
-                    Ok(())
-                }
-            })
+        test_stack("settings", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let namespace = Namespace::dedicated(&cx, name)?.destroy();
+                namespace.config_map("theme", [("color", color)])?;
+                Ok(())
+            }
+        })
     };
     let get = || {
         kubectl(&[
@@ -152,38 +155,35 @@ async fn workloads_roll_out_wait_for_jobs_and_restrict_access() -> Result<()> {
     let ns = format!("workloads-{}", std::process::id());
     let app = |rev: &'static str| {
         let name = ns.clone();
-        Stack::new("web")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                    let settings = namespace.config_map("settings", [("revision", rev)])?;
-                    let migration =
-                        namespace.add(Job::new("migrate").image(ALPINE).command(["echo", rev]));
-                    let web = namespace.add(
-                        Deployment::new("web")
-                            .image(ALPINE)
-                            .after(&migration)
-                            .port(8080)
-                            .replicas(2)
-                            .cpu_millis(10)
-                            .memory_mib(24)
-                            .env("REVISION", rev)
-                            .command(["sh", "-c", "while :; do nc -l -p 8080 </dev/null; done"]),
-                    );
-                    namespace.ingress("public", "test", "web.example.org", &web)?;
-                    namespace.add(
-                        CronJob::new("housekeeping", "0 1 * * *")
-                            .image(ALPINE)
-                            .read_config_map("settings")
-                            .after(&settings)
-                            .command(["echo", "done"]),
-                    );
-                    Ok(())
-                }
-            })
+        test_stack("web", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let namespace = Namespace::dedicated(&cx, name)?.destroy();
+                let settings = namespace.config_map("settings", [("revision", rev)])?;
+                let migration =
+                    namespace.add(Job::new("migrate").image(ALPINE).command(["echo", rev]));
+                let web = namespace.add(
+                    Deployment::new("web")
+                        .image(ALPINE)
+                        .after(&migration)
+                        .port(8080)
+                        .replicas(2)
+                        .cpu_millis(10)
+                        .memory_mib(24)
+                        .env("REVISION", rev)
+                        .command(["sh", "-c", "while :; do nc -l -p 8080 </dev/null; done"]),
+                );
+                namespace.ingress("public", "test", "web.example.org", &web)?;
+                namespace.add(
+                    CronJob::new("housekeeping", "0 1 * * *")
+                        .image(ALPINE)
+                        .read_config_map("settings")
+                        .after(&settings)
+                        .command(["echo", "done"]),
+                );
+                Ok(())
+            }
+        })
     };
     let first = app("one");
     first.deploy(&options).await?;
@@ -284,20 +284,17 @@ data:
         if reverse {
             objects.reverse();
         }
-        Stack::new("chart")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let path = path.clone();
-                let name = name.clone();
-                let objects = objects.clone();
-                async move {
-                    let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                    namespace.chart(Chart::local("theme", path).values(json!({"color":"blue"})))?;
-                    namespace.install(Bundle::new("badges", objects)?.allow_cluster_objects())?;
-                    Ok(())
-                }
-            })
+        test_stack("chart", state.clone()).program(move |cx| {
+            let path = path.clone();
+            let name = name.clone();
+            let objects = objects.clone();
+            async move {
+                let namespace = Namespace::dedicated(&cx, name)?.destroy();
+                namespace.chart(Chart::local("theme", path).values(json!({"color":"blue"})))?;
+                namespace.install(Bundle::new("badges", objects)?.allow_cluster_objects())?;
+                Ok(())
+            }
+        })
     };
     let first = app(true);
     first.plan(&options).await?;
@@ -354,17 +351,14 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
     let opts = Options::stage("test");
     let ns = format!("rust-{}", std::process::id());
     let name = ns.clone();
-    let app = Stack::new("rust")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                namespace.add(kubernetes_fixture::Hello);
-                Ok(())
-            }
-        });
+    let app = test_stack("rust", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let namespace = Namespace::dedicated(&cx, name)?.destroy();
+            namespace.add(kubernetes_fixture::Hello);
+            Ok(())
+        }
+    });
     let plan = app.plan(&opts).await?;
     let delivery = plan.change("kubernetes-fixture-image").unwrap();
     assert_eq!(delivery.action, Action::Create);
@@ -398,18 +392,15 @@ async fn missing_generated_credentials_require_explicit_rotation() -> Result<()>
     let ns = format!("keys-{}", std::process::id());
     let app = |id: &'static str| {
         let ns = ns.clone();
-        Stack::new("auth")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let ns = ns.clone();
-                async move {
-                    Namespace::dedicated(&cx, ns)?
-                        .destroy()
-                        .random_secret(id, &["token"])?;
-                    Ok(())
-                }
-            })
+        test_stack("auth", state.clone()).program(move |cx| {
+            let ns = ns.clone();
+            async move {
+                Namespace::dedicated(&cx, ns)?
+                    .destroy()
+                    .random_secret(id, &["token"])?;
+                Ok(())
+            }
+        })
     };
     let first = app("account");
     first.deploy(&options).await?;
@@ -456,18 +447,15 @@ async fn a_copied_annotation_does_not_authorize_changes_to_a_new_uid() -> Result
     kubectl(&["create", "namespace", &ns]);
     let app = |color: Option<&'static str>| {
         let name = ns.clone();
-        Stack::new("recreated")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    if let Some(color) = color {
-                        Namespace::existing(&cx, name).config_map("theme", [("color", color)])?;
-                    }
-                    Ok(())
+        test_stack("recreated", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                if let Some(color) = color {
+                    Namespace::existing(&cx, name).config_map("theme", [("color", color)])?;
                 }
-            })
+                Ok(())
+            }
+        })
     };
     let cm = |field: &str| {
         kubectl(&[
@@ -602,18 +590,15 @@ async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -
     let options = Options::stage("test");
     // No pod or real credential is needed. Inspect a disabled deployment's
     // template and the result of a real server-side dry run.
-    let app = Stack::new("routes")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
-                namespace.add(Deployment::new("web").image(image).replicas(0));
-                Ok(())
-            }
-        });
+    let app = test_stack("routes", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let namespace = Namespace::dedicated(&cx, name)?.destroy();
+            let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
+            namespace.add(Deployment::new("web").image(image).replicas(0));
+            Ok(())
+        }
+    });
     app.deploy(&options).await?;
     let (_, saved) = app.save_plan(&options).await?;
     assert!(saved.effects().is_empty());
@@ -666,25 +651,22 @@ async fn access_added_by_other_managers_is_visible_even_outside_declared_fields(
     let ns = format!("access-{}", std::process::id());
     let name = ns.clone();
     let options = Options::stage("test");
-    let app = Stack::new("access")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                namespace.config_map("theme", [("color", "blue")])?;
-                let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
-                namespace.add(
-                    Deployment::new("web")
-                        .image(image)
-                        .read_config_map("theme")
-                        .port(8080)
-                        .replicas(0),
-                );
-                Ok(())
-            }
-        });
+    let app = test_stack("access", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let namespace = Namespace::dedicated(&cx, name)?.destroy();
+            namespace.config_map("theme", [("color", "blue")])?;
+            let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
+            namespace.add(
+                Deployment::new("web")
+                    .image(image)
+                    .read_config_map("theme")
+                    .port(8080)
+                    .replicas(0),
+            );
+            Ok(())
+        }
+    });
     app.deploy(&options).await?;
     let (_, review) = app.save_plan(&options).await?;
     assert!(review.effects().is_empty());
@@ -766,27 +748,24 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
     let ns = format!("scale-{}", std::process::id());
     let app = |replicas: Option<u32>, autoscaled: bool| {
         let name = ns.clone();
-        Stack::new("scale")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?.destroy();
-                    let mut api = Deployment::new("api")
-                        .image(ALPINE)
-                        .cpu_millis(10)
-                        .command(["sh", "-c", IDLE]);
-                    if autoscaled {
-                        api = api.autoscaled();
-                    }
-                    if let Some(count) = replicas {
-                        api = api.replicas(count);
-                    }
-                    ns.add(api);
-                    Ok(())
+        test_stack("scale", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?.destroy();
+                let mut api = Deployment::new("api")
+                    .image(ALPINE)
+                    .cpu_millis(10)
+                    .command(["sh", "-c", IDLE]);
+                if autoscaled {
+                    api = api.autoscaled();
                 }
-            })
+                if let Some(count) = replicas {
+                    api = api.replicas(count);
+                }
+                ns.add(api);
+                Ok(())
+            }
+        })
     };
     let replicas = || {
         kubectl(&[
@@ -926,29 +905,26 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
     let ns = format!("crash-{}", std::process::id());
     let name = ns.clone();
     let options = Options::stage("test");
-    let app = Stack::new("crash")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?.destroy();
-                ns.add(
-                    // A deadline long enough that a busy machine starts
-                    // the pod well inside it: the failure must come from
-                    // the crash, long before the deadline.
-                    Deployment::new("worker")
-                        .image(ALPINE)
-                        .progress_deadline_seconds(300)
-                        .command([
-                            "sh",
-                            "-c",
-                            "echo booting; echo 'cannot reach the queue' >&2; sleep 1; exit 3",
-                        ]),
-                );
-                Ok(())
-            }
-        });
+    let app = test_stack("crash", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let ns = Namespace::dedicated(&cx, name)?.destroy();
+            ns.add(
+                // A deadline long enough that a busy machine starts
+                // the pod well inside it: the failure must come from
+                // the crash, long before the deadline.
+                Deployment::new("worker")
+                    .image(ALPINE)
+                    .progress_deadline_seconds(300)
+                    .command([
+                        "sh",
+                        "-c",
+                        "echo booting; echo 'cannot reach the queue' >&2; sleep 1; exit 3",
+                    ]),
+            );
+            Ok(())
+        }
+    });
     let started = std::time::Instant::now();
     let Err(error) = app.deploy(&options).await else {
         panic!("a crashing worker was reported healthy")
@@ -978,25 +954,22 @@ async fn a_failed_job_says_why_with_its_last_log_lines() -> Result<()> {
     let options = Options::stage("test");
     let app = |rust: bool| {
         let name = ns.clone();
-        Stack::new("failed")
-            .provide(Kubernetes::context(context()))
-            .state(MemoryState::new())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
-                    if rust {
-                        ns.add(kubernetes_fixture::Faulty);
-                    } else {
-                        ns.add(Job::new("once").image(ALPINE).command([
-                            "sh",
-                            "-c",
-                            "echo starting; echo 'the input is missing' >&2; exit 3",
-                        ]));
-                    }
-                    Ok(())
+        test_stack("failed", MemoryState::new()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?;
+                if rust {
+                    ns.add(kubernetes_fixture::Faulty);
+                } else {
+                    ns.add(Job::new("once").image(ALPINE).command([
+                        "sh",
+                        "-c",
+                        "echo starting; echo 'the input is missing' >&2; exit 3",
+                    ]));
                 }
-            })
+                Ok(())
+            }
+        })
     };
     for (rust, expected) in [
         (false, vec!["exit code 3", "the input is missing"]),
@@ -1057,9 +1030,7 @@ spec:
     let app = |revision: &'static str| {
         let name = ns.clone();
         let chart = chart.path().to_owned();
-        Stack::new("immutable")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
+        test_stack("immutable", state.clone())
             .program(move |cx| {
                 let name = name.clone();
                 let chart = chart.clone();
@@ -1169,9 +1140,7 @@ spec:
     // repeats the submitted value, which must not reach the user.
     let invalid = {
         let name = ns.clone();
-        Stack::new("invalid")
-            .provide(Kubernetes::context(context()))
-            .state(MemoryState::new())
+        test_stack("invalid", MemoryState::new())
             .program(move |cx| {
                 let name = name.clone();
                 async move {
@@ -1224,9 +1193,7 @@ async fn changes_that_would_delete_data_fail_the_plan_and_leave_the_object() -> 
     let options = Options::stage("test");
     let app = |changed: Option<&'static str>| {
         let (name, group) = (ns.clone(), group.clone());
-        Stack::new("keep")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
+        test_stack("keep", state.clone())
             .program(move |cx| {
                 let (name, group) = (name.clone(), group.clone());
                 async move {
@@ -1306,9 +1273,7 @@ async fn a_change_refused_in_place_is_named_before_what_a_new_object_would_meet(
     let options = Options::stage("test");
     let app = |class: &'static str| {
         let name = ns.clone();
-        Stack::new("quota")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
+        test_stack("quota", state.clone())
             .program(move |cx| {
                 let name = name.clone();
                 async move {
@@ -1349,9 +1314,7 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
     let options = Options::stage("test");
     let app = |claim: &'static str| {
         let (name, group) = (ns.clone(), group.clone());
-        Stack::new("retain")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
+        test_stack("retain", state.clone())
             .program(move |cx| {
                 let (name, group) = (name.clone(), group.clone());
                 async move {
@@ -1460,22 +1423,19 @@ async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> R
     let state = MemoryState::new();
     let app = |claim_word: bool| {
         let name = ns.clone();
-        Stack::new("letgo")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let namespace = Namespace::dedicated(&cx, name)?.destroy();
-                    let data = claim("data");
-                    if claim_word {
-                        namespace.apply_with("data", data, RemovalPolicy::Destroy)?;
-                    } else {
-                        namespace.apply("data", data)?;
-                    }
-                    Ok(())
+        test_stack("letgo", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let namespace = Namespace::dedicated(&cx, name)?.destroy();
+                let data = claim("data");
+                if claim_word {
+                    namespace.apply_with("data", data, RemovalPolicy::Destroy)?;
+                } else {
+                    namespace.apply("data", data)?;
                 }
-            })
+                Ok(())
+            }
+        })
     };
     app(false).deploy(&options).await?;
     let error = app(false)
@@ -1595,33 +1555,30 @@ async fn an_id_names_one_object_and_the_old_one_leaves_by_its_own_policy() -> Re
     // the other under its ID. 3: each new object has its own ID.
     let app = |step: u8| {
         let name = ns.clone();
-        Stack::new("kinds")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::existing(&cx, name);
-                    let (db, web) = if step == 3 {
-                        ("db-deployment", "web-store")
-                    } else {
-                        ("db", "web")
-                    };
-                    if step == 1 {
-                        ns.apply(db, stateful("db", 1))?;
-                        ns.apply(web, deployment("web"))?;
-                    } else {
-                        ns.apply(db, deployment("db"))?;
-                        ns.apply(web, stateful("web", 0))?;
-                    }
-                    let page = if step == 1 { "page" } else { "page-two" };
-                    ns.apply(
-                        "page",
-                        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":page}}),
-                    )?;
-                    Ok(())
+        test_stack("kinds", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::existing(&cx, name);
+                let (db, web) = if step == 3 {
+                    ("db-deployment", "web-store")
+                } else {
+                    ("db", "web")
+                };
+                if step == 1 {
+                    ns.apply(db, stateful("db", 1))?;
+                    ns.apply(web, deployment("web"))?;
+                } else {
+                    ns.apply(db, deployment("db"))?;
+                    ns.apply(web, stateful("web", 0))?;
                 }
-            })
+                let page = if step == 1 { "page" } else { "page-two" };
+                ns.apply(
+                    "page",
+                    json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":page}}),
+                )?;
+                Ok(())
+            }
+        })
     };
     app(1).deploy(&options).await?;
     wait_for("the StatefulSet's claim", || present(&ns, "pvc/files-db-0"));
@@ -1711,33 +1668,29 @@ async fn what_holds_data_is_kept_under_its_old_id_and_taken_back() -> Result<()>
     // 1: as first deployed. 2: changed under the same IDs. 3: under new IDs.
     let app = |step: u8| {
         let (first, second) = (first.clone(), second.clone());
-        Stack::new("table")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let (first, second) = (first.clone(), second.clone());
-                async move {
-                    let (a, b) = (
-                        Namespace::existing(&cx, first),
-                        Namespace::existing(&cx, second),
-                    );
-                    let moved = step > 1;
-                    let id =
-                        |old: &'static str, new: &'static str| if step == 3 { new } else { old };
-                    (if moved { &b } else { &a }).apply(id("data", "data-b"), claim("data"))?;
-                    a.apply(
-                        id("db", "db-two"),
-                        stateful(if moved { "db-two" } else { "db" }),
-                    )?;
-                    cx.add(Object::new(
-                        id("notes", "notes-two"),
-                        Manifest::new(definition(if moved { 2 } else { 1 }))?,
-                    ));
-                    let cache = if moved { "cache-two" } else { "cache" };
-                    a.install(Bundle::new("chart", [claim(cache)])?)?;
-                    Ok(())
-                }
-            })
+        test_stack("table", state.clone()).program(move |cx| {
+            let (first, second) = (first.clone(), second.clone());
+            async move {
+                let (a, b) = (
+                    Namespace::existing(&cx, first),
+                    Namespace::existing(&cx, second),
+                );
+                let moved = step > 1;
+                let id = |old: &'static str, new: &'static str| if step == 3 { new } else { old };
+                (if moved { &b } else { &a }).apply(id("data", "data-b"), claim("data"))?;
+                a.apply(
+                    id("db", "db-two"),
+                    stateful(if moved { "db-two" } else { "db" }),
+                )?;
+                cx.add(Object::new(
+                    id("notes", "notes-two"),
+                    Manifest::new(definition(if moved { 2 } else { 1 }))?,
+                ));
+                let cache = if moved { "cache-two" } else { "cache" };
+                a.install(Bundle::new("chart", [claim(cache)])?)?;
+                Ok(())
+            }
+        })
     };
     app(1).deploy(&options).await?;
     let uids = || {
@@ -1832,18 +1785,15 @@ async fn a_namespace_renamed_is_refused_under_one_id_and_moves_under_another() -
     let options = Options::stage("test");
     let app = |step: usize| {
         let name = names[step.min(1)].clone();
-        Stack::new("renamed")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let cx = if step == 2 { cx.scope("next") } else { cx };
-                    let ns = Namespace::dedicated(&cx, name)?;
-                    ns.config_map("page", [("greeting", "hello")])?;
-                    Ok(())
-                }
-            })
+        test_stack("renamed", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let cx = if step == 2 { cx.scope("next") } else { cx };
+                let ns = Namespace::dedicated(&cx, name)?;
+                ns.config_map("page", [("greeting", "hello")])?;
+                Ok(())
+            }
+        })
     };
     app(0).deploy(&options).await?;
     let error = app(1).plan(&options).await.unwrap_err().to_string();
@@ -1883,22 +1833,19 @@ async fn a_stage_that_keeps_nothing_goes_with_its_namespace_and_deploys_again() 
     let ns = format!("again-{}", std::process::id());
     let name = ns.clone();
     let options = Options::stage("test");
-    let app = Stack::new("again")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?;
-                ns.config_map("page", [("greeting", "hello")])?;
-                ns.add(
-                    Deployment::new("idle")
-                        .image(ALPINE)
-                        .command(["sh", "-c", IDLE]),
-                );
-                Ok(())
-            }
-        });
+    let app = test_stack("again", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let ns = Namespace::dedicated(&cx, name)?;
+            ns.config_map("page", [("greeting", "hello")])?;
+            ns.add(
+                Deployment::new("idle")
+                    .image(ALPINE)
+                    .command(["sh", "-c", IDLE]),
+            );
+            Ok(())
+        }
+    });
     for _ in 0..2 {
         app.deploy(&options).await?;
         assert!(app.plan(&options).await?.is_noop());
@@ -1925,9 +1872,7 @@ async fn a_kept_stage_is_taken_back_with_adopt_and_its_data() -> Result<()> {
         adopt: true,
         ..Options::stage("test")
     };
-    let app = Stack::new("back")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
+    let app = test_stack("back", MemoryState::new())
         .program(move |cx| {
             let name = name.clone();
             async move {
@@ -2035,16 +1980,13 @@ async fn a_claim_renamed_and_renamed_back_is_taken_back_with_adopt() -> Result<(
     };
     let app = |id: &'static str, name: &'static str| {
         let namespace = ns.clone();
-        Stack::new("rename")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let namespace = namespace.clone();
-                async move {
-                    Namespace::existing(&cx, namespace).apply(id, claim(name))?;
-                    Ok(())
-                }
-            })
+        test_stack("rename", state.clone()).program(move |cx| {
+            let namespace = namespace.clone();
+            async move {
+                Namespace::existing(&cx, namespace).apply(id, claim(name))?;
+                Ok(())
+            }
+        })
     };
     app("data", "data").deploy(&options).await?;
     let original = uid(&ns, "pvc/data");
@@ -2095,20 +2037,17 @@ async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
     let options = Options::stage("test");
     let app = |id: &'static str, removal: Option<RemovalPolicy>| {
         let namespace = ns.clone();
-        Stack::new("optout")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let namespace = namespace.clone();
-                async move {
-                    let ns = Namespace::existing(&cx, namespace);
-                    match removal {
-                        Some(removal) => ns.apply_with(id, claim(id), removal)?,
-                        None => ns.apply(id, claim(id))?,
-                    };
-                    Ok(())
-                }
-            })
+        test_stack("optout", state.clone()).program(move |cx| {
+            let namespace = namespace.clone();
+            async move {
+                let ns = Namespace::existing(&cx, namespace);
+                match removal {
+                    Some(removal) => ns.apply_with(id, claim(id), removal)?,
+                    None => ns.apply(id, claim(id))?,
+                };
+                Ok(())
+            }
+        })
     };
     app("data", None).deploy(&options).await?;
     let volume = bind(&ns, "data");
@@ -2177,20 +2116,17 @@ async fn a_claim_no_longer_declared_does_not_go_with_its_namespace() -> Result<(
     let options = Options::stage("test");
     let app = |with_claim: bool| {
         let name = ns.clone();
-        Stack::new("forgotten")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
-                    ns.config_map("page", [("greeting", "hello")])?;
-                    if with_claim {
-                        ns.apply("data", claim("data"))?;
-                    }
-                    Ok(())
+        test_stack("forgotten", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?;
+                ns.config_map("page", [("greeting", "hello")])?;
+                if with_claim {
+                    ns.apply("data", claim("data"))?;
                 }
-            })
+                Ok(())
+            }
+        })
     };
     app(true).deploy(&options).await?;
     let without = app(false);
@@ -2230,20 +2166,17 @@ async fn a_claim_declared_through_another_value_does_not_go_with_the_namespace()
     let options = Options::stage("test");
     let app = |beside: bool| {
         let name = ns.clone();
-        Stack::new("beside")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name.clone())?;
-                    ns.config_map("page", [("greeting", "hello")])?;
-                    if beside {
-                        Namespace::existing(&cx, name).apply("data", claim("data"))?;
-                    }
-                    Ok(())
+        test_stack("beside", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name.clone())?;
+                ns.config_map("page", [("greeting", "hello")])?;
+                if beside {
+                    Namespace::existing(&cx, name).apply("data", claim("data"))?;
                 }
-            })
+                Ok(())
+            }
+        })
     };
     // The claim goes in once its namespace exists.
     app(false).deploy(&options).await?;
@@ -2273,21 +2206,18 @@ async fn what_a_retaining_scope_adds_does_not_go_with_the_namespace() -> Result<
     let options = Options::stage("test");
     let app = |kept: bool| {
         let name = ns.clone();
-        Stack::new("scoped")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name.clone())?;
-                    ns.config_map("page", [("greeting", "hello")])?;
-                    if kept {
-                        let keeping = cx.with_removal_policy(RemovalPolicy::Retain);
-                        Namespace::existing(&keeping, name).config_map("kept", [("a", "b")])?;
-                    }
-                    Ok(())
+        test_stack("scoped", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name.clone())?;
+                ns.config_map("page", [("greeting", "hello")])?;
+                if kept {
+                    let keeping = cx.with_removal_policy(RemovalPolicy::Retain);
+                    Namespace::existing(&keeping, name).config_map("kept", [("a", "b")])?;
                 }
-            })
+                Ok(())
+            }
+        })
     };
     app(false).deploy(&options).await?;
     let kept = app(true);
@@ -2316,9 +2246,7 @@ async fn a_stateful_set_claim_goes_with_its_namespace_only_when_it_is_declared_t
     let options = Options::stage("test");
     let app = |destroy: bool| {
         let name = ns.clone();
-        Stack::new("claims")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
+        test_stack("claims", state.clone())
             .program(move |cx| {
                 let name = name.clone();
                 async move {
@@ -2390,20 +2318,17 @@ async fn another_stacks_object_is_refused_while_planning_even_with_adopt() -> Re
     let options = Options::stage("test");
     let stack = |name: &'static str, side: bool| {
         let namespace = ns.clone();
-        Stack::new(name)
-            .provide(Kubernetes::context(context()))
-            .state(MemoryState::new())
-            .program(move |cx| {
-                let namespace = namespace.clone();
-                async move {
-                    let ns = Namespace::existing(&cx, namespace);
-                    if side {
-                        ns.config_map("side", [("a", "b")])?;
-                    }
-                    ns.apply("data", claim("data"))?;
-                    Ok(())
+        test_stack(name, MemoryState::new()).program(move |cx| {
+            let namespace = namespace.clone();
+            async move {
+                let ns = Namespace::existing(&cx, namespace);
+                if side {
+                    ns.config_map("side", [("a", "b")])?;
                 }
-            })
+                ns.apply("data", claim("data"))?;
+                Ok(())
+            }
+        })
     };
     let owner = stack("adopt", false);
     owner.deploy(&options).await?;
@@ -2439,23 +2364,20 @@ async fn what_this_stage_still_holds_is_not_called_kept_earlier() -> Result<()> 
     };
     let declared = |id: &'static str, copied: bool, former: Option<&'static str>| {
         let namespace = ns.clone();
-        Stack::new("holds")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let namespace = namespace.clone();
-                async move {
-                    let ns = Namespace::existing(&cx, namespace);
-                    let claim = ns.apply(id, claim("data"))?;
-                    if let Some(former) = former {
-                        claim.renamed_from(former);
-                    }
-                    if copied {
-                        ns.config_map("copied", [("a", "b")])?;
-                    }
-                    Ok(())
+        test_stack("holds", state.clone()).program(move |cx| {
+            let namespace = namespace.clone();
+            async move {
+                let ns = Namespace::existing(&cx, namespace);
+                let claim = ns.apply(id, claim("data"))?;
+                if let Some(former) = former {
+                    claim.renamed_from(former);
                 }
-            })
+                if copied {
+                    ns.config_map("copied", [("a", "b")])?;
+                }
+                Ok(())
+            }
+        })
     };
     let app = |id, copied| declared(id, copied, None);
     let first = app("data", false);
@@ -2531,23 +2453,20 @@ async fn a_workload_declared_before_its_config_map_still_rolls_out_its_changes()
     let options = Options::stage("test");
     let app = |greeting: &'static str| {
         let name = ns.clone();
-        Stack::new("order")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?.destroy();
-                    ns.add(
-                        Deployment::new("web")
-                            .image(ALPINE)
-                            .config_key("GREETING", "page", "greeting")
-                            .command(["sh", "-c", IDLE]),
-                    );
-                    ns.config_map("page", [("greeting", greeting)])?;
-                    Ok(())
-                }
-            })
+        test_stack("order", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::dedicated(&cx, name)?.destroy();
+                ns.add(
+                    Deployment::new("web")
+                        .image(ALPINE)
+                        .config_key("GREETING", "page", "greeting")
+                        .command(["sh", "-c", IDLE]),
+                );
+                ns.config_map("page", [("greeting", greeting)])?;
+                Ok(())
+            }
+        })
     };
     let greeting = || {
         let pods = kubectl(&[
@@ -2609,26 +2528,23 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
     let options = Options::stage("test");
     let app = |rotation: Option<u32>| {
         let name = ns.clone();
-        Stack::new("rotate")
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::existing(&cx, name);
-                    ns.add(
-                        Deployment::new("web")
-                            .image(ALPINE)
-                            .secret_key("TOKEN", "api-token", "token")
-                            .secret::<Session>("SESSION")
-                            .command(["sh", "-c", IDLE]),
-                    );
-                    if let Some(rotation) = rotation {
-                        ns.rotate_secret("session", rotation)?;
-                    }
-                    Ok(())
+        test_stack("rotate", state.clone()).program(move |cx| {
+            let name = name.clone();
+            async move {
+                let ns = Namespace::existing(&cx, name);
+                ns.add(
+                    Deployment::new("web")
+                        .image(ALPINE)
+                        .secret_key("TOKEN", "api-token", "token")
+                        .secret::<Session>("SESSION")
+                        .command(["sh", "-c", IDLE]),
+                );
+                if let Some(rotation) = rotation {
+                    ns.rotate_secret("session", rotation)?;
                 }
-            })
+                Ok(())
+            }
+        })
     };
     let env = |variable: &str| {
         let pods = kubectl(&[
@@ -2708,9 +2624,7 @@ const SERVE: &str =
 /// them by name alone.
 fn unlabelled_web(ns: &str, state: &MemoryState) -> spelter::App {
     let name = ns.to_owned();
-    Stack::new("labels")
-        .provide(Kubernetes::context(context()))
-        .state(state.clone())
+    test_stack("labels", state.clone())
         .program(move |cx| {
             let name = name.clone();
             async move {
@@ -2748,21 +2662,18 @@ fn labelled_web(
     change: fn(spelter_kubernetes::Deployment) -> spelter_kubernetes::Deployment,
 ) -> spelter::App {
     let name = ns.to_owned();
-    Stack::new("labels")
-        .provide(Kubernetes::context(context()))
-        .state(state.clone())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let web = spelter_kubernetes::Deployment::new("web")
-                    .image(ALPINE)
-                    .port(8080)
-                    .writable_root()
-                    .command(["sh", "-c", SERVE]);
-                Namespace::existing(&cx, name).add(change(web));
-                Ok(())
-            }
-        })
+    test_stack("labels", state.clone()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let web = spelter_kubernetes::Deployment::new("web")
+                .image(ALPINE)
+                .port(8080)
+                .writable_root()
+                .command(["sh", "-c", SERVE]);
+            Namespace::existing(&cx, name).add(change(web));
+            Ok(())
+        }
+    })
 }
 
 /// The pods behind the web Service's ready endpoints.
@@ -2994,9 +2905,7 @@ async fn a_recreate_successor_stops_the_old_pods_before_its_own_start() -> Resul
 /// A rendered chart orders its objects this way.
 fn web_behind_its_service(ns: &str, state: &MemoryState, workload: bool) -> spelter::App {
     let name = ns.to_owned();
-    Stack::new("labels")
-        .provide(Kubernetes::context(context()))
-        .state(state.clone())
+    test_stack("labels", state.clone())
         .program(move |cx| {
             let name = name.clone();
             async move {
@@ -3217,23 +3126,20 @@ async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Resu
 
     // Another stack takes the free name with a Deployment of its own.
     let name = ns.clone();
-    let other = Stack::new("other")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let labels = json!({"app":"other"});
-                Namespace::existing(&cx, name).apply(
-                    "web",
-                    json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},
+    let other = test_stack("other", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let labels = json!({"app":"other"});
+            Namespace::existing(&cx, name).apply(
+                "web",
+                json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},
                         "spec":{"replicas":1,"selector":{"matchLabels":labels},
                             "template":{"metadata":{"labels":labels},"spec":{"containers":[
                                 {"name":"web","image":ALPINE,"command":["sh","-c",IDLE]}]}}}}),
-                )?;
-                Ok(())
-            }
-        });
+            )?;
+            Ok(())
+        }
+    });
     other.deploy(&options).await?;
     assert_eq!(ready_endpoints(&ns), old, "another stack released them");
     other.destroy(&options).await?;
@@ -3272,24 +3178,21 @@ async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
     let roots = roots.path().to_owned();
     let name = ns.clone();
     let options = Options::stage("test");
-    let app = Stack::new("image")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let (name, roots) = (name.clone(), roots.clone());
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?.destroy();
-                // The fixture's own program declares this job without the
-                // extra root, which the pod does not need to find it.
-                let image = kubernetes_fixture::image().ca_certificates(roots);
-                ns.add(
-                    spelter_kubernetes::Job::new("probe")
-                        .handler(kubernetes_fixture::probe)
-                        .build(image),
-                );
-                Ok(())
-            }
-        });
+    let app = test_stack("image", MemoryState::new()).program(move |cx| {
+        let (name, roots) = (name.clone(), roots.clone());
+        async move {
+            let ns = Namespace::dedicated(&cx, name)?.destroy();
+            // The fixture's own program declares this job without the
+            // extra root, which the pod does not need to find it.
+            let image = kubernetes_fixture::image().ca_certificates(roots);
+            ns.add(
+                spelter_kubernetes::Job::new("probe")
+                    .handler(kubernetes_fixture::probe)
+                    .build(image),
+            );
+            Ok(())
+        }
+    });
     let deployed = app.deploy(&options).await;
     let logs = kubectl(&[
         "-n",
@@ -3510,19 +3413,16 @@ async fn admission_substitution(
     kubectl(&["create", "namespace", &ns]);
     let name = ns.clone();
     let options = Options::stage("test");
-    let app = Stack::new("admit")
-        .provide(Kubernetes::context(context()))
-        .state(MemoryState::new())
-        .program(move |cx| {
-            let name = name.clone();
-            async move {
-                let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
-                let namespace = Namespace::existing(&cx, name);
-                namespace.config_map("page", [("title", "expected")])?;
-                namespace.add(Deployment::new("web").image(image).replicas(0));
-                Ok(())
-            }
-        });
+    let app = test_stack("admit", MemoryState::new()).program(move |cx| {
+        let name = name.clone();
+        async move {
+            let image = format!("test.invalid/web@sha256:{}", "a".repeat(64));
+            let namespace = Namespace::existing(&cx, name);
+            namespace.config_map("page", [("title", "expected")])?;
+            namespace.add(Deployment::new("web").image(image).replicas(0));
+            Ok(())
+        }
+    });
     let (_, review) = app.save_plan(&options).await?;
     // Change the cluster's admission policy *after* review. Only intercept
     // creates inside this test's own, otherwise empty namespace.
