@@ -73,6 +73,9 @@ pub enum Advice {
         /// Which deletion of it.
         deletion: Deletion,
     },
+    AllowReplacement {
+        id: String,
+    },
     /// The resource `id` no longer holds its object, and the stack can
     /// stop managing it without touching the object.
     Forget {
@@ -191,6 +194,9 @@ impl Advice {
                     "Say on {id} that its update may delete what goes with it, or change the update so that it keeps it"
                 ),
             },
+            Advice::AllowReplacement { id } => format!(
+                "First allow deletion on removal for {id} and deploy that change alone. Then make the change that replaces it"
+            ),
             Advice::Forget { id } => {
                 format!("To leave it and forget {id}, remove {id} from the stage's state")
             }

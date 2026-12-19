@@ -311,7 +311,7 @@ pub(super) fn more(book: &mut Book) {
                 established(&t, "widgets"),
                 Step::Deploy(vec![
                     obj("db", Some(&a), stateful_set(&t, "db", 1, "Delete", "Retain"), Some(Pol::Destroy)),
-                    obj("web", Some(&a), deployment(&t, "web", true, "x"), None),
+                    obj("web", Some(&a), deployment(&t, "web", true, "x"), Some(Pol::Destroy)),
                     obj("run", Some(&a), super::job(&t, "run", "x"), None),
                 ]),
             ],
@@ -350,7 +350,7 @@ pub(super) fn more(book: &mut Book) {
                 )),
             ],
             Op::Deploy(vec![obj("run", Some(&a), ttl, None)]),
-            "",
+            "ttl 0",
         );
         linger(book, 15);
         // C2. The CronJob controller deletes finished Jobs beyond its
@@ -437,7 +437,7 @@ pub(super) fn more(book: &mut Book) {
                 ),
                 obj("scaler", Some(&a), hpa, None),
             ]),
-            "refuse",
+            "(the data in it)",
         );
         linger(book, 45);
         // C5. The program leaves replicas to someone else: the forecast
@@ -479,7 +479,7 @@ pub(super) fn more(book: &mut Book) {
                 ]),
             ],
             Op::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 1, "Retain", "Delete"), None)]),
-            "refuse",
+            "(the data in it)",
         );
         linger(book, 10);
         // C7. An immutable ConfigMap whose data changes is replaced.
@@ -674,7 +674,7 @@ pub(super) fn more(book: &mut Book) {
                 Step::Bind(a.clone(), "files".into()),
             ],
             Op::Destroy,
-            "",
+            "held by stack",
         );
         // F2. Stack B's object names stack A's as owner.
         let t = book.tag();
@@ -696,7 +696,7 @@ pub(super) fn more(book: &mut Book) {
                 ),
             ],
             Op::Deploy(vec![]),
-            "",
+            "held by stack",
         );
     }
 
@@ -836,7 +836,7 @@ pub(super) fn more(book: &mut Book) {
             ),
             // Less than the review showed means gone already: a Secret that
             // merely stops going stops the apply.
-            "refuse",
+            "which the review showed going with it",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -860,6 +860,12 @@ pub(super) fn more(book: &mut Book) {
                 )],
                 vec![
                     kubectl(&["-n", &a, "scale", "statefulset/db", "--replicas=3"]),
+                    Step::Patch(
+                        "statefulset".into(),
+                        a.clone(),
+                        "db".into(),
+                        super::release_fields("apps/v1"),
+                    ),
                     kubectl(&[
                         "-n",
                         &a,
@@ -870,7 +876,7 @@ pub(super) fn more(book: &mut Book) {
                     ]),
                 ],
             ),
-            "refuse",
+            "would now also delete core/PersistentVolumeClaim/",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -891,7 +897,7 @@ pub(super) fn more(book: &mut Book) {
                     json!({"metadata":{"ownerReferences":[owner("v1","ConfigMap","configmaps",&a,"parent",false)]}}),
                 )],
             ),
-            "refuse",
+            "which the review did not show",
         );
     }
 
@@ -950,7 +956,7 @@ pub(super) fn more(book: &mut Book) {
                 Step::Bind(a.clone(), "l1".into()),
             ],
             Op::Deploy(vec![]),
-            "refuse",
+            "(the data in it)",
         );
     }
 
@@ -966,6 +972,12 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Create(live),
+                Step::Patch(
+                    "statefulset".into(),
+                    a.clone(),
+                    "db".into(),
+                    super::release_fields("apps/v1"),
+                ),
                 kubectl(&[
                     "-n",
                     &a,
@@ -981,7 +993,7 @@ pub(super) fn more(book: &mut Book) {
                 stateful_set(&t, "db", 1, "Retain", "Delete"),
                 None,
             )]),
-            "refuse",
+            "(the data in it)",
         );
         linger(book, 10);
     }
@@ -1039,13 +1051,13 @@ pub(super) fn more(book: &mut Book) {
             } else {
                 Op::Destroy
             },
-            "",
+            "go",
         );
     }
 
     // O. The cluster changes between a deploy's approval and its apply:
     // the update asks again just before it is made.
-    for (made, expect) in [(true, "refuse"), (false, "go")] {
+    for (made, expect) in [(true, "which the plan did not show"), (false, "go")] {
         let t = book.tag();
         let a = format!("{t}-a");
         let note = secret(
@@ -1116,7 +1128,7 @@ pub(super) fn more(book: &mut Book) {
                 Step::Bind(a.clone(), "files".into()),
             ],
             Op::Deploy(vec![]),
-            "refuse",
+            "(the data in it)",
         );
     }
 

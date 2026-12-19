@@ -350,6 +350,8 @@ pub struct Delete<'a> {
 /// plan says under it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Contents {
+    #[serde(skip)]
+    pub recheck: bool,
     /// Every other object that the service deletes along with it and that
     /// someone could miss, such as what is in a namespace, each once.
     /// Leave out what the service made for the object by itself and nobody
@@ -635,7 +637,11 @@ pub trait Provider: Send + Sync + 'static {
     /// asked again no longer takes them; that may only mean they are gone
     /// already. One being deleted already is gone. The default answers
     /// that each is there, so that the deletion is refused.
-    fn exists<'a>(&'a self, addresses: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>>> {
+    fn exists<'a>(
+        &'a self,
+        _destination: Option<&'a str>,
+        addresses: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<bool>>> {
         Box::pin(async move { Ok(vec![true; addresses.len()]) })
     }
 

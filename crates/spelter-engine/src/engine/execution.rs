@@ -73,25 +73,50 @@ fn shown(changes: &[Change]) -> BTreeSet<Going> {
 fn named(changes: &[Change]) -> BTreeMap<(String, String), Vec<Going>> {
     let mut named: BTreeMap<(String, String), Vec<Going>> = BTreeMap::new();
     for change in changes {
-        for line in &change.lines {
-            let crate::plan::Line::Goes {
-                generation,
-                what: crate::plan::Gone::Object(object),
-            } = line
-            else {
-                continue;
-            };
-            let (place, _) = change.generation(generation);
-            named
-                .entry((change.id.clone(), generation.clone()))
-                .or_default()
-                .push(Going::Object(
-                    object.destination.clone().or(place),
-                    object.address.clone(),
-                ));
+        for (_, generation, loss) in change.losses() {
+            if matches!(loss, Going::Object(..)) {
+                named
+                    .entry((change.id.clone(), generation.to_owned()))
+                    .or_default()
+                    .push(loss);
+            }
         }
     }
     named
+}
+
+impl Engine<'_> {
+    pub(super) async fn still_there(
+        &self,
+        id: &str,
+        provider: &dyn Provider,
+        place: Option<&str>,
+        left: &[Going],
+    ) -> Result<Vec<String>> {
+        let mut here = Vec::new();
+        let mut stays = Vec::new();
+        for object in left {
+            match object {
+                Going::Object(at, address) if at.as_deref() == place => here.push(address.clone()),
+                _ => stays.push(object.to_string()),
+            }
+        }
+        if !here.is_empty() {
+            let there = self.patiently(id, || provider.exists(place, &here)).await?;
+            if there.len() != here.len() {
+                return Err(Error::conflict(format!(
+                    "{id} could not check every object the plan showed going. Plan again"
+                )));
+            }
+            stays.extend(
+                here.into_iter()
+                    .zip(there)
+                    .filter(|(_, there)| *there)
+                    .map(|(address, _)| address),
+            );
+        }
+        Ok(stays)
+    }
 }
 
 impl Rows<'_> {
@@ -179,37 +204,18 @@ impl Rows<'_> {
             )));
         }
         let now: BTreeSet<&Going> = now.iter().map(|(going, _)| going).collect();
-        let left: Vec<&Going> = self
+        let left: Vec<Going> = self
             .named
             .get(&(id.to_owned(), generation.to_owned()))
             .into_iter()
             .flatten()
             .filter(|going| !now.contains(going))
+            .cloned()
             .collect();
         if left.is_empty() {
             return Ok(());
         }
-        // Only the provider of this destination can say whether an object
-        // there is gone; what is elsewhere is taken to be there.
-        let here: Vec<String> = left
-            .iter()
-            .filter_map(|going| match going {
-                Going::Object(at, address) if at.as_deref() == place => Some(address.clone()),
-                _ => None,
-            })
-            .collect();
-        let there = self.engine.patiently(id, || provider.exists(&here)).await?;
-        let mut stays: Vec<String> = here
-            .iter()
-            .zip(there)
-            .filter(|(_, there)| *there)
-            .map(|(address, _)| address.clone())
-            .collect();
-        stays.extend(
-            left.iter()
-                .filter(|going| !matches!(going, Going::Object(at, _) if at.as_deref() == place))
-                .map(|going| going.to_string()),
-        );
+        let stays = self.engine.still_there(id, provider, place, &left).await?;
         if !stays.is_empty() {
             return Err(Error::conflict(format!(
                 "{doing} would now leave {}, which the plan showed going with it. Plan again",
@@ -397,6 +403,7 @@ impl Engine<'_> {
                 prior,
                 decision.delete_first,
                 generations,
+                None,
             )
             .await?;
         if target.instance != decision.instance {
@@ -732,7 +739,14 @@ impl Engine<'_> {
                 because: blocker,
             });
         };
-        walk(&graph, self.options.concurrency, visit, skipped).await;
+        walk(
+            &graph,
+            self.options.concurrency,
+            |i| work.decided[i].takes.recheck,
+            visit,
+            skipped,
+        )
+        .await;
 
         let declared: BTreeSet<&str> = document
             .resources

@@ -246,6 +246,7 @@ enum Visit {
 async fn walk<'a>(
     graph: &Graph,
     limit: usize,
+    exclusive_write: impl Fn(usize) -> bool,
     mut visit: impl FnMut(usize) -> LocalBoxFuture<'a, bool>,
     mut skipped: impl FnMut(usize, usize),
 ) -> Vec<Visit> {
@@ -277,7 +278,7 @@ async fn walk<'a>(
             }
             // A checkpoint atomically replaces the whole stage. Drain in-flight
             // writes first, then hold new ones until the checkpoint finishes.
-            let exclusive = graph.checkpoint(i).is_some();
+            let exclusive = graph.checkpoint(i).is_some() || exclusive_write(i);
             if exclusive && !running.is_empty() {
                 ready.push_front(i);
                 break;
@@ -359,15 +360,20 @@ fn can_settle(row: &Row, resource: &Resource) -> bool {
     !interrupted(row) && row.current().provider() == &resource.provider
 }
 
-/// A replacement at the address of the object it replaces must delete that
-/// object first. That cannot be done for an object that is to be kept.
-fn overwrites_what_it_replaces() -> Error {
-    Error::conflict(
-        "the replacement would overwrite its current physical object; choose a different name",
-    )
-}
-
 impl Engine<'_> {
+    fn kept_replacement(&self, id: &str, notes: &[String]) -> Error {
+        let advice = (self.options.advise)(&Advice::AllowReplacement { id: id.into() });
+        let mut reason = format!(
+            "Replacing {id} at the same address would delete it first. The program keeps it on removal, so it cannot be replaced."
+        );
+        for note in notes {
+            reason.push(' ');
+            reason.push_str(note.trim_end_matches('.'));
+            reason.push('.');
+        }
+        Error::conflict(format!("{reason} {advice}"))
+    }
+
     /// A protected resource cannot be deleted or replaced.
     pub(crate) fn protected(&self, action: &str) -> Error {
         let advice = (self.options.advise)(&Advice::Unprotect);
@@ -843,11 +849,14 @@ impl<'e> Engine<'e> {
         // (UID, URL, etc.) cannot be used to forecast this attempt. Still let
         // the provider request a replacement for a change of identity.
         if absent && !matches!(planned.effect, Effect::Replace { .. }) {
+            let forecast = self.foresee(identity, provider, veiled, false).await?;
+            diff.notes = forecast.notes;
+            diff.takes = forecast.takes;
             return Ok(Settled {
                 action: Action::Create,
                 conditional: false,
                 delete_first: false,
-                attrs: self.foresee(identity, provider, veiled, false).await?.0,
+                attrs: forecast.attrs,
                 diff,
             });
         }
@@ -927,7 +936,7 @@ impl<'e> Engine<'e> {
         provider: &dyn Provider,
         inputs: &Inputs<Veil>,
         adopting: bool,
-    ) -> Result<(Partial, spelter_core::Contents)> {
+    ) -> Result<spelter_core::Planned> {
         let planned = self
             .patiently(identity.id, || {
                 provider.plan(PlanRequest {
@@ -941,7 +950,7 @@ impl<'e> Engine<'e> {
             })
             .await?;
         self.check_forecast(&planned.attrs)?;
-        Ok((planned.attrs, planned.takes))
+        Ok(planned)
     }
 
     /// Select the physical generation *before* recording intent or deleting
@@ -959,6 +968,7 @@ impl<'e> Engine<'e> {
         row: Option<&Row>,
         delete_first: bool,
         generations: &Generations,
+        forecast: Option<(&Inputs<Veil>, &[String])>,
     ) -> Result<Target> {
         let mut identity = candidate;
         // The retiring generation can own the very address we are about
@@ -1040,7 +1050,33 @@ impl<'e> Engine<'e> {
                         // meets below. Retention may have been turned on
                         // since the crash, and the old object is still there.
                         if row.retain() || resource.on_removal.retains() {
-                            return Err(overwrites_what_it_replaces());
+                            let mut notes = Vec::new();
+                            if let Some((inputs, _)) = forecast
+                                && let Some(attrs) = old.attrs()
+                            {
+                                let prior = Inputs {
+                                    props: old.props().clone(),
+                                    ..Default::default()
+                                };
+                                let changes = diff(&prior, inputs);
+                                if let Ok(planned) = provider
+                                    .plan(PlanRequest {
+                                        identity: previous,
+                                        adopting: false,
+                                        protected: row.protect() || resource.protect,
+                                        prior: Some(Prior {
+                                            inputs: &prior,
+                                            attrs,
+                                        }),
+                                        inputs,
+                                        differences: &changes.differences,
+                                    })
+                                    .await
+                                {
+                                    notes = planned.notes;
+                                }
+                            }
+                            return Err(self.kept_replacement(candidate.id, &notes));
                         }
                         retiring = Some(Observe {
                             identity: previous,
@@ -1055,8 +1091,16 @@ impl<'e> Engine<'e> {
                 }
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
-                    if !delete_first || row.retain() || resource.on_removal.retains() {
-                        return Err(overwrites_what_it_replaces());
+                    if !delete_first {
+                        return Err(Error::conflict(
+                            "the replacement would overwrite its current physical object; choose a different name",
+                        ));
+                    }
+                    if row.retain() || resource.on_removal.retains() {
+                        return Err(self.kept_replacement(
+                            candidate.id,
+                            forecast.map_or(&[], |(_, notes)| notes),
+                        ));
                     }
                     retiring = Some(Observe {
                         identity: current,

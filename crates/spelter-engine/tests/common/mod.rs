@@ -57,6 +57,7 @@ pub struct CloudState {
     pub foresees_nothing: bool,
     pub forecasts_secret: bool,
     pub delete_first: bool,
+    pub refuse_delete: bool,
     pub applied_with_attrs: Vec<String>,
     pub updates_with_prior: Vec<String>,
     pub in_flight: usize,
@@ -328,7 +329,11 @@ impl Provider for Cloud {
     }
 
     /// Whether each widget is still in the cloud.
-    fn exists<'a>(&'a self, addresses: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>>> {
+    fn exists<'a>(
+        &'a self,
+        _destination: Option<&'a str>,
+        addresses: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<bool>>> {
         Box::pin(async move {
             let cloud = self.state();
             Ok(addresses
@@ -426,7 +431,13 @@ impl Provider for Cloud {
                     ("size".to_string(), size),
                 ])),
                 // A widget can say something about a change to it.
-                notes: match props.get("note") {
+                notes: match props.get("note").or_else(|| {
+                    if request.prior.is_none() {
+                        props.get("creationNote")
+                    } else {
+                        None
+                    }
+                }) {
                     Some(Tree::String(note)) => vec![note.clone()],
                     _ => Vec::new(),
                 },
@@ -437,15 +448,24 @@ impl Provider for Cloud {
                     Some(Tree::String(name)) => {
                         let cloud = self.state();
                         spelter_core::Contents {
+                            recheck: props.get("recheck") == Some(&Tree::Bool(true)),
                             objects: cloud
                                 .takes
                                 .get(name.as_str())
                                 .into_iter()
                                 .flatten()
                                 .filter_map(|taken| {
+                                    if !request.adopting && cloud.replaced.contains(name) {
+                                        return None;
+                                    }
                                     let widget = cloud.widgets.get(taken)?;
                                     Some(spelter_core::Inside {
                                         loses: widget.holds.clone(),
+                                        with: widget.with.clone(),
+                                        held: cloud.held.get(taken).cloned(),
+                                        acts: cloud.acts.get(taken).cloned().unwrap_or_default(),
+                                        destination: (props.get("far") == Some(&Tree::Bool(true)))
+                                            .then(|| "far".to_owned()),
                                         ..spelter_core::Inside::at(format!(
                                             "{}{taken}",
                                             cloud.namespace
@@ -553,6 +573,9 @@ impl Provider for Cloud {
         Box::pin(async move {
             let name = name_of(request.props, &request.identity);
             let mut cloud = self.state();
+            if cloud.refuse_delete {
+                return Err(spelter_core::Error::conflict("deletion interrupted"));
+            }
             cloud.log.push(format!("delete {}", request.identity.id));
             cloud.widgets.remove(&name);
             if request.props.get("container") == Some(&Tree::Bool(true)) {

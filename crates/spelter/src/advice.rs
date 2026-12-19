@@ -59,6 +59,9 @@ pub(crate) fn rust(advice: &Advice) -> String {
                 "Write .destroy() on {id} to let its update delete what goes with it, or change the update so that it keeps it"
             ),
         },
+        Advice::AllowReplacement { id } => format!(
+            "First put .destroy() on {id} and deploy that change alone. Then make the change that replaces it"
+        ),
         Advice::Forget { id } => {
             format!("To leave it and forget {id}: cargo spelter state delete {id}")
         }
@@ -137,6 +140,7 @@ mod tests {
                 id: "moved".into(),
                 old: "data".into(),
             },
+            Advice::AllowReplacement { id: "data".into() },
             Advice::Forget { id: "data".into() },
             Advice::Unprotect,
             Advice::Adopt { kept: false },

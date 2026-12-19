@@ -256,7 +256,6 @@ pub enum Stop {
         /// The protected resource.
         by: String,
     },
-    /// It would wait for ever for an object that would still be there.
     Waits(spelter_core::Inside),
     /// It would delete an object that another stack holds.
     Held(spelter_core::Inside),
@@ -294,10 +293,7 @@ pub enum Line {
 /// An object that goes with another, in words: its address, where it is
 /// when that is elsewhere, and that this stack does not declare it.
 fn undeclared(object: &spelter_core::Inside) -> String {
-    let mut words = object.address.clone();
-    if let Some(place) = &object.destination {
-        words.push_str(&format!(" at {place}"));
-    }
+    let mut words = placed(object);
     words.push_str(", not declared by this stack");
     if let Some(what) = &object.loses {
         words.push_str(&format!(", and {what}"));
@@ -328,7 +324,7 @@ fn unseen(what: &spelter_core::Unseen) -> String {
 }
 
 /// An object and where it is, when that is elsewhere.
-fn placed(object: &spelter_core::Inside) -> String {
+pub(crate) fn placed(object: &spelter_core::Inside) -> String {
     match &object.destination {
         Some(place) => format!("{} at {place}", object.address),
         None => object.address.clone(),
@@ -351,43 +347,36 @@ impl Line {
     /// `action`, without color.
     pub fn text(&self, action: Action) -> String {
         match self {
-            Line::Goes { what, .. } => match what {
-                // The engine never carries anything from one generation to
-                // the next, whatever the provider: say so, so a reviewer
-                // does not take a replacement for a move.
-                Gone::Loses(what) if action == Action::Replace => {
-                    format!("this also deletes {what}; none of it is copied to the replacement")
+            Line::Goes { what, .. } | Line::OnRemoval(what) => {
+                let later = matches!(self, Line::OnRemoval(_));
+                let subject = if later { "removing it then" } else { "this" };
+                match what {
+                    Gone::Loses(what) if !later && action == Action::Replace => {
+                        format!("this also deletes {what}; none of it is copied to the replacement")
+                    }
+                    Gone::Loses(what) => format!("{subject} also deletes {what}"),
+                    Gone::Object(object) => {
+                        format!("{subject} also deletes {}", undeclared(object))
+                    }
+                    Gone::Unseen(what) => format!("{subject} also deletes {}", unseen(what)),
+                    Gone::Spared(what) if later => format!(
+                        "removing it then takes only what is named, and {}",
+                        spared(what)
+                    ),
+                    Gone::Spared(what) => {
+                        format!("only what is named goes with it, and {}", spared(what))
+                    }
+                    Gone::Acts(act) => {
+                        let trigger = if later { subject } else { "deletion" };
+                        format!(
+                            "{trigger} triggers {act}. What its controller then does is outside this plan"
+                        )
+                    }
                 }
-                Gone::Loses(what) => format!("this also deletes {what}"),
-                Gone::Object(object) => format!("this also deletes {}", undeclared(object)),
-                Gone::Unseen(what) => format!("this also deletes {}", unseen(what)),
-                Gone::Spared(what) => {
-                    format!("only what is named goes with it, and {}", spared(what))
-                }
-                Gone::Acts(act) => {
-                    format!("its controller acts when it goes: {act}; what that does is not shown")
-                }
-            },
-            Line::OnRemoval(what) => match what {
-                Gone::Loses(what) => format!("removing it then also deletes {what}"),
-                Gone::Object(object) => {
-                    format!("removing it then also deletes {}", undeclared(object))
-                }
-                Gone::Unseen(what) => format!("removing it then also deletes {}", unseen(what)),
-                Gone::Spared(what) => format!(
-                    "removing it then takes only what is named, and {}",
-                    spared(what)
-                ),
-                Gone::Acts(act) => format!(
-                    "removing it then, its controller acts as it goes: {act}; what that does is not shown"
-                ),
-            },
+            }
             Line::Stops(stop) => match stop {
                 Stop::Kept { object, by } => {
-                    let mut address = object.address.clone();
-                    if let Some(place) = &object.destination {
-                        address.push_str(&format!(" at {place}"));
-                    }
+                    let address = placed(object);
                     format!(
                         "removing it then is refused: it would also delete {address}, which this stack keeps as {by}"
                     )
@@ -404,7 +393,7 @@ impl Line {
                     format!("removing it then is refused: {by}: {}", protected("delete"))
                 }
                 Stop::Waits(object) => format!(
-                    "removing it then is refused: it would wait for ever for {}, which would still be there",
+                    "it cannot be deleted while {} is still there",
                     placed(object)
                 ),
                 Stop::Held(object) => format!(
@@ -591,20 +580,24 @@ impl Change {
 
     /// What the change shows going with the generations it deletes.
     pub(crate) fn going(&self) -> impl Iterator<Item = Going> {
+        self.losses().map(|(_, _, loss)| loss)
+    }
+
+    pub(crate) fn losses(&self) -> impl Iterator<Item = (&Line, &str, Going)> {
         self.lines.iter().filter_map(|line| {
             let Line::Goes { generation, what } = line else {
                 return None;
             };
             let (place, own) = self.generation(generation);
-            match what {
-                Gone::Object(object) => Some(Going::Object(
-                    object.destination.clone().or(place),
-                    object.address.clone(),
-                )),
-                Gone::Unseen(what) => Some(Going::Unseen(what.what.clone())),
-                Gone::Acts(act) => Some(Going::Acts(place, own, act.clone())),
-                Gone::Loses(_) | Gone::Spared(_) => None,
-            }
+            let loss = match what {
+                Gone::Object(object) => {
+                    Going::Object(object.destination.clone().or(place), object.address.clone())
+                }
+                Gone::Unseen(what) => Going::Unseen(what.what.clone()),
+                Gone::Acts(act) => Going::Acts(place, own, act.clone()),
+                Gone::Loses(_) | Gone::Spared(_) => return None,
+            };
+            Some((line, generation.as_str(), loss))
         })
     }
 
@@ -740,15 +733,6 @@ impl Change {
                 line.push_str(&format!(" at {place}"));
             }
             text.push_str(&format!("    {line}\n"));
-        }
-        if !self.after.is_empty() {
-            text.push_str(&format!(
-                "    {}\n",
-                paint.dim(&format!(
-                    "deleted after {}, which let go of what it takes",
-                    self.after.join(", ")
-                ))
-            ));
         }
         // Each thing is said once, though several generations that go hold
         // the same: one sentence for what goes, under the removals. Many
@@ -1516,6 +1500,11 @@ mod tests {
             held: None,
             acts: Vec::new(),
         };
+        assert_eq!(
+            Line::Stops(Stop::Waits(object(None, Some("kubernetes://elsewhere"))))
+                .text(Action::Update),
+            format!("it cannot be deleted while {claim} at kubernetes://elsewhere is still there")
+        );
         let volume = Some("the data in its volume");
         let widgets = spelter_core::Unseen {
             what: "the Widget objects (widgets.probe.example) in namespace ns".into(),

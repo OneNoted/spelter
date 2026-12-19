@@ -86,7 +86,7 @@ saving the reply.
 | `delete` | Use the recorded address and guard against another owner's replacement. An already missing object is a successful deletion. |
 | `holds` | Say what deleting the object destroys of its own, from the props alone, in words that finish "this also deletes ...": "its log history". A plan prints it wherever it deletes or replaces the object, and refuses nothing for it: it is said, never decided. A loss that must be refused without the program's word goes in `contents`. |
 | `contents` | Report what else the service deletes along with the object, deleted for the reason the request gives: every other object someone could miss, what could not be looked into, what the deletion waits for, and what acts on the object as it goes. Read the service; never write; never refuse. See [what goes with a deletion](#say-what-goes-with-a-deletion). The default is nothing. |
-| `exists` | Say whether each object at the given addresses, which `contents` reported, is still there. A deletion asked again that no longer takes what the plan named may go ahead only for what is gone. The default answers that each is there. |
+| `exists` | Return one answer per address in order, at the requested destination. A deletion or write may take less only when the omitted objects are already gone. The engine treats objects at other destinations as still present, as does the default for every address. |
 | `list` | Enumerate visible objects across all pages when supported. |
 
 `Error::not_ready` requests a retry. Return a conflict for a failed
@@ -150,16 +150,17 @@ names with matching generations.
 
 ### Say what goes with a deletion
 
-Some services delete other objects along with one: a Kubernetes namespace
-takes everything in it, a definition its custom resources, a claim its
-volume. Some writes delete too: a StatefulSet's scale-down takes the
-claims of the ordinals it drops, and a lower history limit the oldest
-revisions. A provider reports this, and the engine decides. The guarantee
-is that what a plan shows is exactly what the deploy deletes: every object
-that goes is named once, and nothing else goes. It covers what Spelter
-deletes and what the service deletes with it, and what an object's own
-controller deletes because of what the program writes to it; what another
-controller does later is outside it, and a provider's guide says so.
+A service may delete more than the object a program removes. A namespace
+takes its contents. A write can also delete objects, such as claims lost
+when a StatefulSet scales down. State exactly what your provider covers in
+its guide and which controller actions remain outside that promise.
+
+If a provider says nothing about a deletion or a write, the engine takes
+it to delete nothing else. Before relying on that default, check the
+service's ownership and containment rules, reclaim policies and controller
+actions on creates, updates, adoptions, retries and replacements. Check
+against real objects before and after each operation, including objects
+the stack did not create.
 
 - `holds` says what deleting the object destroys of its own, from its
   props alone, in a few words that finish "this also deletes ...": "its
@@ -184,6 +185,9 @@ controller does later is outside it, and a provider's guide says so.
   not the program's props. The object itself stays; one the write has the
   service delete itself is reported at its own address, and the plan,
   which keeps it, refuses.
+- Call `Forecast::recheck()` when an earlier write could make this write
+  delete something new, even on a create that currently takes nothing.
+  The second look costs the provider one more forecast per write.
 - An `Inside` has the object's physical address, in exactly the form its
   own `physical_key` gives, and its `destination` when that is not the
   deleted object's. Make both with one function. Its `loses` says what
@@ -210,32 +214,35 @@ controller does later is outside it, and a provider's guide says so.
   the same thing, such as a kind or an API group, never an error message,
   and `why`. A saved plan and the check just before a deletion compare
   `what` alone. Report a refusal that will stand, such as a forbidden
-  list, as unseen. A read that failed for a while is an error: return it,
-  and the plan fails and can be tried again. A provider that can delete
+  list, as unseen. Bound retries on a stalled read. If you can identify
+  exactly what remains unknown, report it and the reason. Otherwise
+  return the error so the plan can be tried again. A provider that can delete
   so that nothing it could not see follows, as Kubernetes does with
   `Orphan`, reports that as `spared` instead, and must then delete just
   so.
-- A deletion that the service makes wait for another object, such as a
-  volume a claim is bound to, reports that object in `waits`. A plan that
-  does not delete it is refused rather than left waiting.
+- If another object blocks deletion, report that object in `waits`.
+  Whether the service waits or rejects the request immediately, the
+  plan must also delete that object.
 - Answer in the same order every time. The engine asks for every deletion
   of a plan at once, so a provider can serve several from one read; it
-  asks again, alone, just before a deletion or a write. What it reports
+  asks again before deletion and before a write to an existing object,
+  a create that takes something or a flagged create. What it reports
   then and the plan did not show is refused, and so is what the plan
   showed that it no longer reports, unless `exists` says it is gone.
 
 Spelter matches each object at its own destination, or the destination of
 what it goes with, and decides in four tiers. An object the plan keeps,
 declares or forgets refuses the deletion, naming both. One that holds data
-goes only if a deletion or update in the plan that takes it carries the
+goes only if a deletion or write in the plan that takes it carries the
 program's word on its resource: `.destroy()` in the Rust SDK, recorded in
 state as the resource's removal choice. What could not be looked into goes
 only with the word on the deletion that reports it, or on one it goes
 with. Anything else is named under the change and goes: approving the plan
-is the consent. For a replacement and an update the program's current word
-counts, since it still declares the resource; for a removal and a stage
-destroy, the word state recorded. A scope's policy or a type's default is
-not that word. A plan that only changes the choice says what a later
+is the consent. For a replacement or a write, the current declaration
+decides what may go with it. To replace the resource at its own address,
+both the recorded policy and the current declaration must allow deletion.
+For a removal or a stage destroy the recorded word counts. A scope's
+policy or a type's default is not that word. A plan that only changes the choice says what a later
 destroy will take, or that it will be refused and why, decided as that
 destroy would decide it, and refuses nothing. A saved plan records whether
 it destroys the stage, and applies if it takes what its review showed or

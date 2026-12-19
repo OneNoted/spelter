@@ -12,6 +12,11 @@ fn labels(tag: &str) -> Value {
     json!({ "review-scenario": tag })
 }
 
+fn release_fields(api: &str) -> Value {
+    json!({"metadata":{"managedFields":[{"manager":"fixture","operation":"Update","apiVersion":api,
+        "fieldsType":"FieldsV1","fieldsV1":{"f:metadata":{"f:labels":{"f:review-scenario":{}}}}}]}})
+}
+
 fn meta(tag: &str, name: &str, ns: Option<&str>, owners: Value) -> Value {
     let mut m = json!({"name": name, "labels": labels(tag)});
     if let Some(ns) = ns {
@@ -96,11 +101,15 @@ fn deployment(tag: &str, name: &str, ephemeral: bool, selector: &str) -> Value {
 
 fn stateful_set(tag: &str, name: &str, replicas: u32, deleted: &str, scaled: &str) -> Value {
     let l = json!({"app": name});
+    let mut files = container(&["files"]);
+    files["image"] = json!(
+        "docker.io/library/alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
+    );
     json!({"apiVersion":"apps/v1","kind":"StatefulSet","metadata": meta(tag, name, None, Value::Null),
         "spec":{"replicas":replicas,"serviceName":name,"selector":{"matchLabels":l},
             "persistentVolumeClaimRetentionPolicy":{"whenDeleted":deleted,"whenScaled":scaled},
             "template":{"metadata":{"labels":l},"spec":{"terminationGracePeriodSeconds":0,
-                "containers":[container(&["files"])]}},
+                "containers":[files]}},
             "volumeClaimTemplates":[{"metadata":{"name":"files"},"spec":{
                 "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}]}})
 }
@@ -170,8 +179,36 @@ impl Book {
     fn add(&mut self, name: impl Into<String>, setup: Vec<Step>, op: Op, expect: &'static str) {
         let tag = self.tag();
         self.all.push(Scenario {
-            name: name.into(),
+            name: format!(
+                "[{}] {}",
+                match self.all.len() + 1 {
+                    35..=37
+                    | 87
+                    | 90..=92
+                    | 94
+                    | 117..=119
+                    | 121
+                    | 134
+                    | 139
+                    | 143
+                    | 144
+                    | 152
+                    | 165..=170
+                    | 173..=177
+                    | 187
+                    | 193
+                    | 194
+                    | 197..=203 => "claims and volumes on writes",
+                    114 | 153 | 161..=164 => "Job lifetime",
+                    93 | 115 | 116 | 149..=151 | 154..=160 | 171 | 172 => "controller replacement",
+                    85 | 97 | 140..=142 => "finalizers",
+                    _ => "deletion and cascade",
+                },
+                name.into()
+            ),
             tag,
+            bound: None,
+            check_files: false,
             setup,
             op,
             expect,
@@ -183,6 +220,8 @@ impl Book {
 
 #[path = "review.rs"]
 mod review;
+#[path = "review6.rs"]
+mod review6;
 #[path = "scope.rs"]
 mod scope;
 
@@ -237,7 +276,11 @@ pub fn all() -> Vec<Scenario> {
                 Step::Bind(a.clone(), "files".into()),
             ],
             Op::Destroy,
-            if ns_pol.is_some() { "go" } else { "refuse" },
+            if ns_pol.is_some() {
+                "go"
+            } else {
+                "(the data in it)"
+            },
         );
         // 1c. a Deployment with a generic ephemeral volume.
         let t = book.tag();
@@ -253,7 +296,11 @@ pub fn all() -> Vec<Scenario> {
             ),
             vec![Step::Deploy(v1)],
             Op::Destroy,
-            "go",
+            if ns_pol.is_some() {
+                "go"
+            } else {
+                "(the data in it)"
+            },
         );
         // 1d. a ClusterRoleBinding made by hand, owned by the namespace.
         let t = book.tag();
@@ -435,7 +482,11 @@ pub fn all() -> Vec<Scenario> {
                 Step::Bind(a.clone(), "deep".into()),
             ],
             Op::Deploy(vec![]),
-            if pol.is_some() { "go" } else { "refuse" },
+            if pol.is_some() {
+                "go"
+            } else {
+                "(the data in it)"
+            },
         );
     }
     {
@@ -569,7 +620,7 @@ pub fn all() -> Vec<Scenario> {
                     json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false)]}})),
             ],
             Op::Deploy(vec![]),
-            "refuse",
+            "(the data in it)",
         );
         // 2j. a bare Pod with a generic ephemeral volume.
         let t = book.tag();
@@ -578,7 +629,12 @@ pub fn all() -> Vec<Scenario> {
             "remove Pod with ephemeral volume",
             vec![
                 Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj("runner", Some(&a), pod(&t, "runner", true), None)]),
+                Step::Deploy(vec![obj(
+                    "runner",
+                    Some(&a),
+                    pod(&t, "runner", true),
+                    Some(Pol::Destroy),
+                )]),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -598,7 +654,7 @@ pub fn all() -> Vec<Scenario> {
                     json!({"metadata":{"ownerReferences":[owner("v1","ConfigMap","configmaps",&a,"a",false)]}})),
             ],
             Op::Deploy(vec![obj("b", Some(&a), cm(&t, "b", None, vec![]), None)]),
-            "refuse",
+            "the plan declares that object",
         );
         // 2l. the same, as a partial deploy that replaces A.
         let t = book.tag();
@@ -621,7 +677,7 @@ pub fn all() -> Vec<Scenario> {
                 ],
                 vec!["a".into()],
             ),
-            "refuse",
+            "the plan keeps that object as b",
         );
         // 2m. a Service declared, a selectorless one's hand-made slice.
         let t = book.tag();
@@ -673,7 +729,7 @@ pub fn all() -> Vec<Scenario> {
         );
     }
     for (scaled, pol, expect) in [
-        ("Delete", None, "refuse"),
+        ("Delete", None, "(the data in it)"),
         ("Delete", Some(Pol::Destroy), "go"),
         ("Retain", None, "go"),
     ] {
@@ -735,7 +791,7 @@ pub fn all() -> Vec<Scenario> {
                 ),
             ])],
             Op::Destroy,
-            "refuse",
+            "the plan keeps that object",
         );
     }
 
@@ -947,7 +1003,7 @@ pub fn all() -> Vec<Scenario> {
                 cr(&t, "Widget", "w", None, vec![]),
                 None,
             )]),
-            "refuse",
+            "the plan declares that object",
         );
     }
 
@@ -1020,7 +1076,7 @@ pub fn all() -> Vec<Scenario> {
             Op::Deploy(vec![]),
             // Kubernetes keeps a volume while a claim is bound to it, and
             // the plan keeps the claim: it would wait for ever.
-            "refuse",
+            "cannot be deleted while",
         );
 
         let t = book.tag();
@@ -1062,7 +1118,7 @@ pub fn all() -> Vec<Scenario> {
         let t = book.tag();
         let a = format!("{t}-a");
         book.add(
-            "remove bundle: ConfigMap and Deployment",
+            "remove bundle: ConfigMap and Deployment with an ephemeral volume, no word",
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![Decl::Bundle {
@@ -1076,7 +1132,7 @@ pub fn all() -> Vec<Scenario> {
                 }]),
             ],
             Op::Deploy(vec![]),
-            "go",
+            "(the data in it)",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -1198,7 +1254,7 @@ pub fn all() -> Vec<Scenario> {
             let a = format!("{t}-a");
             book.add(
                 format!(
-                    "replace Deployment (selector change, same name) {}: Secret owned by it",
+                    "replace Deployment (selector change, same name) {}: owned Secret and an ephemeral volume",
                     word(pol)
                 ),
                 vec![
@@ -1229,7 +1285,7 @@ pub fn all() -> Vec<Scenario> {
                     deployment(&t, "web", true, "green"),
                     pol,
                 )]),
-                "go",
+                if pol.is_some() { "go" } else { "(the data in it)" },
             );
         }
         let t = book.tag();
@@ -1269,7 +1325,7 @@ pub fn all() -> Vec<Scenario> {
         let t = book.tag();
         let a = format!("{t}-a");
         book.add(
-            "change kind under one ID: Deployment becomes a Job",
+            "change kind under one ID: Deployment with an ephemeral volume becomes a Job, no word",
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj(
@@ -1293,7 +1349,7 @@ pub fn all() -> Vec<Scenario> {
                 )),
             ],
             Op::Deploy(vec![obj("work", Some(&a), job(&t, "work", "x"), None)]),
-            "go",
+            "(the data in it)",
         );
     }
 
@@ -1321,7 +1377,7 @@ pub fn all() -> Vec<Scenario> {
                     vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
                 ))],
             ),
-            "refuse",
+            "which the review did not show",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -1335,7 +1391,7 @@ pub fn all() -> Vec<Scenario> {
                 Step::Create(pvc(&t, "late", Some(&a), vec![])),
                 Step::Bind(a.clone(), "late".into()),
             ]),
-            "refuse",
+            "which the review did not show",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -1346,7 +1402,7 @@ pub fn all() -> Vec<Scenario> {
                 obj("page", Some(&a), cm(&t, "page", None, vec![]), None),
             ])],
             Op::SavedDestroy(vec![Step::Create(secret(&t, "late", &a, vec![]))]),
-            "refuse",
+            "which the review did not show",
         );
         let t = book.tag();
         let a = format!("{t}-a");
@@ -1467,7 +1523,7 @@ pub fn all() -> Vec<Scenario> {
                     "metadata": meta(&t, &format!("{t}-sidecar"), None, Value::Null),
                     "spec":{"policyName":format!("{t}-sidecar"),"matchResources":{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":a}}}}})),
                 Step::Sleep(2),
-                Step::Deploy(vec![obj("web", Some(&a), deployment(&t, "web", true, "x"), None), obj("runner", Some(&a), pod(&t, "runner", false), None)]),
+                Step::Deploy(vec![obj("web", Some(&a), deployment(&t, "web", true, "x"), Some(Pol::Destroy)), obj("runner", Some(&a), pod(&t, "runner", false), None)]),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -1651,7 +1707,7 @@ pub fn all() -> Vec<Scenario> {
                 stateful_set(&t, "db", 0, "Retain", "Delete"),
                 None,
             )]),
-            "refuse",
+            "(the data in it)",
         );
         // Change only the retention policy of a StatefulSet: Retain to Delete.
         let t = book.tag();
@@ -1677,22 +1733,21 @@ pub fn all() -> Vec<Scenario> {
             Op::Deploy(vec![]),
             "go",
         );
-        // A bare Pod owning a bound claim made by hand, again with a Pod
-        // the provider can deploy.
         let t = book.tag();
         let a = format!("{t}-a");
         book.add(
-            "remove Pod: bound claim it owns, made by hand (rerun)",
+            "remove Pod: bound claim stays with a surviving ConfigMap owner",
             vec![
                 Step::Create(namespace(&t, &a)),
+                Step::Create(cm(&t, "keeper", Some(&a), vec![])),
                 Step::Create(pvc(&t, "data", Some(&a), vec![])),
                 Step::Bind(a.clone(), "data".into()),
                 Step::Deploy(vec![obj("runner", Some(&a), pod(&t, "runner", false), None)]),
                 Step::Patch("pvc".into(), a.clone(), "data".into(),
-                    json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false)]}})),
+                    json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false),owner("v1","ConfigMap","configmaps",&a,"keeper",false)]}})),
             ],
             Op::Deploy(vec![]),
-            "refuse",
+            "go",
         );
     }
 
@@ -1748,7 +1803,7 @@ pub fn all() -> Vec<Scenario> {
                 stateful_set(&t, "db", 1, "Retain", "Delete"),
                 Some(Pol::Destroy),
             )]),
-            "",
+            "go",
         );
         // A claim template removed.
         let t = book.tag();
@@ -1774,7 +1829,7 @@ pub fn all() -> Vec<Scenario> {
                 )]),
             ],
             Op::Deploy(vec![obj("db", Some(&a), bare, Some(Pol::Destroy))]),
-            "",
+            "cannot change volumeClaimTemplates in place",
         );
         // A Deployment that drops its generic ephemeral volume: the old
         // pods' scratch goes with them, as a rollout's always does.
@@ -1836,7 +1891,7 @@ pub fn all() -> Vec<Scenario> {
                 ]),
             ],
             Op::Deploy(vec![obj("web", Some(&a), mounted, None)]),
-            "refuse",
+            "cannot be deleted while",
         );
         // A Service without a selector, and its Endpoints made by hand:
         // the endpoints controller deletes them by name with it.
@@ -1889,23 +1944,35 @@ pub fn all() -> Vec<Scenario> {
             let t = book.tag();
             let a = format!("{t}-a");
             let content = format!("{t}-content");
-            let mut setup = snapshot_definitions();
-            setup.extend([
-                Step::Deploy(vec![dedicated(&a, pol), obj("page", Some(&a), cm(&t, "page", None, vec![]), None)]),
-                Step::Create(json!({"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshotContent",
+            let setup = vec![
+                Step::Deploy(vec![
+                    dedicated(&a, pol),
+                    obj("page", Some(&a), cm(&t, "page", None, vec![]), None),
+                ]),
+                Step::Create(
+                    json!({"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshotContent",
                     "metadata": meta(&t, &content, None, Value::Null),
                     "spec":{"deletionPolicy":"Delete","driver":"review.example",
                         "source":{"snapshotHandle":"snap-1"},
-                        "volumeSnapshotRef":{"name":"nightly","namespace":a}}})),
-                Step::Create(json!({"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshot",
+                        "volumeSnapshotRef":{"name":"nightly","namespace":a}}}),
+                ),
+                Step::Create(
+                    json!({"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshot",
                     "metadata":{"name":"nightly","namespace":a,"labels":labels(&t),
                         "finalizers":["snapshot.storage.kubernetes.io/volumesnapshot-bound-protection"]},
                     "spec":{"source":{"volumeSnapshotContentName":content}},
-                    "status":{"boundVolumeSnapshotContentName":content,"readyToUse":true}})),
+                    "status":{"boundVolumeSnapshotContentName":content,"readyToUse":true}}),
+                ),
                 // The snapshot controller deletes the content as the snapshot goes.
-                Step::Controller("volumesnapshots.snapshot.storage.k8s.io".into(), a.clone(), "nightly".into(),
-                    "volumesnapshotcontents.snapshot.storage.k8s.io".into(), a.clone(), content.clone()),
-            ]);
+                Step::Controller(
+                    "volumesnapshots.snapshot.storage.k8s.io".into(),
+                    a.clone(),
+                    "nightly".into(),
+                    "volumesnapshotcontents.snapshot.storage.k8s.io".into(),
+                    a.clone(),
+                    content.clone(),
+                ),
+            ];
             book.add(
                 format!(
                     "namespace {}: VolumeSnapshot whose content goes with it",
@@ -1913,7 +1980,11 @@ pub fn all() -> Vec<Scenario> {
                 ),
                 setup,
                 Op::Destroy,
-                if pol.is_some() { "go" } else { "refuse" },
+                if pol.is_some() {
+                    "go"
+                } else {
+                    "(the snapshot it holds)"
+                },
             );
         }
         // A bare Pod with the default service account's token mounted.
@@ -2036,13 +2107,20 @@ pub fn all() -> Vec<Scenario> {
     // what the guide puts outside the guarantee.
     scope::more(&mut book);
 
+    review6::more(&mut book);
+
     book.all
 }
 
 /// The definitions of volume snapshots, as the snapshot controller's
 /// project installs them, reduced to what the scenarios use. Shared by the
 /// scenarios that need them and left installed.
-fn snapshot_definitions() -> Vec<Step> {
+pub(super) fn install_snapshots(chosen: &[Scenario]) {
+    if !chosen.iter().flat_map(|s| &s.setup).any(
+        |step| matches!(step, Step::Create(o) if o["apiVersion"] == "snapshot.storage.k8s.io/v1"),
+    ) {
+        return;
+    }
     let definition = |kind: &str, plural: &str, scope: &str| {
         json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
             "metadata":{"name":format!("{plural}.snapshot.storage.k8s.io"),
@@ -2052,18 +2130,21 @@ fn snapshot_definitions() -> Vec<Step> {
                 "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":
                     {"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}})
     };
-    vec![
-        Step::Apply(definition(
-            "VolumeSnapshot",
-            "volumesnapshots",
-            "Namespaced",
-        )),
-        Step::Apply(definition(
-            "VolumeSnapshotContent",
-            "volumesnapshotcontents",
-            "Cluster",
-        )),
-        Step::Established("volumesnapshots.snapshot.storage.k8s.io".into()),
-        Step::Established("volumesnapshotcontents.snapshot.storage.k8s.io".into()),
-    ]
+    for object in [
+        definition("VolumeSnapshot", "volumesnapshots", "Namespaced"),
+        definition("VolumeSnapshotContent", "volumesnapshotcontents", "Cluster"),
+    ] {
+        let name = object["metadata"]["name"].as_str().unwrap();
+        let (ok, _, error) =
+            crate::kubectl_stdin(&["apply", "--server-side", "-f", "-"], &object.to_string());
+        assert!(ok, "could not install {name}: {error}");
+        let (ok, _, error) = crate::kubectl(&[
+            "wait",
+            "--for=condition=Established",
+            "--timeout=60s",
+            "crd",
+            name,
+        ]);
+        assert!(ok, "{name} was not established: {error}");
+    }
 }

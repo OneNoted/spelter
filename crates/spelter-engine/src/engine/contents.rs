@@ -36,7 +36,7 @@
 //! later destroy of the stage will do to it, by the same decision.
 
 use super::{Claims, Engine, naming_id};
-use crate::plan::{Action, Change, Decided, Gone, Line, Stop};
+use crate::plan::{Action, Change, Decided, Gone, Line, Stop, placed as address};
 use crate::{Advice, Deletion, Disposition};
 use futures_util::future::join_all;
 use spelter_core::{
@@ -47,6 +47,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// An address at a destination.
 type Place = (Option<String>, String);
+
+fn location(inside: &Inside, place: &Option<String>) -> Place {
+    (
+        inside.destination.clone().or_else(|| place.clone()),
+        inside.address.clone(),
+    )
+}
 
 /// What the plan keeps at an address, and how.
 #[derive(Clone, Debug)]
@@ -83,13 +90,10 @@ struct Deleting {
 }
 
 impl Deleting {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         change: usize,
         generation: String,
-        place: Option<String>,
-        own: String,
-        itself: bool,
+        (place, own): Place,
         consent: bool,
         deletion: Deletion,
         (holds, contents): (Option<String>, Contents),
@@ -97,19 +101,14 @@ impl Deleting {
         let reaches = contents
             .objects
             .iter()
-            .map(|inside| {
-                (
-                    inside.destination.clone().or(place.clone()),
-                    inside.address.clone(),
-                )
-            })
+            .map(|inside| location(inside, &place))
             .collect();
         Deleting {
             change,
             generation,
             place,
             own,
-            itself,
+            itself: deletion != Deletion::Updated,
             consent,
             deletion,
             holds,
@@ -118,17 +117,13 @@ impl Deleting {
         }
     }
 
+    fn verb(&self) -> &'static str {
+        if self.itself { "deletes" } else { "updates" }
+    }
+
     /// Its own place.
     fn place(&self) -> Place {
         (self.place.clone(), self.own.clone())
-    }
-
-    /// Where an object it reports is: its own destination, or this one's.
-    fn at(&self, inside: &Inside) -> Place {
-        (
-            inside.destination.clone().or_else(|| self.place.clone()),
-            inside.address.clone(),
-        )
     }
 
     /// The object as said under this deletion: its destination only when
@@ -147,6 +142,7 @@ impl Deleting {
 }
 
 /// One object some deletions report going with them.
+#[derive(Default)]
 struct Found {
     loses: Option<String>,
     kind: Option<String>,
@@ -181,7 +177,17 @@ struct Decision {
     refusals: BTreeMap<usize, Vec<Refusal>>,
     /// The deletions that must be made before each, by index: each lets
     /// go of an object that this one takes, rather than take it too.
-    after: BTreeMap<usize, BTreeSet<usize>>,
+    after: BTreeMap<usize, BTreeSet<(usize, String)>>,
+}
+
+impl Decision {
+    fn say(&mut self, index: usize, loss: Gone) {
+        self.lines.entry(index).or_default().push(loss);
+    }
+
+    fn refuse(&mut self, index: usize, why: Refusal) {
+        self.refusals.entry(index).or_default().push(why);
+    }
 }
 
 /// Of the deletions `among`, the one that takes something most directly:
@@ -216,33 +222,28 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
     let mut own: Vec<(usize, &Inside)> = Vec::new();
     for (index, d) in deleting.iter().enumerate() {
         for inside in &d.contents.objects {
-            let at = d.at(inside);
+            let at = location(inside, &d.place);
             if at == d.place() {
                 own.push((index, inside));
                 continue;
             }
-            match found.get_mut(&at) {
-                Some(seen) => seen.by.push(index),
-                None => {
-                    let with = inside
-                        .with
-                        .iter()
-                        .map(|address| (at.0.clone(), address.clone()))
-                        .collect();
-                    order.push(at.clone());
-                    found.insert(
-                        at,
-                        Found {
-                            loses: inside.loses.clone(),
-                            kind: inside.kind.clone(),
-                            held: inside.held.clone(),
-                            acts: inside.acts.clone(),
-                            with,
-                            by: vec![index],
-                        },
-                    );
+            let object = found.entry(at.clone()).or_insert_with(|| {
+                let with = inside
+                    .with
+                    .iter()
+                    .map(|address| (at.0.clone(), address.clone()))
+                    .collect();
+                order.push(at);
+                Found {
+                    loses: inside.loses.clone(),
+                    kind: inside.kind.clone(),
+                    held: inside.held.clone(),
+                    acts: inside.acts.clone(),
+                    with,
+                    by: Vec::new(),
                 }
-            }
+            });
+            object.by.push(index);
         }
     }
     // What goes: what the plan deletes, an object an update has the
@@ -268,19 +269,11 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
 
     for (index, d) in deleting.iter().enumerate() {
         if let Some(what) = &d.holds {
-            decision
-                .lines
-                .entry(index)
-                .or_default()
-                .push(Gone::Loses(what.clone()));
+            decision.say(index, Gone::Loses(what.clone()));
         }
         if d.itself {
             for act in &d.contents.acts {
-                decision
-                    .lines
-                    .entry(index)
-                    .or_default()
-                    .push(Gone::Acts(act.clone()));
+                decision.say(index, Gone::Acts(act.clone()));
             }
         }
     }
@@ -291,11 +284,7 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
             // 1. An update that has the service delete the object itself,
             // which the plan declares.
             if let Some(keeper) = kept.get(&at) {
-                decision
-                    .refusals
-                    .entry(index)
-                    .or_default()
-                    .push(Refusal::Kept(at, keeper.clone()));
+                decision.refuse(index, Refusal::Kept(at, keeper.clone()));
             }
             continue;
         }
@@ -304,20 +293,11 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
             continue;
         };
         if d.consent {
-            decision
-                .lines
-                .entry(index)
-                .or_default()
-                .push(Gone::Loses(loses.clone()));
+            decision.say(index, Gone::Loses(loses.clone()));
         } else {
-            decision
-                .refusals
-                .entry(index)
-                .or_default()
-                .push(Refusal::Data(Inside {
-                    loses: Some(loses.clone()),
-                    ..Inside::at(at.1.clone())
-                }));
+            let mut loss = Inside::at(at.1);
+            loss.loses = inside.loses.clone();
+            decision.refuse(index, Refusal::Data(loss));
         }
     }
     // What could not be looked into, with the deletions that would take
@@ -363,44 +343,32 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
             }
             for &taker in object.by.iter().filter(|&&i| deleting[i].itself) {
                 if taker != release {
-                    decision.after.entry(taker).or_default().insert(release);
+                    decision
+                        .after
+                        .entry(taker)
+                        .or_default()
+                        .insert((release, at.1.clone()));
                 }
             }
         }
         // 1. What the plan keeps.
         if let Some(keeper) = kept.get(at) {
-            decision
-                .refusals
-                .entry(most)
-                .or_default()
-                .push(Refusal::Kept(at.clone(), keeper.clone()));
+            decision.refuse(most, Refusal::Kept(at.clone(), keeper.clone()));
             continue;
         }
         // What another stack holds: never, with the word or without.
         if object.held.is_some() {
-            decision
-                .refusals
-                .entry(most)
-                .or_default()
-                .push(Refusal::Held(d.object(at, object)));
+            decision.refuse(most, Refusal::Held(d.object(at, object)));
             continue;
         }
         // 2. What holds data, without the program's word on any deletion
         // that takes it.
         if object.loses.is_some() && !object.by.iter().any(|&i| deleting[i].consent) {
-            decision
-                .refusals
-                .entry(most)
-                .or_default()
-                .push(Refusal::Data(d.object(at, object)));
+            decision.refuse(most, Refusal::Data(d.object(at, object)));
             continue;
         }
         // 4. Anything else: named.
-        decision
-            .lines
-            .entry(most)
-            .or_default()
-            .push(Gone::Object(d.object(at, object)));
+        decision.say(most, Gone::Object(d.object(at, object)));
         // 3. What acts on it as it goes could not be looked into.
         for act in &object.acts {
             for &index in &object.by {
@@ -434,38 +402,22 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
                 &consenting
             };
             let most = innermost(deleting, among);
-            decision
-                .lines
-                .entry(most)
-                .or_default()
-                .push(Gone::Unseen(what));
+            decision.say(most, Gone::Unseen(what));
         } else {
             for i in lacking {
-                decision
-                    .refusals
-                    .entry(i)
-                    .or_default()
-                    .push(Refusal::Unseen(what.clone()));
+                decision.refuse(i, Refusal::Unseen(what.clone()));
             }
         }
     }
     for (index, d) in deleting.iter().enumerate() {
         // What it leaves where it is, because it could not see it.
         for what in &d.contents.spared {
-            decision
-                .lines
-                .entry(index)
-                .or_default()
-                .push(Gone::Spared(what.clone()));
+            decision.say(index, Gone::Spared(what.clone()));
         }
         // What it waits for must go in the same plan.
         for waited in &d.contents.waits {
-            if !going.contains(&d.at(waited)) {
-                decision
-                    .refusals
-                    .entry(index)
-                    .or_default()
-                    .push(Refusal::Waits(waited.clone()));
+            if !going.contains(&location(waited, &d.place)) {
+                decision.refuse(index, Refusal::Waits(waited.clone()));
             }
         }
     }
@@ -542,9 +494,7 @@ impl Engine<'_> {
                 Ok(answer) => deleting.push(Deleting::new(
                     index,
                     removal.instance.clone(),
-                    removal.destination.clone(),
-                    removal.target.clone().unwrap_or(removal.instance.clone()),
-                    true,
+                    changes[index].generation(&removal.instance),
                     consent,
                     deletion,
                     answer,
@@ -556,24 +506,15 @@ impl Engine<'_> {
         // program says now: an update, and a create or an adoption that
         // lands on an object already there or has the service act on
         // another.
-        for (index, change) in changes.iter().enumerate() {
-            let (Some(resource), Some(decision)) =
-                (document.resources.get(index), decided.get(index))
-            else {
-                continue;
-            };
+        for (index, (resource, decision)) in document.resources.iter().zip(decided).enumerate() {
+            let change = &changes[index];
             if !takes_anything(change.action) || decision.takes.is_empty() {
                 continue;
             }
             deleting.push(Deleting::new(
                 index,
                 decision.instance.clone(),
-                change.destination.clone(),
-                change
-                    .target
-                    .clone()
-                    .unwrap_or_else(|| decision.instance.clone()),
-                false,
+                change.generation(&decision.instance),
                 resource.on_removal == OnRemoval::Destroy,
                 Deletion::Updated,
                 (None, decision.takes.clone()),
@@ -597,17 +538,48 @@ impl Engine<'_> {
         }
         for (index, refusals) in decision.refusals {
             let d = &deleting[index];
-            problems.extend(self.refused(&changes[d.change].id, d, refusals));
+            let change = &changes[d.change];
+            let errors = self.refused(&change.id, d, refusals);
+            let mut reasons = Vec::new();
+            let mut companions = Vec::new();
+            if !d.itself {
+                for line in &change.lines {
+                    match line {
+                        Line::Note(reason) => reasons.push(reason.clone()),
+                        Line::Goes {
+                            generation,
+                            what: Gone::Object(object),
+                        } if generation == &d.generation => companions.push(address(object)),
+                        _ => (),
+                    }
+                }
+            }
+            if reasons.is_empty() {
+                problems.extend(errors);
+            } else {
+                if !companions.is_empty() {
+                    reasons.push(format!(
+                        "This also deletes {}",
+                        super::planning::list(&companions)
+                    ));
+                }
+                let cause = reasons.join(". ");
+                problems.extend(errors.into_iter().map(|error| error.context(cause.clone())));
+            }
         }
         for (index, first) in decision.after {
             let id = changes[deleting[index].change].id.clone();
-            let before: Vec<String> = first
-                .into_iter()
-                .map(|other| changes[deleting[other].change].id.clone())
-                .filter(|other| *other != id)
-                .collect();
+            for (other, address) in first {
+                let owner = changes[deleting[other].change].id.clone();
+                if owner != id {
+                    let change = &mut changes[deleting[index].change];
+                    change.after.push(owner.clone());
+                    change.lines.push(Line::Note(format!(
+                        "{address} can be deleted only after {owner} no longer owns it"
+                    )));
+                }
+            }
             let change = &mut changes[deleting[index].change];
-            change.after.extend(before);
             change.after.sort();
             change.after.dedup();
         }
@@ -694,30 +666,24 @@ impl Engine<'_> {
         let mut deleting = Vec::new();
         for ((place, at), answer) in deleted.into_iter().zip(answers) {
             let (holds, mut contents) = answer.map_err(|error| error.context(&at.kept.id))?;
-            contents.objects.retain(|inside| {
-                let found = (
-                    inside.destination.clone().or(place.0.clone()),
-                    inside.address.clone(),
-                );
-                !gone.contains(&found)
-            });
+            contents
+                .objects
+                .retain(|inside| !gone.contains(&location(inside, &place.0)));
             deleting.push(Deleting::new(
                 at.change.unwrap_or(usize::MAX),
                 at.instance.clone(),
-                place.0.clone(),
-                place.1.clone(),
-                true,
+                place.clone(),
                 at.consent,
                 Deletion::Destroyed,
                 (holds, contents),
             ));
         }
-        let decision = decide(&deleting, &kept);
-        for &candidate in &candidates {
+        let mut decision = decide(&deleting, &kept);
+        for candidate in candidates {
             let change = &mut changes[candidate];
-            // A protected resource is not deleted at all.
-            if let Some(at) = later.values().find(|at| at.change == Some(candidate))
-                && at.kept.protected
+            if later
+                .values()
+                .any(|at| at.change == Some(candidate) && at.kept.protected)
             {
                 change.lines.push(Line::Stops(Stop::Protected {
                     by: change.id.clone(),
@@ -727,51 +693,24 @@ impl Engine<'_> {
             let Some(index) = deleting.iter().position(|d| d.change == candidate) else {
                 continue;
             };
-            let stops: Vec<Line> = decision
-                .refusals
-                .get(&index)
-                .into_iter()
-                .flatten()
-                .map(|refusal| {
-                    Line::Stops(match refusal {
-                        Refusal::Kept(at, keeper) => {
-                            let object = deleting[index].object(
-                                at,
-                                &Found {
-                                    loses: None,
-                                    kind: None,
-                                    held: None,
-                                    acts: Vec::new(),
-                                    with: Vec::new(),
-                                    by: Vec::new(),
-                                },
-                            );
-                            if keeper.protected {
-                                Stop::Protected {
-                                    by: keeper.id.clone(),
-                                }
-                            } else {
-                                Stop::Kept {
-                                    object,
-                                    by: keeper.id.clone(),
-                                }
-                            }
+            if let Some(stops) = decision.refusals.remove(&index) {
+                for refusal in stops {
+                    change.lines.push(Line::Stops(match refusal {
+                        Refusal::Kept(_, keeper) if keeper.protected => {
+                            Stop::Protected { by: keeper.id }
                         }
-                        Refusal::Data(object) => Stop::Data(object.clone()),
-                        Refusal::Held(object) => Stop::Held(object.clone()),
-                        Refusal::Unseen(what) => Stop::Unseen(what.clone()),
-                        Refusal::Waits(object) => Stop::Waits(object.clone()),
-                    })
-                })
-                .collect();
-            // A removal that would be refused is said as a refusal, not as
-            // what it would delete.
-            if stops.is_empty() {
-                for what in decision.lines.get(&index).into_iter().flatten() {
-                    change.lines.push(Line::OnRemoval(what.clone()));
+                        Refusal::Kept(at, keeper) => Stop::Kept {
+                            object: deleting[index].object(&at, &Found::default()),
+                            by: keeper.id,
+                        },
+                        Refusal::Data(object) => Stop::Data(object),
+                        Refusal::Held(object) => Stop::Held(object),
+                        Refusal::Unseen(what) => Stop::Unseen(what),
+                        Refusal::Waits(object) => Stop::Waits(object),
+                    }));
                 }
-            } else {
-                change.lines.extend(stops);
+            } else if let Some(lines) = decision.lines.remove(&index) {
+                change.lines.extend(lines.into_iter().map(Line::OnRemoval));
             }
         }
         Ok(())
@@ -806,7 +745,7 @@ impl Engine<'_> {
                 Refusal::Held(object) => errors.push(
                     Error::conflict(format!(
                         "this plan {} {}, which takes {} with it, and that object is held by {}: Spelter deletes nothing another stack holds, with the program's word or without. Delete it from that stack first, or keep {id}",
-                        if d.itself { "deletes" } else { "updates" },
+                        d.verb(),
                         d.own,
                         address(&object),
                         object.held.as_deref().unwrap_or("another stack"),
@@ -825,9 +764,10 @@ impl Engine<'_> {
             let objects: Vec<String> = waits.iter().map(address).collect();
             errors.push(
                 Error::conflict(format!(
-                    "this plan deletes {}, which goes only once {} is gone, and this plan does not delete {}: the deletion would wait for ever. Delete what it waits for in the same plan, or keep {id}",
+                    "{} cannot be deleted while {} {} still there. Delete {} in the same plan, or keep {id}",
                     d.own,
                     super::planning::list(&objects),
+                    if objects.len() == 1 { "is" } else { "are" },
                     if objects.len() == 1 { "it" } else { "them" },
                 ))
                 .context(id.to_owned()),
@@ -853,19 +793,14 @@ impl Engine<'_> {
         };
         if !d.itself && *at == d.place() {
             return Error::conflict(format!(
-                "this plan updates {}, and the update has the service delete that object itself, which the plan {how} as {}: it would call kept what it deletes. {advice}",
+                "updating {} would delete the object this plan {how} as {}. {advice}",
                 d.own, keeper.id
             ))
             .context(container.to_owned());
         }
-        let verb = if d.itself {
-            format!("deletes {}", d.own)
-        } else {
-            format!("updates {}", d.own)
-        };
         Error::conflict(format!(
-            "this plan {verb}, which takes {address} with it, and the plan {how} that object as {}: it would call kept what it deletes. {advice}",
-            keeper.id
+            "this plan {} {}, which takes {address} with it, and the plan {how} that object as {}. {advice}",
+            d.verb(), d.own, keeper.id
         ))
         .context(container.to_owned())
     }
@@ -916,21 +851,13 @@ impl Engine<'_> {
             id: id.to_owned(),
             deletion: d.deletion,
         });
-        let verb = if d.itself { "deletes" } else { "updates" };
+        let verb = d.verb();
         Error::conflict(format!(
             "this plan {verb} {}, which takes with it {}. {advice}",
             d.own,
             parts.join(", and ")
         ))
         .context(id.to_owned())
-    }
-}
-
-/// An object's address, and where it is when that is elsewhere.
-fn address(object: &Inside) -> String {
-    match &object.destination {
-        Some(place) => format!("{} at {place}", object.address),
-        None => object.address.clone(),
     }
 }
 
@@ -1108,9 +1035,7 @@ mod tests {
         Deleting::new(
             change,
             format!("g{change}"),
-            None,
-            own.into(),
-            true,
+            (None, own.into()),
             consent,
             Deletion::Removed,
             (

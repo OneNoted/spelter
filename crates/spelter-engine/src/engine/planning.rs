@@ -281,6 +281,7 @@ impl Engine<'_> {
             });
         }
         let mut delete_first = false;
+        let mut replacement_notes = Vec::new();
         let mut change = match row {
             None => fresh(Action::Create),
             Some(row) if row.current().provider() != &resource.provider => {
@@ -323,16 +324,17 @@ impl Engine<'_> {
                             Some(row),
                             false,
                             generations,
+                            None,
                         )
                         .await?;
                     if target.observed.is_some() {
                         adopting = true;
                         // Taking over what stands there takes what a
                         // first create over it would.
-                        let (forecast, taken) =
-                            self.foresee(current, provider, &veiled, true).await?;
-                        result.attrs = forecast;
-                        result.diff.takes = taken;
+                        let forecast = self.foresee(current, provider, &veiled, true).await?;
+                        result.attrs = forecast.attrs;
+                        result.diff.notes = forecast.notes;
+                        result.diff.takes = forecast.takes;
                     }
                 }
                 if result.action != Action::Replace {
@@ -366,6 +368,7 @@ impl Engine<'_> {
                     return Err(self.protected("replace"));
                 }
                 delete_first = result.delete_first;
+                replacement_notes = result.diff.notes.clone();
                 change(Action::Replace, result.conditional, result.diff, 0)
             }
         };
@@ -403,13 +406,14 @@ impl Engine<'_> {
                     row,
                     delete_first,
                     generations,
+                    Some((&veiled, &replacement_notes)),
                 )
                 .await?;
             change.adopting = target.observed.as_ref().is_some_and(|o| !o.is_ours());
             if row.is_none() && target.observed.is_some() {
                 change.action = Action::Adopt;
             }
-            let (forecast, taken) = self
+            let forecast = self
                 .foresee(
                     identity(&target.instance),
                     provider,
@@ -422,14 +426,18 @@ impl Engine<'_> {
             // the service act on another, takes what its write deletes; a
             // replacement makes a new object and takes nothing.
             if super::contents::takes_anything(change.action) {
-                takes = taken;
+                takes = forecast.takes;
+                change.lines.extend(notes(change.action, forecast.notes));
             }
-            forecast
+            forecast.attrs
         } else if row.is_some_and(|row| interrupted(row) || !row.retired().is_empty()) {
             // The address will decide which saved generation to resume.
             Tree::Leaf(Opaque::Unknown)
         } else {
-            self.foresee(candidate, provider, &veiled, false).await?.0
+            let forecast = self.foresee(candidate, provider, &veiled, false).await?;
+            change.lines.extend(notes(change.action, forecast.notes));
+            takes.recheck = forecast.takes.recheck;
+            forecast.attrs
         };
         Ok(Planned {
             change,
@@ -624,7 +632,14 @@ impl Engine<'_> {
                 }
             })
         };
-        walk(&graph, self.options.concurrency, visit, |_, _| {}).await;
+        walk(
+            &graph,
+            self.options.concurrency,
+            |_| false,
+            visit,
+            |_, _| {},
+        )
+        .await;
 
         let declared: BTreeSet<&str> = document
             .resources

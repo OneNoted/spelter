@@ -165,9 +165,11 @@ fn first_line(message: &str) -> &str {
     message.lines().next().unwrap_or_default()
 }
 
-/// Whether a Job's status says it finished as `kind`: Complete or Failed.
-pub(crate) fn finished(status: &Value, kind: &str) -> bool {
-    condition(status, kind, "True").is_some()
+fn ttl(manifest: &Manifest) -> Option<u64> {
+    if (manifest.group_version().0, manifest.kind()) != ("batch", "Job") {
+        return None;
+    }
+    manifest.as_json()["spec"]["ttlSecondsAfterFinished"].as_u64()
 }
 
 /// The first condition of this type and status.
@@ -178,14 +180,18 @@ fn condition<'a>(status: &'a Value, kind: &str, truth: &str) -> Option<&'a Value
         .find(|c| c["type"] == kind && c["status"] == truth)
 }
 
-/// Kubernetes sets some fields only at creation. Spelter recreates an object
-/// to change one only where that is what a person would do and recreating
-/// loses nothing. Each entry is the cause a Kubernetes 1.36 API server reports
-/// for the refused update. Every other refused change is an error, in
-/// particular on a PersistentVolumeClaim, PersistentVolume, StatefulSet,
-/// Namespace, CustomResourceDefinition or custom resource, which can hold
-/// data. Secret bodies never pass through Object (see Manifest), and a
-/// generated key replaces itself.
+fn changes_only_pod_management(prior: &Manifest, manifest: &Manifest) -> bool {
+    if (manifest.group_version().0, manifest.kind()) != ("apps", "StatefulSet") {
+        return false;
+    }
+    let mut before = prior.as_json()["spec"].clone();
+    let mut after = manifest.as_json()["spec"].clone();
+    let (Some(before), Some(after)) = (before.as_object_mut(), after.as_object_mut()) else {
+        return false;
+    };
+    before.remove("podManagementPolicy") != after.remove("podManagementPolicy") && before == after
+}
+
 fn recreatable(manifest: &Manifest, live: &Value, cause: &StatusCause) -> bool {
     let field = cause.field.as_str();
     match (
@@ -1045,7 +1051,7 @@ async fn status_only(
     refusal: Box<Status>,
     pinned: &str,
 ) -> Result<Option<String>> {
-    let Some(fresh) = api.get_opt(&seen.name_any()).await.map_err(classify)? else {
+    let Some(fresh) = existing(api, &seen.name_any()).await? else {
         return Ok(None);
     };
     let version = fresh.resource_version();
@@ -1087,9 +1093,17 @@ async fn orphaning(api: &Api<DynamicObject>, object: &DynamicObject) -> Result<D
     .map_err(classify)
 }
 
-/// Delete exactly this revision. Orphaning leaves a Deployment's
-/// ReplicaSets and pods running for its successor to retire, and leaves
-/// what names a cluster-scoped object as owner where it is.
+pub(crate) async fn existing(
+    api: &Api<DynamicObject>,
+    name: &str,
+) -> Result<Option<DynamicObject>> {
+    match api.get(name).await {
+        Ok(object) => Ok(Some(object)),
+        Err(kube::Error::Api(status)) if status.code == 404 => Ok(None),
+        Err(error) => Err(classify(error)),
+    }
+}
+
 async fn delete_revision(
     api: &Api<DynamicObject>,
     object: &DynamicObject,
@@ -1106,6 +1120,12 @@ async fn delete_revision(
             }),
             ..if orphan {
                 DeleteParams::orphan()
+            } else if object.types.as_ref().is_some_and(|t| {
+                t.api_version
+                    .split_once('/')
+                    .is_some_and(|(group, _)| !crate::contents::builtin(group))
+            }) {
+                DeleteParams::background()
             } else {
                 DeleteParams::foreground()
             }
@@ -1189,7 +1209,7 @@ impl Kubernetes {
         loop {
             if object.metadata.uid != uid
                 || !owned(&object, owner, None)
-                || object.metadata.deletion_timestamp.is_some()
+                || (object.metadata.deletion_timestamp.is_some() && ttl(manifest).is_none())
             {
                 return Err(Error::conflict(format!(
                     "{} changed owner during rollout",
@@ -1230,7 +1250,44 @@ impl Kubernetes {
                 Duration::from_millis(500)
             };
             sleep(delay).await;
-            object = api.get(manifest.name()).await.map_err(classify)?;
+            object = if ttl(manifest).is_some() {
+                use futures_util::StreamExt;
+                use kube::api::{WatchEvent, WatchParams};
+                let params =
+                    WatchParams::default().fields(&format!("metadata.name={}", manifest.name()));
+                let revision = object
+                    .resource_version()
+                    .ok_or_else(|| Error::invalid("Job has no resource version"))?;
+                let event = async {
+                    let stream = api.watch(&params, &revision).await.map_err(classify)?;
+                    let mut stream = std::pin::pin!(stream);
+                    while let Some(event) = stream.next().await {
+                        match event.map_err(classify)? {
+                            WatchEvent::Modified(next)
+                            | WatchEvent::Added(next)
+                            | WatchEvent::Deleted(next) => return Ok(next),
+                            WatchEvent::Bookmark(_) => (),
+                            WatchEvent::Error(status) => {
+                                return Err(classify(kube::Error::Api(status)));
+                            }
+                        }
+                    }
+                    Err(Error::not_ready(format!(
+                        "waiting for the result of Job {} before it expires",
+                        manifest.name()
+                    )))
+                };
+                tokio::time::timeout(self.timeout.saturating_sub(start.elapsed()), event)
+                    .await
+                    .map_err(|_| {
+                        Error::msg(format!(
+                            "timed out waiting for Job {} to finish",
+                            manifest.name()
+                        ))
+                    })??
+            } else {
+                api.get(manifest.name()).await.map_err(classify)?
+            };
         }
     }
 }
@@ -1260,7 +1317,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         Ok(props.manifest.key())
     }
 
-    async fn exists(&self, addresses: &[String]) -> Result<Vec<bool>> {
+    async fn exists(&self, destination: Option<&str>, addresses: &[String]) -> Result<Vec<bool>> {
+        if destination != Some(&self.session().await?.destination) {
+            return Ok(vec![true; addresses.len()]);
+        }
         self.present(addresses).await
     }
 
@@ -1284,7 +1344,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             return Ok(None);
         }
         let api = self.api(manifest).await?;
-        let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? else {
+        let Some(object) = existing(&api, manifest.name()).await? else {
             return Ok(None);
         };
         let secrets = self.secret_versions(manifest).await?;
@@ -1314,7 +1374,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             return Ok(req.forecast().know(|out| &out.name, &name));
         }
         let api = self.api(manifest).await?;
-        let current = api.get_opt(&name).await.map_err(classify)?;
+        let current = existing(&api, &name).await?;
         if let (Some(prior), Some(current)) = (req.prior, &current)
             && holder(manifest, current, req.identity.into(), Some(prior.attrs)) != Holder::Ours
         {
@@ -1369,38 +1429,83 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 secrets.as_deref(),
             )
             .await?;
-            let submitted = match submitted {
-                Ok(after) => {
-                    dry = Some(after);
-                    Ok(())
+            match submitted {
+                Ok(after) => dry = Some(after),
+                Err(status) => {
+                    let live = serde_json::to_value(&current)?;
+                    let causes: Vec<_> = status.details.iter().flat_map(|d| &d.causes).collect();
+                    if let Some(prior) = req.prior
+                        && !causes.is_empty()
+                        && changes_only_pod_management(&prior.props.manifest, manifest)
+                        && causes.iter().all(|cause| {
+                            cause.field == "spec" && cause.reason == "FieldValueForbidden"
+                        })
+                    {
+                        let claims = if live["spec"]["persistentVolumeClaimRetentionPolicy"]["whenDeleted"]
+                            == "Delete"
+                        {
+                            "Its whenDeleted policy deletes its claims and any volumes reclaimed with them."
+                        } else {
+                            "Its whenDeleted policy keeps its claims."
+                        };
+                        return Ok(Forecast::<R>::replace_delete_first().know(|out| &out.name, &name)
+                        .note("Kubernetes sets podManagementPolicy only when it creates a StatefulSet.")
+                        .note(claims));
+                    }
+                    if req.prior.is_some()
+                        && !causes.is_empty()
+                        && causes
+                            .iter()
+                            .all(|cause| recreatable(manifest, &live, cause))
+                    {
+                        // The plan's changed props name the fields. The same name
+                        // cannot exist twice, so the old object goes first.
+                        return Ok(
+                            Forecast::<R>::replace_delete_first().know(|out| &out.name, &name)
+                        );
+                    }
+                    if let Some(prior) = req.prior
+                        && (manifest.group_version().0, manifest.kind()) == ("apps", "StatefulSet")
+                        && prior.props.manifest.as_json()["spec"]["volumeClaimTemplates"]
+                            != manifest.as_json()["spec"]["volumeClaimTemplates"]
+                        && causes.iter().any(|cause| {
+                            cause.field == "spec" && cause.reason == "FieldValueForbidden"
+                        })
+                    {
+                        return Err(Error::conflict(format!(
+                            "{} cannot change volumeClaimTemplates in place. Replacing the StatefulSet can detach or delete existing claims and their data. Declare a new StatefulSet and move the data before removing this one",
+                            manifest.key()
+                        )));
+                    }
+                    return Err(refused(&api, manifest, req.identity.into(), &status).await?);
                 }
-                Err(status) => Err(status),
-            };
-            if let Err(status) = submitted {
-                let live = serde_json::to_value(&current)?;
-                let causes: Vec<_> = status.details.iter().flat_map(|d| &d.causes).collect();
-                if req.prior.is_some()
-                    && !causes.is_empty()
-                    && causes
-                        .iter()
-                        .all(|cause| recreatable(manifest, &live, cause))
-                {
-                    // The plan's changed props name the fields. The same name
-                    // cannot exist twice, so the old object goes first.
-                    return Ok(Forecast::<R>::replace_delete_first().know(|out| &out.name, &name));
-                }
-                return Err(refused(&api, manifest, req.identity.into(), &status).await?);
             }
         }
-        // What the write has the service delete, from what the server would
-        // leave: an update, a create that resumes or an adoption that lands
-        // on the object there, or a write that bounds another.
         let mut forecast = req.forecast().know(|out| &out.name, &name);
-        if let Some(after) = &dry {
-            forecast = forecast.takes(
-                self.written(manifest, req.identity.into(), after, current.as_ref())
-                    .await?,
-            );
+        if let Some(seconds) = ttl(manifest) {
+            forecast = forecast.note(format!(
+                "this Job deletes itself {seconds} s after it finishes (ttlSecondsAfterFinished)"
+            ));
+        }
+        let spec = dry
+            .as_ref()
+            .map_or_else(|| &manifest.as_json()["spec"], |obj| &obj.data["spec"]);
+        let check = match (manifest.group_version().0, manifest.kind()) {
+            ("apps", "StatefulSet") => {
+                spec["persistentVolumeClaimRetentionPolicy"]["whenScaled"] == "Delete"
+            }
+            ("autoscaling", "HorizontalPodAutoscaler") => crate::contents::bounds_set(spec),
+            ("", "PersistentVolume") => spec["persistentVolumeReclaimPolicy"] == "Delete",
+            _ => false,
+        };
+        if check {
+            let (taken, reason) = self
+                .written(manifest, req.identity.into(), spec, current.as_ref())
+                .await?;
+            forecast = forecast.takes(taken).recheck();
+            if let Some(reason) = reason {
+                forecast = forecast.note(reason);
+            }
         }
         Ok(forecast)
     }
@@ -1408,7 +1513,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
     async fn apply(&self, req: Apply<'_, R>) -> Result<ObjectAttrs> {
         let manifest = &req.props.manifest;
         let api = self.api(manifest).await?;
-        let mut current = api.get_opt(manifest.name()).await.map_err(classify)?;
+        let mut current = existing(&api, manifest.name()).await?;
         if req.prior.is_some() && current.is_none() {
             return Err(Error::conflict(format!(
                 "{} disappeared during an update. Plan again",
@@ -1537,7 +1642,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         // deletes that, whatever the policy, and only what names it as
         // owner outside it stays.
         let cluster = manifest.namespace().is_none();
-        if let Some(object) = api.get_opt(manifest.name()).await.map_err(classify)? {
+        if let Some(object) = existing(&api, manifest.name()).await? {
             if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
                 return Err(Error::conflict(format!(
                     "refusing to delete {} after an ownership or UID change",
@@ -1556,11 +1661,8 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                     self.orphan_safe(&BTreeSet::from([uid.clone()]), &manifest.key())
                         .await?;
                 }
-                if definition {
-                    self.definition_safe(manifest.name(), &manifest.as_json()["spec"])
-                        .await?;
-                }
                 let revision = if definition {
+                    self.definition_safe(&object).await?;
                     orphaning(&api, &object).await?
                 } else {
                     object.clone()
@@ -1583,7 +1685,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             }
             let (api, uid) = (&api, &object.metadata.uid);
             self.until("its deletion. Check finalizers", manifest, || async move {
-                let remaining = api.get_opt(manifest.name()).await.map_err(classify)?;
+                let remaining = existing(api, manifest.name()).await?;
                 Ok(remaining.is_none_or(|left| left.metadata.uid != *uid))
             })
             .await?;

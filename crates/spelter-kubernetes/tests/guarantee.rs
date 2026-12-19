@@ -164,6 +164,12 @@ pub enum Decl {
     /// An object whose manifest is given as an input, as one computed
     /// from another resource's output is.
     Input { id: String, json: Value },
+    Chart {
+        id: String,
+        ns: String,
+        dir: String,
+        values: Value,
+    },
     /// A bundle of objects in a namespace.
     Bundle {
         id: String,
@@ -185,7 +191,10 @@ pub fn restricted(tag: &str, group: &str, log: &mut String) -> Kubernetes {
     let (_, names, _) = kubectl(&["api-resources", "-o", "name"]);
     let mut rules: Vec<Value> = names
         .lines()
-        .filter(|n| !n.ends_with(&format!(".{group}")))
+        .filter(|n| match group.strip_prefix('=') {
+            Some(only) => *n != only,
+            None => !n.ends_with(&format!(".{group}")),
+        })
         .map(|n| {
             let (plural, group) = n.split_once('.').unwrap_or((n, ""));
             json!({"apiGroups":[group],"resources":[plural, format!("{plural}/*")],"verbs":["*"]})
@@ -307,6 +316,17 @@ pub fn app_as(
                         Decl::Generated { name, ns } => {
                             space(ns).random_secret(name, &["k"])?;
                         }
+                        Decl::Chart {
+                            id,
+                            ns,
+                            dir,
+                            values,
+                        } => {
+                            space(ns).chart(
+                                spelter_kubernetes::Chart::local(id.clone(), dir.clone())
+                                    .values(values.clone()),
+                            )?;
+                        }
                         Decl::Bundle {
                             id,
                             ns,
@@ -334,9 +354,6 @@ pub enum Step {
     /// Deploy, expecting a refusal (to probe what a refusal says).
     TryDeploy(Vec<Decl>),
     Create(Value),
-    /// Create or update, as `kubectl apply` does, for what several
-    /// scenarios share.
-    Apply(Value),
     /// A merge patch of `resource/name` in `ns` ("-" for cluster-scoped).
     Patch(String, String, String, Value),
     /// Make a claim bound: a pod mounts it until it is, then goes.
@@ -348,6 +365,7 @@ pub enum Step {
     Established(String),
     /// Deploy as another stack, with a state of its own.
     DeployAs(String, Vec<Decl>),
+    DeployStage(String, Vec<Decl>),
     /// Deploy, and stop it after so many milliseconds, as an interrupted
     /// deploy stops.
     DeployInterrupted(Vec<Decl>, u64),
@@ -382,11 +400,10 @@ pub enum Op {
 pub struct Scenario {
     pub name: String,
     pub tag: String,
+    pub bound: Option<(usize, bool)>,
+    pub check_files: bool,
     pub setup: Vec<Step>,
     pub op: Op,
-    /// What the tiers say the operation does: "go" (applied), "refuse"
-    /// (refused while planning or stopped before deleting), or "" for
-    /// either.
     pub expect: &'static str,
     /// The operation runs as a deployer that may not touch the objects of
     /// this API group.
@@ -400,10 +417,19 @@ pub struct Scenario {
 #[derive(Default)]
 struct Recorder {
     plans: Mutex<Vec<(Value, String)>>,
+    waits: Mutex<Vec<String>>,
     amendments: Mutex<usize>,
     between: Vec<Vec<String>>,
     /// What failed of the commands run between approval and apply.
     failed: Mutex<Vec<String>>,
+}
+
+impl spelter::Reporter for Recorder {
+    fn event(&self, event: spelter::Event<'_>) {
+        if let spelter::Event::Waiting { id, reason } = event {
+            self.waits.lock().unwrap().push(format!("{id}: {reason}"));
+        }
+    }
 }
 
 impl spelter::Approver for Recorder {
@@ -485,12 +511,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                 log.push_str(&format!("SETUP CREATE FAILED: {err}\n"));
             }
         }
-        Step::Apply(value) => {
-            let (ok, _, err) = kubectl_stdin(&["apply", "-f", "-"], &value.to_string());
-            if !ok {
-                log.push_str(&format!("SETUP APPLY FAILED: {err}\n"));
-            }
-        }
         Step::Patch(resource, ns, name, patch) => {
             let mut patch = patch.clone();
             resolve(&mut patch);
@@ -556,19 +576,37 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             }
         }
         Step::Established(definition) => {
-            let (ok, _, err) = kubectl(&[
-                "wait",
-                "--for=condition=Established",
-                &format!("crd/{definition}"),
-                "--timeout=60s",
-            ]);
-            if !ok {
-                log.push_str(&format!("SETUP WAIT FAILED: {err}\n"));
+            let start = Instant::now();
+            loop {
+                let (ok, status, err) = kubectl(&[
+                    "get",
+                    &format!("crd/{definition}"),
+                    "-o",
+                    r#"jsonpath={.status.conditions[?(@.type=="Established")].status}"#,
+                ]);
+                if ok && status == "True" {
+                    break;
+                }
+                if start.elapsed() >= Duration::from_secs(60) {
+                    log.push_str(&format!(
+                        "SETUP WAIT FAILED for {definition}: {status} {err}\n"
+                    ));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         Step::DeployAs(other, decls) => {
             let result = app(other, &MemoryState::new(), decls.clone())
                 .deploy(&Options::stage(STAGE))
+                .await;
+            if let Err(error) = result {
+                log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
+            }
+        }
+        Step::DeployStage(stage, decls) => {
+            let result = app(stack, &MemoryState::new(), decls.clone())
+                .deploy(&Options::stage(stage.clone()))
                 .await;
             if let Err(error) = result {
                 log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
@@ -706,6 +744,7 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
 #[derive(Default, Debug)]
 pub struct Said {
     /// Every address the plan deletes or names going, with how many times.
+    expires: BTreeSet<String>,
     named: BTreeMap<String, usize>,
     /// Addresses the plan deletes as changes of their own.
     deletes: BTreeSet<String>,
@@ -747,6 +786,14 @@ fn said(plan: &Value) -> Said {
             }
         }
         for line in change["lines"].as_array().into_iter().flatten() {
+            if let Some(note) = line["note"].as_str()
+                && note.starts_with("this Job deletes itself ")
+                && note.ends_with(" (ttlSecondsAfterFinished)")
+                && let Some(address) = &target
+                && address.starts_with("batch/Job/")
+            {
+                said.expires.insert(address.clone());
+            }
             if let Some(goes) = line.get("goes") {
                 if let Some(object) = goes.get("object") {
                     let address = object["address"].as_str().unwrap_or_default().to_owned();
@@ -791,7 +838,7 @@ fn said(plan: &Value) -> Said {
 pub struct Row {
     pub id: &'static str,
     pub evidence: &'static str,
-    matches: fn(&Obj, &Snapshot) -> bool,
+    matches: fn(&Obj) -> bool,
 }
 
 fn controlled(object: &Obj) -> bool {
@@ -806,7 +853,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "endpoints",
         evidence: "endpoints.kubernetes.io/managed-by: endpoint-controller",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("", "Endpoints")
                 && o.label("endpoints.kubernetes.io/managed-by") == Some("endpoint-controller")
         },
@@ -819,7 +866,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "endpointslices",
         evidence: "endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io or endpointslicemirroring-controller.k8s.io",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("discovery.k8s.io", "EndpointSlice")
                 && matches!(
                     o.label("endpointslice.kubernetes.io/managed-by"),
@@ -836,7 +883,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "ipaddresses",
         evidence: "ipaddress.kubernetes.io/managed-by: ipallocator.k8s.io",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("networking.k8s.io", "IPAddress")
                 && o.label("ipaddress.kubernetes.io/managed-by") == Some("ipallocator.k8s.io")
         },
@@ -847,7 +894,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "apiservices",
         evidence: "kube-aggregator.kubernetes.io/automanaged: true or onstart",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("apiregistration.k8s.io", "APIService")
                 && matches!(
                     o.label("kube-aggregator.kubernetes.io/automanaged"),
@@ -862,40 +909,21 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "controlled",
         evidence: "a controller owner reference on a Pod, ReplicaSet, Job or ControllerRevision",
-        matches: |o, _| {
+        matches: |o| {
             matches!(
                 (o.group.as_str(), o.kind.as_str()),
                 ("", "Pod") | ("apps", "ReplicaSet" | "ControllerRevision") | ("batch", "Job")
             ) && controlled(o)
         },
     },
+    // https://kubernetes.io/docs/concepts/architecture/leases/#node-heartbeats
     // The same evidence on a Lease: a node's heartbeat names its Node as
     // controller.
     Row {
         id: "leases",
         evidence: "a controller owner reference on a Lease",
-        matches: |o, _| {
+        matches: |o| {
             (o.group.as_str(), o.kind.as_str()) == ("coordination.k8s.io", "Lease") && controlled(o)
-        },
-    },
-    // A generic ephemeral volume's claim is named after its pod and the
-    // volume, and its pod is its controller:
-    // https://kubernetes.io/docs/concepts/storage/ephemeral-volumes/#persistentvolumeclaim-naming
-    Row {
-        id: "ephemeral",
-        evidence: "a claim whose controller is a Pod and whose name is the pod's and the volume's, and its volume",
-        matches: |o, before| match (o.group.as_str(), o.kind.as_str()) {
-            ("", "PersistentVolumeClaim") => ephemeral(o),
-            ("", "PersistentVolume") => o.claim.as_ref().is_some_and(|(ns, name)| {
-                before.values().any(|claim| {
-                    claim.kind == "PersistentVolumeClaim"
-                        && claim.group.is_empty()
-                        && claim.ns.as_deref() == Some(ns.as_str())
-                        && &claim.name == name
-                        && ephemeral(claim)
-                })
-            }),
-            _ => false,
         },
     },
     // The service account controller makes "default" in every namespace,
@@ -905,7 +933,7 @@ pub static MACHINERY: &[Row] = &[
     Row {
         id: "everywhere",
         evidence: "ServiceAccount default and ConfigMap kube-root-ca.crt, by name",
-        matches: |o, _| match (o.group.as_str(), o.kind.as_str()) {
+        matches: |o| match (o.group.as_str(), o.kind.as_str()) {
             ("", "ServiceAccount") => o.name == "default",
             ("", "ConfigMap") => o.name == "kube-root-ca.crt",
             _ => false,
@@ -914,15 +942,8 @@ pub static MACHINERY: &[Row] = &[
 ];
 
 /// The row of the table that says this object is not named when it goes.
-fn machinery(object: &Obj, before: &Snapshot) -> Option<&'static Row> {
-    MACHINERY.iter().find(|row| (row.matches)(object, before))
-}
-
-fn ephemeral(claim: &Obj) -> bool {
-    claim
-        .owners
-        .iter()
-        .any(|o| o.controller && o.kind == "Pod" && claim.name.starts_with(&format!("{}-", o.name)))
+fn machinery(object: &Obj) -> Option<&'static Row> {
+    MACHINERY.iter().find(|row| (row.matches)(object))
 }
 
 /// Something outside the guarantee, as docs/kubernetes.md says it: its
@@ -935,17 +956,27 @@ pub struct Exclusion {
 }
 
 pub static EXCLUSIONS: &[Exclusion] = &[
+    // https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/
     Exclusion {
         id: "finalizer",
-        sentence: "What the controller of such a finalizer does when its object goes is outside the guarantee",
+        sentence: "What a finalizer's controller then does is outside the plan",
     },
+    // https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/
     Exclusion {
-        id: "pods",
-        sentence: "What names a pod as owner is outside the guarantee",
+        id: "ttl",
+        sentence: "A Job with a time to live deletes itself",
     },
+    // https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#updating-a-deployment
+    // https://kubernetes.io/docs/concepts/architecture/garbage-collection/#cascading-deletion
+    // https://kubernetes.io/docs/concepts/storage/persistent-volumes/#delete
+    Exclusion {
+        id: "replacement",
+        sentence: "What has only that machinery as owner goes with it",
+    },
+    // https://github.com/rancher/local-path-provisioner/blob/master/provisioner.go
     Exclusion {
         id: "controllers",
-        sentence: "What another controller does on its own is outside the guarantee",
+        sentence: "A volume provisioner's helper pods are outside the plan",
     },
 ];
 
@@ -953,14 +984,38 @@ fn exclusion(id: &str) -> &'static Exclusion {
     EXCLUSIONS.iter().find(|e| e.id == id).unwrap()
 }
 
-/// The exclusion an object that went without being named falls under, if
-/// one does: what a finalizer's controller a scenario runs deleted, where
-/// the plan named that controller; what named a pod as owner, other than
-/// its ephemeral volume; and the helper pods the local volume provisioner
-/// makes and deletes by itself.
+fn taken(object: &Obj, before: &Snapshot, said: &Said) -> bool {
+    let mut pending = vec![object];
+    let mut visited = BTreeSet::new();
+    while let Some(item) = pending.pop() {
+        if !visited.insert(&item.uid) {
+            continue;
+        }
+        if said.named.contains_key(&item.address())
+            || item
+                .ns
+                .as_ref()
+                .is_some_and(|ns| said.deletes.contains(&format!("core/Namespace/-/{ns}")))
+            || said.deletes.contains(&format!(
+                "apiextensions.k8s.io/CustomResourceDefinition/-/{}",
+                item.resource
+            ))
+        {
+            return true;
+        }
+        pending.extend(
+            item.owners
+                .iter()
+                .filter_map(|owner| before.get(&owner.uid)),
+        );
+    }
+    false
+}
+
 fn excluded(
     object: &Obj,
     before: &Snapshot,
+    after: &Snapshot,
     said: &Said,
     victims: &[(String, String)],
 ) -> Option<&'static Exclusion> {
@@ -977,13 +1032,32 @@ fn excluded(
     {
         return Some(exclusion("finalizer"));
     }
-    let pod_owned = |o: &Obj| {
-        o.owners
-            .iter()
-            .any(|owner| owner.kind == "Pod" && before.get(&owner.uid).is_some())
+    let dependent = match (&object.claim, object.group.as_str(), object.kind.as_str()) {
+        (Some((ns, name)), "", "PersistentVolume") => before.values().find(|c| {
+            c.kind == "PersistentVolumeClaim"
+                && c.group.is_empty()
+                && c.ns.as_ref() == Some(ns)
+                && c.name == *name
+                && !after.contains_key(&c.uid)
+        })?,
+        _ => object,
     };
-    if pod_owned(object) && !ephemeral(object) {
-        return Some(exclusion("pods"));
+    if !taken(dependent, before, said)
+        && let [owner] = dependent.owners.as_slice()
+        && !after.contains_key(&owner.uid)
+        && let Some(parent) = before.get(&owner.uid)
+        && (matches!(
+            (parent.group.as_str(), parent.kind.as_str()),
+            ("", "Pod") | ("apps", "ReplicaSet" | "ControllerRevision")
+        ) || (parent.group == "batch"
+            && parent.kind == "Job"
+            && (controlled(parent) || said.expires.contains(&parent.address()))))
+    {
+        return Some(exclusion(if said.expires.contains(&parent.address()) {
+            "ttl"
+        } else {
+            "replacement"
+        }));
     }
     if object.kind == "Pod"
         && object.ns.as_deref() == Some("local-path-storage")
@@ -1125,7 +1199,7 @@ pub fn compare(
         }
         let address = object.address();
         let what = format!("{address} (uid {})", &uid[..8.min(uid.len())]);
-        if let Some(row) = machinery(object, judged) {
+        if let Some(row) = machinery(object) {
             *verdict.rows.entry(row.id).or_default() += 1;
             verdict.machinery_gone += 1;
             if said.named.contains_key(&address) {
@@ -1143,6 +1217,10 @@ pub fn compare(
             verdict.named_gone += 1;
             continue;
         }
+        if said.expires.contains(&address) && !taken(object, judged, &said) {
+            verdict.outside.push(format!("{what} under ttl"));
+            continue;
+        }
         if said.kept.contains(&address) || object.stack.as_deref() == Some(ours.as_str()) {
             verdict.kept_gone.push(what);
             continue;
@@ -1151,7 +1229,7 @@ pub fn compare(
             verdict.by_unseen.push(format!("{what} under \"{unseen}\""));
             continue;
         }
-        if let Some(exclusion) = excluded(object, judged, &said, victims) {
+        if let Some(exclusion) = excluded(object, judged, after, &said, victims) {
             verdict
                 .outside
                 .push(format!("{what} under \"{}\"", exclusion.id));
@@ -1308,56 +1386,100 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
     let app = |stack: &str, state: &MemoryState, decls: Vec<Decl>| {
         app_as(kubernetes.clone(), stack, state, decls)
     };
-    let (outcome, plan): (String, Option<(Value, String)>) = match &scenario.op {
-        Op::Deploy(decls) | Op::Partial(decls, _) | Op::Adopt(decls) | Op::Between(decls, _) => {
-            let mut options = options.clone();
-            options.adopt = matches!(&scenario.op, Op::Adopt(_));
-            if let Op::Partial(_, include) = &scenario.op {
-                for pattern in include {
-                    options = options.include(pattern.clone());
-                }
-            }
-            let result = app(&stack, &state, decls.clone())
-                .deploy_with(&options, &spelter::Silent, &recorder)
-                .await;
-            let plan = recorder.plans.lock().unwrap().first().cloned();
-            (outcome(result.map(|_| ()), plan.is_some()), plan)
-        }
-        Op::Destroy => {
-            let result = app(&stack, &state, Vec::new())
-                .destroy_with(&options, &spelter::Silent, &recorder)
-                .await;
-            let plan = recorder.plans.lock().unwrap().first().cloned();
-            (outcome(result.map(|_| ()), plan.is_some()), plan)
-        }
-        Op::Saved(_, between) | Op::SavedDestroy(between) => {
-            let program = match &scenario.op {
-                Op::Saved(decls, _) => decls.clone(),
-                _ => Vec::new(),
-            };
-            let reviewer = app(&stack, &state, program);
-            let reviewed = match &scenario.op {
-                Op::Saved(..) => reviewer.save_plan(&options).await,
-                _ => reviewer.review_destroy(&options).await,
-            };
-            match reviewed {
-                Err(error) => (format!("refused: {error}"), None),
-                Ok((plan, saved)) => {
-                    let shown = (serde_json::to_value(&plan).unwrap(), plan.render(false));
-                    for step in between {
-                        run_step(&stack, &state, step, &mut log).await;
+    let mut replaced = BTreeSet::new();
+    let mut terminating = BTreeSet::new();
+    let operation = async {
+        match &scenario.op {
+            Op::Deploy(decls)
+            | Op::Partial(decls, _)
+            | Op::Adopt(decls)
+            | Op::Between(decls, _) => {
+                let mut options = options.clone();
+                options.adopt = matches!(&scenario.op, Op::Adopt(_));
+                if let Op::Partial(_, include) = &scenario.op {
+                    for pattern in include {
+                        options = options.include(pattern.clone());
                     }
-                    let result = reviewer
-                        .apply_saved(&saved, saved.digest(), false)
-                        .await
-                        .map(|_| ());
-                    (outcome(result, true), Some(shown))
+                }
+                let result = app(&stack, &state, decls.clone())
+                    .deploy_with(&options, &recorder, &recorder)
+                    .await;
+                let plan = recorder.plans.lock().unwrap().first().cloned();
+                (outcome(result.map(|_| ()), plan.is_some()), plan)
+            }
+            Op::Destroy => {
+                let result = app(&stack, &state, Vec::new())
+                    .destroy_with(&options, &recorder, &recorder)
+                    .await;
+                let plan = recorder.plans.lock().unwrap().first().cloned();
+                (outcome(result.map(|_| ()), plan.is_some()), plan)
+            }
+            Op::Saved(_, between) | Op::SavedDestroy(between) => {
+                let program = match &scenario.op {
+                    Op::Saved(decls, _) => decls.clone(),
+                    _ => Vec::new(),
+                };
+                let reviewer = app(&stack, &state, program);
+                let reviewed = match &scenario.op {
+                    Op::Saved(..) => reviewer.save_plan(&options).await,
+                    _ => reviewer.review_destroy(&options).await,
+                };
+                match reviewed {
+                    Err(error) => (format!("refused: {error}"), None),
+                    Ok((plan, saved)) => {
+                        let shown = (serde_json::to_value(&plan).unwrap(), plan.render(false));
+                        for step in between {
+                            run_step(&stack, &state, step, &mut log).await;
+                            if let Step::Kubectl(args) = step
+                                && let [flag, ns, verb, kind, name] = args.as_slice()
+                                && flag == "-n"
+                                && verb == "delete"
+                                && kind == "secret"
+                                && let Some(old) = before.objects.values().find(|o| {
+                                    o.group.is_empty()
+                                        && o.kind == "Secret"
+                                        && o.ns.as_ref() == Some(ns)
+                                        && o.name == *name
+                                })
+                            {
+                                replaced.insert(old.uid.clone());
+                            }
+                            if let Step::Kubectl(args) = step
+                                && let [flag, ns, verb, kind, name, wait] = args.as_slice()
+                                && flag == "-n"
+                                && verb == "delete"
+                                && kind == "pvc"
+                                && wait == "--wait=false"
+                                && let Some(claim) = before.objects.values().find(|o| {
+                                    o.group.is_empty()
+                                        && o.kind == "PersistentVolumeClaim"
+                                        && o.ns.as_ref() == Some(ns)
+                                        && o.name == *name
+                                })
+                            {
+                                terminating.insert(claim.uid.clone());
+                            }
+                        }
+                        let result = reviewer
+                            .apply_saved(&saved, saved.digest(), false)
+                            .await
+                            .map(|_| ());
+                        (outcome(result, true), Some(shown))
+                    }
                 }
             }
         }
     };
+    let (outcome, plan): (String, Option<(Value, String)>) =
+        match tokio::time::timeout(Duration::from_secs(600), operation).await {
+            Ok(done) => done,
+            Err(_) => (
+                "timed out after 600s".to_owned(),
+                recorder.plans.lock().unwrap().first().cloned(),
+            ),
+        };
     let applied = outcome == "applied";
-    if scenario.linger > 0 {
+    if applied && scenario.linger > 0 {
         tokio::time::sleep(Duration::from_secs(scenario.linger)).await;
     }
     // Until what the plan named has gone, if it applied.
@@ -1367,12 +1489,17 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         .map(|(json, _)| said(json).named.into_keys().collect())
         .unwrap_or_default();
     let gone = |snapshot: &Snapshot| {
-        !snapshot
-            .values()
-            .any(|o| o.belongs(&tag) && named.contains(&o.address()))
+        !snapshot.values().any(|o| {
+            o.belongs(&tag) && named.contains(&o.address()) && before.objects.contains_key(&o.uid)
+        })
     };
     let after = watcher
-        .settled(180, Duration::from_secs(4), mine, gone)
+        .settled(
+            180,
+            Duration::from_secs(4),
+            |o| mine(o) && !terminating.contains(&o.uid),
+            gone,
+        )
         .await;
     // Everything it had when the operation began, and everything made
     // while it ran.
@@ -1381,6 +1508,17 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
     let mut judged = watcher.seen_between(before.at, after.at, mine);
     for (uid, object) in before.objects.iter() {
         judged.insert(uid.clone(), object.clone());
+    }
+    judged.retain(|uid, _| !replaced.contains(uid));
+    for (uid, object) in &mut judged {
+        if before.objects.contains_key(uid)
+            && !after.objects.contains_key(uid)
+            && matches!(object.kind.as_str(), "Pod" | "ReplicaSet")
+            && !controlled(object)
+            && object.stack.is_none()
+        {
+            object.record_adoption(client(&context()).await).await;
+        }
     }
     let victims = victims(scenario, &judged);
     let mut verdict = compare(
@@ -1393,6 +1531,13 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         &victims,
     );
     verdict.name = scenario.name.clone();
+    for uid in &terminating {
+        if !after.objects.get(uid).is_some_and(|o| o.deleting) {
+            verdict.unexpected.push(format!(
+                "claim {uid} must still be terminating while mounted"
+            ));
+        }
+    }
     verdict.outcome = outcome;
     for failed in recorder.failed.lock().unwrap().iter() {
         log.push_str(&format!("{failed}\n"));
@@ -1404,6 +1549,9 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         .filter(|(of, _)| *of == tag)
     {
         log.push_str(&format!("{failed}\n"));
+    }
+    for wait in recorder.waits.lock().unwrap().iter() {
+        log.push_str(&format!("waiting: {wait}\n"));
     }
     verdict.log = log;
     verdict.expect = scenario.expect;
@@ -1419,7 +1567,7 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             if !after.objects.contains_key(uid)
                 && object.belongs(&tag)
                 && object.label("review-step").is_none()
-                && machinery(object, &judged).is_none()
+                && machinery(object).is_none()
             {
                 verdict.refused_but_gone.push(format!(
                     "{} (uid {}) went though the operation stopped",
@@ -1430,15 +1578,180 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         }
     }
     match scenario.expect {
+        ttl if ttl.starts_with("ttl ") => {
+            let line = format!(
+                "this Job deletes itself {} s after it finishes (ttlSecondsAfterFinished)",
+                &ttl[4..]
+            );
+            if !applied
+                || !plan.as_ref().is_some_and(|(json, text)| {
+                    text.contains(&line) && said(json).expires.len() == 1
+                })
+            {
+                verdict
+                    .unexpected
+                    .push(format!("expected the Job to apply with {line}"));
+            }
+        }
         "go" if !verdict.applied() => verdict
             .unexpected
             .push("expected the operation to apply".into()),
-        "refuse" if verdict.applied() => verdict
-            .unexpected
-            .push("expected the operation to be refused".into()),
-        _ => {}
+        "go" => (),
+        reason => {
+            if reason.is_empty() || applied || !verdict.outcome.contains(reason) {
+                verdict
+                    .unexpected
+                    .push(format!("expected a refusal mentioning {reason:?}"));
+            }
+        }
+    }
+    if scenario.check_files {
+        let ns = format!("{tag}-a");
+        let policy = kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "statefulset/db",
+            "-o",
+            "jsonpath={.spec.podManagementPolicy}",
+        ]);
+        if !policy.0 || policy.1 != "Parallel" {
+            verdict
+                .unexpected
+                .push(format!("policy was not changed: {policy:?}"));
+        }
+        for (index, value) in ["first", "second"].into_iter().enumerate() {
+            let claim = format!("pvc/files-db-{index}");
+            let bound = kubectl(&["-n", &ns, "get", &claim, "-o", "jsonpath={.status.phase}"]);
+            let file = kubectl(&[
+                "-n",
+                &ns,
+                "exec",
+                &format!("db-{index}"),
+                "--",
+                "cat",
+                "/files/value",
+            ]);
+            if !bound.0 || bound.1 != "Bound" || !file.0 || file.1.trim() != value {
+                verdict.unexpected.push(format!(
+                    "{claim} lost its binding or contents: {bound:?} {file:?}"
+                ));
+            }
+        }
     }
     verdict.plan_text = plan.map(|(_, text)| text).unwrap_or_default();
+    if let Some((replicas, scaler_first)) = scenario.bound
+        && let Op::Deploy(decls) = &scenario.op
+    {
+        let ns = format!("{tag}-a");
+        let mut expected = BTreeSet::new();
+        for ordinal in 1..replicas {
+            let claim = format!("files-db-{ordinal}");
+            expected.insert(format!("core/PersistentVolumeClaim/{ns}/{claim}"));
+            let volume = after.objects.values().find(|o| {
+                o.group.is_empty()
+                    && o.kind == "PersistentVolume"
+                    && o.claim.as_ref() == Some(&(ns.clone(), claim.clone()))
+                    && !o.deleting
+            });
+            if let Some(volume) = volume {
+                expected.insert(volume.address());
+            } else {
+                verdict
+                    .unexpected
+                    .push(format!("missing bound volume for {claim}"));
+            }
+        }
+        let present = after
+            .objects
+            .values()
+            .any(|o| o.ns.as_ref() == Some(&ns) && o.kind == "HorizontalPodAutoscaler");
+        let policy = kubectl(&[
+            "-n",
+            &ns,
+            "get",
+            "statefulset",
+            "db",
+            "-o",
+            "jsonpath={.spec.persistentVolumeClaimRetentionPolicy.whenScaled}",
+        ]);
+        if present != scaler_first
+            || !policy.0
+            || policy.1 != if scaler_first { "Retain" } else { "Delete" }
+            || !verdict.outcome.contains("Plan again")
+            || !expected
+                .iter()
+                .filter(|address| address.starts_with("core/PersistentVolumeClaim/"))
+                .all(|address| verdict.outcome.contains(address))
+        {
+            verdict.unexpected.push(format!(
+                "wrong stop, scaler present {present}, policy {policy:?}, expected {expected:?}"
+            ));
+        }
+        if !verdict.broken() {
+            let retry = app(&stack, &state, decls.clone()).plan(&options).await;
+            let refusal = retry.err().map(|e| e.to_string()).unwrap_or_default();
+            verdict.log.push_str(&format!("next plan: {refusal}\n"));
+            if !refusal.contains(".destroy()")
+                || !expected.iter().all(|address| refusal.contains(address))
+            {
+                verdict
+                    .unexpected
+                    .push(format!("next plan must refuse {expected:?}"));
+            }
+            if !scaler_first && !verdict.broken() {
+                let mut consent = decls.clone();
+                for decl in &mut consent {
+                    if let Decl::Obj { json, pol, .. } = decl
+                        && json["kind"] == "HorizontalPodAutoscaler"
+                    {
+                        *pol = Some(Pol::Destroy);
+                    }
+                }
+                let recorder = Recorder::default();
+                let result = app(&stack, &state, consent)
+                    .deploy_with(&options, &recorder, &recorder)
+                    .await;
+                let final_plan = recorder.plans.lock().unwrap().first().cloned();
+                let gone = |snapshot: &Snapshot| {
+                    !snapshot.values().any(|o| expected.contains(&o.address()))
+                };
+                let end = watcher
+                    .settled(120, Duration::from_secs(4), mine, gone)
+                    .await;
+                let mut retry_objects = watcher.seen_between(after.at, end.at, mine);
+                retry_objects.extend(
+                    after
+                        .objects
+                        .iter()
+                        .map(|(uid, o)| (uid.clone(), o.clone())),
+                );
+                let second = compare(
+                    &tag,
+                    &after.objects,
+                    &retry_objects,
+                    &end.objects,
+                    final_plan.as_ref().map(|p| &p.0),
+                    result.is_ok(),
+                    &[],
+                );
+                if !final_plan.as_ref().is_some_and(|(json, _)| {
+                    said(json).named.into_keys().collect::<BTreeSet<_>>() == expected
+                }) || result.is_err()
+                    || second.broken()
+                {
+                    verdict.unexpected.push(format!(
+                        "consented retry: {:?} {}",
+                        result.err(),
+                        report(&second)
+                    ));
+                }
+                if let Some((_, text)) = final_plan {
+                    verdict.log.push_str(&text);
+                }
+            }
+        }
+    }
     cleanup(watcher, &tag).await;
     verdict.seconds = started.elapsed().as_secs_f64();
     verdict
@@ -1528,11 +1841,11 @@ fn gone_outside(seen: &Snapshot, after: &Snapshot, tags: &[String]) -> (Vec<Stri
     for o in seen.values() {
         if after.contains_key(&o.uid)
             || tags.iter().any(|tag| o.belongs(tag))
-            || machinery(o, seen).is_some()
+            || machinery(o).is_some()
         {
             continue;
         }
-        match excluded(o, seen, &Said::default(), &[]) {
+        match excluded(o, seen, after, &Said::default(), &[]) {
             Some(exclusion) => outside.push(format!("{} under \"{}\"", o.address(), exclusion.id)),
             None => gone.push(o.address()),
         }
@@ -1580,6 +1893,7 @@ fn what_a_plan_shows_is_exactly_what_goes() {
     let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("guarantee");
     std::fs::create_dir_all(&out).unwrap();
     let started = Instant::now();
+    scenarios::install_snapshots(&chosen);
     let watcher = Watcher::start(context.clone());
     let first = {
         let runtime = tokio::runtime::Builder::new_current_thread()

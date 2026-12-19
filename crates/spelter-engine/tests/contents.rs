@@ -70,13 +70,13 @@ fn what_the_plan_keeps_refuses_the_deletion_that_takes_it_whatever_the_word() {
     // Destroying the stage forgets Data and deletes Box, which takes it.
     assert_eq!(
         said(destroy_plan(&world)),
-        "Box: this plan deletes box, which takes box/data with it, and the plan keeps that object as Data: it would call kept what it deletes. Deploy Box saying it is kept on removal first, or deploy Data saying that it may be deleted with whatever it holds first, so that it goes too"
+        "Box: this plan deletes box, which takes box/data with it, and the plan keeps that object as Data. Deploy Box saying it is kept on removal first, or deploy Data saying that it may be deleted with whatever it holds first, so that it goes too"
     );
     assert!(world.destroy("unit").is_err());
     // Box is removed and Data still declared.
     assert_eq!(
         said(world.plan(&document(json!([data("retain")])))),
-        "Box: this plan deletes box, which takes box/data with it, and the plan declares that object as Data: it would call kept what it deletes. Declare Box again, saying it is kept on removal, and deploy that first, or deploy Data saying that it may be deleted with whatever it holds, then stop declaring it"
+        "Box: this plan deletes box, which takes box/data with it, and the plan declares that object as Data. Declare Box again, saying it is kept on removal, and deploy that first, or deploy Data saying that it may be deleted with whatever it holds, then stop declaring it"
     );
     assert_eq!(world.cloud.names(), cloud);
     assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
@@ -297,7 +297,7 @@ fn what_goes_is_matched_at_its_own_destination() {
         .unwrap();
     assert_eq!(
         said(world.plan(&document(json!([data.clone()])))),
-        "Box: this plan deletes box, which takes box/data at far with it, and the plan declares that object as Data: it would call kept what it deletes. Declare Box again, saying it is kept on removal, and deploy that first, or deploy Data saying that it may be deleted with whatever it holds, then stop declaring it"
+        "Box: this plan deletes box, which takes box/data at far with it, and the plan declares that object as Data. Declare Box again, saying it is kept on removal, and deploy that first, or deploy Data saying that it may be deleted with whatever it holds, then stop declaring it"
     );
     // Said to be at the box's own destination, the same address is another
     // object: not the one Data keeps far away.
@@ -540,9 +540,11 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
     for word in [None, Some("destroy")] {
         let refused = said(world.plan(&set(1, word)));
         assert_eq!(
-            refused.lines().next(),
+            refused
+                .lines()
+                .find(|line| line.contains("would delete the object")),
             Some(
-                "Set: this plan updates set, and the update has the service delete that object itself, which the plan declares as Set: it would call kept what it deletes. Change Set so that its update keeps it, or stop declaring Set, so that it goes too"
+                "Set: updating set would delete the object this plan declares as Set. Change Set so that its update keeps it, or stop declaring Set, so that it goes too"
             ),
             "{refused}"
         );
@@ -667,7 +669,7 @@ fn a_deletion_that_would_wait_for_ever_is_refused() {
         .insert("disk".into(), vec!["claim".into()]);
     assert_eq!(
         said(world.plan(&document(json!([claim])))),
-        "Disk: this plan deletes disk, which goes only once claim is gone, and this plan does not delete it: the deletion would wait for ever. Delete what it waits for in the same plan, or keep Disk"
+        "Disk: disk cannot be deleted while claim is still there. Delete it in the same plan, or keep Disk"
     );
     assert!(destroy_plan(&world).is_ok());
     world.destroy("unit").unwrap();
@@ -1023,7 +1025,7 @@ fn a_deletion_that_lets_go_goes_first() {
     assert_eq!(change.after, ["Other"]);
     assert!(
         plan.to_string()
-            .contains("deleted after Other, which let go of what it takes"),
+            .contains("box/shared can be deleted only after Other no longer owns it"),
         "{plan}"
     );
     assert!(
@@ -1086,7 +1088,7 @@ fn a_controller_that_acts_is_named_on_its_own_object_and_unseen_on_another() {
     let plan = said(world.plan(&document(json!([]))));
     assert!(
         plan.contains(
-            "its controller acts when it goes: finalizer example.org/drop; what that does is not shown"
+            "deletion triggers finalizer example.org/drop. What its controller then does is outside this plan"
         ),
         "{plan}"
     );
@@ -1116,7 +1118,7 @@ fn a_controller_that_acts_is_named_on_its_own_object_and_unseen_on_another() {
     assert!(
         plan.contains("- Inner (Test.Widget)")
             && plan.contains(
-                "its controller acts when it goes: finalizer example.org/drop; what that does is not shown"
+                "deletion triggers finalizer example.org/drop. What its controller then does is outside this plan"
             )
             && !plan.contains("could not be looked into"),
         "{plan}"
@@ -1379,4 +1381,299 @@ fn a_create_that_takes_is_decided_as_an_update() {
         "{error}"
     );
     assert!(world.cloud.get("scaler").is_none() && world.cloud.get("set-claim-1").is_some());
+}
+
+fn resize(size: u64) -> Value {
+    document(json!([with(
+        widget("Set", json!({"name":"set", "size":size})),
+        "destroy"
+    )]))
+}
+
+#[test]
+fn notes_survive_creation_and_adoption() {
+    for existing in [false, true] {
+        let mut world = World::new();
+        if existing {
+            stray(&world, "task", None);
+            world.options.adopt = true;
+        }
+        let plan = world
+            .plan(&document(json!([widget(
+                "Task",
+                json!({"name":"task","note":"expires after completion"})
+            )])))
+            .unwrap();
+        let change = plan.change("Task").unwrap();
+        assert_eq!(
+            change.action,
+            if existing {
+                Action::Adopt
+            } else {
+                Action::Create
+            }
+        );
+        assert_eq!(
+            change.lines,
+            [Line::Note("expires after completion".into())]
+        );
+    }
+}
+
+#[test]
+fn a_create_can_request_a_second_look_even_if_nothing_went_at_review() {
+    let world = World::new();
+    let plan = world
+        .plan(&document(json!([widget(
+            "Bound",
+            json!({"name":"bound","recheck":true})
+        )])))
+        .unwrap();
+    stray(&world, "disk", None);
+    world
+        .cloud
+        .state()
+        .takes
+        .insert("bound".into(), vec!["disk".into()]);
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("writing bound would now also delete disk"),
+        "{error}"
+    );
+    assert!(world.cloud.get("bound").is_none() && world.cloud.get("disk").is_some());
+}
+
+#[test]
+fn a_write_cannot_take_another_stacks_object_even_when_adopting_a_replacement() {
+    for adopting in [false, true] {
+        let mut world = World::new();
+        world.deploy(&resize(2)).unwrap();
+        if adopting {
+            world.cloud.insert_foreign("set");
+            world.cloud.state().replaced.insert("set".into());
+            world.options.adopt = true;
+        }
+        stray(&world, "disk", None);
+        world
+            .cloud
+            .state()
+            .held
+            .insert("disk".into(), "stack other".into());
+        world
+            .cloud
+            .state()
+            .takes
+            .insert("set".into(), vec!["disk".into()]);
+        let error = world.plan(&resize(1)).unwrap_err().to_string();
+        assert!(
+            error.contains("disk") && error.contains("held by stack other"),
+            "{error}"
+        );
+        if adopting {
+            assert!(
+                world
+                    .cloud
+                    .state()
+                    .planned_adopting
+                    .contains(&"Set".to_owned())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_write_that_deletes_itself_also_endangers_its_dependents() {
+    let world = World::new();
+    world.deploy(&resize(2)).unwrap();
+    stray(&world, "disk", None);
+    world.cloud.state().widgets.get_mut("disk").unwrap().with = vec!["set".into()];
+    world
+        .cloud
+        .state()
+        .held
+        .insert("disk".into(), "stack other".into());
+    world
+        .cloud
+        .state()
+        .takes
+        .insert("set".into(), vec!["set".into(), "disk".into()]);
+    let error = world.plan(&resize(1)).unwrap_err().to_string();
+    assert!(error.contains("held by stack other"), "{error}");
+}
+
+#[test]
+fn an_update_cannot_start_deleting_its_target_after_review() {
+    let world = World::new();
+    world.deploy(&resize(2)).unwrap();
+    let plan = world.plan(&resize(1)).unwrap();
+    world
+        .cloud
+        .state()
+        .takes
+        .insert("set".into(), vec!["set".into()]);
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("updating set would now also delete set"),
+        "{error}"
+    );
+    assert!(world.cloud.get("set").is_some());
+}
+
+#[test]
+fn two_owners_that_both_take_the_child_do_not_wait_for_each_other() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([container("A", "a"), container("B", "b")])))
+        .unwrap();
+    stray(&world, "shared", None);
+    for name in ["a", "b"] {
+        world
+            .cloud
+            .state()
+            .extra
+            .insert(name.into(), vec!["shared".into()]);
+    }
+    world.cloud.state().widgets.get_mut("shared").unwrap().with = vec!["a".into(), "b".into()];
+    let plan = destroy_plan(&world).unwrap();
+    for id in ["A", "B"] {
+        assert!(plan.change(id).unwrap().after.is_empty(), "{plan}");
+    }
+    assert_eq!(
+        plan.to_string().matches("this also deletes shared").count(),
+        1
+    );
+}
+
+#[test]
+fn every_independent_owner_must_consent_to_a_dependents_finalizer() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([
+            with(container("A", "a"), "destroy"),
+            container("B", "b")
+        ])))
+        .unwrap();
+    stray(&world, "shared", None);
+    for name in ["a", "b"] {
+        world
+            .cloud
+            .state()
+            .extra
+            .insert(name.into(), vec!["shared".into()]);
+    }
+    world
+        .cloud
+        .state()
+        .acts
+        .insert("shared".into(), vec!["finalizer drop".into()]);
+    let error = destroy_plan(&world).unwrap_err().to_string();
+    assert!(
+        error.contains("B:") && error.contains("finalizer drop"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_new_finalizer_on_a_dependent_stops_the_deletion() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([with(container("A", "a"), "destroy")])))
+        .unwrap();
+    stray(&world, "a/disk", None);
+    let plan = destroy_plan(&world).unwrap();
+    world
+        .cloud
+        .state()
+        .acts
+        .insert("a/disk".into(), vec!["finalizer drop".into()]);
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("finalizer drop") && error.contains("a/disk"),
+        "{error}"
+    );
+}
+
+#[test]
+fn less_on_a_saved_write_means_gone_and_more_includes_unseen() {
+    for more in [false, true] {
+        let world = World::new();
+        world.deploy(&resize(2)).unwrap();
+        stray(&world, "disk", None);
+        world
+            .cloud
+            .state()
+            .takes
+            .insert("set".into(), vec!["disk".into()]);
+        let (_, saved) =
+            block_on(world.engine().save(&Document::read(&resize(1)).unwrap())).unwrap();
+        let expected = if more {
+            world
+                .cloud
+                .state()
+                .takes_unseen
+                .insert("set".into(), vec!["hidden disks".into()]);
+            "would now also delete what could not be looked into: hidden disks"
+        } else {
+            world.cloud.state().takes.clear();
+            "would now leave disk"
+        };
+        let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(world.cloud.get("disk").is_some());
+    }
+}
+
+#[test]
+fn a_local_absence_never_proves_a_remote_object_gone() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget(
+            "Box",
+            json!({"name":"box","container":true,"far":true})
+        )])))
+        .unwrap();
+    stray(&world, "box/disk", None);
+    let empty = Document::read(&destroyed()).unwrap();
+    let mut engine = world.engine();
+    engine.options.destroying = true;
+    let (plan, saved) = block_on(engine.save(&empty)).unwrap();
+    world.cloud.state().widgets.remove("box/disk");
+    for error in [
+        block_on(world.engine().apply_saved(&saved, saved.digest(), false)).unwrap_err(),
+        block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err(),
+    ] {
+        assert!(
+            error
+                .to_string()
+                .contains("would now leave box/disk at far"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn replacing_a_missing_object_carries_the_create_forecast() {
+    let mut world = World::new();
+    world.options.force = true;
+    let task = document(json!([widget(
+        "Task",
+        json!({"name":"task","creationNote":"expires after completion"})
+    )]));
+    world.deploy(&task).unwrap();
+    world.cloud.state().widgets.remove("task");
+    let plan = world.plan(&task).unwrap();
+    let change = plan.change("Task").unwrap();
+    assert_eq!(change.action, Action::Create);
+    assert_eq!(
+        change.lines,
+        [Line::Note("expires after completion".into())]
+    );
 }
