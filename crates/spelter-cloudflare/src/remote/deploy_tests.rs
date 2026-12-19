@@ -383,6 +383,43 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn adoption_refuses_a_namespace_replaced_after_review() {
+        use spelter::futures::future::BoxFuture;
+        struct Swap(std::sync::Arc<std::sync::Mutex<simulator::Account>>);
+        impl spelter::Approver for Swap {
+            fn plan<'a>(&'a self, plan: &'a spelter::Plan) -> BoxFuture<'a, bool> {
+                assert_eq!(plan.change("Data").unwrap().action, Action::Adopt);
+                let mut account = self.0.lock().unwrap();
+                let original = account.kv.remove("original").unwrap();
+                account.kv.insert("replacement".into(), original);
+                Box::pin(async { true })
+            }
+            fn amendment<'a>(&'a self, _: spelter::Amendment<'a>) -> BoxFuture<'a, bool> {
+                panic!()
+            }
+        }
+        let (server, account) = simulator::account().await;
+        account.lock().unwrap().kv.insert(
+            "original".into(),
+            simulator::Kv {
+                title: "shared".into(),
+                jurisdiction: None,
+            },
+        );
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(kv::Namespace::new("Data").title("shared"));
+        });
+        let mut options = Options::stage("prod");
+        options.adopt = true;
+        let error = app
+            .deploy_with(&options, &spelter::Silent, &Swap(account.clone()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Plan again"), "{error}");
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
     async fn one_worker_consumes_two_queues_each_with_its_own_settings() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();

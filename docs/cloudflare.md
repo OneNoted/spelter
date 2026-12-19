@@ -403,7 +403,8 @@ kept anywhere else. An object state recorded is known by its ID, or for R2
 and Vectorize, which have none, by its name and the time Cloudflare created
 it: when someone deletes this stack's object and makes another under its
 name, the plan refuses to change it and a destroy refuses to delete it,
-whether the name was generated or fixed by hand. When state has no record,
+whether the name was generated or fixed by hand. An adoption checks the
+identity seen in the plan again before the write. When state has no record,
 as after a create whose reply was lost, a generated name decides: it ends
 in the suffix of the instance the engine chose when it planned the create,
 and the engine records that instance in state before it asks for the

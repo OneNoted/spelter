@@ -222,6 +222,7 @@ impl Engine<'_> {
             return Ok(Planned {
                 change,
                 decided: Decided {
+                    adoption: None,
                     expect: expect(&instance)?,
                     instance,
                     delete_first: false,
@@ -244,6 +245,7 @@ impl Engine<'_> {
             return Ok(Planned {
                 change: fresh(Action::Read),
                 decided: Decided {
+                    adoption: None,
                     instance: "lookup".into(),
                     delete_first: false,
                     expect: expect("lookup")?,
@@ -252,6 +254,7 @@ impl Engine<'_> {
                 attrs,
             });
         }
+        let mut adoption = None;
         let mut delete_first = false;
         let mut replacement_notes = Vec::new();
         let mut change = match row {
@@ -298,7 +301,8 @@ impl Engine<'_> {
                             None,
                         )
                         .await?;
-                    if target.observed.is_some() {
+                    if let Some(found) = target.observed {
+                        adoption = Some(found.attrs);
                         adopting = true;
                         // Taking over what stands there takes what a
                         // first create over it would.
@@ -323,6 +327,7 @@ impl Engine<'_> {
                     let takes = std::mem::take(&mut result.diff.takes);
                     return Ok(Planned {
                         decided: Decided {
+                            adoption,
                             instance: row.current().instance().to_owned(),
                             delete_first: false,
                             expect: expect(row.current().instance())?,
@@ -390,10 +395,11 @@ impl Engine<'_> {
                 )
                 .await?;
             delete_first |= target.delete_first;
-            change.adopting = target.observed.as_ref().is_some_and(|o| !o.is_ours());
             if row.is_none() && target.observed.is_some() {
                 change.action = Action::Adopt;
             }
+            adoption = target.observed.filter(|o| !o.is_ours()).map(|o| o.attrs);
+            change.adopting = adoption.is_some();
             let forecast = self
                 .foresee(
                     identity(&target.instance),
@@ -426,6 +432,7 @@ impl Engine<'_> {
         Ok(Planned {
             change,
             decided: Decided {
+                adoption,
                 expect: expect(&instance)?,
                 instance,
                 delete_first,
