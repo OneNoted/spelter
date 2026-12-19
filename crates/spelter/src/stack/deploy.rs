@@ -73,14 +73,11 @@ fn scratch_runtime() -> Result<&'static Runtime> {
 
 fn cached_runtime(directory: &Path) -> Result<Runtime> {
     let path = directory.join("dev.key");
-    let missing = !path.try_exists()?;
-    if missing || std::fs::metadata(&path)?.len() != 32 {
+    if !path.try_exists()? {
         std::fs::create_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         file.write_all(&scratch_key()?)?;
-        if !missing {
-            file.persist(&path).map_err(|error| error.error)?;
-        } else if let Err(error) = file.persist_noclobber(&path)
+        if let Err(error) = file.persist_noclobber(&path)
             && error.error.kind() != std::io::ErrorKind::AlreadyExists
         {
             return Err(error.error.into());
@@ -88,7 +85,7 @@ fn cached_runtime(directory: &Path) -> Result<Runtime> {
     }
     let key = std::fs::read(path)?
         .try_into()
-        .map_err(|_| Error::invalid("damaged dev key. Recreate the local dev cache"))?;
+        .map_err(|_| Error::invalid("damaged dev key"))?;
     Ok(runtime().state_key(key))
 }
 
@@ -207,7 +204,7 @@ impl App {
         state: &dyn StateStore,
     ) -> Result<Deployment> {
         self.deploy_dev_with(stage, provider, state, scratch_runtime()?)
-            .await
+            .await.context("App::deploy_dev uses a process-local key. If the store cannot be opened, reuse the original process or pass a fresh private store. For reuse across processes use App::deploy_dev_cached")
     }
 
     pub async fn deploy_dev_cached<P: crate::Manages>(
@@ -229,23 +226,18 @@ impl App {
     ) -> Result<Deployment> {
         let root = directory.join("state");
         let state = LocalState::new(&root);
-        let runtime = cached_runtime(keys)
-            .with_context(|| format!("opening the dev key in {}", keys.display()))?;
         let path = root.join(&self.name).join(stage);
-        let discarded = state
-            .prepare_scratch(&self.name, stage, async |archive| {
-                runtime.incompatible_cache(archive).await
-            })
-            .await
-            .with_context(|| format!("Cannot use dev cache {}. Deleting it could leave remote objects unmanaged. Preserve the directory, restore a complete backup or choose a fresh dev directory", path.display()))?;
-        if discarded {
-            eprintln!(
-                "Discarded incompatible dev cache at {}. Rebuilding local state.",
+        let advice = || {
+            format!(
+                "Dev cache {}. If it cannot be opened and you only ran local tools, delete that directory. Otherwise stop. Its state may track remote objects",
                 path.display()
-            );
-        }
+            )
+        };
+        let runtime = cached_runtime(keys)
+            .with_context(|| format!("opening the dev key in {}. {}", keys.display(), advice()))?;
         self.deploy_dev_with(stage, provider, &state, &runtime)
             .await
+            .with_context(advice)
     }
 
     async fn deploy_dev_with<P: crate::Manages>(

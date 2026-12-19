@@ -228,27 +228,22 @@ async fn cached_dev_uses_only_its_own_private_key_across_rebuilds() -> Result<()
     let other_key = std::fs::read(other.path().join("dev.key"))?;
     assert_ne!(other_key, key);
     for replacement in [Some(other_key), Some(key[..31].to_vec()), None] {
+        let damaged = replacement.as_ref().is_some_and(|data| data.len() == 31);
         match replacement {
             Some(data) => std::fs::write(&path, data)?,
             None => std::fs::remove_file(&path)?,
         }
-        assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
-        assert_eq!(std::fs::metadata(&path)?.len(), 32);
+        let error = deploy().await.unwrap_err().to_string();
+        assert!(
+            error.contains("only ran local tools") && error.contains("remote objects"),
+            "{error}"
+        );
+        if damaged {
+            assert_eq!(std::fs::read(&path)?, key[..31]);
+        }
+        std::fs::write(&path, &key)?;
         assert_eq!(deploy().await?.action("Data"), Some(Action::Noop));
     }
-    let stage = cache.path().join("state/suite/dev");
-    let wrapped = stage.join("key.json");
-    std::fs::remove_file(&wrapped)?;
-    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
-    let mut record: spelter::serde_json::Value =
-        spelter::serde_json::from_slice(&std::fs::read(&wrapped)?)?;
-    record["source"] = "passphrase".into();
-    std::fs::write(&wrapped, spelter::serde_json::to_vec(&record)?)?;
-    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
-    std::fs::remove_file(&wrapped)?;
-    std::fs::remove_file(stage.join("resources/$format.json"))?;
-    assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
-    assert_eq!(deploy().await?.action("Data"), Some(Action::Noop));
     Ok(())
 }
 
@@ -276,7 +271,7 @@ async fn stale_scratch_recovery_respects_locks_and_remote_rows() -> Result<()> {
     let error = dev().await.unwrap_err().to_string();
     assert!(
         error.contains(cache.path().join("state/suite/dev").to_str().unwrap())
-            && error.contains("unmanaged"),
+            && error.contains("remote objects"),
         "{error}"
     );
     assert_eq!(app.export_state(&opts).await?, before);
@@ -284,7 +279,7 @@ async fn stale_scratch_recovery_respects_locks_and_remote_rows() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_a_lost_local_key_can_discard_a_cache() -> Result<()> {
+async fn opening_a_damaged_dev_cache_never_discards_it() -> Result<()> {
     use spelter::serde_json::{Value, from_slice, json, to_vec};
     use std::fs;
     let app = Stack::new("suite").program(|cx| async move {
@@ -308,6 +303,8 @@ async fn only_a_lost_local_key_can_discard_a_cache() -> Result<()> {
         "invalid remote",
         "retired",
         "local checkpoint",
+        "no marker or key",
+        "wrong source",
         "broken envelope",
         "bad fingerprint",
     ] {
@@ -323,6 +320,12 @@ async fn only_a_lost_local_key_can_discard_a_cache() -> Result<()> {
             }
             "retired" => row["retired"] = json!([{"instance":"old","props":{},"local":false}]),
             "local checkpoint" => row["current"]["attrs"] = Value::Null,
+            "no marker or key" => fs::remove_file(&marker)?,
+            "wrong source" => {
+                let mut record: Value = from_slice(&wrapped)?;
+                record["source"] = json!("passphrase");
+                fs::write(&key, to_vec(&record)?)?;
+            }
             "broken envelope" => fs::write(&key, b"{")?,
             "bad fingerprint" => {
                 row["current"]["inputs"]["props"]["label"] = json!({"$sealed":"v3:bad"})
@@ -332,12 +335,16 @@ async fn only_a_lost_local_key_can_discard_a_cache() -> Result<()> {
         if case != "unreadable" {
             fs::write(&path, to_vec(&row)?)?;
         }
-        if !matches!(case, "bad fingerprint" | "broken envelope") {
+        if !matches!(case, "bad fingerprint" | "broken envelope" | "wrong source") {
             fs::remove_file(&key)?;
         }
         let before = fs::read(&path)?;
         let error = run().await.unwrap_err().to_string();
-        for word in [dir.to_str().unwrap(), "unmanaged", "fresh dev directory"] {
+        for word in [
+            dir.to_str().unwrap(),
+            "remote objects",
+            "delete that directory",
+        ] {
             assert!(error.contains(word), "{case}: {error}");
         }
         assert_eq!(fs::read(&path)?, before);
@@ -348,14 +355,14 @@ async fn only_a_lost_local_key_can_discard_a_cache() -> Result<()> {
 #[tokio::test]
 async fn scratch_checks_names_before_taking_the_lock_and_explains_kept_stores() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let state = spelter::LocalState::new(dir.path());
+    let invalid = Stack::new("suite").program(|_| async { Ok(()) });
     assert!(
-        state
-            .prepare_scratch("suite", "bad/name", async |_| Ok(false))
+        invalid
+            .deploy_dev_cached("bad/name", Cloud::default(), dir.path())
             .await
             .is_err()
     );
-    assert!(!dir.path().join("suite").exists());
+    assert!(!dir.path().join("state/suite").exists());
     let state = MemoryState::new();
     let app = Stack::new("suite")
         .state(state.clone())

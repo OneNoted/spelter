@@ -403,10 +403,9 @@ reloads share a private `dev.key` in the emulator's temporary directory.
 Cloudflare reuses `dev/dev.key` under the local development directory so
 separate `dev --prepare` runs can keep the same resource identities.
 The watcher reads that key directly. A reload directory holds no copy.
-Only local Wrangler, build and emulator caches are disposable. If their
-key record is missing, uses another source or fails authentication, dev
-names the affected stage directory and rebuilds it. Stop if dev reports
-remote objects. Deleting their state would leave them unmanaged. Treat
+Dev never discards an unreadable cache. If you have only run local tools,
+delete the stage directory named in the error. Otherwise stop. The cache
+may track remote objects that deletion would leave unmanaged. Treat
 the whole cache as private. Ordinary named deployments, including
 `deploy --local`, still use the configured source.
 
