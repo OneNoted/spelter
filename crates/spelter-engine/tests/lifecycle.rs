@@ -2474,7 +2474,7 @@ fn a_retained_replacement_explains_the_provider_consequence_even_on_resume() {
         }
         changed["resources"][0]["retain"] = json!(true);
         let refused = world.plan(&changed).unwrap_err().to_string();
-        assert!(refused.contains("Replacing Data at the same address would delete it first. The program keeps it on removal, so it cannot be replaced. Its cache will be cleared. First allow deletion on removal for Data and deploy that change alone. Then make the change that replaces it"),"{refused}");
+        assert!(refused.contains("Replacing Data at the same address would delete it first. The program keeps it on removal, so it cannot be replaced. Its cache will be cleared. First allow deletion on removal for Data and deploy without replacing it. Then make the change that replaces it"),"{refused}");
         assert!(world.cloud.get("fixed").is_some());
     }
 }

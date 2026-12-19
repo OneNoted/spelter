@@ -952,9 +952,9 @@ pub(super) fn more(book: &mut Book) {
             ],
             write_one("db", &a, parallel),
             if deleted == "Retain" {
-                "Kubernetes sets podManagementPolicy only when it creates a StatefulSet. Its whenDeleted policy keeps its claims. First put .destroy() on db and deploy that change alone. Then make the change that replaces it"
+                "Kubernetes sets podManagementPolicy only when it creates a StatefulSet. Its whenDeleted policy keeps its claims. First put .destroy() on db and deploy without replacing it. Then make the change that replaces it"
             } else {
-                "Kubernetes sets podManagementPolicy only when it creates a StatefulSet. Set whenDeleted to Retain in the deploy that adds .destroy(), or its claims and their data go with it. First put .destroy() on db and deploy that change alone. Then make the change that replaces it"
+                "Kubernetes sets podManagementPolicy only when it creates a StatefulSet. Set whenDeleted to Retain in the deploy that adds .destroy(), or its claims and their data go with it. First put .destroy() on db and deploy without replacing it. Then make the change that replaces it"
             },
         );
         linger(book, 15);

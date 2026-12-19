@@ -60,7 +60,7 @@ pub(crate) fn rust(advice: &Advice) -> String {
             ),
         },
         Advice::AllowReplacement { id } => format!(
-            "First put .destroy() on {id} and deploy that change alone. Then make the change that replaces it"
+            "First put .destroy() on {id} and deploy without replacing it. Then make the change that replaces it"
         ),
         Advice::Forget { id } => {
             format!("To leave it and forget {id}: cargo spelter state delete {id}")

@@ -195,7 +195,7 @@ impl Advice {
                 ),
             },
             Advice::AllowReplacement { id } => format!(
-                "First allow deletion on removal for {id} and deploy that change alone. Then make the change that replaces it"
+                "First allow deletion on removal for {id} and deploy without replacing it. Then make the change that replaces it"
             ),
             Advice::Forget { id } => {
                 format!("To leave it and forget {id}, remove {id} from the stage's state")
