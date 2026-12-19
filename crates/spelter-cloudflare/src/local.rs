@@ -349,7 +349,7 @@ impl LocalWorker {
             document["no_bundle"] = json!(true);
             document["rules"] = json!([
                 {"type": "ESModule", "globs": ["**/*.js", "**/*.mjs"]},
-                {"type": "CompiledWasm", "globs": ["**/*.wasm"]},
+                {"type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false},
             ]);
         }
         if !props.crons.is_empty() {

@@ -31,7 +31,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "NAME",
-        help = "Apply defaults to the saved plan's stage. Otherwise use $SPELTER_STAGE, then dev_$USER for dev or --local, otherwise live_$USER."
+        help = "Stage to act on. Without it: the stage of a saved plan if one is given, then $SPELTER_STAGE, then dev_$USER for dev or --local, otherwise live_$USER."
     )]
     pub stage: Option<String>,
 
