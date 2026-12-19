@@ -4,6 +4,7 @@ description = "A spelter example: an S3 bucket and a Lambda function, in one Rus
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [package.metadata.spelter]

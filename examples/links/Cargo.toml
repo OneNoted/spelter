@@ -4,6 +4,7 @@ description = "A gateway, two HTTP services and asynchronous analytics on Kubern
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [package.metadata.spelter]

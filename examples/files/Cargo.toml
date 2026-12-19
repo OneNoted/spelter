@@ -4,6 +4,7 @@ description = "A spelter example: a provider written from scratch, managing file
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [package.metadata.spelter]

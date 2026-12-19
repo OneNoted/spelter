@@ -4,6 +4,7 @@ description = "The spelter engine: plans and applies a stack document against pr
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }

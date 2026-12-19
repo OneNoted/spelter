@@ -4,6 +4,7 @@ description = "An HTTP entry point, a publisher and an SQS consumer in Rust."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [package.metadata.spelter]

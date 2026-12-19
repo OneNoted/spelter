@@ -4,6 +4,7 @@ description = "AWS resources and bindings for spelter: S3, IAM and Lambda functi
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [features]
 invoke = ["dep:aws-sdk-lambda"]

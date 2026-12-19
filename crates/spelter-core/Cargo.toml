@@ -4,6 +4,7 @@ description = "What every spelter crate shares: the stack document, values and e
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 zeroize = "1.9"

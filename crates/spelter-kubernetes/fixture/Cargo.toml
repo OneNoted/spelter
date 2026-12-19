@@ -4,6 +4,7 @@ description = "Typed processes that the Kubernetes cluster tests build into an i
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

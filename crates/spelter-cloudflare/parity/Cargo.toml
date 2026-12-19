@@ -4,6 +4,7 @@ description = "A Worker that makes one fixed list of calls through every capabil
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

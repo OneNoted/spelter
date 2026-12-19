@@ -4,6 +4,7 @@ description = "Run a project's explicit Spelter stack with Cargo."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
