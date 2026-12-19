@@ -184,8 +184,15 @@ fn write_one(id: &str, ns: &str, value: Value) -> Op {
     Op::Deploy(vec![obj(id, Some(ns), value, None)])
 }
 
-fn kubectl(args: &[&str]) -> Step {
-    Step::Kubectl(args.iter().map(|a| (*a).to_owned()).collect())
+fn args(command: &str) -> Vec<String> {
+    command
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn kubectl(command: &str) -> Step {
+    Step::Kubectl(args(command))
 }
 
 fn restricted(book: &mut Book, group: impl Into<String>) {
@@ -1308,13 +1315,7 @@ pub fn all() -> Vec<Scenario> {
                 Step::Deploy(vec![dedicated(&a, None), declared_map(&t, &a, "page")]),
                 Step::Create(secret(&t, "early", &a, vec![])),
             ],
-            Op::SavedDestroy(vec![Step::Kubectl(vec![
-                "-n".into(),
-                a.clone(),
-                "delete".into(),
-                "secret".into(),
-                "early".into(),
-            ])]),
+            Op::SavedDestroy(vec![kubectl(&format!("-n {a} delete secret early"))]),
             "go",
         );
     }

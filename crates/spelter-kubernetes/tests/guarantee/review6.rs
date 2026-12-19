@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{Decl, Op, Pol, Step};
 
-fn until(args: &[&str]) -> Step {
-    Step::Until(args.iter().map(|a| (*a).to_owned()).collect())
+fn until(command: &str) -> Step {
+    Step::Until(super::args(command))
 }
 
 fn job(tag: &str, name: &str, ns: Option<&str>, seconds: u32) -> Value {
@@ -58,14 +58,9 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 deploy_one("run", &a, with(3600)),
-                kubectl(&[
-                    "-n",
-                    &a,
-                    "wait",
-                    "--for=condition=complete",
-                    "job/run",
-                    "--timeout=120s",
-                ]),
+                kubectl(&format!(
+                    "-n {a} wait --for=condition=complete job/run --timeout=120s"
+                )),
             ],
             write_one("run", &a, with(7200)),
             "ttl 7200",
@@ -93,7 +88,7 @@ pub(super) fn more(book: &mut Book) {
                 Step::Create(namespace(&t, &a)),
                 deploy_one("db", &a, stateful_set(&t, "db", 3, "Retain", "Retain")),
                 deploy_one("db", &a, stateful_set(&t, "db", 1, "Retain", "Retain")),
-                until(&["-n", &a, "wait", "--for=delete", "pod/db-1", "pod/db-2", "--timeout=5s"]),
+                until(&format!("-n {a} wait --for=delete pod/db-1 pod/db-2 --timeout=5s")),
             ],
             write_one("db", &a, stateful_set(&t, "db", 1, "Retain", "Delete")),
             "go",
@@ -142,7 +137,7 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "x")),
-                kubectl(&["-n", &a, "rollout", "status", "deployment/web", "--timeout=120s"]),
+                kubectl(&format!("-n {a} rollout status deployment/web --timeout=120s")),
                 Step::Create(pvc(&t, "cache", Some(&a), vec![first_owner(&a, "pods", "v1", "Pod")])),
                 Step::Bind(a.clone(), "cache".into()),
             ],
@@ -343,14 +338,9 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "x")),
-                kubectl(&[
-                    "-n",
-                    &a,
-                    "rollout",
-                    "status",
-                    "deployment/web",
-                    "--timeout=120s",
-                ]),
+                kubectl(&format!(
+                    "-n {a} rollout status deployment/web --timeout=120s"
+                )),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -444,7 +434,7 @@ pub(super) fn more(book: &mut Book) {
                 Step::Create(namespace(&t, &a)),
                 Step::DeployAs(format!("{t}b"), vec![obj("claim", Some(&a), pvc(&t, "files-db-1", None, vec![]), None)]),
                 Step::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 2, "Retain", "Delete"), Some(Pol::Destroy))]),
-                kubectl(&["-n", &a, "rollout", "status", "statefulset/db", "--timeout=180s"]),
+                kubectl(&format!("-n {a} rollout status statefulset/db --timeout=180s")),
             ],
             Op::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 1, "Retain", "Delete"), Some(Pol::Destroy))]),
             "held by stack",
@@ -475,7 +465,7 @@ pub(super) fn more(book: &mut Book) {
             "saved removal of ConfigMap: its Secret is deleted and made again, still owned by it, before apply",
             parent_and(&t, &a),
             Op::Saved(vec![], vec![
-                kubectl(&["-n", &a, "delete", "secret", "note"]),
+                kubectl(&format!("-n {a} delete secret note")),
                 Step::Create(secret(&t, "note", &a,
                     vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)])),
             ]),
@@ -486,7 +476,7 @@ pub(super) fn more(book: &mut Book) {
             "saved removal of ConfigMap: its Secret is deleted and made again, not owned, before apply",
             parent_and(&t, &a),
             Op::Saved(vec![], vec![
-                kubectl(&["-n", &a, "delete", "secret", "note"]),
+                kubectl(&format!("-n {a} delete secret note")),
                 Step::Create(secret(&t, "note", &a, vec![])),
             ]),
             "which the review showed going with it",
@@ -546,11 +536,11 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 2, "Retain", "Delete"), Some(Pol::Destroy))]),
-                kubectl(&["-n", &a, "rollout", "status", "statefulset/db", "--timeout=180s"]),
+                kubectl(&format!("-n {a} rollout status statefulset/db --timeout=180s")),
             ],
             Op::Saved(
                 vec![obj("db", Some(&a), stateful_set(&t, "db", 1, "Retain", "Delete"), Some(Pol::Destroy))],
-                vec![kubectl(&["-n", &a, "delete", "pvc", "files-db-1", "--wait=false"])],
+                vec![kubectl(&format!("-n {a} delete pvc files-db-1 --wait=false"))],
             ),
             "would now leave core/PersistentVolume/-/",
         );
@@ -570,14 +560,9 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![chart(2)]),
-                kubectl(&[
-                    "-n",
-                    &a,
-                    "rollout",
-                    "status",
-                    "statefulset/db",
-                    "--timeout=180s",
-                ]),
+                kubectl(&format!(
+                    "-n {a} rollout status statefulset/db --timeout=180s"
+                )),
             ],
             Op::Deploy(vec![chart(1)]),
             "(the data in it)",
@@ -698,12 +683,9 @@ pub(super) fn more(book: &mut Book) {
             Step::Deploy(vec![obj("disk", None, initial, Some(Pol::Destroy))]),
         ];
         if released {
-            setup.push(kubectl(&[
-                "wait",
-                "--for=jsonpath={.status.phase}=Released",
-                &format!("pv/{name}"),
-                "--timeout=60s",
-            ]));
+            setup.push(kubectl(&format!(
+                "wait --for=jsonpath={{.status.phase}}=Released pv/{name} --timeout=60s"
+            )));
         }
         book.add(
             if released {
@@ -737,7 +719,7 @@ pub(super) fn more(book: &mut Book) {
             Step::Create(namespace(&t, &a)),
             Step::Deploy(vec![set(2, "Retain")]),
             Step::Deploy(vec![set(1, "Retain")]),
-            until(&["-n", &a, "wait", "--for=delete", "pod/db-1", "--timeout=5s"]),
+            until(&format!("-n {a} wait --for=delete pod/db-1 --timeout=5s")),
         ];
         if number == 228 {
             setup.push(Step::Deploy(vec![set(1, "Delete")]));
@@ -766,9 +748,9 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t,&a)),
                 Step::Create(old),
-                until(&["-n", &a,"wait","--for=jsonpath={.status.readyReplicas}=3","statefulset/db","--timeout=5s"]),
-                kubectl(&["-n",&a,"delete","statefulset","db","--wait=true"]),
-                until(&["-n", &a, "wait", "--for=delete", "pod/db-2", "--timeout=5s"]),
+                until(&format!("-n {a} wait --for=jsonpath={{.status.readyReplicas}}=3 statefulset/db --timeout=5s")),
+                kubectl(&format!("-n {a} delete statefulset db --wait=true")),
+                until(&format!("-n {a} wait --for=delete pod/db-2 --timeout=5s")),
                 Step::Create(scaler),
             ],
             Op::Deploy(vec![obj("db",Some(&a),set("Delete"),consent)]),
@@ -824,31 +806,18 @@ fn replace_set(book: &mut Book, initial: &str, policy: &str) {
     let (t, a) = book.names();
     let mut parallel = stateful_set(&t, "db", 2, policy, "Retain");
     parallel["spec"]["podManagementPolicy"] = json!("Parallel");
+    let write = |pod: &str, value: &str| {
+        let mut args = super::args(&format!("-n {a} exec {pod} -- sh -c"));
+        args.push(format!("echo {value} > /files/value"));
+        Step::Kubectl(args)
+    };
     book.add(
         format!("replace StatefulSet under .destroy() after whenDeleted {initial} to {policy}"),
         vec![
             Step::Create(namespace(&t, &a)),
             deploy_one("db", &a, stateful_set(&t, "db", 2, initial, "Retain")),
-            kubectl(&[
-                "-n",
-                &a,
-                "exec",
-                "db-0",
-                "--",
-                "sh",
-                "-c",
-                "echo first > /files/value",
-            ]),
-            kubectl(&[
-                "-n",
-                &a,
-                "exec",
-                "db-1",
-                "--",
-                "sh",
-                "-c",
-                "echo second > /files/value",
-            ]),
+            write("db-0", "first"),
+            write("db-1", "second"),
             Step::Deploy(vec![obj(
                 "db",
                 Some(&a),

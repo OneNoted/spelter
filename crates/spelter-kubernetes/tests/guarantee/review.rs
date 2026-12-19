@@ -329,8 +329,8 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj("db", Some(&a), free.clone(), Some(Pol::Destroy))]),
-                kubectl(&["-n", &a, "scale", "statefulset/db", "--replicas=2"]),
-                kubectl(&["-n", &a, "rollout", "status", "statefulset/db", "--timeout=120s"]),
+                kubectl(&format!("-n {a} scale statefulset/db --replicas=2")),
+                kubectl(&format!("-n {a} rollout status statefulset/db --timeout=120s")),
             ],
             Op::Deploy(vec![obj("db", Some(&a), revised(free, "2"), Some(Pol::Destroy))]),
             "go",
@@ -699,21 +699,16 @@ pub(super) fn more(book: &mut Book) {
                     Some(Pol::Destroy),
                 )],
                 vec![
-                    kubectl(&["-n", &a, "scale", "statefulset/db", "--replicas=3"]),
+                    kubectl(&format!("-n {a} scale statefulset/db --replicas=3")),
                     Step::Patch(
                         "statefulset".into(),
                         a.clone(),
                         "db".into(),
                         super::release_fields("apps/v1"),
                     ),
-                    kubectl(&[
-                        "-n",
-                        &a,
-                        "rollout",
-                        "status",
-                        "statefulset/db",
-                        "--timeout=120s",
-                    ]),
+                    kubectl(&format!(
+                        "-n {a} rollout status statefulset/db --timeout=120s"
+                    )),
                 ],
             ),
             "would now also delete core/PersistentVolumeClaim/",
@@ -809,14 +804,9 @@ pub(super) fn more(book: &mut Book) {
                     "db".into(),
                     super::release_fields("apps/v1"),
                 ),
-                kubectl(&[
-                    "-n",
-                    &a,
-                    "rollout",
-                    "status",
-                    "statefulset/db",
-                    "--timeout=180s",
-                ]),
+                kubectl(&format!(
+                    "-n {a} rollout status statefulset/db --timeout=180s"
+                )),
             ],
             Op::Adopt(vec![obj(
                 "db",

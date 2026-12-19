@@ -99,8 +99,8 @@ pub(super) fn more(book: &mut Book) {
             vec![
                 Step::Create(namespace(&t, &a)),
                 deploy_one("db", &a, set.clone()),
-                kubectl(&["-n", &a, "scale", "statefulset/db", "--replicas=2"]),
-                kubectl(&["-n", &a, "rollout", "status", "statefulset/db", "--timeout=120s"]),
+                kubectl(&format!("-n {a} scale statefulset/db --replicas=2")),
+                kubectl(&format!("-n {a} rollout status statefulset/db --timeout=120s")),
                 Step::Deploy(vec![
                     obj("db", Some(&a), set.clone(), None),
                     obj("scaler", Some(&a), hpa(2), None),
