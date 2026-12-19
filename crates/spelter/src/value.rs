@@ -281,11 +281,6 @@ impl<T> Output<T> {
         Output::from_pending(Arc::new(pending))
     }
 
-    /// Forget the type and treat the value as JSON.
-    pub fn untyped(&self) -> Output<Json> {
-        Output::from_pending(self.pending.clone())
-    }
-
     /// The path of the attribute this output stands for, if it is one.
     pub(crate) fn path(&self) -> Option<&[String]> {
         match &*self.pending {
