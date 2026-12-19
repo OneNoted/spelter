@@ -1,5 +1,3 @@
-//! Procedural macros for spelter. Use them through the `spelter` crate.
-
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -10,7 +8,6 @@ use syn::{
     Result, Token, Type, parse_macro_input,
 };
 
-/// The arguments of `#[resource("Type.Name", attrs = Attrs, provider = Provider)]`.
 struct ResourceArgs {
     type_name: LitStr,
     attrs: Type,
@@ -65,7 +62,6 @@ impl Parse for ResourceArgs {
     }
 }
 
-/// The `#[prop(...)]` flags on one field.
 #[derive(Default)]
 struct PropFlags {
     required: bool,
@@ -103,7 +99,6 @@ fn doc_attributes(attributes: &[Attribute]) -> Vec<Attribute> {
         .collect()
 }
 
-/// The type arguments of `Name<A, B>` if `ty` is a path ending in `Name`.
 fn generic_arguments<'a>(ty: &'a Type, names: &[&str]) -> Option<Vec<&'a Type>> {
     let Type::Path(path) = ty else {
         return None;
@@ -127,7 +122,6 @@ fn generic_arguments<'a>(ty: &'a Type, names: &[&str]) -> Option<Vec<&'a Type>> 
     )
 }
 
-/// True for `Secret` and `Secret<T>`.
 fn is_secret(ty: &Type) -> bool {
     let Type::Path(path) = ty else {
         return false;
@@ -536,8 +530,6 @@ fn expand_attrs(mut item: DeriveInput) -> Result<TokenStream2> {
             }
         }
     });
-    // A provider can observe and compare public metadata without fetching
-    // or inventing a value for a write-only credential.
     let (public_name, public_type) = if private.is_empty() {
         (name.clone(), quote! {})
     } else {
@@ -635,8 +627,6 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         })
         .collect();
 
-    // Each field call carries the source span of the user's field. A
-    // provider can then explain a grant down to its declaration in Rust.
     let fields: Vec<TokenStream2> = idents
         .iter()
         .zip(&names)
@@ -647,8 +637,6 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         })
         .collect();
 
-    // The struct's own parameters come first, so a function can be generic
-    // over a service: `struct Api<S> { stock: S }`.
     let mut generics = input.generics.clone();
     generics
         .params
@@ -660,12 +648,6 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
     let (impl_generics, _, where_clause) = generics.split_for_impl();
     let (_, ty_generics, _) = input.generics.split_for_impl();
 
-    // A WebAssembly build records the fields it was compiled with, in the
-    // same spelling as `CONTRACT`. A host compares them with what the
-    // deployer declared, so a field that only one target has is caught
-    // before the module is uploaded. The text names no values. `connect`
-    // refers to the record, so the linker keeps it wherever the struct is
-    // used, in a library as in the binary.
     let record = quote::format_ident!("__SPELTER_BINDINGS_{}", name);
     let evidence = quote! {
         #[cfg(target_arch = "wasm32")]
@@ -690,11 +672,6 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         ::core::hint::black_box(&#record);
     };
 
-    // The struct's `Bindings` asks only that it implement `BindingFields`, and
-    // what each field must be goes there. A field whose type does not
-    // resolve then fails once, in that implementation, and leaves the
-    // struct's `Bindings` whole: none of its signatures needs anything
-    // worked out from the broken field.
     let mut outer = input.generics.clone();
     outer
         .params
@@ -715,7 +692,6 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         &idents,
     );
 
-    // Spanned at the struct's name for the reason `fields_impl` gives.
     let bindings_impl = quote::quote_spanned! {name.span()=>
         impl #outer_generics ::spelter::Bindings<__Host> for #name #ty_generics
         #outer_where
@@ -738,9 +714,6 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
         }
     };
 
-    // A rule a host puts on what its code is given, such as a Website's
-    // that a release can carry it, is kept by the struct when every field
-    // keeps it. See `spelter::Keeps`.
     let mut kept = input.generics.clone();
     kept.params.push(syn::parse_quote!(__Rule));
     let kept_predicates = &mut kept.make_where_clause().predicates;
@@ -805,9 +778,6 @@ fn fields_impl(
     }
 }
 
-/// The key `declare!` gives a declared type: the 64-bit FNV-1a hash of its
-/// name as a list of `::spelter::key::B0` and `B1`, lowest bit first. See
-/// `spelter::key`.
 #[doc(hidden)]
 #[proc_macro]
 pub fn __declaration_key(input: TokenStream) -> TokenStream {
