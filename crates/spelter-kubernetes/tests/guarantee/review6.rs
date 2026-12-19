@@ -483,83 +483,69 @@ pub(super) fn more(book: &mut Book) {
             "(the data in it)",
         );
         linger(book, 45);
-        let (t, a) = book.names();
-        let v1 = json!({"apiVersion":"autoscaling/v1","kind":"HorizontalPodAutoscaler",
-            "metadata": meta(&t, "db", None, Value::Null),
-            "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"StatefulSet","name":"db"},
-                "minReplicas":1,"maxReplicas":1,"targetCPUUtilizationPercentage":50}});
-        book.add(
-            "create autoscaling/v1 HPA of most 1 on a StatefulSet of 2, whenScaled=Delete, no word",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 2, "Retain", "Delete")),
-            ],
-            Op::Deploy(vec![
+        enum Scalers {
+            V1,
+            V2,
+            Pair,
+        }
+        for (scalers, name, expected, seconds) in [
+            (
+                Scalers::V1,
+                "create autoscaling/v1 HPA of most 1 on a StatefulSet of 2, whenScaled=Delete, no word",
+                "(the data in it)",
+                45,
+            ),
+            (
+                Scalers::V2,
+                "create HPA of most 2 on a StatefulSet of 2, whenScaled=Delete, no word",
+                "go",
+                30,
+            ),
+            (
+                Scalers::Pair,
+                "create two HPAs on a StatefulSet of 2, most 2 with .destroy() and most 1 without",
+                "(the data in it)",
+                45,
+            ),
+        ] {
+            let (t, a) = book.names();
+            let db = obj(
+                "db",
+                Some(&a),
+                stateful_set(&t, "db", 2, "Retain", "Delete"),
+                None,
+            );
+            let mut writes = vec![db.clone()];
+            let scaler = |id: &str, name: &str, count, policy| {
                 obj(
-                    "db",
+                    id,
                     Some(&a),
-                    stateful_set(&t, "db", 2, "Retain", "Delete"),
-                    None,
-                ),
-                obj("scaler", Some(&a), v1, None),
-            ]),
-            "(the data in it)",
-        );
-        linger(book, 45);
-        let (t, a) = book.names();
-        book.add(
-            "create HPA of most 2 on a StatefulSet of 2, whenScaled=Delete, no word",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 2, "Retain", "Delete")),
-            ],
-            Op::Deploy(vec![
-                obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 2, "Retain", "Delete"),
-                    None,
-                ),
-                obj(
-                    "scaler",
-                    Some(&a),
-                    hpa(&t, "db", "StatefulSet", "db", 2),
-                    None,
-                ),
-            ]),
-            "go",
-        );
-        linger(book, 30);
-        let (t, a) = book.names();
-        book.add(
-            "create two HPAs on a StatefulSet of 2, most 2 with .destroy() and most 1 without",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 2, "Retain", "Delete")),
-            ],
-            Op::Deploy(vec![
-                obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 2, "Retain", "Delete"),
-                    None,
-                ),
-                obj(
-                    "wide",
-                    Some(&a),
-                    hpa(&t, "wide", "StatefulSet", "db", 2),
-                    Some(Pol::Destroy),
-                ),
-                obj(
-                    "narrow",
-                    Some(&a),
-                    hpa(&t, "narrow", "StatefulSet", "db", 1),
-                    None,
-                ),
-            ]),
-            "(the data in it)",
-        );
-        linger(book, 45);
+                    hpa(&t, name, "StatefulSet", "db", count),
+                    policy,
+                )
+            };
+            match scalers {
+                Scalers::V1 => {
+                    let v1 = json!({"apiVersion":"autoscaling/v1","kind":"HorizontalPodAutoscaler",
+                        "metadata": meta(&t, "db", None, Value::Null),
+                        "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"StatefulSet","name":"db"},
+                            "minReplicas":1,"maxReplicas":1,"targetCPUUtilizationPercentage":50}});
+                    writes.push(obj("scaler", Some(&a), v1, None));
+                }
+                Scalers::V2 => writes.push(scaler("scaler", "db", 2, None)),
+                Scalers::Pair => {
+                    writes.push(scaler("wide", "wide", 2, Some(Pol::Destroy)));
+                    writes.push(scaler("narrow", "narrow", 1, None));
+                }
+            }
+            book.add(
+                name,
+                vec![Step::Create(namespace(&t, &a)), Step::Deploy(vec![db])],
+                Op::Deploy(writes),
+                expected,
+            );
+            linger(book, seconds);
+        }
     }
 
     {
