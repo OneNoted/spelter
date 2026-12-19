@@ -31,6 +31,7 @@ pub struct Obj {
     pub name: String,
     pub owners: Vec<Owner>,
     pub deleting: bool,
+    pub reclaiming: bool,
     pub finalizers: Vec<String>,
     pub labels: BTreeMap<String, String>,
     /// The `spelter.run/stack` annotation.
@@ -211,6 +212,7 @@ pub async fn take(client: &Client) -> Snapshot {
     }))
     .await;
     let mut claims: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut reclaiming = BTreeSet::new();
     if let Ok(volumes) = Api::<PersistentVolume>::all(client.clone())
         .list(&ListParams::default())
         .await
@@ -220,6 +222,14 @@ pub async fn take(client: &Client) -> Snapshot {
                 v.metadata.uid.clone(),
                 v.spec.as_ref().and_then(|s| s.claim_ref.clone()),
             ) {
+                if v.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Released")
+                    && v.spec
+                        .as_ref()
+                        .and_then(|s| s.persistent_volume_reclaim_policy.as_deref())
+                        == Some("Delete")
+                {
+                    reclaiming.insert(uid.clone());
+                }
                 claims.insert(
                     uid,
                     (
@@ -288,6 +298,7 @@ pub async fn take(client: &Client) -> Snapshot {
                         .as_ref()
                         .and_then(|a| a.get("spelter.run/stack").cloned()),
                     claim: claims.get(&uid).cloned(),
+                    reclaiming: reclaiming.contains(&uid),
                     parent: parents.get(&uid).cloned(),
                 },
             );
@@ -442,7 +453,7 @@ impl Watcher {
                 .filter(|o| o.kind != "Lease")
                 .map(|o| o.uid.clone())
                 .collect();
-            let deleting = mine.clone().any(|o| o.deleting);
+            let deleting = mine.clone().any(|o| o.deleting || o.reclaiming);
             match &last {
                 Some((before, from)) if *before == ids && !deleting => {
                     same += 1;
@@ -461,7 +472,7 @@ impl Watcher {
             }
             if start.elapsed() > Duration::from_secs(limit) {
                 let stuck: Vec<String> = mine
-                    .filter(|o| o.deleting)
+                    .filter(|o| o.deleting || o.reclaiming)
                     .map(|o| o.address())
                     .take(5)
                     .collect();
