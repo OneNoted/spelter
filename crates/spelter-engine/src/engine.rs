@@ -1247,7 +1247,7 @@ impl<'e> Engine<'e> {
             let engine = self.scoped(&runtime);
             let (rows, outputs) = engine.read_stage(&plan.stack, &plan.stage).await?;
             if rows != plan.work.rows
-                || outputs != plan.work.outputs
+                || serde_json::to_string(&outputs)? != serde_json::to_string(&plan.work.outputs)?
                 || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
             {
                 return Err(Error::conflict(

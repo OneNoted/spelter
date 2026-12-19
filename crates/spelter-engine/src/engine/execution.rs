@@ -869,7 +869,7 @@ impl Engine<'_> {
         if selection.is_none() && !work.repair {
             let recorded: Option<Sealed> = settled(&seal(&known(&outputs), self.runtime)?)
                 .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty());
-            if recorded != work.outputs {
+            if serde_json::to_string(&recorded)? != serde_json::to_string(&work.outputs)? {
                 writer
                     .put_outputs(recorded.as_ref())
                     .await
