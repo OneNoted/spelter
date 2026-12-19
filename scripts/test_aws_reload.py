@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import tomllib
 from pathlib import Path
 
 from local_services import handle_cancellation
@@ -21,7 +22,8 @@ def exercise(root):
     shutil.copytree(APP / "src", root / "src")
     shutil.copyfile(ROOT / "Cargo.lock", root / "Cargo.lock")
     manifest = (APP / "Cargo.toml").read_text()
-    for key, value in (("edition", "2024"), ("rust-version", "1.94.1"), ("version", "0.1.0")):
+    package = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]
+    for key, value in package.items():
         manifest = manifest.replace(f"{key}.workspace = true", f'{key} = "{value}"')
     for crate in ["spelter", "spelter-aws"]:
         path = json.dumps(str(ROOT / "crates" / crate))
