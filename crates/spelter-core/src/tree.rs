@@ -74,20 +74,27 @@ impl<L> Tree<L> {
 
     /// The tree as plain JSON, or `None` if it holds a leaf anywhere.
     pub fn as_plain(&self) -> Option<Value> {
+        self.json_with(&|_| None)
+    }
+
+    pub(crate) fn json_with(&self, leaf: &impl Fn(&L) -> Option<Value>) -> Option<Value> {
         Some(match self {
             Tree::Null => Value::Null,
             Tree::Bool(value) => Value::Bool(*value),
             Tree::Number(value) => Value::Number(value.clone()),
             Tree::String(value) => Value::String(value.clone()),
-            Tree::List(items) => {
-                Value::Array(items.iter().map(Tree::as_plain).collect::<Option<_>>()?)
-            }
-            Tree::Map(map) => Value::Object(
-                map.iter()
-                    .map(|(key, value)| Some((key.clone(), value.as_plain()?)))
+            Tree::List(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| item.json_with(leaf))
                     .collect::<Option<_>>()?,
             ),
-            Tree::Leaf(_) => return None,
+            Tree::Map(map) => Value::Object(
+                map.iter()
+                    .map(|(key, value)| Some((key.clone(), value.json_with(leaf)?)))
+                    .collect::<Option<_>>()?,
+            ),
+            Tree::Leaf(value) => leaf(value)?,
         })
     }
 
