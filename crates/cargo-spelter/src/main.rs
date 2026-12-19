@@ -14,8 +14,7 @@ mod sdk;
 const BIN: &str = "spelter";
 const WASM_RUSTFLAGS: &str = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
 
-fn configure_wasm_flags(cargo: &mut Command) {
-    // The same flag the module build sets. See `spelter::RUNTIME_FLAGS`.
+fn configure_runtime_flags(cargo: &mut Command, fallback: &str) {
     let flag = "--cfg spelter_function";
     if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
         let mut all: Vec<String> = encoded
@@ -28,26 +27,8 @@ fn configure_wasm_flags(cargo: &mut Command) {
     } else if let Ok(plain) = env::var("RUSTFLAGS") {
         cargo.env("RUSTFLAGS", format!("{plain} {flag}"));
     } else {
-        let existing = env::var(WASM_RUSTFLAGS).unwrap_or_default();
-        cargo.env(WASM_RUSTFLAGS, format!("{existing} {flag}").trim());
-    }
-}
-
-fn configure_runtime_flags(cargo: &mut Command) {
-    let flag = "--cfg spelter_function";
-    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
-        let mut all: Vec<String> = encoded
-            .split('\x1f')
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned)
-            .collect();
-        all.extend(["--cfg", "spelter_function"].map(str::to_owned));
-        cargo.env("CARGO_ENCODED_RUSTFLAGS", all.join("\x1f"));
-    } else if let Ok(plain) = env::var("RUSTFLAGS") {
-        cargo.env("RUSTFLAGS", format!("{plain} {flag}"));
-    } else {
-        let existing = env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default();
-        cargo.env("CARGO_BUILD_RUSTFLAGS", format!("{existing} {flag}").trim());
+        let existing = env::var(fallback).unwrap_or_default();
+        cargo.env(fallback, format!("{existing} {flag}").trim());
     }
 }
 
@@ -237,7 +218,7 @@ impl Project<'_> {
     fn worker_build(&self) -> io::Result<Command> {
         let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        configure_wasm_flags(&mut cargo);
+        configure_runtime_flags(&mut cargo, WASM_RUSTFLAGS);
         if let Ok(jobs) = env::var("CARGO_BUILD_JOBS")
             && let Ok(n) = jobs.parse::<usize>()
         {
@@ -273,7 +254,7 @@ impl Project<'_> {
         };
         let target_dir = sdk::workspace_target(self.dir).join("spelter/kubernetes");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        configure_runtime_flags(&mut cargo);
+        configure_runtime_flags(&mut cargo, "CARGO_BUILD_RUSTFLAGS");
         if let Ok(jobs) = env::var("CARGO_BUILD_JOBS")
             && let Ok(n) = jobs.parse::<usize>()
         {
@@ -317,7 +298,7 @@ impl Project<'_> {
     fn worker_check(&self) -> io::Result<Command> {
         let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        configure_wasm_flags(&mut cargo);
+        configure_runtime_flags(&mut cargo, WASM_RUSTFLAGS);
         cargo
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .args(["check", "--target", "wasm32-unknown-unknown"])
