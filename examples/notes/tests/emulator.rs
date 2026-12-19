@@ -1933,15 +1933,7 @@ async fn move_off_managed_logging() -> Result<()> {
     let group = format!("/aws/lambda/{function}");
     let managed = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole";
     let may_log = async || -> Result<bool> {
-        let attached = iam
-            .list_attached_role_policies()
-            .role_name(&role)
-            .send()
-            .await?;
-        let managed = attached
-            .attached_policies()
-            .iter()
-            .any(|p| p.policy_arn() == Some(managed));
+        let managed = kill::managed_logging(&iam, &role).await?;
         let own = granted_or_none(&iam, &role)
             .await
             .iter()
