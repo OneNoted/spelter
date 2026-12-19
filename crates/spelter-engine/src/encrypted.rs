@@ -20,15 +20,14 @@ impl Written for Leaf {
     }
 }
 
-fn binding(version: u8, id: Identity<'_>) -> Result<Aad<Vec<u8>>> {
-    // RFC 5116 §3.3: an unambiguous tuple binds this record to one
-    // generation. Only the explicit 337c41f conversion reads the old tuple.
-    let domain = format!("spelter-attributes-v{version}");
-    Ok(Aad::from(if version == 1 {
-        serde_json::to_vec(&(domain, id.stack, id.stage, id.instance))?
-    } else {
-        serde_json::to_vec(&(domain, id.stack, id.stage, id.id, id.instance))?
-    }))
+fn binding(id: Identity<'_>) -> Result<Aad<Vec<u8>>> {
+    Ok(Aad::from(serde_json::to_vec(&(
+        "spelter-attributes-v3",
+        id.stack,
+        id.stage,
+        id.id,
+        id.instance,
+    ))?))
 }
 
 impl Runtime {
@@ -56,7 +55,7 @@ impl Runtime {
         let mut record = vec![3];
         record.extend(encrypt(
             key,
-            binding(3, id)?,
+            binding(id)?,
             serde_json::to_vec(&tree.write())?,
         )?);
         Ok(Some(record))
@@ -70,18 +69,8 @@ impl Runtime {
                 .map(Data::from)
                 .ok_or_else(|| Error::invalid("missing confirmed attributes"));
         };
-        let (&version, body) = record.split_first().ok_or_else(invalid)?;
-        let key = match version {
-            1 if self.record.is_none() => self.legacy.as_deref().ok_or_else(|| {
-                Error::invalid(
-                    "legacy encrypted attributes require the original raw Stack::state_key",
-                )
-            })?,
-            1 => return Err(spelter_core::StateArchive::older_writer()),
-            3 => self.require_key()?,
-            _ => return Err(invalid()),
-        };
-        let json = decrypt(key, binding(version, id)?, body)?;
+        let body = record.strip_prefix(&[3]).ok_or_else(invalid)?;
+        let json = decrypt(self.require_key()?, binding(id)?, body)?;
         let tree = Tree::<Leaf>::read(&serde_json::from_slice(&json).map_err(|_| invalid())?)?;
         let data = tree.map_leaves(&mut |leaf| Tree::Leaf(Hidden::new(leaf.0.clone())));
         if generation
@@ -103,7 +92,7 @@ fn attributes_authenticate_the_complete_generation_address() {
         instance: "a",
         naming_id: None,
     };
-    let address = binding(3, identity).unwrap();
+    let address = binding(identity).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(address.as_ref()).unwrap(),
         serde_json::json!(["spelter-attributes-v3", "app", "prod", "Site", "a"])

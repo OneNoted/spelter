@@ -96,6 +96,7 @@ async fn unit_result_survives_process_restart_and_secret_inputs_are_fingerprinte
     let app = || {
         Stack::new("demo")
             .state(LocalState::new(&root))
+            .state_key(spelter::Secret::new([7; 32]))
             .program(|cx| async move {
                 cx.action(
                     "setup",

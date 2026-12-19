@@ -107,7 +107,7 @@ impl Console {
 fn ask(question: &str) -> bool {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         diagnostic(format_args!(
-            "There is no terminal to ask on. Pass --yes to go ahead without asking."
+            "{question} There is no terminal to ask on. Pass --yes to go ahead without asking."
         ));
         return false;
     }
@@ -336,7 +336,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 | Command::Prove { .. }
                 | Command::Verify { file: Some(_), .. }
                 | Command::State {
-                    command: Some(StateCommand::Backends | StateCommand::Digest { file: Some(_) })
+                    command: Some(StateCommand::Backends)
                 }
         )
     {
@@ -730,30 +730,20 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             }
         }
         Command::State { command } => match command.unwrap_or(StateCommand::Protection) {
-            StateCommand::Digest { file } => {
-                let digest = if let Some(file) = file {
-                    let archive: crate::StateArchive =
-                        serde_json::from_slice(&std::fs::read(file)?)?;
-                    archive.check(app.name(), &app.stage(&options)?)?;
-                    archive.digest()?
-                } else {
-                    eprintln!(
-                        "Warning: a digest of the current store proves nothing about its history. Prefer state digest FILE on an independent, trusted export."
-                    );
-                    app.state_digest(&options).await?
-                };
-                write_stdout(|out| writeln!(out, "{digest}"))?;
-            }
-            StateCommand::Protect { digest, yes } => {
-                let stage = app.stage(&options)?;
-                if !yes
-                    && !ask(&format!(
-                        "Convert the snapshot of {stage} with digest {digest}? Continue only if the digest came from a trusted, never-protected copy. The next deploy will resend secrets."
-                    ))
-                {
+            StateCommand::Protect { yes } => {
+                let stage = options
+                    .stage
+                    .as_deref()
+                    .ok_or_else(|| Error::invalid("state protect requires an explicit --stage"))?;
+                let question = format!(
+                    "Give stage {stage} its first key? If it ever had a key, restore a complete protected backup instead."
+                );
+                if yes {
+                    eprintln!("{question}");
+                } else if !ask(&question) {
                     return Ok(ExitCode::FAILURE);
                 }
-                app.protect_state(&options, &digest).await?;
+                app.protect_state(&options).await?;
             }
             StateCommand::Protection => {
                 let info = app.state_protection(&options).await?;
@@ -821,7 +811,14 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             }
             StateCommand::Delete { id, yes } => {
                 if !app
-                    .confirm_forget(&options, &id, |question| yes || ask(question))
+                    .confirm_forget(&options, &id, |question| {
+                        if yes {
+                            diagnostic(format_args!("{question}"));
+                            true
+                        } else {
+                            ask(question)
+                        }
+                    })
                     .await?
                 {
                     return Ok(ExitCode::FAILURE);
@@ -947,57 +944,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn plan_check_reports_output_only_resealing_until_applied() -> Result<()> {
-        struct Token;
-        impl crate::SecretSource for Token {
-            const NAME: &'static str = "OUTPUT_TOKEN";
-            fn read() -> Result<crate::Secret> {
-                Ok(crate::Secret::new("output-only".into()))
-            }
-        }
-        let state = crate::MemoryState::new();
-        let opts = Options::stage("unit");
-        let stack = || {
-            crate::Stack::new("app")
-                .state(state.clone())
-                .provide_secret::<Token>()
-        };
-        let program = |_: crate::Scope| async {
-            Ok(crate::outputs! { private: crate::Input::<crate::Secret>::named::<Token>() })
-        };
-        let plain = stack().program(program);
-        plain.deploy(&opts).await?;
-        let mut keyed = stack()
-            .state_key(crate::Secret::new([2; 32]))
-            .program(program);
-        keyed
-            .protect_state(&opts, &plain.state_digest(&opts).await?)
-            .await?;
-        let check = || Cli::parse_from(["app", "--stage", "unit", "plan", "--check"]);
-        assert_eq!(
-            execute(&mut keyed, check(), false).await?,
-            ExitCode::from(2)
-        );
-        let (plan, saved) = keyed.save_plan(&opts).await?;
-        assert!(plan.changes.is_empty());
-        assert!(!plan.is_noop());
-        for text in [plan.render(false), saved.render(false)] {
-            assert!(
-                text.contains("1 output(s) to reseal")
-                    && text.contains("private")
-                    && !text.contains("no changes"),
-                "{text}"
-            );
-        }
-        keyed.apply_saved(&saved, saved.digest(), false).await?;
-        assert_eq!(
-            execute(&mut keyed, check(), false).await?,
-            ExitCode::SUCCESS
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn state_commands_show_only_metadata_and_rotate_passphrases() -> Result<()> {
         const OLD: &str = "canary-original-passphrase";
         const NEW: &str = "canary-next-passphrase";
@@ -1022,13 +968,6 @@ mod tests {
                 result.status.success() && stdout.contains("1 passed"),
                 "{stdout} {stderr}"
             );
-            assert!(stdout.contains(&crate::StateArchive::empty("app", "unit").digest()?));
-            let archive: crate::StateArchive =
-                serde_json::from_str(include_str!("../tests/fixtures/raw-337c41f.json"))?;
-            assert!(stdout.contains(&archive.digest()?));
-            let warning = "a digest of the current store proves nothing about its history";
-            assert_eq!(stderr.matches(warning).count(), 1);
-            assert!(!stdout.contains(warning));
             assert!(stdout.contains("passphrase") && stdout.contains("wrapped_at"));
             return Ok(());
         }
@@ -1042,44 +981,19 @@ mod tests {
         let state = crate::MemoryState::new();
         let opts = Options::stage("unit");
         let stack = || crate::Stack::new("app").state(state.clone());
-        let digest = crate::StateArchive::empty("app", "unit").digest()?;
         let mut original = stack()
             .state_passphrase::<Original>()
             .program(|_| async { Ok(()) });
-        execute(
-            &mut original,
-            Cli::parse_from(["app", "--stage", "unit", "state", "digest"]),
-            false,
-        )
-        .await?;
-        let mut offline = crate::Stack::new("vault")
-            .program(|_| async { Err::<(), _>(Error::msg("ran the program")) });
-        let file = |stage| {
-            Cli::parse_from([
-                "vault",
-                "--stage",
-                stage,
-                "state",
-                "digest",
-                "tests/fixtures/raw-337c41f.json",
-            ])
-        };
-        execute(&mut offline, file("unit"), false).await?;
-        assert!(execute(&mut offline, file("wrong"), false).await.is_err());
-        let help = Cli::try_parse_from(["app", "state", "digest", "--help"])
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(help.contains("[FILE]") && help.contains("Trusted state export"));
-        let protect = Cli::parse_from([
-            "app", "state", "protect", "--stage", "unit", "--digest", &digest, "--yes",
-        ]);
         assert!(
-            Cli::try_parse_from(["app", "state", "protect", "--stage", "unit", "--yes"]).is_err()
+            execute(
+                &mut original,
+                Cli::parse_from(["app", "state", "protect", "--yes"]),
+                false
+            )
+            .await
+            .is_err()
         );
-        assert!(
-            Cli::try_parse_from(["app", "state", "protect", "--digest", &digest, "--yes"]).is_err()
-        );
+        let protect = Cli::parse_from(["app", "state", "protect", "--stage", "unit", "--yes"]);
         execute(&mut original, protect, false).await?;
         let before = original.export_state(&opts).await?;
         let kdf = &before.key.as_ref().unwrap().payload["kdf"];

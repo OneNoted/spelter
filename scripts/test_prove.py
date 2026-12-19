@@ -1,6 +1,7 @@
 """Run real stack policies and make four independent edits to a copy of Notes."""
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -138,6 +139,7 @@ async fn other(_deps: &{client}, _: Request) -> Result<Response<Body>> {{
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("STATE_PASSPHRASE", secrets.token_urlsafe(32))
     for app in [NOTES, ROOT / "examples/jobs"]:
         print(cli(app, "prove"), end="")
         round_trip(app)

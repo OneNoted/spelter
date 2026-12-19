@@ -108,6 +108,9 @@ fn cases() -> Vec<Edit> {
         r["type"] = json!("Sim.Db");
         app(json!([r, client("Db")]))
     };
+    let mut group = pair(1, 1);
+    group.resources[0].kind = "Sim.Db".into();
+    add("encrypted-cycle", empty(), group, Deploy);
     add("encrypted-update", db(1, 1), db(1, 2), Deploy);
     add("encrypted-replace", db(1, 1), db(2, 2), Deploy);
     add("encrypted-destroy", db(1, 1), empty(), Destroy);
@@ -564,6 +567,34 @@ fn feature_crashes_and_takeovers() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn a_missing_client_is_recreated_even_when_its_late_input_is_unchanged() -> Result<()> {
+    let m = Machine::new(
+        73,
+        Shape {
+            naming: Naming::Service,
+            forecast: Forecast::Nothing,
+            faults: false,
+            delete_first: false,
+        },
+    );
+    let engine = m.engine();
+    let service = |n| app(json!([thing("Source", 1, n), client("Source")]));
+    block_on(m.deploy_document(&engine, &service(1), &ApproveAll))?;
+    let mut broken = m.snapshot();
+    let old = broken.cloud.remove("Client").unwrap();
+    m.restore(&broken, None);
+    let next = service(2);
+    let plan = block_on(engine.plan(&next))?;
+    assert_eq!(plan.change("Client").unwrap().action, Action::Create);
+    block_on(m.deploy_document(&engine, &next, &ApproveAll))?;
+    let after = m.snapshot();
+    assert_ne!(after.cloud["Client"].uid, old.uid);
+    assert_eq!(after.cloud["Client"].instance, old.instance);
+    assert!(block_on(engine.plan(&next))?.is_noop());
+    Ok(())
 }
 
 #[test]

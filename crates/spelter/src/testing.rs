@@ -120,6 +120,10 @@ pub trait ProviderFixture: Clone + 'static {
     }
 }
 
+fn test_stack() -> Stack {
+    Stack::new("conformance").state_key(Secret::new([42; 32]))
+}
+
 fn public(value: impl serde::Serialize) -> Result<()> {
     if serde_json::to_string(&value)?.contains(SECRET_CANARY) {
         return Err(Error::invalid(
@@ -137,7 +141,7 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     let options = Options::stage("test");
     let app = |revision, protected| {
         let f = fixture.clone();
-        Stack::new("conformance")
+        test_stack()
             .provide(f.provider())
             .state(state.clone())
             .program(move |cx| {
@@ -174,7 +178,7 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     }
     if fixture.foreign_target().is_some() {
         let f = fixture.clone();
-        let foreign = Stack::new("conformance")
+        let foreign = test_stack()
             .provide(f.provider())
             .state(state.clone())
             .program(move |cx| {
@@ -312,7 +316,7 @@ async fn depends_on_instance<F: ProviderFixture>(fixture: &F, revision: Revision
     let mut targets = Vec::new();
     for _ in 0..2 {
         let f = fixture.clone();
-        let plan = Stack::new("conformance")
+        let plan = test_stack()
             .provide(f.provider())
             .state(MemoryState::new())
             .program(move |cx| {
@@ -372,10 +376,9 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
     let options = Options::stage("test");
     let program = |revision: Option<Revision>, with_consumer| {
         let client = fixture.clone();
-        Stack::new("conformance")
+        test_stack()
             .provide(client.provider())
             .provide_secret::<Canary>()
-            .state_key(Secret::new([42; 32]))
             .state(state.clone())
             .program(move |cx| {
                 let client = client.clone();

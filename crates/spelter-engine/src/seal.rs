@@ -47,33 +47,20 @@ pub(crate) enum Location<'a> {
 /// numbers distinguish map keys (including "0" and "/") from list indices.
 pub(crate) fn at_paths<L, M>(
     tree: &Tree<L>,
-    prior: Option<&Sealed>,
-    visit: &mut impl FnMut(&L, Option<&Seal>, &[Value]) -> Result<M>,
+    visit: &mut impl FnMut(&L, &[Value]) -> Result<M>,
 ) -> Result<Tree<M>> {
     fn walk<L, M>(
         value: &Tree<L>,
-        prior: Option<&Sealed>,
         path: &mut Vec<Value>,
-        visit: &mut impl FnMut(&L, Option<&Seal>, &[Value]) -> Result<M>,
+        visit: &mut impl FnMut(&L, &[Value]) -> Result<M>,
     ) -> Result<Tree<M>> {
         Ok(match value {
-            Tree::Leaf(leaf) => Tree::Leaf(visit(
-                leaf,
-                match prior {
-                    Some(Tree::Leaf(s)) => Some(s),
-                    _ => None,
-                },
-                path,
-            )?),
+            Tree::Leaf(leaf) => Tree::Leaf(visit(leaf, path)?),
             Tree::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for (index, item) in items.iter().enumerate() {
-                    let before = match prior {
-                        Some(Tree::List(list)) => list.get(index),
-                        _ => None,
-                    };
                     path.push(index.into());
-                    out.push(walk(item, before, path, visit)?);
+                    out.push(walk(item, path, visit)?);
                     path.pop();
                 }
                 Tree::List(out)
@@ -82,10 +69,7 @@ pub(crate) fn at_paths<L, M>(
                 let mut out = std::collections::BTreeMap::new();
                 for (key, item) in map {
                     path.push(Value::from(key.as_str()));
-                    out.insert(
-                        key.clone(),
-                        walk(item, prior.and_then(|t| t.get(key)), path, visit)?,
-                    );
+                    out.insert(key.clone(), walk(item, path, visit)?);
                     path.pop();
                 }
                 Tree::Map(out)
@@ -96,24 +80,14 @@ pub(crate) fn at_paths<L, M>(
             Tree::String(v) => Tree::String(v.clone()),
         })
     }
-    walk(tree, prior, &mut Vec::new(), visit)
+    walk(tree, &mut Vec::new(), visit)
 }
 
-fn veil(
-    value: &Partial,
-    prior: Option<&Sealed>,
-    runtime: &Runtime,
-    location: Location<'_>,
-) -> Result<Veiled> {
-    at_paths(value, prior, &mut |leaf, before, path| {
+fn veil(value: &Partial, runtime: &Runtime, location: Location<'_>) -> Result<Veiled> {
+    at_paths(value, &mut |leaf, path| {
         let Opaque::Secret(hidden) = leaf else {
             return Ok(Veil::Unknown);
         };
-        if let Some(seal) = before
-            && runtime.matches(seal, hidden.expose(), location, path)?
-        {
-            return Ok(Veil::Seal(seal.clone()));
-        }
         Ok(Veil::Seal(runtime.fingerprint(
             hidden.expose(),
             location,
@@ -122,21 +96,18 @@ fn veil(
     })
 }
 
-pub(crate) fn seal(value: &Partial, prior: Option<&Sealed>, runtime: &Runtime) -> Result<Veiled> {
-    veil(value, prior, runtime, Location::Outputs)
+pub(crate) fn seal(value: &Partial, runtime: &Runtime) -> Result<Veiled> {
+    veil(value, runtime, Location::Outputs)
 }
 
 pub(crate) fn seal_inputs(
     inputs: &Inputs<Opaque>,
-    prior: Option<&Inputs<Seal>>,
     runtime: &Runtime,
     id: &str,
     instance: &str,
 ) -> Result<Inputs<Veil>> {
-    let prior = prior.map(Inputs::to_tree);
     Inputs::from_tree(veil(
         &inputs.to_tree(),
-        prior.as_ref(),
         runtime,
         Location::Inputs(id, instance),
     )?)
@@ -198,7 +169,7 @@ mod tests {
             Tree::Leaf(()),
         )]))]);
         let mut paths = Vec::new();
-        at_paths(&tree, None, &mut |_, _, path| {
+        at_paths(&tree, &mut |_, path| {
             paths.push(path.to_vec());
             Ok(())
         })
@@ -210,6 +181,15 @@ mod tests {
         Tree::Leaf(Opaque::Secret(Hidden::new(json!(value))))
     }
 
+    fn test_runtime() -> Runtime {
+        futures::executor::block_on(
+            Runtime::instant()
+                .state_key([7; 32])
+                .generate("app", "prod"),
+        )
+        .unwrap()
+    }
+
     fn props(token: &str) -> Partial {
         Tree::Map(BTreeMap::from([
             ("name".to_string(), Tree::from("main")),
@@ -219,27 +199,23 @@ mod tests {
 
     #[test]
     fn the_same_secret_seals_to_the_same_fingerprint_and_a_new_one_does_not() {
-        let runtime = Runtime::instant();
-        let first = settled(&seal(&props("hunter2"), None, &runtime).unwrap()).unwrap();
+        let runtime = test_runtime();
+        let first = settled(&seal(&props("hunter2"), &runtime).unwrap()).unwrap();
         let written = serde_json::to_string(&first).unwrap();
         assert!(!written.contains("hunter2"), "{written}");
         assert!(written.contains("$sealed"), "{written}");
 
-        let again = settled(&seal(&props("hunter2"), Some(&first), &runtime).unwrap()).unwrap();
+        let again = settled(&seal(&props("hunter2"), &runtime).unwrap()).unwrap();
         assert_eq!(first, again);
 
-        let rotated = settled(&seal(&props("hunter3"), Some(&first), &runtime).unwrap()).unwrap();
+        let rotated = settled(&seal(&props("hunter3"), &runtime).unwrap()).unwrap();
         assert_ne!(first, rotated);
-
-        // Without the record, the same value gets a new salt.
-        let fresh = settled(&seal(&props("hunter2"), None, &runtime).unwrap()).unwrap();
-        assert_ne!(first, fresh);
     }
 
     #[test]
     fn a_sealed_value_reads_back_from_its_written_form() {
-        let runtime = Runtime::instant();
-        let sealed = settled(&seal(&props("hunter2"), None, &runtime).unwrap()).unwrap();
+        let runtime = test_runtime();
+        let sealed = settled(&seal(&props("hunter2"), &runtime).unwrap()).unwrap();
         let written = serde_json::to_value(&sealed).unwrap();
         let read: Sealed = serde_json::from_value(written).unwrap();
         assert_eq!(read, sealed);
@@ -247,9 +223,9 @@ mod tests {
 
     #[test]
     fn an_unknown_value_keeps_a_seal_from_settling() {
-        let runtime = Runtime::instant();
+        let runtime = test_runtime();
         let partial: Partial = Tree::List(vec![secret("a"), Tree::Leaf(Opaque::Unknown)]);
-        let veiled = seal(&partial, None, &runtime).unwrap();
+        let veiled = seal(&partial, &runtime).unwrap();
         assert!(settled(&veiled).is_none());
         assert_eq!(show(&veiled), json!(["<secret>", "<known after deploy>"]));
         let text = |text: &str| show(&Tree::String(text.to_owned()));

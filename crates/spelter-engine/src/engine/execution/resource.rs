@@ -60,17 +60,11 @@ impl Engine<'_> {
             ))
         })?;
         let row = rows.get(&resource.id);
-        // Seal against what the plan expected first, so that the same
-        // values give the same fingerprints the plan compared.
-        let reference = decided
-            .expect
-            .as_ref()
-            .or(row.as_ref().map(|row| row.current().inputs()));
         let bound = match (&decided.expect, &row) {
             (None, Some(row)) => row.current().instance(),
             _ => &decided.instance,
         };
-        let veiled = seal_inputs(&partial, reference, self.runtime, &resource.id, bound)?;
+        let veiled = seal_inputs(&partial, self.runtime, &resource.id, bound)?;
         let sealed = settled_inputs(&veiled).ok_or_else(|| {
             Error::msg("spelter bug: resolved inputs still hold an unknown value")
         })?;
@@ -259,7 +253,14 @@ impl Engine<'_> {
         {
             let current = identity(row.current().instance());
             let settled = self
-                .settle(current, provider, row, &veiled, resource, None)
+                .settle(
+                    current,
+                    provider,
+                    row,
+                    &veiled,
+                    resource,
+                    (planned.action == Action::Create).then_some(crate::Drift::Missing),
+                )
                 .await?;
             if settled.action == Action::Replace && (row.protect() || resource.protect) {
                 return Err(self.protected("replace"));
@@ -295,6 +296,7 @@ impl Engine<'_> {
                 );
                 let access = crate::AccessChange::compare(
                     Some(row.current()),
+                    Some(resource),
                     Some(crate::AccessReport::new(resource, &sealed, &description)),
                     false,
                     settled.action == Action::Replace,

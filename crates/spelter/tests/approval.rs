@@ -105,7 +105,7 @@ async fn effects_cannot_close_over_secrets_outputs_or_opaque_actions() {
         Ok(())
     });
     assert!(capture.save_plan(&options()).await.is_err());
-    let held = app(&cloud, &state, |cx| async move {
+    let held = common::keyed(&cloud, &state).program(|cx| async move {
         cx.add(Widget::new("Held").token(Secret::new("do-not-disclose".to_string())));
         Ok(())
     });
@@ -374,7 +374,7 @@ async fn a_rotated_or_missing_secret_stops_the_whole_apply_and_never_appears_in_
         return;
     };
     let cloud = Cloud::default();
-    let app = app(&cloud, &MemoryState::new(), |cx| async move {
+    let app = common::keyed(&cloud, &MemoryState::new()).program(|cx| async move {
         cx.add(Widget::new("First"));
         cx.add(Widget::new("Second").name("private").token(Token));
         Ok(())
@@ -663,7 +663,7 @@ async fn changing_secret_sources_is_an_access_change_even_when_the_values_match(
     cloud.0.lock().unwrap().access = Some(json!({}));
     let state = MemoryState::new();
     let service = |writer: bool, export: bool| {
-        app(&cloud, &state, move |cx| async move {
+        common::keyed(&cloud, &state).program(move |cx| async move {
             let api = Widget::new("Api").name("fixed");
             cx.add(if writer {
                 api.token(Writer)
@@ -858,7 +858,7 @@ async fn a_closed_host_only_reviews_registered_sources_and_never_reruns_authorin
 
     let cloud = Cloud::default();
     let state = MemoryState::new();
-    let app = app(&cloud, &state, |cx| async move {
+    let app = common::keyed(&cloud, &state).program(|cx| async move {
         cx.add(Widget::new("Link").name("storage").token(PrivateSource));
         Ok(())
     });
@@ -870,10 +870,8 @@ async fn a_closed_host_only_reviews_registered_sources_and_never_reruns_authorin
     assert!(err.to_string().contains("provide_secret"), "{err}");
     assert_eq!(READS.load(Ordering::SeqCst), 0);
 
-    let host = Stack::new("test")
-        .provide(cloud.clone())
+    let host = common::keyed(&cloud, &state)
         .provide_secret::<PrivateSource>()
-        .state(state.clone())
         .program(|_| async { Err::<(), _>(spelter::Error::invalid("authoring ran")) });
     let (_, saved) = host.review_document(document, &options()).await?;
     assert!(!to_value(&saved)?.to_string().contains(VALUE));
@@ -884,10 +882,8 @@ async fn a_closed_host_only_reviews_registered_sources_and_never_reruns_authorin
     assert_eq!(cloud.get("storage").unwrap().token.as_deref(), Some(VALUE));
 
     // The automatic reader and an explicit registration of the same type agree.
-    let both = Stack::new("test")
-        .provide(cloud)
+    let both = common::keyed(&cloud, &state)
         .provide_secret::<PrivateSource>()
-        .state(state)
         .program(|cx| async move {
             cx.add(Widget::new("Link").name("storage").token(PrivateSource));
             Ok(())
@@ -900,7 +896,7 @@ async fn a_closed_host_only_reviews_registered_sources_and_never_reruns_authorin
 async fn two_secret_implementations_cannot_silently_change_each_others_reads() {
     spelter::secret! { One = "SAME_NAME"; Other = "SAME_NAME"; }
     for registered in [true, false] {
-        let stack = Stack::new("test").provide(Cloud::default());
+        let stack = common::keyed(&Cloud::default(), &MemoryState::new());
         let stack = if registered {
             stack.provide_secret::<One>()
         } else {
@@ -951,7 +947,7 @@ async fn a_rotated_env_file_is_seen_without_restarting_the_host() -> Result<()> 
     drop(file);
     spelter::secret! { Editor = "SPELTER_TEST_FILE_READER"; }
     let cloud = Cloud::default();
-    let app = app(&cloud, &MemoryState::new(), |cx| async move {
+    let app = common::keyed(&cloud, &MemoryState::new()).program(|cx| async move {
         cx.add(Widget::new("Site").token(Editor));
         Ok(())
     });

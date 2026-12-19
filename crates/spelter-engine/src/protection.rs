@@ -71,7 +71,7 @@ impl Runtime {
         self.scoped(stack, stage, key, envelope.clone(), installing)
     }
 
-    async fn generate(&self, stack: &str, stage: &str) -> Result<Self> {
+    pub(crate) async fn generate(&self, stack: &str, stage: &str) -> Result<Self> {
         let source = self.source().ok_or_else(|| missing("a key source"))?;
         let (key, payload) = source
             .generate(stack, stage)
@@ -95,13 +95,14 @@ impl Runtime {
         location: Location<'_>,
         path: &[Value],
     ) -> Result<Seal> {
-        let seal = Seal::of(&self.random_hex(16)?, value);
-        match &self.keys {
-            Some(keys) => keys.protect(&seal, location, path),
-            None => Ok(seal),
-        }
+        let digest = ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(value)?);
+        self.keys
+            .as_ref()
+            .ok_or_else(StateArchive::missing_key)?
+            .protect(digest.as_ref(), location, path)
     }
 
+    #[cfg(test)]
     pub(crate) fn matches(
         &self,
         seal: &Seal,
@@ -109,14 +110,15 @@ impl Runtime {
         location: Location<'_>,
         path: &[Value],
     ) -> Result<bool> {
-        match &self.keys {
-            Some(keys) => Ok(keys.open(seal, location, path)?.matches(value)),
-            None => Ok(seal.matches(value)),
-        }
+        let actual = self
+            .keys
+            .as_ref()
+            .ok_or_else(invalid)?
+            .open(seal, location, path)?;
+        Ok(actual.as_slice()
+            == ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(value)?).as_ref())
     }
 
-    /// Once the provider chooses the physical generation (possibly a retired
-    /// instance), preserve the salt but bind the digest to its final address.
     pub(crate) fn rebind(
         &self,
         id: &str,
@@ -127,7 +129,7 @@ impl Runtime {
         let Some(keys) = self.keys.as_ref().filter(|_| from != to) else {
             return Ok(inputs);
         };
-        Inputs::from_tree(at_paths(&inputs.to_tree(), None, &mut |seal, _, path| {
+        Inputs::from_tree(at_paths(&inputs.to_tree(), &mut |seal, path| {
             let digest = keys.open(seal, Location::Inputs(id, from), path)?;
             keys.protect(&digest, Location::Inputs(id, to), path)
         })?)
@@ -141,7 +143,7 @@ impl Runtime {
         let from = row.id().to_owned();
         row.reprotect(
             |instance, inputs| {
-                Inputs::from_tree(at_paths(&inputs.to_tree(), None, &mut |seal, _, path| {
+                Inputs::from_tree(at_paths(&inputs.to_tree(), &mut |seal, path| {
                     let digest = keys.open(seal, Location::Inputs(&from, instance), path)?;
                     keys.protect(&digest, Location::Inputs(to, instance), path)
                 })?)
@@ -180,12 +182,12 @@ impl Runtime {
             full
         };
         let mut original = BTreeMap::new();
-        at_paths(before, None, &mut |seal, _, path| {
+        at_paths(before, &mut |seal, path| {
             let digest = keys.open(seal, location, &property(path))?;
             original.insert(seal.encoded().to_owned(), digest);
             Ok(())
         })?;
-        *after = at_paths(after, None, &mut |seal, _, path| {
+        *after = at_paths(after, &mut |seal, path| {
             let digest = original.get(seal.encoded()).ok_or_else(invalid)?;
             keys.protect(digest, location, &property(path))
         })?;
@@ -199,134 +201,19 @@ impl Runtime {
         location: Location<'_>,
         path: &[Value],
     ) -> Result<Seal> {
-        let digest = if self.installing || self.record.is_none() {
-            if (self.source.is_some() && target.is_none()) || !seal.encoded().starts_with("v1:") {
-                return Err(StateArchive::missing_key());
-            }
-            // The old salt and digest are untrusted. Do not retain either,
-            // even for retired inputs or outputs without a current value.
-            Seal::unconfirmed()
-        } else {
-            if seal.encoded().starts_with("v1:") {
-                return Err(StateArchive::older_writer());
-            }
-            self.keys
-                .as_ref()
-                .ok_or_else(invalid)?
-                .open(seal, location, path)?
-        };
+        let digest = self
+            .keys
+            .as_ref()
+            .filter(|_| !self.installing)
+            .ok_or_else(StateArchive::missing_key)?
+            .open(seal, location, path)?;
         match target {
             Some(keys) => keys.protect(&digest, location, path),
             None => Ok(seal.clone()),
         }
     }
 
-    /// Refuse a populated stage before generating or opening a pending key.
-    pub async fn check_unkeyed(
-        &self,
-        store: &dyn spelter_core::StateStore,
-        stack: &str,
-        stage: &str,
-    ) -> Result<()> {
-        let mut archive = StateArchive::empty(stack, stage);
-        archive.rows = Row::index(store.list(stack, stage).await?)?;
-        archive.outputs = store.outputs(stack, stage).await?;
-        if archive.is_empty() {
-            return Ok(());
-        }
-        if self.source.is_none() {
-            return self.project(stack, stage, &mut archive.rows, &mut archive.outputs, None);
-        }
-        Err(Self::unkeyed_error(&archive.rows, archive.outputs.as_ref()))
-    }
-
-    fn legacy_error() -> Error {
-        Error::invalid(
-            "legacy generated attributes require the original raw Stack::state_key. Run state digest FILE on a trusted export, then convert the existing stage in place. If the stage exists only as a 337c41f export, use the old deployer to restore it into an isolated store first",
-        )
-    }
-
-    fn unkeyed_error(rows: &BTreeMap<String, Row>, outputs: Option<&Sealed>) -> Error {
-        let mut legacy = false;
-        let mut protected = false;
-        let mut inspect = |seal: &Seal| protected |= !seal.encoded().starts_with("v1:");
-        if let Some(tree) = outputs {
-            tree.leaves(&mut inspect);
-        }
-        for row in rows.values() {
-            row.current().inputs().to_tree().leaves(&mut inspect);
-            for old in row.retired() {
-                old.props().leaves(&mut inspect);
-            }
-            if let Some(record) = row.current().encrypted_attrs() {
-                if record.first() != Some(&1) {
-                    return StateArchive::missing_key();
-                }
-                legacy = true;
-            }
-        }
-        if protected {
-            StateArchive::missing_key()
-        } else if legacy {
-            Self::legacy_error()
-        } else {
-            Error::invalid(
-                "this populated stage has no key record. If never protected, run state digest FILE on a trusted export first, then supply that digest for conversion in place. If previously protected, restore a complete protected backup",
-            )
-        }
-    }
-
-    fn check_conversion(&self, archive: &StateArchive, digest: &str) -> Result<()> {
-        let (stage, _) = digest.split_once(':').ok_or_else(|| {
-            Error::invalid("invalid digest. Run state digest FILE on a trusted export and pass the entire result with --digest")
-        })?;
-        if stage != archive.stage {
-            return Err(Error::invalid(
-                "the stage in the supplied digest differs from --stage. Check the trusted export",
-            ));
-        }
-        if digest != archive.digest()? {
-            return Err(Error::invalid(
-                "the digest differs from the supplied snapshot. Stop and investigate against the independent trusted backup. Do not copy a digest from this store",
-            ));
-        }
-        if archive.rows.values().any(|row| {
-            row.current()
-                .encrypted_attrs()
-                .is_some_and(|b| b.first() == Some(&1))
-        }) && self.legacy.is_none()
-        {
-            return Err(Self::legacy_error());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn unconfirmed_inputs(&self, row: &Row) -> Result<Vec<String>> {
-        if self.keys.is_none() {
-            return Ok(Vec::new());
-        }
-        self.unconfirmed(
-            &row.current().inputs().to_tree(),
-            Location::Inputs(row.id(), row.current().instance()),
-        )
-    }
-
-    /// Return the public addresses where conversion discarded a fingerprint.
-    pub(crate) fn unconfirmed(&self, tree: &Sealed, location: Location<'_>) -> Result<Vec<String>> {
-        let mut paths = Vec::new();
-        if let Some(keys) = &self.keys {
-            at_paths(tree, None, &mut |seal, _, path| {
-                if keys.open(seal, location, path)? == Seal::unconfirmed() {
-                    paths.push(serde_json::to_string(path)?);
-                }
-                Ok(())
-            })?;
-        }
-        Ok(paths)
-    }
-
     /// Authenticate every record, including those outside a partial selection.
-    /// On upgrade or rotation, project the entire replacement before writing.
     pub(crate) fn project(
         &self,
         stack: &str,
@@ -335,20 +222,14 @@ impl Runtime {
         outputs: &mut Option<Sealed>,
         target: Option<&Runtime>,
     ) -> Result<()> {
-        if target.is_none()
-            && self.source.is_some()
-            && (self.installing || self.record.is_none())
-            && (!rows.is_empty() || outputs.is_some())
-        {
-            return Err(Self::unkeyed_error(rows, outputs.as_ref()));
-        }
         let keys = target.and_then(|t| t.keys.as_deref());
         for row in rows.values_mut() {
             let id = row.id().to_owned();
             row.reprotect(
                 |instance, inputs| {
-                    Inputs::from_tree(at_paths(&inputs.to_tree(), None, &mut |seal, _, path| {
+                    Inputs::from_tree(at_paths(&inputs.to_tree(), &mut |seal, path| {
                         self.transform(seal, keys, Location::Inputs(&id, instance), path)
+                            .map_err(|error| error.context(id.clone()))
                     })?)
                 },
                 |generation| {
@@ -359,14 +240,8 @@ impl Runtime {
                         instance: generation.instance(),
                         naming_id: generation.naming_id(),
                     };
-                    if (self.installing || self.record.is_none())
-                        && (target.is_none()
-                            || generation.encrypted_attrs().and_then(|b| b.first()) != Some(&1))
-                    {
-                        if generation.encrypted_attrs().and_then(|b| b.first()) == Some(&1) {
-                            return Err(Self::legacy_error());
-                        }
-                        return Err(StateArchive::missing_key());
+                    if self.installing || self.record.is_none() {
+                        return Err(StateArchive::missing_key().context(id.clone()));
                     }
                     let data = self
                         .restore(identity, generation)
@@ -381,7 +256,7 @@ impl Runtime {
             )?;
         }
         if let Some(tree) = outputs {
-            *tree = at_paths(tree, None, &mut |seal, _, path| {
+            *tree = at_paths(tree, &mut |seal, path| {
                 self.transform(seal, keys, Location::Outputs, path)
             })?;
         }
@@ -393,31 +268,6 @@ impl Runtime {
             Some(key) => self.open(&archive.stack, &archive.stage, key, false).await,
             None => Ok(self.clone()),
         }
-    }
-
-    pub async fn incompatible_cache(&self, archive: &StateArchive) -> Result<bool> {
-        let Some(record) = &archive.key else {
-            return Ok(!archive.is_empty());
-        };
-        let source = self.source().ok_or_else(|| missing(&record.source))?;
-        if record.source != source.id() {
-            return Ok(true);
-        }
-        let Ok(key) = source
-            .unwrap(&archive.stack, &archive.stage, &record.payload)
-            .await
-        else {
-            return Ok(true);
-        };
-        let runtime = self.scoped(&archive.stack, &archive.stage, key, record.clone(), false)?;
-        runtime.project(
-            &archive.stack,
-            &archive.stage,
-            &mut archive.rows.clone(),
-            &mut archive.outputs.clone(),
-            None,
-        )?;
-        Ok(false)
     }
 
     /// Authenticate a copied stage without touching it.
@@ -433,32 +283,15 @@ impl Runtime {
         )
     }
 
-    /// Only this explicit, locked operation may consume legacy material.
-    pub async fn protect(
-        &self,
-        writer: &dyn StateWriter,
-        mut archive: StateArchive,
-        digest: &str,
-    ) -> Result<()> {
-        archive.check(&archive.stack, &archive.stage)?;
+    pub async fn protect(&self, writer: &dyn StateWriter, archive: StateArchive) -> Result<()> {
         if archive.key.is_some() {
             return Err(Error::conflict(
                 "this stage is already protected. Use rewrap to change the source or rotate-key to change the data key",
             ));
         }
-        self.check_conversion(&archive, digest)?;
-        let (stack, stage) = (&archive.stack, &archive.stage);
-        let new = self.generate(stack, stage).await?;
-        self.project(
-            stack,
-            stage,
-            &mut archive.rows,
-            &mut archive.outputs,
-            Some(&new),
-        )?;
-        archive.set_key(new.record.ok_or_else(invalid)?);
         self.verify_archive(&archive).await?;
-        writer.replace_stage(&archive).await
+        let new = self.generate(&archive.stack, &archive.stage).await?;
+        writer.put_key(&new.record.ok_or_else(invalid)?).await
     }
 
     /// The caller holds the lock from the snapshot through the single
@@ -524,21 +357,24 @@ impl crate::Providers {
         let mut problems = StateArchive::refusals(rows, |row| self.generator(row));
         for (id, reason) in &mut problems {
             *reason = format!(
-                "{id}: {reason}. Restore the complete stage from a trusted backup or run cargo spelter state delete {id} --stage {stage} to leave its objects unmanaged"
+                "{id}: {reason}. Restore the complete stage from a trusted backup or run cargo spelter state delete {id} --stage {stage} to leave its objects unmanaged. If the resource is still declared and its object exists, the next plan asks you to take it back with deploy --adopt"
             );
         }
         problems
     }
+}
 
-    pub fn missing_generators(
+impl Engine<'_> {
+    pub(crate) fn check_missing_generators(
         &self,
         document: &spelter_core::Document,
         rows: &BTreeMap<String, Row>,
-    ) -> BTreeMap<String, String> {
-        let mut problems = BTreeMap::new();
+    ) -> Result<()> {
+        let mut problems = Vec::new();
         for resource in &document.resources {
             if rows.contains_key(&resource.id)
                 || !self
+                    .providers
                     .select(&resource.kind, &resource.provider)
                     .is_some_and(|p| p.generates_secrets())
             {
@@ -554,34 +390,21 @@ impl crate::Providers {
                 {
                     let name = consumer.id();
                     let stage = &document.stage;
-                    problems.insert(name.to_owned(), format!(
-                        "{name} refers to missing generator {id}. Restore a trusted backup or run cargo spelter state delete {name} --stage {stage} for this consumer. After forgetting all affected consumers, run cargo spelter deploy --adopt --stage {stage} to take them back and send the new secret. Once the generator exists, a planned create may need to take back an existing object. Deploy asks before doing that. With --yes it stops there. Review the adoption and run the deploy once more"
+                    problems.push(format!(
+                        "{name} refers to missing generator {id}. Restore a trusted backup or run cargo spelter state delete {name} --stage {stage} and then cargo spelter deploy --adopt --stage {stage}. If creating {id} reveals an existing object for {name}, deploy asks to take it back, and --yes stops before adoption so you can review the plan and run deploy again"
                     ));
                 }
             }
         }
-        problems
-    }
-}
-
-impl Engine<'_> {
-    pub(crate) fn check_records(&self, rows: &BTreeMap<String, Row>, stage: &str) -> Result<()> {
-        let problems = self.providers.refusals(rows, stage);
         if problems.is_empty() {
             Ok(())
         } else {
-            Err(Error::invalid(
-                problems.into_values().collect::<Vec<_>>().join("\n"),
-            ))
+            Err(Error::invalid(problems.join("\n")))
         }
     }
 
-    pub(crate) fn check_missing_generators(
-        &self,
-        document: &spelter_core::Document,
-        rows: &BTreeMap<String, Row>,
-    ) -> Result<()> {
-        let problems = self.providers.missing_generators(document, rows);
+    pub(crate) fn check_records(&self, rows: &BTreeMap<String, Row>, stage: &str) -> Result<()> {
+        let problems = self.providers.refusals(rows, stage);
         if problems.is_empty() {
             Ok(())
         } else {
@@ -627,22 +450,21 @@ impl Engine<'_> {
             if !self.stored_rows(stack, stage).await?.is_empty()
                 || self.state.outputs(stack, stage).await?.is_some()
             {
-                return Err(Error::invalid(
-                    "dev state has no scratch key record. Preserve the store and pass a fresh private store to App::deploy_dev",
-                ));
+                return Err(Error::invalid("dev state has no scratch key record"));
             }
         } else if stored.is_none() && self.runtime.source.is_some() {
-            self.runtime.check_unkeyed(self.state, stack, stage).await?;
+            let mut archive = StateArchive::empty(stack, stage);
+            archive.rows = self.stored_rows(stack, stage).await?;
+            archive.outputs = self.state.outputs(stack, stage).await?;
+            if !archive.is_empty() {
+                self.runtime.verify_archive(&archive).await?;
+                return Err(Error::invalid(format!(
+                    "this stage has no key yet. Run cargo spelter state protect --stage {stage} to give it one. If it ever had a key, restore a complete protected backup instead"
+                )));
+            }
         }
         let pending = reviewed.and_then(Option::as_ref);
         match stored.as_ref().or(pending) {
-            Some(key) if self.options.local_only => self
-                .runtime
-                .open(stack, stage, key, stored.is_none())
-                .await
-                .map_err(|_| {
-                    Error::invalid("could not open this dev stage. App::deploy_dev uses a process-local key. Reuse the original process or pass a fresh private store. For reuse across processes use App::deploy_dev_cached")
-                }),
             Some(key) => self.runtime.open(stack, stage, key, stored.is_none()).await,
             None if self.runtime.source.is_some() => self.runtime.generate(stack, stage).await,
             None => Ok(self.runtime.clone()),
@@ -728,17 +550,6 @@ mod tests {
         };
         assert!(runtime.matches(seal, &value, location, &[json!("props"), json!("token")])?);
         Ok(())
-    }
-
-    #[test]
-    fn only_conversion_can_transform_an_unprotected_digest() {
-        let runtime = Runtime::instant().state_key([7; 32]);
-        let old = Seal::legacy("v1:untrusted".into()).unwrap();
-        assert!(
-            runtime
-                .transform(&old, None, Location::Outputs, &[])
-                .is_err()
-        );
     }
 
     #[test]

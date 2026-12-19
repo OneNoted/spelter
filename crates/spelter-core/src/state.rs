@@ -404,11 +404,6 @@ impl Row {
         let recorded = self.current.encrypted_attrs.is_some() || self.current.access.is_some();
         let mut first = self.retired.iter().filter(|old| old.delete_first);
         let pending_delete = first.next();
-        if pending_delete.is_some_and(|old| old.attrs.is_none()) {
-            return Some(
-                "the generation marked for deletion before replacement has no recorded attributes",
-            );
-        }
         if first.next().is_some() {
             return Some("more than one generation is marked for deletion before replacement");
         }
@@ -435,6 +430,10 @@ impl Row {
             .chain(self.retired.iter().flat_map(|old| &old.upstream))
             .chain(self.links.iter().map(|link| &link.source.resource))
             .map(String::as_str)
+    }
+
+    fn instances(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.current.instance()).chain(self.retired.iter().map(Retired::instance))
     }
 
     fn confirmed_reference(&self, id: &str) -> bool {
@@ -560,6 +559,7 @@ pub enum Transition {
     },
     /// Restart an interrupted attempt, possibly targeting a different object.
     Resume {
+        delete_first: bool,
         /// The attempt to make current, including its physical identity.
         generation: Attempt,
         /// What becomes of its object when it leaves the stack.
@@ -793,11 +793,15 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
         (
             Some(row),
             Transition::Resume {
+                delete_first,
                 generation,
                 on_removal,
                 protect,
             },
         ) if (!row.protect || row.current.instance == generation.instance)
+            && (!delete_first
+                || row.current.instance == generation.instance
+                || !row.retired.iter().any(Retired::delete_first))
             && matches!(
                 row.status,
                 Pending(Step::Create | Step::Replace | Step::Delete)
@@ -807,7 +811,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
                 Pending(Step::Replace) => Pending(Step::Replace),
                 _ => Pending(Step::Create),
             };
-            let mut next = row.start_attempt(status, generation, on_removal, false);
+            let mut next = row.start_attempt(status, generation, on_removal, delete_first);
             next.protect |= protect;
             next
         }
@@ -969,8 +973,6 @@ fn local_token() -> String {
 pub enum ArchiveFormat {
     #[serde(rename = "protected-v3")]
     Protected,
-    #[serde(rename = "protected-v2")]
-    ProtectedV2,
     #[serde(untagged)]
     Plain(u32),
 }
@@ -989,21 +991,6 @@ pub struct StateArchive {
 }
 
 impl StateArchive {
-    pub fn digest(&self) -> Result<String> {
-        use sha2::{Digest, Sha256};
-        self.check(&self.stack, &self.stage)?;
-        let mut archive = serde_json::to_value(self)?;
-        archive.sort_all_objects();
-        let hash = crate::seal::hex(&Sha256::digest(serde_json::to_vec(&archive)?));
-        Ok(format!("{}:{hash}", self.stage))
-    }
-
-    pub fn obsolete_format() -> Error {
-        Error::invalid(
-            "unsupported state format protected-v2. This unreleased format cannot be converted. Use the build that wrote it to tear down the stage and recreate it with this version, or recover from a trusted pre-v2 backup",
-        )
-    }
-
     pub fn set_key(&mut self, key: WrappedKey) {
         self.key = Some(key);
         self.format = ArchiveFormat::Protected;
@@ -1038,7 +1025,6 @@ impl StateArchive {
     pub fn check(&self, stack: &str, stage: &str) -> Result<()> {
         match (self.format, &self.key) {
             (ArchiveFormat::Plain(1), None) | (ArchiveFormat::Protected, Some(_)) => {}
-            (ArchiveFormat::ProtectedV2, _) => return Err(Self::obsolete_format()),
             (ArchiveFormat::Protected, None) => return Err(Self::missing_key()),
             (ArchiveFormat::Plain(1), Some(_)) => return Err(Self::older_writer()),
             _ => {
@@ -1057,7 +1043,9 @@ impl StateArchive {
     }
 
     pub fn missing_key() -> Error {
-        Error::invalid("missing stage key record. Restore the complete stage from a trusted backup")
+        Error::invalid(
+            "This stage holds secret data but has no key record. If an earlier build wrote it without a key, use that build to destroy the stage or to remove its secrets first. Otherwise restore a complete protected backup.",
+        )
     }
 
     pub fn older_writer() -> Error {
@@ -1071,20 +1059,16 @@ impl StateArchive {
         generates: impl Fn(&Row) -> bool,
     ) -> BTreeMap<String, String> {
         let mut problems = BTreeMap::new();
-        let mut instances = BTreeMap::new();
         for (id, row) in rows {
-            for instance in std::iter::once(row.current.instance())
-                .chain(row.retired.iter().map(Retired::instance))
-            {
+            let mut seen = BTreeSet::new();
+            for instance in row.instances() {
                 if instance.is_empty() {
                     problems.insert(id.clone(), "a generation has no instance ID".to_owned());
-                } else if let Some(other) = instances.insert(instance, id) {
-                    for name in [other, id] {
-                        problems.insert(
-                            name.clone(),
-                            format!("repeated generation instance in {other} and {id}"),
-                        );
-                    }
+                } else if !seen.insert(instance) {
+                    problems.insert(
+                        id.clone(),
+                        "repeated generation instance in this row".to_owned(),
+                    );
                 }
             }
             if let Some(error) = std::iter::once(row.current.provider())
@@ -1132,6 +1116,11 @@ impl StateArchive {
             .get(id)
             .ok_or_else(|| Error::invalid("no such resource in state"))?;
         let stage = &self.stage;
+        let missing: BTreeSet<_> = row
+            .references()
+            .filter(|name| !self.rows.contains_key(*name))
+            .collect();
+        let refused = refused || !missing.is_empty();
         if !refused && (row.protect() || row.status() != Status::Live || !row.retired().is_empty())
         {
             return Err(Error::conflict(format!(
@@ -1142,6 +1131,9 @@ impl StateArchive {
             "Forget {id} ({}) in stage {stage}? Its current and retired objects, if any, stay in place and will no longer be managed.",
             row.kind()
         );
+        for name in missing {
+            question.push_str(&format!(" {id} refers to missing row {name}."));
+        }
         if generator {
             question.push_str(" Its credential stays live until you revoke it.");
         }
@@ -1159,15 +1151,27 @@ impl StateArchive {
             if generator {
                 question.push_str(&format!(" {name} refers to {id}. If still declared, the missing generator will block planning. Run cargo spelter state delete {name} --stage {stage} and then cargo spelter deploy --adopt --stage {stage} to reconnect it."));
             } else {
-                question.push_str(&format!(" {name} refers to {id}. If still declared, the plan will show a create for {id} and any change to {name}."));
+                question.push_str(&format!(
+                    " {name} refers to {id}. Check the next plan for changes to {name}."
+                ));
             }
         }
-        question.push_str(" Continue?");
+        question.push_str(" If the resource is still declared and its object exists, the next plan asks you to take it back with deploy --adopt. Continue?");
         Ok(question)
     }
 
     pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
+        let mut instances = BTreeMap::new();
         for (id, row) in rows {
+            for instance in row.instances().filter(|name| !name.is_empty()) {
+                if let Some(other) = instances.insert(instance, id)
+                    && other != id
+                {
+                    return Err(Error::invalid(format!(
+                        "repeated generation instance in {other} and {id}. Restore a complete stage backup before continuing"
+                    )));
+                }
+            }
             if id != &row.id || crate::invalid_id(id).is_some() {
                 return Err(Error::invalid(format!(
                     "cannot identify archive row {id:?}. Restore the complete stage from a trusted backup"
@@ -1405,9 +1409,6 @@ impl LocalState {
         let path = self.marker(stack, stage);
         let marked = match std::fs::read(&path) {
             Ok(bytes) if bytes == PROTECTED => true,
-            Ok(bytes) if bytes == br#""protected-v2""# => {
-                return Err(StateArchive::obsolete_format());
-            }
             Ok(_) => {
                 return Err(Error::invalid(format!(
                     "unsupported state format in {}. Check the deployer version or restore a complete backup",
@@ -1537,59 +1538,6 @@ impl LocalState {
         file.sync_all()?;
         sync_parent(&path)?;
         lock_file(file, stack, stage)
-    }
-
-    pub async fn prepare_scratch(
-        &self,
-        stack: &str,
-        stage: &str,
-        incompatible: impl AsyncFnOnce(&StateArchive) -> Result<bool>,
-    ) -> Result<bool> {
-        crate::Document::empty(stack, stage).check()?;
-        let _held = self.acquire(stack, stage)?;
-        let directory = self.stage_directory(stack, stage);
-        let mut archive = StateArchive::empty(stack, stage);
-        let raw = Row::index(self.resource_files(stack, stage)?)?;
-        let migration = self.snapshot(stack, stage)?;
-        let restoring = self.restoring(stack, stage)?;
-        let mut local = true;
-        for rows in std::iter::once(&raw)
-            .chain(migration.as_ref())
-            .chain(restoring.as_ref().map(|a| &a.rows))
-        {
-            for row in rows.values() {
-                let remote = !row.current.provider.local
-                    || row.retired.iter().any(|old| !old.provider.local);
-                local &= !remote;
-                if remote && row.kind() != crate::ACTION {
-                    return Err(Error::conflict(format!(
-                        "{} names a remote resource",
-                        row.id
-                    )));
-                }
-            }
-            if let Some((id, reason)) = StateArchive::refusals(rows, |_| false).first_key_value() {
-                return Err(Error::invalid(format!("{id}: {reason}")));
-            }
-        }
-        let missing = !directory.join("key.json").try_exists()?;
-        let marked = self.marked(stack, stage)?;
-        archive.outputs = self.output_file(stack, stage)?;
-        archive.rows = migration.unwrap_or(raw);
-        if !missing && let Some(key) = self.read_wrapped_key(stack, stage)? {
-            archive.set_key(key);
-        }
-        let archive = restoring.unwrap_or(archive);
-        if !(missing && marked && archive.key.is_none() || incompatible(&archive).await?) {
-            return Ok(false);
-        }
-        if !local {
-            return Err(Error::invalid(
-                "the cache contains a generation without a local provider",
-            ));
-        }
-        self.write_archive(&StateArchive::empty(stack, stage))?;
-        Ok(true)
     }
 
     fn stage_directory(&self, stack: &str, stage: &str) -> PathBuf {
@@ -2398,6 +2346,7 @@ mod tests {
             let resumed = step(
                 Some(&created()),
                 Transition::Resume {
+                    delete_first: false,
                     generation: generation("one"),
                     on_removal,
                     protect: false,

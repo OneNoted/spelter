@@ -93,7 +93,7 @@ inductive Transition where
   | checkpoint (approval : Option String)
   | create (defaultProvider : Bool) (id kind : String) (origin : Option String)
       (removal : OnRemoval) (protect : Bool) (generation : Attempt)
-  | resume (generation : Attempt) (removal : OnRemoval) (protect : Bool)
+  | resume (first : Bool) (generation : Attempt) (removal : OnRemoval) (protect : Bool)
   | recreate (generation : Attempt) (removal : OnRemoval) (protect : Bool)
   | update (upstream : List String) (protect : Bool)
   | replace (generation : Attempt) (first : Bool) (removal : OnRemoval)
@@ -175,10 +175,11 @@ def step : Option Row → Transition → Result
     if links == r.links && a.upstream == r.current.data.upstream &&
         old.map Retired.upstream == r.retired.map Retired.upstream then .saved r
     else save { r with links, current := { r.current with data := a }, retired := old }
-  | some r, .resume a removal protect =>
+  | some r, .resume first a removal protect =>
     if (!r.protect || r.current.data.key == a.key) &&
+        (!first || r.current.data.key == a.key || !r.retired.any Retired.first) &&
         [.create, .replace, .delete].contains r.status then
-      save (start r (if r.status == .replace then .replace else .create) a removal protect false)
+      save (start r (if r.status == .replace then .replace else .create) a removal protect first)
     else .error
   | some r, .recreate a removal protect =>
     let c := r.current.data
@@ -216,7 +217,7 @@ def Row.mapRemoval (f : OnRemoval → OnRemoval) (r : Row) : Row :=
 
 def Transition.mapRemoval (f : OnRemoval → OnRemoval) : Transition → Transition
   | .create dp id k o r p a => .create dp id k o (f r) p a
-  | .resume a r p => .resume a (f r) p
+  | .resume first a r p => .resume first a (f r) p
   | .recreate a r p => .recreate a (f r) p
   | .replace a first r => .replace a first (f r)
   | .confirm d e c a => .confirm { d with removal := f d.removal } e c a
@@ -312,7 +313,7 @@ theorem protectedRow {r : Row} (lock : r.protect = true) (t : Transition) :
   all_goals simp only [save, start, record, policyWrite, lock, Bool.true_or, true_or, or_true, and_true, and_self]
   all_goals rename_i guard
   all_goals simp only [lock, Bool.not_true, Bool.false_or, Bool.false_and, Bool.false_eq_true, Bool.and_eq_true] at guard
-  · exact (eq_of_beq guard.1).symm
+  · exact (eq_of_beq guard.1.1).symm
   · exact eq_of_beq guard.1.1.1.2
   all_goals contradiction
 

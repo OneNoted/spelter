@@ -191,7 +191,6 @@ impl StateStore for PostgresState {
                     // when the stage has no private values or rows yet.
                     match r.try_get::<_, Json<(ArchiveFormat, WrappedKey)>>(0) {
                         Ok(Json((ArchiveFormat::Protected, key))) => Ok(key),
-                        Ok(Json((ArchiveFormat::ProtectedV2, _))) => Err(StateArchive::obsolete_format()),
                         _ => Err(Error::invalid("unsupported PostgreSQL stage key format. Use the original deployer or restore a complete backup")),
                     }
                 })

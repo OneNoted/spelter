@@ -305,6 +305,15 @@ fn plans_snapshots_repairs_and_exit_codes_work_from_the_command_line() {
             "{args:?} {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        if args.starts_with(&["state", "delete"]) {
+            let warning = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                warning.contains("Forget Index")
+                    && warning.contains("no longer be managed")
+                    && warning.contains("deploy --adopt"),
+                "{warning}"
+            );
+        }
         String::from_utf8(result.stdout).unwrap()
     };
     let json =
@@ -322,6 +331,8 @@ fn plans_snapshots_repairs_and_exit_codes_work_from_the_command_line() {
     let snapshot = run("a", &["state", "export"], 0);
     fs::write(root.join("snapshot.json"), snapshot).unwrap();
     run("b", &["state", "import", "snapshot.json", "--yes"], 0);
+    run("a", &["state", "delete", "Index"], 1);
+    run("a", &["state", "delete", "Index", "--yes"], 0);
     let path = root.join("target/files-example/test/greeting.txt");
     let original = fs::read(&path).unwrap();
     fs::write(&path, vec![b'x'; original.len()]).unwrap();

@@ -345,6 +345,7 @@ impl Engine<'_> {
                 generation,
             },
             Some(row) if interrupted(row) => Transition::Resume {
+                delete_first,
                 generation,
                 on_removal,
                 protect,
@@ -593,7 +594,6 @@ impl Engine<'_> {
                 let mut archive = spelter_core::StateArchive::empty(&stack, &stage);
                 archive.set_key(key);
                 archive.rows = initial.clone();
-                archive.outputs = work.initial_outputs;
                 writer.replace_stage(&archive).await?;
             } else {
                 writer.put_key(&key).await?;
@@ -841,7 +841,7 @@ impl Engine<'_> {
         // An output may be a secret. The record of it is sealed like
         // everything else in state; the caller still gets the value.
         if selection.is_none() && !work.repair {
-            let recorded: Option<Sealed> = settled(&seal(&known(&outputs), None, self.runtime)?);
+            let recorded: Option<Sealed> = settled(&seal(&known(&outputs), self.runtime)?);
             writer
                 .put_outputs(
                     recorded

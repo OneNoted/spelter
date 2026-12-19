@@ -100,7 +100,7 @@ impl Access {
                     )
                     .await.map_err(|error| {
                         if op == "write" && error.kind() == spelter_core::ErrorKind::Conflict {
-                            Error::conflict("the state Worker refused to remove the last resource or change the stage key. Use direct D1 access for removal, rotation or rewrap")
+                            Error::conflict("the state Worker refused to remove the last resource or change the stage key. Unset SPELTER_STATE_URL and use Cloudflare credentials for direct D1 access")
                         } else {
                             error
                         }

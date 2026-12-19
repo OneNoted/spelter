@@ -126,7 +126,7 @@ fn a_changed_physical_target_stops_create_update_and_delete_before_writing() {
 
 #[test]
 fn create_plans_show_requested_permissions_and_redact_secrets_and_wiring() {
-    let world = World::new();
+    let world = World::keyed();
     world.secret("TOKEN", "never-print-me");
     let doc = function(json!({
         "read": {
@@ -154,7 +154,7 @@ fn create_plans_show_requested_permissions_and_redact_secrets_and_wiring() {
 /// names them too, so planning the same program again asks nothing.
 #[test]
 fn a_reviewer_sees_which_secret_and_what_text_it_is_joined_to() {
-    let world = World::new();
+    let world = World::keyed();
     world.secret("WRITE_TOKEN", "never-print-write");
     world.secret("READ_TOKEN", "never-print-read");
     let given = |action: &str| {
@@ -212,7 +212,7 @@ fn a_reviewer_sees_which_secret_and_what_text_it_is_joined_to() {
 
 #[test]
 fn permissions_compare_the_text_around_a_secret_but_not_its_value() {
-    let world = World::new();
+    let world = World::keyed();
     let service = |prefix: &str| {
         document(json!([{"id":"Api","type":"Test.Func","props":{},"given":{
             "token":{"capability":"Test.Token","on":[],"wiring":"AUTH",
@@ -231,6 +231,8 @@ fn permissions_compare_the_text_around_a_secret_but_not_its_value() {
     let basic = service("Basic ");
     world.secret("TOKEN", "never-print");
     world.deploy(&bearer).unwrap();
+    block_on(world.engine().repair("test", "unit")).unwrap();
+    assert!(world.plan(&bearer).unwrap().is_noop());
     let allowed = permissions(&bearer);
     world.secret("TOKEN", "rotated-material");
     let rotated = world.plan(&bearer).unwrap();
@@ -271,12 +273,15 @@ fn permissions_compare_the_text_around_a_secret_but_not_its_value() {
     let again = world.plan(&basic).unwrap();
     assert!(
         again
-            .change("Api")
-            .unwrap()
-            .access
-            .as_ref()
-            .unwrap()
-            .requires_review
+            .to_string()
+            .contains("previous permission text was not recorded"),
+        "{again}"
+    );
+    let access = again.change("Api").unwrap().access.as_ref().unwrap();
+    assert!(access.requires_review);
+    assert_eq!(
+        access.before.as_ref().unwrap().bindings["token"][0]["auth"],
+        "<secret TOKEN> (text was not recorded)"
     );
     world.deploy(&basic).unwrap();
     assert!(world.plan(&basic).unwrap().is_noop());
@@ -841,7 +846,7 @@ fn something_that_exists_already_is_refused_while_planning_unless_adopted() {
 
 #[test]
 fn text_that_reads_like_a_secret_is_never_taken_for_one() {
-    let world = World::new();
+    let world = World::keyed();
     world.secret("A", "canary");
     world.secret("B", "canary");
     world.secret("X>foo", "canary");
@@ -1184,7 +1189,7 @@ fn everything_recorded(world: &World) -> String {
 
 #[test]
 fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
-    let world = World::new();
+    let world = World::keyed();
     world.secret("TOKEN", "first-token");
     let app = document_with(
         json!([widget("Main", json!({ "token": { "$secret": "TOKEN" } }))]),
@@ -1237,7 +1242,7 @@ fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
 
 #[test]
 fn every_missing_secret_is_reported_before_anything_is_changed() {
-    let world = World::new();
+    let world = World::keyed();
     let app = document(json!([
         widget("Fine", json!({})),
         widget("One", json!({ "token": { "$secret": "FIRST" } })),
@@ -1314,7 +1319,7 @@ fn capability(may: &str, action: &str) -> Value {
 
 #[test]
 fn the_plan_says_what_a_function_may_do_in_words() {
-    let world = World::new();
+    let world = World::keyed();
     world.secret("TOKEN", "hunter2");
     let first = function(json!({
         "read": capability("read", "Get"),
@@ -1794,6 +1799,16 @@ fn removing_a_resource_whose_object_changed_hands_names_both_ways_out() {
         world.cloud.log()
     );
     assert_eq!(world.cloud.get("target").unwrap().owner, None);
+    let mut pending = json!(world.row("Data").unwrap());
+    pending["status"] = json!({"pending":"update"});
+    block_on(
+        block_on(world.state.lock("test", "unit"))
+            .unwrap()
+            .put(&serde_json::from_value(pending).unwrap()),
+    )
+    .unwrap();
+    let error = world.destroy("unit").unwrap_err().to_string();
+    assert!(error.ends_with("Give it back to Data"), "{error}");
 }
 
 #[test]
@@ -2016,7 +2031,7 @@ fn protection_also_covers_an_update_that_has_not_finished() {
 #[test]
 fn an_in_memory_plan_rechecks_all_credential_fingerprints_before_any_write() {
     for output_only in [false, true] {
-        let world = World::new();
+        let world = World::keyed();
         let credential = json!({"$secret":"TOKEN"});
         let app = if output_only {
             document_with(
@@ -2125,8 +2140,21 @@ fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
     let app = document(json!([widget("Main", json!({"name":"main","size":3}))]));
     world.deploy(&app).unwrap();
     let original = world.row("Main").unwrap();
+    let mut saved = json!(&original);
+    saved["current"]["permission_text"] = json!({"/given/token/allow": "Bearer <secret TOKEN>"});
+    let row = serde_json::from_value(saved).unwrap();
+    block_on(
+        block_on(world.state.lock("test", "unit"))
+            .unwrap()
+            .put(&row),
+    )
+    .unwrap();
     world.cloud.state().widgets.get_mut("main").unwrap().size = 8;
     block_on(world.engine().repair("test", "unit")).unwrap();
+    assert_eq!(
+        world.row("Main").unwrap().current().permission_text(),
+        row.current().permission_text()
+    );
     assert_eq!(world.cloud.state().updates_with_prior, ["Main"]);
     assert_eq!(world.cloud.get("main").unwrap().size, 3);
 

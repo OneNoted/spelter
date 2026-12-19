@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -75,6 +76,7 @@ def run(args):
     if args.stage:
         command.extend(["--stage", args.stage])
     if not args.command:
+        os.environ.setdefault("STATE_PASSPHRASE", secrets.token_urlsafe(32))
         os.environ.setdefault("NOTES_WRITE_TOKEN", "local-notes")
     if args.check or (args.watch and args.command):
         command.extend(["--", sys.executable, str(Path(__file__).resolve()), "--session", *sys.argv[1:]])

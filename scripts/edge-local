@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import secrets
 from pathlib import Path
 import socket
 import subprocess
@@ -138,6 +139,7 @@ def check_bindings(gateway, api):
 def run(args, temp):
     env = dict(os.environ, WRANGLER_SEND_METRICS="false", NO_COLOR="1")
     env.setdefault("SPELTER_STAGE", "local")
+    env.setdefault("STATE_PASSPHRASE", secrets.token_urlsafe(32))
     env.setdefault("EDGE_WRITE_TOKEN", "local-edge-token")
     env["SPELTER_DIR"] = str(temp if args.test else Path(env.get("SPELTER_DIR", ROOT / ".spelter")).absolute())
     env.pop("SPELTER_FUNCTION", None)

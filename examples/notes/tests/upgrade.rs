@@ -63,6 +63,7 @@ pub struct EarlierDeps {
 /// Today's Notes, deploying with `config`.
 fn now(config: aws_config::SdkConfig) -> spelter::App {
     Stack::new("notes")
+        .state_passphrase_env("STATE_PASSPHRASE")
         .provide(spelter_aws::Aws::from_config(config))
         .program(notes::stack)
 }
@@ -238,6 +239,19 @@ async fn upgrade() -> Result<()> {
         let stage = format!("up_{calls}_{nanos}");
         let options = Options::stage(&stage);
         deploy_earlier(&stage);
+        let app = now(config.clone());
+        let error = app.export_state(&options).await.unwrap_err();
+        assert!(error.to_string().contains("earlier build"), "{error}");
+        let path = PathBuf::from(std::env::var_os("SPELTER_DIR").unwrap())
+            .join("state/notes")
+            .join(&stage)
+            .join("resources/Api.json");
+        let mut row: Value = spelter::serde_json::from_slice(&std::fs::read(&path)?)?;
+        let instance = row["current"]["instance"].as_str().unwrap().to_owned();
+        let token = &mut row["current"]["inputs"]["given"]["token"]["wiring"];
+        assert!(token.take()["$sealed"].is_string());
+        std::fs::write(path, spelter::serde_json::to_vec(&row)?)?;
+        app.protect_state(&options).await?;
         let prefix = format!("notes-Api-{}-", stage.replace('_', "-"));
         let function = kill::function_named(&lambda_client, &prefix)
             .await?
@@ -285,6 +299,7 @@ async fn upgrade() -> Result<()> {
             );
             // Its URL moves to the alias: a new one.
             let api = plan.change("Api").unwrap();
+            assert!(!api.adopting);
             let said: Vec<String> = api.lines.iter().map(|l| l.text(api.action)).collect();
             assert!(
                 said.iter()
@@ -349,6 +364,13 @@ async fn upgrade() -> Result<()> {
         );
         let plan = now(config.clone()).plan(&options).await?;
         assert!(plan.is_noop(), "{when}: {plan}");
+        assert_eq!(
+            app.export_state(&options).await?.rows["Api"]
+                .current()
+                .instance(),
+            instance,
+            "{when}"
+        );
         assert!(!kill::managed_logging(&iam, &function).await?, "{when}");
         let live = kill::behind_alias(&lambda_client, &function)
             .await?

@@ -468,10 +468,6 @@ impl Input<Secret<String>> {
 
 /// A value that must stay out of logs and public state.
 ///
-/// Plans and debug output redact it. Supplied inputs and stack outputs
-/// retain only a salted fingerprint. Generated private attributes require
-/// [`Stack::state_key`](crate::Stack::state_key) for encrypted storage.
-///
 /// A `Secret` cannot be formatted and cannot be serialized, so it does not
 /// end up in a log line or a JSON document by accident. The only way to
 /// the value is [`Secret::expose`], which makes every use easy to find.

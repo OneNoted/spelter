@@ -73,14 +73,11 @@ fn scratch_runtime() -> Result<&'static Runtime> {
 
 fn cached_runtime(directory: &Path) -> Result<Runtime> {
     let path = directory.join("dev.key");
-    let missing = !path.try_exists()?;
-    if missing || std::fs::metadata(&path)?.len() != 32 {
+    if !path.try_exists()? {
         std::fs::create_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         file.write_all(&scratch_key()?)?;
-        if !missing {
-            file.persist(&path).map_err(|error| error.error)?;
-        } else if let Err(error) = file.persist_noclobber(&path)
+        if let Err(error) = file.persist_noclobber(&path)
             && error.error.kind() != std::io::ErrorKind::AlreadyExists
         {
             return Err(error.error.into());
@@ -88,7 +85,7 @@ fn cached_runtime(directory: &Path) -> Result<Runtime> {
     }
     let key = std::fs::read(path)?
         .try_into()
-        .map_err(|_| Error::invalid("damaged dev key. Recreate the local dev cache"))?;
+        .map_err(|_| Error::invalid("damaged dev.key. Restore it from backup or, if all its caches only ran local tools, remove it with those caches"))?;
     Ok(runtime().state_key(key))
 }
 
@@ -207,7 +204,7 @@ impl App {
         state: &dyn StateStore,
     ) -> Result<Deployment> {
         self.deploy_dev_with(stage, provider, state, scratch_runtime()?)
-            .await
+            .await.context("App::deploy_dev uses a process-local key. If the store cannot be opened, reuse the original process or pass a fresh private store. For reuse across processes use App::deploy_dev_cached")
     }
 
     pub async fn deploy_dev_cached<P: crate::Manages>(
@@ -229,23 +226,18 @@ impl App {
     ) -> Result<Deployment> {
         let root = directory.join("state");
         let state = LocalState::new(&root);
-        let runtime = cached_runtime(keys)
-            .with_context(|| format!("opening the dev key in {}", keys.display()))?;
         let path = root.join(&self.name).join(stage);
-        let discarded = state
-            .prepare_scratch(&self.name, stage, async |archive| {
-                runtime.incompatible_cache(archive).await
-            })
-            .await
-            .with_context(|| format!("Cannot use dev cache {}. Deleting it could leave remote objects unmanaged. Preserve the directory, restore a complete backup or choose a fresh dev directory", path.display()))?;
-        if discarded {
-            eprintln!(
-                "Discarded incompatible dev cache at {}. Rebuilding local state.",
+        let advice = || {
+            format!(
+                "Dev cache {}. If it cannot be opened and you only ran local tools, delete that directory. Otherwise stop. Its state may track remote objects",
                 path.display()
-            );
-        }
+            )
+        };
+        let runtime = cached_runtime(keys)
+            .with_context(|| format!("opening the dev key in {}. {}", keys.display(), advice()))?;
         self.deploy_dev_with(stage, provider, &state, &runtime)
             .await
+            .with_context(advice)
     }
 
     async fn deploy_dev_with<P: crate::Manages>(
@@ -623,7 +615,7 @@ impl App {
         crate::StateArchive::read(store, &self.name, stage).await
     }
 
-    async fn inspect_state(
+    fn inspect_state(
         &self,
         options: &Options,
         archive: &crate::StateArchive,
@@ -637,23 +629,7 @@ impl App {
             .collect(Vec::new())
             .map(|c| c.providers)
             .unwrap_or_default();
-        let mut problems = providers.refusals(&archive.rows, &archive.stage);
-        if archive.key.is_some()
-            && rows
-                .iter()
-                .any(|row| row.references().any(|id| !archive.rows.contains_key(id)))
-        {
-            match self.declaration(&Options::stage(&archive.stage)).await {
-                Ok(collected) => problems.extend(
-                    collected
-                        .providers
-                        .missing_generators(&collected.document, &archive.rows),
-                ),
-                Err(error) => {
-                    eprintln!("Could not check missing generators against the declaration. {error}")
-                }
-            }
-        }
+        let problems = providers.refusals(&archive.rows, &archive.stage);
         for reason in problems.values() {
             eprintln!("Refused row {reason}");
         }
@@ -666,23 +642,12 @@ impl App {
         if archive.key.is_none() || self.deploy.runtime.has_source() {
             self.deploy.runtime.verify_archive(&archive).await?;
         }
-        self.inspect_state(options, &archive).await;
+        self.inspect_state(options, &archive);
         Ok(archive.key.map(|k| (k.source, k.wrapped_at)))
     }
 
-    pub async fn state_digest(&self, options: &Options) -> Result<String> {
-        options.require_full("state digest")?;
-        let stage = self.stage(options)?;
-        let state = self.deploy.state.as_ref();
-        state
-            .lock(&self.name, &stage)
-            .await?
-            .run(async |_| self.snapshot(state, &stage).await?.digest())
-            .await
-    }
-
     /// Bring a trusted, existing stage under its first wrapping source.
-    pub async fn protect_state(&self, options: &Options, digest: &str) -> Result<()> {
+    pub async fn protect_state(&self, options: &Options) -> Result<()> {
         options.require_full("state protect")?;
         if options.stage.is_none() {
             return Err(Error::invalid("state protect requires an explicit --stage"));
@@ -694,7 +659,7 @@ impl App {
             .await?
             .run(async |writer| {
                 let archive = self.snapshot(state, &stage).await?;
-                self.deploy.runtime.protect(writer, archive, digest).await
+                self.deploy.runtime.protect(writer, archive).await
             })
             .await
     }
@@ -756,7 +721,7 @@ impl App {
         lock.run(async |_| {
             let archive = self.snapshot(state.as_ref(), &stage).await?;
             self.deploy.runtime.verify_archive(&archive).await?;
-            self.inspect_state(options, &archive).await;
+            self.inspect_state(options, &archive);
             Ok(archive)
         })
         .await
@@ -844,7 +809,7 @@ impl App {
         lock.run(async |writer| {
             let archive = self.snapshot(state.as_ref(), &stage).await?;
             self.deploy.runtime.verify_archive(&archive).await?;
-            let (providers, refused) = self.inspect_state(options, &archive).await;
+            let (providers, refused) = self.inspect_state(options, &archive);
             let Some(row) = archive.rows.get(id) else {
                 return Ok(true);
             };
@@ -863,7 +828,7 @@ impl App {
         let stage = self.stage(options)?;
         let archive = self.snapshot(self.deploy.state.as_ref(), &stage).await?;
         self.deploy.runtime.verify_archive(&archive).await?;
-        self.inspect_state(options, &archive).await;
+        self.inspect_state(options, &archive);
         let mut rows: Vec<_> = archive.rows.into_values().collect();
         if options.filtered() {
             let ids = spelter_engine::Selection::matching_with(

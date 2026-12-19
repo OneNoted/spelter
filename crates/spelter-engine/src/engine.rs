@@ -329,6 +329,7 @@ struct Planned {
 
 /// A physical object admitted for creation, recovery or replacement.
 struct Target {
+    delete_first: bool,
     instance: String,
     observed: Option<Observed>,
 }
@@ -541,6 +542,39 @@ impl<'e> Engine<'e> {
         })
     }
 
+    fn check_key(&self, document: &Document) -> Result<()> {
+        if self.runtime.has_source() {
+            return Ok(());
+        }
+        let mut names = secrets_of(document)
+            .iter()
+            .map(secret_key)
+            .chain(
+                document
+                    .resources
+                    .iter()
+                    .filter(|r| {
+                        self.providers
+                            .select(&r.kind, &r.provider)
+                            .is_some_and(|p| p.generates_secrets())
+                    })
+                    .map(|r| r.id.clone()),
+            )
+            .take(6)
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok(());
+        }
+        if names.len() == 6 {
+            names[5] = "…".into();
+        }
+        Err(Error::invalid(format!(
+            r#"Secrets require a stage key ({}). Configure Stack::new({:?}).state_passphrase_env("STATE_PASSPHRASE")"#,
+            names.join(", "),
+            document.stack
+        )))
+    }
+
     fn check_targets(&self, document: &Document) -> Result<()> {
         if self.options.local_only
             && let Some(r) = document
@@ -584,7 +618,7 @@ impl<'e> Engine<'e> {
         &self,
         stack: &str,
         stage: &str,
-    ) -> Result<(BTreeMap<String, Row>, Option<Sealed>)> {
+    ) -> Result<BTreeMap<String, Row>> {
         let rows = self.stored_rows(stack, stage).await?;
         let mut outputs = self.state.outputs(stack, stage).await?;
         self.runtime
@@ -618,7 +652,7 @@ impl<'e> Engine<'e> {
                 }
             }
         }
-        Ok((rows, outputs))
+        Ok(rows)
     }
 
     /// Call a provider, trying again for as long as it says it is not
@@ -693,22 +727,13 @@ impl<'e> Engine<'e> {
         let mut pins = BTreeMap::new();
         for (name, value) in values {
             let location = crate::seal::Location::Source(name);
-            let seal = match expected {
-                Some(pinned) => match pinned.get(name) {
-                    Some(Tree::Leaf(seal))
-                        if self.runtime.matches(seal, value.expose(), location, &[])? =>
-                    {
-                        seal.clone()
-                    }
-                    _ => {
-                        return Err(Error::conflict(format!(
-                            "secret {name} has changed since review. Plan again"
-                        )));
-                    }
-                },
-                None => self.runtime.fingerprint(value.expose(), location, &[])?,
-            };
-            pins.insert(name.clone(), Tree::Leaf(seal));
+            let pin = Tree::Leaf(self.runtime.fingerprint(value.expose(), location, &[])?);
+            if expected.is_some_and(|p| p.get(name) != Some(&pin)) {
+                return Err(Error::conflict(format!(
+                    "secret {name} has changed since review. Plan again"
+                )));
+            }
+            pins.insert(name.clone(), pin);
         }
         if expected.is_some_and(|p| p.len() != pins.len()) {
             return Err(Error::conflict("the reviewed secret sources changed"));
@@ -758,11 +783,6 @@ impl<'e> Engine<'e> {
                 != &crate::inspection::joined_in_permissions(resource);
         // Provider updates can expand implicit rights even with identical
         // authored inputs. Such a change must go through review and apply.
-        // An unconfirmed input needs a write even if the provider would
-        // normally ignore a difference in the private field.
-        if !diff.is_empty() && !self.runtime.unconfirmed_inputs(row)?.is_empty() {
-            interrupted = true;
-        }
         if diff.is_empty() && row.current().access().is_some() {
             let requested = crate::inspection::confirmed(provider, identity, row.current())?;
             interrupted |=
@@ -992,7 +1012,8 @@ impl<'e> Engine<'e> {
             let mut resume = same_mode
                 && interrupted(row)
                 && provider.physical_key(current, props)? == current_key;
-            if resume && keeps_credentials(provider) {
+            let credential = resume && keeps_credentials(provider);
+            if credential {
                 if row.status() == Status::Pending(Step::Delete) && row.current().attrs().is_some()
                 {
                     resume = false;
@@ -1086,12 +1107,21 @@ impl<'e> Engine<'e> {
                     }
                 }
             } else {
+                if resource.protect
+                    && row.status() == Status::Pending(Step::Delete)
+                    && keeps_credentials(provider)
+                {
+                    return Err(Error::conflict(format!(
+                        "removal of this credential was interrupted. Finish the removal with cargo spelter deploy --stage {} while the resource is absent from the program, then declare it with protection",
+                        current.stage
+                    )));
+                }
                 if row.protect() || resource.protect {
                     return Err(self.protected("replace"));
                 }
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
-                    if !delete_first {
+                    if !(delete_first || credential && forecast.is_some()) {
                         return Err(Error::conflict(
                             "the replacement would overwrite its current physical object; choose a different name",
                         ));
@@ -1162,6 +1192,7 @@ impl<'e> Engine<'e> {
             }
         }
         Ok(Target {
+            delete_first: retiring.is_some(),
             instance: identity.instance.to_owned(),
             // Observations of the old generation expire on deletion. A
             // different replacement address can still require adoption.
@@ -1253,6 +1284,7 @@ impl<'e> Engine<'e> {
     /// stage is held for the whole of it, so no other deploy can run in
     /// between.
     pub async fn deploy(&self, document: &Document, approver: &dyn Approver) -> Result<Deployment> {
+        self.check_key(document)?;
         let lock = self.state.lock(&document.stack, &document.stage).await?;
         lock.run(async |writer| {
             let runtime = self
@@ -1285,7 +1317,7 @@ impl<'e> Engine<'e> {
                 ));
             }
             let engine = self.scoped(&runtime);
-            let (rows, _) = engine.read_stage(&plan.stack, &plan.stage).await?;
+            let rows = engine.read_stage(&plan.stack, &plan.stage).await?;
             if rows != plan.work.rows
                 || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
             {

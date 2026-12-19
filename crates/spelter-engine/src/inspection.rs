@@ -31,6 +31,7 @@ pub struct AccessChange {
 impl AccessChange {
     pub(crate) fn compare(
         previous: Option<&spelter_core::Generation>,
+        resource: Option<&Resource>,
         after: Option<AccessReport>,
         unresolved: bool,
         retargeted: bool,
@@ -40,7 +41,7 @@ impl AccessChange {
                 row.inputs(),
                 row.access().map(ToOwned::to_owned),
                 row.secret_inputs().clone(),
-                row.permission_text(),
+                &previous_text(row, resource),
             )
         });
         let empty = |a: &AccessReport| {
@@ -126,8 +127,9 @@ pub(crate) fn name_secrets_in_grants(
         Some((secrets, joined)) => permission_at(pointer, secrets, joined),
         None => crate::SECRET.to_owned(),
     };
-    let named_before = |pointer: &str| match previous {
-        Some(old) => permission_at(pointer, old.secret_inputs(), old.permission_text()),
+    let prior = previous.map(|old| (old.secret_inputs(), previous_text(old, resource)));
+    let named_before = |pointer: &str| match &prior {
+        Some((secrets, text)) => permission_at(pointer, secrets, text),
         None => crate::SECRET.to_owned(),
     };
     for grant in grants {
@@ -190,6 +192,26 @@ pub(crate) fn secret_at(pointer: &str, secrets: &BTreeSet<SecretUse>) -> String 
         .map(|used| used.name.as_str())
         .collect();
     spelter_core::shown::secret(names)
+}
+
+fn previous_text(
+    old: &spelter_core::Generation,
+    resource: Option<&Resource>,
+) -> BTreeMap<String, String> {
+    let mut text = old.permission_text().clone();
+    if let Some(resource) = resource {
+        for pointer in joined_in_permissions(resource).into_keys() {
+            if old.secret_inputs().iter().any(|s| s.pointer == pointer) {
+                text.entry(pointer).or_insert_with_key(|p| {
+                    format!(
+                        "{} (text was not recorded)",
+                        secret_at(p, old.secret_inputs())
+                    )
+                });
+            }
+        }
+    }
+    text
 }
 
 fn permission_at(

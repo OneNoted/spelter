@@ -104,7 +104,13 @@ fn histories_refuse_repeated_instances_before_a_move() {
     let last = document(json!([moved("C", &["B", "A"])]));
     world.cloud.clear_log();
     let error = world.deploy(&last).unwrap_err();
-    assert!(error.to_string().contains("repeated generation instance"));
+    let message = error.to_string();
+    assert!(
+        message.contains("repeated generation instance in A and B")
+            && message.contains("backup")
+            && !message.contains("state delete"),
+        "{message}"
+    );
     assert!(world.cloud.log().is_empty());
 }
 

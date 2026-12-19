@@ -19,6 +19,10 @@ async fn serve(_: &(), _: Request) -> spelter::Result<Response> {
     Ok(Response::ok("site"))
 }
 
+fn stack_with_key() -> Stack {
+    Stack::new("web").state_key(spelter::Secret::new([7; 32]))
+}
+
 fn module() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
@@ -201,7 +205,7 @@ mod every_binding {
         )
         .unwrap();
         let prebuilt = Artifact::from_path(dir.path()).unwrap();
-        let app = Stack::new("web")
+        let app = stack_with_key()
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(MemoryState::new())
             .program(|cx| async move {
@@ -1387,7 +1391,7 @@ mod secrets {
         let (_without, plain) = module_for(&<() as spelter::Bindings<Worker>>::CONTRACT);
         let options = Options::stage("prod");
         let step = |secret: bool| {
-            let app = Stack::new("web")
+            let app = stack_with_key()
                 .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
                 .state(state.clone())
                 .program(move |cx| async move {
@@ -1514,7 +1518,7 @@ mod secrets {
     async fn a_held_secret_in_a_binding_cannot_be_saved_as_a_plan() {
         let (server, _account) = simulator::account().await;
         let (_with, with) = module_for(&<WithHeld as spelter::Bindings<Worker>>::CONTRACT);
-        let app = Stack::new("web")
+        let app = stack_with_key()
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(MemoryState::new())
             .program(|cx| async move {
@@ -1635,10 +1639,9 @@ mod secrets {
         let (_with, with) = module_for(&<WithVault as spelter::Bindings<Worker>>::CONTRACT);
         let state = MemoryState::new();
         let stack = || {
-            Stack::new("web")
+            stack_with_key()
                 .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
                 .state(state.clone())
-                .state_key(spelter::Secret::new([7; 32]))
         };
         let options = Options::stage("prod");
         stack()
@@ -1673,7 +1676,7 @@ mod secrets {
     async fn a_worker_given_a_secret_is_saved_as_a_plan_that_names_it() {
         let (server, account) = simulator::account().await;
         let (_with, with) = module_for(&<WithSaved as spelter::Bindings<Worker>>::CONTRACT);
-        let app = Stack::new("web")
+        let app = stack_with_key()
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .provide_secret::<Saved>()
             .state(MemoryState::new())

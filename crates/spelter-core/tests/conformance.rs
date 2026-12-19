@@ -98,11 +98,14 @@ fn changes() -> Vec<Transition> {
                 protect,
             });
             for key in ["a", "b", "c"] {
-                ts.push(Resume {
-                    generation: attempts(key),
-                    on_removal,
-                    protect,
-                });
+                for delete_first in [false, true] {
+                    ts.push(Resume {
+                        delete_first,
+                        generation: attempts(key),
+                        on_removal,
+                        protect,
+                    });
+                }
                 ts.push(Recreate {
                     generation: attempts(key),
                     on_removal,

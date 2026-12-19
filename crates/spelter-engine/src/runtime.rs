@@ -19,7 +19,6 @@ type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) source: Option<Arc<Source>>,
-    pub(crate) legacy: Option<Arc<ring::aead::LessSafeKey>>,
     pub(crate) keys: Option<Arc<crate::keys::Keys>>,
     pub(crate) record: Option<spelter_core::WrappedKey>,
     pub(crate) installing: bool,
@@ -32,7 +31,6 @@ impl Runtime {
     pub fn new(sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
         Runtime {
             source: None,
-            legacy: None,
             keys: None,
             record: None,
             installing: false,
@@ -46,10 +44,8 @@ impl Runtime {
 
     /// Enable authenticated storage for generated secret attributes. Use
     /// the same independent random key for every deploy of this state.
-    pub fn state_key(mut self, bytes: [u8; 32]) -> Self {
-        self = self.key_source(Arc::new(crate::LocalKey::raw(bytes)));
-        self.legacy = Some(Arc::new(crate::keys::aes(&bytes)));
-        self
+    pub fn state_key(self, bytes: [u8; 32]) -> Self {
+        self.key_source(Arc::new(crate::LocalKey::raw(bytes)))
     }
 
     /// Use a client-side stage key service.
@@ -62,7 +58,6 @@ impl Runtime {
         make: impl FnOnce() -> Arc<dyn KeySource> + Send + Sync + 'static,
     ) -> Self {
         self.source = Some(Arc::new(Source::new(Box::new(make))));
-        self.legacy = None;
         self
     }
 

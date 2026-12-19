@@ -1,3 +1,4 @@
+mod common;
 use spelter::prelude::*;
 use spelter::{
     Apply, Delete, Forecast, Found, Given, Grant, Host, MemoryState, Observe, Options, Planning,
@@ -78,7 +79,7 @@ async fn planning_can_compare_grants_without_reading_secrets() -> Result<()> {
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |revision: u32| {
-        Stack::new("probe")
+        common::keyed("probe")
             .state(state.clone())
             .program(move |cx| async move {
                 let mut probe = Probe::new("Check", revision);

@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use serde_json::json;
 use spelter::prelude::*;
-use spelter::{Options, Stack};
+mod common;
+use spelter::Options;
 use spelter_aws::lambda;
 
 vars! {
@@ -36,7 +37,7 @@ async fn serve(deps: &ApiDeps, _: lambda::Request) -> Result<String> {
 }
 
 async fn document(program: fn(Scope) -> Result<()>) -> Result<serde_json::Value> {
-    let app = Stack::new("values").program(move |cx| async move {
+    let app = common::keyed("values").program(move |cx| async move {
         program(cx)?;
         Ok(Outputs::default())
     });
@@ -439,7 +440,7 @@ async fn refused_before_anything_is_written(function: fn(&Scope) -> Result<()>) 
         .behavior_version(aws_config::BehaviorVersion::latest())
         .build();
     let state = spelter::MemoryState::new();
-    let app = Stack::new("values")
+    let app = common::keyed("values")
         .provide(spelter_aws::Aws::from_config(config))
         .state(state.clone())
         .program(move |cx| async move {
