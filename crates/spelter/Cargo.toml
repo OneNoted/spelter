@@ -21,7 +21,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 ring = "0.17.14"
-inventory = ">=0.3.22, <0.3.27"
+inventory = "0.3.22"
 notify = "8.2"
 tempfile = "3"
 ignore = "0.4"
