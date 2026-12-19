@@ -333,6 +333,8 @@ fn waits_for_iam(code: Option<&str>, message: Option<&str>) -> bool {
                 // CreateEventSourceMapping before the role's new policy
                 // reached Lambda.
                 || message.contains("execution role does not have permissions")
+                // https://github.com/hashicorp/terraform-provider-aws/blob/main/internal/service/lambda/function.go
+                || message.contains("KMS key is invalid for CreateGrant")
         })
 }
 
@@ -389,6 +391,7 @@ mod tests {
             "The role defined for the function cannot be assumed by Lambda.",
             "The function execution role does not have permissions to call ReceiveMessage on SQS",
             "The provided execution role does not have permissions to call ReceiveMessage on SQS",
+            "Lambda was unable to configure access to your environment variables because the KMS key is invalid for CreateGrant. Please check your KMS key settings. KMS Exception: InvalidArnException KMS Message: ARN does not refer to a valid principal",
         ] {
             assert!(waits_for_iam(invalid, Some(message)), "{message}");
         }
