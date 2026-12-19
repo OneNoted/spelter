@@ -24,6 +24,13 @@ fn agents_can_discover_flags_and_tell_changed_unchanged_and_failed_plans_apart()
     assert_eq!(plan["options"]["--check"]["takes_value"], false);
     assert_eq!(help["options"]["--stage"]["takes_value"], true);
     assert!(help["commands"]["state"]["commands"]["list"].is_object());
+    let missing = run(&["destroy", "--yes", "--json"], 1);
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stage check has no state")
+    );
     assert!(!root.path().join("state").exists());
     let failed = run(&["plan", "--include", "Typo", "--check", "--json"], 1);
     assert_eq!(failed["error"]["kind"], "invalid");

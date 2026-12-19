@@ -662,6 +662,12 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             }
         }
         Command::Destroy { yes, json } => {
+            let stage = app.stage(&options)?;
+            if !app.stages().await?.contains(&stage) {
+                return Err(Error::invalid(format!(
+                    "stage {stage} has no state. Run cargo spelter state stages"
+                )));
+            }
             if json {
                 let result = app.destroy_with(&options, &Silent, &ApprovePlanned).await?;
                 deployment_json(app, &options, result)?;
@@ -677,7 +683,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             Some(outputs) => print_json(&serde_json::to_value(&outputs)?)?,
             None => {
                 return Err(Error::msg(format!(
-                    "stage {} has not been deployed",
+                    "stage {} has no recorded outputs. Run cargo spelter state stages",
                     app.stage(&options)?
                 )));
             }
