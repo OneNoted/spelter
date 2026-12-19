@@ -171,15 +171,7 @@ impl Engine<'_> {
             self.finished(resource, Action::Run, since);
             return Ok((Action::Run, Data::from(result)));
         }
-        let provider = self.provider(&resource.kind, &resource.provider)?;
-        if provider.generates_secrets() {
-            if resource.lookup {
-                return Err(Error::invalid(
-                    "cannot look up generated private attributes",
-                ));
-            }
-            self.runtime.require_key()?;
-        }
+        let provider = self.checked_provider(resource)?;
         if resource.lookup {
             let attrs = self
                 .lookup(provider, identity(&decided.instance), &sealed.props)

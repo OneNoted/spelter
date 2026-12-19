@@ -516,6 +516,19 @@ impl<'e> Engine<'e> {
         })
     }
 
+    fn checked_provider(&self, resource: &Resource) -> Result<&'e dyn Provider> {
+        let provider = self.provider(&resource.kind, &resource.provider)?;
+        if provider.generates_secrets() {
+            if resource.lookup {
+                return Err(Error::invalid(
+                    "cannot look up generated private attributes",
+                ));
+            }
+            self.runtime.require_key()?;
+        }
+        Ok(provider)
+    }
+
     /// The provider of a resource that is only in state.
     pub(crate) fn provider_of(
         &self,
