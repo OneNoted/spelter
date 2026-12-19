@@ -6,13 +6,6 @@ use serde_json::Value;
 use spelter::{RemovalPolicy, ResourceExt};
 use spelter_kubernetes::{Manifest, Object};
 
-/// Create an object from JSON, as a person would with kubectl.
-fn create(value: &Value) {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    serde_json::to_writer(&file, value).unwrap();
-    kubectl(&["create", "-f", file.path().to_str().unwrap()]);
-}
-
 fn definition(group: &str) -> Value {
     json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
         "metadata":{"name":format!("widgets.{group}")},

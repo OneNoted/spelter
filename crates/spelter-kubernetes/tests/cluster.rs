@@ -17,6 +17,12 @@ fn test_stack(name: impl Into<String>, state: MemoryState) -> Stack {
         .state(state)
 }
 
+fn create(value: &serde_json::Value) {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(&file, value).unwrap();
+    kubectl(&["create", "-f", file.path().to_str().unwrap()]);
+}
+
 fn context() -> String {
     let context = std::env::var("SPELTER_TEST_CLUSTER").expect("scripts/check kubernetes");
     assert!(context.starts_with("kind-spelter-"));

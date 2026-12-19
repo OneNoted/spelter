@@ -7,13 +7,6 @@ use serde_json::Value;
 use spelter::{RemovalPolicy, ResourceExt};
 use spelter_kubernetes::{Manifest, Object};
 
-/// Create an object from JSON, as a person would with kubectl.
-fn create(value: &Value) {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    serde_json::to_writer(&file, value).unwrap();
-    kubectl(&["create", "-f", file.path().to_str().unwrap()]);
-}
-
 /// An owner reference to the object `kind/name` in `ns`, as a person
 /// writes it by hand.
 fn owned_by(ns: &str, api_version: &str, kind: &str, name: &str) -> Value {
