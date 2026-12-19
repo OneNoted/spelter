@@ -544,7 +544,7 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
                 .lines()
                 .find(|line| line.contains("would delete the object")),
             Some(
-                "Set: updating set would delete the object this plan declares as Set. Change Set so that it leaves the object in place, or stop declaring Set, so that it goes too"
+                "Set: this plan updates set but would delete the object it declares as Set. Change Set so that it leaves the object in place, or stop declaring Set, so that it goes too"
             ),
             "{refused}"
         );

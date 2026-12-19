@@ -763,7 +763,10 @@ impl Engine<'_> {
                 ),
                 Refusal::Data(object) => data.push(object),
                 Refusal::Unseen(what) => unseen.push(what),
-                Refusal::Waits(object) => waits.entry(object.with.first().unwrap_or(&d.own).clone()).or_insert_with(Vec::new).push(address(&object)),
+                Refusal::Waits(object) => {
+                    let blocked = object.with.first().unwrap_or(&d.own);
+                    waits.entry(blocked.clone()).or_insert_with(Vec::new).push(address(&object));
+                }
             }
         }
         if !data.is_empty() || !unseen.is_empty() {
@@ -808,7 +811,7 @@ impl Engine<'_> {
         };
         if !d.itself && *at == d.place() {
             return Error::conflict(format!(
-                "updating {} would delete the object this plan {how} as {}. {advice}",
+                "this plan {verb} {} but would delete the object it {how} as {}. {advice}",
                 d.own, keeper.id
             ))
             .context(container.to_owned());
