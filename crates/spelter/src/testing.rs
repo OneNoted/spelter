@@ -159,9 +159,6 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
             )));
         }
     }
-    // An object the stack does not own, at the initial address whenever
-    // anything outside the engine can know it, and at the fixture's
-    // foreign target too.
     let refused = |rejected: Result<crate::Plan>| {
         let error = rejected
             .err()
@@ -213,14 +210,11 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     ] {
         let candidate = app(revision, false);
         review(&candidate, &options, &id, action).await?;
-        // Planning may read the service, but must leave it untouched.
         fixture.check(previous).await?;
         state.arm();
         let interrupted = candidate.deploy(&options).await;
         state.assert_interrupted(interrupted)?;
         public(candidate.export_state(&options).await?)?;
-        // Simulate process restart. The only continuity is the backend and
-        // the service itself, never a cached resource handle.
         let restarted = app(revision, false);
         let by_hand = action != Action::Update && fixture.named_by_hand(revision);
         recover(&restarted, &options, by_hand).await?;
@@ -279,7 +273,6 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
         fixture.check(None).await?;
         state.arm();
         state.assert_interrupted(final_app.deploy(&refresh).await)?;
-        // A new server identity must survive a lost create acknowledgement.
         recover(
             &app(Replaced, false),
             &refresh,
@@ -308,11 +301,6 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     Ok(())
 }
 
-/// Whether the address of a revision depends on the instance the engine
-/// chooses: two plans from empty state, each with an instance of its own,
-/// target different addresses. A provider that reports no address beside
-/// the instance does not show that it does, and is held to the checks of
-/// one whose address anyone can know.
 async fn depends_on_instance<F: ProviderFixture>(fixture: &F, revision: Revision) -> Result<bool> {
     let mut targets = Vec::new();
     for _ in 0..2 {
@@ -338,9 +326,6 @@ async fn depends_on_instance<F: ProviderFixture>(fixture: &F, revision: Revision
     Ok(targets[0] != targets[1])
 }
 
-/// Deploy again after a create whose acknowledgement was lost. It must
-/// recover without adoption, unless the revision is named by hand: then a
-/// refusal is accepted when it names `--adopt`, and adopting must recover.
 async fn recover(app: &App, options: &Options, by_hand: bool) -> Result<()> {
     let refused = match app.deploy(options).await {
         Ok(_) => return Ok(()),
@@ -354,9 +339,6 @@ async fn recover(app: &App, options: &Options, by_hand: bool) -> Result<()> {
     recover_by_adoption(app, options, refused).await
 }
 
-/// A create whose acknowledgement was lost, under a name the provider
-/// cannot recognise as its own: the deploy was refused and must name
-/// `--adopt`, and adopting must recover it.
 async fn recover_by_adoption(app: &App, options: &Options, refused: Error) -> Result<()> {
     if !refused.to_string().contains("--adopt") {
         return Err(refused.context("expected the refusal to name --adopt"));
@@ -416,8 +398,6 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
         file.permissions()?.check(&policy)?;
         fixture.check(previous).await?;
 
-        // The applying host has no declaration. Recover the exact same
-        // approved file after losing a confirmation, then check replay.
         state.arm();
         state.assert_interrupted(app(None).apply_saved(&file, digest, false).await)?;
         public(app(None).export_state(&options).await?)?;
@@ -426,9 +406,6 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
             && fixture.named_by_hand(revision)
             && let Err(refused) = app(None).apply_saved(&file, digest, false).await
         {
-            // Under a name fixed by hand, the approval need not cover
-            // adoption: a refused replay must name --adopt, and an adopting
-            // deploy, reviewed anew, must recover.
             recover_by_adoption(&app(Some(revision)), &options, refused).await?;
             fixture.check(Some(revision)).await?;
             previous = Some(revision);
@@ -448,9 +425,6 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
         previous = revision;
     }
 
-    // Exercise a real downstream write. A test of only the producing
-    // resource cannot detect an incorrect forecast. The engine checks
-    // the consumer's resolved inputs before dispatching its provider.
     let id = fixture.resource(Initial).id().to_owned();
     let graph = program(Some(Initial), true).graph(&options).await?;
     if graph.nodes.len() > 1 {
@@ -480,7 +454,6 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
             Ok(())
         }
         .await;
-        // A bad forecast may fail after the producer was created.
         host.destroy(&options).await?;
         fixture.check(None).await?;
         exercise.map_err(|e: Error| e.context("checking forecasts with a downstream consumer"))?;
@@ -488,8 +461,6 @@ pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
     Ok(())
 }
 
-// Fail between an external effect and its confirmation. These failures have
-// different consequences from returning an error before a provider writes.
 #[derive(Clone, Default)]
 struct Interrupt {
     inner: MemoryState,

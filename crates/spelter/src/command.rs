@@ -1,6 +1,3 @@
-//! Commands with content-based caching. The command runs at apply time.
-//! Input paths are relative to the command's working directory.
-
 use crate::{Output, Scope};
 #[cfg(not(spelter_function))]
 use ring::digest::{self, Context, SHA256};
@@ -120,7 +117,6 @@ impl Command {
         self.args.push(arg.into());
         self
     }
-    /// Set the working directory.
     pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
         self.cwd = path.into();
         self

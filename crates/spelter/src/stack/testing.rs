@@ -1,4 +1,3 @@
-//! Test a deployed application with the same providers and state as its CLI.
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 
@@ -66,7 +65,6 @@ impl TestStack<'_> {
         let stage = format!("{prefix}_{nonce:016x}");
         let mut options = self.options.clone();
         options.stage = Some(stage.clone());
-        // Never tear down a pre-existing shared stage on an unlucky collision.
         if self.app.outputs(&options).await?.is_some()
             || !self.app.resources(&options).await?.is_empty()
         {
@@ -74,8 +72,6 @@ impl TestStack<'_> {
                 "test stage {stage} already exists"
             )));
         }
-        // Keep the original declarations and providers alive so teardown
-        // does not have to evaluate a possibly failing program again.
         let collected = self.app.collect(&stage, &options).await?;
         let engine = self.app.engine(&collected, &options, &Silent);
         let outcome = AssertUnwindSafe(async {

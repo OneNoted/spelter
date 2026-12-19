@@ -1,21 +1,3 @@
-//! Where secrets come from.
-//!
-//! A named source keeps secret material out of the declaration. By default
-//! the engine checks the process environment first, then the selected
-//! environment file. A custom [`SecretSource`] can read another store.
-//!
-//! ```
-//! spelter::secret! {
-//!     /// The Stripe API key.
-//!     pub StripeKey = "STRIPE_API_KEY";
-//! }
-//! ```
-//!
-//! A function asks for it through a [`SecretValue<StripeKey>`](crate::SecretValue)
-//! field, on every host, and a resource takes it as a prop:
-//! `.token(StripeKey)`. The deploy fails before anything is changed if the
-//! value is not there, and names every secret that is missing.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -74,8 +56,6 @@ macro_rules! secret {
     };
 }
 
-/// Parse the contents of a `.env` file: `NAME=value` lines, with optional
-/// `export`, `#` comments, and single or double quotes around the value.
 fn parse_dotenv(contents: &str) -> HashMap<String, String> {
     let mut values = HashMap::new();
     for line in contents.lines() {
@@ -96,7 +76,6 @@ fn parse_dotenv(contents: &str) -> HashMap<String, String> {
         };
         let value = match quoted('"').or_else(|| quoted('\'')) {
             Some(inner) => inner,
-            // An unquoted value ends at a comment.
             None => value.split(" #").next().unwrap_or(value).trim_end(),
         };
         if !name.is_empty() {
@@ -106,8 +85,6 @@ fn parse_dotenv(contents: &str) -> HashMap<String, String> {
     values
 }
 
-// Keep only the selected path. In particular a long-running process must
-// not keep every credential from .env, or miss rotation after approval.
 static DOTENV: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 #[cfg(not(spelter_function))]

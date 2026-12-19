@@ -1,8 +1,3 @@
-//! Macros whose expansion depends on what the program is built for.
-//!
-//! Each is defined twice, and the build picks one. The programs that use
-//! them are written once and never mention which build they are in.
-
 /// Say which resource types a provider manages.
 ///
 /// ```ignore
@@ -38,14 +33,12 @@ macro_rules! __kinds {
     ($head:ty $(, $rest:ty)*) => { ($head, $crate::__kinds!($($rest),*)) };
 }
 
-/// A program built to run as a function manages nothing.
 #[cfg(spelter_function)]
 #[macro_export]
 macro_rules! manages {
     ($provider:ty: $($resource:ty),+ $(,)?) => {};
 }
 
-/// Fails to compile unless a resource type is in its provider's list.
 #[cfg(not(spelter_function))]
 #[doc(hidden)]
 #[macro_export]

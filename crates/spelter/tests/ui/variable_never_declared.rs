@@ -1,6 +1,5 @@
 use spelter::Var;
 
-/// A type that was never declared with `spelter::vars!`.
 pub struct MaxNoteBytes;
 
 pub struct ApiDeps {

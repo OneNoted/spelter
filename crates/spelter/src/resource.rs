@@ -1,5 +1,3 @@
-//! Resources: named things in a cloud that spelter manages.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -40,14 +38,7 @@ pub enum RemovalPolicy {
 pub struct Declaration {
     pub(crate) id: String,
     pub(crate) removal: Option<RemovalPolicy>,
-    /// The program said [`Destroy`](RemovalPolicy::Destroy) on this
-    /// resource itself, or on the resource it goes with: it may be deleted
-    /// with whatever it holds. A scope's policy or a type's default is not
-    /// that word, and a declaration keeps this once those are applied.
     pub(crate) destroys: bool,
-    /// The program said [`Retain`](RemovalPolicy::Retain) on this resource
-    /// itself, or on the resource it goes with: it keeps the object, even
-    /// in a dev session, which deletes everything else it declares.
     pub(crate) retains: bool,
     pub(crate) adopt: Option<bool>,
     pub(crate) former: Vec<String>,
@@ -73,7 +64,6 @@ impl Declaration {
         self.given = given;
     }
 
-    /// Set one prop.
     pub fn set<T>(&mut self, name: &str, value: impl Into<Input<T>>) {
         self.props.insert(name.to_string(), value.into().pending);
     }
@@ -239,9 +229,6 @@ pub trait Resource: Sized + 'static {
     }
 }
 
-/// The ID in the stack that `old`, a former ID given to the resource
-/// `id`, names: relative to the resource's scope, or from the root of the
-/// stack after a leading slash.
 pub(crate) fn former_id(id: &str, old: &str) -> String {
     if let Some(absolute) = old.strip_prefix('/') {
         absolute.to_string()
@@ -380,7 +367,6 @@ pub trait Attrs: Serialize + DeserializeOwned + Clone + Send + Sync + 'static {
 /// The stack and stage a program is running for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackInfo {
-    /// The name of the stack.
     pub name: String,
     /// The stage, for example `prod` or `dev_sam`.
     pub stage: String,
@@ -460,8 +446,6 @@ macro_rules! declare {
             type Resource = $resource;
             const NAME: &'static str = ::core::stringify!($name);
 
-            // A builder that is not yet the resource, such as a Worker
-            // with its handlers, turns into it here.
             #[allow(clippy::useless_conversion)]
             fn declare(self, $stack: &$crate::StackInfo) -> $resource {
                 ::core::convert::Into::into($value)
@@ -493,10 +477,7 @@ macro_rules! declare {
 /// the right resource once that is decided.
 pub struct Handle<R: Resource, S = Settled> {
     pub(crate) owner: Arc<()>,
-    /// The ID, or for an unsettled handle the placeholder that stands for
-    /// it until the program has finished.
     key: Arc<str>,
-    /// What an unsettled handle names: the declared type.
     named: &'static str,
     attrs: Output<R::Attrs>,
     outputs: Arc<<R::Attrs as Attrs>::Outputs>,
@@ -525,8 +506,6 @@ impl<R: Resource, S> Handle<R, S> {
         }
     }
 
-    /// The ID, or the placeholder that stands for it in what the program
-    /// declares until the program has finished. Never shown to a user.
     pub(crate) fn key(&self) -> &str {
         &self.key
     }
@@ -550,8 +529,6 @@ impl<R: Resource> Handle<R> {
 }
 
 impl<R: Resource> Handle<R, Unsettled> {
-    /// What the declared type `named` names, standing for it as
-    /// `placeholder` until the program has finished.
     pub(crate) fn named(placeholder: &str, named: &'static str, owner: &Arc<()>) -> Self {
         Self::with(placeholder, named, owner)
     }
@@ -584,7 +561,6 @@ impl<R: Resource> fmt::Debug for Handle<R> {
     }
 }
 
-/// An unsettled handle shows the type that names it: it has no ID yet.
 impl<R: Resource> fmt::Debug for Handle<R, Unsettled> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}(named by {})", R::TYPE, self.named)

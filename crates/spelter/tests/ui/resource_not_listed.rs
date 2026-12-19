@@ -1,6 +1,3 @@
-//! A resource type its provider does not list. Once nothing declared one
-//! any more, spelter could not find the provider to delete the last.
-
 use spelter::prelude::*;
 use spelter::{Apply, Delete, Found, Observe, Provider};
 

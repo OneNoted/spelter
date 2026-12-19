@@ -1,8 +1,3 @@
-//! Planning, deploying and destroying a stack.
-//!
-//! This is the deploying half of an [`App`]. A program built to run as a
-//! function does not have it.
-
 use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -18,7 +13,6 @@ use super::{App, Options, Provide};
 use crate::collect::Collected;
 use crate::scope::{Phase, Scope};
 
-/// What an app needs to deploy, besides its program.
 pub(super) struct Deploy {
     provide: Vec<Provide>,
     state: Arc<dyn StateStore>,
@@ -115,7 +109,6 @@ fn dev_engine<'a>(
 /// What a deploy or destroy did.
 #[derive(Clone, Debug)]
 pub struct Deployment {
-    /// The stage that was deployed.
     pub stage: String,
     /// The outputs the program returned, resolved. Secrets do not print.
     pub outputs: Data,
@@ -250,9 +243,6 @@ impl App {
         runtime: &Runtime,
     ) -> Result<Deployment> {
         let stage = self.stage(&Options::stage(stage))?;
-        // A dev service owns the provider and its isolated state. Do not
-        // instantiate application providers, even a configured local client
-        // that might be pointing at a different emulator.
         let scope = Scope::new(&self.name, &stage, Phase::Dev, true);
         scope.provide_local(provider);
         let outputs = (self.program)(scope.clone()).await?;
@@ -466,8 +456,6 @@ impl App {
         declaration.materialize().await?;
         let mut collected = self.closed(declaration.document, options).await?;
         collected.selection = declaration.selection;
-        // Use the author's named sources when reviewing, then require the
-        // applying host to provide the same value independently by name.
         collected.kept = declaration.kept;
         let engine = self.engine(&collected, options, &Silent);
         engine
@@ -566,8 +554,6 @@ impl App {
     ) -> Result<Deployment> {
         options.require_full("destroy")?;
         let stage = self.stage(options)?;
-        // The program is run for its providers: they are what knows how to
-        // delete what state records.
         let collected = self.collect(&stage, options).await?;
         self.engine(&collected, options, reporter)
             .destroy(&self.name, &stage, approver)

@@ -1,8 +1,3 @@
-//! Turning what a program declares into a stack document.
-//!
-//! This is the deploying half of a scope. A program built to run as a
-//! function does not have it.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -42,13 +37,9 @@ impl Operation {
 
 struct Callback {
     operation: Operation,
-    // Zero-argument computations belong to this evaluation, even if the
-    // caller constructed the Output once and reuses it across deploys.
     result: tokio::sync::OnceCell<Data>,
 }
 
-/// What the program keeps for the engine to ask about: its functions and
-/// its secrets. The document refers to them by number.
 #[derive(Default)]
 pub(crate) struct Kept {
     closures: Vec<Callback>,
@@ -85,8 +76,6 @@ impl Kept {
         id as u32
     }
 
-    /// Turn a value as the program built it into the document's form,
-    /// keeping what the document can only point at.
     fn lower(&mut self, pending: &Pending, errors: &mut Vec<String>) -> Expr {
         pending.map_leaves(&mut |later| match later {
             Later::External(reference) => Tree::Leaf(Hole::External(reference.clone())),
@@ -185,7 +174,6 @@ impl Program for Kept {
     }
 }
 
-/// Point every reference to a placeholder at what it stands for.
 fn rename(expr: &mut Expr, settled: &HashMap<String, String>) {
     match expr {
         Tree::Map(map) => map.values_mut().for_each(|value| rename(value, settled)),
@@ -222,7 +210,6 @@ fn uses(resource: &spelter_core::Resource, id: &str) -> bool {
             }))
 }
 
-/// Everything a program has declared so far.
 #[derive(Default)]
 pub(crate) struct Declared {
     pub(crate) sources: crate::Sources,
@@ -231,16 +218,11 @@ pub(crate) struct Declared {
     kept: Kept,
     pub(crate) errors: Vec<String>,
     pub(crate) references: Vec<(String, &'static str)>,
-    /// Declared at the root because a capability named their type.
     pub(crate) implicit: Vec<String>,
-    /// Work at the settle step failed.
     pub(crate) settle_failed: bool,
-    /// A dev session's declarations, which go with the session whatever
-    /// they hold.
     pub(crate) disposable: bool,
 }
 
-/// Everything a program declared, once it is done.
 pub(crate) struct Collected {
     pub(crate) selection: Option<spelter_engine::Selection>,
     pub(crate) sources: crate::Sources,
@@ -269,8 +251,6 @@ impl Collected {
         Ok(())
     }
 
-    /// An external document has not earned access to the host's environment.
-    /// Check every request before reading the first one.
     pub(crate) fn require_registered_sources(&self) -> Result<()> {
         let inputs = self
             .document
@@ -289,10 +269,6 @@ impl Collected {
         Ok(())
     }
 
-    /// Finish native build steps before handing a document to the engine.
-    /// No state, secret, resource output or host credential is supplied to
-    /// these functions. As with all native authoring, the program itself
-    /// is trusted. Only the resulting public data crosses the boundary.
     pub(crate) async fn materialize(&mut self) -> Result<()> {
         for resource in &mut self.document.resources {
             let resolve = async {
@@ -365,7 +341,6 @@ impl Kept {
 }
 
 impl Declared {
-    /// Nothing declared yet. A dev session's declarations are disposable.
     pub(crate) fn new(disposable: bool) -> Self {
         Declared {
             disposable,
@@ -373,8 +348,6 @@ impl Declared {
         }
     }
 
-    /// The prop `name` of the resource `id` as the program declared it,
-    /// when it is plain data.
     pub(crate) fn prop(&self, id: &str, name: &str) -> Option<serde_json::Value> {
         let resource = &self.resources[*self.index.get(id)?];
         match &resource.inputs.props {
@@ -405,8 +378,6 @@ impl Declared {
             });
     }
 
-    /// Where the resource `id` was declared, for a mistake that involves
-    /// each place: `, at src/lib.rs:4:5 and src/lib.rs:9:5`.
     fn places(&self, id: &str) -> String {
         let places = self
             .sources
@@ -438,7 +409,6 @@ impl Declared {
         self.record(id, spelter_core::ACTION, &declaration, &Given::default());
     }
 
-    /// Add a former ID to a resource already recorded.
     pub(crate) fn rename(
         &mut self,
         id: &str,
@@ -459,8 +429,6 @@ impl Declared {
         }
     }
 
-    /// Record one resource. Declaring the same one twice is the same as
-    /// declaring it once; declaring it differently is a mistake.
     pub(crate) fn record(
         &mut self,
         id: String,
@@ -479,11 +447,6 @@ impl Declared {
             .collect::<Vec<_>>();
         let (on_removal, protect) =
             if self.disposable && !declaration.lookup && kind != spelter_core::ACTION {
-                // A dev session is disposable by definition: everything it
-                // declares goes with it, with whatever it holds, on every
-                // host, but what the program said to keep on the resource
-                // itself, such as an object it adopts and must leave. This
-                // is the one place that decides it.
                 if declaration.retains {
                     (spelter_core::OnRemoval::Retain, false)
                 } else {
@@ -547,8 +510,6 @@ impl Declared {
         });
     }
 
-    /// Everything declared, as a document, with what the program keeps for
-    /// the engine.
     pub(crate) fn finish(
         &mut self,
         stack: &str,
@@ -576,8 +537,6 @@ impl Declared {
                 grant.on.retain(|id| seen.insert(id.clone()));
             }
         }
-        // A resource declared for a capability goes just before the first
-        // resource that uses it, so a plan reads in the order of the deploy.
         for id in std::mem::take(&mut self.implicit) {
             let Some(at) = self.resources.iter().position(|r| r.id == id) else {
                 continue;
@@ -587,10 +546,6 @@ impl Declared {
                 self.resources.insert(user, resource);
             }
         }
-        // Work at the settle step that failed may be what would have
-        // declared a resource that something refers to, and its own error
-        // says why. A reference left without its resource is reported
-        // otherwise, beside any other mistake.
         let references = std::mem::take(&mut self.references);
         let report = !self.settle_failed;
         for (id, kind) in references.into_iter().filter(|_| report) {
@@ -619,8 +574,6 @@ impl Declared {
 }
 
 impl Kept {
-    /// Declaring a resource twice builds its closures and held secrets twice.
-    /// Shared requests have meaningful equality, so their interned IDs must agree.
     fn same(&self, a: &Expr, b: &Expr) -> bool {
         match (a, b) {
             (Tree::Leaf(Hole::Call(a)), Tree::Leaf(Hole::Call(b))) => {
@@ -667,7 +620,6 @@ impl Kept {
     }
 }
 
-/// A declaration and what its code is given, in the document's form.
 fn lower(declaration: &Declaration, given: &Given, declared: &mut Declared) -> Inputs<Hole> {
     let (kept, errors) = (&mut declared.kept, &mut declared.errors);
     let props = declaration

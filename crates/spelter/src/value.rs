@@ -1,11 +1,3 @@
-//! Values that flow between resources.
-//!
-//! A resource's attributes do not exist when the program that declares it
-//! runs; they exist once the resource has been deployed. [`Output<T>`] is a
-//! typed reference to such a value. Passing one into another resource's
-//! props draws a dependency edge, and the engine fills the value in before
-//! it calls that resource's provider.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -17,8 +9,6 @@ use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
 use spelter_core::{Data, Error, Hidden, Ref, Result, SECRET_MARKER, Tree};
 
-/// A function the program keeps. The engine asks for its result once the
-/// arguments are known.
 pub(crate) type Function = dyn Fn(Vec<Data>) -> BoxFuture<'static, Result<Data>> + Send + Sync;
 
 /// A build or other computation that independently declared resources share.
@@ -50,8 +40,6 @@ impl<C: Computation> Shared for C {
     }
 }
 
-/// Keep type identity as well as a callback. Comparing function addresses
-/// would conflate implementations merged by the linker.
 #[derive(Clone, Copy)]
 pub(crate) struct SecretReader {
     pub name: &'static str,
@@ -71,30 +59,20 @@ impl SecretReader {
     }
 }
 
-/// A place in a value that is filled in later.
 #[derive(Clone)]
 pub(crate) enum Later {
-    /// An attribute of a resource.
     Ref(Ref),
     External(spelter_core::External),
-    /// The parts, joined as text.
     Concat(Vec<Pending>),
-    /// A function of the program applied to arguments.
     Call(Arc<Function>, Vec<Pending>),
-    /// A zero-argument request with typed equality.
     Shared(Arc<dyn Shared>),
-    /// A secret read under this name when the stack is deployed.
     Named(SecretReader),
-    /// A secret the program holds.
     Held(Arc<Hidden>),
-    /// A value that could not be built. Declaring it reports why.
     Failed(String),
 }
 
-/// A value as a program builds it: JSON with places filled in later.
 pub(crate) type Pending = Tree<Later>;
 
-/// True if a secret, or anything made from one, is somewhere in the value.
 pub(crate) fn holds_secret(pending: &Pending) -> bool {
     match pending {
         Tree::Map(map) => map.values().any(holds_secret),
@@ -232,7 +210,6 @@ impl<T> Output<T> {
         Self::from_pending(Arc::new(Tree::Leaf(Later::Shared(Arc::new(request)))))
     }
 
-    /// Pair this output with another one.
     pub fn zip<U>(&self, other: &Output<U>) -> Output<(T, U)> {
         Output::from_pending(Arc::new(Tree::List(vec![
             (*self.pending).clone(),
@@ -250,8 +227,6 @@ impl<T> Output<T> {
         )))
     }
 
-    /// One field of a struct-valued output. `#[spelter::attrs]` uses this to
-    /// build the typed handle of a resource.
     #[doc(hidden)]
     pub fn field<U>(&self, name: &str) -> Output<U> {
         let pending = match &*self.pending {
@@ -281,7 +256,6 @@ impl<T> Output<T> {
         Output::from_pending(Arc::new(pending))
     }
 
-    /// The path of the attribute this output stands for, if it is one.
     pub(crate) fn path(&self) -> Option<&[String]> {
         match &*self.pending {
             Tree::Leaf(Later::Ref(reference)) => Some(&reference.path),
@@ -426,8 +400,6 @@ impl From<&String> for Input<String> {
     }
 }
 
-// A custom serializer can put the rejected value in its diagnostic.
-// Always cross into the engine with a marked value or a public error.
 impl<T: Serialize> TryFrom<Secret<T>> for Hidden {
     type Error = Error;
 
@@ -506,8 +478,6 @@ impl<T> fmt::Debug for Secret<T> {
 }
 
 impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Secret<T> {
-    /// A secret is read from a place that holds one. Handed plain data, it
-    /// wraps it.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Wrapped<T>(PhantomData<T>);
 
@@ -522,8 +492,6 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Secret<T> {
                 self,
                 deserializer: D,
             ) -> Result<Secret<T>, D::Error> {
-                // Serde diagnostics can contain the rejected value verbatim.
-                // Keep the surrounding public field path, never the cause.
                 T::deserialize(deserializer)
                     .map(Secret)
                     .map_err(|_| serde::de::Error::custom("secret has an unexpected type"))
@@ -537,8 +505,6 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Secret<T> {
 /// Something [`outputs!`](crate::outputs) and [`interpolate!`](crate::interpolate)
 /// accept: a plain value, an output, a resource handle or a secret.
 pub trait Value {
-    /// What text built from this value is: `String`, or `Secret<String>`
-    /// for a secret. What is made from a secret is a secret.
     #[doc(hidden)]
     type Text: Text;
 
@@ -546,10 +512,8 @@ pub trait Value {
     fn to_input(&self) -> Input<Json>;
 }
 
-/// The two kinds of text [`interpolate!`](crate::interpolate) builds.
 #[doc(hidden)]
 pub trait Text {
-    /// Text built from this and something of kind `Other`.
     type And<Other: Text>: Text;
 }
 
@@ -561,7 +525,6 @@ impl Text for Secret<String> {
     type And<Other: Text> = Secret<String>;
 }
 
-/// Whether a value of this type is a secret, as [`Value::Text`] says.
 #[doc(hidden)]
 pub trait Kind {
     type Text: Text;
@@ -630,8 +593,6 @@ macro_rules! interpolate {
     };
 }
 
-/// What [`interpolate!`](crate::interpolate) builds, argument by argument.
-/// `T` is the kind of text so far.
 #[doc(hidden)]
 pub struct __Interpolate<T> {
     template: &'static str,
@@ -692,7 +653,6 @@ impl<T: Text> __Interpolate<T> {
 pub struct Outputs(pub(crate) Vec<(String, Pending)>);
 
 impl Outputs {
-    /// An empty set of outputs.
     pub fn new() -> Self {
         Outputs(Vec::new())
     }

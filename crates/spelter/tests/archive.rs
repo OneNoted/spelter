@@ -44,7 +44,6 @@ async fn state_moves_between_stores_with_outputs_and_no_provider_writes() {
     invalid = archive.clone();
     invalid.outputs = None;
     assert!(app.import_state(&opts, &invalid).await.is_err());
-    // Simulate process death after the journal is published, before outputs install.
     store
         .lock("archive", "unit")
         .await
@@ -115,7 +114,6 @@ async fn migration_checks_both_locks_and_recovers_an_interrupted_transfer() {
         .put_outputs(None)
         .await
         .unwrap();
-    // Simulate process death after verification and before clearing the source.
     other.import_state(&opts, &saved).await.unwrap();
     app.migrate_state(&opts, &target).await.unwrap();
     app.migrate_state(&opts, &target).await.unwrap();

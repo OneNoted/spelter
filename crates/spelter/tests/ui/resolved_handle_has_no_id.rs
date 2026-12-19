@@ -1,7 +1,3 @@
-//! A capability names a declared type, and which resource that is gets
-//! decided when the program has finished. Until then its handle has no ID
-//! to put in a name, another ID or a message.
-
 #[path = "../common/mod.rs"]
 mod common;
 

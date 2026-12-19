@@ -1,7 +1,3 @@
-//! A type whose contents cannot be recreated is kept by default. A scope's
-//! policy only makes that stronger, and the resource itself can say
-//! otherwise.
-
 use serde::Deserialize;
 use spelter::prelude::*;
 use spelter::{Apply, Data, Declaration, Delete, Found, Observe, Options, Provider};
@@ -19,7 +15,6 @@ struct VolumeAttrs {
 #[derive(Deserialize)]
 struct VolumeProps {}
 
-/// A volume: what it holds cannot be recreated.
 struct Volume {
     declaration: Declaration,
 }
@@ -92,20 +87,12 @@ async fn a_type_that_holds_data_is_kept_unless_the_resource_says_otherwise() {
         (resource.on_removal.retains(), resource.protect)
     };
     assert_eq!(policy("Kept"), (true, false));
-    // A scope that destroys does not destroy what the type keeps.
     assert_eq!(policy("UnderDestroy"), (true, false));
     assert_eq!(policy("UnderProtect"), (false, true));
-    // The resource's own choice comes first.
     assert_eq!(policy("Chosen"), (false, false));
     assert_eq!(policy("ChosenUnderProtect"), (false, false));
 }
 
-/// The program's word to destroy comes only from `.destroy()` on the
-/// resource itself: a scope's policy or a type's default is not that
-/// word. A dev session is disposable by definition, so there every
-/// resource is declared with it, protected or kept by its type or not, and
-/// the session's cleanup deletes its stage with whatever is in it; but what
-/// the program said to keep on the resource itself stays kept.
 #[tokio::test]
 async fn the_word_is_said_on_the_resource_or_by_a_dev_session() {
     use spelter::OnRemoval;

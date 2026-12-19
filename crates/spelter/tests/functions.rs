@@ -1,6 +1,3 @@
-//! Functions and bindings: one type says what a function is given. It is
-//! read while the stack is planned and built inside the deployed process.
-
 mod common;
 
 use std::collections::BTreeMap;
@@ -17,8 +14,6 @@ use spelter::{
     Observe, Options, Planning, Provider, Run,
 };
 
-/// What the pretend platform hands a running function: what was wired, by
-/// field.
 #[derive(Clone, Default)]
 struct PlatformEnv {
     wiring: BTreeMap<String, Value>,
@@ -26,13 +21,10 @@ struct PlatformEnv {
 
 thread_local! {
     static FUNCTIONS: Mutex<BTreeMap<String, FuncAttrs>> = const { Mutex::new(BTreeMap::new()) };
-    /// The environment the pretend platform starts a function with.
     static PLATFORM_ENV: Mutex<PlatformEnv> = Mutex::new(PlatformEnv::default());
-    /// What the function answered when the pretend platform invoked it.
     static REPLIES: Mutex<Vec<String>> = const { Mutex::new(Vec::new()) };
 }
 
-/// The pretend platform that runs functions.
 #[derive(Clone, Default)]
 struct Platform;
 
@@ -41,32 +33,20 @@ spelter::manages!(Platform: Func<(), Text>);
 #[spelter::attrs]
 struct FuncAttrs {
     name: String,
-    /// What the function may do, as the platform was told.
     allowed: Vec<String>,
-    /// What the function's code is handed, by field.
     wiring: BTreeMap<String, Value>,
 }
 
-/// The bindings and the event of a function that has no handler yet.
-/// Neither is something a function can be given or started with, which is
-/// why such a function cannot be declared.
 struct NoHandler;
 
-/// What starts a pretend function: the type of its handler's second
-/// argument. A new kind of event is one implementation, not a new method
-/// on `Func`.
 trait Event: Sized + 'static {
-    /// Declare what delivers the event, beside the function and in its
-    /// scope. Most events need nothing.
     fn companions<B: Bindings<Func>>(cx: &Scope, function: &Handle<Func<B, Self>>) {
         let _ = (cx, function);
     }
 
-    /// What the pretend platform hands the function when it invokes it.
     fn deliver() -> Self;
 }
 
-/// Text sent to the function. The pretend platform sends "ping".
 struct Text(String);
 
 impl Event for Text {
@@ -75,8 +55,6 @@ impl Event for Text {
     }
 }
 
-/// The pretend platform's clock. A function that takes one has a timer, a
-/// widget declared beside it.
 struct Tick;
 
 impl Event for Tick {
@@ -92,8 +70,6 @@ impl Event for Tick {
 
 type Serve<B> = Box<dyn FnOnce(B) -> LocalBoxFuture<'static, String> + Send>;
 
-/// A pretend function. `B` is everything its handler is given, and `E` is
-/// the event that starts it.
 struct Func<B = NoHandler, E = NoHandler> {
     declaration: Declaration,
     serve: Option<Serve<B>>,
@@ -115,8 +91,6 @@ impl Func {
         }
     }
 
-    /// The function's code: a plain `async fn` whose first argument is
-    /// what the function is given and whose second is the event.
     fn handler<B: 'static, E: Event>(
         self,
         handler: impl AsyncFn(&B, E) -> String + Send + 'static,
@@ -138,16 +112,11 @@ impl<B, E> Func<B, E> {
     }
 }
 
-/// A capability asks a function's platform to allow things. Here, a line
-/// of text.
 impl Host for Func {
     type Allow = String;
     type Env = PlatformEnv;
 }
 
-/// Everything it takes to be a resource that runs code: say what the code
-/// is given, declare what starts it, and build what it is given inside the
-/// running process.
 impl<B: Bindings<Func>, E: Event> Resource for Func<B, E> {
     const TYPE: &'static str = "Test.Func";
     const ORIGIN: &'static str = "tests";
@@ -187,7 +156,6 @@ impl<B: Bindings<Func>, E: Event> Resource for Func<B, E> {
                     .map(|(field, value)| (field.clone(), Data::from(value.clone())))
                     .collect();
                 let given: B = spelter::connect::<Func, B>(wiring, &env).await?;
-                // The pretend platform invokes the function once.
                 let reply = serve(given).await;
                 REPLIES.with(|replies| replies.lock().unwrap().push(reply));
                 Ok(())
@@ -218,8 +186,6 @@ impl<B: Bindings<Func>, E: Event> Provider<Func<B, E>> for Platform {
             .know(|function| &function.name, &request.identity.physical_name()))
     }
 
-    /// The platform's whole part in bindings: allow what was asked, and
-    /// hand the code what was wired.
     async fn apply(&self, request: Apply<'_, Func<B, E>>) -> Result<FuncAttrs> {
         let _ = request.props.memory;
         let (allowed, wiring) = spelter::allowed::<Func>(request.given)?;
@@ -251,8 +217,6 @@ impl<B: Bindings<Func>, E: Event> Provider<Func<B, E>> for Platform {
     }
 }
 
-/// The capability to read one widget: the one the type `D` declares. Its
-/// client can do nothing else.
 struct ReadWidget<D> {
     name: String,
     widget: PhantomData<fn() -> D>,
@@ -264,9 +228,7 @@ impl<D> ReadWidget<D> {
     }
 }
 
-/// Both halves of the capability, in one place.
 impl<D: Declare<Resource = Widget> + Default + 'static> Bindings<Func> for ReadWidget<D> {
-    /// The running code needs the widget's name.
     type Wiring = String;
 
     fn grant(cx: &Scope) -> Result<Grant<Func, String>> {
@@ -286,7 +248,6 @@ impl<D: Declare<Resource = Widget> + Default + 'static> Bindings<Func> for ReadW
 
 static GREETING: Mutex<String> = Mutex::new(String::new());
 
-/// Hands the function a greeting the test controls. It allows nothing.
 struct Greeting(String);
 
 impl Bindings<Func> for Greeting {
@@ -304,7 +265,6 @@ impl Bindings<Func> for Greeting {
     }
 }
 
-/// What the API reads from.
 #[derive(Default)]
 struct Inventory;
 
@@ -316,7 +276,6 @@ impl Declare for Inventory {
     }
 }
 
-/// Everything the API is given.
 #[derive(Bindings)]
 struct Api {
     inventory: ReadWidget<Inventory>,
@@ -343,8 +302,6 @@ fn app(cloud: &Cloud, state: &MemoryState) -> spelter::App {
     })
 }
 
-/// Become the deployed function: the same program, started the way the
-/// platform starts it, with what the deploy wired.
 async fn run(app: &spelter::App, function: &str, wiring: &BTreeMap<String, Value>) -> Vec<String> {
     PLATFORM_ENV.with(|platform| platform.lock().unwrap().wiring = wiring.clone());
     REPLIES.with(|replies| replies.lock().unwrap().clear());
@@ -358,9 +315,6 @@ async fn a_binding_declares_the_resource_orders_the_deploy_and_wires_the_functio
     let state = MemoryState::new();
     let app = app(&cloud, &state);
 
-    // The program never mentions Inventory. The type of what the function
-    // is given names it, and that is enough to deploy it. The plan says in
-    // words what the function may do.
     let plan = app.plan(&options()).await.unwrap();
     let target = plan.change("Inventory").unwrap().target.as_ref().unwrap();
     assert_eq!(
@@ -381,8 +335,6 @@ async fn a_binding_declares_the_resource_orders_the_deploy_and_wires_the_functio
     assert_eq!(allowed, [format!("read {widget}")]);
     assert!(app.plan(&options()).await.unwrap().is_noop());
 
-    // The document holds both halves of the capability as data, under the
-    // name of the field that holds the client.
     let document = app.document(&options()).await.unwrap().write();
     assert_eq!(
         document["resources"][1],
@@ -439,8 +391,6 @@ async fn a_function_started_without_its_wiring_says_what_is_missing() {
     );
 }
 
-/// A program that reads a file the function does not have fails when the
-/// function starts, and says that the program runs there too.
 #[tokio::test]
 async fn a_program_that_fails_when_a_function_starts_says_why_it_ran() {
     let app = Stack::new("test").program(|cx| async move {
@@ -459,9 +409,6 @@ async fn a_program_that_fails_when_a_function_starts_says_why_it_ran() {
     assert!(error.contains("No such file or directory"), "{error}");
 }
 
-/// Work left for the settle step declares what the program said before
-/// and after it was asked for, the deployer and the function alike, and an
-/// error from it is reported as it was returned.
 #[tokio::test]
 async fn work_at_the_settle_step_declares_after_the_program_and_reports_its_errors() {
     let program = |broken: bool| {
@@ -492,8 +439,6 @@ async fn work_at_the_settle_step_declares_after_the_program_and_reports_its_erro
     assert_eq!(error, "the sign has no label");
 }
 
-/// Work that asks for itself again is stopped, and the error says where
-/// it was asked for.
 #[tokio::test]
 async fn work_at_the_settle_step_that_keeps_asking_for_more_is_stopped() {
     fn again(cx: Scope) {
@@ -515,9 +460,6 @@ async fn work_at_the_settle_step_that_keeps_asking_for_more_is_stopped() {
     );
 }
 
-/// A reference without its resource is a mistake of its own, reported
-/// beside another one. Only work at the settle step that failed, and may
-/// have been what would declare it, keeps it quiet.
 #[tokio::test]
 async fn a_dangling_reference_is_reported_unless_work_that_would_declare_it_failed() {
     let program = |hook_fails: bool| {
@@ -565,7 +507,6 @@ async fn serving_a_function_the_program_does_not_declare_is_an_error() {
     );
 }
 
-/// The capability to call the function the type `F` declares.
 struct Call<F>(String, PhantomData<fn() -> F>);
 
 impl<F: Declare<Resource = Func<(), Text>> + Default + 'static> Bindings<Func> for Call<F> {
@@ -600,9 +541,6 @@ impl Declare for Echo {
     }
 }
 
-/// A program adds only the caller. The function it calls is declared at
-/// the root because a capability names it, and the process started as that
-/// function finds its handler by the same rule.
 #[tokio::test]
 async fn a_function_the_program_only_names_is_deployed_and_can_start() {
     let cloud = Cloud::default();
@@ -668,7 +606,6 @@ async fn tuples_and_nested_structs_of_bindings_compose() {
     });
     let deployment = app.deploy(&options()).await.unwrap();
     let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();
-    // Each capability is wired under the path of the field that holds it.
     assert_eq!(wiring.keys().collect::<Vec<_>>(), ["0.inventory", "1"]);
     assert_eq!(wiring["1"], "hi");
     let replies = run(&app, "Composed", &wiring).await;
@@ -680,7 +617,6 @@ async fn tuples_and_nested_structs_of_bindings_compose() {
         )]
     );
 
-    // The plan says which capability changed.
     *GREETING.lock().unwrap() = "hello".to_string();
     let plan = app.plan(&options()).await.unwrap();
     assert_eq!(
@@ -689,8 +625,6 @@ async fn tuples_and_nested_structs_of_bindings_compose() {
     );
 }
 
-/// What the shop's handler needs. It says nothing about where stock is
-/// kept.
 trait Stock: Sized + 'static {
     fn describe(&self) -> String;
 }
@@ -717,8 +651,6 @@ impl Declare for Cellar {
     }
 }
 
-/// Stock kept on the shelf. The type owns the shelf and the right to read
-/// it.
 #[derive(Bindings)]
 struct OnTheShelf {
     widget: ReadWidget<Shelf>,
@@ -730,8 +662,6 @@ impl Stock for OnTheShelf {
     }
 }
 
-/// Stock kept in the cellar: another resource and another grant behind the
-/// same contract.
 #[derive(Bindings)]
 struct InTheCellar {
     widget: ReadWidget<Cellar>,
@@ -743,7 +673,6 @@ impl Stock for InTheCellar {
     }
 }
 
-/// Hands the function the shop's motto. It allows nothing.
 struct Motto(String);
 
 impl Bindings<Func> for Motto {
@@ -758,15 +687,12 @@ impl Bindings<Func> for Motto {
     }
 }
 
-/// Everything the shop is given: some stock, wherever it is kept, and a
-/// motto.
 #[derive(Bindings)]
 struct Shop<S> {
     stock: S,
     motto: Motto,
 }
 
-/// Written once, against the contract.
 async fn sell<S: Stock>(shop: &Shop<S>, text: Text) -> String {
     format!("{}: {}, {}", text.0, shop.stock.describe(), shop.motto.0)
 }
@@ -786,7 +712,6 @@ async fn a_service_carries_its_resources_and_swapping_it_swaps_them() {
     let cloud = Cloud::default();
     let state = MemoryState::new();
 
-    // Using the service is what brings its resource and its grant in.
     let on_the_shelf = shop::<OnTheShelf>(&cloud, &state);
     let plan = on_the_shelf.plan(&options()).await.unwrap();
     assert_eq!(plan.change("Shelf").unwrap().action, Action::Create);
@@ -800,8 +725,6 @@ async fn a_service_carries_its_resources_and_swapping_it_swaps_them() {
         [format!("read {shelf}")]
     );
 
-    // One type changes. The handler does not. The old resource and the old
-    // grant go, and the new ones come, and the plan says so in words.
     let in_the_cellar = shop::<InTheCellar>(&cloud, &state);
     let plan = in_the_cellar.plan(&options()).await.unwrap();
     let target = plan.change("Cellar").unwrap().target.as_ref().unwrap();
@@ -855,8 +778,6 @@ async fn scoped_policies_cover_what_the_scope_adds_and_allow_explicit_overrides(
             .with_adoption(false)
             .scope("local");
         local.add(api().retain());
-        // The capability's widget lives where it is added, with the
-        // scope's policies.
         local.add(Inventory);
         local.add(Widget::new("Inherited").protect_if(false));
         local.add(Widget::new("ShortLived").destroy().adopt());
@@ -903,8 +824,6 @@ async fn a_type_no_scope_adds_lives_at_the_root_with_the_roots_policies() {
     );
 }
 
-/// A scope whose settings the root does not have cannot let a type it
-/// names fall to the root: the resource would silently go without them.
 #[tokio::test]
 async fn a_type_cannot_fall_to_the_root_from_a_scope_with_settings_of_its_own() {
     type Settle = fn(&Scope) -> Scope;
@@ -937,7 +856,6 @@ async fn a_type_cannot_fall_to_the_root_from_a_scope_with_settings_of_its_own() 
             )
         );
 
-        // Adding it where it belongs gives it the settings.
         let app = Stack::new("test").program(move |cx| async move {
             let team = settle(&cx).scope("team");
             team.add(Inventory);
@@ -947,7 +865,6 @@ async fn a_type_cannot_fall_to_the_root_from_a_scope_with_settings_of_its_own() 
         app.document(&options()).await.unwrap();
     }
 
-    // The same holds for a scope at the root of the stack.
     let app = Stack::new("test").program(|cx| async move {
         cx.with_removal_policy(RemovalPolicy::Retain).add(api());
         Ok(())
@@ -959,8 +876,6 @@ async fn a_type_cannot_fall_to_the_root_from_a_scope_with_settings_of_its_own() 
     );
 }
 
-/// A handle that names a declared type shows the type, not a placeholder,
-/// and what is built from its outputs names the resource it settles on.
 #[tokio::test]
 async fn a_handle_named_by_type_shows_the_type_and_settles_its_outputs() {
     let app = Stack::new("test").program(|cx| async move {
@@ -992,9 +907,6 @@ async fn a_handle_named_by_type_shows_the_type_and_settles_its_outputs() {
     );
 }
 
-/// A type that falls to the root while a resource of its kind and name was
-/// added where the scope that names it cannot see is refused too: the
-/// program meant that resource.
 #[tokio::test]
 async fn a_type_cannot_fall_to_the_root_beside_a_same_named_resource_elsewhere() {
     let refused = |program: fn(Scope)| async move {
@@ -1009,7 +921,6 @@ async fn a_type_cannot_fall_to_the_root_beside_a_same_named_resource_elsewhere()
             .to_string()
     };
 
-    // A child adds the type and its parent uses it.
     let error = refused(|cx| {
         let team = cx.scope("team");
         team.scope("api").add(Inventory);
@@ -1021,7 +932,6 @@ async fn a_type_cannot_fall_to_the_root_beside_a_same_named_resource_elsewhere()
         "functions::Inventory is named in scope \"team\", but no scope on the way to the root adds it, so it would be declared at the root of the stack as \"Inventory\", apart from the Test.Widget \"team/api/Inventory\" added in another scope. Add the type in the scope that should own it, as in `.add(Inventory)`, at or above scope \"team\", rather than a resource of the same name"
     );
 
-    // The scope adds a widget of the same name by value, not by type.
     let error = refused(|cx| {
         let team = cx.scope("team");
         team.add(Widget::new("Inventory").size(2u32));
@@ -1033,7 +943,6 @@ async fn a_type_cannot_fall_to_the_root_beside_a_same_named_resource_elsewhere()
         "{error}"
     );
 
-    // A sibling has one of its own.
     let error = refused(|cx| {
         cx.scope("left").add(Inventory);
         cx.scope("right").add(api());
@@ -1044,9 +953,6 @@ async fn a_type_cannot_fall_to_the_root_beside_a_same_named_resource_elsewhere()
         "{error}"
     );
 
-    // Another kind of resource with the same name is not the same thing,
-    // and a widget of that name added by value at the root is the one the
-    // root would declare.
     for program in [
         (|cx: Scope| {
             cx.scope("team").add(Func::new("Inventory").handler(echo));
@@ -1068,8 +974,6 @@ async fn a_type_cannot_fall_to_the_root_beside_a_same_named_resource_elsewhere()
     }
 }
 
-/// Functions in two scopes name the same declared type, and the root adds
-/// it. Whatever the order of the calls, there is one widget, at the root.
 #[tokio::test]
 async fn a_declared_type_lives_where_it_is_added_whatever_the_order() {
     for root_first in [true, false] {
@@ -1103,8 +1007,6 @@ async fn a_declared_type_lives_where_it_is_added_whatever_the_order() {
     }
 }
 
-/// The nearest scope that adds the type wins, wherever the call that adds
-/// it comes in the program.
 #[tokio::test]
 async fn the_nearest_scope_that_adds_a_type_supplies_it() {
     for add_last in [false, true] {
@@ -1227,8 +1129,6 @@ async fn malformed_grant_groups_cannot_drop_or_shadow_a_binding() {
     let err = app.document(&options()).await.unwrap_err();
     assert!(err.to_string().contains("client"), "{err}");
 
-    // A field named like what a host adds beside the bindings would be
-    // dropped at run time with it, so it is refused.
     struct Reserved;
     impl Bindings<Func> for Reserved {
         type Wiring = spelter::Group;
@@ -1247,7 +1147,6 @@ async fn malformed_grant_groups_cannot_drop_or_shadow_a_binding() {
         app.document(&options()).await.unwrap_err().to_string(),
         "binding field \"@event\" starts with \"@\", which is kept for what a host gives its code beside the handler's bindings, such as the grant of the event that starts it. Name the field without it"
     );
-    // A host places its own grant there.
     let app = Stack::new("claims").program(|cx| async move {
         Given::of::<Func, Greeting>(&cx)?.nest("@event")?;
         Ok(())
@@ -1296,9 +1195,6 @@ async fn providers_cannot_attach_same_named_targets_from_a_different_evaluation(
     );
 }
 
-/// What `cx.add` runs for a resource can declare more resources: here the
-/// timer that a function started by the clock needs. They land in the same
-/// scope, with its policies, wherever the call comes in the program.
 #[tokio::test]
 async fn a_resource_declares_its_companions_in_the_scope_it_is_added_to() {
     async fn tick(api: &Api, _: Tick) -> String {
@@ -1328,8 +1224,6 @@ async fn a_resource_declares_its_companions_in_the_scope_it_is_added_to() {
         json!({ "$concat": ["ticks ", { "$ref": ["team/Clock", "name"] }] })
     );
 
-    // A function started by text has no timer. Declaring one twice
-    // declares its companions once.
     let twice = Stack::new("test").program(|cx| async move {
         cx.add(api());
         cx.add(Func::new("Clock").handler(tick));
@@ -1363,7 +1257,6 @@ async fn a_companion_deploys_after_what_it_goes_with_and_leaves_with_it() {
     assert!(cloud.names().is_empty());
 }
 
-/// A clock whose timer insists on being deleted.
 struct Stubborn;
 
 impl Event for Stubborn {
@@ -1377,7 +1270,6 @@ impl Event for Stubborn {
     }
 }
 
-/// A clock whose timer is not named after it.
 struct Stray;
 
 impl Event for Stray {
@@ -1390,8 +1282,6 @@ impl Event for Stray {
     }
 }
 
-/// A companion is declared as its function was: whatever the function
-/// chose, or took from its scope, the timer has too.
 #[tokio::test]
 async fn a_companion_follows_the_resource_it_goes_with() {
     let app = Stack::new("test").program(|cx| async move {
@@ -1449,7 +1339,6 @@ async fn a_companion_follows_the_resource_it_goes_with() {
     }
 }
 
-/// Removing a retained function forgets its timer too: neither is deleted.
 #[tokio::test]
 async fn a_retained_resource_keeps_its_companions_when_it_is_removed() {
     let cloud = Cloud::default();
@@ -1469,8 +1358,6 @@ async fn a_retained_resource_keeps_its_companions_when_it_is_removed() {
     assert_eq!(cloud.names(), timer, "the timer is still there");
 }
 
-/// Renaming a function renames its timer: the same widget, under the new
-/// ID, and nothing to do afterwards.
 #[tokio::test]
 async fn renaming_a_resource_renames_its_companions() {
     let cloud = Cloud::default();
@@ -1535,7 +1422,6 @@ async fn a_companion_cannot_choose_its_own_policies_or_a_name_of_its_own() {
         "{error}"
     );
 
-    // The same companion is accepted when it asks for what its function has.
     let app = Stack::new("test").program(|cx| async move {
         cx.add(Func::new("Clock").handler(stubborn));
         Ok(())

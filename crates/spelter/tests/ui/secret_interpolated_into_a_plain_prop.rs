@@ -1,6 +1,3 @@
-//! Text built from a secret, passed where a prop holds ordinary text. It
-//! is a secret too, so the prop must not accept it.
-
 #[path = "../common/mod.rs"]
 mod common;
 
