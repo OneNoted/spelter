@@ -1341,12 +1341,12 @@ async fn a_resource_declares_its_companions_in_the_scope_it_is_added_to() {
     assert_eq!(ids, ["Inventory", "Api", "Clock", "ClockTimer"]);
 }
 
+async fn tick(_: &(), _: Tick) -> String {
+    "tock".into()
+}
+
 #[tokio::test]
 async fn a_companion_deploys_after_what_it_goes_with_and_leaves_with_it() {
-    async fn tick(_: &(), _: Tick) -> String {
-        "tock".into()
-    }
-
     let cloud = Cloud::default();
     let state = MemoryState::new();
     let clock = stack(&cloud, &state).program(|cx| async move {
@@ -1394,10 +1394,6 @@ impl Event for Stray {
 /// chose, or took from its scope, the timer has too.
 #[tokio::test]
 async fn a_companion_follows_the_resource_it_goes_with() {
-    async fn tick(_: &(), _: Tick) -> String {
-        "tock".into()
-    }
-
     let app = Stack::new("test").program(|cx| async move {
         cx.add(Func::new("Kept").handler(tick).retain());
         cx.add(Func::new("Guarded").handler(tick).protect());
@@ -1456,10 +1452,6 @@ async fn a_companion_follows_the_resource_it_goes_with() {
 /// Removing a retained function forgets its timer too: neither is deleted.
 #[tokio::test]
 async fn a_retained_resource_keeps_its_companions_when_it_is_removed() {
-    async fn tick(_: &(), _: Tick) -> String {
-        "tock".into()
-    }
-
     let cloud = Cloud::default();
     let state = MemoryState::new();
     let clock = stack(&cloud, &state).program(|cx| async move {
@@ -1481,10 +1473,6 @@ async fn a_retained_resource_keeps_its_companions_when_it_is_removed() {
 /// ID, and nothing to do afterwards.
 #[tokio::test]
 async fn renaming_a_resource_renames_its_companions() {
-    async fn tick(_: &(), _: Tick) -> String {
-        "tock".into()
-    }
-
     let cloud = Cloud::default();
     let state = MemoryState::new();
     let clock = stack(&cloud, &state).program(|cx| async move {

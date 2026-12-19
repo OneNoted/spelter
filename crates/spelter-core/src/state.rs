@@ -1955,9 +1955,7 @@ type StageKey = (String, String);
 
 #[derive(Default)]
 struct Memory {
-    rows: BTreeMap<StageKey, BTreeMap<String, Row>>,
-    outputs: BTreeMap<StageKey, Sealed>,
-    keys: BTreeMap<StageKey, WrappedKey>,
+    stages: BTreeMap<StageKey, StateArchive>,
     locked: BTreeMap<StageKey, String>,
 }
 
@@ -2033,7 +2031,13 @@ impl StateStore for MemoryState {
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
-        Box::pin(async move { Ok(self.memory().keys.get(&key(stack, stage)).cloned()) })
+        Box::pin(async move {
+            Ok(self
+                .memory()
+                .stages
+                .get(&key(stack, stage))
+                .and_then(|stage| stage.key.clone()))
+        })
     }
 
     fn unlock<'a>(
@@ -2087,9 +2091,9 @@ impl StateStore for MemoryState {
         Box::pin(async move {
             Ok(self
                 .memory()
-                .rows
+                .stages
                 .get(&key(stack, stage))
-                .map(|rows| rows.values().cloned().collect())
+                .map(|stage| stage.rows.values().cloned().collect())
                 .unwrap_or_default())
         })
     }
@@ -2099,38 +2103,33 @@ impl StateStore for MemoryState {
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<Sealed>>> {
-        Box::pin(async move { Ok(self.memory().outputs.get(&key(stack, stage)).cloned()) })
+        Box::pin(async move {
+            Ok(self
+                .memory()
+                .stages
+                .get(&key(stack, stage))
+                .and_then(|stage| stage.outputs.clone()))
+        })
     }
 
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            let store = self.memory();
-            let stages: std::collections::BTreeSet<_> = store
-                .rows
+            Ok(self
+                .memory()
+                .stages
                 .iter()
-                .filter(|(_, rows)| !rows.is_empty())
-                .map(|(key, _)| key)
-                .chain(store.outputs.keys())
-                .chain(store.keys.keys())
-                .filter(|(name, _)| name == stack)
-                .map(|(_, stage)| stage.clone())
-                .collect();
-            Ok(stages.into_iter().collect())
+                .filter(|((name, _), stage)| name == stack && !stage.is_empty())
+                .map(|((_, stage), _)| stage.clone())
+                .collect())
         })
     }
 }
 
 impl Memory {
-    fn install(&mut self, key: &StageKey, archive: &StateArchive) {
-        self.rows.insert(key.clone(), archive.rows.clone());
-        self.outputs.remove(key);
-        self.keys.remove(key);
-        if let Some(outputs) = &archive.outputs {
-            self.outputs.insert(key.clone(), outputs.clone());
-        }
-        if let Some(record) = &archive.key {
-            self.keys.insert(key.clone(), record.clone());
-        }
+    fn stage_mut(&mut self, key: &StageKey) -> &mut StateArchive {
+        self.stages
+            .entry(key.clone())
+            .or_insert_with(|| StateArchive::empty(&key.0, &key.1))
     }
 }
 
@@ -2143,7 +2142,7 @@ impl MemoryLock {
 impl StateWriter for MemoryLock {
     fn put_key<'a>(&'a self, key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.check()?.keys.insert(self.key.clone(), key.clone());
+            self.check()?.stage_mut(&self.key).set_key(key.clone());
             Ok(())
         })
     }
@@ -2152,18 +2151,14 @@ impl StateWriter for MemoryLock {
         Box::pin(async move {
             let mut store = self.check()?;
             archive.check(&self.key.0, &self.key.1)?;
-            store.install(&self.key, archive);
+            store.stages.insert(self.key.clone(), archive.clone());
             Ok(())
         })
     }
 
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Ok(Box::pin(async move {
-            let mut store = self.check()?;
-            let key = self.key.clone();
-            store.rows.remove(&key);
-            store.outputs.remove(&key);
-            store.keys.remove(&key);
+            self.check()?.stages.remove(&self.key);
             Ok(())
         }))
     }
@@ -2173,13 +2168,14 @@ impl StateWriter for MemoryLock {
             let mut store = self.check()?;
             archive.check(&self.key.0, &self.key.1)?;
             let key = self.key.clone();
-            if store.keys.contains_key(&key)
-                || store.outputs.contains_key(&key)
-                || store.rows.get(&key).is_some_and(|rows| !rows.is_empty())
+            if store
+                .stages
+                .get(&key)
+                .is_some_and(|stage| !stage.is_empty())
             {
                 return Err(Error::conflict("the destination stage already has state"));
             }
-            store.install(&key, archive);
+            store.stages.insert(key, archive.clone());
             Ok(())
         })
     }
@@ -2188,7 +2184,7 @@ impl StateWriter for MemoryLock {
         Box::pin(async move {
             let mut store = self.check()?;
             StateArchive::check_rows(rows)?;
-            store.rows.insert(self.key.clone(), rows.clone());
+            store.stage_mut(&self.key).rows = rows.clone();
             Ok(())
         })
     }
@@ -2196,9 +2192,8 @@ impl StateWriter for MemoryLock {
     fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.check()?
+                .stage_mut(&self.key)
                 .rows
-                .entry(self.key.clone())
-                .or_default()
                 .insert(row.id.clone(), row.clone());
             Ok(())
         })
@@ -2206,8 +2201,8 @@ impl StateWriter for MemoryLock {
 
     fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if let Some(rows) = self.check()?.rows.get_mut(&self.key) {
-                rows.remove(id);
+            if let Some(stage) = self.check()?.stages.get_mut(&self.key) {
+                stage.rows.remove(id);
             }
             Ok(())
         })
@@ -2215,14 +2210,9 @@ impl StateWriter for MemoryLock {
 
     fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut memory = self.check()?;
-            match outputs {
-                Some(outputs) => {
-                    memory.outputs.insert(self.key.clone(), outputs.clone());
-                }
-                None => {
-                    memory.outputs.remove(&self.key);
-                }
+            let mut store = self.check()?;
+            if outputs.is_some() || store.stages.contains_key(&self.key) {
+                store.stage_mut(&self.key).outputs = outputs.cloned();
             }
             Ok(())
         })

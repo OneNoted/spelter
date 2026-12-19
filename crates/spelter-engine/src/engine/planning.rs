@@ -230,15 +230,7 @@ impl Engine<'_> {
                 attrs,
             });
         }
-        let provider = self.provider(&resource.kind, &resource.provider)?;
-        if provider.generates_secrets() {
-            if resource.lookup {
-                return Err(Error::invalid(
-                    "cannot look up generated private attributes",
-                ));
-            }
-            self.runtime.require_key()?;
-        }
+        let provider = self.checked_provider(resource)?;
         if resource.lookup {
             if row.is_some() {
                 return Err(Error::invalid(

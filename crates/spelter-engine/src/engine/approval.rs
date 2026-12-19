@@ -13,13 +13,10 @@ use super::{Action, ApprovePlanned, Change, Deployment, Engine, Plan, naming_id}
 use crate::{
     Disposition, Permissions,
     inspection::{self, AccessReport, Details, Graph, Sources},
+    runtime::hex,
 };
 
 const FORMAT: &str = "spelter.approval.v1";
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 fn fingerprint<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     let mut json = serde_json::to_value(value)?;
@@ -468,7 +465,6 @@ impl Engine<'_> {
     async fn review(&self, plan: &Plan) -> Result<Review> {
         let work = &plan.work;
         let document = &work.document;
-        document.check_closed()?;
         let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
         let mut resources = BTreeMap::new();
         let mut cleanup = Vec::new();

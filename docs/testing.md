@@ -46,27 +46,19 @@ follows both attempts of one job.
 
 The [Alchemy parity checklist](./parity.md) links the Rust tests
 to the upstream behaviours they cover and tracks the remaining work.
+The [two-target build](../scripts/test_links_reload.py) rejects swapped
+nested Redis clients and key references. The [wiring tests](../crates/spelter/tests/wiring.rs)
+check extra and missing fields and private errors.
 
 | Works | How it was checked |
 | --- | --- |
-| Plans, dependency order, replacement, recovery, adoption, removal policies, stages, sealed secrets, retries and locking | [Lifecycle tests](../crates/spelter-engine/tests/lifecycle.rs) driven by documents against an in-memory cloud |
-| Retry and rollback after interrupted deployments | [Simulation](../crates/spelter-engine/tests/simulation.rs) across engine, cloud and user-selected names, including stalls and lost replies |
-| Typed props, outputs, secrets, resources as types, scoped bindings and services | [Stacks](../crates/spelter/tests/stack.rs), [functions](../crates/spelter/tests/functions.rs) and [notes scopes](../examples/notes/tests/scopes.rs) |
-| Compiled contracts and runtime wiring | [Two-target builds](../scripts/test_links_reload.py) reject swapped nested Redis clients and key references. [Runtime tests](../crates/spelter/tests/wiring.rs) check extra and missing fields and private errors. |
-| The compile-time guarantees above | [Core](../crates/spelter/tests/ui) and [AWS](../crates/spelter-aws/tests/ui) programs that must fail to compile |
 | S3 and Lambda lifecycles, execution roles, function URLs and Parameter Store | [Emulator tests](../examples/notes/tests/emulator.rs) exercise loss of ownership, secret rotation and cold starts. The [live deployment script](../scripts/verify-aws) targets `eu-north-1` |
 | Deployed Notes API | [HTTP checks](../scripts/notes-check) verified binary readback, rejected unauthorized writes and confirmed the previous token stopped working after rotation, on AWS on 13 December 2026, before aliases and log group resources |
 | Lambda calls, SQS subscriptions and partial retries | [Local Jobs tests](../examples/jobs/tests/queue.rs) check mixed batches and queue drain. The [live AWS check](../scripts/verify-aws) of 13 December 2026, before aliases, matched both message IDs in CloudWatch and saw the failed job succeed on its second delivery |
-| Workers, service bindings, KV and queue delivery | [Two Rust Workers](../examples/edge) running together in local Wrangler |
 | Workers AI, AI Search and Vectorize | [A generated project](../scripts/test_worker_ai.py) checks dev fixtures and two production builds. [Triage](../crates/spelter-cloudflare/tests/fixtures/release.mjs) and [the other clients](../crates/spelter-cloudflare/tests/fixtures/models.mjs) run in `workerd` with its AI and Vectorize bindings. Local services answer the HTTP and AI Search RPC calls. |
-| Log history and tail | [Reader tests](../crates/spelter/tests/logs.rs), an AWS emulator, [pod logs on kind](../scripts/test_kubernetes.py), and a simulated Workers Logs API |
 | Partial deployment | [Dependency checks](../crates/spelter/tests/selection.rs), [CLI checks](../examples/files/tests/cli.rs) and [a Kubernetes update](../scripts/test_kubernetes.py). A denied policy leaves the ConfigMap revision unchanged. The allowed retry verifies the receipt for the single approved change. |
 | Deployed Rust Worker, static assets and custom domain | [Sharing](https://github.com/notes-supply/sharing-is-caring/blob/main/spelter.rs) on Cloudflare. [Provider tests](../crates/spelter-cloudflare/src/remote/tests.rs) cover lost replies and ownership changes |
-| Kubernetes lifecycle and image delivery | [API tests](../crates/spelter-kubernetes/tests/cluster.rs), [two-cluster tests](../crates/spelter-kubernetes/tests/contexts.rs) and [the registry test](../crates/spelter-kubernetes/tests/registry.rs) |
 | Kubernetes deletion and write guarantees | [The harness](../crates/spelter-kubernetes/tests/guarantee.rs) compares every UID seen before, during and after each operation with the plan in both directions. Each refusal must match its reason. The [guide](kubernetes.md#what-holds-data) and the harness share the exclusions. A replacement needs evidence that the controller took the machinery outside a planned deletion. `GUARANTEE=g35` selects a scenario. Results go to `target/tmp/guarantee`. [Separate checks](../crates/spelter-kubernetes/tests/deletion_checks.rs) exercise a retired API and a broken conversion webhook. |
-| Role boundaries, HTTP traffic, migrations and queue recovery | [Links](../scripts/test_links.py) on [disposable kind clusters](../scripts/test_kubernetes.py) |
-| Closed approvals, interruptions and proof checks | [SDK tests](../crates/spelter/tests/approval.rs), [CLI file checks](../examples/files/tests/approval.rs), [engine simulation](../crates/spelter-engine/tests/simulation.rs) and [theorems](../crates/spelter-engine/proof) |
-| Shared state and migration | [Separate PostgreSQL sessions](../crates/spelter-postgres/tests/shared.rs) test locking and rollback. [CLI tests](../examples/files/tests/cli.rs) move a stage between stores |
 
 ### Compare local workflows
 
@@ -93,26 +85,8 @@ also checks the seven affected resources on each edit. Outside the timed
 loop it applies the last edit with a Lean check, calls the new route and
 removes the deployment.
 
-On 16 December 2026 we ran both sets on a Ryzen 9 9950X3D with Linux
-x86-64, Rust 1.96.1, ten Cargo jobs and rootless Podman. The table shows
-medians across 21 warm samples per stage.
-
-| Operation | Empty stage | Deployed stage |
-| --- | ---: | ---: |
-| `graph --json`, 35 resources and 85 edges | 0.126 s | 0.122 s |
-| `document --closed`, including the image | 0.280 s | 0.266 s |
-| `plan --json` without edits | 0.696 s | 0.744 s |
-| Edit the gateway, then `plan --json` | 1.644 s | 1.638 s |
-
-All 42 edits produced a plan in under two seconds. Empty-stage times
-ranged from 1.564 to 1.809 seconds. With the app deployed they ranged
-from 1.586 to 1.862 seconds. Debug information was off and incremental
-compilation was on. These times exclude the first build, cluster setup,
-rollout and Lean checks. A remote cluster will have different latency.
-
-These were measured before Links had one `main`. The image is now the same
-program built with `--cfg spelter_function`, so an edit to the stack
-program rebuilds the image too. The image links with `rust-lld` for the
+Links builds its image from the same program with `--cfg spelter_function`.
+Editing the stack rebuilds the image too. The image links with `rust-lld` for the
 musl target. While building the new image, the planner checks the
 previous digest on the cluster. A subsequent plan checks the cluster again.
 

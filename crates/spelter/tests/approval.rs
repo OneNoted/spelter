@@ -5,6 +5,10 @@ use spelter::prelude::*;
 use spelter::serde_json::{json, to_value};
 use spelter::{Action, AuthorizedEffect, Document, MemoryState, Receipt, SavedPlan, StateStore};
 
+async fn apply(app: &App, plan: &SavedPlan) -> Result<(spelter::Deployment, Receipt)> {
+    app.apply_saved(plan, plan.digest(), false).await
+}
+
 fn stack(cloud: &Cloud, state: &MemoryState) -> spelter::App {
     app(cloud, state, |cx| async move {
         let data = cx.add(Widget::new("Data").name("storage").size(3_u32));
@@ -86,10 +90,7 @@ async fn authoring_builds_are_pinned_once_and_the_app_is_not_run_on_apply() {
     let host = app(&cloud, &state, |_| async {
         Err::<(), _>(spelter::Error::invalid("a saved apply ran the author"))
     });
-    let (_, receipt) = host
-        .apply_saved(&saved, saved.digest(), false)
-        .await
-        .unwrap();
+    let (_, receipt) = apply(&host, &saved).await.unwrap();
     assert_eq!(receipt.effects.len(), 1);
     assert_eq!(cloud.get("server").unwrap().label, "A-BUILD-RESULT");
     assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -160,10 +161,7 @@ async fn resume_is_limited_to_the_unfinished_reviewed_operations() {
         .await
         .unwrap();
     assert_eq!(destroy.effects().len(), 3);
-    let (_, deleted) = app
-        .apply_saved(&destroy, destroy.digest(), false)
-        .await
-        .unwrap();
+    let (_, deleted) = apply(&app, &destroy).await.unwrap();
     assert_eq!(
         deleted
             .effects
@@ -173,10 +171,7 @@ async fn resume_is_limited_to_the_unfinished_reviewed_operations() {
         ["Gateway", "Web/Api", "Data"]
     );
     assert!(cloud.names().is_empty());
-    let (_, again) = app
-        .apply_saved(&destroy, destroy.digest(), false)
-        .await
-        .unwrap();
+    let (_, again) = apply(&app, &destroy).await.unwrap();
     assert!(again.effects.is_empty());
 }
 
@@ -392,7 +387,7 @@ async fn a_rotated_or_missing_secret_stops_the_whole_apply_and_never_appears_in_
     );
     let report = to_value(&saved).unwrap().to_string();
     assert!(report.contains(KEY) && report.contains("$sealed") && !report.contains(CANARY));
-    let attempt = app.apply_saved(&saved, saved.digest(), false).await;
+    let attempt = apply(&app, &saved).await;
     if case == "matching" {
         let (_, receipt) = attempt.unwrap();
         assert_eq!(cloud.get("private").unwrap().token.as_deref(), Some(CANARY));
@@ -403,10 +398,7 @@ async fn a_rotated_or_missing_secret_stops_the_whole_apply_and_never_appears_in_
                 .to_string()
                 .contains(CANARY)
         );
-        let (_, retry) = app
-            .apply_saved(&saved, saved.digest(), false)
-            .await
-            .unwrap();
+        let (_, retry) = apply(&app, &saved).await.unwrap();
         assert!(retry.effects.is_empty());
     } else {
         let Err(error) = attempt else {
@@ -432,10 +424,7 @@ async fn implicit_access_changed_by_the_provider_is_not_a_noop() {
     cloud.0.lock().unwrap().access = Some(readonly.clone());
     let (_, create) = program.save_plan(&options()).await.unwrap();
     let policy = create.permissions().unwrap();
-    program
-        .apply_saved(&create, create.digest(), false)
-        .await
-        .unwrap();
+    apply(&program, &create).await.unwrap();
     let (_, first) = program.save_plan(&options()).await.unwrap();
     cloud.clear_log();
 
@@ -454,18 +443,10 @@ async fn implicit_access_changed_by_the_provider_is_not_a_noop() {
     );
     assert!(!plan.to_string().contains("unchanged"));
     assert!(expanded.permissions().unwrap().check(&policy).is_err());
-    assert!(
-        program
-            .apply_saved(&first, first.digest(), false)
-            .await
-            .is_err()
-    );
+    assert!(apply(&program, &first).await.is_err());
     assert!(cloud.log().is_empty());
 
-    program
-        .apply_saved(&expanded, expanded.digest(), false)
-        .await
-        .unwrap();
+    apply(&program, &expanded).await.unwrap();
     assert_eq!(cloud.log().len(), 1);
     assert!(program.plan(&options()).await.unwrap().is_noop());
 }
@@ -504,24 +485,14 @@ async fn read_only_targets_are_pinned_without_claiming_ownership() {
             .size = n
     };
     resize(3);
-    assert!(
-        app.apply_saved(&saved, saved.digest(), false)
-            .await
-            .is_err()
-    );
+    assert!(apply(&app, &saved).await.is_err());
     assert!(cloud.log().is_empty());
     assert!(app.resources(&options()).await.unwrap().is_empty());
     resize(1);
-    let (_, receipt) = app
-        .apply_saved(&saved, saved.digest(), false)
-        .await
-        .unwrap();
+    let (_, receipt) = apply(&app, &saved).await.unwrap();
     assert_eq!(receipt.effects.len(), 1);
     assert_eq!(receipt.effects[0].id, "Client");
-    let (_, again) = app
-        .apply_saved(&saved, saved.digest(), false)
-        .await
-        .unwrap();
+    let (_, again) = apply(&app, &saved).await.unwrap();
     assert!(again.effects.is_empty());
     app.destroy(&options()).await.unwrap();
     assert_eq!(cloud.names(), ["shared"]);
@@ -549,18 +520,10 @@ async fn an_import_change_blocks_even_unrelated_writes_before_the_first_call() {
     assert_eq!(origin.pointer, "/props/size");
     assert_eq!(origin.reference.stack, "source");
     publish(4_u32).deploy(&options()).await.unwrap();
-    assert!(
-        consumer
-            .apply_saved(&saved, saved.digest(), false)
-            .await
-            .is_err()
-    );
+    assert!(apply(&consumer, &saved).await.is_err());
     assert!(cloud.log().is_empty());
     publish(3_u32).deploy(&options()).await.unwrap();
-    let (_, receipt) = consumer
-        .apply_saved(&saved, saved.digest(), false)
-        .await
-        .unwrap();
+    let (_, receipt) = apply(&consumer, &saved).await.unwrap();
     assert_eq!(receipt.effects.len(), 2);
 }
 
@@ -584,24 +547,13 @@ async fn renames_survive_a_failed_apply_without_changing_physical_names() {
     assert_eq!(saved.effects()[0].target, names[0]);
     assert!(cloud.log().is_empty());
     cloud.fail(&["Current"]);
-    assert!(
-        renamed
-            .apply_saved(&saved, saved.digest(), false)
-            .await
-            .is_err()
-    );
+    assert!(apply(&renamed, &saved).await.is_err());
     cloud.fail(&[]);
-    let (_, receipt) = renamed
-        .apply_saved(&saved, saved.digest(), false)
-        .await
-        .unwrap();
+    let (_, receipt) = apply(&renamed, &saved).await.unwrap();
     assert_eq!(receipt.effects.len(), 1);
     assert_eq!(cloud.names(), names);
     assert_eq!(cloud.get(&names[0]).unwrap().size, 8);
-    let (_, retry) = renamed
-        .apply_saved(&saved, saved.digest(), false)
-        .await
-        .unwrap();
+    let (_, retry) = apply(&renamed, &saved).await.unwrap();
     assert!(retry.effects.is_empty());
 }
 
@@ -628,12 +580,7 @@ async fn losing_ownership_of_an_update_or_deletion_blocks_the_entire_preflight()
         let (_, saved) = app.save_plan(&options()).await.unwrap();
         let before = app.resources(&options()).await.unwrap();
         cloud.insert_foreign("existing");
-        assert!(
-            app.apply_saved(&saved, saved.digest(), false)
-                .await
-                .is_err(),
-            "removing={removing}"
-        );
+        assert!(apply(&app, &saved).await.is_err(), "removing={removing}");
         assert!(
             cloud.log().is_empty(),
             "a call ran before checking the other target"
@@ -876,7 +823,7 @@ async fn a_closed_host_only_reviews_registered_sources_and_never_reruns_authorin
     let (_, saved) = host.review_document(document, &options()).await?;
     assert!(!to_value(&saved)?.to_string().contains(VALUE));
     assert!(cloud.log().is_empty());
-    let (_, receipt) = host.apply_saved(&saved, saved.digest(), false).await?;
+    let (_, receipt) = apply(&host, &saved).await?;
     assert_eq!(receipt.effects.len(), 1);
     assert!(!to_value(&receipt)?.to_string().contains(VALUE));
     assert_eq!(cloud.get("storage").unwrap().token.as_deref(), Some(VALUE));
@@ -953,14 +900,10 @@ async fn a_rotated_env_file_is_seen_without_restarting_the_host() -> Result<()> 
     });
     let (_, review) = app.save_plan(&options()).await?;
     std::fs::write(".env", format!("{KEY}=rotated"))?;
-    assert!(
-        app.apply_saved(&review, review.digest(), false)
-            .await
-            .is_err()
-    );
+    assert!(apply(&app, &review).await.is_err());
     assert!(cloud.log().is_empty());
     let (_, current) = app.save_plan(&options()).await?;
-    app.apply_saved(&current, current.digest(), false).await?;
+    apply(&app, &current).await?;
     assert_eq!(
         cloud.get(&cloud.names()[0]).unwrap().token.as_deref(),
         Some("rotated")
@@ -989,9 +932,7 @@ async fn an_update_cannot_silently_recreate_a_target_that_disappears_after_revie
     let before = app.resources(&options()).await?;
     cloud.0.lock().unwrap().widgets.remove("existing");
     assert!(
-        app.apply_saved(&saved, saved.digest(), false)
-            .await
-            .is_err(),
+        apply(&app, &saved).await.is_err(),
         "reviewed an update, provider calls were {:?}",
         cloud.log()
     );
@@ -999,7 +940,7 @@ async fn an_update_cannot_silently_recreate_a_target_that_disappears_after_revie
     assert_eq!(app.resources(&options()).await?, before);
     let (fresh, approved) = app.save_plan(&options()).await?;
     assert_eq!(fresh.change("Kept").unwrap().action, Action::Create);
-    let (_, receipt) = app.apply_saved(&approved, approved.digest(), false).await?;
+    let (_, receipt) = apply(&app, &approved).await?;
     approved.verify_receipt(&receipt)?;
     assert_eq!(cloud.get("existing").unwrap().size, 8);
     assert!(app.save_plan(&options()).await?.0.is_noop());
@@ -1022,14 +963,8 @@ async fn retry_cannot_replay_confirmed_creates_or_updates_after_later_drift() ->
         }
         let app = configure(8_u32);
         let (_, saved) = app.save_plan(&options()).await?;
-        app.apply_saved(&saved, saved.digest(), false).await?;
-        assert!(
-            app.apply_saved(&saved, saved.digest(), false)
-                .await?
-                .1
-                .effects
-                .is_empty()
-        );
+        apply(&app, &saved).await?;
+        assert!(apply(&app, &saved).await?.1.effects.is_empty());
         cloud.clear_log();
         let before = app.resources(&options()).await?;
         if created {
@@ -1045,9 +980,7 @@ async fn retry_cannot_replay_confirmed_creates_or_updates_after_later_drift() ->
                 .size = 2;
         }
         assert!(
-            app.apply_saved(&saved, saved.digest(), false)
-                .await
-                .is_err(),
+            apply(&app, &saved).await.is_err(),
             "old approval repeated {:?}",
             cloud.log()
         );
@@ -1055,7 +988,7 @@ async fn retry_cannot_replay_confirmed_creates_or_updates_after_later_drift() ->
         assert_eq!(app.resources(&options()).await?, before);
         let (_, fresh) = app.save_plan(&options()).await?;
         assert_ne!(saved.digest(), fresh.digest());
-        app.apply_saved(&fresh, fresh.digest(), false).await?;
+        apply(&app, &fresh).await?;
         assert_eq!(cloud.get("storage").unwrap().size, 8);
     }
     Ok(())
@@ -1149,7 +1082,7 @@ async fn management_changes_cannot_hide_behind_a_provider_noop() -> Result<()> {
     assert_eq!(release.resources(&options()).await?, before);
     let read = SavedPlan::read(to_value(&review)?)?;
     for _ in 0..2 {
-        let (_, receipt) = release.apply_saved(&read, read.digest(), false).await?;
+        let (_, receipt) = apply(&release, &read).await?;
         assert!(receipt.effects.is_empty());
     }
     assert!(release.plan(&options()).await?.is_noop());
@@ -1261,7 +1194,7 @@ async fn the_plan_and_policy_compare_the_same_opaque_json_as_the_proof() -> Resu
     });
     cloud.0.lock().unwrap().access = Some(json!({"scope":{"min": 0.0, "max": 7}}));
     let (_, create) = program.save_plan(&options()).await?;
-    program.apply_saved(&create, create.digest(), false).await?;
+    apply(&program, &create).await?;
     cloud.0.lock().unwrap().access = Some(json!({"scope":{"max": 7, "min": 0.0}}));
     assert!(program.plan(&options()).await?.is_noop());
     cloud.0.lock().unwrap().access = Some(json!({"scope":{"max": 7, "min": -0.0}}));

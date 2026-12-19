@@ -55,18 +55,6 @@ impl Providers {
         self.defaults.contains(kind)
     }
 
-    /// Register a separate local implementation. A missing local provider
-    /// must never silently select the live one.
-    pub fn add_local(&mut self, providers: Providers) -> Result<()> {
-        self.configure(
-            ProviderConfig {
-                local: true,
-                name: None,
-            },
-            providers,
-        )
-    }
-
     /// Install a full set of resource implementations for an explicit target.
     pub fn configure(&mut self, config: ProviderConfig, providers: Providers) -> Result<()> {
         self.configure_with(config, providers, crate::Advice::plain)
@@ -154,13 +142,6 @@ impl Providers {
     /// True if this resource type has a provider.
     pub fn contains(&self, kind: &str) -> bool {
         self.by_kind.contains_key(kind)
-    }
-
-    /// The resource types that have a provider, sorted.
-    pub fn kinds(&self) -> Vec<&str> {
-        let mut kinds: Vec<&str> = self.by_kind.keys().map(String::as_str).collect();
-        kinds.sort_unstable();
-        kinds
     }
 
     pub(crate) fn origin(&self, kind: &str, config: &ProviderConfig) -> Option<&str> {

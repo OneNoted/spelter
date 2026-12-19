@@ -127,12 +127,6 @@ impl Error {
         self.kind
     }
 
-    /// The same error as another kind.
-    pub fn with_kind(mut self, kind: ErrorKind) -> Self {
-        self.kind = kind;
-        self
-    }
-
     /// Add what was being attempted when the error happened.
     pub fn context(mut self, context: impl Into<String>) -> Self {
         self.context.push(context.into());

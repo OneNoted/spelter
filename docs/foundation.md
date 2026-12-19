@@ -1,10 +1,7 @@
 # The foundation
 
-Why spelter's core is shaped the way it is, what was measured, and what is
-left. First written 2026-12-11 as a review and a proposal. The same day the
-proposal was checked against what Alchemy's author says Alchemy is for, cut
-down, and then built. The [original milestones](#order-of-work) record that work.
-The [Alchemy parity checklist](parity.md) sets the current priorities.
+This guide describes how Spelter declares, deploys and recovers a stack.
+See the [order of work](#order-of-work) for current priorities.
 
 ## The short version
 
@@ -76,51 +73,6 @@ and the [disposable AWS stage](../scripts/verify-aws).
 Alchemy also has layers above infrastructure: a domain model, AI processes,
 one program on several clouds. Those are out of scope for the foundation.
 Nothing here is meant to block them.
-
-## What the first draft got wrong
-
-The first draft of the proposal moved the engine into a separate `spelter`
-command and turned capabilities into data the engine resolves.
-
-**It moved the engine out of the program.** Three costs. There would be
-something outside the code to install and keep in step with it, which
-weakens rows 1 and 7. A missing provider stopped being a compile error and
-became a check before deploying, which weakens row 4. And closures had to
-cross a process boundary, which the independent review called the riskiest
-part of the design.
-
-**It turned capabilities into data the engine resolves.** The two halves of
-a binding would live in two places: the grant in a provider next to the
-engine, the client in each language's SDK. A library could no longer ship a
-service with its own capability as plain code. That weakens rows 2 and 5.
-It is the shape Pulumi has: an engine, provider plugins and a host per
-language. Alchemy's bindings and Layers work because the program holds both
-halves.
-
-**Neither was needed for other languages.** Go and TypeScript need a shared
-format, a shared engine and shared providers. They do not need the engine
-to sit outside a Rust program. And the deploy half of a capability is
-small: Alchemy's own `S3.GetObject` is one call that names a tag, an
-operation and two IAM actions. Writing that once per language, or
-generating it, costs little.
-
-## What was wrong, and what became of it
-
-The first version had these problems. Each line says what was done.
-
-| # | Problem | Now |
-| --- | --- | --- |
-| 1 | One struct played four roles: props schema, declaration, carrier of code, and what the provider received. Providers saw `Input<T>` for values that were always resolved, and reading one that was not panicked | Fixed. You write the props as the provider reads them. The macro makes the declaration (`Bucket`) and the resolved props (`BucketProps`) from that. Nothing panics on a read |
-| 2 | Two ways to declare a resource, with custom syntax for one | One trait, `Declare`. A resource declares itself; a type of yours can declare one, and then other types can name it. `declare!` is three lines of sugar for that impl |
-| 3 | Five concepts answered "is the provider there": `Scope<P>`, `Has`, `ProviderSet`, `provider_set!`, `providers!` | Gone. A stack builds a provider with `Default` when one of its resources is first declared. `Stack::provide` overrides it. One list per provider, `manages!`, says which types it manages, and a type left off the list does not compile |
-| 4 | A binding derived the same environment variable name twice | Gone. Wiring travels under the path of the field that holds the capability. Its type is the same on both sides, by the trait's signature |
-| 5 | A function host was 80 lines of plumbing, and core exported seven pieces to make it possible | Two methods on `Resource`: `given`, which is one line, and `run`. Core exports two helpers for them |
-| 6 | The function carried the deployer | Fixed and measured, below |
-| 7 | The internals were JSON with magic keys, found by a thread-local | Replaced by the document format. No thread-local, no magic keys |
-| 8 | The plan was a preview, not a promise. Lifecycle was flags in one long function. Errors were strings. No lock, no limit | Rebuilt. See [The engine](#the-engine) |
-| 9 | Deleting needed what a crash loses | Fixed. A provider must be able to find a resource from its identity and props. Delete is handed the attributes only as a hint that may be missing |
-| 10 | No local loop | [Local development](parity.md#2-prove-a-whole-aws-application) includes HTTP requests, queue delivery and restarts |
-| 11 | One commit, no checkpoints, no CI | Checkpoints on the `foundation` branch and a [CI workflow](../.github/workflows/check.yml) for the local suites |
 
 ## Evidence
 
@@ -211,17 +163,6 @@ owned by someone else is left alone.
 What the simulation does not cover: two deploys at the same time (the lock
 has its own test), a cloud that takes time to show a write, secrets, and
 what a function is given.
-
-### One document, three languages
-
-`.audit/prototype` holds the notes app written three times against
-hand-made sketches of an SDK. It is throwaway and predates the engine.
-`check.py` passes 13 checks: Rust, Go and TypeScript emit the same document,
-answer a call for a closure, run their handler from wiring alone, and
-reject an ungranted operation at compile time.
-
-It shows that one document can be produced from idiomatic code in all three
-languages. Running another SDK against the engine remains an open question.
 
 ## The model
 
@@ -457,10 +398,9 @@ its plan took 3 ms. Four AWS SDK crates accounted for 79 of the first
 a deployment needs remains a way to improve cold builds.
 
 The target is under two seconds from a one-line edit to a plan on screen.
-The [Links measurements](testing.md#edit-to-plan) met that target at the
-median both before and after deployment on local Kubernetes. Some edits
-took longer. The earlier Lambda measurements missed it. The first build
-for Lambda took 43 to 47 s, and a plan with nothing to build took 3 s.
+Use the [Links benchmark](testing.md#edit-to-plan) to check this on local
+Kubernetes before and after deployment. Earlier Lambda measurements missed
+the target. The first build took 43 to 47 s and a plan with nothing to build took 3 s.
 The [packaging check](testing.md#packaging-lambda-functions)
 now takes about half a second on a warm debug host. That timing excludes
 cloud requests and does not establish a full edit-to-plan time for AWS.
@@ -623,29 +563,14 @@ function calls. For another language they will be messages.
 
 ### The compile-time guarantees
 
-| Guarantee | How |
-| --- | --- |
-| Ungranted operation | Compile error |
-| A variable or secret that was never declared | Compile error, which says how to declare it |
-| A secret given to a host that cannot deliver one | Compile error |
-| Function without a handler | Compile error |
-| A URL on a function that does not serve HTTP | Compile error |
-| Invoking a function with the wrong event, or reading the wrong reply | Compile error. The declaration names both |
-| Capability on a host that cannot hold it | Compile error |
-| Secret printed, serialized, or passed as a plain prop | Compile error |
-| Secret read by a provider while it plans, observes or deletes | Compile error. It is handed secrets only in `apply` |
-| Wiring read as another type than it was written | Compile error. One associated type, both sides |
-| Client used while planning | Cannot happen. No value of the struct exists |
-| Missing provider | Cannot happen for what the program declares |
-| Resource type missing from its provider's list | Compile error |
-| Grant no code uses | Lint |
+The [compiler checks](stacks.md#what-the-compiler-checks) cover handlers,
+grants, secrets and providers. A binding has one associated wiring type
+for both ends. Planning records the grants before any handler clients exist.
 
-On the provider row. One case remains: a type that only state knows,
-because nothing in the program declares it any more and the program never
-handed its provider over. The engine checks for that before any write and
-names the package the type came from. A program that still declares any
-resource of that provider is fine, because the provider lists every type
-it manages.
+A type may remain in state after its last declaration goes away. If the
+program no longer supplies its provider, the engine stops before writing
+and names the package to restore. Declaring any resource from the same
+provider makes all the types it manages available for cleanup.
 
 ### Closures
 
@@ -697,17 +622,6 @@ cannot assume yet with the same code as every invalid parameter. The Lambda
 provider tells them apart by the wording, in one place, and reports "not
 ready". Everything else goes by the code.
 
-### What was deleted
-
-`Scope<P>`, `Has`, `ProviderSet`, `provider_set!`, `providers!`,
-`Declaration<P>`, `Hooks`, `PlanHook`, `RuntimeHook`, `Captured`,
-`plan_bindings`, `connect_bindings`, `Attach`, `Connect`, `Input`'s
-panicking deref, the sealed variant of `Secret`, `Secret`'s `Serialize`,
-the thread-local capture, the magic keys, the split between `Function<B>`
-and `FunctionResource`, `FunctionBinding`, the environment variable names
-inside every capability, `Reconcile`, `Diff`, `Read`, the provider's retry
-helper, and the engine inside the function binary.
-
 ## Recovering a deployment
 
 [Renames](../crates/spelter-engine/src/rename.rs) project the new rows and
@@ -750,19 +664,9 @@ a later deployment has already changed the state store.
 
 ## Order of work
 
-These are the original milestones. The [current plan](parity.md) prioritises
-Rust behaviour against Alchemy before a second language SDK.
-
-| # | Step | Check | State |
-| --- | --- | --- | --- |
-| 0 | Commit what exists as a baseline, on a branch | `git log` shows it | Done |
-| 1 | The document as types, replacing the magic keys. The engine takes a document and a way to call the program back | Every test passes through it; a bad document is rejected with a reason | Done |
-| 2 | The engine: state machine, plan as a promise, error kinds, lock | The simulation passes with no ignored test | Done |
-| 3 | The primitives: one way to declare, honest prop types, a capability defined once, providers built from the environment | The property tests pass; the notes example loses its plumbing | Done. The tests were rewritten to the new shapes, so "unchanged" did not hold |
-| 4 | The function build leaves the deployer out. Providers move to lean clients | The function binary links no control-plane SDK, and its size is measured | Half done. 17.0 MB against 23.9 MB, no IAM or Lambda client. STS is still in it through the credentials crate, and providers still use whole SDKs |
-| 5 | Start an emulator, deploy and serve a function. Point the same checks at a deployed stage | The same tests pass locally and in a deployed stage | [HTTP checks](../scripts/notes-check) passed with the [dev service](../crates/spelter-aws/src/emulator.rs), and on 13 December 2026 with a [disposable stage on AWS](../scripts/verify-aws), before aliases and log group resources. The deploy as it is now has not run on AWS |
-| 6 | A Go SDK for one bucket, one function, one capability, with the engine packaged inside it | The Go and Rust programs emit the same document and both deploy to the emulator; the closure rules pass through the real boundary | Deferred |
-| 7 | Encrypted state for generated secrets | Copied state restores the secret with the correct key and rejects tampering | [Tested](../crates/spelter/tests/encrypted.rs) |
+First, [match Alchemy’s core workflows in Rust](parity.md). The deferred Go
+SDK milestone is to deploy one bucket, function and capability through the
+same engine, compare the two documents and test closures across languages.
 
 ## Open questions
 
@@ -774,7 +678,7 @@ Rust behaviour against Alchemy before a second language SDK.
    needs by hand, or generate them from the service models. The second is
    the flywheel Alchemy describes and is a project of its own.
 3. **How the engine reaches another language.** A binary the SDK starts, or
-   WebAssembly the SDK loads. Try both in step 6.
+   WebAssembly the SDK loads. Try both with the deferred Go SDK.
 4. **The typed forecast.** A provider says what an attribute will be with
    `.know(|bucket| &bucket.name, &name)`. It is typed and reuses the handle's
    fields, and it is unusual. A generated struct of optional fields is the

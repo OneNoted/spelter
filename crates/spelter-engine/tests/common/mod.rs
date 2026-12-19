@@ -4,10 +4,11 @@
 
 #![allow(dead_code)]
 
+mod entropy;
+
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -811,25 +812,11 @@ impl World {
         let record = slept.clone();
         // Random bytes come from a counter, so every run names things the
         // same way.
-        let counter = AtomicU64::new(1);
         let runtime = Runtime::new(move |duration| {
             record.lock().unwrap().push(duration);
             Box::pin(async {})
         })
-        .entropy(move |bytes| {
-            for chunk in bytes.chunks_mut(8) {
-                let mut mixed = counter
-                    .fetch_add(1, Ordering::SeqCst)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                mixed ^= mixed >> 30;
-                mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                mixed ^= mixed >> 27;
-                for (byte, value) in chunk.iter_mut().zip(mixed.to_be_bytes()) {
-                    *byte = value;
-                }
-            }
-            Ok(())
-        });
+        .entropy(entropy::counter(1));
         World {
             cloud,
             state,

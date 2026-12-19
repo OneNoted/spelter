@@ -1259,37 +1259,20 @@ fn collect(before: Option<&Veiled>, after: Option<&Veiled>, path: String, out: &
     }
 }
 
-fn grant(field: &str, before: Option<&Given<Seal>>, after: Option<&Given<Veil>>) -> GrantChange {
-    let (capability, may, on, kind, allow) = match (before, after) {
-        (old, Some(new)) => (
-            &new.capability,
-            &new.may,
-            &new.on,
-            if old.is_some() {
-                GrantKind::Changed
-            } else {
-                GrantKind::Granted
-            },
-            show(&new.allow),
-        ),
-        (Some(old), None) => (
-            &old.capability,
-            &old.may,
-            &old.on,
-            GrantKind::Revoked,
-            show(&lift(&old.allow)),
-        ),
-        (None, None) => unreachable!("a grant diff must have a source or destination"),
-    };
+fn grant<L>(
+    field: &str,
+    value: &Given<L>,
+    kind: GrantKind,
+    allow: Value,
+    previous: Option<Value>,
+) -> GrantChange {
     GrantChange {
         field: field.to_string(),
-        capability: capability.clone(),
-        may: may.clone(),
-        on: on.clone(),
+        capability: value.capability.clone(),
+        may: value.may.clone(),
+        on: value.on.clone(),
         kind,
-        previous_allow: before
-            .map(|old| show(&lift(&old.allow)))
-            .filter(|old| old != &allow),
+        previous_allow: previous.filter(|old| old != &allow),
         allow,
     }
 }
@@ -1319,35 +1302,36 @@ pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
     fields.sort();
     fields.dedup();
     for field in fields {
-        let (kind, known) = match (before.given.get(field), after.given.get(field)) {
+        let add = |new: &Given<Veil>| grant(field, new, GrantKind::Granted, show(&new.allow), None);
+        let revoke = |old: &Given<Seal>| {
+            grant(
+                field,
+                old,
+                GrantKind::Revoked,
+                show(&lift(&old.allow)),
+                None,
+            )
+        };
+        let known = match (before.given.get(field), after.given.get(field)) {
             (None, Some(new)) => {
-                diff.grants.push(grant(field, None, Some(new)));
-                (GrantKind::Granted, true)
+                diff.grants.push(add(new));
+                true
             }
             (Some(old), None) => {
-                diff.grants.push(grant(field, Some(old), None));
-                (GrantKind::Revoked, true)
+                diff.grants.push(revoke(old));
+                true
             }
             (Some(old), Some(new)) => {
                 let mut leaves = Vec::new();
-                collect(
-                    Some(&lift(&old.allow)),
-                    Some(&new.allow),
-                    String::new(),
-                    &mut leaves,
-                );
-                collect(
-                    Some(&lift(&old.wiring)),
-                    Some(&new.wiring),
-                    String::new(),
-                    &mut leaves,
-                );
+                for (before, after) in [(&old.allow, &new.allow), (&old.wiring, &new.wiring)] {
+                    collect(Some(&lift(before)), Some(after), String::new(), &mut leaves);
+                }
                 // The same field now holds another capability, or the same
                 // one on another resource: one grant goes and one comes.
                 if old.capability != new.capability || old.on != new.on {
-                    diff.grants.push(grant(field, Some(old), None));
-                    diff.grants.push(grant(field, None, Some(new)));
-                    (GrantKind::Changed, true)
+                    diff.grants.push(revoke(old));
+                    diff.grants.push(add(new));
+                    true
                 } else if leaves.is_empty() {
                     continue;
                 } else {
@@ -1356,14 +1340,19 @@ pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
                     // shown as changed; the resource is planned as "may
                     // update".
                     if known {
-                        diff.grants.push(grant(field, Some(old), Some(new)));
+                        diff.grants.push(grant(
+                            field,
+                            new,
+                            GrantKind::Changed,
+                            show(&new.allow),
+                            Some(show(&lift(&old.allow))),
+                        ));
                     }
-                    (GrantKind::Changed, known)
+                    known
                 }
             }
             (None, None) => continue,
         };
-        let _ = kind;
         diff.differences.push(Difference {
             path: format!("given.{field}"),
             known,

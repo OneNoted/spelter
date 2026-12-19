@@ -243,32 +243,26 @@ fn fewer(new: &Change, old: &Change) -> bool {
     if new != old {
         return false;
     }
+    let optional = |line: Line| {
+        matches!(
+            line,
+            Line::Goes {
+                what: Gone::Object(_) | Gone::Unseen(_),
+                ..
+            } | Line::OnRemoval(Gone::Object(_) | Gone::Unseen(_))
+        )
+    };
     let mut shown = shown.into_iter();
     'lines: for line in lines {
         for was in shown.by_ref() {
             if was == line {
                 continue 'lines;
             }
-            let less = matches!(
-                was,
-                Line::Goes {
-                    what: Gone::Object(_) | Gone::Unseen(_),
-                    ..
-                } | Line::OnRemoval(Gone::Object(_) | Gone::Unseen(_))
-            );
-            if !less {
+            if !optional(was) {
                 return false;
             }
         }
         return false;
     }
-    shown.all(|was| {
-        matches!(
-            was,
-            Line::Goes {
-                what: Gone::Object(_) | Gone::Unseen(_),
-                ..
-            } | Line::OnRemoval(Gone::Object(_) | Gone::Unseen(_))
-        )
-    })
+    shown.all(optional)
 }

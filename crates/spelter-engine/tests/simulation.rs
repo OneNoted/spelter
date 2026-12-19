@@ -42,6 +42,8 @@ use spelter_engine::{
 
 #[path = "simulation/checkpoints.rs"]
 mod checkpoints;
+#[path = "common/entropy.rs"]
+mod entropy;
 #[path = "simulation/features.rs"]
 mod features;
 #[path = "simulation/mixed.rs"]
@@ -1055,21 +1057,9 @@ impl Machine {
         };
         let mut providers = Providers::new();
         providers.insert("Sim.Thing", None, Arc::new(sim.clone()));
-        let counter = AtomicU64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let runtime = Runtime::instant().entropy(move |bytes| {
-            for chunk in bytes.chunks_mut(8) {
-                let mut mixed = counter
-                    .fetch_add(1, Ordering::SeqCst)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                mixed ^= mixed >> 30;
-                mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                mixed ^= mixed >> 27;
-                for (byte, value) in chunk.iter_mut().zip(mixed.to_be_bytes()) {
-                    *byte = value;
-                }
-            }
-            Ok(())
-        });
+        let runtime = Runtime::instant().entropy(entropy::counter(
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+        ));
         Machine {
             sim,
             providers,
@@ -1551,18 +1541,23 @@ fn assert_nothing_found(explored: &Explored) {
     panic!("{report}");
 }
 
-#[test]
-fn a_deploy_converges_from_every_crash_point_and_does_exactly_what_its_plan_said() {
+fn standard_walk(naming: Naming, forecast: Forecast) -> Explored {
     let explored = explore(
         Shape {
-            naming: Naming::Engine,
-            forecast: Forecast::Exact,
+            naming,
+            forecast,
             faults: false,
             delete_first: false,
         },
         60,
     );
     assert_nothing_found(&explored);
+    explored
+}
+
+#[test]
+fn a_deploy_converges_from_every_crash_point_and_does_exactly_what_its_plan_said() {
+    let explored = standard_walk(Naming::Engine, Forecast::Exact);
     // This provider says everything, so nothing is left to "may".
     assert_eq!(explored.conditional, 0);
     assert_eq!(explored.amendments, 0);
@@ -1570,62 +1565,26 @@ fn a_deploy_converges_from_every_crash_point_and_does_exactly_what_its_plan_said
 
 #[test]
 fn a_provider_that_foresees_nothing_gets_plans_that_say_so_and_still_hold() {
-    let explored = explore(
-        Shape {
-            naming: Naming::Engine,
-            forecast: Forecast::Nothing,
-            faults: false,
-            delete_first: false,
-        },
-        60,
-    );
-    assert_nothing_found(&explored);
+    let explored = standard_walk(Naming::Engine, Forecast::Nothing);
     assert!(explored.conditional > 0, "nothing was ever uncertain");
     assert_eq!(explored.amendments, 0);
 }
 
 #[test]
 fn objects_the_cloud_names_are_found_and_deleted_without_their_attributes() {
-    let explored = explore(
-        Shape {
-            naming: Naming::Cloud,
-            forecast: Forecast::Exact,
-            faults: false,
-            delete_first: false,
-        },
-        60,
-    );
-    assert_nothing_found(&explored);
+    let explored = standard_walk(Naming::Cloud, Forecast::Exact);
     assert!(explored.conditional > 0, "nothing was ever uncertain");
     assert_eq!(explored.amendments, 0);
 }
 
 #[test]
 fn returning_to_a_user_selected_name_never_deletes_the_restored_object() {
-    let explored = explore(
-        Shape {
-            naming: Naming::Region,
-            forecast: Forecast::Exact,
-            faults: false,
-            delete_first: false,
-        },
-        60,
-    );
-    assert_nothing_found(&explored);
+    standard_walk(Naming::Region, Forecast::Exact);
 }
 
 #[test]
 fn a_wrong_forecast_is_caught_before_the_deploy_does_more_than_its_plan_showed() {
-    let explored = explore(
-        Shape {
-            naming: Naming::Engine,
-            forecast: Forecast::Wrong,
-            faults: false,
-            delete_first: false,
-        },
-        60,
-    );
-    assert_nothing_found(&explored);
+    let explored = standard_walk(Naming::Engine, Forecast::Wrong);
     assert!(
         explored.amendments > 0,
         "the wrong forecast never mattered, so nothing was tested"

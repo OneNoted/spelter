@@ -16,6 +16,12 @@ use spelter_engine::{
     Step,
 };
 
+#[track_caller]
+fn assert_destroy_protected(world: &World) {
+    let error = world.destroy("unit").unwrap_err().to_string();
+    assert!(error.contains("protected"), "{error}");
+}
+
 #[test]
 fn first_deploy_creates_and_returns_outputs() {
     let world = World::new();
@@ -1701,13 +1707,7 @@ fn protection_must_be_removed_in_a_separate_successful_deploy() {
             "{error}"
         );
     }
-    assert!(
-        world
-            .destroy("unit")
-            .unwrap_err()
-            .to_string()
-            .contains("protected")
-    );
+    assert_destroy_protected(&world);
     assert!(world.cloud.log().is_empty());
     assert_eq!(world.cloud.names(), ["original"]);
 
@@ -1737,13 +1737,7 @@ fn a_failed_update_cannot_drop_protection() {
     doc["resources"][0]["props"]["size"] = json!(9);
     world.cloud.fail(&["Data"]);
     assert!(world.deploy(&doc).is_err());
-    assert!(
-        world
-            .destroy("unit")
-            .unwrap_err()
-            .to_string()
-            .contains("protected")
-    );
+    assert_destroy_protected(&world);
     world.cloud.fail(&[]);
     world.deploy(&doc).unwrap();
     world.destroy("unit").unwrap();
@@ -1993,13 +1987,7 @@ fn protection_keeps_the_current_object_while_previous_generations_drain() {
         world.deploy(&keep).unwrap();
         assert_eq!(world.cloud.names(), ["target"]);
         assert!(world.row("Data").unwrap().retired().is_empty());
-        assert!(
-            world
-                .destroy("unit")
-                .unwrap_err()
-                .to_string()
-                .contains("protected")
-        );
+        assert_destroy_protected(&world);
     }
 }
 
@@ -2015,13 +2003,7 @@ fn protection_also_covers_an_update_that_has_not_finished() {
         world.row("Data").unwrap().status(),
         Status::Pending(Step::Update)
     );
-    assert!(
-        world
-            .destroy("unit")
-            .unwrap_err()
-            .to_string()
-            .contains("protected")
-    );
+    assert_destroy_protected(&world);
     world.cloud.fail(&[]);
     world.deploy(&named("original")).unwrap();
     world.destroy("unit").unwrap();

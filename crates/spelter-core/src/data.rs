@@ -61,31 +61,14 @@ impl Data {
 
     /// The data with every secret exposed. Do not print or store it.
     pub fn expose(&self) -> Value {
-        match self {
-            Tree::Leaf(hidden) => hidden.expose().clone(),
-            Tree::List(items) => Value::Array(items.iter().map(Data::expose).collect()),
-            Tree::Map(map) => Value::Object(
-                map.iter()
-                    .map(|(key, value)| (key.clone(), value.expose()))
-                    .collect(),
-            ),
-            Tree::Null => Value::Null,
-            Tree::Bool(value) => Value::Bool(*value),
-            Tree::Number(value) => Value::Number(value.clone()),
-            Tree::String(value) => Value::String(value.clone()),
-        }
+        self.json_with(&|hidden| Some(hidden.expose().clone()))
+            .unwrap()
     }
 
     /// The data as JSON that is safe to print: every secret reads
     /// `<secret>`.
     pub fn redacted(&self) -> Value {
-        match self
-            .map_leaves(&mut |_| Tree::<Hidden>::from("<secret>"))
-            .as_plain()
-        {
-            Some(json) => json,
-            None => Value::Null,
-        }
+        self.json_with(&|_| Some(Value::from("<secret>"))).unwrap()
     }
 }
 

@@ -533,16 +533,20 @@ fn nothing_wired(path: &str) -> Error {
 
 impl<T: Serialize + DeserializeOwned> sealed::Sealed for T {}
 
+fn decode_part<T: DeserializeOwned>(part: Option<PartHandle>, path: &str) -> Result<T> {
+    match part {
+        Some(PartHandle(Part::One(data))) => data.into_typed().map_err(|error| {
+            Error::invalid(format!(
+                "the wiring of `{path}` has an unexpected shape: {error}"
+            ))
+        }),
+        _ => Err(nothing_wired(path)),
+    }
+}
+
 impl<T: Serialize + DeserializeOwned> Wiring for T {
     fn from_part(part: Option<PartHandle>, path: String) -> Result<Self> {
-        match part {
-            Some(PartHandle(Part::One(data))) => data.into_typed().map_err(|error| {
-                Error::invalid(format!(
-                    "the wiring of `{path}` has an unexpected shape: {error}"
-                ))
-            }),
-            _ => Err(nothing_wired(&path)),
-        }
+        decode_part(part, &path)
     }
 }
 
@@ -550,14 +554,7 @@ impl<T: DeserializeOwned> sealed::Sealed for crate::Secret<T> {}
 
 impl<T: DeserializeOwned> Wiring for crate::Secret<T> {
     fn from_part(part: Option<PartHandle>, path: String) -> Result<Self> {
-        match part {
-            Some(PartHandle(Part::One(data))) => data.into_typed().map_err(|error| {
-                Error::invalid(format!(
-                    "the wiring of `{path}` has an unexpected shape: {error}"
-                ))
-            }),
-            _ => Err(nothing_wired(&path)),
-        }
+        decode_part(part, &path)
     }
 }
 

@@ -338,13 +338,11 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
                 continue;
             }
             for &taker in object.by.iter().filter(|&&i| deleting[i].itself) {
-                if taker != release {
-                    decision
-                        .after
-                        .entry(taker)
-                        .or_default()
-                        .insert((release, at.1.clone()));
-                }
+                decision
+                    .after
+                    .entry(taker)
+                    .or_default()
+                    .insert((release, at.1.clone()));
             }
         }
         // 1. What the plan keeps.
@@ -636,16 +634,15 @@ impl Engine<'_> {
             .filter(|d| d.itself)
             .flat_map(|d| d.reaches.iter().cloned().chain(std::iter::once(d.place())))
             .collect();
-        let kept: BTreeMap<Place, Kept> = later
-            .iter()
-            .filter(|(_, at)| at.kept.retains || at.kept.protected)
-            .map(|(place, at)| (place.clone(), at.kept.clone()))
-            .collect();
-        // Every resource the destroy deletes is asked, at once.
-        let deleted: Vec<(&Place, &Later)> = later
-            .iter()
-            .filter(|(_, at)| !at.kept.retains && !at.kept.protected)
-            .collect();
+        let mut kept = BTreeMap::new();
+        let mut deleted = Vec::new();
+        for (place, at) in &later {
+            if at.kept.retains || at.kept.protected {
+                kept.insert(place.clone(), at.kept.clone());
+            } else {
+                deleted.push((place, at));
+            }
+        }
         let answers = join_all(deleted.iter().map(|(_, at)| async move {
             let row = &rows[&at.kept.id];
             let request = Delete {

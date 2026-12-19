@@ -22,12 +22,6 @@ impl Permissions {
 
     /// The policy is executable Lean code. Only call this with a trusted file.
     /// No other files (including local .olean files) travel with it.
-    pub fn check_theorems(&self, file: &Path) -> Result<String> {
-        self.check_theorems_with(file, Advice::plain)
-    }
-
-    /// [`Permissions::check_theorems`], with what to do in the words of
-    /// `advise`.
     pub fn check_theorems_with(
         &self,
         file: &Path,

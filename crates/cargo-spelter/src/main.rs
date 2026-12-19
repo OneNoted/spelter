@@ -6,6 +6,8 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use spelter_cli::machine_output;
+
 mod commands;
 mod doctor;
 mod scaffold;
@@ -14,8 +16,7 @@ mod sdk;
 const BIN: &str = "spelter";
 const WASM_RUSTFLAGS: &str = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
 
-fn configure_wasm_flags(cargo: &mut Command) {
-    // The same flag the module build sets. See `spelter::RUNTIME_FLAGS`.
+fn configure_runtime_flags(cargo: &mut Command, fallback: &str) {
     let flag = "--cfg spelter_function";
     if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
         let mut all: Vec<String> = encoded
@@ -28,26 +29,8 @@ fn configure_wasm_flags(cargo: &mut Command) {
     } else if let Ok(plain) = env::var("RUSTFLAGS") {
         cargo.env("RUSTFLAGS", format!("{plain} {flag}"));
     } else {
-        let existing = env::var(WASM_RUSTFLAGS).unwrap_or_default();
-        cargo.env(WASM_RUSTFLAGS, format!("{existing} {flag}").trim());
-    }
-}
-
-fn configure_runtime_flags(cargo: &mut Command) {
-    let flag = "--cfg spelter_function";
-    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
-        let mut all: Vec<String> = encoded
-            .split('\x1f')
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned)
-            .collect();
-        all.extend(["--cfg", "spelter_function"].map(str::to_owned));
-        cargo.env("CARGO_ENCODED_RUSTFLAGS", all.join("\x1f"));
-    } else if let Ok(plain) = env::var("RUSTFLAGS") {
-        cargo.env("RUSTFLAGS", format!("{plain} {flag}"));
-    } else {
-        let existing = env::var("CARGO_BUILD_RUSTFLAGS").unwrap_or_default();
-        cargo.env("CARGO_BUILD_RUSTFLAGS", format!("{existing} {flag}").trim());
+        let existing = env::var(fallback).unwrap_or_default();
+        cargo.env(fallback, format!("{existing} {flag}").trim());
     }
 }
 
@@ -232,12 +215,21 @@ fn cargo_features(
 }
 
 impl Project<'_> {
+    fn runtime_options(&self, cargo: &mut Command) {
+        if sdk::is_ci() {
+            cargo.arg("--locked");
+        }
+        for feature in self.features.iter().flatten() {
+            cargo.arg("--features").arg(feature);
+        }
+    }
+
     /// Build the stack's binary for WebAssembly in local dev mode, to run
     /// beside the native host build on `cargo spelter dev`.
     fn worker_build(&self) -> io::Result<Command> {
         let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        configure_wasm_flags(&mut cargo);
+        configure_runtime_flags(&mut cargo, WASM_RUSTFLAGS);
         if let Ok(jobs) = env::var("CARGO_BUILD_JOBS")
             && let Ok(n) = jobs.parse::<usize>()
         {
@@ -254,12 +246,7 @@ impl Project<'_> {
             ])
             .args(["--bin", self.entry.binary(), "--manifest-path"])
             .arg(self.dir.join("Cargo.toml"));
-        if sdk::is_ci() {
-            cargo.arg("--locked");
-        }
-        for feature in self.features.iter().flatten() {
-            cargo.arg("--features").arg(feature);
-        }
+        self.runtime_options(&mut cargo);
         Ok(cargo)
     }
 
@@ -273,7 +260,7 @@ impl Project<'_> {
         };
         let target_dir = sdk::workspace_target(self.dir).join("spelter/kubernetes");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        configure_runtime_flags(&mut cargo);
+        configure_runtime_flags(&mut cargo, "CARGO_BUILD_RUSTFLAGS");
         if let Ok(jobs) = env::var("CARGO_BUILD_JOBS")
             && let Ok(n) = jobs.parse::<usize>()
         {
@@ -301,12 +288,7 @@ impl Project<'_> {
             ])
             .args(["--bin", self.entry.binary(), "--manifest-path"])
             .arg(self.dir.join("Cargo.toml"));
-        if sdk::is_ci() {
-            cargo.arg("--locked");
-        }
-        for feature in self.features.iter().flatten() {
-            cargo.arg("--features").arg(feature);
-        }
+        self.runtime_options(&mut cargo);
         Ok(Some(cargo))
     }
 
@@ -317,7 +299,7 @@ impl Project<'_> {
     fn worker_check(&self) -> io::Result<Command> {
         let target_dir = sdk::workspace_target(self.dir).join("spelter/worker");
         let mut cargo = sdk::cargo_in(self.dir, &target_dir);
-        configure_wasm_flags(&mut cargo);
+        configure_runtime_flags(&mut cargo, WASM_RUSTFLAGS);
         cargo
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .args(["check", "--target", "wasm32-unknown-unknown"])
@@ -326,12 +308,7 @@ impl Project<'_> {
         if machine_output() {
             cargo.arg("--quiet");
         }
-        if sdk::is_ci() {
-            cargo.arg("--locked");
-        }
-        for feature in self.features.iter().flatten() {
-            cargo.arg("--features").arg(feature);
-        }
+        self.runtime_options(&mut cargo);
         Ok(cargo)
     }
 
@@ -405,13 +382,6 @@ fn check(worker: bool, json: bool) -> io::Result<ExitCode> {
 
 fn build(project: &Project<'_>) -> io::Result<PathBuf> {
     compile(project.host("build")?, project.entry.binary(), "bin")
-}
-
-fn machine_output() -> bool {
-    env::args_os()
-        .skip(1)
-        .take_while(|arg| arg != "--")
-        .any(|arg| arg == "--json")
 }
 
 // Keep compilation separate from execution. Pass a test or deployment
@@ -522,14 +492,15 @@ fn run() -> io::Result<ExitCode> {
             .iter()
             .take_while(|a| *a != "--")
             .any(|a| a == "--prepare" || a == "--help" || a == "-h");
-    let (exe, prebuilt_wasm, prebuilt_kube) = if is_dev && project.worker {
-        let (exe, wasm) = build_worker_dev(&project)?;
-        (exe, wasm, None)
-    } else if is_dev && project.kubernetes {
-        let (exe, kube) = build_kubernetes_dev(&project)?;
-        (exe, None, kube)
+    let (exe, prebuilt) = if is_dev && (project.worker || project.kubernetes) {
+        build_dev(&project)?
     } else {
-        (build(&project)?, None, None)
+        (build(&project)?, None)
+    };
+    let (prebuilt_wasm, prebuilt_kube) = if project.worker {
+        (prebuilt, None)
+    } else {
+        (None, prebuilt)
     };
     let mut stack = Command::new(exe);
     stack
@@ -558,86 +529,26 @@ fn run() -> io::Result<ExitCode> {
     Ok(ExitCode::from(stack.status()?.code().unwrap_or(1) as u8))
 }
 
-/// Compile the native stack binary and its Worker Wasm binary in parallel on
-/// `cargo spelter dev`. Any Wasm failure is ignored here so the stack binary's
-/// own builder re-runs and prints its crate-level diagnostic.
-fn build_worker_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
-    let bin = project.entry.binary().to_owned();
-    let mut wasm_cmd = project.worker_build()?;
-    let mut wasm_child = wasm_cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok();
-    let stdout = wasm_child.as_mut().and_then(|child| child.stdout.take());
-    let reader = stdout.map(|out| {
-        std::thread::spawn(move || {
-            let mut module = None;
-            for line in io::BufReader::new(out)
-                .lines()
-                .map_while(std::result::Result::ok)
-            {
-                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
-                    continue;
-                };
-                if message["reason"] == "compiler-artifact"
-                    && message["target"]["name"] == bin.as_str()
-                    && message["target"]["kind"][0] == "bin"
-                    && let Some(files) = message["filenames"].as_array()
-                {
-                    module = files
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(PathBuf::from)
-                        .find(|path| path.extension().is_some_and(|e| e == "wasm"));
-                }
-            }
-            module
-        })
-    });
-    let exe = match build(project) {
-        Ok(exe) => exe,
-        Err(err) => {
-            if let Some(child) = wasm_child.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            if let Some(handle) = reader {
-                let _ = handle.join();
-            }
-            return Err(err);
-        }
-    };
-    let wasm = match (wasm_child, reader) {
-        (Some(mut child), Some(handle)) => {
-            let ok = child.wait().is_ok_and(|status| status.success());
-            let path = handle.join().ok().flatten();
-            ok.then_some(path).flatten()
-        }
-        _ => None,
-    };
-    Ok((exe, wasm))
-}
-
-/// Compile the native stack binary and its Linux musl pod binary in parallel on
-/// `cargo spelter dev`. Any musl failure is ignored here so the stack binary's
-/// own builder re-runs and prints its crate-level diagnostic.
-fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
-    let Some(mut kube_cmd) = project.kubernetes_build()? else {
+fn build_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let wasm = project.worker;
+    let mut command = if wasm {
+        project.worker_build()?
+    } else if let Some(command) = project.kubernetes_build()? {
+        command
+    } else {
         return Ok((build(project)?, None));
     };
     let bin = project.entry.binary().to_owned();
-    let mut kube_child = kube_cmd
+    let mut runtime = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok();
-    let stdout = kube_child.as_mut().and_then(|child| child.stdout.take());
+    let stdout = runtime.as_mut().and_then(|child| child.stdout.take());
     let reader = stdout.map(|out| {
         std::thread::spawn(move || {
-            let mut executable = None;
+            let mut artifact = None;
             for line in io::BufReader::new(out)
                 .lines()
                 .map_while(std::result::Result::ok)
@@ -648,18 +559,25 @@ fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<Pa
                 if message["reason"] == "compiler-artifact"
                     && message["target"]["name"] == bin.as_str()
                     && message["target"]["kind"][0] == "bin"
-                    && let Some(path) = message["executable"].as_str()
                 {
-                    executable = Some(PathBuf::from(path));
+                    if wasm && let Some(files) = message["filenames"].as_array() {
+                        artifact = files
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(PathBuf::from)
+                            .find(|path| path.extension().is_some_and(|e| e == "wasm"));
+                    } else if !wasm && let Some(path) = message["executable"].as_str() {
+                        artifact = Some(PathBuf::from(path));
+                    }
                 }
             }
-            executable
+            artifact
         })
     });
     let exe = match build(project) {
         Ok(exe) => exe,
         Err(err) => {
-            if let Some(child) = kube_child.as_mut() {
+            if let Some(child) = runtime.as_mut() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -669,7 +587,7 @@ fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<Pa
             return Err(err);
         }
     };
-    let kube = match (kube_child, reader) {
+    let artifact = match (runtime, reader) {
         (Some(mut child), Some(handle)) => {
             let ok = child.wait().is_ok_and(|status| status.success());
             let path = handle.join().ok().flatten();
@@ -677,7 +595,7 @@ fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<Pa
         }
         _ => None,
     };
-    Ok((exe, kube))
+    Ok((exe, artifact))
 }
 
 fn main() -> ExitCode {
