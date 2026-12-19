@@ -2,8 +2,8 @@ use aws_sdk_lambda::types::FunctionResponseType::ReportBatchItemFailures;
 use aws_sdk_lambda::types::ScalingConfig;
 use aws_sdk_sqs::types::QueueAttributeName as Attribute;
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Identity, NameOptions, Observe, Planning, Provider,
-    Result,
+    Apply, Delete, Error, Forecast, Found, Holder, Identity, NameOptions, Observe, Planning,
+    Provider, Result,
 };
 use std::collections::HashMap;
 
@@ -16,19 +16,19 @@ fn tags(id: Identity<'_>) -> HashMap<String, String> {
     crate::ownership::tags(id).collect()
 }
 
-async fn owns_queue(
+async fn queue_holder(
     client: &aws_sdk_sqs::Client,
     url: &str,
     id: Identity<'_>,
     recorded: bool,
-) -> Result<bool> {
+) -> Result<Holder> {
     let resp = client
         .list_queue_tags()
         .queue_url(url)
         .send()
         .await
         .map_err(|e| describe(&e))?;
-    Ok(crate::ownership::owns(id, recorded, |key| {
+    Ok(crate::ownership::holder(id, recorded, |key| {
         resp.tags()?.get(key).map(String::as_str)
     }))
 }
@@ -205,13 +205,9 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
         let Some(url) = url(&client, &name).await? else {
             return Ok(None);
         };
-        let ours = owns_queue(&client, &url, request.identity, request.attrs.is_some()).await?;
+        let holder = queue_holder(&client, &url, request.identity, request.attrs.is_some()).await?;
         let attrs = attributes(&client, name, url).await?;
-        Ok(Some(if ours {
-            Found::ours(attrs)
-        } else {
-            Found::foreign(attrs)
-        }))
+        Ok(Some(Found { attrs, holder }))
     }
 
     async fn apply(&self, request: Apply<'_, Queue<T>>) -> Result<QueueAttrs> {
@@ -233,9 +229,9 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
                 .queue_url
                 .ok_or_else(|| Error::not_ready("waiting for SQS queue URL"))?,
             Some(url) => {
-                if !request.adopting
-                    && !owns_queue(&client, &url, request.identity, request.attrs.is_some()).await?
-                {
+                let holder =
+                    queue_holder(&client, &url, request.identity, request.attrs.is_some()).await?;
+                if !crate::ownership::may_write(holder, request.adopting) {
                     return Err(Error::conflict("the queue changed ownership"));
                 }
                 client
@@ -262,7 +258,7 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
             }
         };
         // CreateQueue may return an existing queue for matching attributes.
-        if !owns_queue(&client, &url, request.identity, false).await? {
+        if queue_holder(&client, &url, request.identity, false).await? != Holder::Ours {
             return Err(Error::conflict(
                 "SQS returned a queue without the expected ownership tags",
             ));
@@ -275,7 +271,9 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
     async fn delete(&self, request: Delete<'_, Queue<T>>) -> Result<()> {
         let client = aws_sdk_sqs::Client::new(self.config().await);
         if let Some(url) = url(&client, &name(request.identity, request.props)).await? {
-            if !owns_queue(&client, &url, request.identity, request.attrs.is_some()).await? {
+            if queue_holder(&client, &url, request.identity, request.attrs.is_some()).await?
+                != Holder::Ours
+            {
                 return Err(Error::conflict("the queue changed ownership"));
             }
             client

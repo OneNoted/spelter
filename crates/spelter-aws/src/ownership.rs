@@ -1,7 +1,7 @@
 //! Ownership metadata shared by the AWS resources. A move changes the
 //! logical ID, while the instance and its original naming ID stay put.
 
-use spelter::Identity;
+use spelter::{Holder, Identity};
 
 pub(crate) const INSTANCE: &str = "spelter:instance";
 const STACK: &str = "spelter:stack";
@@ -38,6 +38,33 @@ pub(crate) fn owns<'a>(
         && tag(STAGE) == Some(id.stage)
         && (tag(ID) == Some(id.id) || tag(ID).is_some_and(|v| Some(v) == id.naming_id))
         && tag(INSTANCE).map_or(recorded, |value| value == id.instance)
+}
+
+pub(crate) fn claim<'a>(id: Identity<'_>, tag: impl Fn(&str) -> Option<&'a str>) -> Option<Holder> {
+    Some(Holder::Claimed(match (tag(STACK), tag(STAGE)) {
+        (Some(stack), Some(stage)) if stack != id.stack || stage != id.stage => {
+            format!("stack {stack}, stage {stage}")
+        }
+        (Some(stack), None) if stack != id.stack => format!("stack {stack}"),
+        (None, Some(stage)) if stage != id.stage => format!("stage {stage}"),
+        _ => return None,
+    }))
+}
+
+pub(crate) fn holder<'a>(
+    id: Identity<'_>,
+    recorded: bool,
+    tag: impl Fn(&str) -> Option<&'a str>,
+) -> Holder {
+    if owns(id, recorded, &tag) {
+        Holder::Ours
+    } else {
+        claim(id, tag).unwrap_or(Holder::Foreign)
+    }
+}
+
+pub(crate) fn may_write(holder: Holder, adopting: bool) -> bool {
+    holder == Holder::Ours || adopting && holder == Holder::Foreign
 }
 
 #[cfg(test)]

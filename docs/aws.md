@@ -421,7 +421,9 @@ and [Systems Manager](https://docs.aws.amazon.com/systems-manager/latest/APIRefe
 For an existing untagged Lambda deployment, verify each ARN and its history
 against the state record before assigning that record's `current.instance`
 to all of its components. Never transfer an unknown object to get past
-an ownership conflict. Older S3 and SQS records can use the existing
+an ownership conflict. Spelter refuses to adopt a bucket, queue or log
+group whose `spelter:stack` or `spelter:stage` tag names another stack or
+stage, even with `--adopt`. Older S3 and SQS records can use the existing
 stack, stage and ID tags until the next update. New buckets include tags
 in [CreateBucket](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucketConfiguration.html),
 which requires `s3:TagResource`.

@@ -10,7 +10,8 @@ use aws_sdk_s3::types::{
 };
 use spelter::prelude::*;
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Identity, NameOptions, Observe, Planning, Provider,
+    Apply, Delete, Error, Forecast, Found, Holder, Identity, NameOptions, Observe, Planning,
+    Provider,
 };
 
 use super::{Bucket, BucketAttrs, BucketProps};
@@ -18,8 +19,8 @@ use crate::aws::{Aws, code, describe, is_missing};
 
 use crate::ownership;
 
-fn owns(id: Identity<'_>, recorded: bool, tags: &BTreeMap<String, String>) -> bool {
-    ownership::owns(id, recorded, |key| tags.get(key).map(String::as_str))
+fn holder(id: Identity<'_>, recorded: bool, tags: &BTreeMap<String, String>) -> Holder {
+    ownership::holder(id, recorded, |key| tags.get(key).map(String::as_str))
 }
 
 fn bucket_name(props: &BucketProps, identity: &Identity<'_>) -> String {
@@ -249,17 +250,13 @@ impl Provider<Bucket> for Aws {
             return Ok(None);
         }
         let tags = tags(self, &name).await?;
-        let ours = owns(request.identity, request.attrs.is_some(), &tags);
+        let holder = holder(request.identity, request.attrs.is_some(), &tags);
         let managed = match request.props.versioning {
             None => None,
             Some(_) => Some(versioning(self, &name).await?),
         };
         let attrs = self.bucket_attrs(name, tags, managed).await?;
-        Ok(Some(if ours {
-            Found::ours(attrs)
-        } else {
-            Found::foreign(attrs)
-        }))
+        Ok(Some(Found { attrs, holder }))
     }
 
     /// A bucket's name, ARN and region follow from its identity and props,
@@ -318,14 +315,17 @@ impl Provider<Bucket> for Aws {
                 .send()
                 .await
                 .map_err(|error| describe(&error).context(format!("creating bucket {name}")))?;
-            if !owns(request.identity, false, &tags(self, &name).await?) {
+            if holder(request.identity, false, &tags(self, &name).await?) != Holder::Ours {
                 return Err(Error::not_ready(format!(
                     "waiting for the ownership tags of bucket {name}"
                 )));
             }
         } else {
             let actual = tags(self, &name).await?;
-            if !request.adopting && !owns(request.identity, request.attrs.is_some(), &actual) {
+            if !ownership::may_write(
+                holder(request.identity, request.attrs.is_some(), &actual),
+                request.adopting,
+            ) {
                 return Err(Error::conflict(format!("no longer own bucket {name}")));
             }
             if actual != desired {
@@ -368,11 +368,12 @@ impl Provider<Bucket> for Aws {
         if !exists(self, &name).await? {
             return Ok(());
         }
-        if !owns(
+        if holder(
             request.identity,
             request.attrs.is_some(),
             &tags(self, &name).await?,
-        ) {
+        ) != Holder::Ours
+        {
             return Err(Error::conflict(format!("no longer own bucket {name}")));
         }
         if request.props.force_destroy {
