@@ -35,6 +35,12 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
         error = run("notes", "plan", ok=False, STATE_PASSPHRASE=value)
         assert "could not read secret STATE_PASSPHRASE. Export it or add it to .env" in error, error
 
+    for action, region in [("plan", "eu-north-1"), ("deploy", None)]:
+        args = ["plan"] if action == "plan" else ["deploy", "--yes"]
+        error = run("notes", *args, ok=False, AWS_REGION=region, AWS_EC2_METADATA_DISABLED="true",
+                    AWS_ENDPOINT_URL="http://127.0.0.1:1", NOTES_WRITE_TOKEN="test")
+        assert "Check the selected AWS profile and region" in error and "no credentials found" not in error, error
+
     metadata = json.loads(run("notes", "providers"))
     assert metadata["auth"]["aws"]["profiles"] and metadata["auth"]["aws"]["login"]
     assert not marker.exists()

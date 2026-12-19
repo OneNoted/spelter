@@ -336,6 +336,8 @@ fn waits_for_iam(code: Option<&str>, message: Option<&str>) -> bool {
         })
 }
 
+const AWS_SETUP: &str = "Check the selected AWS profile and region. For SSO, run cargo spelter auth login aws --profile NAME.";
+
 /// An AWS SDK error as a spelter error: the service's code and message
 /// rather than the SDK's generic "service error", and the kind of failure
 /// it is.
@@ -359,6 +361,9 @@ where
                 (Some(code), None) => Error::new(kind, code.to_string()),
                 _ => Error::new(kind, service.to_string()),
             }
+        }
+        SdkError::DispatchFailure(failure) if !failure.is_io() && !failure.is_timeout() => {
+            Error::invalid(format!("AWS could not send the request. {AWS_SETUP}"))
         }
         other => {
             let mut message = other.to_string();
@@ -479,7 +484,7 @@ spelter::contribute!(spelter::AuthProvider {
         "AWS_CONFIG_FILE",
         "AWS_SHARED_CREDENTIALS_FILE"
     ],
-    setup: "Check the selected AWS profile and region. For SSO, run auth login aws --profile NAME.",
+    setup: AWS_SETUP,
     status: || Box::pin(async { Aws::from_env().caller().await }),
     profiles: Some(profiles),
     login: Some(login),
