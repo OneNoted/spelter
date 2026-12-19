@@ -42,6 +42,8 @@ use spelter_engine::{
 
 #[path = "simulation/checkpoints.rs"]
 mod checkpoints;
+#[path = "common/entropy.rs"]
+mod entropy;
 #[path = "simulation/features.rs"]
 mod features;
 #[path = "simulation/mixed.rs"]
@@ -1055,21 +1057,9 @@ impl Machine {
         };
         let mut providers = Providers::new();
         providers.insert("Sim.Thing", None, Arc::new(sim.clone()));
-        let counter = AtomicU64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let runtime = Runtime::instant().entropy(move |bytes| {
-            for chunk in bytes.chunks_mut(8) {
-                let mut mixed = counter
-                    .fetch_add(1, Ordering::SeqCst)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                mixed ^= mixed >> 30;
-                mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                mixed ^= mixed >> 27;
-                for (byte, value) in chunk.iter_mut().zip(mixed.to_be_bytes()) {
-                    *byte = value;
-                }
-            }
-            Ok(())
-        });
+        let runtime = Runtime::instant().entropy(entropy::counter(
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+        ));
         Machine {
             sim,
             providers,
