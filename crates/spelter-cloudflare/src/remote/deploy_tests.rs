@@ -420,6 +420,26 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn adoption_refuses_an_existing_worker_at_plan_time() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"success":true,"result":{"tags":[],"deployments":[]}}),
+            ))
+            .mount(&server)
+            .await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(serve).adopt());
+        });
+        let error = prebuilt(app.plan(&Options::stage("prod")))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("another name"), "{error}");
+    }
+
+    #[tokio::test]
     async fn one_worker_consumes_two_queues_each_with_its_own_settings() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();

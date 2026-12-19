@@ -410,8 +410,12 @@ in the suffix of the instance the engine chose when it planned the create,
 and the engine records that instance in state before it asks for the
 object, so an object found under exactly that name is this resource's. A domain is this stack's when it routes
 to a script that carries its Worker's owner tag, and Worker scripts carry
-that tag. Anything else is refused unless the deploy adopts it. The limit:
-a create of an object under a name the program fixed by hand, whose reply
+that tag. A plan refuses to adopt a foreign `Worker`, `WorkerScript` or
+`CustomDomain`. Choose another script name or hostname, or have the owner
+remove the existing script or binding first. A Worker's `.adopt()` can
+still take over a queue consumer.
+
+For resources without tags, a create under a name fixed by hand, whose reply
 was lost, cannot be told from someone else's object of that name, so the
 next deploy refuses it and says to run it again with `--adopt`. A resource
 records its account, and one deployed in another account is refused rather

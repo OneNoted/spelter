@@ -443,12 +443,12 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
         self.with(|worker| worker.renamed_from(previous))
     }
 
-    /// Take over an existing script of this name.
+    /// Allow adoption of [queue consumers](https://developers.cloudflare.com/queues/configuration/configure-queues/). The script still needs its ownership tag.
     pub fn adopt(self) -> Self {
         self.with(ResourceExt::adopt)
     }
 
-    /// Take over an existing script of this name, or not.
+    /// Set whether to adopt companions such as [queue consumers](https://developers.cloudflare.com/queues/configuration/configure-queues/).
     pub fn adopt_if(self, adopt: bool) -> Self {
         self.with(|worker| worker.adopt_if(adopt))
     }

@@ -874,3 +874,25 @@ async fn authentication_failure_and_unknown_errors_are_never_absence() {
         assert!(!err.to_string().contains("do not echo"));
     }
 }
+
+#[tokio::test]
+async fn adoption_refuses_an_existing_script_at_plan_time() {
+    let (_server, cloud, app) = fixture().await;
+    cloud.lock().unwrap().metadata = Some(json!({"tags":[]}));
+    let mut options = Options::stage("test");
+    options.adopt = true;
+    let error = app.plan(&options).await.err().unwrap().to_string();
+    assert!(error.contains("another name"), "{error}");
+}
+
+#[tokio::test]
+async fn adoption_refuses_an_existing_binding_at_plan_time() {
+    let (_server, cloud, app) = fixture().await;
+    cloud.lock().unwrap().domain = Some(
+        json!({"hostname":HOST,"service":"other","id":DOMAIN,"environment":"production","zone_id":ZONE,"enabled":true}),
+    );
+    let mut options = Options::stage("test");
+    options.adopt = true;
+    let error = app.plan(&options).await.err().unwrap().to_string();
+    assert!(error.contains("another hostname"), "{error}");
+}

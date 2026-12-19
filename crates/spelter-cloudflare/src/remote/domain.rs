@@ -104,7 +104,13 @@ impl CustomDomainProps {
         Ok(Some(if owned {
             Found::ours(attrs)
         } else {
-            Found::foreign(attrs)
+            Found {
+                attrs,
+                holder: Holder::Claimed(format!(
+                    "the current binding for {} (choose another hostname or detach the binding first)",
+                    self.hostname
+                )),
+            }
         }))
     }
 
