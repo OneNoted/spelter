@@ -175,40 +175,25 @@ async fn a_copied_state_restores_generated_secrets_and_authenticates_the_record(
     };
     let mut encrypted = current.encrypted_attrs().unwrap().to_vec();
     *encrypted.last_mut().unwrap() ^= 1;
-    let row = confirm(Some(encrypted));
-    let state = LocalState::new(&copy);
-    state
-        .lock("vault", "unit")
-        .await
-        .unwrap()
-        .put(&row)
-        .await
-        .unwrap();
-    assert!(
-        renamed
-            .plan(&opts)
+    for (attrs, expected) in [
+        (Some(encrypted), "authenticate"),
+        (
+            None,
+            "missing its encrypted attributes. Restore the complete stage",
+        ),
+    ] {
+        let row = confirm(attrs);
+        let state = LocalState::new(&copy);
+        state
+            .lock("vault", "unit")
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("authenticate")
-    );
-    let row = confirm(None);
-    let state = LocalState::new(&copy);
-    state
-        .lock("vault", "unit")
-        .await
-        .unwrap()
-        .put(&row)
-        .await
-        .unwrap();
-    assert!(
-        renamed
-            .plan(&opts)
+            .unwrap()
+            .put(&row)
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("missing its encrypted attributes. Restore the complete stage")
-    );
+            .unwrap();
+        let error = renamed.plan(&opts).await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
