@@ -31,7 +31,6 @@ pub(super) fn source(aws: Aws, function: String, query: LogQuery) -> LogStream {
                     .set_next_token(token.clone());
                 let page = match request.send().await {
                     Ok(page) => page,
-                    // The group is created on the first invocation.
                     Err(error) if is_missing(&error) => break,
                     Err(error) => Err(describe(&error))?,
                 };

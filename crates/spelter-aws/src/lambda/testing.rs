@@ -95,9 +95,6 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 type Reply = std::result::Result<Bytes, Bytes>;
 
-/// The most execution environments `dev` starts for one function. More
-/// invocations at once than this wait for one to be free; Lambda would
-/// start more, up to the account's concurrency.
 const ENVIRONMENTS: usize = 10;
 
 struct Invocation {
@@ -110,34 +107,24 @@ struct Invocation {
 struct Shared {
     ready: watch::Sender<Option<std::result::Result<(), String>>>,
     queue: Mutex<mpsc::Receiver<Invocation>>,
-    /// Invocations environments have taken and not answered.
     active: std::sync::Mutex<Taken>,
     next_id: AtomicU64,
     arn: String,
-    /// Environments started or asked for.
     environments: AtomicUsize,
     more: mpsc::UnboundedSender<()>,
 }
 
-/// Invocations environments have taken and not answered, by request ID.
 #[derive(Default)]
 struct Taken {
-    /// Those whose callers still wait.
     waiting: HashMap<String, oneshot::Sender<Reply>>,
-    /// Those whose callers gave up at the deadline. Each holds an
-    /// environment until it answers, which it may never do, so only as
-    /// many are kept as there can be environments: an older one belongs to
-    /// an environment that has stopped.
     abandoned: VecDeque<String>,
 }
 
 impl Taken {
-    /// Environments that are running an invocation.
     fn busy(&self) -> usize {
         self.waiting.len() + self.abandoned.len()
     }
 
-    /// The caller of `id` gave up waiting.
     fn abandon(&mut self, id: &str) {
         if self.waiting.remove(id).is_some() {
             self.abandoned.push_back(id.to_owned());
@@ -167,7 +154,6 @@ impl Drop for LocalLambda {
 /// What a function answered to an HTTP request.
 #[derive(Clone, Debug)]
 pub struct HttpResponse {
-    /// The status code.
     pub status: u16,
     /// The response headers, names in lowercase. A header the function
     /// gave twice has its values joined by commas.
@@ -179,7 +165,6 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
-    /// The body as text.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
@@ -235,8 +220,6 @@ impl LocalLambda {
                 post(complete),
             )
             .route("/2018-06-01/runtime/init/error", post(init_error))
-            // Read every answer whole: one over Lambda's limit fails the
-            // invocation, as in Lambda, and the runtime carries on.
             .layer(DefaultBodyLimit::disable())
             .with_state(shared.clone());
         let listener = tokio::spawn(async move {
@@ -352,7 +335,6 @@ impl LocalLambda {
         );
         let answered = tokio::time::timeout(self.timeout, async {
             self.ready().await?;
-            // Every environment is busy: Lambda would start another.
             let busy = self.shared.active.lock().map(|a| a.busy()).unwrap_or(0);
             let started = self.shared.environments.load(Ordering::SeqCst);
             if busy >= started
@@ -439,7 +421,6 @@ impl LocalLambda {
     }
 }
 
-/// While an environment waits for an invocation.
 async fn next(State(shared): State<Arc<Shared>>) -> Response {
     shared.ready.send_if_modified(|result| {
         if result.is_some() {
@@ -481,13 +462,11 @@ async fn complete(
     body: Bytes,
 ) -> StatusCode {
     let Some(reply) = shared.active.lock().ok().and_then(|mut active| {
-        // A late answer frees the environment; nobody may get it.
         active.abandoned.retain(|abandoned| *abandoned != id);
         active.waiting.remove(&id)
     }) else {
         return StatusCode::NOT_FOUND;
     };
-    // The caller gave up, at the deadline: nobody may get this reply.
     if reply.is_closed() {
         return StatusCode::NOT_FOUND;
     }
@@ -535,18 +514,15 @@ mod tests {
             let (reply, answer) = oneshot::channel();
             callers.push(answer);
             taken.waiting.insert(format!("local-{n}"), reply);
-            // Its caller gave up, and the environment never answers.
             taken.abandon(&format!("local-{n}"));
         }
         assert!(taken.waiting.is_empty());
         assert_eq!(taken.abandoned.len(), ENVIRONMENTS);
         assert_eq!(taken.busy(), ENVIRONMENTS);
-        // The newest are those environments could still be running.
         assert_eq!(
             taken.abandoned.front().map(String::as_str),
             Some(format!("local-{}", 2 * ENVIRONMENTS).as_str())
         );
-        // Abandoning what nobody took, or twice, keeps nothing.
         taken.abandon("local-0");
         taken.abandon("never-taken");
         assert_eq!(taken.busy(), ENVIRONMENTS);

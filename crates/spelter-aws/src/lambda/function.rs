@@ -1,5 +1,3 @@
-//! The function resource, its provider and its runtime entry.
-
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::marker::PhantomData;
@@ -35,7 +33,6 @@ pub enum Architecture {
 /// What a deployed function reports.
 #[spelter::attrs]
 pub struct FunctionAttrs {
-    /// The function's name.
     pub name: String,
     /// The ARN callers use: the function's `live` alias, which points at
     /// the version the last deploy published. Granting or invoking it
@@ -43,7 +40,6 @@ pub struct FunctionAttrs {
     pub arn: String,
     /// The name of the role the function runs as.
     pub role_name: String,
-    /// The ARN of that role.
     pub role_arn: String,
     /// The function's public URL, if it has one. It is the alias's.
     pub url: Option<String>,
@@ -64,11 +60,8 @@ pub struct FunctionAttrs {
     pub secrets_parameter: Option<String>,
 }
 
-/// Holds what the function's bindings wired, by field, as JSON.
 pub(crate) const WIRING_ENV: &str = "SPELTER_WIRING";
-/// Names the parameter that holds the wiring that is secret.
 pub(crate) const SECRETS_ENV: &str = "SPELTER_SECRETS";
-/// A cold start must fetch the version deployed with this function.
 pub(crate) const SECRETS_VERSION_ENV: &str = "SPELTER_SECRETS_VERSION";
 
 /// What Lambda hands a running function: its role's credentials and its
@@ -102,20 +95,11 @@ impl Env {
 pub enum Allow {
     /// An environment variable: what a [`spelter::Var`] field reads. It is
     /// public, and lets the function do nothing.
-    Variable {
-        /// Its name.
-        variable: String,
-        /// Its text.
-        value: String,
-    },
+    Variable { variable: String, value: String },
     /// A statement in the function's role.
     Statement(Statement),
 }
 
-/// What the deploy wired for the running function, by field: the plain
-/// part from its environment, which `variable` reads, the secret part from
-/// its parameter. The function's secrets are fetched together, once per
-/// cold start.
 pub(crate) async fn wiring(
     config: &SdkConfig,
     variable: impl Fn(&str) -> Option<String>,
@@ -211,10 +195,6 @@ pub struct NoHandler(());
 /// a URL or by a queue.
 pub struct NoReply(());
 
-/// Where a trigger's own grant goes beside the handler's bindings. A
-/// binding field cannot start with `@` (`Grant::field` refuses it), so
-/// neither can collide with one, and dropping them at run time drops
-/// nothing of the handler's.
 const EVENT_FIELD: &str = "@event";
 const HANDLER_FIELD: &str = "@handler";
 
@@ -238,7 +218,6 @@ const HANDLER_FIELD: &str = "@handler";
 ///
 /// declare! {
 ///     pub Notes: s3::Bucket = s3::Bucket::new("Notes");
-///     /// Invoked with a note's name; answers with its text.
 ///     pub Read: lambda::Function<ReadDeps, String, Option<String>> =
 ///         lambda::Function::new("Read").handler(read);
 /// }
@@ -252,7 +231,6 @@ const HANDLER_FIELD: &str = "@handler";
 ///     Ok(deps.notes.get_string(&name).await?)
 /// }
 ///
-/// // Two functions can be given the same things.
 /// async fn serve(deps: &ReadDeps, request: lambda::Request) -> Result<String> {
 ///     let name = request.uri().path().trim_start_matches('/');
 ///     Ok(deps.notes.get_string(name).await?.unwrap_or_default())
@@ -275,12 +253,8 @@ where
     build: Build,
     architecture: Architecture,
     serve: Option<ServeFn<B>>,
-    /// What the program said about how the event reaches the function.
     options: E::Options,
-    /// Days the function's log group keeps events.
     log_retention: Option<Input<u32>>,
-    /// The names [`Function::env`] sets, to check against the declared
-    /// variables while the program runs.
     env_names: Vec<String>,
     event: PhantomData<fn(E) -> R>,
 }
@@ -338,7 +312,6 @@ impl Function {
     }
 }
 
-/// Settle a closure's signature as one that works for every borrow.
 fn responder<B, E, O, C>(respond: C) -> C
 where
     C: for<'a> Fn(&'a B, E) -> BoxFuture<'a, std::result::Result<O, Diagnostic>>,
@@ -364,9 +337,6 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
         &mut self.options
     }
 
-    /// The function's code is a prop like any other: the hash of what the
-    /// program builds. It is worked out when the stack is planned, so the
-    /// build runs then.
     #[cfg(not(spelter_function))]
     fn with_code(mut self) -> Self {
         let code = Output::shared(super::compile::Package {
@@ -377,7 +347,6 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
         self
     }
 
-    /// The running function is the built code. It builds nothing.
     #[cfg(spelter_function)]
     fn with_code(self) -> Self {
         self
@@ -505,8 +474,6 @@ impl<B> Function<B, Request> {
     }
 }
 
-/// A function with a handler is a resource. What makes it one that runs
-/// code is what its code is given, what starts it, and how to run it.
 impl<B, E, R> Resource for Function<B, E, R>
 where
     B: Bindings<Function> + Send + Sync,
@@ -532,11 +499,6 @@ where
         Ok(())
     }
 
-    /// The handler's bindings, and beside them what the trigger needs.
-    ///
-    /// Every name the function's environment gets is checked here, while
-    /// the program runs, so that a clash is refused before anything is
-    /// written.
     fn given(&self, cx: &Scope) -> Result<Given> {
         let handler = Given::of::<Function, B>(cx)?;
         let trigger = E::grant(cx)?;
@@ -554,8 +516,6 @@ where
         Ok(given)
     }
 
-    /// What starts the function, if it needs a resource for that, and the
-    /// function's log group.
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
         E::companions(cx, this, &self.options);
         let id = this.id().rsplit('/').next().unwrap_or_default();
@@ -587,7 +547,6 @@ where
     }
 }
 
-/// What the handler's bindings were wired, without what the trigger was.
 pub(crate) fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<String, Data> {
     let event = format!("{EVENT_FIELD}.");
     wiring.retain(|path, _| path != EVENT_FIELD && !path.starts_with(&event));
@@ -597,7 +556,6 @@ pub(crate) fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<Str
     wiring
 }
 
-/// Where Lambda's names come from.
 const ENVIRONMENT_VARIABLES: &str =
     "https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html";
 
@@ -744,10 +702,9 @@ const RUNTIME: &[&str] = &[
     "HOME",
 ];
 
-/// Why no environment variable of a function can have this name: Spelter
-/// keeps it, Lambda reserves it, or Lambda does not take it as a name,
-/// which starts with a letter and holds letters, digits and underscores,
-/// at least two characters.
+/// Lambda takes as an environment variable's name only one that starts
+/// with a letter and holds letters, digits and underscores, at least two
+/// characters.
 fn not_for_a_function(name: &str) -> Option<String> {
     if name.starts_with("SPELTER_") {
         return Some("names that start with SPELTER_ are Spelter's".to_owned());
@@ -768,8 +725,6 @@ fn not_for_a_function(name: &str) -> Option<String> {
     })
 }
 
-/// Why a declared variable cannot have this environment variable's name,
-/// if it cannot: no function can, or the process reads it.
 fn not_for_a_variable(name: &str) -> Option<String> {
     if let Some(why) = not_for_a_function(name) {
         return Some(format!("{why}. Rename the variable"));
@@ -779,12 +734,6 @@ fn not_for_a_variable(name: &str) -> Option<String> {
     })
 }
 
-/// Refuse what would give a function's environment one name twice: two
-/// declared variables with different values, a variable that
-/// [`Function::env`] also sets, or a name in `Function::env` that Lambda
-/// or Spelter keeps. `allow` is what the program knows of each field's
-/// statements while it runs; a value a deploy supplies is not known yet,
-/// and the deploy checks it again.
 fn check_environment(
     allow: &BTreeMap<String, Vec<serde_json::Value>>,
     env: &[String],

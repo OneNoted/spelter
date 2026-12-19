@@ -1,4 +1,3 @@
-//! One local Lambda runtime per deployed function, sharing a private Invoke endpoint.
 use std::{collections::BTreeMap, env, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 
 #[cfg(feature = "sqs")]
@@ -27,7 +26,6 @@ use crate::{
     lambda::{Function, FunctionAttrs, compile::LOCAL_BOOTSTRAP},
 };
 
-/// What the session's own steps fail with.
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 type Runtimes = BTreeMap<String, Arc<LocalLambda>>;
@@ -60,8 +58,6 @@ async fn invoke(
     answer(runtime.dispatch(body.to_vec()).await, runtime.timeout)
 }
 
-/// An Invoke the service refused, with its error code where the SDK reads
-/// it.
 fn refusal(status: StatusCode, code: &str, message: String) -> Response {
     (
         status,
@@ -71,8 +67,6 @@ fn refusal(status: StatusCode, code: &str, message: String) -> Response {
         .into_response()
 }
 
-/// What Lambda answers an invocation that ran: the reply, or the error the
-/// function or Lambda gave, marked as a function error.
 fn answer(
     outcome: Result<std::result::Result<Bytes, Bytes>, spelter::Error>,
     timeout: Duration,
@@ -164,7 +158,6 @@ impl FunctionProcess {
         endpoint: &str,
         stage: &str,
     ) -> Result<Child, Error> {
-        // What callers reach: the version behind the function's alias.
         let config = client
             .get_function_configuration()
             .function_name(&self.attrs.arn)
@@ -211,8 +204,6 @@ async fn supervise(id: String, mut child: Child, logs: Logs) -> Result<(), Error
     Err(format!("local Lambda {id} exited with {status}").into())
 }
 
-/// Start another execution environment of `function` whenever its
-/// runtime asks for one, and stop when any of them exits.
 async fn grow(
     function: FunctionProcess,
     executable: PathBuf,
@@ -251,14 +242,11 @@ pub struct LocalStack {
 
 struct Handlers {
     functions: Vec<FunctionProcess>,
-    /// Where the session answers Lambda's Invoke API.
     endpoint: String,
     tasks: Tasks,
     logs: Logs,
 }
 
-// The only information a freshly rebuilt development program sends back.
-// Never transfer deployment outputs, credentials or runtime environments.
 #[derive(Serialize, Deserialize)]
 struct Launch {
     executable: PathBuf,
@@ -380,7 +368,6 @@ impl Handlers {
         let pool = Arc::new(pool);
         let routes = Router::new()
             .route("/2015-03-31/functions/{arn}/invocations", post(invoke))
-            // `invoke` refuses an event over Lambda's limit as Lambda does.
             .layer(DefaultBodyLimit::disable())
             .with_state(pool.clone());
         let endpoint = listen(&mut tasks, 0, routes).await?;
@@ -467,8 +454,6 @@ mod tests {
         Echo: Function<(), String, String> = Function::new("Echo").handler(echo);
     }
 
-    /// The local Invoke API, and Lambda's answers that cannot happen
-    /// locally, for the functions named after them.
     async fn lambda(
         State(pool): State<Arc<Runtimes>>,
         Path(arn): Path<String>,
@@ -503,8 +488,6 @@ mod tests {
         }
     }
 
-    /// Ask the runtime API at `address` to report that the function's
-    /// program failed to start.
     async fn init_failed(address: &str) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();

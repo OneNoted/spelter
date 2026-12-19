@@ -1,8 +1,3 @@
-//! Building the program into the `bootstrap` binary Lambda runs.
-//!
-//! Planning builds and pins the package. Graph inspection and applying a
-//! saved plan skip compilation. A function build excludes this module.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -24,16 +19,12 @@ fn spelter_dir() -> PathBuf {
 }
 
 impl CodeArtifact {
-    /// Where the zip is kept between the plan that built it and the apply
-    /// that uploads it.
     fn path(&self) -> PathBuf {
         spelter_dir()
             .join("artifacts")
             .join(format!("{}.zip", self.sha256))
     }
 
-    /// Verify the local package during preflight and again on the bytes sent
-    /// to Lambda. Never derive a path from an arbitrary string in a document.
     pub(super) async fn read(&self) -> Result<Vec<u8>> {
         const MAX_DIRECT_UPLOAD: u64 = 50 * 1024 * 1024;
         if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -72,9 +63,7 @@ fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Zip an executable as `bootstrap`, the name `provided.al2023` runs. The
-/// entry has a fixed timestamp and mode, so the same executable always
-/// gives the same zip and an unchanged function is not uploaded again.
+/// `provided.al2023` runs the file named `bootstrap`.
 fn zip_bootstrap(executable: &[u8]) -> Result<Vec<u8>> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()
@@ -114,7 +103,6 @@ async fn pick_tool(requested: Tool) -> Result<Tool> {
     ))
 }
 
-/// Compile `bin` for Lambda and return the path of the executable.
 async fn compile(
     manifest_dir: &Path,
     bin: &str,
@@ -153,8 +141,6 @@ async fn compile(
         command.arg("--locked");
     }
     workspace.runtime_build(command.as_std_mut());
-    // Cargo reports progress on stderr; pass it through so a long first
-    // build is not silent.
     let status = command
         .current_dir(manifest_dir)
         .stdin(Stdio::null())
@@ -170,17 +156,12 @@ async fn compile(
     Ok(executable)
 }
 
-/// Only a binary that can deploy contains this text. See `DEPLOYER` in
-/// `spelter`.
 const DEPLOYER: &[u8] = spelter::DEPLOYER.as_bytes();
 
-/// True if an executable was built with the deployer inside.
 fn carries_the_deployer(executable: &[u8]) -> bool {
     memchr::memmem::find(executable, DEPLOYER).is_some()
 }
 
-/// Several handlers can share this build, even when declared in different
-/// modules. All options, including the tool, participate in equality.
 #[derive(PartialEq, Eq)]
 pub(super) struct Package {
     pub build: Build,
@@ -196,12 +177,9 @@ impl spelter::Computation for Package {
 }
 
 tokio::task_local! {
-    /// Only the local HTTP server uses a placeholder. Real plans and
-    /// deployments always build the Lambda executable.
     pub(super) static LOCAL_BOOTSTRAP: PathBuf;
 }
 
-/// Build the function's code and store the zip in the artifact directory.
 async fn build(build: &Build, architecture: Architecture) -> Result<CodeArtifact> {
     if let Ok(path) = LOCAL_BOOTSTRAP.try_with(Clone::clone) {
         return package(&path, false).await;
@@ -232,12 +210,9 @@ async fn build(build: &Build, architecture: Architecture) -> Result<CodeArtifact
             compile(&manifest_dir, &bin, architecture, tool).await?
         }
     };
-    // A binary the program was handed is the program's business.
     package(&executable, build.prebuilt.is_none()).await
 }
 
-/// Zip an executable into the artifact directory. `built` says spelter
-/// built it, and then it must have been built as a function.
 async fn package(executable: &Path, built: bool) -> Result<CodeArtifact> {
     let bytes = tokio::fs::read(executable)
         .await
@@ -261,8 +236,6 @@ async fn package(executable: &Path, built: bool) -> Result<CodeArtifact> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        // Concurrent functions can have identical code. Each writer owns
-        // its temporary file until it atomically publishes the same zip.
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let temporary = path.with_extension(format!(
@@ -297,7 +270,6 @@ mod tests {
         executable.extend_from_slice(spelter::DEPLOYER.as_bytes());
         executable.extend_from_slice(b" more code");
         assert!(carries_the_deployer(&executable));
-        // This test binary can deploy, so it holds the text itself.
         let this = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         assert!(carries_the_deployer(&this));
     }

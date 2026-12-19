@@ -1,5 +1,3 @@
-//! Deliver standard queue batches to local handlers. SQS owns visibility
-//! and retries. Only acknowledged receipts are removed.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -10,7 +8,6 @@ use aws_sdk_sqs::{Client, types::MessageSystemAttributeName};
 use super::LocalLambda;
 use crate::sqs::{BatchResponse, QueueAttrs, Record, Records, SubscriptionAttrs};
 
-/// What delivering a batch fails with.
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub(super) struct Source {

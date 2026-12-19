@@ -1,8 +1,7 @@
 //! What a function URL hands a function for one HTTP request, and what it
 //! makes of the function's answer, as
 //! <https://docs.aws.amazon.com/lambda/latest/dg/urls-invocation.html>
-//! describes them. Both are built with the `aws_lambda_events` types that
-//! `lambda_http` reads and writes inside the function.
+//! describes them.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,7 +29,6 @@ pub(crate) const REQUEST_LIMIT: usize = 6 * 1024 * 1024;
 /// larger answer with `Function.ResponseSizeTooLarge`, naming this size.
 pub(crate) const RESPONSE_LIMIT: usize = 6 * 1024 * 1024 + 100;
 
-/// The host a local function URL claims to be.
 const DOMAIN: &str = "local.lambda-url.us-east-1.on.aws";
 
 /// Whether Lambda hands a body of this type to the function as text.
@@ -58,7 +56,6 @@ fn textual(content_type: Option<&str>, content_encoding: Option<&str>) -> bool {
         )
 }
 
-/// The event a function URL hands the function for this request.
 pub(super) fn event(
     method: &str,
     target: &str,
@@ -152,7 +149,6 @@ pub(super) fn event(
     Ok(event)
 }
 
-/// What the caller of a function URL gets for the function's answer.
 pub(super) fn response(reply: &[u8]) -> Result<HttpResponse> {
     let value: serde_json::Value = serde_json::from_slice(reply)
         .map_err(|_| Error::msg("the function answered with something other than JSON"))?;
