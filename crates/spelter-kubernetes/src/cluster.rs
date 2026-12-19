@@ -39,18 +39,34 @@ spelter::contribute!(spelter::AuthProvider {
 });
 
 #[cfg(not(spelter_function))]
-type Discovery = BTreeMap<String, Arc<OnceCell<BTreeMap<String, (ApiResource, bool)>>>>;
+type PassCache<T> = Mutex<(u64, BTreeMap<String, Arc<OnceCell<T>>>)>;
 
 #[cfg(not(spelter_function))]
-type NamespaceCache = Mutex<(u64, BTreeMap<String, Arc<OnceCell<bool>>>)>;
+async fn per_pass<T: Clone>(
+    cache: &PassCache<T>,
+    key: &str,
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(pass) = spelter::pass_id() else {
+        return read.await;
+    };
+    let cell = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != pass {
+            *cache = (pass, BTreeMap::new());
+        }
+        cache.1.entry(key.to_owned()).or_default().clone()
+    };
+    cell.get_or_try_init(|| read).await.cloned()
+}
 
 #[cfg(not(spelter_function))]
 pub(crate) struct Session {
     pub destination: String,
     pub(crate) client: Client,
     requests: Arc<std::sync::atomic::AtomicU64>,
-    discovery: Mutex<Discovery>,
-    namespaces: NamespaceCache,
+    discovery: PassCache<Arc<BTreeMap<String, (ApiResource, bool)>>>,
+    namespaces: PassCache<bool>,
     kind_cluster: OnceCell<(Kind, String)>,
     kind_nodes: OnceCell<Vec<String>>,
     node_architectures: OnceCell<Vec<String>>,
@@ -286,39 +302,29 @@ impl Kubernetes {
     pub(crate) async fn api(&self, manifest: &Manifest) -> Result<Api<DynamicObject>> {
         let session = self.session().await?;
         let (group, version) = manifest.group_version();
-        let cell = session
-            .discovery
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(manifest.version().to_owned())
-            .or_default()
-            .clone();
-        let kinds = cell
-            .get_or_try_init(|| async {
-                let list = if group.is_empty() {
-                    session.client.list_core_api_resources(version).await
-                } else {
-                    session
-                        .client
-                        .list_api_group_resources(manifest.version())
-                        .await
-                }
-                .with_context(|| {
-                    format!("discovering {} {}", manifest.version(), manifest.kind())
-                })?;
-                Ok::<_, Error>(
-                    list.resources
-                        .into_iter()
-                        .filter(|res| !res.name.contains('/'))
-                        .map(|res| {
-                            let gvk = GroupVersionKind::gvk(group, version, &res.kind);
-                            let api = ApiResource::from_gvk_with_plural(&gvk, &res.name);
-                            (res.kind, (api, res.namespaced))
-                        })
-                        .collect(),
-                )
-            })
-            .await?;
+        let kinds = per_pass(&session.discovery, manifest.version(), async {
+            let list = if group.is_empty() {
+                session.client.list_core_api_resources(version).await
+            } else {
+                session
+                    .client
+                    .list_api_group_resources(manifest.version())
+                    .await
+            }
+            .with_context(|| format!("discovering {} {}", manifest.version(), manifest.kind()))?;
+            Ok(Arc::new(
+                list.resources
+                    .into_iter()
+                    .filter(|res| !res.name.contains('/'))
+                    .map(|res| {
+                        let gvk = GroupVersionKind::gvk(group, version, &res.kind);
+                        let api = ApiResource::from_gvk_with_plural(&gvk, &res.name);
+                        (res.kind, (api, res.namespaced))
+                    })
+                    .collect(),
+            ))
+        })
+        .await?;
         let (resource, namespaced) = match kinds.get(manifest.kind()) {
             Some(entry) => entry.clone(),
             None => {
@@ -370,19 +376,10 @@ impl Kubernetes {
     pub(crate) async fn namespace_exists(&self, name: &str) -> Result<bool> {
         let session = self.session().await?;
         let api = Api::<k8s_openapi::api::core::v1::Namespace>::all(session.client.clone());
-        let Some(pass) = spelter::pass_id() else {
-            return Ok(api.get_opt(name).await?.is_some());
-        };
-        let cell = {
-            let mut cache = session.namespaces.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.0 != pass {
-                *cache = (pass, BTreeMap::new());
-            }
-            cache.1.entry(name.to_owned()).or_default().clone()
-        };
-        cell.get_or_try_init(|| async { Ok::<_, Error>(api.get_opt(name).await?.is_some()) })
-            .await
-            .copied()
+        per_pass(&session.namespaces, name, async {
+            Ok(api.get_opt(name).await?.is_some())
+        })
+        .await
     }
 }
 
@@ -419,4 +416,46 @@ impl<S: tower::Service<R>, R> tower::Service<R> for Counting<S> {
         self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.0.call(request)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn outside_a_pass_a_kind_is_discovered_from_the_cluster_as_it_is_now() {
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    for plural in ["olditems", "newitems"] {
+        Mock::given(path("/apis/probe.example/v1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "kind":"APIResourceList","apiVersion":"v1","groupVersion":"probe.example/v1",
+                "resources":[
+                    {"name":"others","singularName":"other","namespaced":false,"kind":"Other","verbs":["get"]},
+                    {"name":plural,"singularName":"item","namespaced":false,"kind":"Item","verbs":["get"]}
+                ]
+            }))).up_to_n_times(1).mount(&server).await;
+    }
+    let kube = Kubernetes::default();
+    let client = Client::try_from(Config::new(server.uri().parse().unwrap())).unwrap();
+    kube.session
+        .set(Session {
+            destination: "mock".into(),
+            client: client.clone(),
+            requests: Arc::default(),
+            discovery: Mutex::default(),
+            namespaces: Mutex::default(),
+            kind_cluster: OnceCell::new(),
+            kind_nodes: OnceCell::new(),
+            node_architectures: OnceCell::new(),
+        })
+        .ok()
+        .unwrap();
+    let manifest = |kind| {
+        Manifest::try_from(
+            json!({"apiVersion":"probe.example/v1","kind":kind,"metadata":{"name":"x"}}),
+        )
+        .unwrap()
+    };
+    kube.api(&manifest("Other")).await.unwrap();
+    let api = kube.api(&manifest("Item")).await.unwrap();
+    assert!(api.resource_url().ends_with("/newitems"));
 }
