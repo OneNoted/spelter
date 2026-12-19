@@ -211,6 +211,23 @@ async fn cached_dev_uses_only_its_own_private_key_across_rebuilds() -> Result<()
             .deploy_dev_cached("dev", local.clone(), cache.path())
             .await
     };
+    local.fail(&["Data"]);
+    for error in [
+        deploy().await.unwrap_err(),
+        app()
+            .deploy_dev("dev", local.clone(), &MemoryState::new())
+            .await
+            .unwrap_err(),
+    ] {
+        let text = error.to_string();
+        assert!(
+            text.contains("the pretend cloud refused Data")
+                && !text.contains("Dev cache")
+                && !text.contains("process-local key"),
+            "{text}"
+        );
+    }
+    local.fail(&[]);
     assert_eq!(deploy().await?.action("Data"), Some(Action::Create));
     let path = cache.path().join("dev.key");
     let key = std::fs::read(&path)?;

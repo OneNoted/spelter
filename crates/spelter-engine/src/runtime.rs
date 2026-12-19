@@ -22,11 +22,21 @@ pub struct Runtime {
     pub(crate) keys: Option<Arc<crate::keys::Keys>>,
     pub(crate) record: Option<spelter_core::WrappedKey>,
     pub(crate) installing: bool,
+    pub state_context: Option<String>,
     sleep: Arc<Sleep>,
     entropy: Arc<Entropy>,
 }
 
 impl Runtime {
+    pub(crate) fn opening(&self, error: Error) -> Error {
+        match &self.state_context {
+            Some(context) if error.kind() != spelter_core::ErrorKind::Conflict => {
+                error.context(context)
+            }
+            _ => error,
+        }
+    }
+
     /// Wait with `sleep`, and take random bytes from the operating system.
     pub fn new(sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
         Runtime {
@@ -34,6 +44,7 @@ impl Runtime {
             keys: None,
             record: None,
             installing: false,
+            state_context: None,
             sleep: Arc::new(sleep),
             entropy: Arc::new(|bytes| {
                 getrandom::fill(bytes)

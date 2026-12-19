@@ -418,13 +418,7 @@ impl Engine<'_> {
             ));
         }
         if stored.is_none() && self.runtime.source.is_some() {
-            let mut rows = self.stored_rows(stack, stage).await?;
-            let mut outputs = self.state.outputs(stack, stage).await?;
-            if self.options.local_only && (!rows.is_empty() || outputs.is_some()) {
-                return Err(Error::invalid("dev state has no scratch key record"));
-            }
-            self.runtime
-                .project(stack, stage, &mut rows, &mut outputs, None)?;
+            self.stored_rows(stack, stage).await?;
         }
         let pending = reviewed.and_then(Option::as_ref);
         match stored.as_ref().or(pending) {

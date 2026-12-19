@@ -546,20 +546,14 @@ impl<'e> Engine<'e> {
         if self.runtime.has_source() {
             return Ok(());
         }
+        let generators = document.resources.iter().filter_map(|r| {
+            let provider = self.providers.select(&r.kind, &r.provider)?;
+            provider.generates_secrets().then(|| r.id.clone())
+        });
         let mut names = secrets_of(document)
             .into_iter()
             .map(|(_, name)| name)
-            .chain(
-                document
-                    .resources
-                    .iter()
-                    .filter(|r| {
-                        self.providers
-                            .select(&r.kind, &r.provider)
-                            .is_some_and(|p| p.generates_secrets())
-                    })
-                    .map(|r| r.id.clone()),
-            )
+            .chain(generators)
             .take(6)
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -611,7 +605,17 @@ impl<'e> Engine<'e> {
                 "dev requires a separate stage without remote resources",
             ));
         }
-        Row::index(rows)
+        let mut rows = Row::index(rows)?;
+        let mut outputs = self.state.outputs(stack, stage).await?;
+        if self.options.local_only
+            && self.runtime.record.is_none()
+            && (!rows.is_empty() || outputs.is_some())
+        {
+            return Err(Error::invalid("dev state has no scratch key record"));
+        }
+        self.runtime
+            .project(stack, stage, &mut rows, &mut outputs, None)?;
+        Ok(rows)
     }
 
     pub(crate) async fn read_stage(
@@ -619,10 +623,10 @@ impl<'e> Engine<'e> {
         stack: &str,
         stage: &str,
     ) -> Result<BTreeMap<String, Row>> {
-        let rows = self.stored_rows(stack, stage).await?;
-        let mut outputs = self.state.outputs(stack, stage).await?;
-        self.runtime
-            .project(stack, stage, &mut rows.clone(), &mut outputs, None)?;
+        let rows = self
+            .stored_rows(stack, stage)
+            .await
+            .map_err(|e| self.runtime.opening(e))?;
         self.check_records(&rows, stage)?;
         let kinds = self
             .options
@@ -1290,11 +1294,17 @@ impl<'e> Engine<'e> {
     /// between.
     pub async fn deploy(&self, document: &Document, approver: &dyn Approver) -> Result<Deployment> {
         self.check_key(document)?;
-        let lock = self.state.lock(&document.stack, &document.stage).await?;
+        let opening = |e| self.runtime.opening(e);
+        let lock = self
+            .state
+            .lock(&document.stack, &document.stage)
+            .await
+            .map_err(opening)?;
         lock.run(async |writer| {
             let runtime = self
                 .stage_runtime(&document.stack, &document.stage, None)
-                .await?;
+                .await
+                .map_err(opening)?;
             let engine = self.scoped(&runtime);
             let plan = engine.plan_pinned(document, None).await?;
             if !approver.plan(&plan).await {
