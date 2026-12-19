@@ -54,3 +54,44 @@ fn no_checker_stops_publication_before_requesting_a_state_session() {
         assert!(!error.contains("never-echo"));
     }
 }
+
+#[test]
+#[ignore = "scripts/check proof"]
+fn offline_receipt_replays_in_lean_and_old_releases_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    release(dir.path());
+    let mut check = Command::new(env!("CARGO_BIN_EXE_spelter-publish"));
+    check
+        .env("SPELTER_STACK", "demo")
+        .env("SPELTER_DOMAIN", "example.org")
+        .arg("--check")
+        .arg(dir.path());
+    let output = check.output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let receipt = dir.path().join("receipt.json");
+    fs::write(&receipt, output.stdout).unwrap();
+    let replay = Command::new("bash")
+        .current_dir("proof")
+        .args([
+            "-eo",
+            "pipefail",
+            "-c",
+            r#"jq -c .input "$1" | lean --run Worker.lean release"#,
+            "replay",
+        ])
+        .arg(receipt)
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{:?}", replay);
+    assert_eq!(String::from_utf8(replay.stdout).unwrap().trim(), "verified");
+    let path = dir.path().join("release.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["format"] = json!(2);
+    fs::write(path, manifest.to_string()).unwrap();
+    let refused = check.output().unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("does not match the production target")
+    );
+}

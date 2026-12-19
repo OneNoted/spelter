@@ -23,7 +23,7 @@ def fixture(root):
     manifest = (APP / "Cargo.toml").read_text()
     package = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]
     for key, value in package.items():
-        manifest = manifest.replace(f"{key}.workspace = true", f'{key} = "{value}"')
+        manifest = re.sub(rf"^{key}\.workspace = true$", f'{key} = "{value}"', manifest, flags=re.M)
     sdk = json.dumps(str(ROOT / "crates/spelter"))
     provider = json.dumps(str(ROOT / "crates/spelter-kubernetes"))
     manifest = manifest.replace('spelter.workspace = true', f'spelter = {{path = {sdk}}}')

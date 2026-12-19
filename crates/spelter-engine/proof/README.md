@@ -5,45 +5,18 @@ Install the version in [lean-toolchain](lean-toolchain) and put `lean` on
 [Notes](../../../examples/notes/spelter.lean) you can ask for a complete
 list of writers and forbid deletion.
 
-```lean
-import Spelter
-open Spelter
-
-theorem writers :
-    stack.principals.filter (stack.mayWrite · "Notes") = ["Api"] := by decide
-
-theorem nobody_deletes_notes :
-    ∀ p ∈ stack.principals, ¬ stack.mayDelete p "Notes" := by decide
-```
-
-Run `cargo spelter prove --stage demo`. Supply a different trusted file with
-`cargo spelter prove review.lean --stage demo`. The command evaluates the
-current declaration without planning or deploying. A failed proof exits
-unsuccessfully and prints the source position, theorem name and Lean diagnostic.
-Review the Rust program and the policy before running them. Both can run code.
-Protect the policy independently in CI. Lean also accepts arbitrary axioms.
+Run `cargo spelter prove --stage demo`. See [review](../../../docs/approvals.md)
+for selecting and protecting the policy. Lean accepts arbitrary axioms.
 
 ## What to ask
 
-* `stack.report` is the [approval checker's](Approval.lean) lossless policy
-  projection. Each subject has a logical ID, kind, lookup flag, provider
-  identity, version, destination, target and additional access. Each binding
-  retains its field and canonical JSON. Import identities are canonical JSON
-  in `Route.name`. Secret routes record names and JSON pointers. Output
-  routes are separate.
-* `stack.principals` lists all declared resource IDs in report order, including
-  resources without grants. `stack.mayDo "Api" .getObject (.objects "Notes")`
-  asks whether the principal may perform that action. `stack.holders` lists
-  every declared principal that may do so. Use equality with a list to require
-  an intended grant as well as exclude extra recipients. A universal restriction
-  alone could pass when the resource or grant is missing.
-* `stack.secretRoutes` gives (name, resource, pointer) triples.
-  `stack.readersOfSecret "NOTES_WRITE_TOKEN"` gives the receiving resources.
-  Both describe explicit input routes. Check `stack.report.secretOutputs`
-  separately. Neither query infers reads through other credentials.
-* `stack.public` lists Lambda URLs and possible exposure from unknown provider
-  additions. A URL permits both reported invoke actions via the URL for
-  **any** caller, including IDs outside the stack.
+Compare `stack.holders` with the exact intended list. A universal restriction
+can pass when a grant or resource is missing. Principals include declared
+resources without grants. Check physical aliases as well as logical IDs.
+`stack.secretRoutes` and `stack.readersOfSecret` cover explicit inputs only.
+Check `stack.report.secretOutputs` separately. Other credentials may give
+indirect access. A public Lambda URL permits both reported invoke actions
+through the URL for anyone, including callers outside the stack.
 
 ## Meaning of a grant
 
@@ -58,38 +31,15 @@ A proof can still pass if it does not depend on the unknown permission.
 
 ### AWS
 
-The action table cites the AWS Service Authorization Reference per service.
-An Allow matches one action and one resource in the same statement. Actions
-ignore case and support `*` anywhere, expanded over the table. A pattern
-matching no modeled action is unknown. A resource can be `*`, a reference
-to an `arn` attribute or a concatenation of that reference and a literal
-object path, including `/*`. A path prefix may reach **some** object.
-`.resource "Notes"` means the bucket itself. `.objects "Notes"` means
-objects in that bucket. A literal ARN in a symbolic declaration is unknown.
-For resolved reports the emitted S3, SQS and Lambda ARNs match physical
-names and kinds, conservatively including namesakes across accounts and regions.
-
-| Query | S3 bucket | SQS queue | Lambda |
-| --- | --- | --- | --- |
-| `mayRead` | GetObject or GetObjectVersion | ReceiveMessage or GetQueueAttributes | GetParameter on its secrets |
-| `mayWrite` | PutObject | SendMessage | use `.invokeFunction` |
-| `mayDelete` | DeleteObject | DeleteMessage | outside the table |
-| `mayList` | ListBucket | outside the table | outside the table |
-
-Write means storing data. Delete is separate, even though AWS classifies
-deletion as a write. Use `mayDo` for individual actions. The event-source
-grant has action `.deliver` with target `.delivery "Jobs" "Consume"`
-(logical IDs on declarations, the two ARNs on saved plans). The mapping
-does not by itself grant a role permission to receive messages.
-
-A Lambda function's logging statement is CreateLogStream and PutLogEvents
-on its own log group, `.logGroup "Api"`; the provider creates the group, so
-no function may create one. `stack.confined p a` checks that no grant lets
-`p` do `a` to another log group, and `confinedLogs` proves that this is
-what it means. A report that still names the managed
-`AWSLambdaBasicExecutionRole`, which allows every log group, is not
-decoded and so may do anything. The provider's Parameter Store read
-targets `.parameter "Api"`, the function's own secrets parameter.
+Within one Allow, action and resource must both match. Case-insensitive
+wildcards range over modeled actions. An unmatched pattern or a literal ARN
+in a symbolic report is unknown. A prefix can reach some object.
+`.resource "Notes"` means the bucket and `.objects "Notes"` its objects.
+Resolved names can include namesakes in other accounts and regions.
+Read includes version reads. Delete is separate from write. Ask `mayDo`
+about a specific action. Delivery to Lambda grants no receive permission.
+`confined` checks other log groups. The broad AWS managed logging policy
+decodes as unknown.
 
 ### Kubernetes and Cloudflare
 
@@ -113,18 +63,10 @@ targets `.parameter "Api"`, the function's own secrets parameter.
 
 ## What is trusted
 
-The propositions concern access the program asks providers to apply, as
-reported by those providers. An under-reporting provider is trusted. The
-proofs do not establish cloud enforcement, network reachability, behavior
-inside a handler, out-of-band grants, or physical aliasing of logical IDs.
-The [Notes emulator test](../../../examples/notes/tests/emulator.rs)
-`deploying_gives_the_function_exactly_what_its_bindings_name` reads back
-the four expected inline IAM action/resource pairs. The
-[Jobs test](../../../examples/jobs/tests/queue.rs)
-`a_queue_binds_both_lambdas_and_owns_its_mapping` checks for ReceiveMessage
-and the absence of SendMessage in the consumer policy. Neither establishes
-general report fidelity, managed policy contents, RBAC enforcement or
-Worker capabilities.
+Providers can under-report. Neither [Notes](../../../examples/notes/tests/emulator.rs)
+nor [Jobs](../../../examples/jobs/tests/queue.rs) establishes general report
+fidelity, managed policy contents, enforcement, reachability, out-of-band
+grants, physical aliasing or handler behavior.
 
 `permissions --lean` emits the generated Spelter module. Rust quotes the
 same projection used for allowlist comparison as a single string literal.
@@ -138,10 +80,8 @@ decoder and quotation are part of the trusted input path. The kernel checks
 heartbeats retains that boundary. `native_decide` additionally trusts compiled
 evaluation and adds an axiom.
 
-Run `scripts/check proof` from the repository root to check the examples,
-round trips, regressions and [axioms](Checks.lean). `addingGrant` proves
-monotonicity, `unknownAllows` covers failed decodes, and `permitsMayDo`
-transfers both direct and physical grants through the existing allowlist
-relation. The latter two quantify over every decoder operating on one subject
-and one request at a time, including the bundled decoder. The allowlist
-still requires two resolved reports. A declaration proof never approves a plan.
+
+Run `scripts/check proof` for the examples, round trips and [axioms](Checks.lean).
+Grant transfer and conservative decoding assume independent decoding of one
+subject and request at a time. Allowlist comparison still needs two resolved
+reports. A declaration proof never approves a plan.

@@ -95,6 +95,9 @@ def probe(phase):
         assert post("How do I get started?") == (200, b"question")
         assert post("")[0] == 400
         assert post("unknown input")[0] >= 500, "an unrecorded input received a reply"
+    elif phase == "invoice":
+        assert post("Send my invoice") == (200, b"billing")
+        assert post("x" * 2001)[0] == 400
     elif phase == "invalid":
         assert post("I need a receipt")[0] >= 500, "an undeclared choice was accepted"
     elif phase == "empty":
@@ -205,6 +208,10 @@ def check(base):
     assert "ai" not in generated and "AI" not in generated["vars"]
     fixture = app / "ai.fixtures.json"
     wrong = json.loads(fixture.read_text())
+    first = wrong["calls"][0]
+    wrong["calls"].append(dict(first, input=dict(first["input"], state="Send my invoice")))
+    fixture.write_text(json.dumps(wrong))
+    serve("invoice")
     wrong["calls"][0]["output"]["answers"]["result"]["choice"] = "undeclared"
     fixture.write_text(json.dumps(wrong))
     serve("invalid")

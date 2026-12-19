@@ -1,7 +1,7 @@
 """Index source declarations and test files in the pinned Alchemy checkout.
 
 Run from the Spelter root with Python 3.11+. Without --json, print the package
-table in docs/provider-inventory.md. --json emits every matched symbol and path.
+table to stdout. --json emits every matched symbol and path.
 """
 import argparse
 import collections
@@ -80,7 +80,7 @@ Run from the Spelter root to regenerate this table or inspect every symbol.
 The argument is a local Alchemy clone containing the pinned commit.
 
 ```sh
-python3 scripts/alchemy_inventory.py /path/to/alchemy > docs/provider-inventory.md
+python3 scripts/alchemy_inventory.py /path/to/alchemy
 python3 scripts/alchemy_inventory.py /path/to/alchemy --json > /tmp/alchemy-inventory.json
 ```
 
@@ -90,8 +90,7 @@ for locating operations and helpers. Factory-generated types, re-exports,
 nested methods and indirect constructors need a manual check. Zero matches
 can still mean a package has a large API. Integration tests are grouped by
 their top-level directory when a matching package exists. Unassigned tests
-remain under `integration-tests`. See [the scenario checklist](parity.md) for
-what works in Spelter.
+remain under `integration-tests`.
 
 | Package | Resources | Bindings | Actions | Exports | Test files |
 | --- | ---: | ---: | ---: | ---: | ---: |""")

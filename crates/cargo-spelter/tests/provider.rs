@@ -151,6 +151,29 @@ fn independent_provider_uses_only_public_api_and_passes_conformance() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    let plan = Command::new(env!("CARGO"))
+        .current_dir(&path)
+        .env_remove("CARGO_TARGET_DIR")
+        .args([
+            "run",
+            "--offline",
+            "--locked",
+            "--example",
+            "site",
+            "--",
+            "plan",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["changes"][0]["id"], "Site");
+    assert_eq!(plan["changes"][0]["action"], "create");
     // The sample app must work as an independent consumer of both crates.
     let client = dir.path().join("consumer");
     std::fs::create_dir_all(client.join("src")).unwrap();

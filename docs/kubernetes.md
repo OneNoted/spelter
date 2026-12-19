@@ -6,48 +6,30 @@ existing cluster. For development it creates a fresh local kind cluster.
 
 ## Start in an empty directory
 
-Install the [Cargo command](../README.md#try-it) and the [local tools](#local-development).
+Set up the [Cargo command](../README.md#try-it) and the [local tools](#local-development).
 From the parent directory of the new project, run
 
 ```sh
-cargo spelter new kubernetes hello-web
+cargo spelter new kubernetes hello-web --sdk bundled
 cd hello-web
 cargo spelter graph
 cargo spelter explain page
+cargo spelter document --closed --stage preview
 cargo spelter dev --port 0
 ```
 
-Open the printed loopback address. Edit the greeting in `src/main.rs` and
-save. Spelter rebuilds the service and rolls out the ConfigMap change. Stop
-with Ctrl-C. The [starter](../crates/cargo-spelter/templates/kubernetes.rs)
-is one ordinary Rust binary. The same `main` deploys the stack and, built
-for the image, runs in the pod.
+Check the image reference for `@sha256:` and 64 hex digits. The closed
+build needs no cluster. A manual musl build can include deployment code
+and require a C cross-compiler. Use the launcher. The bundled project
+still needs Cargo dependencies or a warm cache.
 
-To check the whole build without a cluster, run
-`cargo spelter document --closed --stage preview` in the new project.
-Look for the image reference ending in `@sha256:…`. A manual
-`cargo build --target x86_64-unknown-linux-musl` keeps the deployment
-client in and can require a C cross-compiler. Spelter sets the runtime
-flag and links with `rust-lld`, the linker bundled with Rust, for you.
-
-The starter uses the SDK checkout that built the launcher when available.
-Pass `--sdk /path/to/spelter` for another checkout or `--sdk bundled` to
-copy a self-contained SDK source tree under `vendor/`. The project still
-needs Cargo dependencies from the registry or a warm local cache. Before
-sharing the project, check its dependency paths.
+Open the printed URL, change the greeting in [main.rs](../crates/cargo-spelter/templates/kubernetes.rs)
+and save. Stop with Ctrl-C.
 
 ## Local development
 
-The tested environment is Linux x86-64 with a running Docker engine or
-rootless Podman, kind, kubectl, Rust and the [Cargo launcher](../README.md#try-it).
-Install the musl target and start from the repository root.
-
-```sh
-rustup target add x86_64-unknown-linux-musl
-cd examples/links
-cargo spelter graph --stage preview
-cargo spelter dev --stage preview --port 0
-```
+Use [the Kubernetes tools](testing.md) and `rustup target add x86_64-unknown-linux-musl`.
+Run `cargo spelter dev --port 0` from the generated project or from Links.
 
 For a disposable cluster, `dev` checks `docker info` and then `podman info`.
 It uses the first working runtime for the whole session, including image
@@ -70,24 +52,19 @@ Stop with Ctrl-C to remove the cluster. A hard kill can leave a cluster
 named `spelter-dev-…`. Check its exact name with `kind get clusters`
 before cleaning it up.
 
-Making the cluster is most of a start. `SPELTER_DEV_CLUSTER=NAME` keeps
-one kind cluster of that name between sessions: the first session makes
-it, each session destroys what it deployed when it stops, and the cluster
-stays. A dev session is disposable by definition, so everything it
-declares is declared with `.destroy()`, kept or protected or not, on every
-host: its stage goes when the session ends, with whatever someone put in
-its namespace meanwhile. A session reuses only a cluster that `cargo spelter dev` made, and
-refuses any other of that name. It never deletes what it cannot show to be
-its own: a namespace someone else made under a name the stack declares is
-refused like anything else that exists already. A session that was killed
-leaves its objects in the cluster, and the next one is refused for the same
-reason; delete the cluster with `kind delete cluster --name NAME` and start
-again. Two sessions of one stack and stage must not share a cluster.
+`SPELTER_DEV_CLUSTER=NAME` reuses a kind cluster created by dev. A session
+cleans up its stage but leaves this cluster running. It refuses unrelated
+clusters and existing objects it cannot identify as its own. Dev overrides
+protection and permits deletion, including other people's additions to a
+dedicated namespace. An explicit `.retain()` on the resource still applies.
+Deleting the cluster itself destroys even retained data. After a hard kill
+or a retained object, a later session may refuse the occupied name.
+Verify the cluster is disposable before `kind delete cluster --name NAME`.
+Never share a cluster between sessions of the same stack and stage.
 
-The URL `dev` prints stays the same across rollouts. A request that arrives
-while a pod is being replaced may be cut off; a GET, HEAD or OPTIONS is then
-sent again to the new pod, and any other request is not, since sending it
-twice could do its work twice.
+The loopback URL survives rollout. An interrupted request can be replayed
+only for a single complete, bodyless GET, HEAD or OPTIONS request. Other
+requests may have taken effect even if you receive no reply.
 
 `dev NAME` selects a Service by name or logical ID. Without a name, Spelter
 uses the `service` stack output or the only Service. `dev -- COMMAND` runs a
@@ -107,16 +84,11 @@ Use a dedicated test cluster for Links. Its database and both Redis services
 use ephemeral pod storage. Choose the cluster explicitly. The default
 provider never silently falls back to your current kubeconfig context.
 
-```sh
-# Run in examples/links. Select a context you control.
-export SPELTER_KUBE_CONTEXT=kind-my-test
-cargo spelter auth profiles kubernetes
-cargo spelter auth status kubernetes
-cargo spelter plan --stage preview
-cargo spelter deploy --stage preview
-cargo spelter drift --stage preview
-cargo spelter destroy --stage preview
-```
+Set `SPELTER_KUBE_CONTEXT` to a context you control. Check
+`cargo spelter auth status kubernetes`. Review `cargo spelter plan --stage preview`
+before `cargo spelter deploy --stage preview`. Check drift and destroy
+the same stage after testing. Registry pulls and ingress on managed
+clusters need separate verification.
 
 A kind context must match the local cluster's endpoint and trust roots.
 For an existing kind cluster, set `KIND_EXPERIMENTAL_PROVIDER` to the
@@ -139,70 +111,18 @@ its trust settings. A kubeconfig context name alone cannot authorize a move.
 
 ## Declare a workload
 
-A workload is a `Deployment`, a `Job` or a `CronJob`, built from a handler
-or from an image. A handler is a plain `async fn` whose argument is what
-the workload is given: a struct of bindings, each field one capability.
-Declare a workload as a type when something else must name it, and add
-it to a namespace.
+Start with [Links](../examples/links/src/lib.rs). A Deployment can serve
+a Router or run a background process. Jobs and CronJobs run to completion.
+Use `spelter_kubernetes::shutdown()` for a clean background stop. A served
+handler drains requests on shutdown and supplies a default readiness
+endpoint. Without a port, a Deployment can be ready as soon as its clients
+connect and its code starts. An external image supplies its own command,
+arguments and environment. Pin it by digest for a [saved approval](approvals.md).
 
-```rust
-use axum::{Router, routing::get};
-use spelter::prelude::*;
-use spelter_kubernetes::{Deployment, Job, Namespace, Service};
-
-declare! {
-    pub Api: Deployment<Store> = Deployment::new("api").handler(serve).replicas(2);
-    pub Migrate: Job<Store> = Job::new("migrate").handler(migrate).runs_first();
-    pub Postgres: Deployment = Deployment::new("postgres").image(POSTGRES).port(5432);
-}
-
-#[derive(Bindings)]
-pub struct Store {
-    database: Service<Postgres>,
-}
-
-async fn serve(store: Store) -> Result<Router> {
-    let address = store.database.address().to_owned();
-    Ok(Router::new().route("/", get(async move || address)))
-}
-
-async fn migrate(store: Store) -> Result<()> {
-    println!("migrating {}", store.database.address());
-    Ok(())
-}
-
-async fn stack(cx: Scope) -> Result<Outputs> {
-    let ns = Namespace::stage(&cx)?;
-    ns.add(Postgres);
-    ns.add(Migrate);
-    let api = ns.add(Api);
-    Ok(outputs! { service: api.name(), port: api.port() })
-}
-```
-
-`.handler(f)` attaches the code, as it does on a Lambda function or a
-Worker, and what `f` returns says how the pod runs it:
-
-- A `Router` is served. Spelter listens on port 8080, on IPv6 and IPv4
-  at once, unless `.port(n)` says otherwise, answers the readiness probe at
-  `/ready` unless the routes answer it themselves, and finishes the
-  requests in flight when the pod is asked to stop. Use `.readiness(path)`
-  for another path. Only a served Deployment, or an image's with a port,
-  can be called as `Service<T>`.
-- `()` is a process that is not HTTP, such as a queue consumer, which runs
-  until it ends or is told to stop. A Deployment without a port is ready
-  once what it is given has connected and its own code has started.
-  Select on `spelter_kubernetes::shutdown()` to stop cleanly on SIGTERM.
-  A Job's and a CronJob's handler return `()` and run to completion.
-- `.image(reference)` runs a container image built elsewhere. Only such a
-  workload has `command`, `args`, `run_as`, `writable_root`, `secret`,
-  `secret_key` and `config_key`, since a handler's command is this program.
-  A workload with neither a handler nor an image does not compile, and
-  the compiler says to give it `.handler(f)` or `.image(reference)`.
-- `Job::runs_first()` makes every other workload in the namespace that
-  runs this program wait until the Job has completed, as services wait
-  for their migration. `.after(&deployed)` orders one workload after
-  another.
+`Job::runs_first()` gates other workloads running this program in the same
+namespace. Use `.after(&deployed)` for a single dependency. The declaration
+also runs on startup and process readiness checks. Keep file and network
+access inside handlers.
 
 A workload's ID is its Kubernetes name, so it must be a DNS label:
 lowercase letters, digits and `-`. Its ServiceAccount, its Role and
@@ -213,29 +133,6 @@ deployed before workloads were built from handlers had each workload's
 object at `api/Workload`; it moves to `api` on the next deploy without the
 program saying so.
 
-`ns.add` returns what the workload became, not a `Result`. A mistake in
-it, such as a binding that names a ConfigMap nobody declares, is reported
-with the program's other mistakes once the program has finished, with the
-`ns.add` and the source line it was made at, as `cx.add` collects its own.
-
-One `main` deploys the stack and runs in every pod.
-
-```rust
-fn main() -> App {
-    Stack::new("links").program(links::stack)
-}
-```
-
-The image build sets `--cfg spelter_function`, which leaves the Kubernetes
-client, image tools and cluster credentials out of the pod's binary. The
-provider tells each pod which workload it is through `SPELTER_FUNCTION`,
-and the program finds that workload's handler the way it declared it, so
-the pod's code and its declaration cannot disagree. The program also runs
-when a pod starts, and when kubelet asks a process whether it is ready.
-Keep its body declarative: read files and call services inside handlers.
-
-An image reference in the illustrative form works for a regular plan. Use
-an actual `repository@sha256:…` digest for a [saved approval](approvals.md).
 `Namespace::existing` borrows an existing namespace. `Namespace::stage`
 derives a dedicated name from the stack and stage. `Namespace::dedicated`
 takes a name directly. **Deleting a dedicated namespace also deletes
@@ -289,47 +186,24 @@ Secret metadata is also powerful. Scope provider credentials accordingly.
 
 ### The image
 
-Every handler runs in an image of this program. Inspecting the graph does
-not compile it. Planning finds the running binary's Cargo package, builds
-only that package for Linux musl with the runtime flag, links it with
-`rust-lld` and records the executable digest. Workloads that share an
-image share one build and one delivery. Give a workload another with
-`.build(RustImage::new()...)`: `.release()` for an optimized build,
-`.feature("name")` and `.no_default_features()` for features,
-`.linker(...)` and `.c_compiler(...)` for a dependency that compiles C,
-such as ring, and `.binary("other")` for another binary of the workspace
-whose `main` declares the same workloads. Two declarations of one image
-must agree on the build, including features and architecture.
+A plan builds Linux musl and pins the executable. Workloads sharing one
+binary share the build and rollout. A new digest can rerun every migration.
+Job template changes produce new physical names. Make retries safe.
+Use `.binary("other")` for independent releases. Its main must declare the
+same workloads. Agree on features and architecture for each image.
+C dependencies can need a custom linker and compiler.
 
-The provider constructs a deterministic single-binary OCI image. Kind
-needs no Dockerfile, shell build script or registry. Architecture
-selection supports amd64 and arm64 with the corresponding Rust target and
-linker. The automated checks exercise amd64.
+The OCI image contains a static binary, pinned Mozilla roots, `/etc/passwd`,
+`/etc/group` and `/tmp`. It runs as 65532 without a shell. Add private
+roots with `.ca_certificates("ca.pem")`. Workloads mount an empty temporary
+directory. Use matching targets and linkers for amd64 or arm64. Tests
+exercise amd64. Planning rejects dynamic binaries, architecture mismatches
+and binaries carrying the deployer.
 
-The image contains the binary, Mozilla's root certificates at
-`/etc/ssl/certs/ca-certificates.crt` as pinned by `Cargo.lock`, an
-`/etc/passwd` for UID 65532 and nothing else: no OS packages or shell.
-Add a private CA with `.ca_certificates("ca.pem")`. Every workload mounts
-an empty `/tmp`, and the root filesystem stays read-only.
-Planning checks that the built executable is static, targets the nodes
-and carries no deployer: a project whose cargo config keeps the runtime
-flag from the compiler is refused with the reason. Because releases and
-stages can share the same bytes, image deliveries default to retention.
-Replacing an image keeps the old digest. Stage teardown lists the delivery
-as `forget` and issues no image delete. The node or registry controls
-garbage collection. A scope with `RemovalPolicy::Protect` still blocks
-replacement and teardown.
-
-An edit that changes the Links executable changes one image digest. Every
-workload that runs it then gets the new image, including a new migration
-Job. A changed Job template gets a new physical name. Write migrations so
-retries are safe. A plan says `containers[0].image changed` on each such
-workload, so the update reads as the new build it is.
-
-On a real cluster every edit, however small, therefore rolls every Rust
-Deployment, runs the `runs_first` Jobs again and changes every CronJob,
-each pod pulling the new image. Expect that cost on each deploy, and keep
-what runs first quick and safe to repeat.
+Image deliveries default to retention. Replacement leaves old digests.
+Teardown forgets them. The registry or node controls garbage collection
+because other releases or stages can use the bytes. Protection still
+blocks replacement and teardown.
 
 ## Objects, custom resources and charts
 
@@ -551,17 +425,10 @@ existing objects and before creates that showed a loss or requested a
 second check. This includes the writes listed above. The check covers
 what can be seen then. It cannot lock out changes made later by another
 writer. Two failed reads of the same kind count as the same unknown even
-if the reasons differ.
-
-Deletions share a namespace read. Two discovery requests precede concurrent
-lists of each kind and one read per volume bound to a departing claim.
-Deploy reads again before deletion and checks young kinds for `Orphan`.
-
-A template change alone needs no additional reads to forecast loss. A
-lower autoscaler bound reads the target set. Enabling deletion on scale-down
-checks existing autoscalers. A write that can drop ordinals reads the
-namespace and the volumes of the affected claims. A create that requests a
-second check pays for one more forecast before the write.
+if the reasons differ. The provider rechecks young kinds before using
+`Orphan`. Scaling down can require another namespace and volume scan.
+Lowering an autoscaler minimum checks the target. Enabling deletion on
+scale-down checks existing autoscalers.
 
 An ID names one object. Changing the name, namespace, kind or API group
 of an object that holds data under its ID is refused, a namespace
@@ -636,6 +503,11 @@ A deploy returns once the new pods have stayed ready for `minReadySeconds`,
 so a worker that connects and exits 30 seconds later still passes.
 
 ### Provider permissions
+
+The [restricted publisher](../crates/spelter-kubernetes/examples/settings_host.rs)
+needs get, create and patch for ConfigMaps in its namespace. Its
+[fixture](../scripts/test_kubernetes.py) removes each verb separately.
+The following broader permissions depend on the workload.
 
 Besides the objects a stack declares, the provider reads the cluster's
 nodes (`list nodes`, cluster-wide) to build Rust images for their
