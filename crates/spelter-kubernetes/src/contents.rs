@@ -1,39 +1,15 @@
-//! What Kubernetes deletes along with an object, read from the cluster.
-//! Only a report: the engine decides what a plan may delete.
-//!
-//! - A namespace takes everything in it, owned or not. What names it as
-//!   owner outside it stays: Spelter deletes it with
-//!   `propagationPolicy: Orphan`, which the namespace's own finalization
-//!   does not change.
+//! - A namespace takes everything in it, owned or not.
 //! - A namespaced object takes every object in its namespace whose owner
-//!   references lead to it, of every kind that can be listed, through any
-//!   number of links; each goes only once all its owners go.
+//!   references lead to it, through any number of links; each goes only
+//!   once all its owners go.
 //! - A ServiceAccount takes its long-lived token Secrets, and a Service
 //!   the Endpoints of its name: their controllers delete them by name, not
 //!   by owner reference.
-//! - A definition takes its custom resources everywhere, and what they
-//!   take. What names the definition itself as owner stays: Spelter sets
-//!   the `orphan` finalizer on it first, since the API server does not
-//!   honour `Orphan` on a definition's deletion.
-//! - Any other cluster-scoped object takes nothing: Spelter deletes it
-//!   with `propagationPolicy: Orphan`. What names it as owner can be in
-//!   any namespace, and a plan does not read them all.
+//! - A definition takes its custom resources everywhere. The API server
+//!   does not honour `Orphan` on a definition's deletion.
 //! - A claim that goes takes its volume when the volume's reclaim policy
 //!   is Delete, and a VolumeSnapshot its content when the content's
 //!   deletion policy is Delete.
-//! - A rolling Deployment that makes way for its replacement is deleted
-//!   with `Orphan`: what names it as owner stays, and only what its
-//!   ReplicaSets and pods take goes, once the replacement retires them.
-//!
-//! What a controller makes for a workload or a Service by itself, and what
-//! Kubernetes puts in every namespace, is not named; see [`UNNAMED`]. A
-//! claim and a VolumeSnapshot whose content goes hold data. A kind whose
-//! list is forbidden, an API group whose discovery is stale, and a
-//! finalizer that no part of Kubernetes sets ([`FINALIZERS`]) could not be
-//! looked into. A namespaced object other than a namespace that has
-//! something in its namespace that could not be looked into is deleted so
-//! that nothing it cannot see follows: it and what is named with it each
-//! with `Orphan`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -54,36 +30,23 @@ use crate::manifest::{STACK, key};
 use crate::object::classify;
 use crate::{Kubernetes, ObjectAttrs, ObjectProps};
 
-/// What is not named when it goes, and why.
 #[derive(Debug)]
 pub(crate) struct Unnamed {
-    /// Its API group. `*` as the kind takes the whole group.
     group: &'static str,
     kind: &'static str,
     when: When,
-    /// Why nobody would miss it.
     #[allow(dead_code)]
     why: &'static str,
 }
 
-/// Which objects of a kind are not named, by the evidence on each.
 #[derive(Debug, PartialEq, Eq)]
 enum When {
-    /// Every one. The kind is not even listed: nothing of it owns another.
     Always,
-    /// The one of this name that Kubernetes puts in every namespace.
     Named(&'static str),
-    /// One that a controller made and owns, as its controller owner
-    /// reference says, which the controller would make again.
     Controlled,
-    /// One whose label names the controller that made it, with one of
-    /// these values.
     Labeled(&'static str, &'static [&'static str]),
 }
 
-/// What goes with a deletion and is not named. It trims noise and decides
-/// nothing else: what is not here is named, or refused if it holds data.
-/// Each row is decided by what is on the object, not by its kind alone.
 pub(crate) static UNNAMED: &[Unnamed] = &[
     Unnamed {
         group: "",
@@ -186,16 +149,10 @@ pub(crate) static UNNAMED: &[Unnamed] = &[
     },
 ];
 
-/// A finalizer that a part of Kubernetes sets, and what its controller
-/// does when the object goes. Any other finalizer has a controller that
-/// acts when the object goes, and no plan can see what that does.
 #[derive(Debug)]
 pub(crate) struct Finalizer {
-    /// The finalizer, or the start of it, for one that names a driver.
     name: &'static str,
     prefix: bool,
-    /// What its controller does, which a plan foresees or which deletes
-    /// nothing anyone would miss.
     #[allow(dead_code)]
     why: &'static str,
 }
@@ -292,7 +249,6 @@ pub(crate) static FINALIZERS: &[Finalizer] = &[
     },
 ];
 
-/// The finalizers on an object that no part of Kubernetes sets.
 fn foreign(finalizers: &[String]) -> impl Iterator<Item = &String> {
     finalizers.iter().filter(|finalizer| {
         !FINALIZERS.iter().any(|known| {
@@ -305,15 +261,10 @@ fn foreign(finalizers: &[String]) -> impl Iterator<Item = &String> {
     })
 }
 
-/// A finalizer's controller, as a plan names it: "finalizer
-/// example.org/drop".
 fn act(finalizer: &str) -> String {
     format!("finalizer {finalizer}")
 }
 
-/// The controllers of the finalizers on an object that no part of
-/// Kubernetes sets, unless it is being deleted already: they act whatever
-/// a plan does.
 fn acting(finalizers: &[String], deleting: bool) -> Vec<String> {
     if deleting {
         return Vec::new();
@@ -323,8 +274,6 @@ fn acting(finalizers: &[String], deleting: bool) -> Vec<String> {
         .collect()
 }
 
-/// Who holds an object, by the stack and stage its annotations name, as a
-/// plan says it, when that is not `ours`: another stack's object.
 fn held(marks: Option<&str>, ours: &str) -> Option<String> {
     let marks = marks.filter(|marks| *marks != ours)?;
     Some(match marks.rsplit_once('/') {
@@ -339,14 +288,12 @@ impl Unnamed {
     }
 }
 
-/// Whether objects of this kind are listed at all.
 fn listed(group: &str, kind: &str) -> bool {
     !UNNAMED
         .iter()
         .any(|row| row.when == When::Always && row.kind_is(group, kind))
 }
 
-/// The row that leaves this object unnamed, if one does.
 fn unnamed(group: &str, kind: &str, meta: &ObjectMeta) -> Option<&'static Unnamed> {
     let name = meta.name.as_deref().unwrap_or_default();
     let controller = meta
@@ -369,8 +316,6 @@ fn unnamed(group: &str, kind: &str, meta: &ObjectMeta) -> Option<&'static Unname
     })
 }
 
-/// A kind's resource as a person reads it: `widgets.probe.example`, or
-/// `configmaps` in the core group.
 fn resource_name(resource: &ApiResource) -> String {
     if resource.group.is_empty() {
         resource.plural.clone()
@@ -379,8 +324,6 @@ fn resource_name(resource: &ApiResource) -> String {
     }
 }
 
-/// A kind of object, plural, as a person reads it: "the Widget objects
-/// (widgets.probe.example)".
 fn objects_of(resource: &ApiResource) -> String {
     format!(
         "the {} objects ({})",
@@ -389,7 +332,6 @@ fn objects_of(resource: &ApiResource) -> String {
     )
 }
 
-/// The kind as a plan counts it: `core/Secret`.
 fn kind_of(group: &str, kind: &str) -> String {
     format!("{}/{kind}", if group.is_empty() { "core" } else { group })
 }
@@ -443,7 +385,6 @@ fn read_list<T>(
     Ok(None)
 }
 
-/// What a forbidden read could not see, or the error a failed read is.
 fn refused(error: kube::Error, what: String) -> std::result::Result<Unseen, Error> {
     match &error {
         kube::Error::Api(status) if status.code == 403 => Ok(Unseen {
@@ -462,7 +403,6 @@ fn refused(error: kube::Error, what: String) -> std::result::Result<Unseen, Erro
     }
 }
 
-/// An owner reference, as an object names its owner.
 #[derive(Clone, Debug)]
 struct OwnerRef {
     controller: bool,
@@ -472,7 +412,6 @@ struct OwnerRef {
     name: String,
 }
 
-/// One object found in a namespace.
 #[derive(Clone, Debug)]
 struct Listed {
     group: String,
@@ -481,66 +420,39 @@ struct Listed {
     address: String,
     uid: String,
     owners: Vec<OwnerRef>,
-    /// Not named when it goes; what it takes still is. What is being
-    /// deleted already goes whatever a plan does, and is not named either.
     unnamed: bool,
-    /// A claim's volume, by name.
     volume: Option<String>,
     mounts: Vec<serde_json::Value>,
-    /// A snapshot's content, by name.
     content: Option<String>,
     finalizers: Vec<String>,
-    /// It is being deleted already: its controller acts whatever a plan
-    /// does.
     deleting: bool,
-    /// The stack and stage its annotations name, as `stack/stage`.
     marks: Option<String>,
-    /// Its kind, as discovery serves it.
     resource: usize,
 }
 
-/// One read of a namespace: everything in it that is listed, in the same
-/// order every time, and what could not be looked into.
 #[derive(Debug, Default)]
 pub(crate) struct Namespaced {
     namespace: String,
     objects: Vec<Listed>,
     unseen: Vec<Unseen>,
-    /// The namespaced kinds, by group and kind, that could not be listed,
-    /// and the groups whose discovery is stale.
     refused: BTreeSet<(String, String)>,
     stale: BTreeSet<String>,
-    /// The namespaced kinds read, and the cluster-scoped ones, for owners
-    /// outside the namespace.
     kinds: Vec<ApiResource>,
     cluster: Vec<ApiResource>,
 }
 
-/// A read of a namespace that every deletion in it asked about at the same
-/// time shares, once it has started.
 type Read = Shared<BoxFuture<'static, Arc<Result<Namespaced>>>>;
 
-/// Reads in flight, by namespace. A read leaves once it is done, so the
-/// next question reads the cluster again: the check just before a
-/// deletion sees what is there then.
 pub(crate) type Reads = Arc<Mutex<HashMap<String, Read>>>;
 
-/// The kinds the API server serves.
 #[derive(Default)]
 pub(crate) struct Discovered {
-    /// Every namespaced kind that can be listed.
     kinds: Vec<ApiResource>,
-    /// Every cluster-scoped kind that can be read.
     cluster: Vec<ApiResource>,
-    /// What could not be discovered.
     unseen: Vec<Unseen>,
-    /// The groups whose discovery is stale.
     stale: BTreeSet<String>,
 }
 
-/// The kinds the API server serves: every namespaced kind that can be
-/// listed, every cluster-scoped kind that can be read, and what could not
-/// be discovered.
 pub(crate) async fn discover(client: &Client) -> Result<Discovered> {
     let (apis, core) = tokio::join!(
         client.list_api_groups_aggregated(),
@@ -602,9 +514,7 @@ pub(crate) async fn discover(client: &Client) -> Result<Discovered> {
     })
 }
 
-/// Discovery one group at a time, for an API server that does not serve
-/// it aggregated. A group version whose service is not available answers
-/// 503, and could not be looked into.
+/// A group version whose API service is not available answers 503.
 async fn discover_by_group(client: &Client) -> Result<Discovered> {
     let mut versions = Vec::new();
     for version in client.list_core_api_versions().await?.versions {
@@ -678,8 +588,6 @@ fn api_version(group: &str, version: &str) -> String {
     }
 }
 
-/// A group version whose API service could not answer: whatever objects
-/// it serves could not be looked into.
 fn stale(group: &str, version: &str) -> Unseen {
     Unseen {
         what: format!("the objects of API {}", api_version(group, version)),
@@ -687,7 +595,6 @@ fn stale(group: &str, version: &str) -> Unseen {
     }
 }
 
-/// The group of an owner reference's API version.
 fn group_of(api_version: &str) -> String {
     api_version
         .rsplit_once('/')
@@ -697,8 +604,6 @@ fn group_of(api_version: &str) -> String {
 
 const SNAPSHOTS: &str = "snapshot.storage.k8s.io";
 
-/// Read everything in a namespace that someone could miss or that can own
-/// another object, kind by kind, at once.
 async fn read(client: Client, namespace: String) -> Result<Namespaced> {
     let Discovered {
         kinds: resources,
@@ -711,8 +616,6 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
         .into_iter()
         .filter(|resource| listed(&resource.group, &resource.kind))
         .collect();
-    // Claims are read whole, for the volumes they are bound to, and
-    // snapshots for their contents.
     let whole = |resource: &ApiResource| {
         (resource.group.is_empty()
             && matches!(resource.kind.as_str(), "PersistentVolumeClaim" | "Pod"))
@@ -793,9 +696,6 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
             });
         }
     }
-    // In the same order every time: a saved plan compares what its review
-    // showed with what applying it reads, and the cluster's groups are
-    // discovered in no order.
     objects.sort_by(|a, b| a.address.cmp(&b.address));
     Ok(Namespaced {
         namespace,
@@ -846,8 +746,6 @@ impl Namespaced {
         self.objects.iter().find(|object| object.uid == uid)
     }
 
-    /// Every object whose owner references lead to one of `roots`,
-    /// through any number of links, in the order read.
     fn owned_by(&self, roots: &BTreeSet<String>) -> Vec<&Listed> {
         let mut reached = roots.clone();
         loop {
@@ -871,9 +769,6 @@ impl Namespaced {
             .collect()
     }
 
-    /// The owners that what is found names and that this read did not
-    /// find, by UID: through what is not named, as the conditions on each
-    /// object follow them.
     fn outside<'a>(&'a self, found: &[&'a Listed]) -> Vec<&'a OwnerRef> {
         let mut seen = BTreeSet::new();
         let mut missing = Vec::new();
@@ -892,10 +787,6 @@ impl Namespaced {
         missing
     }
 
-    /// Whether an owner of the kind `group/kind`, which this read did not
-    /// find, could be here unseen: its kind could not be listed, its
-    /// group's discovery is stale, or the server does not serve it, so
-    /// that the garbage collector cannot tell it is gone either.
     fn unseen_owner(&self, group: &str, kind: &str) -> bool {
         self.refused.contains(&(group.to_owned(), kind.to_owned()))
             || self.stale.contains(group)
@@ -907,35 +798,19 @@ impl Namespaced {
     }
 }
 
-/// Whether what names `owner` goes with what owns it: an owner that is not
-/// named, that a controller made and the garbage collector takes with its
-/// own owners. One that names no owner, such as what Kubernetes puts in
-/// every namespace, goes by its own controller's rule, only with the
-/// namespace, and is a condition itself.
 fn passes(owner: &Listed) -> bool {
     owner.unnamed && !owner.deleting && !owner.owners.is_empty()
 }
 
-/// An owner that this read did not find, as the cluster has it now.
 enum Outside {
-    /// It exists, at this address.
     At(String),
-    /// It is gone, or another object has its name: the reference dangles,
-    /// and the garbage collector treats the owner as gone.
     Gone,
-    /// It could not be read: whether it still exists could not be looked
-    /// into.
     Unknown(String),
-    /// Its kind could not be listed in the namespace, or is not served:
-    /// it may be there, and what names it stays while it may.
     Stays(String),
 }
 
-/// What has been found going with one object.
 struct Going {
     client: Client,
-    /// The stack and stage of the deletion, as `stack/stage`: an object
-    /// that names another is that stack's.
     stack: String,
     objects: Vec<Inside>,
     addresses: BTreeSet<String>,
@@ -969,8 +844,6 @@ impl Going {
         }
     }
 
-    /// Read each owner that what is found names and the read of its
-    /// namespace did not find.
     async fn outside(&mut self, read: &Namespaced, found: &[&Listed]) -> HashMap<String, Outside> {
         let owners = read.outside(found);
         let reads = owners.iter().map(|owner| {
@@ -991,8 +864,6 @@ impl Going {
                             &owner.name,
                         ));
                     }
-                    // A namespaced kind listed in full that has no object
-                    // of this UID: it is gone.
                     return Outside::Gone;
                 };
                 let address = key(&owner.group, &owner.kind, None, &owner.name);
@@ -1020,13 +891,6 @@ impl Going {
         outside
     }
 
-    /// Name what is found, with what else must go for each to go, and the
-    /// volumes its claims and the contents its snapshots take. `freely`
-    /// says that each goes whatever else stays, as what is in a deleted
-    /// namespace does; otherwise an owner in `going` is taken to go, and
-    /// any other is a condition. What the cluster makes for a workload by
-    /// itself is told apart here: it is not named, and what it takes still
-    /// is, and what acts on it as it goes could not be looked into.
     async fn name(
         &mut self,
         read: &Namespaced,
@@ -1172,8 +1036,6 @@ impl Going {
         Ok(())
     }
 
-    /// Every custom resource of a definition, in every namespace, and what
-    /// they take with them.
     async fn definition(
         &mut self,
         kubernetes: &Kubernetes,
@@ -1226,7 +1088,7 @@ impl Going {
     }
 }
 
-/// What a volume's reclaim policy loses when its claim goes, if anything:
+/// A volume's reclaim policy:
 /// Delete deletes the storage, and Recycle scrubs it. Kubernetes' own
 /// default applies where the volume says nothing: one made by hand is
 /// retained. See
@@ -1239,10 +1101,6 @@ pub(crate) fn reclaimed(policy: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// What else must go for `object` to go: each of its owners, an owner
-/// that is not named standing for its own owners in turn, except an owner
-/// in `going`, which goes. An owner whose reference dangles is gone
-/// already; one that may be there unseen stays.
 fn conditions(
     read: &Namespaced,
     object: &Listed,
@@ -1257,7 +1115,6 @@ fn conditions(
             continue;
         }
         match read.by_uid(&owner.uid) {
-            // What is being deleted goes whatever the plan does.
             Some(found) if found.deleting => {}
             Some(found) if passes(found) => queue.extend(found.owners.iter()),
             Some(found) => {
@@ -1309,9 +1166,6 @@ pub(crate) fn bounds_set(spec: &serde_json::Value) -> bool {
         && group_of(target["apiVersion"].as_str().unwrap_or_default()) == "apps"
 }
 
-/// The claims that a StatefulSet named `name` deletes when its spec goes
-/// from `before` to `after`: those of each claim template for each ordinal
-/// it no longer has, when the new policy deletes claims on a scale-down.
 fn condemned(
     after: &serde_json::Value,
     before: &serde_json::Value,
@@ -1342,27 +1196,16 @@ fn condemned(
         .collect()
 }
 
-/// The error a shared read failed with, for one of those who shared it.
 fn again(error: &Error) -> Error {
     Error::new(error.kind(), error.to_string())
 }
 
-/// What a deletion of the object `uid` in `read`'s namespace takes, before
-/// the reason or what could not be looked into changes how it is deleted.
 struct Taken<'r> {
-    /// What owner references lead to it.
     found: Vec<&'r Listed>,
-    /// What its controllers delete by name, whatever else owns it: a
-    /// ServiceAccount's long-lived tokens, a Service's Endpoints.
     by_name: Vec<&'r Listed>,
 }
 
 impl<'r> Taken<'r> {
-    /// What deleting the namespaced object of kind `group/kind`, name
-    /// `name` and UID `uid` takes: what names it as owner, a
-    /// ServiceAccount's long-lived tokens and what names them, a
-    /// Service's Endpoints. `handover` keeps what names it as owner
-    /// itself, as a Deployment that makes way for its replacement does.
     fn of(
         read: &'r Namespaced,
         (group, kind, name, uid): (&str, &str, &str, &str),
@@ -1372,8 +1215,6 @@ impl<'r> Taken<'r> {
         let mut roots = BTreeSet::from([uid.to_owned()]);
         roots.extend(tokens.iter().cloned());
         if handover {
-            // Only what its ReplicaSets and pods take goes, once its
-            // replacement retires them.
             roots = read
                 .objects
                 .iter()
@@ -1404,9 +1245,6 @@ impl<'r> Taken<'r> {
 }
 
 impl Kubernetes {
-    /// A read of `namespace`: the one in flight, or a new one. Joining
-    /// happens at once, before any await, so that what a plan asks about
-    /// together shares one read.
     pub(crate) fn namespace_read(&self, namespace: &str) -> Read {
         let mut reads = self.reads.lock().unwrap();
         if let Some(read) = reads.get(namespace) {
@@ -1427,9 +1265,6 @@ impl Kubernetes {
         read
     }
 
-    /// The long-lived token Secrets of the ServiceAccount `name`, whose UID
-    /// is `uid`, in `namespace`: the token controller deletes them when it
-    /// goes. By UID, as the read of the namespace has them.
     async fn tokens(&self, namespace: &str, name: &str, uid: &str) -> Result<Option<Vec<String>>> {
         let api = Api::<k8s_openapi::api::core::v1::Secret>::namespaced(
             self.session().await?.client.clone(),
@@ -1456,8 +1291,6 @@ impl Kubernetes {
         ))
     }
 
-    /// What deleting the object `live` waits for: a volume, the claim bound
-    /// to it; a claim, what owns the pods that use it, or such a pod.
     async fn waits(
         &self,
         manifest: &crate::Manifest,
@@ -1477,7 +1310,6 @@ impl Kubernetes {
                 };
                 let api = Api::<PersistentVolumeClaim>::namespaced(client, namespace);
                 Ok(match api.get_metadata_opt(name).await.map_err(classify)? {
-                    // A claim being deleted goes whatever the plan does.
                     Some(found)
                         if found.metadata.uid.as_deref() == Some(uid)
                             && found.metadata.deletion_timestamp.is_none() =>
@@ -1503,9 +1335,6 @@ impl Kubernetes {
         }
     }
 
-    /// What Kubernetes deletes along with the object of the generation
-    /// `owner`, deleted for `reason`. An object that is no longer that
-    /// generation's is not deleted for it, and nothing goes.
     pub(crate) async fn contents_of(
         &self,
         props: &ObjectProps,
@@ -1515,7 +1344,6 @@ impl Kubernetes {
     ) -> Result<Contents> {
         let manifest = &props.manifest;
         let (group, kind) = (manifest.group_version().0, manifest.kind());
-        // Joined before anything else is awaited.
         let shared = match (group, kind, manifest.namespace()) {
             ("", "Namespace", _) => Some(self.namespace_read(manifest.name())),
             (_, _, Some(namespace)) => Some(self.namespace_read(namespace)),
@@ -1580,14 +1408,11 @@ impl Kubernetes {
                     &tokens,
                     handover,
                 );
-                // What a controller deletes by name goes whatever else
-                // owns it, so it is named first, freely.
                 going
                     .name(read, taken.by_name, true, &BTreeSet::new())
                     .await?;
                 let roots = BTreeSet::from([uid.clone()]);
                 going.name(read, taken.found, false, &roots).await?;
-                // A claim takes its own volume, and a snapshot its content.
                 if (group, kind) == ("", "PersistentVolumeClaim")
                     && let Some(volume) = live.data["spec"]["volumeName"].as_str()
                 {
@@ -1603,8 +1428,6 @@ impl Kubernetes {
                         .contents(vec![(content.to_owned(), own.clone(), false)])
                         .await?;
                 }
-                // What could not be looked into in the namespace does not
-                // follow it: it is deleted so that only what is named goes.
                 spared = read.unseen.clone();
                 let waits = self
                     .waits(manifest, &live, Some((read, &mut going)))
@@ -1619,8 +1442,6 @@ impl Kubernetes {
             .into_iter()
             .filter(|inside| inside.address != own)
             .collect();
-        // A volume whose reclaim policy deletes or scrubs its storage
-        // holds data of its own: deleting it is decided like any loss.
         if (group, kind) == ("", "PersistentVolume")
             && let Some(loses) =
                 reclaimed(live.data["spec"]["persistentVolumeReclaimPolicy"].as_str())
@@ -1832,9 +1653,6 @@ impl Kubernetes {
         ))
     }
 
-    /// What Kubernetes deletes along with an object of `read`'s namespace
-    /// whose UID is `uid` and address `address`, for the stack and stage
-    /// `stack`: what its owner references lead to.
     pub(crate) async fn owned_contents(
         &self,
         read: Read,
@@ -1859,12 +1677,6 @@ impl Kubernetes {
         })
     }
 
-    /// Delete the namespaced object `uid` of `namespace` so that nothing in
-    /// the namespace that could not be looked into follows it, if anything
-    /// could not: it, and everything that goes with it as a plan names it,
-    /// each with `Orphan`, owners before what they own. `Ok(false)` when
-    /// everything could be looked into, and an ordinary deletion follows
-    /// only what was seen.
     pub(crate) async fn delete_alone(
         &self,
         namespace: &str,
@@ -1882,15 +1694,11 @@ impl Kubernetes {
             Vec::new()
         };
         let taken = Taken::of(read, (group, kind, name, uid), &tokens, false);
-        // What a controller deletes by name goes; anything else only once
-        // all its owners go, as the garbage collector would have it.
         let mut going: BTreeSet<&str> = BTreeSet::from([uid]);
         going.extend(taken.by_name.iter().map(|object| object.uid.as_str()));
         loop {
             let before = going.len();
             for object in &taken.found {
-                // An owner this read did not find is taken to stay: never
-                // delete more than the garbage collector would.
                 let all = object
                     .owners
                     .iter()
@@ -1903,14 +1711,11 @@ impl Kubernetes {
                 break;
             }
         }
-        // Each is deleted with Orphan: what names it as owner must stay,
-        // so the garbage collector must know every kind that might.
         let uids: BTreeSet<String> = going.iter().map(|uid| (*uid).to_owned()).collect();
         self.orphan_safe(&uids, &key(group, kind, Some(namespace), name))
             .await?;
         delete().await?;
         let client = self.session().await?.client.clone();
-        // Owners first, so that no controller makes again what goes.
         let mut order: Vec<&Listed> = taken
             .by_name
             .iter()
@@ -1966,7 +1771,7 @@ impl Kubernetes {
 /// Until it watches a kind, its objects are not in the garbage
 /// collector's graph: deleting their owner with `Orphan` does not orphan
 /// them, and once it watches the kind it deletes them for a dangling
-/// owner. Two periods, and a few seconds for the read and the first list.
+/// owner.
 pub(crate) const UNWATCHED: std::time::Duration = std::time::Duration::from_secs(65);
 
 impl Kubernetes {
@@ -2096,9 +1901,6 @@ impl Kubernetes {
         Ok(())
     }
 
-    /// Whether each object at `addresses`, as [`key`] gives them, is still
-    /// there and not being deleted. A kind the server no longer serves has
-    /// no objects; one that may not be read may still be there.
     pub(crate) async fn present(&self, addresses: &[String]) -> Result<Vec<bool>> {
         let client = self.session().await?.client.clone();
         let discovered = discover(&client).await?;
@@ -2165,8 +1967,6 @@ pub(crate) fn builtin(group: &str) -> bool {
     )
 }
 
-/// How many seconds ago a definition was established, by the API server's
-/// clock as its condition says it and this machine's now.
 fn established_age(definition: &CustomResourceDefinition) -> Option<u64> {
     let established = definition
         .status
@@ -2185,7 +1985,6 @@ mod tests {
     use super::*;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 
-    /// An owner reference as a controller writes it.
     fn controlled_by(kind: &str, api_version: &str, name: &str) -> OwnerReference {
         OwnerReference {
             api_version: api_version.into(),
@@ -2213,9 +2012,6 @@ mod tests {
         }
     }
 
-    /// Every row of the table leaves out what it says and nothing more: the
-    /// same kind made by a person, or owned without being controlled, or
-    /// without the label of the controller that makes it, is named.
     #[test]
     fn each_row_leaves_out_what_it_says_and_nothing_more() {
         let pod = controlled_by("Pod", "v1", "web-7d9-abc");
@@ -2246,7 +2042,6 @@ mod tests {
                 ),
                 true,
             ),
-            // The Endpoints of a Service without a selector, made by hand.
             ("", "Endpoints", meta("db", vec![]), false),
             (
                 "discovery.k8s.io",
@@ -2321,7 +2116,6 @@ mod tests {
             ("", "ServiceAccount", meta("builder", vec![]), false),
             ("", "ConfigMap", meta("kube-root-ca.crt", vec![]), true),
             ("", "ConfigMap", meta("settings", vec![]), false),
-            // A long-lived token made by hand is named.
             ("", "Secret", meta("builder-token", vec![]), false),
             ("", "Pod", meta("web-7d9-abc", vec![set.clone()]), true),
             ("", "Pod", meta("debug", vec![]), false),
@@ -2340,7 +2134,6 @@ mod tests {
                 meta("web-7d9-abc-scratch", vec![pod.clone()]),
                 false,
             ),
-            // A claim a pod owns but its ephemeral volume did not make.
             (
                 "",
                 "PersistentVolumeClaim",
@@ -2360,7 +2153,6 @@ mod tests {
                 meta("gpu", vec![pod]),
                 false,
             ),
-            // Owned, but not by its controller: named.
             ("", "Secret", meta("precious", vec![loose.clone()]), false),
             ("", "Pod", meta("adopted", vec![loose]), false),
             ("apps", "StatefulSet", meta("db", vec![]), false),
@@ -2374,7 +2166,6 @@ mod tests {
                 meta.name
             );
         }
-        // Each row is exercised above, and only whole kinds go unlisted.
         for row in UNNAMED {
             assert!(
                 cases.iter().any(|(group, kind, meta, left_out)| {
@@ -2391,8 +2182,6 @@ mod tests {
         assert!(listed("", "Secret") && listed("", "PersistentVolumeClaim"));
     }
 
-    /// Kubernetes' own finalizers are known, a driver's attacher by its
-    /// prefix; any other is someone's controller.
     #[test]
     fn only_kubernetes_own_finalizers_are_known() {
         let finalizers: Vec<String> = [
@@ -2464,10 +2253,6 @@ mod tests {
         }
     }
 
-    /// What a deletion takes is found through any number of links, and
-    /// through what is not named, in whatever order a namespace lists its
-    /// objects: here each one comes before what owns it. The root itself
-    /// and what only another object owns are not found.
     #[test]
     fn owner_references_are_followed_through_every_link() {
         let read = shop();
@@ -2490,9 +2275,6 @@ mod tests {
         );
     }
 
-    /// Each object goes with its owners: through what is not named, to the
-    /// first that is, and with an owner outside the namespace only while
-    /// that owner exists.
     #[test]
     fn what_else_must_go_is_each_owner_that_is_named() {
         let read = shop();
@@ -2506,7 +2288,6 @@ mod tests {
             conditions(&read, at("note-copy"), &none, &BTreeSet::new()),
             ["core/Secret/shop/note"]
         );
-        // An owner that is gone does not hold it back; one that exists does.
         assert_eq!(
             conditions(&read, at("shared"), &none, &BTreeSet::new()),
             ["core/Deployment/shop/web"]
@@ -2521,10 +2302,6 @@ mod tests {
         );
     }
 
-    /// What Kubernetes puts in every namespace, and an owner that may be
-    /// there unseen, keep what they own: each is a condition, never
-    /// passed through. What is being deleted already is none, and nor is
-    /// what the deletion itself takes.
     #[test]
     fn some_owners_keep_what_they_own() {
         let mut read = shop();
@@ -2573,11 +2350,8 @@ mod tests {
             kind("x.example", "Widget"),
             kind("z.example", "Thing"),
         ]);
-        // Served and listed in full: an owner not found is gone.
         assert!(!read.unseen_owner("", "ConfigMap"));
         assert!(!read.unseen_owner("x.example", "Widget"));
-        // Its list was refused, its group's discovery is stale, or it is
-        // not served: it may be there.
         read.refused
             .insert(("x.example".to_owned(), "Widget".to_owned()));
         read.stale.insert("z.example".to_owned());
@@ -2586,9 +2360,6 @@ mod tests {
         assert!(read.unseen_owner("y.example", "Gadget"));
     }
 
-    /// What a Service's and a ServiceAccount's controllers delete by name
-    /// is kept apart from what owner references lead to, so that it goes
-    /// whatever else owns it.
     #[test]
     fn what_controllers_delete_by_name_is_apart() {
         let mut read = shop();
@@ -2619,7 +2390,6 @@ mod tests {
         assert_eq!(names(&account.found), ["token-note"]);
     }
 
-    /// Another stack's marks name it; this stack's do not.
     #[test]
     fn only_another_stacks_marks_hold() {
         assert_eq!(held(Some("shop/prod"), "shop/prod"), None);
@@ -2634,8 +2404,6 @@ mod tests {
         );
     }
 
-    /// A volume holds data when its reclaim policy deletes or scrubs it;
-    /// a volume made by hand says nothing and is retained.
     #[test]
     fn a_volume_loses_data_by_its_reclaim_policy() {
         assert_eq!(reclaimed(Some("Delete")), Some("the data in it"));
@@ -2644,8 +2412,6 @@ mod tests {
         assert_eq!(reclaimed(None), None);
     }
 
-    /// Only a finalizer no part of Kubernetes sets acts, and not on what is
-    /// being deleted already.
     #[test]
     fn only_foreign_finalizers_act() {
         let finalizers = [
@@ -2659,9 +2425,6 @@ mod tests {
         assert!(acting(&finalizers, true).is_empty());
     }
 
-    /// A rolling Deployment that makes way for its replacement takes only
-    /// what its ReplicaSets and pods take: what names it as owner itself
-    /// stays.
     #[test]
     fn a_handover_takes_only_what_its_replica_sets_take() {
         let read = shop();
@@ -2681,9 +2444,6 @@ mod tests {
         assert!(handover.contains(&"note".to_owned()), "{handover:?}");
     }
 
-    /// A scale-down under `whenScaled: Delete` condemns the claims of each
-    /// ordinal the set no longer has, of every template; a move of its
-    /// ordinals too; under `Retain`, or growing, nothing.
     #[test]
     fn a_scale_down_condemns_the_claims_of_the_ordinals_it_drops() {
         let spec = |replicas: u64, start: u64, scaled: &str| {

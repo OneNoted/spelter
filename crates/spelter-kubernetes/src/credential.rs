@@ -1,5 +1,3 @@
-//! Optional generation for disposable installs. The general workload API
-//! needs only Secret references. No provider path reads a Secret body.
 #[cfg(not(spelter_function))]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -105,7 +103,6 @@ impl Namespace {
             }
             return Ok(existing.handle.clone());
         }
-        // Declared once the namespace is complete, with its rotation.
         let handle = self.cx.reference::<RandomSecret>(name);
         catalog.secrets.insert(
             name.into(),
@@ -182,7 +179,6 @@ impl Provider<RandomSecret> for Kubernetes {
         let Some(props) = req.props else {
             return Ok(req.forecast());
         };
-        // A rotation changes the immutable name, which plans a replacement.
         if let Some(prior) = req.prior
             && prior.props.name == props.name
             && prior.props.keys != props.keys
@@ -219,8 +215,6 @@ impl Provider<RandomSecret> for Kubernetes {
             name: req.props.name.clone(),
             uid,
         };
-        // A generated Secret's value is known only to the generation that
-        // made it, so no other one is ever taken over, even when adopting.
         Ok(Some(if owned {
             Found::ours(attrs)
         } else {
@@ -279,7 +273,6 @@ impl Provider<RandomSecret> for Kubernetes {
             },
             ..Default::default()
         };
-        // Do not surface errors that might contain the submitted object.
         let result = self
             .secret_api(req.props)
             .await?
@@ -301,8 +294,6 @@ impl Provider<RandomSecret> for Kubernetes {
     /// What Kubernetes deletes along with the Secret: what names it as
     /// owner, through any number of links.
     async fn contents(&self, target: Delete<'_, RandomSecret>) -> Result<spelter::Contents> {
-        // Joined before anything else is awaited, so that the deletions a
-        // plan asks about together share one read of the namespace.
         let read = self.namespace_read(&target.props.namespace);
         let api = self.secret_api(target.props).await?;
         let Some(meta) = api.get_metadata_opt(&target.props.name).await? else {
@@ -363,7 +354,6 @@ impl Provider<RandomSecret> for Kubernetes {
         };
         let uid = meta.uid().unwrap_or_default();
         let what = ("", "Secret", req.props.name.as_str(), uid.as_str());
-        // What could not be looked into in the namespace does not follow.
         if !self
             .delete_alone(&req.props.namespace, what, async || delete(true).await)
             .await?

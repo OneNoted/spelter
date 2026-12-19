@@ -1,4 +1,3 @@
-//! Follow controller UIDs instead of trusting shared labels or pod names.
 use std::collections::BTreeSet;
 
 use k8s_openapi::{
@@ -82,7 +81,6 @@ pub(crate) fn source<R: ObjectKind>(
     ))
 }
 
-/// The UID of the object's controller, if it has one.
 pub(crate) fn controller(meta: &ObjectMeta) -> Option<&str> {
     meta.owner_references
         .iter()
@@ -91,8 +89,6 @@ pub(crate) fn controller(meta: &ObjectMeta) -> Option<&str> {
         .map(|owner| owner.uid.as_str())
 }
 
-/// The pods that the workload with this UID controls, directly or through
-/// those of its ReplicaSets or Jobs that `child` accepts.
 pub(crate) async fn controlled_pods(
     client: Client,
     namespace: &str,
@@ -118,7 +114,6 @@ pub(crate) async fn controlled_pods(
                 .map(|job| job.metadata)
                 .collect(),
         ),
-        // Other workloads control their pods directly.
         _ => None,
     };
     let owners: BTreeSet<String> = match children {
@@ -147,7 +142,7 @@ fn lines(
     query: LogQuery,
 ) -> LogStream {
     stream::once(async move {
-        // pods/log takes a name only. Check it again before opening the stream.
+        // pods/log takes a name only.
         if pods.get_metadata(&pod).await?.metadata.uid.as_ref() != Some(&uid) {
             return Err(Error::conflict(
                 "the selected pod was replaced before reading its logs",

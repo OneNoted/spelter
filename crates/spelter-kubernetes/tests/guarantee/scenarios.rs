@@ -1,6 +1,3 @@
-//! The scenarios: a wide spread of programs and of what people make by
-//! hand around them, each run once.
-
 use serde_json::{Value, json};
 
 use crate::{Decl, Op, Pol, Scenario, Step};
@@ -28,7 +25,6 @@ fn meta(tag: &str, name: &str, ns: Option<&str>, owners: Value) -> Value {
     m
 }
 
-/// One owner reference, its UID read when the step runs.
 pub fn owner(
     api_version: &str,
     kind: &str,
@@ -358,9 +354,7 @@ fn word(pol: Option<Pol>) -> &'static str {
     }
 }
 
-/// Makes a declared owner: its tag and its name.
 type Root = fn(&str, &str) -> Value;
-/// Makes an object by hand: its tag, name, namespace and owners.
 type Leaf = fn(&str, &str, &str, Vec<Value>) -> Value;
 
 pub fn all() -> Vec<Scenario> {
@@ -451,8 +445,6 @@ pub fn all() -> Vec<Scenario> {
                         "persistentVolumeReclaimPolicy":"Retain","hostPath":{"path":format!("/tmp/{t}")}}})),
             ],
             Op::Destroy,
-            // A namespace is deleted with Orphan: what names it as owner
-            // outside it stays, with the word or without.
             "go",
         );
         let (t, a) = book.names();
@@ -951,8 +943,7 @@ pub fn all() -> Vec<Scenario> {
                 Step::Sleep(3),
             ],
             Op::Deploy(vec![]),
-            // Kubernetes keeps a volume while a claim is bound to it, and
-            // the plan keeps the claim: it would wait for ever.
+            // Kubernetes keeps a volume while a claim is bound to it.
             "cannot be deleted while",
         );
 
@@ -1258,8 +1249,6 @@ pub fn all() -> Vec<Scenario> {
         book.in_namespace(
             "removal under a MutatingAdmissionPolicy that adds a sidecar",
             vec![
-                // A bare pod the policy would change is refused for it: this
-                // one is there before the policy.
                 deploy_one("runner", &a, pod(&t, "runner", false)),
                 Step::Create(json!({"apiVersion":"admissionregistration.k8s.io/v1","kind":"MutatingAdmissionPolicy",
                     "metadata": meta(&t, &format!("{t}-sidecar"), None, Value::Null),
@@ -1298,13 +1287,7 @@ pub fn all() -> Vec<Scenario> {
         ("v1", "ConfigMap", "configmaps", |t, n| {
             cm(t, n, None, vec![])
         }),
-        (
-            "v1",
-            "Secret",
-            "secrets",
-            // A program declares a Secret only as one it generates.
-            |_, _| Value::Null,
-        ),
+        ("v1", "Secret", "secrets", |_, _| Value::Null),
         ("apps/v1", "Deployment", "deployments", |t, n| {
             deployment(t, n, false, "x")
         }),
@@ -1401,9 +1384,6 @@ pub fn all() -> Vec<Scenario> {
                 ),
             ],
             Op::Deploy(vec![]),
-            // A controller acts on it as it goes: the plan names it under
-            // the object's own removal, and what it does is outside the
-            // guarantee.
             "go",
         );
         let t = book.tag();
@@ -1749,9 +1729,6 @@ pub fn all() -> Vec<Scenario> {
     book.all
 }
 
-/// The definitions of volume snapshots, as the snapshot controller's
-/// project installs them, reduced to what the scenarios use. Shared by the
-/// scenarios that need them and left installed.
 pub(super) fn install_snapshots(chosen: &[Scenario]) {
     if !chosen.iter().flat_map(|s| &s.setup).any(
         |step| matches!(step, Step::Create(o) if o["apiVersion"] == "snapshot.storage.k8s.io/v1"),

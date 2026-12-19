@@ -24,8 +24,6 @@ pub struct Bundle {
 }
 
 impl Bundle {
-    /// The objects in one or more YAML documents. A pod's binary reads no
-    /// YAML: the program only declares what the deployer installs.
     #[cfg(spelter_function)]
     pub fn yaml(id: impl Into<String>, yaml: &str) -> Result<Self> {
         let _ = yaml;
@@ -135,8 +133,6 @@ impl Chart {
         self
     }
 
-    /// The chart's objects. A pod's binary runs no Helm: the program only
-    /// declares what the deployer installs.
     #[cfg(spelter_function)]
     pub fn render(self, namespace: &str) -> Result<Bundle> {
         let _ = namespace;

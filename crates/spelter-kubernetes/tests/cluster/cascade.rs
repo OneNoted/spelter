@@ -1,6 +1,3 @@
-//! What Kubernetes deletes along with an object, against a real cluster:
-//! every cascade a plan must name or refuse, and who may take an object.
-
 use super::*;
 use serde_json::Value;
 use spelter::{RemovalPolicy, ResourceExt};
@@ -20,8 +17,6 @@ fn widget(name: &str, ns: &str, group: &str) -> Value {
         "metadata":{"name":name,"namespace":ns},"spec":{"size":1}})
 }
 
-/// A StatefulSet with one claim template, `files`, whose claims go with
-/// it when `when_deleted` says Delete.
 pub(super) fn stateful_set(when_deleted: Option<&str>) -> Value {
     let labels = json!({"app":"db"});
     let mut value = json!({"apiVersion":"apps/v1","kind":"StatefulSet",
@@ -85,8 +80,6 @@ async fn a_definition_takes_its_custom_resources_and_refuses_one_it_keeps() -> R
     }
     assert_eq!(uid(&ns, &format!("widgets.{group}/kept")), before);
 
-    // Forgotten, the custom resource is one the stack does not declare,
-    // and the definition, which may take what it holds, names it.
     app(false).deploy(&options).await?;
     let plan = app(false).plan_destroy(&options).await?;
     let shown = plan.render(false);
@@ -170,8 +163,6 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
         "{shown}"
     );
     let volume = in_ns(&ns, "get pvc files-db-0 -o jsonpath={.spec.volumeName}");
-    // One disk is one loss, said where the data is: on the volume's line,
-    // and not on the claim's.
     assert!(
         shown.contains(&format!(
             "this also deletes core/PersistentVolume/-/{volume}, not declared by this stack, and the data in it\n"
@@ -309,7 +300,6 @@ async fn a_take_back_the_cluster_refuses_leaves_the_object_as_it_was() -> Result
                 "spec":{"policyName":name,"validationActions":["Deny"]}}),
         ]
     };
-    // A label the policy refuses tells when it is in force.
     let enforced = || {
         let labelled = Command::new("kubectl")
             .args([
@@ -341,8 +331,6 @@ async fn a_take_back_the_cluster_refuses_leaves_the_object_as_it_was() -> Result
         wait_for("the policy to go", || !enforced());
     };
 
-    // Refused only when written: the plan passes, the take-back is refused
-    // with the policy's reason, and nothing of it is written.
     let name = freeze(true);
     let before = ownership();
     app.plan(&adopting).await?;
@@ -357,7 +345,6 @@ async fn a_take_back_the_cluster_refuses_leaves_the_object_as_it_was() -> Result
     assert_eq!(ownership(), before, "{error}");
     thaw(&name);
 
-    // Refused at the dry run too: the plan says so before any write.
     let name = freeze(false);
     let before = ownership();
     let error = app.plan(&adopting).await.unwrap_err().to_string();
@@ -479,8 +466,6 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
         "EndpointSlice".to_owned(),
     ];
 
-    // Retention off, no word: the plan only informs, and says the removal
-    // will be refused for the claim's data alone.
     let shown = app(None).plan(&options).await?.render(false);
     assert!(
         shown.contains(&format!(
@@ -511,7 +496,6 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
         assert!(!error.contains(address.as_str()), "{address}: {error}");
     }
 
-    // The word on the namespace: what its removal will take, each named.
     let shown = app(Some(RemovalPolicy::Destroy))
         .plan(&options)
         .await?
@@ -609,7 +593,6 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     }
     assert!(present(&ns, "pvc/bound"));
 
-    // A volume the cluster made for a claim, bound by a pod that uses it.
     let overrides = json!({"spec":{"containers":[{"name":"binder","image":ALPINE,
         "command":["true"],"volumeMounts":[{"name":"d","mountPath":"/d"}]}],
         "volumes":[{"name":"d","persistentVolumeClaim":{"claimName":"later"}}]}});
@@ -628,7 +611,6 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     let made = in_ns(&ns, "get pvc later -o jsonpath={.spec.volumeName}");
     let plan = app(true, false).plan(&options).await?;
     let shown = plan.render(false);
-    // The volume holds the data, and says it; the claim does not.
     assert!(
         shown.contains(&format!(
             "this also deletes core/PersistentVolume/-/{made}, not declared by this stack, and the data in it\n"
@@ -660,9 +642,7 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         &format!("crd/widgets.{group}"),
         "--timeout=120s",
     ]);
-    // The garbage collector may not watch the new kind yet: Spelter waits
-    // for it before any deletion that leaves what names the deleted object.
-    // Everything but the Widgets.
+    // The garbage collector may not watch the new kind yet.
     let mut rules: Vec<Value> = kubectl(&["api-resources", "-o", "name"])
         .lines()
         .filter(|name| *name != format!("widgets.{group}"))
@@ -733,10 +713,6 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         .await?;
     create(&widget("theirs", &ns, &group));
 
-    // Finding 6. Removing a ConfigMap needs no word though the deployer
-    // may not list Widgets: it is deleted so that nothing it cannot see
-    // follows, and the plan says so. What it can see that names the
-    // ConfigMap as owner is named and goes; the Widget it cannot see stays.
     let owner = json!([{"apiVersion":"v1","kind":"ConfigMap","name":"removable",
         "uid": uid(&ns, "cm/removable")}]);
     let mut hidden = widget("hidden", &ns, &group);
@@ -776,8 +752,6 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         .is_empty(),
         "the Widget kept its owner reference"
     );
-    // Another test's definition, made since the role was, is out of reach
-    // too: only this one is looked for.
     let widgets = format!(
         "the Widget objects (widgets.{group}) in namespace {ns} (this identity may not list them)"
     );
@@ -875,7 +849,6 @@ async fn a_saved_plan_that_deletes_a_namespace_applies_as_reviewed() -> Result<(
     });
     let options = Options::stage("test");
     app.deploy(&options).await?;
-    // Objects of several API groups, made by hand.
     in_ns(&ns, "create secret generic token --from-literal=a=b");
     in_ns(&ns, "create role reader --verb=get --resource=pods");
     in_ns(

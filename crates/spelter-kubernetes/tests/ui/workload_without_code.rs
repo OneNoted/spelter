@@ -1,4 +1,3 @@
-// A workload with neither a handler nor an image has nothing to run.
 use spelter::prelude::*;
 use spelter_kubernetes::{Deployment, Namespace};
 

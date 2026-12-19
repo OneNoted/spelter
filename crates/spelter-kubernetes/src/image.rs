@@ -1,8 +1,3 @@
-//! Build a deterministic single-layer OCI archive. No daemon is involved
-//! until delivery. Both the executable and the image are content addressed.
-//!
-//! The executable is this program, built with `--cfg spelter_function`.
-//! A pod's binary builds nothing, so all of that is left out of it.
 use std::path::PathBuf;
 #[cfg(not(spelter_function))]
 use std::sync::{Arc, Mutex, OnceLock};
@@ -48,7 +43,6 @@ fn blob(archive: &mut tar::Builder<Vec<u8>>, media: &str, data: &[u8]) -> Result
     Ok(json!({"mediaType":media,"size":data.len(),"digest":format!("sha256:{digest}")}))
 }
 
-/// The executable's path in every image that Spelter builds.
 pub(crate) const EXECUTABLE: &str = "/app";
 
 #[cfg(not(spelter_function))]
@@ -56,8 +50,6 @@ pub(crate) const EXECUTABLE: &str = "/app";
 const CA_BUNDLE: &str = "etc/ssl/certs/ca-certificates.crt";
 
 #[cfg(not(spelter_function))]
-// Names for the image's users, for libraries that look them up. The
-// non-root user's home is the writable /tmp volume.
 const PASSWD: &str = "root:x:0:0:root:/root:/sbin/nologin\n\
 nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n\
 nonroot:x:65532:65532:nonroot:/tmp:/sbin/nologin\n";
@@ -76,7 +68,6 @@ fn directory<W: Write>(archive: &mut tar::Builder<W>, name: &str, mode: u32) -> 
 }
 
 #[cfg(not(spelter_function))]
-/// Mozilla's roots as Cargo.lock pins them, then the caller's own, in PEM.
 fn ca_bundle(extra: Option<&str>) -> String {
     static MOZILLA: OnceLock<String> = OnceLock::new();
     let base = MOZILLA.get_or_init(|| {
@@ -131,8 +122,6 @@ fn archive_cache() -> &'static Mutex<CachedArchive> {
 }
 
 #[cfg(not(spelter_function))]
-/// The executable, system roots, user names and an empty /tmp, in one
-/// layer whose bytes depend only on the inputs.
 fn pack(
     binary: &[u8],
     certificates: Option<&str>,
@@ -170,8 +159,6 @@ fn pack(
         "application/vnd.oci.image.config.v1+json",
         &serde_json::to_vec(&config)?,
     )?;
-    // Keep local feedback fast. No compressed layer goes over the network
-    // when the destination is kind, and containerd supports OCI tar layers.
     let layer = if kind {
         entry(
             &mut archive,
@@ -237,12 +224,10 @@ fn pack(
 /// workload another with `.build(...)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RustImage {
-    /// None is the binary that is running: this program.
     binary: Option<String>,
     package: Option<String>,
     repository: Option<String>,
     release: bool,
-    /// None builds for this machine, which the cluster's nodes must run.
     architecture: Option<String>,
     features: Vec<String>,
     defaults: bool,
@@ -265,8 +250,6 @@ impl spelter::Computation for ImageBuild {
     type Output = Built;
 
     async fn run(&self) -> Result<Built> {
-        // A build has no Kubernetes client. Without a choice it targets this
-        // machine, and delivery planning checks that the nodes can run it.
         let (target, architecture) = choose_architecture(
             self.image.architecture.as_deref(),
             &[],
@@ -279,8 +262,6 @@ impl spelter::Computation for ImageBuild {
 }
 
 #[cfg(not(spelter_function))]
-/// Apply the decision that the build could not make without a client: the
-/// nodes must run the image, and a cluster whose nodes differ needs a choice.
 fn runs_on(reference: &str, built: &str, chosen: bool, nodes: &[String]) -> Result<()> {
     let (_, needed) = choose_architecture(chosen.then_some(built), nodes, built)?;
     if needed != built || !(nodes.is_empty() || nodes.iter().any(|n| n == built)) {
@@ -292,9 +273,6 @@ fn runs_on(reference: &str, built: &str, chosen: bool, nodes: &[String]) -> Resu
     Ok(())
 }
 
-/// The Rust target and OCI architecture an image needs: the one requested,
-/// otherwise the one that every node runs, otherwise this machine's. A
-/// cluster whose nodes differ needs an explicit choice.
 fn choose_architecture(
     requested: Option<&str>,
     nodes: &[String],
@@ -325,13 +303,9 @@ fn choose_architecture(
     }
 }
 
-/// The image a workload's pod runs: a reference, and for this program's
-/// build, the build and its delivery, which the workload waits for.
 #[derive(Clone)]
 pub(crate) struct Container {
     reference: String,
-    // The local build result is public data. A separate delivery dependency
-    // orders the workload after publication without a callback on a resource.
     build: Option<(Output<Built>, Output<String>)>,
 }
 
@@ -345,18 +319,14 @@ impl From<String> for Container {
 }
 
 impl Container {
-    /// The reference written into the pod template until the build pins it.
     pub(crate) fn reference(&self) -> &str {
         &self.reference
     }
 
-    /// What the workload waits for before it starts: the image's delivery.
     pub(crate) fn delivered(&self) -> Option<Output<String>> {
         self.build.as_ref().map(|(_, delivered)| delivered.clone())
     }
 
-    /// Pin the build's digest in the manifest. A Job's name changes with
-    /// its template, and so with the digest.
     pub(crate) fn pin(
         self,
         name: String,
@@ -389,7 +359,6 @@ impl Container {
     }
 }
 
-/// What a build of this program produced, as planning records it.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Built {
     pub reference: String,
@@ -398,12 +367,9 @@ pub(crate) struct Built {
     certificates: Option<String>,
 }
 
-/// What a build without the runtime flags looks like, and why it happens.
 #[cfg(not(spelter_function))]
 const UNFLAGGED: &str = "If the program has no C dependencies of its own, `--cfg spelter_function` may not reach the compiler, and then the image would carry the deployer, which does. cargo takes compiler flags from one place only: if you set `target.<triple>.rustflags` for the image's target, add the flag there";
 
-/// Read the ELF header of the built executable, without running it: the
-/// image has no C library, so it must be static and for the nodes' CPU.
 #[cfg(not(spelter_function))]
 fn inspect_binary(bytes: &[u8], architecture: &str) -> Result<()> {
     let field = |at: usize, len: usize| -> Option<u64> {
@@ -419,7 +385,6 @@ fn inspect_binary(bytes: &[u8], architecture: &str) -> Result<()> {
     if !elf64_lsb || field(18, 2) != Some(machine) {
         bail!("the Rust executable does not target Linux {architecture}");
     }
-    // An executable or a static PIE, with an entry point and no interpreter.
     const PT_INTERP: u64 = 3;
     let (phoff, size, count) = (field(32, 8), field(54, 2), field(56, 2));
     let (Some(phoff), Some(size), Some(count)) = (phoff, size, count) else {
@@ -435,8 +400,6 @@ fn inspect_binary(bytes: &[u8], architecture: &str) -> Result<()> {
     if !matches!(field(16, 2), Some(2 | 3)) || field(24, 8).is_none_or(|e| e == 0) || interpreted {
         bail!("the image requires a statically linked Linux executable");
     }
-    // The build sets the runtime flags. If they did not reach the compiler,
-    // the pod would carry the deployer, its client and its credentials code.
     if memchr::memmem::find(bytes, spelter::DEPLOYER.as_bytes()).is_some() {
         bail!("the Rust executable was built with the deployer inside it. {UNFLAGGED}");
     }
@@ -514,7 +477,6 @@ impl RustImage {
         Ok(cx.reference::<Delivery>(&id))
     }
 
-    /// The binary, named.
     fn named(mut self) -> Result<Self> {
         if self.binary.is_none() {
             let running = std::env::current_exe().ok();
@@ -536,16 +498,12 @@ impl RustImage {
         Ok(format!("{}-image", image.binary.unwrap_or_default()))
     }
 
-    /// A pod's program builds nothing: it is that build.
     #[cfg(spelter_function)]
     pub(crate) fn declare(self, cx: &Scope) -> Result<Container> {
         let _ = cx;
         Ok(Container::from(String::new()))
     }
 
-    /// Declare one shared image build. Graph inspection is toolchain-free.
-    /// Planning compiles the executable and pins the resulting OCI digest.
-    /// A development session always selects local delivery.
     #[cfg(not(spelter_function))]
     #[track_caller]
     pub(crate) fn declare(self, cx: &Scope) -> Result<Container> {
@@ -592,8 +550,6 @@ impl RustImage {
         let delivered = cx.add(
             delivery
                 .kind(local)
-                // Content-addressed layers are shared by stacks. Record retention
-                // in the plan while respecting inherited replacement protection.
                 .retain()
                 .protect_if(cx.removal_policy() == RemovalPolicy::Protect),
         );
@@ -673,8 +629,6 @@ impl RustImage {
             if let Some(compiler) = &self.c_compiler {
                 cargo.env(format!("CC_{}", target.replace('-', "_")), compiler);
             }
-            // Pass the compiler's diagnostics through as they arrive, and keep
-            // what is needed to explain a missing C toolchain afterwards.
             let mut child = cargo.spawn()?;
             let stderr = child.stderr.take().unwrap();
             let (output, missing) = tokio::join!(child.wait_with_output(), relay(stderr));
@@ -716,8 +670,6 @@ impl RustImage {
             architecture,
             local,
         )?);
-        // A saved plan pins an executable. A trusted packer always constructs
-        // the archive, including all references, from those exact bytes.
         let path = location.join(&content);
         if !path.is_file() || sha(&std::fs::read(&path)?) != content {
             let mut file = tempfile::NamedTempFile::new_in(&location)?;
@@ -802,9 +754,6 @@ fn executable_path(output: &[u8], binary: &str) -> Option<PathBuf> {
         .find_map(|message| message["executable"].as_str().map(PathBuf::from))
 }
 
-/// Prebuild the default musl pod binary for `dev` in parallel with the native
-/// stack binary. Errors are ignored here so `--prepare` can run the full
-/// `RustImage::compile` path and report any custom configuration or diagnostic.
 #[cfg(not(spelter_function))]
 pub(crate) async fn prebuild_dev_binary(
     workspace: &spelter::CargoWorkspace,
@@ -829,8 +778,6 @@ pub(crate) async fn prebuild_dev_binary(
     executable_path(&output.stdout, binary)
 }
 
-/// The linker to give cargo for the musl target: the chosen one, otherwise
-/// the one bundled with Rust, unless the environment already chose one.
 #[cfg(not(spelter_function))]
 fn linker(chosen: Option<&str>, in_environment: bool) -> Option<&str> {
     match chosen {
@@ -840,8 +787,6 @@ fn linker(chosen: Option<&str>, in_environment: bool) -> Option<&str> {
     }
 }
 
-/// Copy the build's output to this process's stderr and return the first
-/// sign of a missing C compiler or linker for the target.
 #[cfg(not(spelter_function))]
 async fn relay(stderr: tokio::process::ChildStderr) -> Result<Option<String>> {
     use tokio::io::AsyncBufReadExt;
@@ -1035,9 +980,6 @@ impl Kubernetes {
         Ok(true)
     }
 
-    /// Stream the OCI archive directly into each kind node's containerd via
-    /// `ctr images import`, skipping the temporary archive file and `kind` CLI
-    /// wrapper. Falls back to `kind load image-archive` if `ctr` is unavailable.
     async fn load_into_kind(&self, props: &DeliveryProps, archive: &[u8]) -> Result<bool> {
         use tokio::io::AsyncWriteExt;
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -1120,8 +1062,6 @@ impl Provider<Delivery> for Kubernetes {
     }
 
     async fn observe(&self, req: Observe<'_, Delivery>) -> Result<Option<Found<DeliveryAttrs>>> {
-        // A digest is immutable and shared. A new stage can replay delivery
-        // without acquiring ownership of someone else's cached layer.
         if req.attrs.is_none() || !self.loaded(req.props).await? {
             return Ok(None);
         }
@@ -1138,8 +1078,6 @@ impl Provider<Delivery> for Kubernetes {
             .prior
             .is_some_and(|prior| prior.props.reference != props.reference)
         {
-            // The engine plans the successor separately with its own identity.
-            // Verify its destination and archive once, on that pass.
             return Ok(Forecast::replace());
         }
         if props.kind {
@@ -1163,9 +1101,8 @@ impl Provider<Delivery> for Kubernetes {
         let delivered = if props.kind {
             self.load_into_kind(props, &archive.bytes).await?
         } else {
-            // The archive was constructed here, never supplied by a caller.
-            // Use an OCI layout for skopeo. Its archive transport may try to
-            // restore UID 0 on extraction even for an unprivileged user.
+            // skopeo's archive transport may try to restore UID 0 on extraction,
+            // even for an unprivileged user.
             let layout = tempfile::tempdir()?;
             tar::Archive::new(archive.bytes.as_slice()).unpack(layout.path())?;
             Command::new("skopeo")
@@ -1202,8 +1139,6 @@ impl Provider<Delivery> for Kubernetes {
         })
     }
     async fn delete(&self, _: Delete<'_, Delivery>) -> Result<()> {
-        // Cached digests can be shared by multiple releases or stacks.
-        // Removal belongs to the node or registry's garbage collector.
         Ok(())
     }
 }
@@ -1217,7 +1152,6 @@ mod tests {
         let nodes = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let arm = ("aarch64-unknown-linux-musl", "arm64");
         let x86 = ("x86_64-unknown-linux-musl", "amd64");
-        // An x86 laptop deploying to an arm64 cluster needs an arm64 image.
         assert_eq!(
             choose_architecture(None, &nodes(&["arm64"; 3]), "x86_64").unwrap(),
             arm
@@ -1226,9 +1160,7 @@ mod tests {
             choose_architecture(None, &nodes(&["amd64"]), "aarch64").unwrap(),
             x86
         );
-        // A build has no cluster to ask and targets this machine.
         assert_eq!(choose_architecture(None, &[], "aarch64").unwrap(), arm);
-        // An explicit choice wins, also on a cluster whose nodes differ.
         let mixed = nodes(&["amd64", "arm64", "amd64"]);
         assert_eq!(
             choose_architecture(Some("arm64"), &mixed, "x86_64").unwrap(),
@@ -1245,7 +1177,6 @@ mod tests {
         assert!(error.to_string().contains("s390x"), "{error}");
         assert!(choose_architecture(Some("riscv64"), &[], "x86_64").is_err());
 
-        // Planning applies the same rule to the image the build produced.
         let image = "localhost/spelter/app@sha256:0";
         runs_on(image, "amd64", false, &nodes(&["amd64", "amd64"])).unwrap();
         runs_on(image, "amd64", false, &[]).unwrap();
@@ -1260,7 +1191,6 @@ mod tests {
         runs_on(image, "arm64", true, &mixed).unwrap();
         assert!(runs_on(image, "arm64", true, &nodes(&["amd64"])).is_err());
     }
-    /// Path, mode and contents of each entry in the image's one layer.
     fn layer(archive: &Archive) -> Vec<(String, u32, Vec<u8>)> {
         use std::io::Read;
         let mut outer = tar::Archive::new(archive.bytes.as_slice());
@@ -1303,7 +1233,6 @@ mod tests {
             bundle.matches("-----BEGIN CERTIFICATE-----").count(),
             webpki_root_certs::TLS_SERVER_ROOT_CERTS.len()
         );
-        // The PEM text decodes back to the pinned certificates.
         let first = bundle
             .lines()
             .skip(1)
@@ -1344,7 +1273,6 @@ mod tests {
         assert!(bundle.ends_with(private));
     }
 
-    /// A static x86-64 executable with one loadable segment, and `extra`.
     fn executable(extra: &[u8]) -> Vec<u8> {
         let mut elf = vec![0; 64 + 56];
         elf[..6].copy_from_slice(b"\x7fELF\x02\x01");

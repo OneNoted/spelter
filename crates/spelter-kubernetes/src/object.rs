@@ -22,10 +22,8 @@ use crate::{
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
 
-/// The versions of the Secrets that a long-running pod template reads.
 pub(crate) const SECRETS: &str = "spelter.run/secrets";
 
-/// Who writes an object: one instance of a resource, in one stack and stage.
 #[derive(Clone, Copy)]
 pub(crate) struct Owner<'a> {
     pub instance: &'a str,
@@ -44,7 +42,6 @@ impl<'a> From<Identity<'a>> for Owner<'a> {
 }
 
 impl Owner<'_> {
-    /// The value of [`STACK`] on what this owner writes.
     pub(crate) fn stack(&self) -> String {
         format!("{}/{}", self.stack, self.stage)
     }
@@ -59,9 +56,6 @@ impl Manifest {
     }
 }
 
-/// Secrets read by a pod template whose containers keep running. Kubelet
-/// resolves a Secret only when a container starts. A Job's new pods
-/// already read the current value.
 fn secret_names(manifest: &Manifest) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     if manifest.group_version().0 != "apps"
@@ -98,8 +92,8 @@ fn secret_names(manifest: &Manifest) -> BTreeSet<String> {
     names
 }
 
-// Compare only the fields declared by this stack. Kubernetes defaults fields
-// and controllers add list elements, labels, annotations and status.
+// Kubernetes defaults fields and controllers add list elements, labels,
+// annotations and status.
 fn project(shape: &Value, actual: &Value) -> Value {
     match (shape, actual) {
         (Value::Object(fields), Value::Object(_)) => fields
@@ -126,8 +120,7 @@ fn project(shape: &Value, actual: &Value) -> Value {
     }
 }
 
-// Server-side apply names each contested field and its manager. Spelter
-// never forces, so say who holds the field and how to stop declaring it.
+// Server-side apply names each contested field and its manager.
 fn manager_conflict(manifest: &Manifest, status: &kube::core::Status) -> Option<Error> {
     let causes = status
         .details
@@ -172,7 +165,6 @@ fn ttl(manifest: &Manifest) -> Option<u64> {
     manifest.as_json()["spec"]["ttlSecondsAfterFinished"].as_u64()
 }
 
-/// The first condition of this type and status.
 fn condition<'a>(status: &'a Value, kind: &str, truth: &str) -> Option<&'a Value> {
     status["conditions"]
         .as_array()?
@@ -199,31 +191,25 @@ fn recreatable(manifest: &Manifest, live: &Value, cause: &StatusCause) -> bool {
         manifest.kind(),
         cause.reason.as_str(),
     ) {
-        // "spec.clusterIPs[0]: may not change once set". Clients find the
-        // Service by its DNS name, which stays. Only for type ClusterIP: a
-        // node port or a load balancer's address would be lost with it.
+        // "spec.clusterIPs[0]: may not change once set".
         ("", "Service", "FieldValueInvalid") => {
             live["spec"]["type"] == "ClusterIP"
                 && (field == "spec.clusterIP" || field.starts_with("spec.clusterIPs["))
         }
-        // "spec.selector: field is immutable". Its pods keep no state, and a
-        // rolling Deployment's old pods serve until the new ones are ready.
+        // "spec.selector: field is immutable".
         ("apps", "Deployment", "FieldValueInvalid") => field == "spec.selector",
-        // "spec.template", or "spec.template.spec" while suspended. A changed
-        // Job is a new run. Only once it has finished, never cutting one short.
+        // "spec.template", or "spec.template.spec" while suspended.
         ("batch", "Job", "FieldValueInvalid") => {
             (field == "spec.template" || field.starts_with("spec.template."))
                 && ["Complete", "Failed"]
                     .iter()
                     .any(|kind| condition(&live["status"], kind, "True").is_some())
         }
-        // "data: field is immutable when `immutable` is set". The stack
-        // declares every key, and nobody can have added one since.
+        // "data: field is immutable when `immutable` is set".
         ("", "ConfigMap", "FieldValueForbidden") => {
             matches!(field, "data" | "binaryData" | "immutable")
         }
-        // "roleRef: cannot change roleRef". A binding holds nothing, and
-        // `kubectl auth reconcile` recreates one the same way.
+        // "roleRef: cannot change roleRef".
         (
             "rbac.authorization.k8s.io",
             "RoleBinding" | "ClusterRoleBinding",
@@ -233,7 +219,6 @@ fn recreatable(manifest: &Manifest, live: &Value, cause: &StatusCause) -> bool {
     }
 }
 
-/// Create `desired` as a dry run. Nothing is stored.
 async fn try_create(
     api: &Api<DynamicObject>,
     owner: &str,
@@ -246,12 +231,6 @@ async fn try_create(
     Ok(api.create(&params, &serde_json::from_value(desired)?).await)
 }
 
-/// An update that Kubernetes refuses. If it would accept the same object
-/// new, the refusal is about changing it in place, and so it is when a new
-/// object would be refused only for another reason, such as a full quota
-/// or an admission webhook: the change is named first, then that reason.
-/// An object that Kubernetes would not accept new either is reported as
-/// such.
 async fn refused(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -261,8 +240,6 @@ async fn refused(
     const ADVICE: &str = "Kubernetes takes that only in a new object, and Spelter recreates one \
          only where nothing it holds is lost. Declare a new object beside it, or delete it \
          yourself if what it holds can go, and deploy again";
-    // A refusal that names no field, such as an admission policy's, is not
-    // about changing the object in place.
     let fields = status.details.iter().flat_map(|details| &details.causes);
     if fields.clone().all(|cause| cause.field.is_empty()) {
         return Ok(classify(kube::Error::Api(Box::new(status.clone()))));
@@ -285,12 +262,8 @@ async fn refused(
     )
 }
 
-// Describe a refusal by object, field and kind of problem only. The API
-// server's message, and an admission webhook's, can repeat the submitted
-// value, which for a Job or Pod is the whole template with commands,
-// arguments and plain environment values. Name the path the way
-// differing_field does, never the value. Only the API server's own
-// validation (422) states rules worth quoting.
+// The API server's message, and an admission webhook's, can repeat the
+// submitted value.
 fn describe(status: &Status) -> String {
     let details = status.details.as_ref();
     let subject = match details {
@@ -303,8 +276,6 @@ fn describe(status: &Status) -> String {
     );
     for (i, cause) in details.iter().flat_map(|d| &d.causes).enumerate() {
         text.push_str(if i == 0 { ": " } else { "; " });
-        // A validating admission policy's denial is the reason that the
-        // cluster's administrator wrote for it, so it is said.
         if let Some(policy) = policy_denial(&cause.message) {
             text.push_str(policy);
             continue;
@@ -342,8 +313,6 @@ fn describe(status: &Status) -> String {
     text
 }
 
-/// The denial of a validating admission policy in a refusal's message, to
-/// its first line: which policy and binding denied the request, and why.
 fn policy_denial(message: &str) -> Option<&str> {
     let start = message.find("ValidatingAdmissionPolicy '")?;
     Some(first_line(&message[start..]))
@@ -373,8 +342,6 @@ fn in_place(manifest: &Manifest, status: &Status, advice: &str) -> Error {
         .map(|cause| cause.field.as_str())
         .filter(|field| !field.is_empty())
         .collect::<Vec<_>>();
-    // A refusal that names no field, such as an admission policy's, is not
-    // about changing a field in place: say what refused it.
     if fields.is_empty() {
         return Error::conflict(format!(
             "{}: {}. {advice}",
@@ -389,8 +356,8 @@ fn in_place(manifest: &Manifest, status: &Status, advice: &str) -> Error {
     ))
 }
 
-/// Whether the controller has acted on the latest spec. Until then a
-/// Deployment's status and revision describe the previous one.
+/// A Deployment's status and revision describe the previous spec until
+/// its controller has acted on the latest one.
 fn observed(object: &DynamicObject) -> bool {
     object.data["status"]["observedGeneration"]
         .as_i64()
@@ -459,20 +426,9 @@ pub(crate) fn owned(object: &DynamicObject, owner: &str, attrs: Option<&ObjectAt
         && attrs.is_none_or(|a| object.metadata.uid.as_deref() == Some(&a.uid))
 }
 
-/// Whether Spelter's field manager for the generation `instance` set the
-/// owner annotation on this object.
-///
-/// This is the evidence that a generation other than the requested one
-/// wrote the object, and so that the stack may take it back. The
-/// annotations alone are not: anyone can copy them onto another object.
-/// The API server records who set each field, and a person who copies
-/// the annotations, with `kubectl annotate`, `edit`, `apply` or `create`
-/// from a saved manifest, sets them under that tool's manager. Even a
-/// manifest saved with its managed fields does not carry them over: a
-/// create or an update gives every field it sets to the manager that sent
-/// it. Only a request that names `spelter-{instance}` as its manager, or
-/// rewrites the managed fields themselves, can make a copy pass, and
-/// either is a deliberate act by someone who may already write the object.
+/// The API server records who set each field. Even a manifest saved with
+/// its managed fields does not carry them over: a create or an update gives
+/// every field it sets to the manager that sent it.
 fn written_by(object: &DynamicObject, instance: &str) -> bool {
     let manager = format!("spelter-{instance}");
     let field = format!("f:{OWNER}");
@@ -491,20 +447,6 @@ fn written_by(object: &DynamicObject, instance: &str) -> bool {
         })
 }
 
-/// Who holds a live object, for the generation `owner`, as far as the
-/// object says.
-///
-/// Spelter writes its generation's instance and its stack and stage on
-/// everything it applies. An object whose annotations name another stack
-/// or stage is that stack's, whether it is live there or was kept, which
-/// only its state knows: it must not be displaced, whoever set the
-/// annotations. Evidence is needed only to take an object: one of this
-/// stack and stage is another generation's when that generation's field
-/// manager set its owner annotation, and the engine decides from its rows
-/// whether a resource still holds it or it was let go. Copied annotations
-/// are no such evidence, and the object is anyone's. A namespace takes
-/// everything in it with it, so one that Spelter did not write is never
-/// taken over.
 fn holder(
     manifest: &Manifest,
     object: &DynamicObject,
@@ -526,7 +468,6 @@ fn holder(
     match annotations.get(OWNER) {
         Some(instance) if annotations.contains_key(STACK) && written_by(object, instance) => {
             if instance == owner.instance {
-                // Written for this generation, with another UID.
                 Holder::Foreign
             } else {
                 Holder::Generation(instance.clone())
@@ -543,12 +484,6 @@ fn holder(
     }
 }
 
-/// Take back an object that this stack released: its earlier
-/// generation's field manager becomes this one's, so that applying the
-/// same fields again is no conflict with itself, and its owner annotation
-/// names this generation. One write, pinned to the UID and revision that
-/// the adoption checked: if it is refused, the object is as it was, and
-/// the earlier generation's evidence with it.
 async fn take_back(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -581,8 +516,6 @@ async fn take_back(
             operations.push(json!({"op":"replace","path":path,"value":manager}));
         }
     }
-    // The annotation this write changes is set under this generation's
-    // manager, which is the evidence that it wrote it.
     let params = PatchParams {
         field_manager: Some(manager),
         ..PatchParams::default()
@@ -596,8 +529,6 @@ async fn take_back(
     .map_err(classify)
 }
 
-// Report the path in the admission projection without disclosing a
-// substituted command argument, environment value or credential reference.
 fn differing_field(before: &Value, after: &Value) -> String {
     match (before, after) {
         (Value::Object(a), Value::Object(b)) => {
@@ -618,15 +549,10 @@ fn differing_field(before: &Value, after: &Value) -> String {
     String::new()
 }
 
-/// The declared manifest with what the API server fills in by default,
-/// such as a claim template's volume mode: a dry run that creates the
-/// object records, under the request's own field manager, every field the
-/// request set once defaulting is done and before admission runs, and the
-/// values the server gave them. What admission changed is not recorded
-/// under any manager, and a field the program declared keeps its declared
-/// value: neither is taken for a default. A mutation of a field that the
-/// server defaults and the program does not declare is not told from the
-/// default.
+/// A dry run that creates an object records, under the request's own field
+/// manager, every field the request set once defaulting is done and before
+/// admission runs, and the values the server gave them. What admission
+/// changed is not recorded under any manager.
 async fn defaulted(api: &Api<DynamicObject>, manifest: &Manifest, instance: &str) -> Result<Value> {
     let manager = format!("spelter-{instance}");
     let mut desired = manifest.as_json().clone();
@@ -661,7 +587,6 @@ async fn defaulted(api: &Api<DynamicObject>, manifest: &Manifest, instance: &str
     Ok(declared)
 }
 
-/// Add to `declared` what `server` has where `declared` has nothing.
 fn fill(declared: &mut Value, server: &Value) {
     match (declared, server) {
         (Value::Object(declared), Value::Object(server)) => {
@@ -684,8 +609,6 @@ fn fill(declared: &mut Value, server: &Value) {
     }
 }
 
-/// `value` with only the fields that `fields`, a merged `fieldsV1` record,
-/// names. A field named with nothing beneath it is kept whole.
 fn keep(value: &Value, fields: &Value) -> Value {
     let Some(names) = fields.as_object() else {
         return value.clone();
@@ -718,8 +641,6 @@ fn keep(value: &Value, fields: &Value) -> Value {
     }
 }
 
-/// Whether a `fieldsV1` key names this item of a list: by its key fields,
-/// its value or its index.
 fn names_item(name: &str, item: &Value, index: usize) -> bool {
     if let Some(keys) = name.strip_prefix("k:") {
         let Ok(Value::Object(keys)) = serde_json::from_str::<Value>(keys) else {
@@ -736,12 +657,6 @@ fn names_item(name: &str, item: &Value, index: usize) -> bool {
     }
 }
 
-/// Whether admission left what the program declares as declared: refused
-/// with the first field it changed. What the API server fills in by
-/// default is asked of the server only where the declared fields alone
-/// differ, and only for a field whose default Spelter does not know: the
-/// server's answer went through the same admission, so a policy that
-/// changes a field the server defaults would pass as that default.
 async fn admitted(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -760,8 +675,6 @@ async fn admitted(
     check_admission(manifest, declared.as_ref(), live)
 }
 
-/// [`admitted`], as a yes or a no. A refusal is a no; a failed read is an
-/// error.
 async fn admission_holds(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -775,8 +688,6 @@ async fn admission_holds(
     }
 }
 
-/// Whether the admitted object `live` has what the projection `declared`
-/// of the program's object has, with its known defaults.
 fn check_admission(manifest: &Manifest, declared: Option<&Value>, live: &Value) -> Result<()> {
     use crate::inspect::{admission_fields, without_token};
     let declared = declared.cloned();
@@ -806,8 +717,6 @@ fn attributes(
     let live = serde_json::to_value(object)?;
     let data = project(&manifest.0, &live);
     let rolled = live["spec"]["template"]["metadata"]["annotations"][SECRETS].as_str();
-    // Keep ownership observable so an operator can still remove the object.
-    // A changed control must participate even if all declared fields match.
     let digest = if !admitted {
         crate::sha(&serde_json::to_vec(&(
             "admission changed",
@@ -815,7 +724,6 @@ fn attributes(
             crate::inspect::admission_fields(&live),
         ))?)
     } else if secrets.is_some() && secrets != rolled {
-        // A Secret changed after the pods started. Plan another rollout.
         crate::sha(&serde_json::to_vec(&("secrets changed", data))?)
     } else {
         crate::sha(&serde_json::to_vec(&data)?)
@@ -828,13 +736,10 @@ fn attributes(
             .clone()
             .ok_or_else(|| Error::invalid("Kubernetes did not return a UID"))?,
         digest,
-        // A failed rollout must still be observable and deletable.
         ready: readiness(manifest, object).unwrap_or(false),
     })
 }
 
-/// Create or update the object. An update that Kubernetes refuses as
-/// invalid returns the refusal, so planning can decide what to do.
 async fn submit(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -856,8 +761,6 @@ async fn submit(
                 manifest.key()
             )));
         }
-        // Never take a field from another manager. The resourceVersion
-        // turns a race between our ownership check and the PATCH into 409.
         let (Some(mut version), Some(uid)) = (current.resource_version(), &current.metadata.uid)
         else {
             bail!("{} has no resourceVersion or UID", manifest.key());
@@ -892,8 +795,6 @@ async fn submit(
             }
         }
     } else {
-        // POST rather than an upsert. If someone occupied the target after
-        // GET, creation must fail without modifying their object.
         let params = PostParams {
             dry_run,
             field_manager: Some(manager),
@@ -911,13 +812,8 @@ async fn submit(
     Ok(Ok(object))
 }
 
-/// Validate a replacement while an earlier generation still holds the name,
-/// or an object this stack let go and takes back. A server-generated name
-/// lets the API server and admission check the whole object as a create,
-/// and returns it for the admission check. A definition's name is its
-/// plural and group, and an API service's its version and group, so no
-/// generated name can stand in for them: they are checked as they are
-/// applied. Neither is ever replaced, so this is only a take-back.
+/// A definition's name is its plural and group, and an API service's its
+/// version and group.
 async fn validate_fresh(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -950,9 +846,7 @@ async fn validate_fresh(
 }
 
 // Kubernetes considers POST (Update) and SSA (Apply) separate managers,
-// even with identical names. Transfer just *our* POST entry, atomically,
-// while it still belongs to the exact revision returned by the server.
-// A lost acknowledgement is safe. Every retry inspects the live entry.
+// even with identical names.
 async fn finish_create(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
@@ -1010,7 +904,6 @@ async fn finish_create(
         {
             Ok(updated) => object = updated,
             // Controllers can write status immediately, particularly on CRDs.
-            // Retry only when a read confirms the revision really did advance.
             Err(kube::Error::Api(status)) if matches!(status.code, 409 | 422) => {
                 let fresh = api.get(manifest.name()).await.map_err(classify)?;
                 if fresh.metadata.resource_version == object.metadata.resource_version {
@@ -1041,10 +934,6 @@ fn without_status(mut object: DynamicObject) -> DynamicObject {
     object
 }
 
-/// A write pinned to a revision of `seen` was refused. Controllers report
-/// status in between, particularly while pods start or crash. If only that
-/// changed, the revision to pin next, or none if the object has gone.
-/// Anything else is the refusal.
 async fn status_only(
     api: &Api<DynamicObject>,
     seen: &DynamicObject,
@@ -1064,10 +953,9 @@ async fn status_only(
     Ok(version)
 }
 
-/// Set the `orphan` finalizer on a definition, so that what names it as
-/// owner stays when it goes: the API server does not honour
-/// `propagationPolicy: Orphan` on a definition's deletion, and the garbage
-/// collector acts on the finalizer whoever set it. See
+/// The API server does not honour `propagationPolicy: Orphan` on a
+/// definition's deletion, and the garbage collector acts on the `orphan`
+/// finalizer whoever set it. See
 /// <https://kubernetes.io/docs/concepts/architecture/garbage-collection/#orphaned-dependents>.
 async fn orphaning(api: &Api<DynamicObject>, object: &DynamicObject) -> Result<DynamicObject> {
     let finalizers = object.metadata.finalizers.as_deref().unwrap_or_default();
@@ -1146,7 +1034,6 @@ async fn delete_revision(
 }
 
 impl Kubernetes {
-    /// Poll `done` until it holds, for at most the provider's timeout.
     pub(crate) async fn until<F: Future<Output = Result<bool>>>(
         &self,
         what: &str,
@@ -1168,10 +1055,6 @@ impl Kubernetes {
         Ok(())
     }
 
-    /// The current version of each Secret that a long-running pod template
-    /// reads, as one digest. A new version must change the template to reach
-    /// running pods. Only names, UIDs and resourceVersions enter the digest,
-    /// never anything derived from a Secret's data.
     async fn secret_versions(&self, manifest: &Manifest) -> Result<Option<String>> {
         let names = secret_names(manifest);
         let Some(namespace) = manifest.namespace().filter(|_| !names.is_empty()) else {
@@ -1217,7 +1100,6 @@ impl Kubernetes {
                 )));
             }
             let ready = match readiness(manifest, &object) {
-                // A failed Job says why, from what its container wrote.
                 Err(_) if manifest.kind() == "Job" && manifest.group_version().0 == "batch" => {
                     let failed = condition(&object.data["status"], "Failed", "True");
                     let reason = failed
@@ -1227,7 +1109,6 @@ impl Kubernetes {
                 }
                 ready => ready,
             };
-            // Never blame the new revision for the crashes of the one before.
             if let Some(restarts) = restarts
                 && observed(&object)
             {
@@ -1327,7 +1208,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
     /// What Kubernetes deletes along with the object: everything in a
     /// namespace, a definition's custom resources, the claims that go
     /// with a StatefulSet or follow from the object through owner
-    /// references, and a claim's volume. See `contents.rs`.
+    /// references, and a claim's volume.
     async fn contents(&self, request: Delete<'_, R>) -> Result<spelter::Contents> {
         self.contents_of(
             request.props,
@@ -1383,14 +1264,11 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 manifest.key()
             )));
         }
-        // A planned namespace is not created by dry-run. Defer validation
-        // only for its children, then repeat when planning under the lock.
+        // A planned namespace is not created by dry-run.
         let waiting_for_ns = current.is_none()
             && manifest
                 .namespace()
                 .is_some_and(|ns| props.after.iter().any(|dep| dep == ns));
-        // The generation being replaced keeps the name until it is deleted
-        // first. Any other owner was refused by the engine or by apply.
         let replacing = !req.adopting
             && req.prior.is_none()
             && current.as_ref().is_some_and(|object| {
@@ -1399,11 +1277,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                     .get(OWNER)
                     .is_some_and(|owner| owner != req.identity.instance)
             });
-        // An adoption runs the server-side apply that the deploy will run,
-        // so that a field another manager holds, or an admission policy,
-        // refuses it now. Taking back what this stack let go first gives
-        // the earlier generation's fields to this one, so the dry run
-        // applies as that generation's manager.
         let manager = match &current {
             Some(object) if req.adopting => {
                 match holder(manifest, object, req.identity.into(), None) {
@@ -1413,7 +1286,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             }
             _ => req.identity.instance.to_owned(),
         };
-        // What the server would leave, by its dry run.
         let mut dry = None;
         if replacing {
             validate_fresh(&api, manifest, req.identity.into()).await?;
@@ -1458,8 +1330,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                             .iter()
                             .all(|cause| recreatable(manifest, &live, cause))
                     {
-                        // The plan's changed props name the fields. The same name
-                        // cannot exist twice, so the old object goes first.
                         return Ok(
                             Forecast::<R>::replace_delete_first().know(|out| &out.name, &name)
                         );
@@ -1523,10 +1393,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let secrets = self.secret_versions(manifest).await?;
         let secrets = secrets.as_deref();
         if let Some(object) = &current {
-            // Adoption takes the object that planning observed, held by the
-            // same holder it found: one that no Spelter stack wrote, or one
-            // that another generation of this stack and stage wrote and the
-            // engine found no resource holding.
             let unchanged = req
                 .attrs
                 .is_some_and(|attrs| object.metadata.uid.as_deref() == Some(&attrs.uid));
@@ -1540,7 +1406,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 )));
             }
             if adopting && let Holder::Generation(earlier) = &holder {
-                // What planning checked, again, before the take-back writes.
                 submit(
                     &api,
                     manifest,
@@ -1564,8 +1429,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             (None, None)
         };
         let rolling = rolling_deployment(manifest);
-        // A planned namespace or CRD may not have existed during review.
-        // Re-run admission against the exact object version about to change.
         let write = async |dry_run| {
             let owner = req.identity.into();
             let manager = req.identity.instance;
@@ -1585,15 +1448,12 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         if let Some(left) = &left
             && !rolling
         {
-            // recreate(): the old pods stop before the new ones start.
             self.release(manifest, left, true).await?;
         }
         let mut object = write(false).await?;
         let count = left.iter().flat_map(|(_, sets)| sets);
         let count: i32 = count.filter_map(|set| set.spec.as_ref()?.replicas).sum();
         if current.is_none() && count > 1 && manifest.as_json()["spec"]["replicas"].is_null() {
-            // Through the scale subresource, so that the stack does not own
-            // the count. finish_create removes the entry this writes.
             let params = PatchParams {
                 field_manager: Some(format!("spelter-{}", req.identity.instance)),
                 ..Default::default()
@@ -1616,7 +1476,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             )
             .await?;
         if rolling && left.is_some() {
-            // Listed again: the new Deployment may have adopted some.
             let left = self.left_behind(manifest, req.identity.into()).await?;
             self.release(manifest, &left, false).await?;
         }
@@ -1629,18 +1488,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         }
         let manifest = &req.props.manifest;
         let api = self.api(manifest).await?;
-        // Replacing a rolling Deployment, for example to change its selector,
-        // must not take its Service down. Its pods keep serving until the
-        // replacement is available. A Recreate Deployment stops first. The
-        // engine says whether a replacement follows. A removal or a destroy
-        // takes the pods with it.
         let handover =
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
-        // What names a cluster-scoped object as owner can be in any
-        // namespace, and a plan does not read them all: nothing follows
-        // it. A namespace still takes what is in it: its own finalization
-        // deletes that, whatever the policy, and only what names it as
-        // owner outside it stays.
+        // What names a cluster-scoped object as owner can be in any namespace.
+        // A namespace's own finalization deletes what is in it, whatever the policy.
         let cluster = manifest.namespace().is_none();
         if let Some(object) = existing(&api, manifest.name()).await? {
             if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
@@ -1667,8 +1518,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 } else {
                     object.clone()
                 };
-                // What could not be looked into in the namespace does not
-                // follow: it and what goes with it are deleted one by one.
                 let alone = match (manifest.namespace(), revision.metadata.uid.as_deref()) {
                     (Some(namespace), Some(uid)) if !handover => {
                         let what = (group, manifest.kind(), manifest.name(), uid);
@@ -1691,7 +1540,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             .await?;
         }
         if deployment(manifest) && !handover {
-            // Including what an earlier, failed replacement left serving.
             let left = self.left_behind(manifest, req.identity.into()).await?;
             self.release(manifest, &left, true).await?;
         }
@@ -1795,7 +1643,6 @@ mod admission {
 
     #[test]
     fn refusals_are_described_by_field_without_values() -> Result<()> {
-        // A webhook's message, or the API server's, that repeats what was sent.
         let echo = "TOKEN=plain-env-value 70000";
         let cases = [
             (
@@ -1810,7 +1657,6 @@ mod admission {
                 "spec.template.spec.containers[0].ports[0].containerPort",
                 "containerPort: invalid value",
             ),
-            // The API server's own rules are quoted, but not past their first line.
             (
                 "422 Invalid",
                 "FieldValueForbidden",
@@ -1864,8 +1710,6 @@ mod admission {
         Ok(())
     }
 
-    /// An admission policy's denial names no field: the refusal says which
-    /// policy denied it and why, and never lists empty fields.
     #[test]
     fn a_policy_denial_says_which_policy_and_why() -> Result<()> {
         let denial = "ValidatingAdmissionPolicy 'freeze-owner' with binding 'freeze-owner' denied request: the owner annotation of shop is frozen";
@@ -1895,7 +1739,6 @@ mod admission {
 
     #[test]
     fn only_listed_kinds_and_fields_are_recreated() -> Result<()> {
-        // apiVersion, kind, Service type or Job condition, cause, recreated
         let cases = "
             v1 Service ClusterIP FieldValueInvalid spec.clusterIPs[0] yes
             v1 Service NodePort FieldValueInvalid spec.clusterIPs[0] no

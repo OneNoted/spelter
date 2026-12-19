@@ -1,5 +1,3 @@
-//! Select a container runtime once for a disposable cluster. A daemon can
-//! become unavailable after cluster creation. Never switch during cleanup.
 use std::{env, process::Stdio, time::Duration};
 
 use spelter::{Result, bail};

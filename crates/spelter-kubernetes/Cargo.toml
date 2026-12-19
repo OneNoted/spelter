@@ -10,29 +10,17 @@ license.workspace = true
 spelter.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Object names and configuration digests are the same in the running pod.
 sha2 = "0.11"
-# A pod serves an HTTP handler's routes, drains on SIGTERM and answers its
-# readiness probe.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["net"] }
-# One listening socket for IPv6 and IPv4, so a pod serves on a cluster of
-# either family or both.
 socket2 = "0.6"
 
-# What only a deploy needs. The image build sets `--cfg spelter_function`,
-# and then the pod's binary has no Kubernetes client, no image packing and
-# no cluster credentials.
 [target.'cfg(not(spelter_function))'.dependencies]
 base64 = "0.22.1"
 serde_yaml_ng = "0.10"
-# Select an explicit TLS provider even when another crate enables ring.
 kube = { version = "=5.0.0", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs", "jsonpatch"] }
 k8s-openapi = { version = "0.29", features = ["v1_34"] }
-# Lists what is in a namespace, kind by kind, at once, and shares one read
-# of it between the deletions a plan asks about together.
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
-# Counts the requests a client makes, to say what a read costs.
 tower = { version = "0.5", default-features = false }
 tokio = { version = "1", features = ["fs", "process", "sync", "time", "macros", "io-util"] }
 tempfile = "3"
@@ -40,7 +28,6 @@ tar = { version = "0.4", default-features = false }
 flate2 = "1"
 getrandom = "0.4"
 memchr = "2.8"
-# Mozilla's root certificates for images, pinned by Cargo.lock.
 webpki-root-certs = "1"
 
 [dev-dependencies]

@@ -1,5 +1,3 @@
-//! A Kubernetes object as the program declares it. The running pod has
-//! these too: the program that declares them runs there to find its code.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spelter::{Data, Declaration, Error, Input, RemovalPolicy, Resource, Result, bail};
@@ -7,9 +5,7 @@ use spelter::{Data, Declaration, Error, Input, RemovalPolicy, Resource, Result, 
 use crate::Kubernetes;
 
 pub(crate) const OWNER: &str = "spelter.run/owner";
-/// The stack and stage that wrote an object, as `stack/stage`. Kubernetes
-/// copies a Deployment's annotations onto its ReplicaSets, so what a
-/// replaced Deployment left running can be told apart from another stack's.
+// Kubernetes copies a Deployment's annotations onto its ReplicaSets.
 pub(crate) const STACK: &str = "spelter.run/stack";
 /// A single, public object with a stable name. There is deliberately no
 /// constructor for Secret bodies. Use a secretKeyRef or a mounted volume.
@@ -189,10 +185,6 @@ impl Manifest {
     }
 }
 
-/// The physical address of a Kubernetes object: its API group, kind,
-/// namespace and name, without the version. An object's own address and
-/// the address of one found going with another are both made here, so the
-/// engine can match them exactly.
 pub(crate) fn key(group: &str, kind: &str, namespace: Option<&str>, name: &str) -> String {
     format!(
         "{}/{kind}/{}/{name}",
@@ -202,11 +194,6 @@ pub(crate) fn key(group: &str, kind: &str, namespace: Option<&str>, name: &str) 
 }
 
 impl Manifest {
-    /// Whether deleting the object loses what cannot be recreated: a
-    /// claim's or a volume's data, a StatefulSet's claims, every custom
-    /// resource of a definition, or everything in a namespace. An object
-    /// that Helm would keep, marked `helm.sh/resource-policy: keep`, is
-    /// kept too.
     pub(crate) fn holds_data(&self) -> bool {
         let keep = self.0["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep";
         keep || matches!(
@@ -220,15 +207,6 @@ impl Manifest {
         )
     }
 
-    /// Why this object cannot take the place of `before`, the object last
-    /// deployed under the same ID, or `None` if it can. An ID names one
-    /// object, and a replacement deletes or keeps the old object by the new
-    /// one's removal policy. That is right only where neither holds data:
-    /// a change of name, namespace, kind or API group of an object that
-    /// holds data is refused, and so is a change of kind into one that
-    /// does. What can be recreated is still replaced, such as a Job whose
-    /// name follows its template, a renamed ConfigMap or a Deployment that
-    /// becomes a Job.
     pub(crate) fn succeeds(&self, before: &Manifest) -> Option<Error> {
         let same_kind =
             self.kind() == before.kind() && self.group_version().0 == before.group_version().0;
@@ -322,8 +300,6 @@ impl IntoManifest for Input<Manifest> {
 }
 
 impl Object {
-    /// Whether it is kept on removal where neither it nor its scope says,
-    /// for a namespace that knows what is declared in it.
     pub(crate) fn kept_by_default(mut self, kept: bool) -> Self {
         self.holds_data = kept;
         self
@@ -396,9 +372,6 @@ pub struct ObjectAttrs {
     pub ready: bool,
 }
 
-/// A resource that is one Kubernetes object, with the provider of
-/// [`Object`]: an object, and a workload once it has its manifest. Not
-/// nameable outside this crate, so only its own types have it.
 #[doc(hidden)]
 pub trait ObjectKind:
     Resource<Props = ObjectProps, Attrs = ObjectAttrs, Provider = Kubernetes>
@@ -419,8 +392,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Which changes under one ID stay a replacement, and which are refused
-    /// because one side holds data.
     #[test]
     fn a_replacement_is_refused_where_either_object_holds_data() {
         let claim = |name| object("v1", "PersistentVolumeClaim", name);

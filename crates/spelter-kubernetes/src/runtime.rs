@@ -1,6 +1,3 @@
-//! What a pod runs: the program that declared its workload, which finds
-//! the workload's handler by the ID the provider gave the pod and runs it
-//! with its fields connected.
 use std::{future::Future, path::PathBuf, sync::Arc, task::Poll};
 
 use axum::{
@@ -14,10 +11,7 @@ use spelter::{Bindings, Result, Run, bail, futures::future::LocalBoxFuture};
 
 use crate::{Pod, connect};
 
-/// The provider sets this to a file on a pod volume for a process without
-/// a port. The process creates the file once it is running.
 pub(crate) const READY_FILE: &str = "SPELTER_READY";
-/// The argument of the exec readiness probe that checks the file.
 pub(crate) const READY_PROBE: &str = "--spelter-ready";
 
 /// Resolves when Kubernetes asks the pod to stop, with SIGTERM, or on
@@ -30,14 +24,9 @@ pub async fn shutdown() {
     }
 }
 
-/// An HTTP handler: what it is given, to the routes it serves.
 pub(crate) type Serve<B> = Box<dyn FnOnce(B) -> LocalBoxFuture<'static, Result<Router>> + Send>;
-/// A process: what it is given, to its run.
 pub(crate) type Process<B> = Box<dyn FnOnce(B) -> LocalBoxFuture<'static, Result<()>> + Send>;
 
-/// Serve the handler's routes on `port` until the pod is asked to stop,
-/// then finish the requests in flight. A GET of `ready` answers 200 once
-/// the server is listening, unless the routes answer it themselves.
 pub(crate) fn serve<B: Bindings<Pod>>(
     name: String,
     handler: Serve<B>,
@@ -64,19 +53,14 @@ pub(crate) fn serve<B: Bindings<Pod>>(
     })
 }
 
-/// Listen on `port` for IPv6 and IPv4 at once, so a pod is reached, and
-/// its probes answered, on a cluster of either family or both. A node
-/// without IPv6 listens on IPv4 alone.
 fn listen(port: u16) -> std::io::Result<tokio::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     let open = |domain, address: SocketAddr| -> std::io::Result<std::net::TcpListener> {
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
         if domain == Domain::IPV6 {
-            // Whatever the node's default, take IPv4 on this socket too.
             socket.set_only_v6(false)?;
         }
-        // A restarted server takes its port back at once.
         socket.set_reuse_address(true)?;
         socket.bind(&address.into())?;
         socket.listen(1024)?;
@@ -88,7 +72,6 @@ fn listen(port: u16) -> std::io::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::from_std(listener)
 }
 
-/// Answer the readiness probe for routes that do not answer it.
 async fn readiness(State(path): State<Arc<str>>, request: Request, next: Next) -> Response {
     let probe = request.method() == Method::GET && request.uri().path() == &*path;
     let response = next.run(request).await;
@@ -98,21 +81,17 @@ async fn readiness(State(path): State<Arc<str>>, request: Request, next: Next) -
     response
 }
 
-/// Run a process. For a Deployment without a port, kubelet runs this same
-/// program with [`READY_PROBE`] to ask whether it is ready, and the process
-/// is ready once its fields are connected and its own code has started.
 pub(crate) fn process<B: Bindings<Pod>>(name: String, handler: Process<B>) -> Run {
     Box::new(move || {
         Box::pin(async move {
             if std::env::args().nth(1).as_deref() == Some(READY_PROBE) {
-                // Checked every probe period. Keep it to one stat call.
                 let ready =
                     std::env::var_os(READY_FILE).is_some_and(|path| PathBuf::from(path).exists());
                 return if ready { Ok(()) } else { bail!("not ready") };
             }
             eprintln!("Starting {name}");
             let mut ready = std::env::var_os(READY_FILE).map(PathBuf::from);
-            // The volume outlives a container restart. Never reuse a stale mark.
+            // The volume outlives a container restart.
             if let Some(path) = &ready
                 && let Err(error) = std::fs::remove_file(path)
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -152,7 +131,6 @@ mod tests {
         routes.oneshot(request).await.unwrap().status().as_u16()
     }
 
-    /// One listener answers on IPv4 and on IPv6, where the machine has it.
     #[tokio::test]
     async fn the_server_is_reached_over_ipv4_and_ipv6() {
         use tokio::{io::AsyncReadExt, io::AsyncWriteExt, net::TcpStream};
@@ -165,7 +143,6 @@ mod tests {
             }
         });
         let mut families = vec!["127.0.0.1"];
-        // Some sandboxes have no IPv6 loopback: then only IPv4 can be asked.
         if std::net::TcpListener::bind("[::1]:0").is_ok() {
             families.push("::1");
         }
@@ -188,7 +165,6 @@ mod tests {
             get(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "starting") }),
         );
         assert_eq!(status(own, "/ready").await, 503);
-        // A route that takes any path and finds nothing: the server is up.
         let slugs = Router::new().route(
             "/{slug}",
             get(|| async { axum::http::StatusCode::NOT_FOUND }),

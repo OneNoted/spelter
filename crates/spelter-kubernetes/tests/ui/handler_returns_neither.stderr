@@ -1,24 +1,24 @@
 error[E0277]: a Deployment's handler returns `Result<Router>` to be served or `Result<()>` to run until it ends, not `Result<std::string::String>`
-  --> tests/ui/handler_returns_neither.rs:10:39
-   |
-10 |     let _ = Deployment::new("worker").handler(greet);
-   |                                       ^^^^^^^ this handler's result chooses neither
-   |
-   = help: the trait `Returns` is not implemented for `std::string::String`
+ --> tests/ui/handler_returns_neither.rs:9:39
+  |
+9 |     let _ = Deployment::new("worker").handler(greet);
+  |                                       ^^^^^^^ this handler's result chooses neither
+  |
+  = help: the trait `Returns` is not implemented for `std::string::String`
 help: the following other types implement trait `Returns`
-  --> src/workload.rs
-   |
-   | impl Returns for Router {
-   | ^^^^^^^^^^^^^^^^^^^^^^^ `axum::routing::Router`
+ --> src/workload.rs
+  |
+  | impl Returns for Router {
+  | ^^^^^^^^^^^^^^^^^^^^^^^ `axum::routing::Router`
 ...
-   | impl Returns for () {
-   | ^^^^^^^^^^^^^^^^^^^ `()`
+  | impl Returns for () {
+  | ^^^^^^^^^^^^^^^^^^^ `()`
 note: required by a bound in `spelter_kubernetes::Deployment::<NoHandler>::handler`
-  --> src/workload.rs
-   |
-   | impl Deployment<NoHandler> {
+ --> src/workload.rs
+  |
+  | impl Deployment<NoHandler> {
 ...
-   |     pub fn handler<B, T, F, Fut>(self, handler: F) -> Deployment<B>
+  |     pub fn handler<B, T, F, Fut>(self, handler: F) -> Deployment<B>
 ...
-   |         T: Returns,
-   |            ^^^^^^^ required by this bound in `Deployment::<NoHandler>::handler`
+  |         T: Returns,
+  |            ^^^^^^^ required by this bound in `Deployment::<NoHandler>::handler`

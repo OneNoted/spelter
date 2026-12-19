@@ -88,7 +88,6 @@ pub trait Serves: crate::workload::Kind {}
 ///     pub Cleanup: Job<()> = Job::new("cleanup").handler(|_: ()| async { Ok(()) });
 /// }
 ///
-/// // A Job has no Service.
 /// fn call(_target: Service<Cleanup>) {}
 /// ```
 pub struct Service<S: Declare<Resource: Serves>> {
@@ -96,8 +95,6 @@ pub struct Service<S: Declare<Resource: Serves>> {
     marker: std::marker::PhantomData<fn() -> S>,
 }
 
-// The server itself can own non-cloneable clients. Its address can still
-// be shared by independent callers.
 impl<S: Declare<Resource: Serves>> Clone for Service<S> {
     fn clone(&self) -> Self {
         Self {
@@ -165,15 +162,9 @@ impl<S: Declare<Resource: Serves> + Default + 'static> Bindings<Pod> for Service
 }
 
 thread_local! {
-    /// The declared types that bindings named as `Service<T>`, by the
-    /// Service's name, since the namespace that adds the caller last took
-    /// them. A namespace reports a missing Service with the `ns.add` that
-    /// would declare it. `ns.add` asks for grants and takes these in one
-    /// synchronous call, so they are the caller's own.
     static NAMED: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-/// The declared types named as `Service<T>` since this was last called.
 pub(crate) fn named_services() -> BTreeMap<String, String> {
     NAMED.with_borrow_mut(std::mem::take)
 }

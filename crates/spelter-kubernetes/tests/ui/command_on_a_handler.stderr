@@ -1,7 +1,7 @@
 error[E0599]: no method named `command` found for struct `spelter_kubernetes::Deployment<()>` in the current scope
-  --> tests/ui/command_on_a_handler.rs:10:53
-   |
-10 |     let _ = Deployment::new("worker").handler(work).command(["sh", "-c", "true"]);
-   |                                                     ^^^^^^^ method not found in `spelter_kubernetes::Deployment<()>`
-   |
-   = note: the method was found for `spelter_kubernetes::Deployment`
+ --> tests/ui/command_on_a_handler.rs:9:53
+  |
+9 |     let _ = Deployment::new("worker").handler(work).command(["sh", "-c", "true"]);
+  |                                                     ^^^^^^^ method not found in `spelter_kubernetes::Deployment<()>`
+  |
+  = note: the method was found for `spelter_kubernetes::Deployment`

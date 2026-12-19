@@ -1,8 +1,3 @@
-//! An aggregated API whose service is not available, against a real
-//! cluster. It is its own test binary, run after the others: while the API
-//! service is down, every plan that deletes a namespaced object on the
-//! cluster could not look into what it serves.
-
 use std::process::Command;
 
 use serde_json::json;
@@ -30,7 +25,6 @@ fn kubectl(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// An API service, deleted when this goes.
 struct Down(String);
 
 impl Drop for Down {
@@ -52,11 +46,6 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// Finding 4. With an API service unavailable, discovery of its group is
-/// stale, and what it serves in a namespace could not be looked into: a
-/// destroy of the stage is refused without the program's word, saying
-/// what and why, and names it with the word. Once the service is back,
-/// nothing is said of it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_an_unavailable_api_serves_could_not_be_looked_into() -> Result<()> {
@@ -91,8 +80,6 @@ async fn what_an_unavailable_api_serves_could_not_be_looked_into() -> Result<()>
                 "service":{"name":"nothing","namespace":"default","port":443}}}),
     )?;
     kubectl(&["create", "-f", file.path().to_str().unwrap()]);
-    // Taken away however the test ends: while it is down, every plan on
-    // the cluster could not look into it.
     let down = Down(service.clone());
     wait_for("the API service to be unavailable", || {
         kubectl(&[

@@ -1,6 +1,3 @@
-//! A deliberately narrow executor experiment. Install this executable and its
-//! policy in a separate trusted environment. The project supplies only stdin.
-//! No application crate, launcher, Cargo project or plugins are loaded here.
 use std::io::{self, Read};
 use std::path::PathBuf;
 
@@ -26,9 +23,6 @@ impl Policy {
             .program(|_| async { Err::<(), _>(Error::invalid("authoring is disabled")) })
     }
 
-    /// The one free variable is a line of public text. Reconstruct the
-    /// entire permitted document using trusted code, including every flag,
-    /// output, expression, resource identity and provider selection.
     async fn accept(&self, document: &Document) -> Result<()> {
         document.check_closed()?;
         let props = document
@@ -56,8 +50,6 @@ impl Policy {
         Ok(())
     }
 
-    /// Explicitly exclude unrelated cleanup and replacements. A stage may
-    /// have older state even when its incoming declaration is restricted.
     fn authorize(&self, plan: &SavedPlan) -> Result<()> {
         let [change] = plan.changes() else {
             bail!("expected a single change");

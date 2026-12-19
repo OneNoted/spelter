@@ -1,28 +1,19 @@
-//! What a plan shows is exactly what the deploy deletes, against a real
-//! cluster: the cases a review proved by running, each named or refused
-//! as the four tiers say, and what reading a namespace costs.
-
 use super::*;
 use serde_json::Value;
 use spelter::RemovalPolicy;
 use spelter_kubernetes::{Manifest, Object};
 
-/// An owner reference to the object `kind/name` in `ns`, as a person
-/// writes it by hand.
 fn owned_by(ns: &str, api_version: &str, kind: &str, name: &str) -> Value {
     let plural = kind.to_lowercase();
     json!([{"apiVersion": api_version, "kind": kind, "name": name,
         "uid": uid(ns, &format!("{plural}/{name}"))}])
 }
 
-/// The owner reference of a cluster-scoped object.
 fn owned_by_cluster(api_version: &str, kind: &str, resource: &str, name: &str) -> Value {
     let uid = kubectl(&["get", resource, name, "-o", "jsonpath={.metadata.uid}"]);
     json!([{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid}])
 }
 
-/// A Deployment that idles, with a generic ephemeral volume whose claim
-/// template says only what a person would: no metadata, no volume mode.
 fn with_scratch(selector: &str) -> Value {
     let labels = json!({"app": "web", "tier": selector});
     json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"},
@@ -34,7 +25,6 @@ fn with_scratch(selector: &str) -> Value {
                     "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}}}]}}}})
 }
 
-/// The names of the claims in a namespace.
 fn claims(ns: &str) -> Vec<String> {
     in_ns(ns, "get pvc -o jsonpath={.items[*].metadata.name}")
         .split_whitespace()
@@ -297,7 +287,6 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
             "Namespace: this plan deletes core/Namespace/-/{ns}, which takes apps/StatefulSet/{ns}/db with it, and the plan keeps that object as db. Deploy Namespace with .retain() first, or deploy db with .destroy() first, so that it goes too"
         )
     );
-    // Removing the StatefulSet alone forgets it: no claim goes.
     let plan = app(false).plan(&options).await?;
     assert_eq!(plan.change("db").unwrap().action, Action::Forget);
     let claim = uid(&ns, "pvc/files-db-0");
@@ -305,8 +294,6 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert_eq!(uid(&ns, "pvc/files-db-0"), claim);
     assert!(present(&ns, "statefulset/db"));
-    // Now it is the stack's no longer, and the namespace's word takes it,
-    // named, with the claim the StatefulSet owns and its volume.
     let shown = app(false).plan_destroy(&options).await?.render(false);
     let volume = in_ns(&ns, "get pvc files-db-0 -o jsonpath={.spec.volumeName}");
     for address in [
@@ -488,7 +475,6 @@ async fn one_read_of_a_namespace_serves_every_deletion_in_it() -> Result<()> {
             .await?,
             [true]
         );
-        // Warm: the session and the discovery of the kinds declared.
         app.plan_destroy(&options).await?;
         let mut requests = Vec::new();
         let mut times = Vec::new();
@@ -516,7 +502,6 @@ async fn one_read_of_a_namespace_serves_every_deletion_in_it() -> Result<()> {
         app.destroy(&options).await?;
     }
     let (one, twelve) = (cost[0].1, cost[1].1);
-    // Each deletion reads its own object; none reads the namespace again.
     let per_deletion = (twelve - one) / 11;
     println!("each further deletion: {per_deletion} requests");
     assert!(per_deletion <= 4, "{cost:?}");

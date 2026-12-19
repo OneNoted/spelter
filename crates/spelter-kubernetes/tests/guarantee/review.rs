@@ -87,9 +87,6 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 40);
         for wait in [false, true] {
             let (t, a) = book.names();
-            // Long before: as long as the garbage collector may take to
-            // watch a kind, two of its 30-second discovery syncs and the
-            // first list, so that the deployer needs no wait.
             let defined = if wait {
                 vec![established(&t, "widgets"), Step::Sleep(65)]
             } else {
@@ -542,8 +539,6 @@ pub(super) fn more(book: &mut Book) {
                     json!({"metadata":{"ownerReferences":null}}),
                 )],
             ),
-            // Less than the review showed means gone already: a Secret that
-            // merely stops going stops the apply.
             "which the review showed going with it",
         );
         let (t, a) = book.names();
@@ -698,8 +693,6 @@ pub(super) fn more(book: &mut Book) {
                     "web".into(),
                     json!({"metadata":{"finalizers":["ingress.k8s.aws/resources"]}}),
                 ),
-                // The controller: drops its load balancer (nothing here),
-                // then lets the Ingress go.
                 Step::Controller(
                     "ingress".into(),
                     a.clone(),

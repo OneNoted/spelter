@@ -1,5 +1,3 @@
-//! Run only on a fresh cluster created by scripts/check kubernetes.
-
 use std::process::Command;
 
 use serde_json::json;
@@ -277,8 +275,7 @@ data:
         "ready"
     );
     assert!(app(false).plan(&options).await?.is_noop());
-    // Removing a CRD deletes every custom resource of its kind, anyone's,
-    // so a destroyed stage leaves it in place.
+    // Removing a CRD deletes every custom resource of its kind, anyone's.
     let plan = first.plan_destroy(&options).await?;
     let crd = plan
         .changes
@@ -320,7 +317,6 @@ async fn rust_binary_delivered_by_digest() -> Result<()> {
         )
         .contains("@sha256:")
     );
-    // The image is this package's program, which found the job by its ID.
     let logs = in_ns(&ns, "logs -l app.kubernetes.io/name=hello");
     assert!(logs.contains("hello from the image"), "{logs}");
     assert_eq!(app.drift(&opts).await?.exit_code(), 0);
@@ -469,9 +465,6 @@ async fn a_failed_rollout_can_be_corrected_in_place() -> Result<()> {
     let Err(error) = failed.deploy(&options).await else {
         panic!("a failed rollout was confirmed")
     };
-    // Either report is true. The crash check names the exit as soon as the
-    // container has run. On a busy node the pod may not have started within
-    // the progress deadline, and then the deadline is the whole story.
     let reason = error.to_string();
     assert!(
         reason.contains("exit code 2") || reason.contains("progress deadline"),
@@ -496,8 +489,6 @@ async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -
     let ns = format!("routes-{}", std::process::id());
     let name = ns.clone();
     let options = Options::stage("test");
-    // No pod or real credential is needed. Inspect a disabled deployment's
-    // template and the result of a real server-side dry run.
     let app = test_stack("routes", MemoryState::new()).program(move |cx| {
         let name = name.clone();
         async move {
@@ -533,8 +524,6 @@ async fn undeclared_credential_routes_are_drift_even_when_owned_fields_match() -
     app.destroy(&options).await?;
     assert_eq!(drift, 2, "missed a new Secret reference");
     let err = plan.unwrap_err().to_string();
-    // The program declares no environment, which is the same as an empty
-    // one: the field named is the list itself.
     assert!(
         err.contains("undeclared") && err.contains("containers.web.env"),
         "{err}"
@@ -679,7 +668,6 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
     serde_json::to_writer(&file, &autoscaler)?;
     kubectl(&["create", "-f", file.path().to_str().unwrap()]);
     wait_for("the autoscaler", || replicas() == "3");
-    // Readiness is observed, so a scale-up in progress is reported as drift.
     in_ns(&ns, "rollout status deploy/api --timeout=60s");
     let scaled = app(None, true);
     let plan = scaled.plan(&options).await?;
@@ -688,7 +676,6 @@ async fn replicas_chosen_by_kubectl_or_an_autoscaler_do_not_lock_the_stack() -> 
     assert_eq!(scaled.drift(&options).await?.exit_code(), 0);
     assert_eq!(replicas(), "3");
 
-    // An explicit count is a request to take the field from the autoscaler.
     let error = app(Some(1), false)
         .plan(&options)
         .await
@@ -732,8 +719,6 @@ async fn a_typed_worker_is_ready_only_once_its_bindings_connect() -> Result<()> 
                 }
             })
     };
-    // The client gives up within sixteen seconds and the process exits. An
-    // unready worker never counts as available, so the deploy cannot pass.
     let broken = app(true);
     let Err(error) = broken.deploy(&options).await else {
         panic!("a worker that cannot connect was reported healthy")
@@ -771,9 +756,6 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
         async move {
             let ns = Namespace::dedicated(&cx, name)?.destroy();
             ns.add(
-                // A deadline long enough that a busy machine starts
-                // the pod well inside it: the failure must come from
-                // the crash, long before the deadline.
                 Deployment::new("worker")
                     .image(ALPINE)
                     .progress_deadline_seconds(300)
@@ -804,9 +786,6 @@ async fn a_crashing_container_fails_the_rollout_with_its_last_log_lines() -> Res
     Ok(())
 }
 
-/// A Job that fails says why, from its container's last lines, as a
-/// Deployment does: an image's own output, and the SDK's message when the
-/// stack program fails as a Rust Job's pod starts.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_failed_job_says_why_with_its_last_log_lines() -> Result<()> {
@@ -980,8 +959,7 @@ spec:
     assert_eq!(next.drift(&options).await?.exit_code(), 0);
     assert!(next.plan(&options).await?.is_noop());
 
-    // An invalid template is reported by field. The API server's message
-    // repeats the submitted value, which must not reach the user.
+    // The API server's message repeats the submitted value.
     let invalid = {
         namespaced("invalid", MemoryState::new(), &ns, move |cx, name| {
             Namespace::existing(&cx, name).apply(
@@ -1013,7 +991,6 @@ async fn changes_that_would_delete_data_fail_the_plan_and_leave_the_object() -> 
     let ns = format!("keep-{}", std::process::id());
     let group = format!("{ns}.spelter.test");
     kubectl(&["create", "namespace", &ns]);
-    // An operator's custom resource that may never change a field.
     let definition = json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
         "metadata":{"name":format!("frozens.{group}")},
         "spec":{"group":group,"scope":"Namespaced","names":{"kind":"Frozen","plural":"frozens","singular":"frozen"},
@@ -1092,9 +1069,6 @@ async fn changes_that_would_delete_data_fail_the_plan_and_leave_the_object() -> 
     Ok(())
 }
 
-/// A change Kubernetes refuses in place is named first, even when a new
-/// object under the same name would be refused for another reason, here a
-/// full quota.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_change_refused_in_place_is_named_before_what_a_new_object_would_meet() -> Result<()> {
@@ -1131,10 +1105,6 @@ async fn a_change_refused_in_place_is_named_before_what_a_new_object_would_meet(
     Ok(())
 }
 
-/// What cannot be recreated is kept unless the program says otherwise: a
-/// claim the program moves to another ID, and on destroy, the namespace
-/// with the claims in it, one of which only Kubernetes created, and a
-/// definition with a custom resource someone else made of it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -> Result<()> {
@@ -1190,7 +1160,6 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
     )?;
     kubectl(&["create", "-f", theirs.path().to_str().unwrap()]);
 
-    // Moving the claim to another ID keeps the old one where it is.
     let moved = app("moved");
     let plan = moved.plan(&options).await?;
     assert_eq!(
@@ -1203,7 +1172,6 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
     moved.deploy(&options).await?;
     assert!(exists("pvc", "data") && exists("pvc", "moved"));
 
-    // Destroying the stage keeps all of it.
     let plan = moved.plan_destroy(&options).await?;
     for change in &plan.changes {
         let target = change.target.as_deref().unwrap_or_default();
@@ -1234,10 +1202,6 @@ async fn what_holds_data_is_retained_when_it_is_moved_or_its_stage_destroyed() -
     Ok(())
 }
 
-/// A namespace's word is its own: a claim in a namespace that may go with
-/// whatever it holds is still kept on removal, so destroying the stage is
-/// refused until the claim says `.destroy()` too. Then both go, and the
-/// plan says the data goes with the claim.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespace_that_may_go_takes_its_claims_and_the_plan_lists_them() -> Result<()> {
@@ -1293,9 +1257,6 @@ fn claim(name: &str) -> serde_json::Value {
         "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}})
 }
 
-/// Bind the claim `name` in `ns` to a volume, as a pod that uses it does,
-/// and return the volume's name: a claim nobody has used yet holds no
-/// data, and the volume it is bound to does.
 fn bind(ns: &str, name: &str) -> String {
     let pod = format!("binder-{name}");
     let overrides = json!({"spec":{"containers":[{"name":"binder","image":ALPINE,
@@ -1329,12 +1290,6 @@ fn present(ns: &str, object: &str) -> bool {
     !in_ns(ns, &format!("get {object} --ignore-not-found -o name")).is_empty()
 }
 
-/// An ID names one object. Turning a StatefulSet into a Deployment under
-/// its ID, or a Deployment into a StatefulSet, is refused, and the plan says
-/// to give the new object its own ID. Then the old object leaves the stack
-/// under the policy it was deployed with: the StatefulSet, which holds its
-/// claims, is kept, and the Deployment goes. A name change of what can be
-/// recreated is still a replacement.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn an_id_names_one_object_and_the_old_one_leaves_by_its_own_policy() -> Result<()> {
@@ -1358,8 +1313,6 @@ async fn an_id_names_one_object_and_the_old_one_leaves_by_its_own_policy() -> Re
                 "template":{"metadata":{"labels":labels(name)},"spec":{"containers":[
                     {"name":"web","image":ALPINE}]}}}})
     };
-    // 1: db is a StatefulSet and web a Deployment. 2: each is turned into
-    // the other under its ID. 3: each new object has its own ID.
     let app = |step: u8| {
         namespaced("kinds", state.clone(), &ns, move |cx, name| {
             let ns = Namespace::existing(&cx, name);
@@ -1431,11 +1384,6 @@ async fn an_id_names_one_object_and_the_old_one_leaves_by_its_own_policy() -> Re
     Ok(())
 }
 
-/// What holds data keeps its ID: a claim moved to another namespace, a
-/// StatefulSet renamed and a definition given another group are refused
-/// under one ID, a chart's renamed claim already has another. Under new
-/// IDs the old objects are kept, and going back takes them back with
-/// `--adopt`, as they were.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_holds_data_is_kept_under_its_old_id_and_taken_back() -> Result<()> {
@@ -1468,7 +1416,6 @@ async fn what_holds_data_is_kept_under_its_old_id_and_taken_back() -> Result<()>
         adopt: true,
         ..Options::stage("test")
     };
-    // 1: as first deployed. 2: changed under the same IDs. 3: under new IDs.
     let app = |step: u8| {
         let (first, second) = (first.clone(), second.clone());
         test_stack("table", state.clone()).program(move |cx| {
@@ -1576,9 +1523,6 @@ async fn what_holds_data_is_kept_under_its_old_id_and_taken_back() -> Result<()>
     Ok(())
 }
 
-/// A dedicated namespace's name cannot change under its ID, since it
-/// takes everything in it. Declared on a scope of its own, the new one has
-/// its own IDs, and the old one, which keeps nothing, goes.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespace_renamed_is_refused_under_one_id_and_moves_under_another() -> Result<()> {
@@ -1627,8 +1571,6 @@ async fn a_namespace_renamed_is_refused_under_one_id_and_moves_under_another() -
     Ok(())
 }
 
-/// A stage with nothing to keep goes with its namespace, as Links does,
-/// and deploys again as if it had never been there.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_stage_that_keeps_nothing_goes_with_its_namespace_and_deploys_again() -> Result<()> {
@@ -1662,9 +1604,6 @@ async fn a_stage_that_keeps_nothing_goes_with_its_namespace_and_deploys_again() 
     Ok(())
 }
 
-/// A stage with a claim keeps the claim and its namespace when it is
-/// destroyed. Deploying it again is refused until the deploy says
-/// `--adopt`, which takes both back with the data on the claim.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_kept_stage_is_taken_back_with_adopt_and_its_data() -> Result<()> {
@@ -1762,9 +1701,6 @@ async fn a_kept_stage_is_taken_back_with_adopt_and_its_data() -> Result<()> {
     Ok(())
 }
 
-/// A claim cannot change its name under one ID: the program gives the new
-/// claim its own ID and the old one is kept. Going back to the old ID finds
-/// the kept claim, which `--adopt` takes back as it was.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_claim_renamed_and_renamed_back_is_taken_back_with_adopt() -> Result<()> {
@@ -1818,9 +1754,6 @@ async fn a_claim_renamed_and_renamed_back_is_taken_back_with_adopt() -> Result<(
     Ok(())
 }
 
-/// A claim the program lets go says, wherever a plan shows it, that the
-/// data in its volume goes with it, on the volume's line: when the program
-/// opts out of keeping it, and when it is removed.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_claim_let_go_says_its_data_goes_with_it() -> Result<()> {
@@ -1879,9 +1812,6 @@ fn namespace_uid(ns: &str) -> String {
     kubectl(&["get", "namespace", ns, "-o", "jsonpath={.metadata.uid}"])
 }
 
-/// A plan that a namespace's deletion would make a liar of is refused:
-/// what the plan keeps, or never named, is in the namespace it deletes.
-/// The refusal names the namespace and what is in it, and nothing goes.
 async fn refused_and_nothing_goes(app: &spelter::App, ns: &str, objects: &[&str]) -> String {
     let options = Options::stage("test");
     let before: Vec<String> = objects.iter().map(|object| uid(ns, object)).collect();
@@ -1894,10 +1824,6 @@ async fn refused_and_nothing_goes(app: &spelter::App, ns: &str, objects: &[&str]
     error
 }
 
-/// Finding A, first route: a claim the program stops declaring is kept,
-/// and the namespace no longer knows of it. Destroying the stage would
-/// take it with the namespace, and its volume with its data: the plan is
-/// refused, naming both.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_claim_no_longer_declared_does_not_go_with_its_namespace() -> Result<()> {
@@ -1924,8 +1850,6 @@ async fn a_claim_no_longer_declared_does_not_go_with_its_namespace() -> Result<(
         "{shown}"
     );
     without.deploy(&options).await?;
-    // The claim's data is in the volume it is bound to, which the
-    // namespace's deletion would delete with it.
     let volume = bind(&ns, "data");
     let error = refused_and_nothing_goes(&without, &ns, &["pvc/data", "cm/page"]).await;
     for words in [
@@ -1940,10 +1864,6 @@ async fn a_claim_no_longer_declared_does_not_go_with_its_namespace() -> Result<(
     Ok(())
 }
 
-/// Finding A, second route: a claim declared through
-/// `Namespace::existing` beside the `Namespace::dedicated` of the same
-/// name. The dedicated value does not see it, the claim is kept, and the
-/// namespace would take it: the plan is refused, naming both.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_claim_declared_through_another_value_does_not_go_with_the_namespace() -> Result<()> {
@@ -1960,7 +1880,6 @@ async fn a_claim_declared_through_another_value_does_not_go_with_the_namespace()
             Ok(())
         })
     };
-    // The claim goes in once its namespace exists.
     app(false).deploy(&options).await?;
     let beside = app(true);
     beside.deploy(&options).await?;
@@ -1976,9 +1895,6 @@ async fn a_claim_declared_through_another_value_does_not_go_with_the_namespace()
     Ok(())
 }
 
-/// Finding A, third route: a ConfigMap that a retaining scope adds to the
-/// namespace. Its plan line says it is retained, so the namespace's
-/// deletion may not take it: the plan is refused, naming both.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_a_retaining_scope_adds_does_not_go_with_the_namespace() -> Result<()> {
@@ -2012,9 +1928,6 @@ async fn what_a_retaining_scope_adds_does_not_go_with_the_namespace() -> Result<
     Ok(())
 }
 
-/// A StatefulSet's claim is in the namespace and the stack never declared
-/// it. Its namespace goes only when declared to with `.destroy()`, and the
-/// plan then names the claim in what goes with it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_stateful_set_claim_goes_with_its_namespace_only_when_it_is_declared_to() -> Result<()> {
@@ -2062,8 +1975,6 @@ async fn a_stateful_set_claim_goes_with_its_namespace_only_when_it_is_declared_t
     Ok(())
 }
 
-/// Finding B: another stack's live object is refused while planning, with
-/// `--adopt` and without, before anything is written.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn another_stacks_object_is_refused_while_planning_even_with_adopt() -> Result<()> {
@@ -2101,10 +2012,6 @@ async fn another_stacks_object_is_refused_while_planning_even_with_adopt() -> Re
     Ok(())
 }
 
-/// Finding C: an object that another resource of the stage still holds is
-/// not called kept by an earlier deploy. A rename that forgot
-/// `renamed_from` is told so, and an object with annotations copied by
-/// hand is foreign.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_this_stage_still_holds_is_not_called_kept_earlier() -> Result<()> {
@@ -2147,7 +2054,6 @@ async fn what_this_stage_still_holds_is_not_called_kept_earlier() -> Result<()> 
     }
     assert_eq!(uid(&ns, "pvc/data"), data);
 
-    // Annotations copied from the claim onto a ConfigMap made by hand.
     let annotation = |key: &str| {
         kubectl(&[
             "-n",
@@ -2181,7 +2087,6 @@ async fn what_this_stage_still_holds_is_not_called_kept_earlier() -> Result<()> 
     );
     assert!(!error.contains("kept by an earlier"), "{error}");
 
-    // Said with renamed_from, the move keeps the object as it is.
     let moved = declared("moved", false, Some("data"));
     let plan = moved.plan(&options).await?;
     let shown = plan.render(false);
@@ -2294,7 +2199,6 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
     assert_eq!(env("TOKEN"), "first");
     let session = env("SESSION");
 
-    // Another owner updates the borrowed Secret in place.
     kubectl(&[
         "-n",
         &ns,
@@ -2318,7 +2222,6 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
     assert_eq!(env("SESSION"), session);
     assert!(first.plan(&options).await?.is_noop());
 
-    // Rotate the generated key without renaming it.
     let rotated = app(Some(1));
     let plan = rotated.plan(&options).await?;
     assert_eq!(plan.change("session").unwrap().action, Action::Replace);
@@ -2337,9 +2240,6 @@ async fn changed_and_rotated_secrets_reach_running_pods() -> Result<()> {
 const SERVE: &str =
     "trap 'exit 0' TERM; while :; do nc -l -p 8080 </dev/null >/dev/null & wait $!; done";
 
-/// The web workload as a namespace declared it before Spelter labelled its
-/// pods, under the same IDs: two rolling pods and a Service that selects
-/// them by name alone.
 fn unlabelled_web(ns: &str, state: &MemoryState) -> spelter::App {
     let name = ns.to_owned();
     test_stack("labels", state.clone())
@@ -2373,7 +2273,6 @@ fn unlabelled_web(ns: &str, state: &MemoryState) -> spelter::App {
         })
 }
 
-/// The same workload as a namespace adds it now, adjusted by `change`.
 fn labelled_web(
     ns: &str,
     state: &MemoryState,
@@ -2394,7 +2293,6 @@ fn labelled_web(
     })
 }
 
-/// The pods behind the web Service's ready endpoints.
 fn ready_endpoints(ns: &str) -> Vec<String> {
     kubectl(&[
         "-n",
@@ -2411,8 +2309,6 @@ fn ready_endpoints(ns: &str) -> Vec<String> {
     .collect()
 }
 
-/// The web pods, apart from an intruder, as (name, labelled by Spelter,
-/// being removed).
 fn web_pods(ns: &str) -> Vec<(String, bool, bool)> {
     let pods: serde_json::Value =
         serde_json::from_str(&in_ns(ns, "get pods -l app.kubernetes.io/name=web -o json")).unwrap();
@@ -2432,9 +2328,6 @@ fn web_pods(ns: &str) -> Vec<(String, bool, bool)> {
         .collect()
 }
 
-/// Exactly one generation: `count` labelled pods, nothing else running or
-/// stopping, no ReplicaSet without its Deployment, and a stack with nothing
-/// left to do.
 async fn one_generation(ns: &str, app: &spelter::App, count: usize) -> Result<()> {
     let options = Options::stage("test");
     wait_for("only the new pods and their ReplicaSets", || {
@@ -2471,7 +2364,6 @@ async fn spelter_labels_keep_foreign_pods_out_and_upgrade_without_downtime() -> 
     unlabelled_web(&ns, &state).deploy(&options).await?;
     wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
 
-    // A pod from another release that happens to share the common label.
     kubectl(&[
         "-n",
         &ns,
@@ -2497,7 +2389,6 @@ async fn spelter_labels_keep_foreign_pods_out_and_upgrade_without_downtime() -> 
         "{}",
         plan.render(false)
     );
-    // Watch the Service throughout the upgrade, apart from the intruder.
     let watching = Arc::new(AtomicBool::new(true));
     let lowest = Arc::new(AtomicUsize::new(usize::MAX));
     let watcher = {
@@ -2547,7 +2438,6 @@ async fn a_recreate_successor_stops_the_old_pods_before_its_own_start() -> Resul
     let options = Options::stage("test");
     unlabelled_web(&ns, &state).deploy(&options).await?;
     wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
-    // Rolling before, recreate() after, in the same deploy that replaces it.
     let new = labelled_web(&ns, &state, |web| web.recreate());
     let watching = Arc::new(AtomicBool::new(true));
     let overlapped = Arc::new(AtomicBool::new(false));
@@ -2573,8 +2463,6 @@ async fn a_recreate_successor_stops_the_old_pods_before_its_own_start() -> Resul
         !overlapped.load(Ordering::SeqCst),
         "an old pod ran beside a new one"
     );
-    // The count that kubectl or an autoscaler chose is kept, and nobody
-    // owns it, so declaring one later does not conflict with Spelter.
     one_generation(&ns, &new, 2).await?;
     let deployment: serde_json::Value = serde_json::from_str(&in_ns(
         &ns,
@@ -2594,9 +2482,6 @@ async fn a_recreate_successor_stops_the_old_pods_before_its_own_start() -> Resul
     Ok(())
 }
 
-/// The web Service, and a rolling Deployment that depends on it, so that a
-/// destroy deletes the Deployment while its Service still selects the pods.
-/// A rendered chart orders its objects this way.
 fn web_behind_its_service(ns: &str, state: &MemoryState, workload: bool) -> spelter::App {
     let name = ns.to_owned();
     test_stack("labels", state.clone())
@@ -2640,9 +2525,6 @@ fn web_replica_sets(ns: &str) -> usize {
     sets["items"].as_array().unwrap().len()
 }
 
-/// Only a replacement keeps the old pods serving. A Deployment that is
-/// removed, or whose stage is destroyed, takes its pods with it, even while
-/// a Service of its name still selects them.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_removed_deployment_takes_its_pods_while_its_service_still_selects_them() -> Result<()> {
@@ -2650,7 +2532,6 @@ async fn a_removed_deployment_takes_its_pods_while_its_service_still_selects_the
     kubectl(&["create", "namespace", &ns]);
     let options = Options::stage("test");
 
-    // Removed from the program. The Service stays.
     let state = MemoryState::new();
     web_behind_its_service(&ns, &state, true)
         .deploy(&options)
@@ -2665,7 +2546,6 @@ async fn a_removed_deployment_takes_its_pods_while_its_service_still_selects_the
     assert_eq!(service_only.drift(&options).await?.exit_code(), 0);
     service_only.destroy(&options).await?;
 
-    // Destroyed. The Deployment depends on the Service, so it goes first.
     let state = MemoryState::new();
     let both = web_behind_its_service(&ns, &state, true);
     both.deploy(&options).await?;
@@ -2688,7 +2568,6 @@ async fn new_pods_that_never_become_ready_leave_the_old_ones_serving() -> Result
     unlabelled_web(&ns, &state).deploy(&options).await?;
     wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
     let old = ready_endpoints(&ns);
-    // Runs, never listens, so it never becomes ready.
     let broken = labelled_web(&ns, &state, |web| {
         web.progress_deadline_seconds(12)
             .command(["sh", "-c", IDLE])
@@ -2716,8 +2595,6 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
     unlabelled_web(&ns, &state).deploy(&options).await?;
     wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
     let old = ready_endpoints(&ns);
-    // The test holds the old Deployment with a finalizer of its own, whose
-    // controller a plan cannot see: the program says it may go.
     stop_after_the_handover(
         &ns,
         &labelled_web(&ns, &state, spelter::ResourceExt::destroy),
@@ -2732,11 +2609,7 @@ async fn a_deploy_stopped_after_deleting_the_old_deployment_converges_on_the_nex
     Ok(())
 }
 
-/// Stop a deploy of `next` once it has deleted the web Deployment and left
-/// its ReplicaSets running without it, as if its process were killed.
 async fn stop_after_the_handover(ns: &str, next: &spelter::App) {
-    // Hold the old Deployment after its deletion so the deploy can be
-    // stopped exactly once its ReplicaSet is left without a controller.
     kubectl(&[
         "-n",
         ns,
@@ -2787,9 +2660,6 @@ async fn stop_after_the_handover(ns: &str, next: &spelter::App) {
     });
 }
 
-/// What one stack's replaced Deployment left running belongs to that
-/// stack. Another stack's Deployment of the same name, created and
-/// destroyed in the same namespace meanwhile, leaves it alone.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Result<()> {
@@ -2800,8 +2670,6 @@ async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Resu
     unlabelled_web(&ns, &state).deploy(&options).await?;
     wait_for("two endpoints", || ready_endpoints(&ns).len() == 2);
     let old = ready_endpoints(&ns);
-    // The test holds the old Deployment with a finalizer of its own, whose
-    // controller a plan cannot see: the program says it may go.
     stop_after_the_handover(
         &ns,
         &labelled_web(&ns, &state, spelter::ResourceExt::destroy),
@@ -2809,7 +2677,6 @@ async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Resu
     .await;
     assert_eq!(ready_endpoints(&ns), old, "the old pods stopped serving");
 
-    // Another stack takes the free name with a Deployment of its own.
     let other = namespaced("other", MemoryState::new(), &ns, move |cx, name| {
         let labels = json!({"app":"other"});
         Namespace::existing(&cx, name).apply(
@@ -2830,7 +2697,6 @@ async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Resu
         "another stack's destroy released them"
     );
 
-    // Their own stack releases them on its next deploy.
     let next = labelled_web(&ns, &state, |web| web);
     next.deploy(&options).await?;
     one_generation(&ns, &next, 2).await?;
@@ -2843,8 +2709,6 @@ async fn left_behind_replica_sets_are_released_only_by_their_own_stack() -> Resu
 #[ignore = "scripts/check kubernetes"]
 async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
     let ns = format!("image-{}", std::process::id());
-    // Supply the cluster's CA as an extra system root. The API server's
-    // certificate is not signed by a public authority.
     let authority = kubectl(&[
         "-n",
         "default",
@@ -2863,8 +2727,6 @@ async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
         let (name, roots) = (name.clone(), roots.clone());
         async move {
             let ns = Namespace::dedicated(&cx, name)?.destroy();
-            // The fixture's own program declares this job without the
-            // extra root, which the pod does not need to find it.
             let image = kubernetes_fixture::image().ca_certificates(roots);
             ns.add(
                 spelter_kubernetes::Job::new("probe")
@@ -2891,8 +2753,6 @@ async fn a_rust_image_has_system_roots_and_a_writable_tmp() -> Result<()> {
     Ok(())
 }
 
-// Use the same public fixture as an external provider. Inspect the live
-// objects independently through kubectl, including the superseded name.
 mod conformance {
     use super::*;
     use spelter::testing::{ProviderFixture, Revision, check_approvals, check_provider};
@@ -2958,8 +2818,6 @@ mod conformance {
         }
 
         async fn drift(&self) -> Result<()> {
-            // Dropping a field leaves it free for repair. Another manager
-            // claiming the field is a separate, deliberately failing test.
             kubectl(&[
                 "-n",
                 &self.0,
@@ -3077,8 +2935,6 @@ async fn admission_substitution(
         }
     });
     let (_, review) = app.save_plan(&options).await?;
-    // Change the cluster's admission policy *after* review. Only intercept
-    // creates inside this test's own, otherwise empty namespace.
     let policy = format!("{ns}.spelter.test");
     let api = "admissionregistration.k8s.io/v1";
     let rules = json!({"apiVersion":"v1","kind":"List","items":[
@@ -3101,7 +2957,6 @@ async fn admission_substitution(
     serde_json::to_writer(&file, &rules)?;
     let path = file.path().to_str().unwrap();
     kubectl(&["create", "-f", path]);
-    // Wait for the apiserver's policy cache independently of Spelter.
     let mut active = false;
     for _ in 0..50 {
         if kubectl(&[

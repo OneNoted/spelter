@@ -9,28 +9,18 @@ use spelter::{Handle, Output, RemovalPolicy, Resource, ResourceExt, Result, Scop
 
 use crate::{Manifest, Object, RandomSecret};
 
-/// Handles and public keys for resources in this namespace. Bindings use
-/// these to check a key or port while declaring, before reaching an API.
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub services: BTreeMap<String, Service>,
     pub secrets: BTreeMap<String, Keys<RandomSecret>>,
     pub configs: BTreeMap<String, Keys<Object>>,
-    /// ConfigMaps that another owner manages, borrowed by name.
     pub borrowed_configs: BTreeSet<String>,
-    /// The requested rotation of generated Secrets, by name.
     pub rotations: BTreeMap<String, u32>,
-    /// Jobs that the program's other workloads wait for.
     pub first: Vec<Handle<Object>>,
-    /// The declared types that callers bind as `Service<T>`, by the
-    /// Service's name: what to add when one is missing.
     pub named: BTreeMap<String, String>,
 }
 
 impl Catalog {
-    /// The Kubernetes name of a Secret. A generated Secret at rotation N
-    /// is a new object named `NAME.rN`, so that pods never see the old
-    /// value under the new name, even from kubelet's cache.
     pub(crate) fn secret_name(&self, name: &str) -> String {
         match self.rotations.get(name) {
             Some(rotation) if *rotation > 0 && self.secrets.contains_key(name) => {
@@ -97,15 +87,12 @@ pub struct Namespace {
     pub(crate) name: String,
     pub(crate) catalog: Arc<Mutex<Catalog>>,
     pub(crate) parent: Option<Handle<Object>>,
-    /// What the program chose for a dedicated namespace's removal. It is
-    /// declared once the program has finished, with this choice.
     removal: Arc<Mutex<Removal>>,
 }
 
 #[derive(Default)]
 struct Removal {
     chosen: Option<RemovalPolicy>,
-    /// Something declared in it is kept on removal.
     keeps: bool,
 }
 
@@ -139,15 +126,6 @@ impl Namespace {
             Manifest::new(json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name}}))?;
         let ns = Self::new(cx, name.clone(), Some(cx.reference::<Object>("Namespace")));
         let (scope, removal) = (at_caller(cx), ns.removal.clone());
-        // Everything declared in the namespace is declared while the
-        // program runs, before this. What a workload declares with it once
-        // the program has settled follows the workload.
-        //
-        // A namespace that something kept is declared in is kept too, so
-        // that a plan does not call that object kept while deleting it. A
-        // namespace said to go with whatever it holds speaks for itself
-        // alone: a plan that would delete it with something kept in it is
-        // refused, naming both.
         cx.on_settle(move || {
             let removal = removal.lock().unwrap();
             let namespace = Object::new("Namespace", manifest)
@@ -195,17 +173,12 @@ impl Namespace {
         self
     }
 
-    /// Note something declared in this namespace, with the policy it is
-    /// added with, as `Scope::add` decides it: one that is kept keeps the
-    /// namespace by default.
     pub(crate) fn note<R: Resource>(&self, resource: &R) {
         if self.cx.removal_of(resource) != RemovalPolicy::Destroy {
             self.removal.lock().unwrap().keeps = true;
         }
     }
 
-    /// An object declared in this namespace, noted. It keeps its own
-    /// removal policy, whatever the namespace's is.
     pub(crate) fn declared(&self, object: Object) -> Object {
         self.note(&object);
         object
@@ -215,8 +188,6 @@ impl Namespace {
     /// in a suffix when normalization might otherwise collapse two names.
     #[track_caller]
     pub fn stage(cx: &Scope) -> Result<Self> {
-        // A single dash is unambiguous only when neither part has one.
-        // Otherwise hash the delimited pair so a-b/c and a/b-c stay distinct.
         let (stack, stage) = (cx.stack(), cx.stage());
         let separator = if stack.contains('-') || stage.contains('-') {
             '/'
@@ -330,7 +301,6 @@ impl Namespace {
         Ok(handle)
     }
 
-    /// Declare an object in this namespace, on `cx`.
     #[track_caller]
     pub(crate) fn object(
         &self,
@@ -395,7 +365,6 @@ impl From<Applied> for Handle<Object> {
     }
 }
 
-/// The object with the removal policy the program chose for it.
 fn removal_policy(object: Object, policy: RemovalPolicy) -> Object {
     match policy {
         RemovalPolicy::Destroy => object.destroy(),
@@ -404,9 +373,6 @@ fn removal_policy(object: Object, policy: RemovalPolicy) -> Object {
     }
 }
 
-/// The scope, remembering the caller's source location for what is
-/// declared on it later, at the settle step. A deploy reports the location
-/// beside each resource. A pod's program reports nothing.
 #[track_caller]
 pub(crate) fn at_caller(cx: &Scope) -> Scope {
     #[cfg(not(spelter_function))]
@@ -415,8 +381,6 @@ pub(crate) fn at_caller(cx: &Scope) -> Scope {
     cx.clone()
 }
 
-/// The Kubernetes name of an object whose ID is its name. An ID that is
-/// not a valid name is refused rather than changed.
 pub(crate) fn named(kind: &str, id: &str) -> Result<String> {
     if !crate::manifest::dns_label(id) {
         bail!(

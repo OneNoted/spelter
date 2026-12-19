@@ -1,5 +1,3 @@
-//! Delivery to a private, disposable TLS registry (see scripts/check kubernetes).
-
 use spelter::{MemoryState, Options, Result, Stack};
 use spelter_kubernetes::{Kubernetes, RustImage};
 
