@@ -1,5 +1,3 @@
-//! Portable data, never a build command. The receiving job selects the
-//! destination, state and credentials independently of the artifact.
 use std::{fs, path::Path};
 
 use super::super::{WorkerScriptProps, split_bindings};
@@ -134,7 +132,6 @@ impl Release {
         if let Some(assets) = &assets {
             super::super::assets::Assets::read(assets)?;
         }
-        // What the module about to be released wants, from its own record.
         let checked = site.check_contract(&files[Path::new("index_bg.wasm")])?;
         let evidence = Evidence::new(&site, checked);
         Ok(Self {

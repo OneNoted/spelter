@@ -39,7 +39,6 @@ use serde::de::DeserializeOwned;
 pub struct DatabaseAttrs {
     /// The database's UUID, which a binding names.
     pub id: String,
-    /// Its name.
     pub name: String,
     /// The account it is in. `None` in local Wrangler.
     #[serde(default)]
@@ -49,7 +48,6 @@ pub struct DatabaseAttrs {
     pub read_replication: Option<bool>,
 }
 
-/// A D1 database.
 #[spelter::resource("Cloudflare.D1.Database", attrs = DatabaseAttrs, provider = crate::Cloudflare)]
 pub struct Database {
     /// The database's name, unique in the account. Generated from the

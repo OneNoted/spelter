@@ -1,21 +1,3 @@
-//! What a Worker is given, managed through Cloudflare's REST API: KV
-//! namespaces, queues, R2 buckets, D1 databases and Vectorize indexes,
-//! and the AI Search instances and Secrets Store secrets a stack looks up.
-//!
-//! None of these carries tags, so ownership follows from state and from the
-//! name. An object state recorded is known by its ID, or, for R2 and
-//! Vectorize, which have none, by its name and the time Cloudflare created
-//! it: one of the same name made by someone else after this stack's was
-//! deleted is not this stack's, even under a name Spelter generated.
-//! When state has no record, as after a create whose reply was lost, a
-//! name Spelter generated decides: it ends in the suffix of the instance
-//! the engine chose when it planned the create, and the engine records
-//! that instance before it asks for the object, so an object found under
-//! exactly that name is this resource's own. Anything else, such as an
-//! object found under a name the program fixed by hand, is not this
-//! stack's until a deploy adopts it. A domain is this stack's when it
-//! routes to a script that carries its Worker's owner tag.
-
 use std::collections::BTreeMap;
 use std::future::Future;
 
@@ -38,8 +20,6 @@ use crate::secrets_store::{Secret, SecretAttrs};
 use crate::vectorize::{Index, IndexAttrs, MetadataType};
 use crate::worker::{Domain, DomainAttrs};
 
-/// A name for a new object, from the stack, stage and ID: lowercase
-/// letters, digits and hyphens, as every one of these services accepts.
 fn generated(identity: Identity<'_>, max: usize) -> String {
     identity.physical_name_with(&NameOptions::default().lowercase().max_length(max))
 }
@@ -52,7 +32,6 @@ struct D1Record {
     read_replication: Option<Value>,
 }
 
-/// Every page of a list: `page` and `per_page` until a short page.
 pub(super) async fn pages<T: serde::de::DeserializeOwned>(
     api: &Api,
     path: &str,
@@ -77,34 +56,21 @@ pub(super) async fn pages<T: serde::de::DeserializeOwned>(
     Ok(all)
 }
 
-/// The lifecycle of one kind through the REST API. The provider's own
-/// flow, the same for every kind, adds the account and ownership.
 pub(crate) trait Remote: Resource {
-    /// The kind, in a physical key.
     const KIND: &'static str;
 
-    /// The name the object has.
     fn name(identity: Identity<'_>, props: &Self::Props) -> String;
 
-    /// True when Spelter generated the name, rather than the program
-    /// fixing it by hand.
     fn generated(props: &Self::Props) -> bool;
 
-    /// True when `found` is the object state recorded as `recorded`.
     fn same(found: &PublicAttrs<Self>, recorded: &PublicAttrs<Self>) -> bool;
 
-    /// Whether `recorded` tells this object from another of the same
-    /// name: by an ID, or a name and the time it was created. State
-    /// written before the time was recorded does not.
     fn identifies(_recorded: &PublicAttrs<Self>) -> bool {
         true
     }
 
-    /// What tells the object apart, in words: `ID …` or `created …`.
     fn identity(attrs: &PublicAttrs<Self>) -> String;
 
-    /// Whether the object says itself that it is this stack's, beside its
-    /// name and state. Only a domain can: by the script it routes to.
     fn vouches(
         _: &Api,
         _: &str,
@@ -114,16 +80,12 @@ pub(crate) trait Remote: Resource {
         async { Ok(false) }
     }
 
-    /// The address a rollback compares: the name, unless the object keeps
-    /// its identity when renamed.
     fn address(identity: Identity<'_>, props: &Self::Props) -> String {
         Self::name(identity, props)
     }
 
-    /// The name of an object as found.
     fn found_name(attrs: &PublicAttrs<Self>) -> &str;
 
-    /// Find the object, by what last identified it if that is known.
     fn find(
         api: &Api,
         account: &str,
@@ -138,7 +100,6 @@ pub(crate) trait Remote: Resource {
         props: &Self::Props,
     ) -> impl Future<Output = Result<PublicAttrs<Self>>> + Send;
 
-    /// Bring an existing object to the props.
     fn update(
         api: &Api,
         account: &str,
@@ -153,7 +114,6 @@ pub(crate) trait Remote: Resource {
         found: &PublicAttrs<Self>,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// What a plan can say before anything is created.
     fn forecast(
         request: &Planning<'_, Self>,
         name: &str,
@@ -162,8 +122,6 @@ pub(crate) trait Remote: Resource {
     ) -> Forecast<Self>;
 }
 
-/// The account a resource was deployed in must be the one the provider
-/// manages now: a changed account would leave the object behind.
 fn same_account(recorded: Option<&String>, account: &str) -> Result<()> {
     match recorded {
         Some(recorded) if recorded != account => Err(Error::conflict(format!(
@@ -210,10 +168,6 @@ impl Cloudflare {
         Ok(R::forecast(&request, &name, &account, forecast))
     }
 
-    /// Whether `found` is this resource's: the object state recorded,
-    /// when state can tell it from another of the same name; else one
-    /// under the name Spelter generated for this instance, or the object
-    /// recorded by name. One that vouches for itself is too.
     async fn owns<R: Remote>(
         api: &Api,
         account: &str,
@@ -344,8 +298,6 @@ impl Cloudflare {
     }
 }
 
-/// The error for an object found under the name of one state recorded,
-/// that is not that one: someone deleted this stack's and made another.
 fn replaced<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
     let recorded = recorded.filter(|recorded| R::identifies(recorded))?;
     let name = R::found_name(found);
@@ -359,8 +311,6 @@ fn replaced<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>
     })
 }
 
-/// The error for an object that exists under a name the program fixed by
-/// hand, and that nothing shows this stack created.
 fn not_ours<R: Remote>(name: &str) -> Error {
     Error::conflict(format!(
         "{} {name} already exists, and nothing shows that this stack created it: Cloudflare keeps no owner on it, and the name was fixed by hand rather than generated for this stack. If it is this stack's, for example after a deploy that lost Cloudflare's reply, deploy with --adopt to take it over",
@@ -432,8 +382,6 @@ impl Remote for Namespace {
     ) -> Result<Option<NamespaceAttrs>> {
         let path = format!("/accounts/{account}/storage/kv/namespaces");
         let mut all: Vec<KvRecord> = pages(api, &path, &[]).await?;
-        // A namespace is known by its ID once created; its title can change.
-        // The ID recorded can be that of an earlier, deleted namespace.
         let by_id = hint.and_then(|hint| all.iter().position(|ns| ns.id == hint.id));
         let found = by_id.or_else(|| all.iter().position(|ns| ns.title == name));
         Ok(found.map(|index| all.swap_remove(index).attrs(account)))
@@ -678,8 +626,7 @@ impl Remote for Bucket {
 
     remote_name!(BucketAttrs, name, 63);
 
-    /// A bucket has no ID beside its name; the time it was created tells
-    /// it from another of the same name.
+    /// An R2 bucket has no ID beside its name.
     fn same(found: &BucketAttrs, recorded: &BucketAttrs) -> bool {
         found.name == recorded.name
             && (recorded.created.is_none() || found.created == recorded.created)
@@ -696,8 +643,7 @@ impl Remote for Bucket {
         )
     }
 
-    /// The list of buckets comes in pages a cursor continues; every page
-    /// is read until the bucket is found or there are no more.
+    /// The list of buckets comes in pages a cursor continues.
     async fn find(
         api: &Api,
         account: &str,
@@ -771,8 +717,8 @@ impl Remote for Bucket {
         })
     }
 
-    /// Cloudflare refuses to delete a bucket that holds objects. The error
-    /// says so; Spelter never empties a bucket.
+    /// Cloudflare refuses to delete a bucket that holds objects, and the
+    /// error says so.
     async fn delete(api: &Api, account: &str, found: &BucketAttrs) -> Result<()> {
         api.delete(&format!("/accounts/{account}/r2/buckets/{}", found.name))
             .await
@@ -967,8 +913,7 @@ impl Remote for Index {
 
     remote_name!(IndexAttrs, name, 64);
 
-    /// An index has no ID beside its name; the time it was created tells
-    /// it from another of the same name.
+    /// A Vectorize index has no ID beside its name.
     fn same(found: &IndexAttrs, recorded: &IndexAttrs) -> bool {
         found.name == recorded.name
             && (recorded.created.is_none() || found.created == recorded.created)
@@ -1068,7 +1013,7 @@ impl Remote for Index {
             }
         }
         // Vectorize applies these changes later: each answers with the ID
-        // of a mutation. Report the index once it lists what was asked for.
+        // of a mutation.
         let mut pause = std::time::Duration::from_millis(250);
         while changed && metadata_indexes(api, account, name).await? != props.metadata_indexes {
             if pause > std::time::Duration::from_secs(8) {
@@ -1133,8 +1078,6 @@ impl DomainRecord {
     }
 }
 
-/// The active zone of the account that holds `hostname`, the hostname
-/// itself or the nearest name above it: its ID and name.
 async fn zone_for(api: &Api, account: &str, hostname: &str) -> Result<(String, String)> {
     #[derive(Deserialize)]
     struct Zone {
@@ -1198,8 +1141,6 @@ impl Remote for Domain {
         format!("ID {}", attrs.id)
     }
 
-    /// A domain is this stack's when it routes to a script that carries
-    /// the owner tag of the Worker it goes with.
     async fn vouches(
         api: &Api,
         account: &str,
@@ -1246,9 +1187,7 @@ impl Remote for Domain {
         valid_hostname(name)?;
         let (zone_id, zone_name) = zone_for(api, account, name).await?;
         // The reference lists `enabled` and `previews_enabled` as required,
-        // with defaults; they are sent as they should be, routing the
-        // hostname and no previews. Cloudflare issues the certificate after
-        // it answers, and a deploy does not wait for it.
+        // with defaults. Cloudflare issues the certificate after it answers.
         let path = format!("/accounts/{account}/workers/domains");
         let created: DomainRecord = api
             .send(api.request(Method::PUT, &path).json(&json!({
@@ -1297,7 +1236,6 @@ impl Remote for Domain {
     }
 }
 
-/// An existing AI Search instance, in the account's default namespace.
 pub(crate) async fn find_search_instance(
     cloud: &Cloudflare,
     request: Observe<'_, SearchInstance>,
@@ -1317,7 +1255,6 @@ pub(crate) async fn find_search_instance(
         .map(|instance| Found::foreign(SearchInstanceAttrs { name: instance.id })))
 }
 
-/// An existing Secrets Store secret, by name. Its value is never read.
 pub(crate) async fn find_secret(
     cloud: &Cloudflare,
     request: Observe<'_, Secret>,

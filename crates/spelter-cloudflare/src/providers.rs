@@ -1,7 +1,3 @@
-//! The Cloudflare provider of every Worker resource, locally and on
-//! Cloudflare. In local development each resource stands in for itself
-//! (see `local`); otherwise the REST API manages it (see `remote`).
-
 use spelter::{
     Apply, Bindings, Delete, Error, Forecast, Found, Observe, Planning, Provider, PublicAttrs,
     Result,
@@ -18,10 +14,8 @@ use crate::secrets_store::{Secret, SecretAttrs};
 use crate::vectorize::{Index, IndexAttrs};
 use crate::worker::{Worker, WorkerAttrs};
 
-/// What a local stand-in reports, worked out from its declaration alone.
 trait Standing: spelter::Resource {
     const KIND: &'static str;
-    /// Something Spelter only looks up: it exists outside the stack.
     const LOOKUP: bool = false;
     fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> PublicAttrs<Self>;
 }
@@ -146,7 +140,6 @@ async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>
 
 fn local_observe<R: Standing>(request: Observe<'_, R>) -> Result<Option<Found<PublicAttrs<R>>>> {
     if R::LOOKUP {
-        // It stands in for something outside the stack, which is there.
         return Ok(Some(Found::foreign(R::local_attrs(
             request.identity,
             request.props,
@@ -167,8 +160,6 @@ fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<PublicAttrs<R>> {
     Ok(attrs)
 }
 
-/// A resource the provider creates: a local stand-in, or the REST API.
-/// `holds` finishes a plan's "this also deletes ..." for one it deletes.
 macro_rules! managed_provider {
     ($resource:ty $(, $generic:ident)?; $holds:expr) => {
         impl$(<$generic: 'static>)? Provider<$resource> for Cloudflare {
@@ -176,8 +167,6 @@ macro_rules! managed_provider {
                 $holds.map(str::to_owned)
             }
 
-            /// The provider needs to create, change and delete exactly what
-            /// the props describe, and nothing else in the account.
             fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
                 spelter::Description {
                     access: Some(serde_json::json!({ "manages": r.props })),
@@ -237,15 +226,11 @@ macro_rules! managed_provider {
 
 managed_provider!(Namespace; Some("every key and value in it"));
 managed_provider!(Queue<T>, T; Some("every message in it not yet delivered"));
-// Cloudflare refuses to delete a bucket that holds objects, and Spelter
-// never empties one, so deleting a bucket cannot take an object with it.
 managed_provider!(Bucket; None::<&str>);
 managed_provider!(Database; Some("every table and row in it"));
 managed_provider!(Index; Some("every vector in it"));
 managed_provider!(crate::worker::Domain; None::<&str>);
 
-/// Something outside the stack that the program looks up: never created,
-/// changed or deleted.
 macro_rules! lookup_provider {
     ($resource:ty, $find:path) => {
         impl Provider<$resource> for Cloudflare {
@@ -282,9 +267,6 @@ macro_rules! lookup_provider {
 
 lookup_provider!(SearchInstance, crate::remote::find_search_instance);
 
-/// A queue's consumer. Its physical key is the queue: a queue has one
-/// consumer, so two Workers that consume one queue claim the same object
-/// and the plan refuses them.
 impl Provider<Consumer> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
         spelter::Description {
@@ -383,8 +365,6 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         description
     }
 
-    /// A local configuration is cheap to read, and a session repairs one
-    /// that was edited or removed.
     fn observation(&self) -> spelter::Observation {
         if self.is_local() {
             spelter::Observation::Always

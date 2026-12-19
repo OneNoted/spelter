@@ -1,7 +1,7 @@
 error[E0271]: type mismatch resolving `<Notes as Declare>::Resource == Worker<_>`
-  --> tests/ui/service_to_something_not_a_worker.rs:19:14
+  --> tests/ui/service_to_something_not_a_worker.rs:18:14
    |
-19 |     pub Api: Worker<Deps> = Worker::new("Api").handler(fetch);
+18 |     pub Api: Worker<Deps> = Worker::new("Api").handler(fetch);
    |              ^^^^^^^^^^^^ type mismatch resolving `<Notes as Declare>::Resource == Worker<_>`
    |
 note: expected this to be `Worker<_>`
@@ -13,11 +13,11 @@ note: expected this to be `Worker<_>`
               found struct `Namespace`
    = note: required for `spelter_cloudflare::worker::Service<Notes>` to implement `Bindings<Worker>`
 note: required for `Deps` to implement `spelter::BindingFields<Worker>`
-  --> tests/ui/service_to_something_not_a_worker.rs:10:12
+  --> tests/ui/service_to_something_not_a_worker.rs:9:12
    |
- 9 | #[derive(Bindings)]
+ 8 | #[derive(Bindings)]
    |          -------- unsatisfied trait bound introduced here
-10 | pub struct Deps {
+ 9 | pub struct Deps {
    |            ^^^^
    = note: 1 redundant requirement hidden
    = note: required for `Deps` to implement `Bindings<Worker>`
@@ -31,9 +31,9 @@ note: required by a bound in `spelter::Declare::Resource`
    |                    ^^^^^^^^ required by this bound in `Declare::Resource`
 
 error[E0271]: type mismatch resolving `<Notes as Declare>::Resource == Worker<_>`
-  --> tests/ui/service_to_something_not_a_worker.rs:19:29
+  --> tests/ui/service_to_something_not_a_worker.rs:18:29
    |
-19 |     pub Api: Worker<Deps> = Worker::new("Api").handler(fetch);
+18 |     pub Api: Worker<Deps> = Worker::new("Api").handler(fetch);
    |                             ^^^^^^^^^^^^^^^^^^ type mismatch resolving `<Notes as Declare>::Resource == Worker<_>`
    |
 note: expected this to be `Worker<_>`
@@ -45,11 +45,11 @@ note: expected this to be `Worker<_>`
               found struct `Namespace`
    = note: required for `spelter_cloudflare::worker::Service<Notes>` to implement `Bindings<Worker>`
 note: required for `Deps` to implement `spelter::BindingFields<Worker>`
-  --> tests/ui/service_to_something_not_a_worker.rs:10:12
+  --> tests/ui/service_to_something_not_a_worker.rs:9:12
    |
- 9 | #[derive(Bindings)]
+ 8 | #[derive(Bindings)]
    |          -------- unsatisfied trait bound introduced here
-10 | pub struct Deps {
+ 9 | pub struct Deps {
    |            ^^^^
    = note: 1 redundant requirement hidden
    = note: required for `Deps` to implement `Bindings<Worker>`

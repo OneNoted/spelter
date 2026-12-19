@@ -1,6 +1,3 @@
-//! Wrangler's output, passed through with its advice on running schedules
-//! replaced by advice that reaches the right Worker.
-//!
 //! Local Wrangler runs no schedule by itself. Its own advice,
 //! `curl .../cdn-cgi/local/scheduled`, reaches only the first Worker of a
 //! session, so for a stack whose scheduled Worker is another it runs
@@ -13,10 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Child;
 use tokio::sync::oneshot;
 
-/// A Worker's name and one of its cron schedules.
 type Schedule = (String, String);
 
-/// The schedules of each Worker a session serves.
 pub(super) fn schedules(configs: &[String]) -> Vec<Schedule> {
     configs
         .iter()
@@ -35,8 +30,6 @@ pub(super) fn schedules(configs: &[String]) -> Vec<Schedule> {
         .collect()
 }
 
-/// The command that runs `worker`'s scheduled handler as `cron` fires, in
-/// a session on `port`.
 pub(super) fn trigger(port: u16, worker: &str, cron: &str) -> String {
     format!(
         "curl -X POST 'http://127.0.0.1:{port}/cdn-cgi/local/explorer/api/local/scheduled?worker={worker}' -H 'content-type: application/json' -d '{}'",
@@ -44,7 +37,6 @@ pub(super) fn trigger(port: u16, worker: &str, cron: &str) -> String {
     )
 }
 
-/// Wrangler's advice about schedules, which names the wrong Worker.
 fn wrangler_advice(line: &str) -> bool {
     [
         "Scheduled Workers are not automatically triggered",
@@ -56,8 +48,6 @@ fn wrangler_advice(line: &str) -> bool {
     .any(|text| line.contains(text))
 }
 
-/// Pass the server's output to standard error, and once it serves, give
-/// the port and say how to run each schedule.
 pub(super) fn relay(
     server: &mut Child,
     schedules: Vec<(String, String)>,

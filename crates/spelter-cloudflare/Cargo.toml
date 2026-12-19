@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-# A simulated account, for tests that deploy a stack without Cloudflare.
 testing = ["dep:wiremock", "dep:rusqlite"]
 
 [dependencies]
@@ -18,13 +17,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-wasm-bindgen = "0.6"
 spelter.workspace = true
-# The module is processed by wasm-bindgen-cli-support of the same version
-# below. Pinning both keeps the generated glue and the module in step.
+# wasm-bindgen-cli-support processes the module only at the same version.
 wasm-bindgen = "=0.2.130"
 worker = { version = "0.9", features = ["d1", "queue", "http"] }
 
-# What only a deploy needs. The build of a Worker module sets
-# `--cfg spelter_function`, and then none of this is compiled.
 [target.'cfg(not(spelter_function))'.dependencies]
 unicode-ident = "1"
 async-stream = "0.3"
@@ -40,7 +36,6 @@ tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util
 wasm-bindgen-cli-support = "=0.2.130"
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
 wiremock = { version = "0.6", optional = true }
-# D1 in memory for native tests: SQLite, the engine D1 runs.
 rusqlite = { version = "0.44", features = ["bundled","limits"], optional = true }
 
 [target.'cfg(all(unix, not(spelter_function)))'.dependencies]

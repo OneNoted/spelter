@@ -100,7 +100,6 @@ impl Script {
         metadata
     }
 
-    /// The Workers its service bindings call.
     fn calls(&self) -> impl Iterator<Item = &str> {
         self.metadata["bindings"]
             .as_array()
@@ -142,8 +141,6 @@ fn ok(result: Value) -> ResponseTemplate {
         .set_body_json(json!({"success": true, "errors": [], "messages": [], "result": result}))
 }
 
-/// A success without a `result` key, as a delete of a queue, a consumer
-/// or a domain answers.
 fn done() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": []}))
 }
@@ -161,9 +158,6 @@ fn query(req: &Request, key: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// One page of `items`, with `page` and `per_page` from the request,
-/// `per_page` within `low..=high` and `default` when absent. `None` when
-/// `per_page` is out of range, which Cloudflare refuses.
 fn page(
     req: &Request,
     items: Vec<Value>,
@@ -215,8 +209,6 @@ impl Account {
         json!({"name": name, "storage_class": b.storage_class, "location": b.location, "creation_date": b.created})
     }
 
-    /// How the reference shows a database on its own. A list leaves out
-    /// read replication.
     fn database_json(id: &str, db: &Database) -> Value {
         json!({
             "uuid": id, "name": db.name, "version": "production", "created_at": "2026-12-17T00:00:00Z",
@@ -255,7 +247,6 @@ impl Account {
         })
     }
 
-    /// A consumer as a request sets it, keeping the ID.
     fn consumer_from(id: String, body: &Value) -> Consumer {
         Consumer {
             id,
@@ -321,7 +312,6 @@ impl Account {
         let segments: Vec<&str> = path.split('/').collect();
         let refused = || fail(400, 10001);
         match (method.as_str(), segments.as_slice()) {
-            // KV namespaces.
             ("GET", ["storage", "kv", "namespaces"]) => {
                 let items = self
                     .kv
@@ -354,7 +344,6 @@ impl Account {
                 Some(_) => ok(json!({})),
                 None => fail(404, 10013),
             },
-            // Queues.
             ("GET", ["queues"]) => {
                 let names: Vec<String> = req
                     .url
@@ -411,7 +400,6 @@ impl Account {
                 }
                 None => fail(404, 11000),
             },
-            // A queue's consumer.
             ("GET", ["queues", id, "consumers"]) => {
                 if !self.queues.contains_key(*id) {
                     return fail(404, 11000);
@@ -425,7 +413,6 @@ impl Account {
                 if let Some(refusal) = self.check_consumer(&body) {
                     return refusal;
                 }
-                // A queue delivers to one Worker.
                 if self.consumers.contains_key(*id) {
                     return fail(409, 11007);
                 }
@@ -441,7 +428,6 @@ impl Account {
                 if let Some(refusal) = self.check_consumer(&body) {
                     return refusal;
                 }
-                // Replaces the consumer, or creates it if it does not exist.
                 if self.consumers.get(*id).is_some_and(|c| c.id != *consumer) {
                     return fail(409, 11007);
                 }
@@ -458,7 +444,6 @@ impl Account {
                     _ => fail(404, 11000),
                 }
             }
-            // R2 buckets, listed in pages a cursor continues.
             ("GET", ["r2", "buckets"]) => {
                 let contains = query(req, "name_contains").unwrap_or_default();
                 let per_page: usize = query(req, "per_page").map_or(20, |n| n.parse().unwrap());
@@ -515,7 +500,6 @@ impl Account {
                 }
             }
             ("DELETE", ["r2", "buckets", name]) => match self.buckets.get(*name) {
-                // A bucket that holds objects is not deleted.
                 Some(bucket) if bucket.objects > 0 => fail(409, 10008),
                 Some(_) => {
                     self.buckets.remove(*name);
@@ -523,7 +507,6 @@ impl Account {
                 }
                 None => fail(404, 10006),
             },
-            // D1 databases.
             ("GET", ["d1", "database"]) => {
                 let name = query(req, "name").unwrap_or_default();
                 let items = self
@@ -565,7 +548,6 @@ impl Account {
                 Some(_) => ok(Value::Null),
                 None => fail(404, 7404),
             },
-            // Vectorize indexes.
             ("GET", ["vectorize", "v2", "indexes"]) => ok(json!(self
                 .indexes
                 .iter()
@@ -596,7 +578,6 @@ impl Account {
                     .iter()
                     .map(|(p, t)| json!({"propertyName": p, "indexType": t}))
                     .collect::<Vec<_>>()}));
-                // What was accepted shows from the next read on.
                 for (index, property, kind) in std::mem::take(&mut self.pending_metadata) {
                     if let Some(index) = self.indexes.get_mut(&index) {
                         match kind {
@@ -625,7 +606,6 @@ impl Account {
                 Some(_) => ok(Value::Null),
                 None => fail(404, 3000),
             },
-            // Worker scripts.
             ("GET", ["workers", "subdomain"]) => match &self.subdomain {
                 Some(subdomain) => ok(json!({"subdomain": subdomain})),
                 None => fail(404, 10007),
@@ -675,12 +655,10 @@ impl Account {
                 Some(_) => ok(json!({"deployments": [{"versions": [{"percentage": 100, "version_id": "ab12"}]}]})),
                 None => fail(404, 10007),
             },
-            // Deprecated, and without the version's annotations.
             ("GET", ["workers", "scripts", name, "versions", id]) => match self.scripts.get(*name) {
                 Some(_) => ok(json!({"id": id, "number": 1, "metadata": {"source": "api"}, "resources": {}})),
                 None => fail(404, 10007),
             },
-            // The Workers API: a Worker, and the version it last uploaded.
             ("GET", ["workers", "workers", name]) => match self.scripts.get(*name) {
                 Some(script) => ok(json!({
                     "id": format!("{:0>32}", name.len()), "name": name,
@@ -697,7 +675,7 @@ impl Account {
                 })),
                 None => fail(404, 10007),
             },
-            // Deprecated, and what Wrangler still calls: see the docs.
+            // Deprecated, and what Wrangler still calls.
             ("POST", ["workers", "scripts", name, "subdomain"]) => {
                 let Some(script) = self.scripts.get_mut(*name) else {
                     return fail(404, 10007);
@@ -746,7 +724,6 @@ impl Account {
                     None => fail(404, 10007),
                 }
             }
-            // Worker domains.
             ("GET", ["workers", "domains"]) => {
                 let hostname = query(req, "hostname");
                 let service = query(req, "service");
@@ -766,8 +743,6 @@ impl Account {
                     assert_eq!(name, zone_name, "the zone name matches its ID");
                 }
                 assert!(body.get("environment").is_none(), "environment is deprecated");
-                // Required by the reference, with defaults Spelter does not
-                // leave to chance.
                 assert_eq!(body["enabled"], true, "a domain routes its hostname");
                 assert_eq!(body["previews_enabled"], false, "a domain routes no previews");
                 let service = body["service"].as_str().unwrap().to_owned();
@@ -785,7 +760,6 @@ impl Account {
                 Some(_) => done(),
                 None => fail(404, 100116),
             },
-            // Looked up, never managed.
             ("GET", ["ai-search", "namespaces", "default", "instances"]) => {
                 let items = self.search_instances.iter().map(|id| json!({"id": id})).collect();
                 page(req, items, 20, (1, 100)).unwrap_or_else(refused)

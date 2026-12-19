@@ -1,4 +1,3 @@
-// The wasm-bindgen glue is above, in this same file.
 import { WorkerEntrypoint } from "cloudflare:workers";
 
 const spelterHandlers = { fetch, queue, scheduled };

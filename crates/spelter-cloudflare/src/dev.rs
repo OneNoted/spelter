@@ -1,7 +1,3 @@
-//! Local development: the stack's Workers in local Wrangler, with local
-//! stand-ins for what they are given. Serve only configurations this
-//! session's local-only engine wrote. No credentials, no production
-//! provider, no application wrangler.toml.
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -16,8 +12,6 @@ use crate::worker::Worker;
 mod relay;
 mod watch;
 
-/// Where a development session keeps the modules its reloads build, so
-/// that none of them replaces the one a prepared configuration names.
 pub(crate) const RELOAD_DIR: &str = "SPELTER_WORKER_RELOAD_DIR";
 
 spelter::contribute!(spelter::Contribution {
@@ -32,11 +26,6 @@ spelter::contribute!(spelter::ProviderBuild {
     build: |app, stage, out| Box::pin(build(app, stage, out)),
 });
 
-/// Build the module every Worker of the stack runs, for upload, without
-/// credentials: the stack is deployed to local stand-ins in a scratch
-/// directory, which builds the module and checks it against every
-/// Worker's bindings. With `out`, the module's files are copied there.
-/// Answers `false`, having built nothing, for a stack without a Worker.
 async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<bool> {
     let scratch = tempfile::tempdir()?;
     let store = LocalState::new(scratch.path().join("state"));
@@ -94,8 +83,6 @@ fn state(root: &Path) -> LocalState {
     LocalState::new(root.join("dev/state"))
 }
 
-/// Deploy the stack against local stand-ins and return the Workers'
-/// configurations, the one Wrangler serves first.
 async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<String>> {
     let keys = local_dir().join("dev");
     let root = std::env::var_os(RELOAD_DIR)
@@ -120,7 +107,7 @@ async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<Stri
         return Err(Error::invalid(format!("the stack has no Worker {id:?}")));
     }
     // Wrangler serves the first configuration on the port and reaches the
-    // others through their bindings: the one asked for, else a public one.
+    // others through their bindings.
     let mut ordered: Vec<_> = workers.into_iter().collect();
     ordered.sort_by_key(|(id, attrs)| (Some(*id) != first, !attrs.public, id.to_string()));
     ordered
@@ -216,8 +203,6 @@ fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
     for config in configs {
         wrangler.arg("--config").arg(config);
     }
-    // A project .env, .dev.vars or cached account must not supply undeclared
-    // bindings. Each configuration lives under its own generated directory.
     wrangler
         .env_clear()
         .current_dir(std::path::Path::new(&configs[0]).parent().unwrap())
@@ -269,8 +254,6 @@ async fn stop(server: &mut Child) -> Result<()> {
 mod tests {
     use spelter::{Options, Stack};
 
-    /// A stack without a Worker has nothing for `build` to make, and says
-    /// so instead of reporting success.
     #[tokio::test]
     async fn a_stack_without_a_worker_has_nothing_to_build() {
         let out = tempfile::tempdir().unwrap();

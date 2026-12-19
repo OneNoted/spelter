@@ -11,8 +11,6 @@ use spelter::{Artifact, Error, Result};
 
 use super::{Service, api::Api};
 
-/// Only the two modules emitted by worker-build are code. Its package.json,
-/// intermediates and source maps do not belong on the Worker.
 pub(super) fn modules(bundle: &Artifact) -> Result<Form> {
     let mut files = bundle.read_dir()?;
     let mut form = Form::new();

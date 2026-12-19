@@ -55,7 +55,6 @@ pub enum StorageClass {
     InfrequentAccess,
 }
 
-/// An R2 bucket.
 #[spelter::resource("Cloudflare.R2.Bucket", attrs = BucketAttrs, provider = crate::Cloudflare)]
 pub struct Bucket {
     /// The bucket's name: lowercase letters, digits and hyphens. Generated
@@ -123,7 +122,6 @@ where
 #[cfg(all(feature = "testing", not(spelter_function)))]
 const LONGEST_KEY: usize = 1024;
 
-/// R2's refusal of a key longer than it takes, in its words.
 #[cfg(all(feature = "testing", not(spelter_function)))]
 fn refused(key: &str, operation: &str) -> spelter::Result<()> {
     if key.len() > LONGEST_KEY {

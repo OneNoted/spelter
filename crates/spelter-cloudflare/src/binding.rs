@@ -1,5 +1,3 @@
-//! What a Worker's code is given, in the form Cloudflare's upload takes.
-
 use serde::{Deserialize, Serialize};
 use spelter::Input;
 
@@ -61,19 +59,11 @@ pub struct Allowed {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Delivery {
-    QueueConsumer {
-        queue_name: String,
-        /// The key of the handler the queue's batches go to.
-        handler: String,
-    },
+    QueueConsumer { queue_name: String, handler: String },
 }
 
-/// The plain variable that tells a Worker which handler each queue's
-/// batches go to: a JSON object from queue name to handler key.
 pub(crate) const QUEUES_VAR: &str = "SPELTER_QUEUES";
 
-/// The value of [`QUEUES_VAR`] for these deliveries, or `None` when the
-/// Worker consumes no queue.
 pub(crate) fn queue_handlers(deliveries: &[Delivery]) -> Option<String> {
     let map: std::collections::BTreeMap<&str, &str> = deliveries
         .iter()
@@ -96,8 +86,6 @@ pub enum Allow {
 }
 
 impl Allow {
-    /// A binding named `name`, from its parts: the Cloudflare binding type
-    /// and its fields, any of which may be outputs of a declared resource.
     pub(crate) fn binding<'a>(
         name: &str,
         kind: &'static str,
@@ -114,20 +102,9 @@ impl Allow {
     }
 }
 
-/// The names Spelter gives every Worker itself: which declaration it is,
-/// its stage, and which handler each queue's batches go to.
 #[cfg(not(spelter_function))]
 pub(crate) const PROVIDER_NAMES: [&str; 3] = ["SPELTER_FUNCTION", "SPELTER_STAGE", QUEUES_VAR];
 
-/// Check every name a Worker is given, in one place: its bindings, its
-/// variables and its secrets, each as `(name, what it is)`, with the names
-/// Spelter gives it in the same set. A name must be one Cloudflare takes,
-/// may not start with `SPELTER_`, which Spelter keeps for its own, and may
-/// be used twice only for the same thing. A secret shares its name with
-/// nothing else.
-///
-/// The program's run calls it with what it knows of each binding, before
-/// anything is written, and the deploy again with what was resolved.
 #[cfg(not(spelter_function))]
 pub(crate) fn check_names(
     given: impl IntoIterator<Item = (String, serde_json::Value)>,
@@ -203,8 +180,6 @@ pub(crate) fn check_names(
     Ok(())
 }
 
-/// [`check_names`] for what a Worker's provider was handed: its bindings,
-/// and its secrets by name.
 #[cfg(not(spelter_function))]
 pub(crate) fn check_given(allow: &[Allow], secrets: &Secrets) -> spelter::Result<()> {
     let bindings = allow.iter().filter_map(|entry| match entry {
@@ -223,9 +198,6 @@ pub(crate) fn check_given(allow: &[Allow], secrets: &Secrets) -> spelter::Result
     check_names(bindings.chain(secrets))
 }
 
-/// [`check_names`] for what a program declares for a Worker, as far as it
-/// knows each binding while it runs: a secret by its source, and a value a
-/// deploy supplies as `null`.
 #[cfg(not(spelter_function))]
 pub(crate) fn check_known(
     allow: &std::collections::BTreeMap<String, Vec<serde_json::Value>>,
@@ -235,23 +207,15 @@ pub(crate) fn check_known(
         let mut what = statement.clone();
         what.as_object_mut()?.remove("name");
         if what["type"] == crate::values::SECRET_TEXT {
-            // The same secret declared twice is one binding; two sources
-            // under one name are not.
             what = serde_json::json!({"type": crate::values::SECRET_TEXT, "source": what["text"]});
         }
         Some((name, what))
     }))
 }
 
-/// The secrets a Worker is given, by binding name. Each is uploaded with
-/// the Worker as a `secret_text` binding and kept nowhere else.
 #[cfg(not(spelter_function))]
 pub(crate) type Secrets = std::collections::BTreeMap<String, spelter::Secret<String>>;
 
-/// What a Worker's provider was handed, split: the bindings and triggers
-/// to allow, and the secrets to upload with it. A secret binding is taken
-/// out before the rest is read, because its text is a secret and nothing
-/// else may hold one.
 #[cfg(not(spelter_function))]
 pub(crate) fn split(
     given: &std::collections::BTreeMap<String, spelter_core::Given<spelter::Hidden>>,
@@ -296,8 +260,6 @@ pub(crate) fn split(
                     }
                 },
                 _ => {
-                    // Its text must reach the provider as a secret, so that
-                    // nothing on the way could have printed or stored it.
                     return Err(spelter::Error::invalid(format!(
                         "the secret binding {name} was handed a value that is not a secret"
                     )));
@@ -324,21 +286,14 @@ pub(crate) fn split(
     Ok((allow, secrets))
 }
 
-/// The binding name for a declaration called `name`: `ReceiptsArchive`
-/// becomes `RECEIPTS_ARCHIVE`, by the rule every host names what a
-/// program declared.
 pub(crate) fn binding_name(name: &str) -> String {
     spelter::host_name(name)
 }
 
-/// The binding name of a declaration type: its `declare!` name, or the
-/// last segment of its Rust path when it has none.
 pub(crate) fn binding_name_of<D: spelter::Declare>() -> String {
     binding_name(declared_name::<D>())
 }
 
-/// The name a declaration type was given: `Notes` for
-/// `declare! { pub Notes: ... }`, or the last segment of its Rust path.
 pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
     if D::NAME.is_empty() {
         let full = std::any::type_name::<D>();
@@ -374,7 +329,6 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(consumer, Allow::Delivery(_)));
-        // How the queue is delivered is the consumer's, never the Worker's.
         assert!(
             serde_json::from_value::<Delivery>(
                 json!({"type":"queue_consumer","queue_name":"jobs","handler":"JOBS","batch_size":5})

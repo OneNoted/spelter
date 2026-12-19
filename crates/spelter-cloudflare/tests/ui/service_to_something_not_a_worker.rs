@@ -5,7 +5,6 @@ spelter::declare! {
     pub Notes: kv::Namespace = kv::Namespace::new("Notes");
 }
 
-/// A service binding names a Worker, not a namespace.
 #[derive(Bindings)]
 pub struct Deps {
     notes: worker::Service<Notes>,

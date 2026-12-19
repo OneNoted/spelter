@@ -1,5 +1,3 @@
-//! Workers Logs history. A follow re-reads a short overlapping interval
-//! instead of creating a remote tail session.
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -119,15 +117,12 @@ pub(super) fn source(
                     }
                 }
                 if count < limit || remaining == 0 { break; }
-                // Every event on a page may already be in the overlap.
-                // Track forward progress by cursor, not by messages emitted.
                 if !cursors.insert(offset.clone()) {
                     Err(Error::invalid("Workers Logs repeated a page cursor"))?;
                 }
             }
             if !query.tail { break; }
-            // Workers Logs can arrive after the initial query. Keep event IDs
-            // for the overlap so equal messages from distinct calls survive.
+            // Workers Logs can arrive after the initial query.
             from = from.max(to.saturating_sub(30_000));
             seen.retain(|_, time| *time >= from);
             tokio::time::sleep(Duration::from_secs(5)).await;

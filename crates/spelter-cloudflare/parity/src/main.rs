@@ -1,6 +1,3 @@
-//! The stack: `Calls`, which makes the calls, and `Echo`, which a service
-//! binding reaches. Built for WebAssembly, this same `main` is both.
-
 use spelter::{App, Stack};
 
 fn main() -> App {

@@ -1,6 +1,3 @@
-//! Workers deployed through the API, against the simulated account:
-//! several in one stack, a schedule, and a domain below a zone's apex.
-
 use std::fs;
 
 use spelter::prelude::*;
@@ -117,7 +114,6 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
         .unwrap();
     let account = account.lock().unwrap();
     assert!(account.scripts.is_empty() && account.domains.is_empty());
-    // Nothing the program did not declare was made in the account.
     assert!(account.databases.is_empty() && account.kv.is_empty());
 }
 
@@ -129,8 +125,6 @@ mod every_binding {
         pub Greeting: String = "hello";
     }
 
-    /// A declared secret whose value the test knows, so that the upload can
-    /// be compared with Wrangler's for the same secret.
     pub struct Token;
 
     impl spelter::SecretSource for Token {
@@ -154,7 +148,6 @@ mod every_binding {
         pub Backend: Worker<()> = Worker::new("Backend").handler(serve);
     }
 
-    // Only the upload is compared; no handler reads these grants.
     #[allow(dead_code)]
     #[derive(spelter::Bindings)]
     pub struct Everything {
@@ -175,8 +168,6 @@ mod every_binding {
         Ok(Response::ok(""))
     }
 
-    /// The bindings of one Worker's upload, from Wrangler or from Spelter,
-    /// in name order.
     fn bindings(metadata: &serde_json::Value) -> Vec<serde_json::Value> {
         let mut bindings = metadata["bindings"].as_array().unwrap().clone();
         bindings.sort_by_key(|b| b["name"].as_str().unwrap().to_owned());
@@ -243,8 +234,6 @@ mod every_binding {
             )
         };
 
-        // Let Wrangler translate an independent config into its wire format.
-        // The dry run only packages a stub; it never deploys.
         let reference = tempfile::tempdir().unwrap();
         let path = reference.path();
         fs::write(path.join("index.js"), "export default {};").unwrap();
@@ -261,7 +250,6 @@ mod every_binding {
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
         });
-        // The declared secret, as `wrangler deploy --secrets-file` uploads it.
         fs::write(
             path.join("secrets.json"),
             json!({"TOKEN": spelter::testing::SECRET_CANARY}).to_string(),
@@ -270,8 +258,7 @@ mod every_binding {
         let expected =
             super::super::tests::dry_run(path, &config, &["--secrets-file", "secrets.json"]);
         // Wrangler still names a D1 database with `id`, which Cloudflare's
-        // API reference marks deprecated in favour of `database_id`, the
-        // field Spelter sends. That is the one difference, with one value.
+        // API reference marks deprecated in favour of `database_id`.
         let mut expected_bindings = bindings(&expected);
         for binding in &mut expected_bindings {
             if binding["type"] == "d1" {
@@ -284,8 +271,7 @@ mod every_binding {
         for field in ["main_module", "compatibility_date"] {
             assert_eq!(ours[field], expected[field], "{field}");
         }
-        // Wrangler keeps the secrets an upload leaves out; Spelter uploads
-        // the whole set the program declares and keeps none.
+        // Wrangler keeps the secrets an upload leaves out.
         assert_eq!(
             expected["keep_bindings"],
             json!(["secret_text", "secret_key"])
@@ -294,8 +280,6 @@ mod every_binding {
     }
 }
 
-/// Queues, their consumers and what a Worker names, deployed against the
-/// simulated account.
 mod consumers {
     use super::*;
     use crate::{kv, queues};
@@ -336,7 +320,6 @@ mod consumers {
             })
     }
 
-    /// Run with one module, the same for every call, as one build is.
     async fn prebuilt<T>(future: impl Future<Output = T>) -> T {
         static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
             std::sync::OnceLock::new();
@@ -525,7 +508,6 @@ mod consumers {
             );
             let mail = &account.consumers[&mail_id];
             assert_eq!(mail.settings, serde_json::json!({"max_concurrency": 3}));
-            // The Worker is told which handler each queue's batches go to.
             let queues = upload.metadata["bindings"]
                 .as_array()
                 .unwrap()
@@ -669,8 +651,6 @@ mod consumers {
         assert_eq!(account.writes.len(), before);
     }
 
-    /// How a queue is delivered is its consumer's: changing it updates
-    /// the consumer, and the Worker is left as it is.
     #[tokio::test]
     async fn a_change_to_how_a_queue_is_delivered_changes_only_its_consumer() {
         let (server, account) = simulator::account().await;
@@ -701,9 +681,6 @@ mod consumers {
         assert_eq!(consumer.settings["max_retries"], 5);
     }
 
-    /// Two Workers on one queue are refused when the program has run,
-    /// naming both and the queue. No module is given, so the plan would
-    /// fail otherwise once it started to build.
     #[tokio::test]
     async fn two_workers_that_consume_one_queue_are_refused_before_anything_is_built() {
         let (server, account) = simulator::account().await;
@@ -725,7 +702,6 @@ mod consumers {
         );
         assert!(!error.contains("claim the same physical object"), "{error}");
 
-        // Named from two scopes, the queue is still one.
         let error = app(&server, &MemoryState::new(), |cx| {
             cx.add(Worker::new("Api").handler(jobs));
             cx.scope("team").add(Worker::new("Audit").handler(jobs));
@@ -760,9 +736,6 @@ mod consumers {
         );
     }
 
-    /// A Worker renamed without `renamed_from` finds its queue delivering
-    /// to the Worker it was: the plan says which Worker of the stack that
-    /// is and what to write, with or without --adopt, and changes nothing.
     #[tokio::test]
     async fn a_queue_held_by_another_worker_of_the_stack_says_which_and_what_to_write() {
         let (server, account) = simulator::account().await;
@@ -804,9 +777,6 @@ mod consumers {
         assert_eq!(account.lock().unwrap().writes.len(), before);
     }
 
-    /// A renamed Worker keeps its consumer, and a Worker that takes the
-    /// queue over moves the consumer in place: the queue always has one,
-    /// and Cloudflare, which takes one consumer per queue, never refuses.
     #[tokio::test]
     async fn a_queue_moves_to_a_renamed_or_another_worker_without_a_gap() {
         let (server, account) = simulator::account().await;
@@ -833,7 +803,6 @@ mod consumers {
         let queue = queue_id();
         let consumer = account.lock().unwrap().consumers[&queue].clone();
 
-        // Renamed: the script keeps its name, the consumer its ID.
         let before = account.lock().unwrap().writes.len();
 
         let renamed = prebuilt(
@@ -849,7 +818,6 @@ mod consumers {
         )
         .await
         .unwrap();
-        // The consumer is moved in state, not created or deleted.
         assert!(
             renamed
                 .changes
@@ -871,7 +839,6 @@ mod consumers {
             );
         }
 
-        // Taken over by another Worker, which names the consumer it had.
         let before = account.lock().unwrap().writes.len();
         prebuilt(
             app(&server, &state, |cx| {
@@ -899,8 +866,6 @@ mod consumers {
         assert!(consumer_writes[0].starts_with("PUT "));
     }
 
-    /// A namespace found under a title the program fixed by hand is not
-    /// taken: nothing shows this stack made it.
     #[tokio::test]
     async fn an_object_under_a_name_fixed_by_hand_is_not_taken_without_adoption() {
         #[derive(spelter::Bindings)]
@@ -947,7 +912,6 @@ mod consumers {
             .scope(module.clone(), app(&server, &state, program).deploy(&adopt))
             .await
             .unwrap();
-        // With nothing but state, a destroy removes what the stack has.
         crate::build::PREBUILT
             .scope(
                 module,
@@ -962,7 +926,6 @@ mod consumers {
     static GREETING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
     spelter::vars! {
-        /// A variable whose value the test controls.
         pub Greeting: String = |_stack| GREETING.lock().unwrap().clone();
     }
 
@@ -976,8 +939,6 @@ mod consumers {
         Ok(Response::ok(""))
     }
 
-    /// A new value of a variable is an update of its Worker that the plan
-    /// shows, value and all, and the upload carries.
     #[tokio::test]
     async fn a_changed_variable_is_planned_with_its_value_and_uploaded() {
         let (server, account) = simulator::account().await;
@@ -1039,8 +1000,6 @@ mod consumers {
         assert_eq!(text(&account.lock().unwrap()), "good morning");
     }
 
-    /// A service binding is checked against the Worker the program settles
-    /// its type on, even one a scope binds by hand.
     #[tokio::test]
     async fn a_service_binding_to_a_worker_without_http_is_refused_while_planning() {
         spelter::declare! {
@@ -1089,8 +1048,6 @@ mod consumers {
             "{error}"
         );
 
-        // What the binding names is the Worker's script as it is: the
-        // permissions report shows that, and a saved plan needs no callback.
         let app = app(&server, &MemoryState::new(), move |cx: Scope| {
             cx.add(Worker::new("Front").handler(call));
         });
@@ -1109,7 +1066,6 @@ mod consumers {
         );
     }
 
-    /// A domain follows its Worker: renamed with it, and retained with it.
     #[tokio::test]
     async fn a_domain_is_renamed_and_retained_with_its_worker() {
         let (server, account) = simulator::account().await;
@@ -1177,9 +1133,6 @@ mod consumers {
     }
 }
 
-/// A plan says what replacing or deleting a store deletes with it, under
-/// the generation that goes, and nothing for an R2 bucket, which
-/// Cloudflare refuses to delete while it holds an object.
 #[tokio::test]
 async fn a_plan_says_what_deleting_a_store_loses() {
     use crate::{d1, kv, queues, r2, vectorize};
@@ -1272,10 +1225,6 @@ async fn a_plan_says_what_deleting_a_store_loses() {
     );
 }
 
-/// An R2 bucket or a Vectorize index has no ID: state knows it by its name
-/// and the time Cloudflare created it. One that someone deleted and
-/// another made again under the same name is not this stack's, whether
-/// Spelter generated the name or the program fixed it by hand.
 mod recreated {
     use spelter::prelude::*;
     use spelter::{MemoryState, Options};
@@ -1320,7 +1269,6 @@ mod recreated {
             .deploy(&options)
             .await
             .unwrap();
-        // Someone deletes each and makes another of the same name.
         let (buckets, indexes) = {
             let mut account = account.lock().unwrap();
             let buckets: Vec<String> = account.buckets.keys().cloned().collect();
@@ -1341,7 +1289,6 @@ mod recreated {
         assert_eq!(indexes.len(), 2);
         let writes = account.lock().unwrap().writes.len();
 
-        // An update is refused: the plan finds them someone else's.
         let error = app(&server, &state, r2::StorageClass::InfrequentAccess)
             .deploy(&options)
             .await
@@ -1352,7 +1299,6 @@ mod recreated {
             "Files: something else holds its object now, so it is not updated. Give it back to Files, or leave it where it is. To leave it and forget Files: cargo spelter state delete Files\nLogs: something else holds its object now, so it is not updated. Give it back to Logs, or leave it where it is. To leave it and forget Logs: cargo spelter state delete Logs"
         );
 
-        // Destroying the stack deletes none of them.
         let error = app(&server, &state, r2::StorageClass::Standard)
             .destroy(&options)
             .await
@@ -1369,8 +1315,6 @@ mod recreated {
         assert_eq!(account.indexes.len(), 2);
     }
 
-    /// The list of buckets comes in pages: a bucket on the second page is
-    /// still found, and its stack's plan changes nothing.
     #[tokio::test]
     async fn a_bucket_on_a_later_page_of_the_list_is_found() {
         let (server, account) = simulator::account().await;
@@ -1388,7 +1332,6 @@ mod recreated {
         app().deploy(&options).await.unwrap();
         {
             let mut account = account.lock().unwrap();
-            // A thousand others whose names hold its name and come first.
             for n in 0..1000 {
                 let created = account.now();
                 account.buckets.insert(
@@ -1410,10 +1353,6 @@ mod recreated {
     }
 }
 
-/// A deployed Worker's declared secret: uploaded with it, uploaded again
-/// when only its value changed, gone when the program stops declaring it,
-/// and a Worker given one can be saved as a plan. No plan, saved plan or
-/// state holds the value.
 mod secrets {
     use super::*;
     use std::sync::Mutex;
@@ -1485,7 +1424,6 @@ mod secrets {
         all
     }
 
-    /// The text of the secret `name` the Worker's last upload carried.
     fn uploaded(account: &simulator::Account, name: &str) -> Option<String> {
         let (_, script) = account.scripts.iter().next().unwrap();
         script.secrets.get(name).cloned()
@@ -1560,8 +1498,6 @@ mod secrets {
         assert!(plan.is_noop(), "{plan}");
         assert_eq!(uploads(), before, "an unchanged Worker was uploaded");
 
-        // Only the value changed: the digest names the secret, not its
-        // value, so the upload is what the plan's change asks for.
         *ROTATED.lock().unwrap() = "canary-two-91aa".into();
         let plan = step(true).await;
         assert!(!plan.is_noop(), "{plan}");
@@ -1585,9 +1521,6 @@ mod secrets {
         );
     }
 
-    /// A binding whose text is a secret the program holds, not one named
-    /// by its source: nothing reads it again at apply, so an approval
-    /// cannot stand for it.
     struct Held;
 
     impl spelter::Bindings<Worker> for Held {
@@ -1640,9 +1573,6 @@ mod secrets {
         else {
             panic!("saved a plan whose permission holds a secret nothing reads again")
         };
-        // Closing the plan refuses it, before the approval's own check,
-        // which `a_private_attribute_in_a_binding_cannot_be_saved_as_a_plan`
-        // reaches.
         assert!(
             error.to_string().contains("a held secret is not portable"),
             "{error}"
@@ -1650,8 +1580,6 @@ mod secrets {
         assert!(!error.to_string().contains("canary"));
     }
 
-    /// Makes a password and keeps it as a private attribute, as a
-    /// generated credential is kept.
     #[derive(Default, Clone)]
     pub struct Generator;
 
@@ -1702,9 +1630,6 @@ mod secrets {
         pub Vault: Password = Password::new("Vault").label("vault");
     }
 
-    /// A binding whose text is another resource's private attribute: it
-    /// can be closed into a plan, as a reference, but whoever approves
-    /// could not see what it is.
     struct FromVault;
 
     impl spelter::Bindings<Worker> for FromVault {
@@ -1739,9 +1664,6 @@ mod secrets {
         Ok(Response::ok(""))
     }
 
-    /// The approval's own check decides it, through the Worker provider:
-    /// the field passes everything before the approval, and the approval
-    /// refuses a permission that holds a value no reviewer can see.
     #[tokio::test]
     async fn a_private_attribute_in_a_binding_cannot_be_saved_as_a_plan() {
         let (server, _account) = simulator::account().await;
@@ -1803,7 +1725,6 @@ mod secrets {
         let text = serde_json::to_string(&review).unwrap();
         assert!(!text.contains("canary"), "the saved plan holds the value");
         let access = &review.permissions().unwrap().resources["Api"].access;
-        // A reviewer reads the secret's source where its value would be.
         assert_eq!(
             access.bindings["token"][0]["text"],
             "<secret SPELTER_DEPLOY_SAVED>"
@@ -1818,8 +1739,6 @@ mod secrets {
             access.secrets
         );
 
-        // The value changed after the review: the apply refuses it and
-        // uploads nothing.
         *SAVED.lock().unwrap() = "canary-changed-77e2".into();
         let refused = crate::build::PREBUILT
             .scope(

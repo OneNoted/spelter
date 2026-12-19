@@ -1,5 +1,3 @@
-//! The only input to Lean is a projection of pinned data and the engine's
-//! locked plan. Never pass application code, variable values or credentials.
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -101,8 +99,6 @@ fn check(mode: &str, data: &[u8]) -> Result<Decision> {
     }
 }
 
-/// Only an approved update can create this value. The provider reuses the
-/// exact locked review to check the concrete operation before uploading.
 pub(in crate::remote) struct Permit(Value);
 
 impl Permit {

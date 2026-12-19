@@ -1,7 +1,5 @@
 import Lean.Data.Json
 
-/- The publisher runs this file directly. Its inputs are data from Rust,
-   never Lean code from the application or its release directory. -/
 set_option warningAsError true
 #guard Lean.versionString == "4.35.0"
 
@@ -29,17 +27,12 @@ structure Release where
 def publicKinds : List String :=
   ["String", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
 
-/-- Requirements come from the Worker module, declarations from the native
-    build, and the two name lists from the actual upload bindings. -/
 def acceptsRelease (r : Release) : Bool :=
   decide (r.required = r.declared ∧
           r.variables = r.declared.fields.map Field.name ∧
           r.variables.Nodup ∧ r.resources = []) &&
   r.declared.fields.all (fun f => publicKinds.contains f.kind)
 
-/-- Every required name appears once among the public variables, and its
-    type matches the declaration. No extra names or handles can ride along.
-    Rust separately checks that the actual values parse as those types. -/
 theorem exactBindings (r : Release) (h : acceptsRelease r = true) :
     r.required.handler = r.declared.handler ∧
     (∀ f ∈ r.required.fields, r.variables.count f.name = 1 ∧
@@ -119,7 +112,6 @@ def approve (r : Review) : Bool :=
   acceptsRelease r.release && r.plan.stack == r.target.stack &&
   r.plan.stage == "prod" && acceptsChanges r.target r.plan.changes
 
-/-- Count a write by its requested effect, independently of the policy. -/
 def writes (cs : List Change) : List Change :=
   cs.filter (fun c => c.action != "noop")
 
@@ -160,8 +152,6 @@ private theorem unpack (r : Review) (h : approve r = true) :
     · exact ⟨b, a, .inr shape, ba⟩
   · contradiction
 
-/-- Every approved plan is for the intended production stack and contains
-    at most one write, an in-place update at its exact account and name. -/
 theorem confinedWrites (r : Review) (h : approve r = true) :
     acceptsRelease r.release = true ∧ r.plan.stack = r.target.stack ∧
     r.plan.stage = "prod" ∧ confined r.target r.plan.changes := by
@@ -173,8 +163,6 @@ theorem confinedWrites (r : Review) (h : approve r = true) :
   · rw [sd]; exact (pair _ _ _ hs hd).1
   · rw [ds]; exact (pair _ _ _ hs hd).2
 
-/-- The expected hostname is present exactly once and stays put, even
-    when the Worker itself needs no write. -/
 theorem unchangedDomain (r : Review) (h : approve r = true) :
     ∃ d, r.plan.changes.filter (fun c => c.kind == "Cloudflare.CustomDomain") = [d] ∧
       d.id = "Apex" ∧ d.target = some r.target.domain ∧ d.action = "noop" := by
@@ -189,8 +177,6 @@ theorem unchangedDomain (r : Review) (h : approve r = true) :
   · simp [sd, siteOnly, domainOnly]
   · simp [ds, siteOnly, domainOnly]
 
-/-- A no-op could still clear protection or run pending cleanup.
-    Check all rows, including those absent from the write list. -/
 theorem noSideEffects (r : Review) (h : approve r = true) :
     ∀ c ∈ r.plan.changes, c.conditional = false ∧ c.renamed = false ∧
       c.leftovers = 0 ∧ c.removals = 0 ∧ c.lifecycle = false ∧ c.grants = 0 := by
@@ -218,7 +204,6 @@ def decidePlan (r : Review) : Decision :=
     if (writes r.plan.changes).isEmpty then .unchanged else .update
   else .deny
 
-/-- Only this decision unlocks the provider's Worker update operation. -/
 theorem updateAuthorized (r : Review) (h : decidePlan r = .update) :
     acceptsRelease r.release = true ∧ r.plan.stack = r.target.stack ∧
     r.plan.stage = "prod" ∧
@@ -243,8 +228,6 @@ theorem unchangedIsReadOnly (r : Review) (h : decidePlan r = .unchanged) :
     · contradiction
   · contradiction
 
-/-- Recheck the proposed provider operation, including facts that can
-    change after planning. No secret values enter this projection. -/
 structure Upload where
   review : Review
   target : String
@@ -263,9 +246,6 @@ def canUpload (u : Upload) : Bool :=
           u.variables = u.review.release.variables ∧ u.resources = [] ∧
           u.activeVersion = true ∧ u.workersDev = false ∧ u.previewUrls = false)
 
-/-- The concrete operation must be the one approved write, with the
-    independently computed release digest, exact public variables and no
-    handles. Repairing a URL setting or initialising a new name is excluded. -/
 theorem uploadMatchesPlan (u : Upload) (h : canUpload u = true) :
     (∃ c, writes u.review.plan.changes = [c] ∧ permitted u.review.target c ∧
       c.target = some u.target) ∧

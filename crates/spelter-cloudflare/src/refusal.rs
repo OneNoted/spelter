@@ -1,10 +1,6 @@
-//! What a handler is told when a binding refuses a call: the message the
-//! service gave, as a JavaScript Worker reads it in `error.message`.
-//!
 //! workers-rs writes some JavaScript errors with their `Debug` form, which
 //! carries the stack: the paths of the module on the machine that built
-//! it, and the runtime's internals. A handler sees none of that, and a
-//! form in memory can give the same words.
+//! it, and the runtime's internals.
 
 use ::worker::js_sys;
 use ::worker::wasm_bindgen::JsValue;
@@ -30,7 +26,7 @@ fn detail(value: &JsValue) -> Option<String> {
 }
 
 // https://developers.cloudflare.com/d1/observability/debug-d1/ describes
-// both message and cause. Read only diagnostic fields, never the stack.
+// both message and cause.
 pub fn message(value: &JsValue) -> String {
     let mut text = detail(value).unwrap_or_default();
     for key in ["cause", "code"] {
@@ -49,7 +45,6 @@ pub fn message(value: &JsValue) -> String {
     text
 }
 
-/// A refusal from a KV binding.
 pub(crate) fn kv(error: ::worker::kv::KvError) -> spelter::Error {
     match error {
         ::worker::kv::KvError::JavaScript(value) => spelter::Error::msg(message(&value)),
@@ -57,7 +52,6 @@ pub(crate) fn kv(error: ::worker::kv::KvError) -> spelter::Error {
     }
 }
 
-/// A refusal from any other binding.
 pub(crate) fn worker(error: ::worker::Error) -> spelter::Error {
     match error {
         ::worker::Error::KvError(error) => kv(error),
