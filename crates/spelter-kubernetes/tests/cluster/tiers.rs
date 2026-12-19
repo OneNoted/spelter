@@ -590,6 +590,15 @@ async fn one_read_of_a_namespace_serves_every_deletion_in_it() -> Result<()> {
             });
         let options = Options::stage("test");
         app.deploy(&options).await?;
+        assert_eq!(
+            <Kubernetes as spelter::Provider<Object>>::exists(
+                &kubernetes,
+                Some("another cluster"),
+                &[format!("core/ConfigMap/{ns}/absent")]
+            )
+            .await?,
+            [true]
+        );
         // Warm: the session and the discovery of the kinds declared.
         app.plan_destroy(&options).await?;
         let mut requests = Vec::new();

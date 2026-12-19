@@ -1475,6 +1475,8 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
                                 terminating.insert(claim.uid.clone());
                             }
                         }
+                        let saved = spelter::SavedPlan::read(serde_json::to_value(&saved).unwrap())
+                            .unwrap();
                         let result = reviewer
                             .apply_saved(&saved, saved.digest(), false)
                             .await

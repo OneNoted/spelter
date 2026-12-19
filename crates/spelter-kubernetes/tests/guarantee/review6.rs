@@ -1001,7 +1001,8 @@ pub(super) fn more(book: &mut Book) {
             },
         );
     }
-    {
+    for number in [203, 228] {
+        book.next = number;
         let (t, a) = book.names();
         let set = |count, scaled| {
             obj(
@@ -1011,25 +1012,50 @@ pub(super) fn more(book: &mut Book) {
                 None,
             )
         };
-        let scaler = || {
-            obj(
-                "bound",
-                Some(&a),
-                hpa(&t, "bound", "StatefulSet", "db", 1),
-                None,
-            )
-        };
+        let mut scaler = hpa(&t, "bound", "StatefulSet", "db", 1);
+        scaler["metadata"]["namespace"] = json!(a);
+        let mut setup = vec![
+            Step::Create(namespace(&t, &a)),
+            Step::Deploy(vec![set(2, "Retain")]),
+            Step::Deploy(vec![set(1, "Retain")]),
+            until(&["-n", &a, "wait", "--for=delete", "pod/db-1", "--timeout=5s"]),
+        ];
+        if number == 228 {
+            setup.push(Step::Deploy(vec![set(1, "Delete")]));
+        }
+        setup.push(Step::Create(scaler));
         book.add(
-            "scale back up under an existing autoscaler after a scale-down kept a bound claim",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![set(2, "Retain")]),
-                Step::Deploy(vec![set(1, "Retain"), scaler()]),
-                until(&["-n", &a, "wait", "--for=delete", "pod/db-1", "--timeout=5s"]),
-            ],
-            Op::Deploy(vec![set(2, "Delete"), scaler()]),
+            format!("raise replicas under an autoscaler with a retained claim, already deletes on scale-down = {}",number == 228),
+            setup, Op::Deploy(vec![set(2,"Delete")]),
             "autoscaler bound scales StatefulSet db from 2 to 1 replicas",
         );
+    }
+    book.next = 215;
+    for consent in [None, Some(Pol::Destroy)] {
+        let (t, a) = book.names();
+        let set = |scaled| {
+            let mut value = stateful_set(&t, "db", 3, "Retain", scaled);
+            value["spec"]["podManagementPolicy"] = json!("Parallel");
+            value
+        };
+        let mut old = set("Retain");
+        let mut scaler = hpa(&t, "bound", "StatefulSet", "db", 1);
+        old["metadata"]["namespace"] = json!(a);
+        scaler["metadata"]["namespace"] = json!(a);
+        book.add(
+            format!("create a set under an existing autoscaler with claims left by its predecessor, consent = {}",consent.is_some()),
+            vec![
+                Step::Create(namespace(&t,&a)),
+                Step::Create(old),
+                until(&["-n", &a,"wait","--for=jsonpath={.status.readyReplicas}=3","statefulset/db","--timeout=5s"]),
+                kubectl(&["-n",&a,"delete","statefulset","db","--wait=true"]),
+                until(&["-n", &a, "wait", "--for=delete", "pod/db-2", "--timeout=5s"]),
+                Step::Create(scaler),
+            ],
+            Op::Deploy(vec![obj("db",Some(&a),set("Delete"),consent)]),
+            if consent.is_some() {"go"} else {"this plan creates apps/StatefulSet/"},
+        );
+        linger(book, 30);
     }
     book.next = 222;
     replace_set(book, "Delete", "Delete");
