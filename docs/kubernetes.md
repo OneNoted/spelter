@@ -595,18 +595,12 @@ The following counts are requests to the API server. The smaller stack
 had a namespace, three Deployments with Services, ServiceAccounts and
 ConfigMaps, a StatefulSet with a claim template, a Job, a Role and a
 RoleBinding. The larger one added 33 ConfigMaps. Only the four workload
-templates changed. Plans are medians of five runs. Deploy counts include
-readiness polling and vary with the cluster. Both deploys took 1.6 seconds
-in the last run. Three earlier runs of the same template changes took
-187 to 236 requests on the smaller stack and 243 to 311 on the larger one.
-Plan counts stayed at 26 and 59.
+templates changed. Each count is the median of five plans.
 
-| Stack | Operation | 4460260 | 4a289a2 | Now |
-| --- | --- | ---: | ---: | ---: |
-| 17 objects | Plan | 26 | 61 | 26 |
-| 17 objects | Deploy | 184 | 246 | 168 |
-| 50 objects | Plan | 59 | 94 | 59 |
-| 50 objects | Deploy | 229 | 276 | 212 |
+| Stack | 4460260 | 4a289a2 | Now |
+| --- | ---: | ---: | ---: |
+| 17 objects | 26 | 61 | 26 |
+| 50 objects | 59 | 94 | 59 |
 
 A template change alone needs no additional reads to forecast loss. A
 lower autoscaler bound reads the target set. Enabling deletion on scale-down

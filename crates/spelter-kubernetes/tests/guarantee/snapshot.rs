@@ -427,12 +427,6 @@ impl Watcher {
         }
     }
 
-    /// A snapshot once what `belongs` selects has settled: the same
-    /// objects for `quiet`, over three reads at least, and none being
-    /// deleted, and `done` holds of them, or they have stayed the same for
-    /// twenty seconds whatever `done` says. What else the cluster does
-    /// meanwhile does not matter: the garbage collector and a volume's
-    /// provisioner take their time when many scenarios run at once.
     pub async fn settled(
         &self,
         limit: u64,
@@ -457,11 +451,7 @@ impl Watcher {
             match &last {
                 Some((before, from)) if *before == ids && !deleting => {
                     same += 1;
-                    let still = from.elapsed();
-                    if same >= 2
-                        && still >= quiet
-                        && (done(&taken.objects) || still >= Duration::from_secs(20))
-                    {
+                    if same >= 2 && from.elapsed() >= quiet && done(&taken.objects) {
                         return taken;
                     }
                 }

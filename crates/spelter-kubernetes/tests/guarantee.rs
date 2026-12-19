@@ -1494,7 +1494,7 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             ),
         };
     let applied = outcome == "applied";
-    if applied && scenario.linger > 0 {
+    if !outcome.starts_with("refused:") && scenario.linger > 0 {
         tokio::time::sleep(Duration::from_secs(scenario.linger)).await;
     }
     // Until what the plan named has gone, if it applied.
