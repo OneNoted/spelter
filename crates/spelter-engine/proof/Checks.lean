@@ -94,8 +94,6 @@ def objects := iam r#"[{"actions":["*"],"effect":"Allow","resources":[{"$concat"
 #guard !(objects.mayDo "App" .putObject (.objects "Other"))
 #guard !(objects.mayDo "App" .listBucket (.resource "Data"))
 
--- A variable is public text in the function's environment: it grants
--- nothing, and anything else beside its two fields is not understood.
 def known (s : Stack) : Bool :=
   s.grants.all fun g => match g.statement with | .unknown .. => false | _ => true
 def envVariable := iam r#"[{"variable":"MAX_NOTE_BYTES","value":"4096"},{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$ref":["Data","arn"]}]}]"#
@@ -110,7 +108,6 @@ def global := iam r#"[{"actions":["sqs:*Message"],"effect":"Allow","resources":[
 #guard !(global.mayDo "App" .getQueueAttributes (.resource "Any"))
 
 def basic := provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"]},"publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#
--- A function writes its own log group, and creates none.
 #guard basic.mayDo "App" .putLogEvents (.logGroup "App")
 #guard basic.mayDo "App" .createLogStream (.logGroup "App")
 #guard !(basic.mayDo "App" .putLogEvents (.logGroup "unrelated"))
@@ -122,8 +119,6 @@ def basic := provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream",
 #guard basic.mayDo "stranger" .invokeFunction (.resource "App")
 #guard !(basic.mayDo "stranger" .invokeFunction (.resource "Other"))
 
--- A single unsupported element poisons the entire request, including in
--- apparently irrelevant grants, on both symbolic and literal targets.
 #guard [
   iam r#"[{"actions":["s3:GetObject","s3:Unknown"],"effect":"Allow","resources":["*"]}]"#,
   iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$ref":["Data","name"]}]}]"#,
@@ -142,7 +137,6 @@ def basic := provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream",
 
 #guard (provider lambda.kind r#"{"publicUrl":{"extra":true}}"#).mayDo "stranger" .invokeFunction (.resource "App")
 
--- Resolved plans retain the approved physical target in addition to its ID.
 def resolved : Policy :=
   let bucket := {lambda with id := "Data", kind := "AWS.S3.Bucket", target := some "physical"}
   let app := {lambda with
@@ -154,7 +148,6 @@ def resolved : Policy :=
     ⟨app, [get], [], []⟩, ⟨bucket, [], [], []⟩,
     ⟨{bucket with id := "Other", target := some "other"}, [], [], []⟩], [], []⟩
 
--- Callers invoke a function through its alias; the grant is on the function.
 def invoker : Policy :=
   let target := {lambda with id := "Target", target := some "demo-target"}
   let caller := {lambda with target := some "demo-app"}

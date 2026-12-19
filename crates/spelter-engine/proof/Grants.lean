@@ -6,8 +6,6 @@ set_option warningAsError true
 
 namespace Spelter
 
-/- Keep the entire allowlist projection. Interpret statements once at elaboration,
-   then let the kernel decide propositions over concrete constructors. -/
 deriving instance Lean.ToExpr for Route
 deriving instance Lean.ToExpr for Binding
 deriving instance Lean.ToExpr for Subject
@@ -80,14 +78,10 @@ def Statement.allows (st : Statement) (a : Action) (t : Target) : Bool :=
     | _ => false
   | .publicUrl => false -- caller access is checked separately
 
-/-- A public URL lets even a caller outside the stack invoke the function via
-    the URL. An unknown addition could contain a public URL as well. -/
 def Grant.allows (g : Grant) (who : String) (a : Action) (t : Target) : Bool :=
   (decide (g.id = who) && g.statement.allows a t) ||
   (g.statement.exposes && t == .resource g.id && (a == .invokeFunctionUrl || a == .invokeFunction))
 
--- A resolved policy uses physical names. Include every matching subject,
--- even when names coincide across accounts, regions or configurations.
 private def Subject.physical (s : Subject) (t : Target) : Option Target := do
   let name ← s.target
   match t with
@@ -111,12 +105,9 @@ def Stack.readersOfSecret (s : Stack) (name : String) : List String :=
   s.report.resources.filterMap fun r =>
     if r.secrets.any (·.name == name) then some r.subject.id else none
 
-/-- Lambda function URLs. An unknown provider addition could also expose its owner. -/
 def Stack.public (s : Stack) : List String :=
   s.grants.filterMap fun g => if g.statement.exposes then some g.id else none
 
-/-- No grant `who` holds lets it do `a` to a log group other than its own.
-    The claim it stands for ranges over every name; this check is decidable. -/
 def Stack.confined (s : Stack) (who : String) (a : Action) : Bool :=
   s.grants.all fun g => !(decide (g.id = who)) || match g.statement with
     | .allow actions resources => !(actions.contains a) || resources.all fun
@@ -133,8 +124,6 @@ private theorem physicalLogGroup (r : Subject) (g : String) : r.physical (.logGr
 private theorem anyFalse {α} (l : List α) : (l.any fun _ => false) = false := by
   induction l <;> simp_all [List.any]
 
-/-- What `confined` checks is what it stands for: `who` may do `a` to its
-    own log group at most. -/
 theorem confinedLogs {s : Stack} {who : String} {a : Action} (h : s.confined who a = true)
     {group : String} (may : s.mayDo who a (.logGroup group)) : group = who := by
   obtain ⟨g, mem, yes⟩ := List.any_eq_true.mp may
@@ -173,7 +162,6 @@ def Stack.holders (s : Stack) (a : Action) (t : Target) : List String :=
 private def Stack.kind (s : Stack) (id : String) : String :=
   ((s.report.resources.find? (·.subject.id == id)).map (·.subject.kind)).getD ""
 
--- Data operations. Writing a message and deleting it are separate capabilities.
 def Stack.mayRead (s : Stack) (p id : String) : Bool :=
   match s.kind id with
   | "AWS.S3.Bucket" => s.mayDo p .getObject (.objects id) || s.mayDo p .getObjectVersion (.objects id)
@@ -196,9 +184,6 @@ def Stack.mayDelete (s : Stack) (p id : String) : Bool :=
 def Stack.mayList (s : Stack) (p id : String) : Bool :=
   s.mayDo p .listBucket (.resource id)
 
-/- A decoder can see only the exact subject and one binding at a time.
-   This restriction matters: a decoder depending on other bindings might
-   retract grants when the allowlist grows. None selects provider additions. -/
 abbrev Decoder := Subject → Option Binding → Except String (List Statement)
 
 def decodeGrants (decode : Decoder) (s : Subject) (b : Option Binding) : List Grant :=

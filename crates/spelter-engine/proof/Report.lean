@@ -26,7 +26,6 @@ private def string (j : Json) (key : String) : Read String :=
 
 namespace AWS
 
--- Service Authorization Reference. Keep this table in step with the capabilities.
 def actions : List (String × Action) := [
   -- https://docs.aws.amazon.com/service-authorization/latest/reference/list_s3.html
   ("s3:GetObject", .getObject), ("s3:GetObjectVersion", .getObjectVersion),
@@ -46,8 +45,6 @@ private def suffixes : List Char → List (List Char)
   | [] => [[]]
   | x :: xs => (x :: xs) :: suffixes xs
 
--- All possible remaining suffixes, longest first. A star can consume any
--- prefix of the longest remainder. No exponential search for repeated stars.
 def matchesAction (pattern action : String) : Bool :=
   let step := fun (pending : List (List Char)) c =>
     if c == '*' then (pending.head?.map suffixes).getD []
@@ -67,8 +64,6 @@ private def arnRef (j : Json) : Read String := do
   requireShape (!id.isEmpty) "empty ARN reference"
   return id
 
--- Only the concrete ARN forms emitted by the providers. Discarding the
--- account and region can add matches but cannot exclude one.
 private def literal (arn : String) : Read Target := do
   let invalid := s!"unsupported ARN {repr arn}"
   let (kind, name, objects) ← match arn.splitOn ":" with
@@ -77,15 +72,11 @@ private def literal (arn : String) : Read Target := do
       else pure ("AWS.S3.Bucket", path, false)
     | ["arn", _, "sqs", _, _, name] => pure ("AWS.SQS.Queue", name, false)
     | ["arn", _, "lambda", _, _, "function", name] => pure ("AWS.Lambda.Function", name, false)
-    -- A version or an alias, such as the `live` alias callers use, is part
-    -- of the function: dropping the qualifier can only add matches.
     | ["arn", _, "lambda", _, _, "function", name, _] => pure ("AWS.Lambda.Function", name, false)
     | _ => throw invalid
   requireShape (!name.isEmpty && name.toList.all fun c => c.isAlphanum || ['-', '_', '.'].contains c) invalid
   return .physical kind name objects
 
--- Object access means access to *some* key. Collapse even a restricted
--- prefix to the object's bucket, never to the bucket ARN itself.
 def resource (resolved : Bool) (j : Json) : Read Pattern := do
   if j == .str "*" then return .any
   if let .str arn := j then
@@ -109,8 +100,6 @@ def statement (resolved : Bool) (j : Json) : Read Statement := do
   requireShape (!allowed.isEmpty && !targets.isEmpty) "empty IAM statement"
   return .allow allowed targets
 
-/-- What one field of a Lambda function asks for: an IAM statement, or an
-    environment variable, which is public text and lets it do nothing. -/
 def binding (resolved : Bool) (j : Json) : Read (List Statement) := do
   if (optional j "variable").isSome then
     fields j ["variable", "value"]
@@ -134,7 +123,6 @@ private def parameterArn (s : Subject) : Read String := do
     | throw "missing parameter destination"
   return s!"arn:{partition}:ssm:{region}:{account}:parameter/spelter/{name}/secrets"
 
--- The function's own log group, which the provider creates.
 private def logGroupArn (s : Subject) : Read String := do
   let some name := s.target
     | return "arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"
@@ -225,8 +213,6 @@ private def volume (j : Json) : Read (List Statement) := do
   if items.isEmpty then return [.mount action name none]
   items.mapM fun item => do return .mount action name (some (← string item "key"))
 
--- The logical resource carrying a rule is the role itself. Object names and
--- namespaces needed to join RoleBindings to roles are absent on declarations.
 def additional (j : Json) : Read (List Statement) := do
   if (optional j "rules").isSome then
     fields j ["rules", "objectMetadata"]
@@ -237,7 +223,6 @@ def additional (j : Json) : Read (List Statement) := do
     return [] -- service
   fields j ["containers", "initContainers", "ephemeralContainers", "volumes", "serviceAccountName",
             "automountServiceAccountToken", "securityContext", "metadata", "objectMetadata"]
-  -- Count even an unmounted volume, conservatively.
   let mut result := (← (← array j "volumes").mapM volume).flatten
   for field in ["containers", "initContainers", "ephemeralContainers"] do
     for c in ← array j field do
@@ -318,8 +303,6 @@ def decode : Decoder := fun s b => do
     | "Cloudflare.WorkerScript" | "Cloudflare.Worker" => Cloudflare.additional s.kind j
     | _ => throw s!"unsupported provider additions for {repr s.kind}"
 
-/-- Only this string literal crosses from the report to Lean. No part of a
-    provider statement is parsed as Lean syntax or resolved as an import. -/
 elab "permissions% " input:str : term => do
   let .ok policy := Json.parse input.getString >>= Lean.fromJson? (α := Policy)
     | throwError "invalid permission report"
