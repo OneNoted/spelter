@@ -523,13 +523,6 @@ fn foretold(world: &World, document: &Value, id: &str) -> Vec<String> {
 #[test]
 fn an_update_that_deletes_is_decided_as_a_deletion() {
     let world = World::new();
-    let set = |size: u64, word: Option<&str>| {
-        let set = widget("Set", json!({"name": "set", "size": size}));
-        document(json!([match word {
-            Some(word) => with(set, word),
-            None => set,
-        }]))
-    };
     world.deploy(&set(2, None)).unwrap();
     stray(&world, "set-claim-1", Some("the data in its volume"));
     world
@@ -577,20 +570,14 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
 #[test]
 fn an_update_takes_only_what_the_plan_showed() {
     let world = World::new();
-    let set = |size: u64| {
-        document(json!([with(
-            widget("Set", json!({"name": "set", "size": size})),
-            "destroy"
-        )]))
-    };
-    world.deploy(&set(3)).unwrap();
+    world.deploy(&resize(3)).unwrap();
     stray(&world, "set-claim-2", None);
     world
         .cloud
         .state()
         .takes
         .insert("set".into(), vec!["set-claim-2".into()]);
-    let plan = world.plan(&set(1)).unwrap();
+    let plan = world.plan(&resize(1)).unwrap();
     stray(&world, "set-claim-1", None);
     world.cloud.state().takes.insert(
         "set".into(),
@@ -1304,13 +1291,6 @@ fn data_is_never_counted() {
 #[test]
 fn an_update_that_takes_only_what_could_not_be_looked_into_needs_the_word() {
     let world = World::new();
-    let set = |size: u64, word: Option<&str>| {
-        let set = widget("Set", json!({"name": "set", "size": size}));
-        document(json!([match word {
-            Some(word) => with(set, word),
-            None => set,
-        }]))
-    };
     world.deploy(&set(2, None)).unwrap();
     world
         .cloud
@@ -1398,11 +1378,16 @@ fn a_create_that_takes_is_decided_as_an_update() {
     assert!(world.cloud.get("scaler").is_none() && world.cloud.get("set-claim-1").is_some());
 }
 
+fn set(size: u64, word: Option<&str>) -> Value {
+    let set = widget("Set", json!({"name": "set", "size": size}));
+    document(json!([match word {
+        Some(word) => with(set, word),
+        None => set,
+    }]))
+}
+
 fn resize(size: u64) -> Value {
-    document(json!([with(
-        widget("Set", json!({"name":"set", "size":size})),
-        "destroy"
-    )]))
+    set(size, Some("destroy"))
 }
 
 #[test]
@@ -1543,13 +1528,8 @@ fn an_update_cannot_start_deleting_its_target_after_review() {
     assert!(world.cloud.get("set").is_some());
 }
 
-#[test]
-fn two_owners_that_both_take_the_child_do_not_wait_for_each_other() {
-    let world = World::new();
-    world
-        .deploy(&document(json!([container("A", "a"), container("B", "b")])))
-        .unwrap();
-    stray(&world, "shared", None);
+fn shared_child(world: &World) {
+    stray(world, "shared", None);
     for name in ["a", "b"] {
         world
             .cloud
@@ -1557,6 +1537,15 @@ fn two_owners_that_both_take_the_child_do_not_wait_for_each_other() {
             .extra
             .insert(name.into(), vec!["shared".into()]);
     }
+}
+
+#[test]
+fn two_owners_that_both_take_the_child_do_not_wait_for_each_other() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([container("A", "a"), container("B", "b")])))
+        .unwrap();
+    shared_child(&world);
     world.cloud.state().widgets.get_mut("shared").unwrap().with = vec!["a".into(), "b".into()];
     let plan = destroy_plan(&world).unwrap();
     for id in ["A", "B"] {
@@ -1577,14 +1566,7 @@ fn every_independent_owner_must_consent_to_a_dependents_finalizer() {
             container("B", "b")
         ])))
         .unwrap();
-    stray(&world, "shared", None);
-    for name in ["a", "b"] {
-        world
-            .cloud
-            .state()
-            .extra
-            .insert(name.into(), vec!["shared".into()]);
-    }
+    shared_child(&world);
     world
         .cloud
         .state()
