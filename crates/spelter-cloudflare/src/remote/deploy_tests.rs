@@ -311,6 +311,12 @@ mod consumers {
         Ok(())
     }
 
+    fn replace_consumer(account: &std::sync::Mutex<simulator::Account>) -> usize {
+        let mut account = account.lock().unwrap();
+        account.consumers.values_mut().next().unwrap().id = "replacement".into();
+        account.writes.len()
+    }
+
     fn app(
         server: &wiremock::MockServer,
         state: &MemoryState,
@@ -452,15 +458,7 @@ mod consumers {
             })
         };
         prebuilt(deploy(3).deploy(&options)).await.unwrap();
-        account
-            .lock()
-            .unwrap()
-            .consumers
-            .values_mut()
-            .next()
-            .unwrap()
-            .id = "replacement".into();
-        let before = account.lock().unwrap().writes.len();
+        let before = replace_consumer(&account);
         let error = prebuilt(deploy(5).plan(&options))
             .await
             .unwrap_err()
@@ -493,11 +491,7 @@ mod consumers {
             "queue": attrs.queue, "script":attrs.script, "max_retries":5
         }))
         .unwrap();
-        let before = {
-            let mut account = account.lock().unwrap();
-            account.consumers.values_mut().next().unwrap().id = "replacement".into();
-            account.writes.len()
-        };
+        let before = replace_consumer(&account);
         let provider = Cloudflare::mock(server.uri()).account(ACCOUNT);
         let given = Default::default();
         let error = provider
@@ -538,15 +532,7 @@ mod consumers {
         )
         .await
         .unwrap();
-        account
-            .lock()
-            .unwrap()
-            .consumers
-            .values_mut()
-            .next()
-            .unwrap()
-            .id = "replacement".into();
-        let before = account.lock().unwrap().writes.len();
+        let before = replace_consumer(&account);
         let refusal = prebuilt(app(&server, &state, |_| {}).plan_destroy(&options))
             .await
             .unwrap_err()
