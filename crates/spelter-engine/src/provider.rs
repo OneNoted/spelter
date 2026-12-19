@@ -144,13 +144,6 @@ impl Providers {
         self.by_kind.contains_key(kind)
     }
 
-    /// The resource types that have a provider, sorted.
-    pub fn kinds(&self) -> Vec<&str> {
-        let mut kinds: Vec<&str> = self.by_kind.keys().map(String::as_str).collect();
-        kinds.sort_unstable();
-        kinds
-    }
-
     pub(crate) fn origin(&self, kind: &str, config: &ProviderConfig) -> Option<&str> {
         self.entries(config)?.get(kind)?.origin.as_deref()
     }
