@@ -30,8 +30,12 @@ pub const DEPLOYER: &str = "spelter: this binary can plan and deploy its stack";
     disable_help_subcommand = true
 )]
 pub struct Cli {
-    /// The stage to target. Defaults to $SPELTER_STAGE, then dev_$USER for dev or --local, otherwise live_$USER.
-    #[arg(long, global = true, value_name = "NAME")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME",
+        help = "Apply defaults to the saved plan's stage. Otherwise use $SPELTER_STAGE, then dev_$USER for dev or --local, otherwise live_$USER."
+    )]
     pub stage: Option<String>,
 
     /// Default declarations to local providers and use dev_$USER as the fallback stage.
@@ -175,9 +179,14 @@ pub enum Command {
         adopt: bool,
     },
     /// Execute only reviewed effects. Supply the digest from the trusted review.
+    #[command(override_usage = "cargo spelter apply [OPTIONS] --expect <SHA256> <FILE>")]
     Apply {
         file: PathBuf,
-        #[arg(long, value_name = "SHA256")]
+        #[arg(
+            long,
+            value_name = "SHA256",
+            help = "The SHA-256 printed by cargo spelter plan --out FILE"
+        )]
         expect: String,
         /// Require a resolved allowlist produced by permissions FILE --json.
         #[arg(long, value_name = "FILE")]
@@ -188,7 +197,7 @@ pub enum Command {
         /// Write a machine-checkable record of successful logical operations.
         #[arg(long, value_name = "FILE")]
         receipt: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Print the deployment receipt as JSON")]
         json: bool,
     },
     /// Check a declaration or an existing approval and optional receipt.

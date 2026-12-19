@@ -228,12 +228,21 @@ fn write_private(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 fn read_saved(path: &Path, app: &App, options: &Options) -> Result<SavedPlan> {
     let saved = SavedPlan::read(serde_json::from_slice(&std::fs::read(path)?)?)?;
     let document = saved.document()?;
+    if let Some(stage) = &options.stage
+        && stage != &document.stage
+    {
+        return Err(Error::invalid(format!(
+            "saved plan is for {}/{}. You selected {}/{stage}. Review that stage with cargo spelter plan --stage {stage}",
+            document.stack,
+            document.stage,
+            app.name()
+        )));
+    }
     if document.stack != app.name()
-        || options.stage.as_ref().is_some_and(|s| s != &document.stage)
         || (options.local && document.resources.iter().any(|r| !r.provider.local))
     {
         return Err(Error::invalid(
-            "saved plan does not match this stack, stage or mode",
+            "saved plan does not match this stack or mode",
         ));
     }
     Ok(saved)

@@ -19,6 +19,15 @@ fn agents_can_discover_flags_and_tell_changed_unchanged_and_failed_plans_apart()
         spelter::serde_json::from_slice::<spelter::serde_json::Value>(bytes).unwrap()
     };
     let help = run(&["commands"], 0);
+    let apply = &help["commands"]["apply"]["options"];
+    assert!(apply["--expect"]["help"].is_string() && apply["--json"]["help"].is_string());
+    let usage = run(&["apply", "saved.plan", "--json"], 1);
+    assert!(
+        !usage["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--stage <NAME>")
+    );
     let plan = &help["commands"]["plan"];
     assert_eq!(plan["options"]["--include"]["repeatable"], true);
     assert_eq!(plan["options"]["--check"]["takes_value"], false);
@@ -52,7 +61,25 @@ fn agents_can_discover_flags_and_tell_changed_unchanged_and_failed_plans_apart()
         1,
     );
     assert_eq!(usage["error"]["kind"], "usage");
-    let plan = run(&["plan", "--check", "--json"], 2);
+    let plan = run(&["plan", "--check", "--json", "--out", "saved.plan"], 2);
+    let mismatch = run(
+        &[
+            "apply",
+            "saved.plan",
+            "--stage",
+            "other",
+            "--expect",
+            "wrong",
+            "--json",
+        ],
+        1,
+    );
+    assert!(
+        mismatch["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("files/check")
+    );
     assert_eq!(plan["changes"].as_array().unwrap().len(), 2);
     assert!(
         !root
