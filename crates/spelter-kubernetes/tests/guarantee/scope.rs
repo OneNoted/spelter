@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use super::{
-    Book, declared_map, deploy_one, deployment, first_owner, kubectl, linger, meta, namespace, obj,
+    Book, declared_map, deploy_one, deployment, first_owner, kubectl, linger, map_owner, meta, obj,
     owner, revised, secret, stateful_set, write_one,
 };
 use crate::{Op, Pol, Step};
@@ -24,10 +24,9 @@ pub(super) fn more(book: &mut Book) {
         let (t, a) = book.names();
         let svc = json!({"apiVersion":"v1","kind":"Service","metadata": meta(&t, "web", None, Value::Null),
             "spec":{"selector":{"app":"web"},"ports":[{"port":80,"targetPort":8080}]}});
-        book.add(
+        book.in_namespace(
             "remove a Service with a selector and its Deployment: Endpoints, EndpointSlice and IPAddress",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![
                     obj("web", Some(&a), deployment(&t, "web", false, "x"), None),
                     obj("svc", Some(&a), svc, None),
@@ -54,10 +53,9 @@ pub(super) fn more(book: &mut Book) {
     // named.
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove ConfigMap: a Lease it controls and a Lease it owns",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![declared_map(&t, &a, "parent")]),
                 Step::Create(lease(
                     &t,
@@ -65,12 +63,7 @@ pub(super) fn more(book: &mut Book) {
                     &a,
                     vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", true)],
                 )),
-                Step::Create(lease(
-                    &t,
-                    "owned",
-                    &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
-                )),
+                Step::Create(lease(&t, "owned", &a, vec![map_owner(&a, "parent")])),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -94,10 +87,9 @@ pub(super) fn more(book: &mut Book) {
         };
         let mut set = stateful_set(&t, "db", 2, "Retain", "Delete");
         set["spec"].as_object_mut().unwrap().remove("replicas");
-        book.add(
+        book.in_namespace(
             "update HPA maxReplicas 2 to 1 on a StatefulSet of 2, whenScaled=Delete, with .destroy() on the HPA",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("db", &a, set.clone()),
                 kubectl(&format!("-n {a} scale statefulset/db --replicas=2")),
                 kubectl(&format!("-n {a} rollout status statefulset/db --timeout=120s")),
@@ -118,10 +110,9 @@ pub(super) fn more(book: &mut Book) {
     book.next = 154;
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "roll out a Deployment while deleting a ConfigMap: contrast the Secret each owns",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![
                     obj("web", Some(&a), deployment(&t, "web", false, "x"), None),
                     declared_map(&t, &a, "parent"),
@@ -130,14 +121,7 @@ pub(super) fn more(book: &mut Book) {
                     &t,
                     "declared-route",
                     &a,
-                    vec![super::owner(
-                        "v1",
-                        "ConfigMap",
-                        "configmaps",
-                        &a,
-                        "parent",
-                        false,
-                    )],
+                    vec![super::map_owner(&a, "parent")],
                 )),
                 Step::Create(secret(
                     &t,

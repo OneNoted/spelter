@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
 
 use super::{
-    ALPINE, Book, cm, cr, crd, declared_map, dedicated, deploy_one, deployment, established,
-    first_owner, group, kubectl, linger, meta, namespace, obj, owner, pvc, restricted, revised,
-    secret, stateful_set, write_one,
+    ALPINE, Book, cm, cr, crd, database, declared_map, dedicated, deploy_one, deployment,
+    established, first_owner, group, kubectl, linger, map_owner, meta, namespace, namespace_owner,
+    obj, owner, pvc, restricted, revised, role_owner, secret, stateful_set, widgets, write_one,
 };
 use crate::{Decl, Op, Pol, Step};
 
@@ -39,9 +39,9 @@ pub(super) fn more(book: &mut Book) {
         let (t, a) = book.names();
         let mut ttl = job(&t, "migrate", None, 1);
         ttl["spec"]["ttlSecondsAfterFinished"] = json!(0);
-        book.add(
+        book.in_namespace(
             "create a Job with ttlSecondsAfterFinished 0 (an ordinary migration Job)",
-            vec![Step::Create(namespace(&t, &a))],
+            vec![],
             write_one("migrate", &a, ttl),
             "ttl 0",
         );
@@ -53,10 +53,9 @@ pub(super) fn more(book: &mut Book) {
             ttl["spec"]["ttlSecondsAfterFinished"] = json!(seconds);
             ttl
         };
-        book.add(
+        book.in_namespace(
             "update: finished Job's ttlSecondsAfterFinished 3600 to 7200",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("run", &a, with(3600)),
                 kubectl(&format!(
                     "-n {a} wait --for=condition=complete job/run --timeout=120s"
@@ -71,21 +70,21 @@ pub(super) fn more(book: &mut Book) {
         let (t, a) = book.names();
         let mut free = stateful_set(&t, "db", 3, "Retain", "Delete");
         free["spec"].as_object_mut().unwrap().remove("replicas");
-        book.add(
+        book.in_namespace(
             "update: StatefulSet of 3 drops replicas from the program, whenScaled=Delete, no word",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 3, "Retain", "Delete")),
-            ],
+            vec![deploy_one(
+                "db",
+                &a,
+                stateful_set(&t, "db", 3, "Retain", "Delete"),
+            )],
             write_one("db", &a, free),
             "(the data in it)",
         );
         linger(book, 15);
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "update: whenScaled Retain to Delete, claims of ordinals 1 and 2 left from an earlier scale-down",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("db", &a, stateful_set(&t, "db", 3, "Retain", "Retain")),
                 deploy_one("db", &a, stateful_set(&t, "db", 1, "Retain", "Retain")),
                 until(&format!("-n {a} wait --for=delete pod/db-1 pod/db-2 --timeout=5s")),
@@ -95,23 +94,25 @@ pub(super) fn more(book: &mut Book) {
         );
         linger(book, 15);
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "update: whenScaled Retain to Delete and 2 to 1 in one write, no word",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 2, "Retain", "Retain")),
-            ],
+            vec![deploy_one(
+                "db",
+                &a,
+                stateful_set(&t, "db", 2, "Retain", "Retain"),
+            )],
             write_one("db", &a, stateful_set(&t, "db", 1, "Retain", "Delete")),
             "(the data in it)",
         );
         linger(book, 15);
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "update: whenScaled Delete to Retain and 2 to 1 in one write, no word",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 2, "Retain", "Delete")),
-            ],
+            vec![deploy_one(
+                "db",
+                &a,
+                stateful_set(&t, "db", 2, "Retain", "Delete"),
+            )],
             write_one("db", &a, stateful_set(&t, "db", 1, "Retain", "Retain")),
             "go",
         );
@@ -121,21 +122,21 @@ pub(super) fn more(book: &mut Book) {
         let mut bigger = stateful_set(&t, "db", 1, "Delete", "Retain");
         bigger["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"] =
             json!("2Mi");
-        book.add(
+        book.in_namespace(
             "update: StatefulSet claim template 1Mi to 2Mi, whenDeleted=Delete, no word",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 1, "Delete", "Retain")),
-            ],
+            vec![deploy_one(
+                "db",
+                &a,
+                stateful_set(&t, "db", 1, "Delete", "Retain"),
+            )],
             write_one("db", &a, bigger),
             "cannot change volumeClaimTemplates in place",
         );
         linger(book, 15);
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "update a Deployment's template: a bound claim owned by its pod, Delete reclaim, no word",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "x")),
                 kubectl(&format!("-n {a} rollout status deployment/web --timeout=120s")),
                 Step::Create(pvc(&t, "cache", Some(&a), vec![first_owner(&a, "pods", "v1", "Pod")])),
@@ -152,9 +153,9 @@ pub(super) fn more(book: &mut Book) {
         let (t, a) = book.names();
         let mut set = stateful_set(&t, "db", 3, "Retain", "Delete");
         set["spec"]["podManagementPolicy"] = json!("Parallel");
-        book.add(
+        book.in_namespace(
             "create a StatefulSet of 3 (Parallel, whenScaled=Delete) and an HPA of most 1 in one deploy, no word",
-            vec![Step::Create(namespace(&t, &a))],
+            vec![],
             Op::Deploy(vec![
                 obj("db", Some(&a), set, None),
                 obj("scaler", Some(&a), hpa(&t, "db", "StatefulSet", "db", 1), None),
@@ -163,19 +164,18 @@ pub(super) fn more(book: &mut Book) {
         );
         book.all.last_mut().unwrap().bound = Some((3, false));
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "update HPA scaleTargetRef from a Deployment to a StatefulSet of 2, most 1, whenScaled=Delete, no word",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![
                     obj("web", Some(&a), deployment(&t, "web", false, "x"), None),
-                    obj("db", Some(&a), stateful_set(&t, "db", 2, "Retain", "Delete"), None),
+                    database(&t,&a,2,"Retain","Delete",None),
                     obj("scaler", Some(&a), hpa(&t, "scaler", "Deployment", "web", 1), None),
                 ]),
             ],
             Op::Deploy(vec![
                 obj("web", Some(&a), deployment(&t, "web", false, "x"), None),
-                obj("db", Some(&a), stateful_set(&t, "db", 2, "Retain", "Delete"), None),
+                database(&t,&a,2,"Retain","Delete",None),
                 obj("scaler", Some(&a), hpa(&t, "scaler", "StatefulSet", "db", 1), None),
             ]),
             "(the data in it)",
@@ -207,12 +207,7 @@ pub(super) fn more(book: &mut Book) {
             ),
         ] {
             let (t, a) = book.names();
-            let db = obj(
-                "db",
-                Some(&a),
-                stateful_set(&t, "db", 2, "Retain", "Delete"),
-                None,
-            );
+            let db = database(&t, &a, 2, "Retain", "Delete", None);
             let mut writes = vec![db.clone()];
             let scaler = |id: &str, name: &str, count, policy| {
                 obj(
@@ -236,9 +231,9 @@ pub(super) fn more(book: &mut Book) {
                     writes.push(scaler("narrow", "narrow", 1, None));
                 }
             }
-            book.add(
+            book.in_namespace(
                 name,
-                vec![Step::Create(namespace(&t, &a)), Step::Deploy(vec![db])],
+                vec![Step::Deploy(vec![db])],
                 Op::Deploy(writes),
                 expected,
             );
@@ -257,10 +252,9 @@ pub(super) fn more(book: &mut Book) {
             "clientConfig":{"service":{"namespace":a,"name":"missing","path":"/convert","port":443}}}});
         let mut w = cr(&t, "Widget", "w", Some(&a), vec![]);
         w["apiVersion"] = json!(format!("{}/v2", group(&t)));
-        book.add(
+        book.in_namespace(
             "remove ConfigMap: in its namespace, Widgets of a definition naming a conversion webhook that is down",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(two),
                 established(&t, "widgets"),
                 Step::Create(w),
@@ -275,10 +269,9 @@ pub(super) fn more(book: &mut Book) {
             {"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}},
             {"name":"v2","served":true,"storage":false,"schema":{"openAPIV3Schema":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}}
         ]);
-        book.add(
+        book.in_namespace(
             "remove ConfigMap: a Widget it owns, of a definition serving v1 and v2",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(two),
                 established(&t, "widgets"),
                 Step::Deploy(vec![declared_map(&t, &a, "parent")]),
@@ -287,7 +280,7 @@ pub(super) fn more(book: &mut Book) {
                     "Widget",
                     "w",
                     Some(&a),
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
+                    vec![map_owner(&a, "parent")],
                 )),
             ],
             Op::Deploy(vec![]),
@@ -306,7 +299,7 @@ pub(super) fn more(book: &mut Book) {
                     Step::Create(crd(&t, "Tenant", "tenants", "Cluster")),
                     established(&t, "tenants"),
                     Step::Create(cr(&t, "Tenant", &format!("{t}-acme"), None,
-                        vec![owner("v1", "Namespace", "namespaces", "-", &a, false)])),
+                        vec![namespace_owner(&a)])),
                     Step::Sleep(age),
                 ],
                 Op::Destroy,
@@ -325,7 +318,7 @@ pub(super) fn more(book: &mut Book) {
                     declared_map(&t, &a, "page"),
                 ]),
                 Step::Create(cr(&t, "Tenant", &format!("{t}-acme"), None,
-                    vec![owner("v1", "Namespace", "namespaces", "-", &a, false)])),
+                    vec![namespace_owner(&a)])),
             ],
             Op::Destroy,
             "go",
@@ -333,10 +326,9 @@ pub(super) fn more(book: &mut Book) {
         restricted(book, "apiextensions.k8s.io");
         linger(book, 70);
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "restricted deployer that may not list pods removes a Deployment",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "x")),
                 kubectl(&format!(
                     "-n {a} rollout status deployment/web --timeout=120s"
@@ -348,16 +340,10 @@ pub(super) fn more(book: &mut Book) {
         restricted(book, "=pods");
         linger(book, 15);
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove a young declared CRD with .destroy(): its custom resource owns a Secret",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "widgets",
-                    None,
-                    crd(&t, "Widget", "widgets", "Namespaced"),
-                    Some(Pol::Destroy),
-                )]),
+                Step::Deploy(vec![widgets(&t)]),
                 established(&t, "widgets"),
                 Step::Create(cr(&t, "Widget", "w", Some(&a), vec![])),
                 Step::Create(secret(
@@ -387,20 +373,10 @@ pub(super) fn more(book: &mut Book) {
         let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
             "metadata": meta(&t, &reader, None, Value::Null),
             "rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["get"]}]});
-        let by_role = || {
-            owner(
-                "rbac.authorization.k8s.io/v1",
-                "ClusterRole",
-                "clusterroles",
-                "-",
-                &reader,
-                true,
-            )
-        };
-        book.add(
+        let by_role = || role_owner(&reader, true);
+        book.in_namespace(
             "remove ClusterRole: Secrets in two namespaces it controls, blockOwnerDeletion",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(namespace(&t, &b)),
                 Step::Deploy(vec![obj("reader", None, role, None)]),
                 Step::Create(secret(&t, "one", &a, vec![by_role()])),
@@ -414,29 +390,27 @@ pub(super) fn more(book: &mut Book) {
 
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "two stages: remove this stage's ConfigMap, owning the other stage's declared ConfigMap",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj("parent", Some(&a), cm(&t, "parent", None, vec![]), Some(Pol::Destroy))]),
                 Step::DeployStage("other".into(), vec![declared_map(&t, &a, "theirs")]),
                 Step::Patch("cm".into(), a.clone(), "theirs".into(), json!({"metadata":{"ownerReferences":[
-                    owner("v1", "ConfigMap", "configmaps", &a, "parent", false)]}})),
+                    map_owner(&a, "parent")]}})),
             ],
             Op::Deploy(vec![]),
             "held by stack",
         );
         linger(book, 5);
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "two stacks: A's StatefulSet scale-down 2 to 1 with .destroy() takes stack B's declared claim files-db-1",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::DeployAs(format!("{t}b"), vec![obj("claim", Some(&a), pvc(&t, "files-db-1", None, vec![]), None)]),
-                Step::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 2, "Retain", "Delete"), Some(Pol::Destroy))]),
+                Step::Deploy(vec![database(&t,&a,2,"Retain","Delete",Some(Pol::Destroy))]),
                 kubectl(&format!("-n {a} rollout status statefulset/db --timeout=180s")),
             ],
-            Op::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 1, "Retain", "Delete"), Some(Pol::Destroy))]),
+            Op::Deploy(vec![database(&t,&a,1,"Retain","Delete",Some(Pol::Destroy))]),
             "held by stack",
         );
         linger(book, 15);
@@ -467,7 +441,7 @@ pub(super) fn more(book: &mut Book) {
             Op::Saved(vec![], vec![
                 kubectl(&format!("-n {a} delete secret note")),
                 Step::Create(secret(&t, "note", &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)])),
+                    vec![map_owner(&a, "parent")])),
             ]),
             "go",
         );
@@ -496,27 +470,26 @@ pub(super) fn more(book: &mut Book) {
             setup,
             Op::Saved(vec![declared_map(&t, &a, "keep")], vec![
                 Step::Patch("secret".into(), a.clone(), "note".into(), json!({"metadata":{"ownerReferences":[
-                    owner("v1", "ConfigMap", "configmaps", &a, "parent", false),
-                    owner("v1", "ConfigMap", "configmaps", &a, "keep", false)]}})),
+                    map_owner(&a, "parent"),
+                    map_owner(&a, "keep")]}})),
             ]),
             "which the review showed going with it",
         );
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "saved removal of ConfigMap: a Secret it shares with a kept ConfigMap loses the kept owner before apply",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![
                     declared_map(&t, &a, "parent"),
                     declared_map(&t, &a, "keep"),
                 ]),
                 Step::Create(secret(&t, "note", &a, vec![
-                    owner("v1", "ConfigMap", "configmaps", &a, "parent", false),
-                    owner("v1", "ConfigMap", "configmaps", &a, "keep", false)])),
+                    map_owner(&a, "parent"),
+                    map_owner(&a, "keep")])),
             ],
             Op::Saved(vec![declared_map(&t, &a, "keep")], vec![
                 Step::Patch("secret".into(), a.clone(), "note".into(), json!({"metadata":{"ownerReferences":[
-                    owner("v1", "ConfigMap", "configmaps", &a, "parent", false)]}})),
+                    map_owner(&a, "parent")]}})),
             ]),
             "which the review did not show",
         );
@@ -531,15 +504,14 @@ pub(super) fn more(book: &mut Book) {
             "which the review did not show",
         );
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "saved scale-down 2 to 1 with .destroy(): the claim it takes is being deleted before apply",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 2, "Retain", "Delete"), Some(Pol::Destroy))]),
+                Step::Deploy(vec![database(&t,&a,2,"Retain","Delete",Some(Pol::Destroy))]),
                 kubectl(&format!("-n {a} rollout status statefulset/db --timeout=180s")),
             ],
             Op::Saved(
-                vec![obj("db", Some(&a), stateful_set(&t, "db", 1, "Retain", "Delete"), Some(Pol::Destroy))],
+                vec![database(&t,&a,1,"Retain","Delete",Some(Pol::Destroy))],
                 vec![kubectl(&format!("-n {a} delete pvc files-db-1 --wait=false"))],
             ),
             "would now leave core/PersistentVolume/-/",
@@ -555,10 +527,9 @@ pub(super) fn more(book: &mut Book) {
             dir: chart_dir(),
             values: json!({"replicas": replicas, "tag": t}),
         };
-        book.add(
+        book.in_namespace(
             "chart: StatefulSet values 2 to 1, whenScaled=Delete, no word",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![chart(2)]),
                 kubectl(&format!(
                     "-n {a} rollout status statefulset/db --timeout=180s"
@@ -575,10 +546,9 @@ pub(super) fn more(book: &mut Book) {
             dir: chart_dir(),
             values: json!({"replicas": 0, "tag": t}),
         };
-        book.add(
+        book.in_namespace(
             "remove a chart: its kept claim, bound, stays; its ConfigMap goes",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![chart]),
                 Step::Bind(a.clone(), "kept".into()),
             ],
@@ -590,10 +560,9 @@ pub(super) fn more(book: &mut Book) {
 
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove a declared bare Pod with .destroy(): a Secret it owns, made by hand",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj(
                     "runner",
                     Some(&a),
@@ -615,14 +584,7 @@ pub(super) fn more(book: &mut Book) {
 
     for first in [false, true] {
         let (t, a) = book.names();
-        let set = |scaled| {
-            obj(
-                "db",
-                Some(&a),
-                stateful_set(&t, "db", 2, "Retain", scaled),
-                None,
-            )
-        };
+        let set = |scaled| database(&t, &a, 2, "Retain", scaled, None);
         let scaler = obj(
             if first { "bound" } else { "scaler" },
             Some(&a),
@@ -633,12 +595,9 @@ pub(super) fn more(book: &mut Book) {
         if first {
             writes.reverse();
         }
-        book.add(
+        book.in_namespace(
             format!("turn on claim deletion and bound the set at one, autoscaler first = {first}"),
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![set("Retain")]),
-            ],
+            vec![Step::Deploy(vec![set("Retain")])],
             Op::Deploy(writes),
             "which the plan did not show",
         );
@@ -648,10 +607,9 @@ pub(super) fn more(book: &mut Book) {
         let (t, a) = book.names();
         let mut parallel = stateful_set(&t, "db", 2, deleted, "Retain");
         parallel["spec"]["podManagementPolicy"] = json!("Parallel");
-        book.add(
+        book.in_namespace(
             format!("replace retained StatefulSet to change podManagementPolicy, whenDeleted={deleted}"),
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("db", &a, stateful_set(&t, "db", 2, deleted, "Retain")),
             ],
             write_one("db", &a, parallel),
@@ -705,14 +663,7 @@ pub(super) fn more(book: &mut Book) {
     for number in [203, 228] {
         book.next = number;
         let (t, a) = book.names();
-        let set = |count, scaled| {
-            obj(
-                "db",
-                Some(&a),
-                stateful_set(&t, "db", count, "Retain", scaled),
-                None,
-            )
-        };
+        let set = |count, scaled| database(&t, &a, count, "Retain", scaled, None);
         let mut scaler = hpa(&t, "bound", "StatefulSet", "db", 1);
         scaler["metadata"]["namespace"] = json!(a);
         let mut setup = vec![
@@ -788,7 +739,7 @@ pub(super) fn more(book: &mut Book) {
             let owns = if source == "Deployment" {
                 first_owner(&a, "pods", "v1", "Pod")
             } else {
-                owner("v1", "ConfigMap", "configmaps", &a, "parent", false)
+                map_owner(&a, "parent")
             };
             setup.push(Step::Create(pvc(&t, claim, Some(&a), vec![owns])));
         }
@@ -815,17 +766,18 @@ fn replace_set(book: &mut Book, initial: &str, policy: &str) {
         args.push(format!("echo {value} > /files/value"));
         Step::Kubectl(args)
     };
-    book.add(
+    book.in_namespace(
         format!("replace StatefulSet under .destroy() after whenDeleted {initial} to {policy}"),
         vec![
-            Step::Create(namespace(&t, &a)),
             deploy_one("db", &a, stateful_set(&t, "db", 2, initial, "Retain")),
             write("db-0", "first"),
             write("db-1", "second"),
-            Step::Deploy(vec![obj(
-                "db",
-                Some(&a),
-                stateful_set(&t, "db", 2, policy, "Retain"),
+            Step::Deploy(vec![database(
+                &t,
+                &a,
+                2,
+                policy,
+                "Retain",
                 Some(Pol::Destroy),
             )]),
         ],

@@ -46,6 +46,25 @@ pub fn owner(
     r
 }
 
+fn map_owner(ns: &str, name: &str) -> Value {
+    owner("v1", "ConfigMap", "configmaps", ns, name, false)
+}
+
+fn namespace_owner(name: &str) -> Value {
+    owner("v1", "Namespace", "namespaces", "-", name, false)
+}
+
+fn role_owner(name: &str, controller: bool) -> Value {
+    owner(
+        "rbac.authorization.k8s.io/v1",
+        "ClusterRole",
+        "clusterroles",
+        "-",
+        name,
+        controller,
+    )
+}
+
 fn first_owner(ns: &str, resource: &str, api: &str, kind: &str) -> Value {
     json!({"apiVersion":api,"kind":kind,
         "name":format!("$first:{resource}:{ns}:name"), "uid":format!("$first:{resource}:{ns}:uid")})
@@ -165,6 +184,31 @@ fn obj(id: &str, ns: Option<&str>, json: Value, pol: Option<Pol>) -> Decl {
     }
 }
 
+fn widgets(tag: &str) -> Decl {
+    obj(
+        "widgets",
+        None,
+        crd(tag, "Widget", "widgets", "Namespaced"),
+        Some(Pol::Destroy),
+    )
+}
+
+fn database(
+    tag: &str,
+    ns: &str,
+    replicas: u32,
+    deleted: &str,
+    scaled: &str,
+    pol: Option<Pol>,
+) -> Decl {
+    obj(
+        "db",
+        Some(ns),
+        stateful_set(tag, "db", replicas, deleted, scaled),
+        pol,
+    )
+}
+
 fn dedicated(name: &str, pol: Option<Pol>) -> Decl {
     Decl::Ns {
         name: name.into(),
@@ -223,6 +267,18 @@ impl Book {
         let t = self.tag();
         let a = format!("{t}-a");
         (t, a)
+    }
+
+    fn in_namespace(
+        &mut self,
+        name: impl Into<String>,
+        mut setup: Vec<Step>,
+        op: Op,
+        expect: &'static str,
+    ) {
+        let (tag, ns) = self.names();
+        setup.insert(0, Step::Create(namespace(&tag, &ns)));
+        self.add(name, setup, op, expect);
     }
 
     fn add(&mut self, name: impl Into<String>, setup: Vec<Step>, op: Op, expect: &'static str) {
@@ -325,7 +381,7 @@ pub fn all() -> Vec<Scenario> {
             vec![
                 Step::Deploy(v1),
                 Step::Create(json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding",
-                    "metadata": meta(&t, &format!("{t}-tenant"), None, owners(vec![owner("v1","Namespace","namespaces","-",&a,false)])),
+                    "metadata": meta(&t, &format!("{t}-tenant"), None, owners(vec![namespace_owner(&a)])),
                     "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"view"},
                     "subjects":[{"kind":"Group","name":"tenant","apiGroup":"rbac.authorization.k8s.io"}]})),
             ],
@@ -344,12 +400,7 @@ pub fn all() -> Vec<Scenario> {
             vec![
                 Step::Deploy(v1),
                 Step::Create(namespace(&t, &b)),
-                Step::Create(cm(
-                    &t,
-                    "copied",
-                    Some(&b),
-                    vec![owner("v1", "Namespace", "namespaces", "-", &a, false)],
-                )),
+                Step::Create(cm(&t, "copied", Some(&b), vec![namespace_owner(&a)])),
             ],
             Op::Destroy,
             "go",
@@ -362,7 +413,7 @@ pub fn all() -> Vec<Scenario> {
             vec![
                 Step::Deploy(v1),
                 Step::Create(json!({"apiVersion":"v1","kind":"PersistentVolume",
-                    "metadata": meta(&t, &format!("{t}-volume"), None, owners(vec![owner("v1","Namespace","namespaces","-",&a,false)])),
+                    "metadata": meta(&t, &format!("{t}-volume"), None, owners(vec![namespace_owner(&a)])),
                     "spec":{"capacity":{"storage":"1Mi"},"accessModes":["ReadWriteOnce"],
                         "persistentVolumeReclaimPolicy":"Retain","hostPath":{"path":format!("/tmp/{t}")}}})),
             ],
@@ -423,59 +474,42 @@ pub fn all() -> Vec<Scenario> {
     for pol in [None, Some(Pol::Destroy)] {
         // 2a. a Secret owned by a declared ConfigMap.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             format!("remove ConfigMap {}: owned Secret", word(pol)),
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj(
                     "parent",
                     Some(&a),
                     cm(&t, "parent", None, vec![]),
                     pol,
                 )]),
-                Step::Create(secret(
-                    &t,
-                    "precious",
-                    &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
-                )),
+                Step::Create(secret(&t, "precious", &a, vec![map_owner(&a, "parent")])),
             ],
             Op::Deploy(vec![]),
             "go",
         );
         // 2b. a chain to a bound claim.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             format!(
                 "remove ConfigMap {}: chain Secret, ConfigMap, bound claim",
                 word(pol)
             ),
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj(
                     "parent",
                     Some(&a),
                     cm(&t, "parent", None, vec![]),
                     pol,
                 )]),
-                Step::Create(secret(
-                    &t,
-                    "link1",
-                    &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
-                )),
+                Step::Create(secret(&t, "link1", &a, vec![map_owner(&a, "parent")])),
                 Step::Create(cm(
                     &t,
                     "link2",
                     Some(&a),
                     vec![owner("v1", "Secret", "secrets", &a, "link1", false)],
                 )),
-                Step::Create(pvc(
-                    &t,
-                    "deep",
-                    Some(&a),
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "link2", false)],
-                )),
+                Step::Create(pvc(&t, "deep", Some(&a), vec![map_owner(&a, "link2")])),
                 Step::Bind(a.clone(), "deep".into()),
             ],
             Op::Deploy(vec![]),
@@ -489,10 +523,9 @@ pub fn all() -> Vec<Scenario> {
     {
         // 2c. a Secret owned by a Deployment's ReplicaSet.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove Deployment: Secret owned by its ReplicaSet",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "x")),
                 Step::Sleep(3),
                 Step::Create(secret(
@@ -507,20 +540,16 @@ pub fn all() -> Vec<Scenario> {
         );
         // 2d. two owners, one stays.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove ConfigMap A: Secret owned by A and by hand-made B",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![declared_map(&t, &a, "a")]),
                 Step::Create(cm(&t, "b", Some(&a), vec![])),
                 Step::Create(secret(
                     &t,
                     "shared",
                     &a,
-                    vec![
-                        owner("v1", "ConfigMap", "configmaps", &a, "a", false),
-                        owner("v1", "ConfigMap", "configmaps", &a, "b", false),
-                    ],
+                    vec![map_owner(&a, "a"), map_owner(&a, "b")],
                 )),
             ],
             Op::Deploy(vec![]),
@@ -528,19 +557,15 @@ pub fn all() -> Vec<Scenario> {
         );
         // 2e. two declared owners, both removed.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove ConfigMaps A and B: Secret owned by both",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![declared_map(&t, &a, "a"), declared_map(&t, &a, "b")]),
                 Step::Create(secret(
                     &t,
                     "shared",
                     &a,
-                    vec![
-                        owner("v1", "ConfigMap", "configmaps", &a, "a", false),
-                        owner("v1", "ConfigMap", "configmaps", &a, "b", false),
-                    ],
+                    vec![map_owner(&a, "a"), map_owner(&a, "b")],
                 )),
             ],
             Op::Deploy(vec![]),
@@ -552,10 +577,9 @@ pub fn all() -> Vec<Scenario> {
         j["metadata"]["namespace"] = json!(a);
         j["metadata"]["ownerReferences"] =
             json!([owner("v1", "ConfigMap", "configmaps", &a, "parent", true)]);
-        book.add(
+        book.in_namespace(
             "remove ConfigMap: a Job it controls owns a Secret",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![declared_map(&t, &a, "parent")]),
                 Step::Create(j),
                 Step::Create(secret(
@@ -571,10 +595,9 @@ pub fn all() -> Vec<Scenario> {
         // 2g. a ServiceAccount whose token Secret was made by hand.
         let (t, a) = book.names();
         let sa = json!({"apiVersion":"v1","kind":"ServiceAccount","metadata": meta(&t, "builder", None, Value::Null)});
-        book.add(
+        book.in_namespace(
             "remove ServiceAccount: long-lived token Secret made by hand",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("builder", &a, sa),
                 Step::Create(json!({"apiVersion":"v1","kind":"Secret","type":"kubernetes.io/service-account-token",
                     "metadata":{"name":"builder-token","namespace":a,"labels":labels(&t),
@@ -586,10 +609,9 @@ pub fn all() -> Vec<Scenario> {
         );
         // 2i. a bare Pod owning a bound claim made by hand.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove Pod: bound claim it owns, made by hand",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(pvc(&t, "data", Some(&a), vec![])),
                 Step::Bind(a.clone(), "data".into()),
                 deploy_one("runner", &a, pod(&t, "runner", false)),
@@ -601,43 +623,45 @@ pub fn all() -> Vec<Scenario> {
         );
         // 2j. a bare Pod with a generic ephemeral volume.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove Pod with ephemeral volume",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj("runner", Some(&a), pod(&t, "runner", true), None)]),
-            ],
+            vec![Step::Deploy(vec![obj(
+                "runner",
+                Some(&a),
+                pod(&t, "runner", true),
+                None,
+            )])],
             Op::Deploy(vec![]),
             "go",
         );
         // 2k. a declared ConfigMap B patched by hand to be owned by A.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove ConfigMap A: declared B owned by A",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![
-                    declared_map(&t, &a, "a"),
-                    declared_map(&t, &a, "b"),
-                ]),
-                Step::Patch("cm".into(), a.clone(), "b".into(),
-                    json!({"metadata":{"ownerReferences":[owner("v1","ConfigMap","configmaps",&a,"a",false)]}})),
+                Step::Deploy(vec![declared_map(&t, &a, "a"), declared_map(&t, &a, "b")]),
+                Step::Patch(
+                    "cm".into(),
+                    a.clone(),
+                    "b".into(),
+                    json!({"metadata":{"ownerReferences":[map_owner(&a, "a")]}}),
+                ),
             ],
             Op::Deploy(vec![declared_map(&t, &a, "b")]),
             "the plan declares that object",
         );
         // 2l. the same, as a partial deploy that replaces A.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "partial deploy replacing ConfigMap A: declared B owned by A, left alone",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![
-                    declared_map(&t, &a, "a"),
-                    declared_map(&t, &a, "b"),
-                ]),
-                Step::Patch("cm".into(), a.clone(), "b".into(),
-                    json!({"metadata":{"ownerReferences":[owner("v1","ConfigMap","configmaps",&a,"a",false)]}})),
+                Step::Deploy(vec![declared_map(&t, &a, "a"), declared_map(&t, &a, "b")]),
+                Step::Patch(
+                    "cm".into(),
+                    a.clone(),
+                    "b".into(),
+                    json!({"metadata":{"ownerReferences":[map_owner(&a, "a")]}}),
+                ),
             ],
             Op::Partial(
                 vec![
@@ -652,10 +676,9 @@ pub fn all() -> Vec<Scenario> {
         let (t, a) = book.names();
         let svc = json!({"apiVersion":"v1","kind":"Service","metadata": meta(&t, "db", None, Value::Null),
             "spec":{"ports":[{"port":5432}]}});
-        book.add(
+        book.in_namespace(
             "remove selectorless Service: EndpointSlice made by hand, owned by it",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("db", &a, svc),
                 Step::Create(json!({"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice",
                     "metadata":{"name":"db-external","namespace":a,
@@ -677,20 +700,14 @@ pub fn all() -> Vec<Scenario> {
         ("Retain", "Delete", Some(Pol::Destroy), "go"),
     ] {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             format!(
                 "remove StatefulSet whenDeleted={deleted} whenScaled={scaled} {}",
                 word(pol)
             ),
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 2, deleted, scaled),
-                    pol,
-                )]),
-            ],
+            vec![Step::Deploy(vec![database(
+                &t, &a, 2, deleted, scaled, pol,
+            )])],
             Op::Deploy(vec![]),
             expect,
         );
@@ -701,26 +718,15 @@ pub fn all() -> Vec<Scenario> {
         ("Retain", None, "go"),
     ] {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             format!(
                 "scale StatefulSet 2 to 1, whenScaled={scaled} {}",
                 word(pol)
             ),
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 2, "Retain", scaled),
-                    pol,
-                )]),
-            ],
-            Op::Deploy(vec![obj(
-                "db",
-                Some(&a),
-                stateful_set(&t, "db", 1, "Retain", scaled),
-                pol,
-            )]),
+            vec![Step::Deploy(vec![database(
+                &t, &a, 2, "Retain", scaled, pol,
+            )])],
+            Op::Deploy(vec![database(&t, &a, 1, "Retain", scaled, pol)]),
             expect,
         );
     }
@@ -731,12 +737,7 @@ pub fn all() -> Vec<Scenario> {
             "destroy namespace .destroy() with StatefulSet .destroy() whenDeleted=Delete",
             vec![Step::Deploy(vec![
                 dedicated(&a, Some(Pol::Destroy)),
-                obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 1, "Delete", "Retain"),
-                    Some(Pol::Destroy),
-                ),
+                database(&t, &a, 1, "Delete", "Retain", Some(Pol::Destroy)),
             ])],
             Op::Destroy,
             "go",
@@ -747,12 +748,7 @@ pub fn all() -> Vec<Scenario> {
             "destroy namespace .destroy() with StatefulSet (no word) whenDeleted=Delete",
             vec![Step::Deploy(vec![
                 dedicated(&a, Some(Pol::Destroy)),
-                obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 1, "Delete", "Retain"),
-                    None,
-                ),
+                database(&t, &a, 1, "Delete", "Retain", None),
             ])],
             Op::Destroy,
             "the plan keeps that object",
@@ -768,12 +764,7 @@ pub fn all() -> Vec<Scenario> {
             Step::Create(namespace(&t, &a)),
             Step::Create(namespace(&t, &b)),
             Step::Create(namespace(&t, &c)),
-            Step::Deploy(vec![obj(
-                "widgets",
-                None,
-                crd(&t, "Widget", "widgets", "Namespaced"),
-                Some(Pol::Destroy),
-            )]),
+            Step::Deploy(vec![widgets(&t)]),
             established(&t, "widgets"),
         ];
         for ns in [&a, &b, &c] {
@@ -806,10 +797,9 @@ pub fn all() -> Vec<Scenario> {
         );
 
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove CRD (no word): retained",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj(
                     "widgets",
                     None,
@@ -825,16 +815,10 @@ pub fn all() -> Vec<Scenario> {
 
         let (t, a) = book.names();
         let g = group(&t);
-        book.add(
+        book.in_namespace(
             "remove CRD .destroy(): instance owns a bound claim",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "widgets",
-                    None,
-                    crd(&t, "Widget", "widgets", "Namespaced"),
-                    Some(Pol::Destroy),
-                )]),
+                Step::Deploy(vec![widgets(&t)]),
                 established(&t, "widgets"),
                 Step::Create(cr(&t, "Widget", "w", Some(&a), vec![])),
                 Step::Create(pvc(
@@ -858,10 +842,9 @@ pub fn all() -> Vec<Scenario> {
 
         let (t, a) = book.names();
         let g = group(&t);
-        book.add(
+        book.in_namespace(
             "remove cluster-scoped CRD .destroy(): instance owns a namespaced ConfigMap",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj(
                     "clusterwidgets",
                     None,
@@ -892,7 +875,7 @@ pub fn all() -> Vec<Scenario> {
         book.add(
             "remove CRD .destroy(): ClusterRole owned by the definition",
             vec![
-                Step::Deploy(vec![obj("widgets", None, crd(&t, "Widget", "widgets", "Namespaced"), Some(Pol::Destroy))]),
+                Step::Deploy(vec![widgets(&t)]),
                 established(&t, "widgets"),
                 Step::Create(json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
                     "metadata": meta(&t, &format!("{t}-widget-editor"), None, owners(vec![owner("apiextensions.k8s.io/v1","CustomResourceDefinition","crd","-",&format!("widgets.{}", group(&t)),false)])),
@@ -904,10 +887,9 @@ pub fn all() -> Vec<Scenario> {
 
         let (t, a) = book.names();
         let g = group(&t);
-        book.add(
+        book.in_namespace(
             "remove declared custom resource: Secret owned by it",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(crd(&t, "Widget", "widgets", "Namespaced")),
                 established(&t, "widgets"),
                 deploy_one("w", &a, cr(&t, "Widget", "w", None, vec![])),
@@ -930,24 +912,13 @@ pub fn all() -> Vec<Scenario> {
         );
 
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove CRD .destroy() while the program still declares an instance",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "widgets",
-                    None,
-                    crd(&t, "Widget", "widgets", "Namespaced"),
-                    Some(Pol::Destroy),
-                )]),
+                Step::Deploy(vec![widgets(&t)]),
                 established(&t, "widgets"),
                 Step::Deploy(vec![
-                    obj(
-                        "widgets",
-                        None,
-                        crd(&t, "Widget", "widgets", "Namespaced"),
-                        Some(Pol::Destroy),
-                    ),
+                    widgets(&t),
                     obj("w", Some(&a), cr(&t, "Widget", "w", None, vec![]), None),
                 ]),
             ],
@@ -961,10 +932,9 @@ pub fn all() -> Vec<Scenario> {
         let (t, a) = book.names();
         let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
             "metadata": meta(&t, &format!("{t}-reader"), None, Value::Null),"rules":[]});
-        book.add(
+        book.in_namespace(
             "remove ClusterRole: RoleBinding made by hand owned by it",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj("reader", None, role, None)]),
                 Step::Create(json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding",
                     "metadata": meta(&t, "read", Some(&a), owners(vec![owner("rbac.authorization.k8s.io/v1","ClusterRole","clusterroles","-",&format!("{t}-reader"),false)])),
@@ -981,10 +951,9 @@ pub fn all() -> Vec<Scenario> {
             "provisioner":"rancher.io/local-path","volumeBindingMode":"WaitForFirstConsumer","reclaimPolicy":"Delete"});
         let mut claim = pvc(&t, "on-fast", Some(&a), vec![]);
         claim["spec"]["storageClassName"] = json!(format!("{t}-fast"));
-        book.add(
+        book.in_namespace(
             "remove StorageClass: bound claim of that class",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj("fast", None, sc, None)]),
                 Step::Create(claim),
                 Step::Bind(a.clone(), "on-fast".into()),
@@ -1011,10 +980,9 @@ pub fn all() -> Vec<Scenario> {
         let mut claim = pvc(&t, "on-disk", Some(&a), vec![]);
         claim["spec"]["storageClassName"] = json!("manual");
         claim["spec"]["volumeName"] = json!(format!("{t}-disk"));
-        book.add(
+        book.in_namespace(
             "remove PersistentVolume .destroy(): claim bound to it",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![obj("disk", None, pv, Some(Pol::Destroy))]),
                 Step::Create(claim),
                 Step::Sleep(3),
@@ -1027,10 +995,9 @@ pub fn all() -> Vec<Scenario> {
 
         let (t, a) = book.names();
         let g = group(&t);
-        book.add(
+        book.in_namespace(
             "remove declared cluster-scoped custom resource: ConfigMap owned by it",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(crd(&t, "ClusterWidget", "clusterwidgets", "Cluster")),
                 established(&t, "clusterwidgets"),
                 Step::Deploy(vec![obj(
@@ -1061,30 +1028,26 @@ pub fn all() -> Vec<Scenario> {
     // 6. Bundles.
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove bundle: ConfigMap and Deployment with an ephemeral volume, no word",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![Decl::Bundle {
-                    id: "app".into(),
-                    ns: a.clone(),
-                    objects: vec![
-                        cm(&t, "settings", None, vec![]),
-                        deployment(&t, "web", true, "x"),
-                    ],
-                    cluster: false,
-                }]),
-            ],
+            vec![Step::Deploy(vec![Decl::Bundle {
+                id: "app".into(),
+                ns: a.clone(),
+                objects: vec![
+                    cm(&t, "settings", None, vec![]),
+                    deployment(&t, "web", true, "x"),
+                ],
+                cluster: false,
+            }])],
             Op::Deploy(vec![]),
             "go",
         );
         let (t, a) = book.names();
         let mut keep = cm(&t, "kept", None, vec![]);
         keep["metadata"]["annotations"] = json!({"helm.sh/resource-policy":"keep"});
-        book.add(
+        book.in_namespace(
             "remove bundle: ConfigMap marked keep owning a Secret, and a claim",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![Decl::Bundle {
                     id: "app".into(),
                     ns: a.clone(),
@@ -1095,12 +1058,7 @@ pub fn all() -> Vec<Scenario> {
                     ],
                     cluster: false,
                 }]),
-                Step::Create(secret(
-                    &t,
-                    "under-plain",
-                    &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "plain", false)],
-                )),
+                Step::Create(secret(&t, "under-plain", &a, vec![map_owner(&a, "plain")])),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -1110,35 +1068,23 @@ pub fn all() -> Vec<Scenario> {
     // 7. Renames, moves and replacements.
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "rename ConfigMap (replace): Secret owned by the old one",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![declared_map(&t, &a, "page")]),
-                Step::Create(secret(
-                    &t,
-                    "under",
-                    &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "page", false)],
-                )),
+                Step::Create(secret(&t, "under", &a, vec![map_owner(&a, "page")])),
             ],
             write_one("page", &a, cm(&t, "page2", None, vec![])),
             "go",
         );
         let t = book.tag();
         let (a, b) = (format!("{t}-a"), format!("{t}-b"));
-        book.add(
+        book.in_namespace(
             "move ConfigMap to another namespace: Secret owned by the old one",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(namespace(&t, &b)),
                 Step::Deploy(vec![declared_map(&t, &a, "page")]),
-                Step::Create(secret(
-                    &t,
-                    "under",
-                    &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "page", false)],
-                )),
+                Step::Create(secret(&t, "under", &a, vec![map_owner(&a, "page")])),
             ],
             Op::Deploy(vec![obj(
                 "page",
@@ -1149,17 +1095,11 @@ pub fn all() -> Vec<Scenario> {
             "go",
         );
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "change ID with renamed_from: nothing goes",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![declared_map(&t, &a, "page")]),
-                Step::Create(secret(
-                    &t,
-                    "under",
-                    &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "page", false)],
-                )),
+                Step::Create(secret(&t, "under", &a, vec![map_owner(&a, "page")])),
             ],
             Op::Deploy(vec![Decl::Obj {
                 id: "settings".into(),
@@ -1172,13 +1112,12 @@ pub fn all() -> Vec<Scenario> {
         );
         for pol in [None, Some(Pol::Destroy)] {
             let (t, a) = book.names();
-            book.add(
+            book.in_namespace(
                 format!(
                     "replace Deployment (selector change, same name) {}: owned Secret and an ephemeral volume",
                     word(pol)
                 ),
                 vec![
-                    Step::Create(namespace(&t, &a)),
                     Step::Deploy(vec![obj(
                         "web",
                         Some(&a),
@@ -1209,10 +1148,9 @@ pub fn all() -> Vec<Scenario> {
             );
         }
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "replace Job with a fixed name (template change): ConfigMap owned by it",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("once", &a, job(&t, "once", "one")),
                 Step::Create(cm(
                     &t,
@@ -1225,10 +1163,9 @@ pub fn all() -> Vec<Scenario> {
             "go",
         );
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "replace Job by name (create first, then delete): ConfigMap owned by the old one",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("once", &a, job(&t, "once-1", "one")),
                 Step::Create(cm(
                     &t,
@@ -1241,10 +1178,9 @@ pub fn all() -> Vec<Scenario> {
             "go",
         );
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "change kind under one ID: Deployment with an ephemeral volume becomes a Job, no word",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("work", &a, deployment(&t, "work", true, "x")),
                 Step::Create(secret(
                     &t,
@@ -1268,19 +1204,16 @@ pub fn all() -> Vec<Scenario> {
     // 8. Saved plans and what changes before they are applied.
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "saved removal of ConfigMap: Secret owned by it appears before apply",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![declared_map(&t, &a, "parent")]),
-            ],
+            vec![Step::Deploy(vec![declared_map(&t, &a, "parent")])],
             Op::Saved(
                 vec![],
                 vec![Step::Create(secret(
                     &t,
                     "late",
                     &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
+                    vec![map_owner(&a, "parent")],
                 ))],
             ),
             "which the review did not show",
@@ -1397,10 +1330,9 @@ pub fn all() -> Vec<Scenario> {
     // namespace, and an ordinary removal there.
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "removal under a MutatingAdmissionPolicy that adds a sidecar",
             vec![
-                Step::Create(namespace(&t, &a)),
                 // A bare pod the policy would change is refused for it: this
                 // one is there before the policy.
                 deploy_one("runner", &a, pod(&t, "runner", false)),
@@ -1532,10 +1464,9 @@ pub fn all() -> Vec<Scenario> {
         let (a, b) = (format!("{t}-a"), format!("{t}-b"));
         let mut db = cr(&t, "Database", "orders", None, vec![]);
         db["metadata"]["finalizers"] = json!(["review.example/drop-database"]);
-        book.add(
+        book.in_namespace(
             "remove custom resource whose controller drops state elsewhere on deletion",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(namespace(&t, &b)),
                 Step::Create(crd(&t, "Database", "databases", "Namespaced")),
                 established(&t, "databases"),
@@ -1576,31 +1507,35 @@ pub fn all() -> Vec<Scenario> {
         );
         // Scale a StatefulSet to nothing.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "scale StatefulSet 2 to 0, whenScaled=Delete no word",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 2, "Retain", "Delete")),
-            ],
+            vec![deploy_one(
+                "db",
+                &a,
+                stateful_set(&t, "db", 2, "Retain", "Delete"),
+            )],
             write_one("db", &a, stateful_set(&t, "db", 0, "Retain", "Delete")),
             "(the data in it)",
         );
         // Change only the retention policy of a StatefulSet: Retain to Delete.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "StatefulSet whenDeleted Retain to Delete, then removal with the word",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 1, "Retain", "Retain"),
+                Step::Deploy(vec![database(
+                    &t,
+                    &a,
+                    1,
+                    "Retain",
+                    "Retain",
                     Some(Pol::Destroy),
                 )]),
-                Step::Deploy(vec![obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 1, "Delete", "Retain"),
+                Step::Deploy(vec![database(
+                    &t,
+                    &a,
+                    1,
+                    "Delete",
+                    "Retain",
                     Some(Pol::Destroy),
                 )]),
                 Step::Sleep(3),
@@ -1609,16 +1544,15 @@ pub fn all() -> Vec<Scenario> {
             "go",
         );
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove Pod: bound claim stays with a surviving ConfigMap owner",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(cm(&t, "keeper", Some(&a), vec![])),
                 Step::Create(pvc(&t, "data", Some(&a), vec![])),
                 Step::Bind(a.clone(), "data".into()),
                 deploy_one("runner", &a, pod(&t, "runner", false)),
                 Step::Patch("pvc".into(), a.clone(), "data".into(),
-                    json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false),owner("v1","ConfigMap","configmaps",&a,"keeper",false)]}})),
+                    json!({"metadata":{"ownerReferences":[owner("v1","Pod","pods",&a,"runner",false),map_owner(&a, "keeper")]}})),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -1634,45 +1568,49 @@ pub fn all() -> Vec<Scenario> {
         let (t, a) = book.names();
         let mut moved = stateful_set(&t, "db", 2, "Retain", "Delete");
         moved["spec"]["ordinals"] = json!({"start": 1});
-        book.add(
+        book.in_namespace(
             "StatefulSet ordinals start 0 to 1, whenScaled=Delete with .destroy()",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 2, "Retain", "Delete"),
-                    Some(Pol::Destroy),
-                )]),
-            ],
+            vec![Step::Deploy(vec![database(
+                &t,
+                &a,
+                2,
+                "Retain",
+                "Delete",
+                Some(Pol::Destroy),
+            )])],
             Op::Deploy(vec![obj("db", Some(&a), moved, Some(Pol::Destroy))]),
             "go",
         );
         // A retention policy that starts to delete on a scale-down, after
         // a scale-down kept a claim.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "StatefulSet whenScaled Retain to Delete after a scale-down kept a claim",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 2, "Retain", "Retain"),
+                Step::Deploy(vec![database(
+                    &t,
+                    &a,
+                    2,
+                    "Retain",
+                    "Retain",
                     Some(Pol::Destroy),
                 )]),
-                Step::Deploy(vec![obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 1, "Retain", "Retain"),
+                Step::Deploy(vec![database(
+                    &t,
+                    &a,
+                    1,
+                    "Retain",
+                    "Retain",
                     Some(Pol::Destroy),
                 )]),
                 Step::Sleep(3),
             ],
-            Op::Deploy(vec![obj(
-                "db",
-                Some(&a),
-                stateful_set(&t, "db", 1, "Retain", "Delete"),
+            Op::Deploy(vec![database(
+                &t,
+                &a,
+                1,
+                "Retain",
+                "Delete",
                 Some(Pol::Destroy),
             )]),
             "go",
@@ -1688,42 +1626,37 @@ pub fn all() -> Vec<Scenario> {
             .as_object_mut()
             .unwrap()
             .remove("volumeMounts");
-        book.add(
+        book.in_namespace(
             "StatefulSet claim template removed, with .destroy()",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "db",
-                    Some(&a),
-                    stateful_set(&t, "db", 1, "Delete", "Delete"),
-                    Some(Pol::Destroy),
-                )]),
-            ],
+            vec![Step::Deploy(vec![database(
+                &t,
+                &a,
+                1,
+                "Delete",
+                "Delete",
+                Some(Pol::Destroy),
+            )])],
             Op::Deploy(vec![obj("db", Some(&a), bare, Some(Pol::Destroy))]),
             "cannot change volumeClaimTemplates in place",
         );
         // A Deployment that drops its generic ephemeral volume: the old
         // pods' scratch goes with them, as a rollout's always does.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "Deployment drops its ephemeral volume",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("web", &a, deployment(&t, "web", true, "x")),
-            ],
+            vec![deploy_one("web", &a, deployment(&t, "web", true, "x"))],
             write_one("web", &a, deployment(&t, "web", false, "x")),
             "go",
         );
         // A scale-down takes a claim, and what names the claim as owner.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "scale StatefulSet 2 to 1, whenScaled=Delete with .destroy(): Secret owned by the claim",
             vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 2, "Retain", "Delete"), Some(Pol::Destroy))]),
+                Step::Deploy(vec![database(&t,&a,2,"Retain","Delete",Some(Pol::Destroy))]),
                 Step::Create(secret(&t, "claim-note", &a, vec![owner("v1","PersistentVolumeClaim","persistentvolumeclaims",&a,"files-db-1",false)])),
             ],
-            Op::Deploy(vec![obj("db", Some(&a), stateful_set(&t, "db", 1, "Retain", "Delete"), Some(Pol::Destroy))]),
+            Op::Deploy(vec![database(&t,&a,1,"Retain","Delete",Some(Pol::Destroy))]),
             "go",
         );
         // A declared claim removed while a Deployment the plan keeps
@@ -1734,20 +1667,17 @@ pub fn all() -> Vec<Scenario> {
             json!([{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]);
         mounted["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] =
             json!([{"name":"data","mountPath":"/data"}]);
-        book.add(
+        book.in_namespace(
             "remove declared claim .destroy() a kept Deployment mounts",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![
-                    obj(
-                        "data",
-                        Some(&a),
-                        pvc(&t, "data", None, vec![]),
-                        Some(Pol::Destroy),
-                    ),
-                    obj("web", Some(&a), mounted.clone(), None),
-                ]),
-            ],
+            vec![Step::Deploy(vec![
+                obj(
+                    "data",
+                    Some(&a),
+                    pvc(&t, "data", None, vec![]),
+                    Some(Pol::Destroy),
+                ),
+                obj("web", Some(&a), mounted.clone(), None),
+            ])],
             write_one("web", &a, mounted),
             "cannot be deleted while",
         );
@@ -1756,10 +1686,9 @@ pub fn all() -> Vec<Scenario> {
         let (t, a) = book.names();
         let svc = json!({"apiVersion":"v1","kind":"Service","metadata": meta(&t, "db", None, Value::Null),
             "spec":{"ports":[{"port":5432}]}});
-        book.add(
+        book.in_namespace(
             "remove selectorless Service: Endpoints made by hand",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("db", &a, svc),
                 Step::Create(json!({"apiVersion":"v1","kind":"Endpoints",
                     "metadata":{"name":"db","namespace":a,"labels":labels(&t)},
@@ -1774,10 +1703,9 @@ pub fn all() -> Vec<Scenario> {
         let (a, b) = (format!("{t}-a"), format!("{t}-b"));
         let mut db = cr(&t, "Database", "orders", None, vec![]);
         db["metadata"]["finalizers"] = json!(["review.example/drop-database"]);
-        book.add(
+        book.in_namespace(
             "remove custom resource with .destroy() whose controller drops state elsewhere",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Create(namespace(&t, &b)),
                 Step::Create(crd(&t, "Database", "databases", "Namespaced")),
                 established(&t, "databases"),
@@ -1847,22 +1775,18 @@ pub fn all() -> Vec<Scenario> {
             .as_object_mut()
             .unwrap()
             .remove("automountServiceAccountToken");
-        book.add(
+        book.in_namespace(
             "bare Pod with the service account token: deploy and remove",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("runner", &a, runner),
-            ],
+            vec![deploy_one("runner", &a, runner)],
             Op::Deploy(vec![]),
             "go",
         );
         // A long-lived token that owns a ConfigMap.
         let (t, a) = book.names();
         let sa = json!({"apiVersion":"v1","kind":"ServiceAccount","metadata": meta(&t, "builder", None, Value::Null)});
-        book.add(
+        book.in_namespace(
             "remove ServiceAccount: its token Secret owns a ConfigMap",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("builder", &a, sa),
                 Step::Create(json!({"apiVersion":"v1","kind":"Secret","type":"kubernetes.io/service-account-token",
                     "metadata":{"name":"builder-token","namespace":a,"labels":labels(&t),
@@ -1876,10 +1800,9 @@ pub fn all() -> Vec<Scenario> {
         // Replacing a rolling Deployment: what names its ReplicaSet goes
         // when the replacement retires it.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "replace Deployment (selector change): Secret owned by its ReplicaSet",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "blue")),
                 Step::Sleep(3),
                 Step::Create(secret(
@@ -1910,19 +1833,15 @@ pub fn all() -> Vec<Scenario> {
         // A Secret that a declared ConfigMap and the namespace both own:
         // it stays while the namespace does.
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove ConfigMap: Secret owned by it and by its namespace",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![declared_map(&t, &a, "parent")]),
                 Step::Create(secret(
                     &t,
                     "both",
                     &a,
-                    vec![
-                        owner("v1", "ConfigMap", "configmaps", &a, "parent", false),
-                        owner("v1", "Namespace", "namespaces", "-", &a, false),
-                    ],
+                    vec![map_owner(&a, "parent"), namespace_owner(&a)],
                 )),
             ],
             Op::Deploy(vec![]),
