@@ -55,6 +55,7 @@ pub struct CloudState {
     pub not_ready: HashMap<String, u32>,
     /// Say nothing about what the attributes will be.
     pub foresees_nothing: bool,
+    pub short_answer: bool,
     pub forecasts_secret: bool,
     pub delete_first: bool,
     pub refuse_delete: bool,
@@ -338,6 +339,7 @@ impl Provider for Cloud {
             let cloud = self.state();
             Ok(addresses
                 .iter()
+                .skip(usize::from(cloud.short_answer))
                 .map(|address| {
                     let name = address.strip_prefix(&cloud.namespace).unwrap_or(address);
                     cloud.widgets.contains_key(name)
@@ -400,7 +402,9 @@ impl Provider for Cloud {
                     takes: Default::default(),
                 });
             }
-            if self.state().foresees_nothing {
+            if self.state().foresees_nothing
+                || request.inputs.props.get("unknown") == Some(&Tree::Bool(true))
+            {
                 return Ok(Planned {
                     effect,
                     attrs: unknown(),

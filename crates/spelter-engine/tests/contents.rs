@@ -1194,6 +1194,21 @@ fn less_than_the_plan_showed_is_refused_unless_gone() {
         ),
         "{error}"
     );
+    world
+        .cloud
+        .state()
+        .extra
+        .insert("box".into(), vec!["loose".into()]);
+    let short = destroy_plan(&world).unwrap();
+    world.cloud.state().extra.clear();
+    world.cloud.state().short_answer = true;
+    let error = block_on(world.engine().apply(short, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("could not check every object the plan showed going"),
+        "{error}"
+    );
     assert!(world.cloud.get("box").is_some() && world.cloud.get("loose").is_some());
 }
 
@@ -1422,27 +1437,32 @@ fn notes_survive_creation_and_adoption() {
 
 #[test]
 fn a_create_can_request_a_second_look_even_if_nothing_went_at_review() {
-    let world = World::new();
-    let plan = world
-        .plan(&document(json!([widget(
-            "Bound",
-            json!({"name":"bound","recheck":true})
-        )])))
-        .unwrap();
-    stray(&world, "disk", None);
-    world
-        .cloud
-        .state()
-        .takes
-        .insert("bound".into(), vec!["disk".into()]);
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("writing bound would now also delete disk"),
-        "{error}"
-    );
-    assert!(world.cloud.get("bound").is_none() && world.cloud.get("disk").is_some());
+    for unknown in [false, true] {
+        let world = World::new();
+        let plan = world
+            .plan(&document(json!([
+                widget("Base", json!({"name":"base","unknown":unknown})),
+                widget(
+                    "Bound",
+                    json!({"name":"bound","recheck":true,"label":common::reference("Base","name")})
+                )
+            ])))
+            .unwrap();
+        stray(&world, "disk", None);
+        world
+            .cloud
+            .state()
+            .takes
+            .insert("bound".into(), vec!["disk".into()]);
+        let error = block_on(world.engine().apply(plan, &ApproveAll))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("writing bound would now also delete disk"),
+            "{error}"
+        );
+        assert!(world.cloud.get("bound").is_none() && world.cloud.get("disk").is_some());
+    }
 }
 
 #[test]
