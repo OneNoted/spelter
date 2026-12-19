@@ -369,7 +369,7 @@ impl Service {
 
     /// An upload keeps every secret of the version before it, whatever its
     /// `keep_bindings` says, so each secret `bindings` does not list is
-    /// [deleted by name](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/secrets/methods/delete/).
+    /// [deleted by name](https://developers.cloudflare.com/api/workers/secrets/methods/delete/).
     /// A deletion makes a version without the upload's annotations.
     async fn forget_secrets(&self, api: &Api, bindings: &Value) -> Result<bool> {
         #[derive(Deserialize)]
@@ -620,7 +620,7 @@ impl Provider<WorkerScript> for Cloudflare {
             if self.publication.is_none() && current.is_none() {
                 // Starting an asset session creates the Worker, untagged, as seen on the
                 // service on 2026-12-19. The reference does not say so:
-                // https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/assets/subresources/upload/methods/create/
+                // https://developers.cloudflare.com/api/workers/assets/upload/methods/create-session/
                 let url = format!("/accounts/{}/workers/workers", service.account_id);
                 let _: Value = api
                     .send(api.request(Method::POST, &url).json(&json!({

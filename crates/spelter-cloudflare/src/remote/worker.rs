@@ -124,7 +124,7 @@ pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
 
 /// A secret binding carries its text, as `wrangler deploy --secrets-file`
 /// sends it and the upload reference lists it,
-/// <https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/>.
+/// <https://developers.cloudflare.com/api/workers/legacy/scripts/methods/update/>.
 fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
     if let Some(bindings) = metadata["bindings"].as_array_mut() {
         for binding in bindings {
@@ -278,7 +278,7 @@ impl Cloudflare {
 
     /// Cloudflare refuses to delete a script that still consumes a queue
     /// (code 10064, seen on the service on 2026-12-19) unless the request sets
-    /// [`force`](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/delete/).
+    /// [`force`](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/delete/).
     pub(crate) async fn worker_delete(&self, identity: Identity<'_>) -> Result<()> {
         self.require_general_deploy()?;
         let account = self.account_id()?;
