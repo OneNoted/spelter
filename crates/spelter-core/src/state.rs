@@ -969,8 +969,6 @@ fn local_token() -> String {
 pub enum ArchiveFormat {
     #[serde(rename = "protected-v3")]
     Protected,
-    #[serde(rename = "protected-v2")]
-    ProtectedV2,
     #[serde(untagged)]
     Plain(u32),
 }
@@ -989,21 +987,6 @@ pub struct StateArchive {
 }
 
 impl StateArchive {
-    pub fn digest(&self) -> Result<String> {
-        use sha2::{Digest, Sha256};
-        self.check(&self.stack, &self.stage)?;
-        let mut archive = serde_json::to_value(self)?;
-        archive.sort_all_objects();
-        let hash = crate::seal::hex(&Sha256::digest(serde_json::to_vec(&archive)?));
-        Ok(format!("{}:{hash}", self.stage))
-    }
-
-    pub fn obsolete_format() -> Error {
-        Error::invalid(
-            "unsupported state format protected-v2. This unreleased format cannot be converted. Use the build that wrote it to tear down the stage and recreate it with this version, or recover from a trusted pre-v2 backup",
-        )
-    }
-
     pub fn set_key(&mut self, key: WrappedKey) {
         self.key = Some(key);
         self.format = ArchiveFormat::Protected;
@@ -1038,7 +1021,6 @@ impl StateArchive {
     pub fn check(&self, stack: &str, stage: &str) -> Result<()> {
         match (self.format, &self.key) {
             (ArchiveFormat::Plain(1), None) | (ArchiveFormat::Protected, Some(_)) => {}
-            (ArchiveFormat::ProtectedV2, _) => return Err(Self::obsolete_format()),
             (ArchiveFormat::Protected, None) => return Err(Self::missing_key()),
             (ArchiveFormat::Plain(1), Some(_)) => return Err(Self::older_writer()),
             _ => {
@@ -1057,7 +1039,7 @@ impl StateArchive {
     }
 
     pub fn missing_key() -> Error {
-        Error::invalid("missing stage key record. Restore the complete stage from a trusted backup")
+        Error::invalid("missing stage key record. Restore a complete protected backup")
     }
 
     pub fn older_writer() -> Error {
@@ -1405,9 +1387,6 @@ impl LocalState {
         let path = self.marker(stack, stage);
         let marked = match std::fs::read(&path) {
             Ok(bytes) if bytes == PROTECTED => true,
-            Ok(bytes) if bytes == br#""protected-v2""# => {
-                return Err(StateArchive::obsolete_format());
-            }
             Ok(_) => {
                 return Err(Error::invalid(format!(
                     "unsupported state format in {}. Check the deployer version or restore a complete backup",

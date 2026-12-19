@@ -270,8 +270,6 @@ impl Keys {
         })
     }
 
-    // RFC 5297 §§2.6, 4 and RFC 5116 §3.3: deterministic SIV over a
-    // randomly salted digest, with an unambiguous tuple as associated data.
     fn binding(&self, location: Location<'_>, path: &[Value]) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&(
             "fingerprint-v3",
@@ -282,23 +280,20 @@ impl Keys {
         ))?)
     }
 
-    pub fn protect(&self, seal: &Seal, location: Location<'_>, path: &[Value]) -> Result<Seal> {
+    pub fn protect(&self, digest: &[u8], location: Location<'_>, path: &[Value]) -> Result<Seal> {
         let bytes = Aes256Siv::new((&*self.fingerprint).into())
-            .encrypt([self.binding(location, path)?], seal.encoded().as_bytes())
+            .encrypt([self.binding(location, path)?], digest)
             .map_err(|_| invalid())?;
         Ok(Seal::protected(&STANDARD.encode(bytes)))
     }
 
-    pub fn open(&self, seal: &Seal, location: Location<'_>, path: &[Value]) -> Result<Seal> {
+    pub fn open(&self, seal: &Seal, location: Location<'_>, path: &[Value]) -> Result<[u8; 32]> {
         let text = seal.encoded().strip_prefix("v3:").ok_or_else(invalid)?;
         let bytes = STANDARD.decode(text).map_err(|_| invalid())?;
         let plain = Aes256Siv::new((&*self.fingerprint).into())
             .decrypt([self.binding(location, path)?], &bytes)
             .map_err(|_| invalid())?;
-        if plain == Seal::unconfirmed().encoded().as_bytes() {
-            return Ok(Seal::unconfirmed());
-        }
-        Seal::legacy(String::from_utf8(plain).map_err(|_| invalid())?)
+        plain.try_into().map_err(|_| invalid())
     }
 }
 
@@ -327,15 +322,9 @@ mod tests {
                 }
                 let keys = Keys::derive(data, "one", "prod").unwrap();
                 let wrong = Keys::derive(other, "one", "prod").unwrap();
-                let value = json!("local-canary-value");
-                let digest = Seal::of("random-salt", &value);
+                let digest = [1; 32];
                 let seal = keys.protect(&digest, Location::Outputs, &[]).unwrap();
-                assert!(!seal.matches(&value));
-                assert!(
-                    keys.open(&seal, Location::Outputs, &[])
-                        .unwrap()
-                        .matches(&value)
-                );
+                assert_eq!(keys.open(&seal, Location::Outputs, &[]).unwrap(), digest);
                 assert!(wrong.open(&seal, Location::Outputs, &[]).is_err());
                 let encrypted = encrypt(&keys.attrs, Aad::from(vec![]), vec![1]).unwrap();
                 let prefix: &[u8; 32] = keys.fingerprint[..32].try_into().unwrap();
@@ -423,7 +412,7 @@ mod tests {
                 .unwrap(),
             json!(["fingerprint-v3","app","prod",{"Source":"token"},[]])
         );
-        let digest = Seal::of("salt", &json!("value"));
+        let digest = [1; 32];
         let seal = keys.protect(&digest, loc, &path).unwrap();
         for other in [
             Location::Inputs("Site", "b"),
@@ -445,7 +434,7 @@ mod tests {
             )
             .is_err()
         );
-        let nested = keys.protect(&seal, loc, &path).unwrap();
+        let nested = keys.protect(seal.encoded().as_bytes(), loc, &path).unwrap();
         assert!(keys.open(&nested, loc, &path).is_err());
     }
 }

@@ -531,17 +531,13 @@ impl Provider for Cloud {
                 }
                 _ => None,
             };
-            // The record of the last deploy holds a fingerprint of the
-            // token: enough to tell that it changed.
-            if let Some(prior) = request.prior {
-                let rotated = match (prior.inputs.props.get("token"), &token) {
-                    (Some(Tree::Leaf(seal)), Some(token)) => !seal.matches(&json!(token)),
-                    (None, None) => false,
-                    _ => true,
-                };
-                if rotated {
-                    cloud.log.push(format!("rotate {id}"));
-                }
+            if request.prior.is_some()
+                && cloud
+                    .widgets
+                    .get(&name)
+                    .is_some_and(|live| live.token != token)
+            {
+                cloud.log.push(format!("rotate {id}"));
             }
             let size = match props.get("size") {
                 Some(Tree::Number(size)) => size.as_u64().unwrap_or(1),
@@ -840,6 +836,12 @@ impl World {
             slept,
             options: Options::default(),
         }
+    }
+
+    pub fn keyed() -> Self {
+        let mut world = Self::new();
+        world.runtime = world.runtime.state_key([7; 32]);
+        world
     }
 
     pub fn engine(&self) -> Engine<'_> {

@@ -332,10 +332,11 @@ it again before the first write and refuses a changed value. The in-memory
 plan and saved approval retain fingerprints. Resolution still handles
 the plaintext transiently.
 
-Without a key source, supplied inputs and outputs keep a salted fingerprint
-(`v1:<salt>:<hash>`, PBKDF2-HMAC-SHA256 with 10,000 rounds). A reader of state
-or a saved plan can test guesses. Use random credentials and keep both files
-private. A stack without a source cannot store generated private attributes.
+A stage that holds a secret needs a key. Configure a key source before
+using a supplied secret in any input or output, or declaring a resource
+with secret attributes. Without a source, Spelter refuses those declarations
+before calling a provider or writing state. A stage without secrets can
+use plain state. Dev sessions use their own scratch key.
 
 Code reads a declared secret through a `spelter::SecretValue<S>` field of
 the struct its handler is given, on every host. It dereferences to a
@@ -409,78 +410,13 @@ remote objects. Deleting their state would leave them unmanaged. Treat
 the whole cache as private. Ordinary named deployments, including
 `deploy --local`, still use the configured source.
 
-#### Converting stages that have never had an envelope
+#### Giving a plain stage its first key
 
-1. Stop deployments. Find an independent, trusted export from the last
-   deployment. Check the inventory, dependencies and association of every
-   generator with its instance. The old raw-key format authenticates the
-   instance alone within the stack and stage. If the stage was ever
-   protected, restore its latest protected backup instead. If you have
-   no independent export, follow the additional steps below.
-2. Run `cargo spelter state digest trusted.json --stage prod` on that
-   export. This checks the stack and stage offline. The result is the
-   stage name followed by a colon and the SHA-256 digest of the complete
-   archive, including stack, stage, every current and retired generation
-   and all outputs. It hashes the parsed archive serialized as compact
-   JSON with object keys sorted recursively. Whitespace and object order
-   do not affect the result.
-3. Before changing the store, use the old deployer's `state export` or
-   copy the complete store while writes are stopped. Keep that recovery
-   copy separate from the independent export. The new build cannot export
-   an unconverted legacy stage. For generated attributes written by
-   337c41f configure **only** the original raw `.state_key(...)`. Otherwise
-   configure the source you intend to keep. `.state_key` and `.key_source`
-   set the same field. The last call wins.
-4. Run `cargo spelter state protect --stage prod --digest '<digest>'`,
-   substituting the entire result from step 2. A library caller passes
-   `app.protect_state(&Options::stage("prod"), &digest).await?`.
-   Under the stage lock, Spelter checks the stage and digest before
-   generating a key. On mismatch, stop and investigate against the
-   independent copy. Never authorize a mismatch by copying a new digest
-   from the store. Conversion replaces generated records and marks all
-   old input and output fingerprints for resealing, including retired
-   inputs. It does not contact resource providers.
-5. If the conversion used a temporary source, leave it configured and set
-   `.next_key_source(new_source)`. Run `cargo spelter state rewrap --stage prod`
-   (or use `--passphrase-env NAME` instead of setting the next source).
-   Now replace the temporary source with the new one and remove the next
-   source setting. Each stage needs its own conversion and rewrap.
-6. **Without an independent export only**, replace every generator as
-   described below before deploying. **On both paths**, make a fresh full
-   plan and review it before deploying.
-   A pending input says “Send its current value again.” Even an unchanged
-   secret is sent again and sealed from its current value. The resource
-   macro rejects `immutable` on a secret property. Unselected inputs wait
-   until selected. Retired entries are for cleanup only. Private outputs
-   are resealed on the next full deploy. Even if this is the only change,
-   `plan --check` exits with code 2.
-
-**Without an independent export**, compare the program and deployment logs
-with the actual provider accounts, object IDs, owners and consumers. Check
-current and retired dependencies and investigate any discrepancy before
-continuing. If you can account for the resources but cannot verify the
-old secret associations, use `cargo spelter state digest --stage prod` in
-step 2. It locks the store and identifies exactly what you reviewed. It
-proves nothing about the store's history. Back up and convert as above.
-
-Only on that unverified path, **replace every generator** in step 6.
-Change a replacement property or give it a new logical ID without a
-rename and connect every consumer to the new value. Review the full
-plan for “Generate a new secret.” at each generator, all consumer writes
-and the order of deletions. Deploy, verify each consumer and revoke any
-old credentials that remain active. This removes reliance on every
-unverified old association. Conversion also discards old fingerprints,
-so supplied secrets come from the program again. Rotating the stage key
-alone would preserve the old generated values.
-
-Conversion is **in place only**. If all you have is a trusted 337c41f
-raw-key archive, use the original deployer and original raw key to import
-it into an empty, isolated store. Stop the old deployer. With this build,
-supply the digest of the original trusted export, convert the restored
-stage in place, then export or migrate it. No current command imports
-legacy ciphertext directly. The unreleased `protected-v2` format has no
-conversion path. Recover a trusted pre-v2 backup or use the build that
-wrote it to manage the stage until you can safely tear it down and recreate it.
+Configure a source, then run `cargo spelter state protect --stage prod`.
+Under the lock, Spelter checks that the stage has no key, fingerprints
+or encrypted records and installs the envelope in one write. A deploy
+never gives a populated stage its first key. If the stage ever had one,
+restore a complete protected backup instead.
 
 Declare provider-generated values as direct `Secret<T>` or
 `Option<Secret<T>>` fields of a `#[spelter::attrs]` struct. The engine
@@ -515,7 +451,7 @@ plans and retries. Rotate each GCM key before [2³² encryptions](https://doi.or
 including a raw wrapping key shared across stages. Spelter has no counter.
 
 A `v3:` seal is base64 of [AES-256-SIV](https://www.rfc-editor.org/rfc/rfc5297#section-4)
-ciphertext over a freshly salted digest or the conversion marker. Its
+ciphertext over the SHA-256 digest of the value’s JSON encoding. Its
 associated data includes the version, stack, stage, domain and full path.
 Resource inputs also include the resource ID and instance. Retired
 properties retain their original input address. Stack outputs have their
@@ -569,18 +505,15 @@ can leave a mixture of two stages. Keep the sources needed for backups.
 
 | Guarantee | Test |
 | --- | --- |
-| The local marker and archive must agree with the envelope, including during row replacement. The old numeric reader rejects the protected format. PostgreSQL also versions a key-only stage. The unreleased v2 format is refused. | `obsolete_protection_names_the_incompatible_format_and_recovery`, `protected_format_blocks_old_readers_even_without_rows`, `protected_row_replacement_keeps_the_archive_barrier_during_recovery`, `postgres_requires_a_versioned_key_even_without_resources` |
-| Unkeyed fingerprints permit offline comparisons. Conversion requires a full-stage operation pinned to a stage and digest. A configured source is never invoked by a normal plan or deploy on populated state missing its key. | `conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snapshot`, `only_unkeyed_state_and_approvals_accept_a_guess`, `nonempty_unkeyed_stages_stop_before_source_contact` |
-| Conversion discards matching and differing digests. Both tests of the same input produce the same plan and provider calls, even if the provider would ignore a token change. | `conversion_discards_matching_and_different_digests_before_planning` |
-| Only explicit protection with the original raw key converts the 337c41f fixture. Migration preserves the result. Pending output resealing alone changes the plan and exit code. | `plan_check_reports_output_only_resealing_until_applied`, `raw_337c41f_requires_explicit_protection_and_survives_migration` |
-| Lost key records, old fingerprints and legacy ciphertext stop the tested operations. A committed conversion survives interrupted installation. | `lost_keys_and_old_writes_stop_before_provider_calls` |
+| The local marker and archive must agree with the envelope, including during row replacement. The old numeric reader rejects the protected format. PostgreSQL also versions a key-only stage. | `protected_format_blocks_old_readers_even_without_rows`, `protected_row_replacement_keeps_the_archive_barrier_during_recovery`, `postgres_requires_a_versioned_key_even_without_resources` |
+| Secrets require a source. Plain stages need explicit protection before using one. A lost key stops writes. | `supplied_secrets_require_a_key_before_planning_or_writing`, `nonempty_unkeyed_stages_stop_before_source_contact`, `first_protection_is_atomic_and_missing_records_stop_all_writes` |
 | Drift, repair, export and rewrap authenticate output seals even with no resources. Rewrap checks before contacting the destination. | `drift_and_export_authenticate_outputs_even_without_rows` |
 | The first protected cycle records both reservations and the envelope before provider writes. Saved first deploys install the reviewed envelope. Changing the reviewed key or installation state fails the corresponding approval check. | `the_first_protected_deploy_commits_both_reservations_with_the_key`, `a_saved_unkeyed_first_deploy_cannot_install_a_source`, `approval_and_in_memory_apply_check_the_exact_key_transition` |
-| A different resource ID fails authentication for both records and fingerprints even when the instance travels with the data. Empty instances and duplicates across rows or within a row are refused. | `conversion_requires_the_pinned_stage_and_every_part_of_the_trusted_snapshot`, `relabelled_records_fail_even_when_the_original_row_is_gone`, `histories_refuse_repeated_instances_before_a_move` |
+| A different resource ID fails authentication for both records and fingerprints even when the instance travels with the data. Empty instances and duplicates across rows or within a row are refused. | `relabelled_records_fail_even_when_the_original_row_is_gone`, `histories_refuse_repeated_instances_before_a_move` |
 | Interrupted creates, updates and replacements must be valid checkpoints. New generator credentials are disclosed in the plan. | `every_status_and_record_edit_is_rejected_or_has_a_lifecycle_witness`, `generator_attempts_require_history_or_disclose_the_new_secret`, `adopting_a_generator_discloses_the_new_secret` |
 | A current dependency, retired dependency or input link to a missing generator blocks recreation for remote and state-only generators. Former IDs count. | `a_remote_generator_requires_its_row_only_after_a_consumer_refers_to_it`, `missing_referenced_generator_stops_before_regeneration` |
 | Replacement and retirement preserve readable fingerprints. Substitution at a different instance or path fails. | `seals_follow_replacements_and_refuse_other_rows_or_paths`, `working_keys_and_fingerprint_addresses_separate_domains` |
-| Declared moves and provider property renames authenticate the old address before resealing, including retired properties. | `a_retired_property_must_authenticate_before_a_provider_rename`, `a_copied_state_restores_generated_secrets_and_authenticates_the_record`, `declared_scope_moves_reseal_inputs_at_the_new_address`, `moves_and_schema_upgrades_require_the_original_authenticated_path`, `provider_upgrades_reseal_renamed_secret_properties` |
+| Declared moves and provider property renames authenticate the old address before resealing, including retired properties. | `a_retired_property_must_authenticate_before_a_provider_rename`, `a_copied_state_restores_generated_secrets_and_authenticates_the_record`, `declared_scope_moves_reseal_inputs_at_the_new_address`, `moves_and_schema_upgrades_require_the_original_authenticated_path` |
 | Reusing a data key across stacks or stages changes both working keys. Typed paths, output and named source domains are distinct. | `working_keys_and_fingerprint_addresses_separate_domains`, `traversal_distinguishes_list_indices_from_numeric_map_keys`, `saved_source_pins_only_open_for_the_named_source` |
 | Local sources generate distinct test keys. Copied envelopes and edits to the bound attribute address fail authentication. | `local_sources_bind_the_stage_and_keep_the_two_keys_separate`, `attributes_authenticate_the_complete_generation_address`, `copied_envelopes_and_attributes_fail_authentication` |
 | The Worker checks the owner, stored envelope and last row in the write. It rejects duplicate top-level labels and explicit null keys. A policy refusal is distinct from a stale owner. | [the SQL fences every write, hides the owner and releases by exact ID](../state-worker/index.test.js), `worker_refusal_is_distinct_from_a_lost_lock` |
@@ -616,8 +549,8 @@ before proceeding.
 - A reader sees resource and secret names, locations, public attributes,
   dependencies, permissions, ownership, lifecycle, source ID, wrapping
   time, derivation parameters and ciphertext sizes. Sizes reveal the
-  serialized length of generated values. Comparing successive states for
-  the same input under the same key can reveal whether it changed.
+  serialized length of generated values. The same value at the same
+  address under the same key produces the same seal, even after a change.
 - Trust the store and import only trusted archives. There is no signature
   over the entire stage or freshness check. A writer can delete data,
   alter public records, restore an entire snapshot or replay an earlier
@@ -629,10 +562,6 @@ before proceeding.
   schema upgrade again. The provider can move fingerprints only within
   that generation's authenticated properties. Check the program,
   deployment targets and state together.
-- A conversion digest identifies one snapshot. It proves neither its
-  origin nor its freshness. Converting an already altered legacy copy
-  can preserve a swapped secret. Keep the trusted export independent.
-  The command does not save authorization for a later conversion.
 - A writer can make a stage look new by removing **all** its state.
   A generator with no surviving dependency, input link or retired
   reference is indistinguishable from a new declaration if its row
@@ -883,7 +812,7 @@ the missing row from a backup before deploying.
 | `adopt(true)`, `adopt(false)` | `.adopt()`, `.adopt_if(false)` |
 | `Config.Redacted("API_KEY")` bound as a secret | `secret! { pub ApiKey = "API_KEY"; }` and a `SecretValue<ApiKey>` field |
 | `Config.string("TITLE")` bound as a plain value | `vars! { pub Title: String = "Notes"; }` and a `Var<Title>` field |
-| Secrets in state are encrypted if you configure it | A stage key protects supplied fingerprints and generated attributes |
+| A stage that holds a secret needs a key | A stage key protects supplied fingerprints and generated attributes |
 | The bundler ships the same file to the function | Cargo builds the same program for the function, without the deployer |
 | `alchemy deploy --stage prod` | [`cargo spelter deploy --stage prod`](#run-a-stack-from-the-app) or `cargo run -- deploy --stage prod` |
 

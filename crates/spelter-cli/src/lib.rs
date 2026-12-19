@@ -148,7 +148,7 @@ pub enum Command {
         selection: SelectionArgs,
         #[arg(
             long,
-            help = "Exit 2 for planned resource or state changes, including output resealing, 0 if unchanged, 1 on error"
+            help = "Exit 2 for planned resource or state changes, 0 if unchanged, 1 on error"
         )]
         check: bool,
         /// Save an approval bound to this executable, state, inputs and targets.
@@ -278,21 +278,8 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum StateCommand {
-    #[command(about = "Print the SHA-256 digest of a trusted archive or the entire locked stage")]
-    Digest {
-        #[arg(
-            help = "Trusted state export to hash offline. Omit to read the locked store, which cannot prove its history"
-        )]
-        file: Option<std::path::PathBuf>,
-    },
     /// Protect a trusted stage with its first key source.
     Protect {
-        #[arg(
-            long,
-            requires = "stage",
-            help = "Digest from state digest FILE for this stage"
-        )]
-        digest: String,
         #[arg(long, short)]
         yes: bool,
     },

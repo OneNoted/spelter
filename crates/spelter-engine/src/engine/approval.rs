@@ -73,12 +73,6 @@ pub struct AuthorizedEffect {
 /// The field whose permission statements hold a private value that an
 /// approval cannot record, if one does.
 ///
-/// A secret named by its source, such as the text of a Worker's secret
-/// binding, is not such a value: the approval records where it flows and a
-/// salted fingerprint, as it does for a named secret in props or wiring,
-/// and the apply reads it again and refuses a changed value. Anything else
-/// that is hidden, a value the program holds or a private attribute of
-/// another resource, cannot be shown to whoever approves, so it is refused.
 fn private_permission(resource: &spelter_core::Resource, inputs: &Inputs<Seal>) -> Option<String> {
     use spelter_core::{Hole, SecretRef, Tree};
     // Every pointer into a permission statement and whether each source
@@ -246,8 +240,6 @@ struct Review {
     secrets: BTreeMap<String, Sealed>,
     resources: BTreeMap<String, Pin>,
     cleanup: Vec<AuthorizedEffect>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    reseal_outputs: Vec<String>,
     changes: Vec<Change>,
 }
 
@@ -323,13 +315,7 @@ impl SavedPlan {
 
     /// [`SavedPlan::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&crate::Advice) -> String) -> String {
-        crate::plan::render_changes(
-            &self.review.changes,
-            &self.review.reseal_outputs,
-            color,
-            self.is_partial(),
-            advise,
-        )
+        crate::plan::render_changes(&self.review.changes, color, self.is_partial(), advise)
     }
 
     pub fn changes(&self) -> &[Change] {
@@ -356,10 +342,6 @@ impl SavedPlan {
 
     pub(super) fn secret_pins(&self) -> &BTreeMap<String, Sealed> {
         &self.review.secrets
-    }
-
-    pub(super) fn inputs(&self, id: &str) -> Option<&Inputs<Seal>> {
-        self.review.resources.get(id).map(|p| &p.inputs)
     }
 
     pub fn expect(&self, digest: &str) -> Result<()> {
@@ -593,7 +575,6 @@ impl Engine<'_> {
             secrets: work.secret_pins.clone(),
             resources,
             cleanup,
-            reseal_outputs: plan.reseal_outputs.clone(),
             changes: plan.changes.clone(),
         })
     }
@@ -633,6 +614,7 @@ impl Engine<'_> {
     ) -> Result<(Deployment, Receipt)> {
         saved.expect(expected)?;
         let document = saved.document()?;
+        self.check_key(&document)?;
         document.check_closed()?;
         if self.state.address()? != saved.state() || executable()? != saved.review.executable {
             return Err(Error::conflict(
@@ -890,10 +872,7 @@ mod permission_tests {
             props: Tree::map(),
             given: BTreeMap::from([(
                 "token".to_owned(),
-                field(statement(Tree::Leaf(Seal::of(
-                    "salt",
-                    &serde_json::json!("x"),
-                )))),
+                field(statement(Tree::Leaf(Seal::protected("x")))),
             )]),
         };
         (resource, sealed)

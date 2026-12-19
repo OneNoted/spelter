@@ -146,27 +146,7 @@ impl Engine<'_> {
             .map(|r| r.current().instance())
             .or(reviewed)
             .unwrap_or(&resource.id);
-        let pinned = resolver
-            .approval
-            .and_then(|a| a.inputs(&resource.id))
-            .map(|inputs| {
-                self.runtime.rebind(
-                    &resource.id,
-                    inputs.clone(),
-                    reviewed.unwrap_or(current),
-                    current,
-                )
-            })
-            .transpose()?;
-        let veiled = seal_inputs(
-            &inputs,
-            pinned
-                .as_ref()
-                .or_else(|| row.map(|row| row.current().inputs())),
-            self.runtime,
-            &resource.id,
-            current,
-        )?;
+        let veiled = seal_inputs(&inputs, self.runtime, &resource.id, current)?;
         let expect = |instance: &str| {
             settled_inputs(&veiled)
                 .map(|inputs| self.runtime.rebind(&resource.id, inputs, current, instance))
@@ -523,6 +503,7 @@ impl Engine<'_> {
     /// Work out what a deploy of `document` will do, without doing it.
     pub async fn plan(&self, document: &Document) -> Result<Plan> {
         document.check()?;
+        self.check_key(document)?;
         let runtime = self
             .stage_runtime(&document.stack, &document.stage, None)
             .await?;
@@ -541,7 +522,7 @@ impl Engine<'_> {
         self.check_targets(document)?;
         self.check_providers(document)?;
         let graph = Graph::new(document)?;
-        let (saved, outputs) = self.read_stage(&document.stack, &document.stage).await?;
+        let saved = self.read_stage(&document.stack, &document.stage).await?;
         // Compare with the original snapshot, before a rename or removal
         // can vacate an address that aliases a declared ID on disk.
         let declared: BTreeMap<_, _> = document
@@ -653,13 +634,6 @@ impl Engine<'_> {
             entry.0.renamed_from = migration
                 .as_ref()
                 .and_then(|m| m.sources.get(&entry.0.id).cloned());
-            if let Some(row) = rows.get(&entry.0.id) {
-                for path in self.runtime.unconfirmed_inputs(row)? {
-                    entry.0.lines.push(Line::Note(format!(
-                        "Secret at {path} was unverified before protection. Send its current value again."
-                    )));
-                }
-            }
             changes.push(entry.0);
             decided.push(entry.1);
         }
@@ -826,14 +800,7 @@ impl Engine<'_> {
             selection.protect(document, rows, &changes)?;
         }
         self.check_removals(document, rows, &changes).await?;
-        let reseal_outputs = match (&self.options.selection, &outputs) {
-            (None, Some(tree)) => self
-                .runtime
-                .unconfirmed(tree, crate::seal::Location::Outputs)?,
-            _ => Vec::new(),
-        };
         Ok(Plan {
-            reseal_outputs,
             stack: document.stack.clone(),
             stage: document.stage.clone(),
             selection: self.options.selection.clone(),
@@ -841,7 +808,6 @@ impl Engine<'_> {
             work: Work {
                 key: self.runtime.record.clone(),
                 installing: self.runtime.installing,
-                initial_outputs: self.runtime.installing.then_some(outputs).flatten(),
                 repair: false,
                 claims,
                 document: document.clone(),

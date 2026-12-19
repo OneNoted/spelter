@@ -60,17 +60,11 @@ impl Engine<'_> {
             ))
         })?;
         let row = rows.get(&resource.id);
-        // Seal against what the plan expected first, so that the same
-        // values give the same fingerprints the plan compared.
-        let reference = decided
-            .expect
-            .as_ref()
-            .or(row.as_ref().map(|row| row.current().inputs()));
         let bound = match (&decided.expect, &row) {
             (None, Some(row)) => row.current().instance(),
             _ => &decided.instance,
         };
-        let veiled = seal_inputs(&partial, reference, self.runtime, &resource.id, bound)?;
+        let veiled = seal_inputs(&partial, self.runtime, &resource.id, bound)?;
         let sealed = settled_inputs(&veiled).ok_or_else(|| {
             Error::msg("spelter bug: resolved inputs still hold an unknown value")
         })?;
