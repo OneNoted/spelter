@@ -22,7 +22,7 @@ fn widget(name: &str, ns: &str, group: &str) -> Value {
 
 /// A StatefulSet with one claim template, `files`, whose claims go with
 /// it when `when_deleted` says Delete.
-fn stateful_set(when_deleted: Option<&str>) -> Value {
+pub(super) fn stateful_set(when_deleted: Option<&str>) -> Value {
     let labels = json!({"app":"db"});
     let mut value = json!({"apiVersion":"apps/v1","kind":"StatefulSet",
         "metadata":{"name":"db"},
@@ -126,17 +126,13 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |declared: bool| {
-        let name = ns.clone();
-        test_stack("stsclaims", state.clone()).program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::existing(&cx, name);
-                if declared {
-                    ns.apply("files", claim("files-db-0"))?;
-                }
-                ns.apply_with("db", stateful_set(Some("Delete")), RemovalPolicy::Destroy)?;
-                Ok(())
+        namespaced("stsclaims", state.clone(), &ns, move |cx, name| {
+            let ns = Namespace::existing(&cx, name);
+            if declared {
+                ns.apply("files", claim("files-db-0"))?;
             }
+            ns.apply_with("db", stateful_set(Some("Delete")), RemovalPolicy::Destroy)?;
+            Ok(())
         })
     };
     app(true).deploy(&options).await?;
@@ -411,17 +407,13 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
         ..Options::stage("test")
     };
     let stack = |name: &'static str, side: bool| {
-        let namespace = ns.clone();
-        test_stack(name, MemoryState::new()).program(move |cx| {
-            let namespace = namespace.clone();
-            async move {
-                let ns = Namespace::existing(&cx, namespace);
-                if side {
-                    ns.config_map("side", [("a", "b")])?;
-                }
-                ns.config_map("shared", [("a", "b")])?;
-                Ok(())
+        namespaced(name, MemoryState::new(), &ns, move |cx, namespace| {
+            let ns = Namespace::existing(&cx, namespace);
+            if side {
+                ns.config_map("side", [("a", "b")])?;
             }
+            ns.config_map("shared", [("a", "b")])?;
+            Ok(())
         })
     };
     stack("first", false).deploy(&options).await?;
@@ -461,20 +453,16 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |removal: Option<RemovalPolicy>| {
-        let name = ns.clone();
-        test_stack("undeclared", state.clone()).program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?;
-                let ns = match removal {
-                    Some(RemovalPolicy::Destroy) => ns.destroy(),
-                    Some(RemovalPolicy::Retain) => ns.retain(),
-                    Some(RemovalPolicy::Protect) => ns.protect(),
-                    None => ns,
-                };
-                ns.config_map("page", [("greeting", "hello")])?;
-                Ok(())
-            }
+        namespaced("undeclared", state.clone(), &ns, move |cx, name| {
+            let ns = Namespace::dedicated(&cx, name)?;
+            let ns = match removal {
+                Some(RemovalPolicy::Destroy) => ns.destroy(),
+                Some(RemovalPolicy::Retain) => ns.retain(),
+                Some(RemovalPolicy::Protect) => ns.protect(),
+                None => ns,
+            };
+            ns.config_map("page", [("greeting", "hello")])?;
+            Ok(())
         })
     };
     app(Some(RemovalPolicy::Retain)).deploy(&options).await?;
@@ -866,14 +854,10 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
 async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
     let ns = format!("notmine-{}", std::process::id());
     kubectl(&["create", "namespace", &ns]);
-    let name = ns.clone();
-    let app = test_stack("notmine", MemoryState::new()).program(move |cx| {
-        let name = name.clone();
-        async move {
-            let ns = Namespace::dedicated(&cx, name)?;
-            ns.config_map("page", [("greeting", "hello")])?;
-            Ok(())
-        }
+    let app = namespaced("notmine", MemoryState::new(), &ns, move |cx, name| {
+        let ns = Namespace::dedicated(&cx, name)?;
+        ns.config_map("page", [("greeting", "hello")])?;
+        Ok(())
     });
     let adopting = Options {
         adopt: true,
@@ -900,14 +884,10 @@ async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() -> Result<()> {
     let ns = format!("changed-{}", std::process::id());
-    let name = ns.clone();
-    let app = test_stack("changed", MemoryState::new()).program(move |cx| {
-        let name = name.clone();
-        async move {
-            let ns = Namespace::dedicated(&cx, name)?;
-            ns.config_map("page", [("greeting", "hello")])?;
-            Ok(())
-        }
+    let app = namespaced("changed", MemoryState::new(), &ns, move |cx, name| {
+        let ns = Namespace::dedicated(&cx, name)?;
+        ns.config_map("page", [("greeting", "hello")])?;
+        Ok(())
     });
     let options = Options::stage("test");
     app.deploy(&options).await?;
@@ -934,14 +914,10 @@ async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() 
 #[ignore = "scripts/check kubernetes"]
 async fn a_saved_plan_that_deletes_a_namespace_applies_as_reviewed() -> Result<()> {
     let ns = format!("saved-{}", std::process::id());
-    let name = ns.clone();
-    let app = test_stack("saved", MemoryState::new()).program(move |cx| {
-        let name = name.clone();
-        async move {
-            let ns = Namespace::dedicated(&cx, name)?.destroy();
-            ns.config_map("page", [("greeting", "hello")])?;
-            Ok(())
-        }
+    let app = namespaced("saved", MemoryState::new(), &ns, move |cx, name| {
+        let ns = Namespace::dedicated(&cx, name)?.destroy();
+        ns.config_map("page", [("greeting", "hello")])?;
+        Ok(())
     });
     let options = Options::stage("test");
     app.deploy(&options).await?;
