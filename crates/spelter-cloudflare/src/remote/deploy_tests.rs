@@ -440,6 +440,26 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn drift_reports_a_private_worker_exposed_on_workers_dev() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(serve));
+        });
+        let options = Options::stage("prod");
+        prebuilt(app.deploy(&options)).await.unwrap();
+        account
+            .lock()
+            .unwrap()
+            .scripts
+            .values_mut()
+            .next()
+            .unwrap()
+            .workers_dev = true;
+        let drift = prebuilt(app.drift(&options)).await.unwrap();
+        assert_eq!(drift.resources["Api"], spelter::Drift::Changed);
+    }
+
+    #[tokio::test]
     async fn one_worker_consumes_two_queues_each_with_its_own_settings() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();

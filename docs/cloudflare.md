@@ -381,7 +381,8 @@ schedules and, with `.public()`, its `workers.dev` route. Queue consumers
 are resources of their own, declared beside their Worker.
 `.domain("api.example.com")` routes any hostname in an active zone of the
 account, not only the apex; the domain is a resource of its own that
-follows its Worker. A Worker is private by default. A deploy finishes once
+follows its Worker. A Worker is private by default. If someone enables its
+`workers.dev` route outside Spelter, `drift` reports the change. A deploy finishes once
 Cloudflare has attached the domain. Cloudflare issues its certificate after
 that, usually within minutes, and HTTPS answers once it has: the deploy
 does not wait, because the domains API reports no certificate status and
