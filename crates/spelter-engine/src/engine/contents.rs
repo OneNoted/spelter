@@ -747,7 +747,7 @@ impl Engine<'_> {
         let mut errors = Vec::new();
         let mut data = Vec::new();
         let mut unseen = Vec::new();
-        let mut waits = Vec::new();
+        let mut waits = BTreeMap::new();
         for refusal in refusals {
             match refusal {
                 Refusal::Kept(at, keeper) => errors.push(self.keeps_inside(id, verb, d, &at, &keeper)),
@@ -763,21 +763,20 @@ impl Engine<'_> {
                 ),
                 Refusal::Data(object) => data.push(object),
                 Refusal::Unseen(what) => unseen.push(what),
-                Refusal::Waits(object) => waits.push(object),
+                Refusal::Waits(object) => waits.entry(object.with.first().unwrap_or(&d.own).clone()).or_insert_with(Vec::new).push(address(&object)),
             }
         }
         if !data.is_empty() || !unseen.is_empty() {
             errors.push(self.takes_without_word(id, verb, d, &data, &unseen));
         }
-        if !waits.is_empty() {
-            let objects: Vec<String> = waits.iter().map(address).collect();
+        for (blocked, objects) in waits {
             errors.push(
                 Error::conflict(format!(
-                    "{} cannot be deleted while {} {} still there. Delete {} in the same plan, or keep {id}",
-                    d.own,
+                    "{blocked} cannot be deleted while {} {} still there. Delete {} in the same plan, or {}",
                     super::planning::list(&objects),
                     if objects.len() == 1 { "is" } else { "are" },
                     if objects.len() == 1 { "it" } else { "them" },
+                    if d.itself { format!("keep {id}") } else { format!("change {id} so it keeps {blocked}") },
                 ))
                 .context(id.to_owned()),
             );

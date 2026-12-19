@@ -797,7 +797,11 @@ pub(super) fn more(book: &mut Book) {
             format!("{source} takes a bound claim mounted by a kept Deployment"),
             setup,
             Op::Deploy(next),
-            "cannot be deleted while apps/Deployment/",
+            if scale {
+                "files-db-1 cannot be deleted while apps/Deployment/"
+            } else {
+                "data cannot be deleted while apps/Deployment/"
+            },
         );
     }
 }
