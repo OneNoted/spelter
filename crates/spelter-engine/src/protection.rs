@@ -284,7 +284,6 @@ impl Runtime {
     }
 
     pub async fn protect(&self, writer: &dyn StateWriter, archive: StateArchive) -> Result<()> {
-        archive.check(&archive.stack, &archive.stage)?;
         if archive.key.is_some() {
             return Err(Error::conflict(
                 "this stage is already protected. Use rewrap to change the source or rotate-key to change the data key",
@@ -454,7 +453,9 @@ impl Engine<'_> {
                 return Err(Error::invalid("dev state has no scratch key record"));
             }
         } else if stored.is_none() && self.runtime.source.is_some() {
-            let archive = StateArchive::read(self.state, stack, stage).await?;
+            let mut archive = StateArchive::empty(stack, stage);
+            archive.rows = self.stored_rows(stack, stage).await?;
+            archive.outputs = self.state.outputs(stack, stage).await?;
             if !archive.is_empty() {
                 self.runtime.verify_archive(&archive).await?;
                 return Err(Error::invalid(format!(

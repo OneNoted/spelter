@@ -483,6 +483,17 @@ async fn supplied_secrets_require_a_key_before_planning_or_writing() -> Result<(
         .provide_secret::<Token>()
         .program(|_| async { Ok(outputs! {token: spelter::Input::<Secret>::named::<Token>()}) });
     let opts = options();
+    let generated = stack().program(|cx| async move {
+        for id in ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"] {
+            cx.add(Password::new(id).label(id));
+        }
+        Ok(())
+    });
+    let error = generated.plan(&opts).await.unwrap_err().to_string();
+    assert!(
+        error.contains("Alpha, Bravo, Charlie, Delta, Echo, …") && !error.contains("Foxtrot"),
+        "{error}"
+    );
     for app in [&plain, &output] {
         for err in [
             app.plan(&opts).await.unwrap_err(),
@@ -951,6 +962,29 @@ async fn drift_and_export_authenticate_outputs_even_without_rows() -> Result<()>
         .program(|_| async { Ok(outputs! { private:Secret::new(SUPPLIED.to_owned()) }) });
     let opts = options();
     app.deploy(&opts).await?;
+    let saved = app.export_state(&opts).await?;
+    let mut plain = spelter::StateArchive::empty("app", "unit");
+    plain.outputs = saved.outputs.clone();
+    store
+        .lock("app", "unit")
+        .await?
+        .replace_stage(&plain)
+        .await?;
+    for error in [
+        app.plan(&opts).await.unwrap_err(),
+        app.export_state(&opts).await.unwrap_err(),
+        app.protect_state(&opts).await.unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("complete protected backup"),
+            "{error}"
+        );
+    }
+    store
+        .lock("app", "unit")
+        .await?
+        .replace_stage(&saved)
+        .await?;
     let bad = spelter_core::Tree::Leaf(spelter_core::Seal::protected("AAAA"));
     store
         .lock("app", "unit")
@@ -1142,13 +1176,11 @@ async fn seals_follow_replacements_and_refuse_other_rows_or_paths() -> Result<()
             .await?
             .replace_stage(&from_value(bad)?)
             .await?;
-        assert!(
-            next.plan(&opts)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("authenticate")
-        );
+        let error = next.plan(&opts).await.unwrap_err().to_string();
+        assert!(error.contains("authenticate"), "{error}");
+        if to == b {
+            assert!(error.contains("B:"), "{error}");
+        }
     }
     store
         .lock("app", "unit")

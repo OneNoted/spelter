@@ -85,7 +85,7 @@ fn cached_runtime(directory: &Path) -> Result<Runtime> {
     }
     let key = std::fs::read(path)?
         .try_into()
-        .map_err(|_| Error::invalid("damaged dev key"))?;
+        .map_err(|_| Error::invalid("damaged dev.key. Restore it from backup or, if all its caches only ran local tools, remove it with those caches"))?;
     Ok(runtime().state_key(key))
 }
 
