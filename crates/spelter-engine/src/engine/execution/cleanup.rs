@@ -123,7 +123,7 @@ impl Engine<'_> {
             })
             .await?;
         if observed.as_ref().is_some_and(|found| !found.is_ours()) {
-            if old.attrs().is_some() || rows.guard.is_some() {
+            if before_replacement || old.attrs().is_some() || rows.guard.is_some() {
                 return Err(self.lost(row, reason == DeleteReason::Removed));
             }
             return Ok(());

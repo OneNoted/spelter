@@ -114,11 +114,12 @@ fn change(t: &Transition) -> Value {
             "defaultProvider":default_provider,"id":id,"kind":kind,"origin":origin,"removal":on_removal,
             "protect":protect,"generation":attempt(generation)}}),
         Resume {
+            delete_first,
             generation,
             on_removal,
             protect,
         } => {
-            json!({"resume":{"generation":attempt(generation),"removal":on_removal,"protect":protect}})
+            json!({"resume":{"first":delete_first,"generation":attempt(generation),"removal":on_removal,"protect":protect}})
         }
         Recreate {
             generation,

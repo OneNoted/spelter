@@ -329,6 +329,7 @@ struct Planned {
 
 /// A physical object admitted for creation, recovery or replacement.
 struct Target {
+    delete_first: bool,
     instance: String,
     observed: Option<Observed>,
 }
@@ -1011,7 +1012,8 @@ impl<'e> Engine<'e> {
             let mut resume = same_mode
                 && interrupted(row)
                 && provider.physical_key(current, props)? == current_key;
-            if resume && keeps_credentials(provider) {
+            let credential = resume && keeps_credentials(provider);
+            if credential {
                 if row.status() == Status::Pending(Step::Delete) && row.current().attrs().is_some()
                 {
                     resume = false;
@@ -1105,12 +1107,21 @@ impl<'e> Engine<'e> {
                     }
                 }
             } else {
+                if resource.protect
+                    && row.status() == Status::Pending(Step::Delete)
+                    && keeps_credentials(provider)
+                {
+                    return Err(Error::conflict(format!(
+                        "removal of this credential was interrupted. Finish the removal with cargo spelter deploy --stage {} while the resource is absent from the program, then declare it with protection",
+                        current.stage
+                    )));
+                }
                 if row.protect() || resource.protect {
                     return Err(self.protected("replace"));
                 }
                 let key = provider.physical_key(candidate, props)?;
                 if same_mode && key == current_key {
-                    if !delete_first {
+                    if !delete_first && !(credential && forecast.is_some()) {
                         return Err(Error::conflict(
                             "the replacement would overwrite its current physical object; choose a different name",
                         ));
@@ -1181,6 +1192,7 @@ impl<'e> Engine<'e> {
             }
         }
         Ok(Target {
+            delete_first: retiring.is_some(),
             instance: identity.instance.to_owned(),
             // Observations of the old generation expire on deletion. A
             // different replacement address can still require adoption.

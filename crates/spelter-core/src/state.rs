@@ -404,11 +404,6 @@ impl Row {
         let recorded = self.current.encrypted_attrs.is_some() || self.current.access.is_some();
         let mut first = self.retired.iter().filter(|old| old.delete_first);
         let pending_delete = first.next();
-        if pending_delete.is_some_and(|old| old.attrs.is_none()) {
-            return Some(
-                "the generation marked for deletion before replacement has no recorded attributes",
-            );
-        }
         if first.next().is_some() {
             return Some("more than one generation is marked for deletion before replacement");
         }
@@ -564,6 +559,7 @@ pub enum Transition {
     },
     /// Restart an interrupted attempt, possibly targeting a different object.
     Resume {
+        delete_first: bool,
         /// The attempt to make current, including its physical identity.
         generation: Attempt,
         /// What becomes of its object when it leaves the stack.
@@ -797,11 +793,15 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
         (
             Some(row),
             Transition::Resume {
+                delete_first,
                 generation,
                 on_removal,
                 protect,
             },
         ) if (!row.protect || row.current.instance == generation.instance)
+            && (!delete_first
+                || row.current.instance == generation.instance
+                || !row.retired.iter().any(Retired::delete_first))
             && matches!(
                 row.status,
                 Pending(Step::Create | Step::Replace | Step::Delete)
@@ -811,7 +811,7 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
                 Pending(Step::Replace) => Pending(Step::Replace),
                 _ => Pending(Step::Create),
             };
-            let mut next = row.start_attempt(status, generation, on_removal, false);
+            let mut next = row.start_attempt(status, generation, on_removal, delete_first);
             next.protect |= protect;
             next
         }
@@ -2344,6 +2344,7 @@ mod tests {
             let resumed = step(
                 Some(&created()),
                 Transition::Resume {
+                    delete_first: false,
                     generation: generation("one"),
                     on_removal,
                     protect: false,

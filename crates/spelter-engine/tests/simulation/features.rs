@@ -108,6 +108,9 @@ fn cases() -> Vec<Edit> {
         r["type"] = json!("Sim.Db");
         app(json!([r, client("Db")]))
     };
+    let mut group = pair(1, 1);
+    group.resources[0].kind = "Sim.Db".into();
+    add("encrypted-cycle", empty(), group, Deploy);
     add("encrypted-update", db(1, 1), db(1, 2), Deploy);
     add("encrypted-replace", db(1, 1), db(2, 2), Deploy);
     add("encrypted-destroy", db(1, 1), empty(), Destroy);

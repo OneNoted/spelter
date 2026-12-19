@@ -277,10 +277,9 @@ impl Engine<'_> {
                 fresh(if row.status() == Status::Pending(Step::Replace) {
                     // After dropping the retired row the deletion is done,
                     // but the replacement is still the same approved operation.
-                    delete_first = row.retired().iter().any(|old| old.delete_first())
-                        || resolver.approval.is_some_and(|plan| {
-                            plan.delete_first(&resource.id, row.current().instance())
-                        });
+                    delete_first = resolver.approval.is_some_and(|plan| {
+                        plan.delete_first(&resource.id, row.current().instance())
+                    });
                     Action::Replace
                 } else {
                     Action::Create
@@ -389,6 +388,7 @@ impl Engine<'_> {
                     Some((&veiled, &replacement_notes)),
                 )
                 .await?;
+            delete_first |= target.delete_first;
             change.adopting = target.observed.as_ref().is_some_and(|o| !o.is_ours());
             if row.is_none() && target.observed.is_some() {
                 change.action = Action::Adopt;

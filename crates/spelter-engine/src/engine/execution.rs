@@ -345,6 +345,7 @@ impl Engine<'_> {
                 generation,
             },
             Some(row) if interrupted(row) => Transition::Resume {
+                delete_first,
                 generation,
                 on_removal,
                 protect,

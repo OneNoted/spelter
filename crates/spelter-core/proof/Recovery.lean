@@ -8,7 +8,7 @@ namespace Spelter
    We assume observation, approval and provider calls eventually succeed.
    A changed request can select a retired name or a third address. -/
 inductive Mode where
-  | create | recreate | update | rename | replace | record
+  | create | recreate | update | rename | replace | record | reissue
   deriving DecidableEq
 
 structure Request where
@@ -68,8 +68,9 @@ def interrupted (s : Saved) := [.create, .replace, .delete].contains s.status
 def intent (s : Saved) (d : Request) : Option Saved := do
   let same := s.current.address == d.target.address
   let retry := interrupted s
-  let resumeHere := retry && same
-  let replacing := if retry then !same else d.mode == .replace
+  let reissue := retry && same && d.mode == .reissue && s.current != d.target
+  let resumeHere := retry && same && !reissue
+  let replacing := if retry then !same || reissue else d.mode == .replace
   if replacing && (s.protect || d.protect) then failure
   if replacing && same && (!d.first || s.removal.retains || d.removal.retains) then failure
   if resumeHere && (s.removal.retains || d.removal.retains) &&
@@ -78,7 +79,7 @@ def intent (s : Saved) (d : Request) : Option Saved := do
   let restored := s.old.find? (fun o => o.name.address == d.target.address)
   let x := if replacing then (restored.map Old.name).getD d.target else s.current
   let old := s.old.filter (·.name != x) ++
-    (if x == s.current then [] else [⟨s.current, !retry && d.first, s.confirmed⟩])
+    (if x == s.current then [] else [⟨s.current, (!retry || reissue) && d.first, s.confirmed⟩])
   let status := if retry then (if s.status == .replace then Status.replace else .create)
     else if replacing then .replace else if d.mode == .recreate then .create else .update
   return { s with
@@ -123,7 +124,7 @@ def recover (w : World) (p : Program) : Option (List Event) := do
 -- quiescent. Names 0 and 1 denote distinct owners, even in the final case.
 inductive Action where
   | create | adopt | takeBack | recreate | recreateAdopt | recreateBack | update | rename | record
-  | delete | forget | later | early | reuse
+  | delete | forget | later | early | reuse | lostReply
   deriving DecidableEq
 
 def original : Target := ⟨0,0⟩
@@ -135,6 +136,7 @@ def initial (a : Action) (removal : OnRemoval) (protect : Bool) : World :=
   let old : Cloud := [⟨original,.managed⟩]
   match a with
   | .create => ⟨none,[],none⟩
+  | .lostReply => ⟨some {live with status := .create, confirmed := false, removal := .delete, protect := false},old,none⟩
   | .adopt => ⟨none,[⟨⟨0,2⟩,.foreign⟩],none⟩
   | .takeBack => ⟨none,[⟨⟨0,2⟩,.released⟩],none⟩
   | .recreate => ⟨some live,[],none⟩
@@ -150,6 +152,7 @@ def program (a : Action) (removal : OnRemoval) (protect : Bool) : Program :=
   let base : Request := ⟨.create,0,1,original,false,removal,protect,⟨false,none⟩⟩
   match a with
   | .create => some base
+  | .lostReply => some {base with mode := .reissue, target := shared, first := true, removal := .delete, protect := false}
   | .adopt => some {base with permission := ⟨false,some true⟩}
   | .takeBack => some {base with permission := ⟨true,some false⟩}
   | .recreate => some {base with mode := .recreate}

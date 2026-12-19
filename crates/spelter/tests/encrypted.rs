@@ -1712,6 +1712,9 @@ struct Keyring(std::sync::Arc<std::sync::Mutex<Credentials>>);
 
 #[derive(Default)]
 struct Credentials {
+    fixed: bool,
+    before_create: bool,
+    by_revision: bool,
     live: Vec<(String, String)>,
     issued: usize,
     fail_delete: bool,
@@ -1735,19 +1738,53 @@ struct AccountKey {
 spelter::manages!(Keyring: AccountKey);
 
 impl Provider<AccountKey> for Keyring {
+    fn physical_key(&self, id: spelter::Identity<'_>, props: &AccountKeyProps) -> Result<String> {
+        let keys = self.0.lock().unwrap();
+        Ok(if keys.fixed {
+            id.id.to_owned()
+        } else if keys.by_revision {
+            format!("slot-{}", props.revision)
+        } else {
+            format!("key-{}", id.instance)
+        })
+    }
+
+    async fn plan(
+        &self,
+        request: spelter::Planning<'_, AccountKey>,
+    ) -> Result<spelter::Forecast<AccountKey>> {
+        Ok(
+            if self.0.lock().unwrap().fixed
+                && request.prior.is_some()
+                && request.changes.prop("revision")
+            {
+                spelter::Forecast::replace_delete_first()
+            } else {
+                request.forecast()
+            },
+        )
+    }
+
     async fn observe(
         &self,
         req: Observe<'_, AccountKey>,
     ) -> Result<Option<Found<PublicCredential>>> {
         let keys = self.0.lock().unwrap();
-        Ok(
-            (!keys.hide && keys.live.iter().any(|(i, _)| i == req.identity.instance)).then(|| {
-                Found::ours(PublicCredential {
-                    id: format!("public-{}", req.identity.instance),
-                    owner: req.identity.instance.to_owned(),
-                })
-            }),
-        )
+        Ok(keys
+            .live
+            .iter()
+            .find(|(owner, _)| !keys.hide && (keys.fixed || owner == req.identity.instance))
+            .map(|(owner, _)| {
+                let attrs = PublicCredential {
+                    id: format!("public-{owner}"),
+                    owner: owner.clone(),
+                };
+                if owner == req.identity.instance {
+                    Found::ours(attrs)
+                } else {
+                    Found::foreign(attrs)
+                }
+            }))
     }
 
     async fn apply(&self, req: Apply<'_, AccountKey>) -> Result<Credential> {
@@ -1756,6 +1793,10 @@ impl Provider<AccountKey> for Keyring {
         let password = if let Some(prior) = req.prior {
             prior.attrs.password.clone()
         } else {
+            if std::mem::take(&mut keys.before_create) {
+                bail!("stopped before create")
+            }
+            assert!(!keys.fixed || keys.live.is_empty());
             keys.issued += 1;
             let value = format!("issued-{}-{}", req.props.revision, keys.issued);
             keys.live.push((owner.clone(), value.clone()));
@@ -1782,6 +1823,19 @@ impl Provider<AccountKey> for Keyring {
     }
 }
 
+impl spelter_engine::Approver for Keyring {
+    fn plan<'a>(&'a self, _: &'a spelter::Plan) -> spelter_core::BoxFuture<'a, bool> {
+        self.0.lock().unwrap().live.clear();
+        Box::pin(async { true })
+    }
+    fn amendment<'a>(
+        &'a self,
+        _: spelter_engine::Amendment<'a>,
+    ) -> spelter_core::BoxFuture<'a, bool> {
+        unreachable!()
+    }
+}
+
 #[tokio::test]
 async fn every_resumed_generator_retires_each_credential_it_previously_issued() -> Result<()> {
     use spelter::serde_json::{Value, from_slice, json, to_vec};
@@ -1792,8 +1846,18 @@ async fn every_resumed_generator_retires_each_credential_it_previously_issued() 
         "create",
         "replace",
         "unconfirmed deletion",
+        "fixed create",
+        "fixed before create",
+        "fixed after create",
+        "fixed failed delete",
+        "fixed lost then failed delete",
+        "revoked",
+        "retired",
     ] {
         let keys = Keyring::default();
+        let fixed = case.starts_with("fixed");
+        keys.0.lock().unwrap().fixed = fixed;
+        keys.0.lock().unwrap().by_revision = case == "retired";
         let root = tempfile::tempdir()?;
         let cloud = Cloud::default();
         let opts = options();
@@ -1812,10 +1876,41 @@ async fn every_resumed_generator_retires_each_credential_it_previously_issued() 
                 })
         };
         let target = app(Some(2));
-        if case == "replace" {
+        if matches!(
+            case,
+            "replace"
+                | "fixed before create"
+                | "fixed after create"
+                | "fixed failed delete"
+                | "retired"
+        ) {
             app(Some(1)).deploy(&opts).await?;
         }
-        if matches!(case, "create" | "replace" | "unconfirmed deletion") {
+        if matches!(case, "fixed failed delete" | "fixed before create") {
+            let delete = case == "fixed failed delete";
+            keys.0.lock().unwrap().fail_delete = delete;
+            keys.0.lock().unwrap().before_create = !delete;
+            let error = target.deploy(&opts).await.unwrap_err();
+            assert!(
+                error.to_string().contains(if delete {
+                    "interrupted deletion"
+                } else {
+                    "stopped before create"
+                }),
+                "{error}"
+            );
+            keys.0.lock().unwrap().fail_delete = false;
+        } else if matches!(
+            case,
+            "create"
+                | "replace"
+                | "unconfirmed deletion"
+                | "fixed create"
+                | "fixed after create"
+                | "fixed lost then failed delete"
+                | "revoked"
+                | "retired"
+        ) {
             keys.0.lock().unwrap().lose_reply = true;
             assert!(
                 target
@@ -1844,6 +1939,33 @@ async fn every_resumed_generator_retires_each_credential_it_previously_issued() 
             );
             keys.0.lock().unwrap().fail_delete = false;
         }
+        if case == "fixed lost then failed delete" {
+            keys.0.lock().unwrap().fail_delete = true;
+            assert!(
+                target
+                    .deploy(&opts)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("interrupted deletion")
+            );
+            keys.0.lock().unwrap().fail_delete = false;
+        }
+        if case == "retired" {
+            let e = app(Some(1)).plan(&opts).await.unwrap_err();
+            assert!(e.to_string().contains("a retired credential"), "{e}");
+        }
+        if case == "revoked" {
+            let error = target
+                .deploy_with(&opts, &spelter::Silent, &keys)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("credential to retire changed"),
+                "{error}"
+            );
+            assert_eq!(keys.0.lock().unwrap().issued, 1);
+        }
         let previous = keys.0.lock().unwrap().live.clone();
         let plan = target.plan(&opts).await?;
         let change = plan.change("Key").unwrap();
@@ -1855,13 +1977,29 @@ async fn every_resumed_generator_retires_each_credential_it_previously_issued() 
             1
         );
         assert_eq!(change.removals.len(), previous.len(), "{case}: {plan}");
+        if fixed && !previous.is_empty() {
+            assert!(
+                change.render(false).contains("delete before replacement"),
+                "{plan}"
+            );
+        }
         for (old, _) in &previous {
             assert!(
                 change
                     .removals
                     .iter()
                     .any(|removal| &removal.instance == old
-                        && removal.disposition == spelter_engine::Disposition::AfterDeployment)
+                        && removal.disposition
+                            == if fixed
+                                || (case == "retired"
+                                    && removal.target.as_deref() == Some("slot-2"))
+                            {
+                                spelter_engine::Disposition::BeforeReplacement
+                            } else {
+                                spelter_engine::Disposition::AfterDeployment
+                            }),
+                "{case} {old} {:?}",
+                change.removals
             );
         }
         target.deploy(&opts).await?;
@@ -1882,10 +2020,55 @@ async fn every_resumed_generator_retires_each_credential_it_previously_issued() 
 }
 
 #[tokio::test]
+async fn an_issued_credential_invalidates_a_saved_retry() -> Result<()> {
+    let keys = Keyring::default();
+    let opts = options();
+    let state = spelter::MemoryState::new();
+    let app = |declare: bool, protect: bool| {
+        Stack::new("vault")
+            .state(state.clone())
+            .state_key(Secret::new([2; 32]))
+            .provide(keys.clone())
+            .program(move |cx| async move {
+                if declare {
+                    cx.add(AccountKey::new("Key").revision(1).protect_if(protect));
+                }
+                Ok(())
+            })
+    };
+    let target = app(true, false);
+    keys.0.lock().unwrap().before_create = true;
+    assert!(target.deploy(&opts).await.is_err());
+    let (_, saved) = target.save_plan(&opts).await?;
+    keys.0.lock().unwrap().lose_reply = true;
+    assert!(target.deploy(&opts).await.is_err());
+    let before = keys.0.lock().unwrap().live.clone();
+    assert_eq!(before.len(), 1);
+    let error = target
+        .apply_saved(&saved, saved.digest(), false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("already issued"), "{error}");
+    assert_eq!(keys.0.lock().unwrap().live, before);
+    target.deploy(&opts).await?;
+    keys.0.lock().unwrap().fail_delete = true;
+    assert!(app(false, false).deploy(&opts).await.is_err());
+    let error = app(true, true).plan(&opts).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("removal of this credential was interrupted"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_protected_generator_never_replaces_a_credential_whose_secret_is_missing() -> Result<()> {
     use spelter::serde_json::{Value, from_slice, json, to_vec};
     for lost_reply in [true, false] {
         let keys = Keyring::default();
+        keys.0.lock().unwrap().fixed = true;
         keys.0.lock().unwrap().lose_reply = lost_reply;
         let root = tempfile::tempdir()?;
         let opts = options();

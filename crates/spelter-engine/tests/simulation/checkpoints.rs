@@ -106,14 +106,15 @@ fn explore() -> BTreeMap<Checkpoint, Row> {
                     protect,
                 });
                 for observed in boolean {
-                    for instance in [current, &next] {
-                        visit(Transition::Resume {
-                            generation: attempt(instance, observed),
-                            on_removal,
-                            protect,
-                        });
-                    }
                     for delete_first in boolean {
+                        for instance in [current, &next] {
+                            visit(Transition::Resume {
+                                generation: attempt(instance, observed),
+                                on_removal,
+                                protect,
+                                delete_first,
+                            });
+                        }
                         visit(Transition::Replace {
                             generation: attempt(&next, observed),
                             delete_first,
