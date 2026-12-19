@@ -1047,4 +1047,43 @@ pub(super) fn more(book: &mut Book) {
             "autoscaler bound scales StatefulSet db from 2 to 1 replicas",
         );
     }
+    book.next = 225;
+    for source in ["Deployment", "StatefulSet", "ConfigMap"] {
+        let (t, a) = book.names();
+        let scale = source == "StatefulSet";
+        let initial = match source {
+            "Deployment" => deployment(&t, "parent", false, "x"),
+            "StatefulSet" => stateful_set(&t, "db", 2, "Retain", "Delete"),
+            _ => cm(&t, "parent", None, vec![]),
+        };
+        let parent = |value| obj("parent", Some(&a), value, Some(Pol::Destroy));
+        let claim = if scale { "files-db-1" } else { "data" };
+        let mut reader = deployment(&t, "reader", false, "z");
+        let spec = &mut reader["spec"]["template"]["spec"];
+        spec["volumes"] = json!([{"name":"data","persistentVolumeClaim":{"claimName":claim}}]);
+        spec["containers"][0]["volumeMounts"] = json!([{"name":"data","mountPath":"/data"}]);
+        let reader = obj("reader", Some(&a), reader, None);
+        let mut setup = vec![
+            Step::Create(namespace(&t, &a)),
+            Step::Deploy(vec![parent(initial.clone())]),
+        ];
+        let mut next = vec![reader.clone()];
+        if scale {
+            next.push(parent(stateful_set(&t, "db", 1, "Retain", "Delete")));
+        } else {
+            let owns = if source == "Deployment" {
+                json!({"apiVersion":"v1","kind":"Pod","name":format!("$first:pods:{a}:name"),"uid":format!("$first:pods:{a}:uid")})
+            } else {
+                owner("v1", "ConfigMap", "configmaps", &a, "parent", false)
+            };
+            setup.push(Step::Create(pvc(&t, claim, Some(&a), vec![owns])));
+        }
+        setup.push(Step::Deploy(vec![parent(initial), reader]));
+        book.add(
+            format!("{source} takes a bound claim mounted by a kept Deployment"),
+            setup,
+            Op::Deploy(next),
+            "cannot be deleted while apps/Deployment/",
+        );
+    }
 }

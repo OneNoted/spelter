@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::{BoxFuture, FutureExt, Shared, join_all};
-use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{
     Api, Client,
@@ -462,6 +462,7 @@ struct Listed {
     unnamed: bool,
     /// A claim's volume, by name.
     volume: Option<String>,
+    mounts: Vec<serde_json::Value>,
     /// A snapshot's content, by name.
     content: Option<String>,
     finalizers: Vec<String>,
@@ -689,7 +690,8 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
     // Claims are read whole, for the volumes they are bound to, and
     // snapshots for their contents.
     let whole = |resource: &ApiResource| {
-        (resource.group.is_empty() && resource.kind == "PersistentVolumeClaim")
+        (resource.group.is_empty()
+            && matches!(resource.kind.as_str(), "PersistentVolumeClaim" | "Pod"))
             || (resource.group == SNAPSHOTS && resource.kind == "VolumeSnapshot")
     };
     let lists = kinds.iter().map(|resource| {
@@ -774,6 +776,10 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
                     .annotations
                     .as_ref()
                     .and_then(|annotations| annotations.get(STACK).cloned()),
+                mounts: data["spec"]["volumes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
                 volume: data["spec"]["volumeName"].as_str().map(str::to_owned),
                 content: data["status"]["boundVolumeSnapshotContentName"]
                     .as_str()
@@ -799,6 +805,38 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
 }
 
 impl Namespaced {
+    fn mounting(&self, claim: &str, going: &BTreeSet<String>) -> Vec<Inside> {
+        let mut keepers = BTreeSet::new();
+        for pod in &self.objects {
+            if pod.deleting
+                || going.contains(&pod.uid)
+                || !pod
+                    .mounts
+                    .iter()
+                    .any(|v| v["persistentVolumeClaim"]["claimName"] == claim)
+            {
+                continue;
+            }
+            let mut keeper = pod;
+            for _ in 0..self.objects.len() {
+                if !keeper.unnamed {
+                    break;
+                }
+                let Some(parent) = keeper
+                    .owners
+                    .first()
+                    .and_then(|owner| self.by_uid(&owner.uid))
+                else {
+                    keeper = pod;
+                    break;
+                };
+                keeper = parent;
+            }
+            keepers.insert(keeper.address.clone());
+        }
+        keepers.into_iter().map(Inside::at).collect()
+    }
+
     fn by_uid(&self, uid: &str) -> Option<&Listed> {
         self.objects.iter().find(|object| object.uid == uid)
     }
@@ -1020,6 +1058,12 @@ impl Going {
                 held: held(object.marks.as_deref(), &self.stack),
                 acts,
             });
+            if !freely && object.group.is_empty() && object.kind == "PersistentVolumeClaim" {
+                for mut wait in read.mounting(&object.name, going) {
+                    wait.with.push(object.address.clone());
+                    self.waits.push(wait);
+                }
+            }
             if let Some(volume) = &object.volume {
                 volumes.push((volume.clone(), object.address.clone()));
             }
@@ -1453,48 +1497,7 @@ impl Kubernetes {
                 })
             }
             ("", "PersistentVolumeClaim") => {
-                let (Some(namespace), Some(read)) = (manifest.namespace(), read) else {
-                    return Ok(Vec::new());
-                };
-                let api = Api::<Pod>::namespaced(client, namespace);
-                let pods = api.list(&ListParams::default()).await.map_err(classify)?;
-                let mut waits = BTreeSet::new();
-                for pod in pods.items {
-                    let uses = pod
-                        .spec
-                        .iter()
-                        .flat_map(|spec| spec.volumes.iter().flatten())
-                        .any(|volume| {
-                            volume
-                                .persistent_volume_claim
-                                .as_ref()
-                                .is_some_and(|claim| claim.claim_name == manifest.name())
-                        });
-                    // A pod being deleted goes whatever the plan does.
-                    let going = pod.metadata.deletion_timestamp.is_some();
-                    let Some(uid) = pod.metadata.uid.as_deref().filter(|_| uses && !going) else {
-                        continue;
-                    };
-                    // What keeps the pod: itself, or what makes it again.
-                    let mut at = read.by_uid(uid);
-                    while let Some(object) = at.filter(|object| object.unnamed) {
-                        at = object
-                            .owners
-                            .first()
-                            .and_then(|owner| read.by_uid(&owner.uid));
-                    }
-                    let address = match at {
-                        Some(object) => object.address.clone(),
-                        None => key(
-                            "",
-                            "Pod",
-                            Some(namespace),
-                            &pod.metadata.name.unwrap_or_default(),
-                        ),
-                    };
-                    waits.insert(address);
-                }
-                Ok(waits.into_iter().map(Inside::at).collect())
+                Ok(read.map_or_else(Vec::new, |r| r.mounting(manifest.name(), &BTreeSet::new())))
             }
             _ => Ok(Vec::new()),
         }
@@ -1598,7 +1601,9 @@ impl Kubernetes {
                 // What could not be looked into in the namespace does not
                 // follow it: it is deleted so that only what is named goes.
                 spared = read.unseen.clone();
-                going.waits = self.waits(manifest, &live, Some(read)).await?;
+                going
+                    .waits
+                    .extend(self.waits(manifest, &live, Some(read)).await?);
             }
         } else {
             going.waits = self.waits(manifest, &live, None).await?;
@@ -1803,7 +1808,19 @@ impl Kubernetes {
             .collect();
         let roots: BTreeSet<_> = named.iter().map(|o| o.uid.clone()).collect();
         let mut first = roots.clone();
-        first.extend(uid);
+        if let Some(uid) = uid {
+            for pod in &read.objects {
+                if pod.kind == "Pod"
+                    && pod.owners.iter().any(|owner| owner.uid == uid)
+                    && removed
+                        .iter()
+                        .any(|claim| claim.ends_with(&format!("-{}", pod.name)))
+                {
+                    first.insert(pod.uid.clone());
+                }
+            }
+            first.insert(uid);
+        }
         let mut going = Going::new(self, owner.stack()).await?;
         going.unseen(&read.unseen);
         going.name(read, named, false, &first).await?;
@@ -1812,6 +1829,7 @@ impl Kubernetes {
             .await?;
         contents.objects = going.objects;
         contents.unseen = going.unseen;
+        contents.waits = going.waits;
         let start = |s: &serde_json::Value| s["ordinals"]["start"].as_u64().unwrap_or(0);
         let mut cause = if let Some(scaler) = target {
             format!(
@@ -1862,7 +1880,7 @@ impl Kubernetes {
             objects: going.objects,
             unseen: going.unseen,
             spared: read.unseen.clone(),
-            waits: Vec::new(),
+            waits: going.waits,
             acts: acting(finalizers, false),
         })
     }
@@ -2458,6 +2476,7 @@ mod tests {
                 .collect(),
             unnamed,
             volume: None,
+            mounts: Vec::new(),
             content: None,
             finalizers: Vec::new(),
             deleting: false,

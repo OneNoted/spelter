@@ -193,12 +193,13 @@ fn revised(mut value: Value, revision: &str) -> Value {
 }
 
 struct Book {
+    next: usize,
     all: Vec<Scenario>,
 }
 
 impl Book {
     fn tag(&self) -> String {
-        format!("g{:02}", self.all.len() + 1)
+        format!("g{:02}", self.next)
     }
 
     fn names(&self) -> (String, String) {
@@ -209,6 +210,7 @@ impl Book {
 
     fn add(&mut self, name: impl Into<String>, setup: Vec<Step>, op: Op, expect: &'static str) {
         let tag = self.tag();
+        self.next += 1;
         self.all.push(Scenario {
             name: format!(
                 "[{}] {}",
@@ -271,7 +273,10 @@ type Root = fn(&str, &str) -> Value;
 type Leaf = fn(&str, &str, &str, Vec<Value>) -> Value;
 
 pub fn all() -> Vec<Scenario> {
-    let mut book = Book { all: Vec::new() };
+    let mut book = Book {
+        all: Vec::new(),
+        next: 1,
+    };
 
     // 1. A dedicated namespace that a stage destroy deletes, with what
     // someone put in it or near it.

@@ -109,6 +109,21 @@ pub fn kubectl_stdin(args: &[&str], input: &str) -> (bool, String, String) {
 /// Replace `$uid:<resource>:<namespace or ->:<name>` with that object's UID.
 pub fn resolve(value: &mut Value) {
     match value {
+        Value::String(s) if s.starts_with("$first:") => {
+            let parts: Vec<_> = s.split(':').collect();
+            let path = format!("jsonpath={{.items[0].metadata.{}}}", parts[3]);
+            let (ok, out, err) = kubectl(&[
+                "-n",
+                parts[2],
+                "get",
+                parts[1],
+                "--sort-by=.metadata.name",
+                "-o",
+                &path,
+            ]);
+            assert!(ok && !out.is_empty(), "resolving {s}: {err}");
+            *s = out.trim().into();
+        }
         Value::String(s) if s.starts_with("$uid:") => {
             let parts: Vec<&str> = s.trim_start_matches("$uid:").splitn(3, ':').collect();
             let (resource, ns, name) = (parts[0], parts[1], parts[2]);
