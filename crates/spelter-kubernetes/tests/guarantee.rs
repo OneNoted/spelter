@@ -416,7 +416,7 @@ pub struct Scenario {
     pub name: String,
     pub tag: String,
     pub bound: Option<(usize, bool)>,
-    pub check_files: bool,
+    pub check_files: Option<bool>,
     pub setup: Vec<Step>,
     pub op: Op,
     pub expect: &'static str,
@@ -1620,7 +1620,7 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             }
         }
     }
-    if scenario.check_files {
+    if let Some(kept) = scenario.check_files {
         let ns = format!("{tag}-a");
         let policy = kubectl(&[
             "-n",
@@ -1638,18 +1638,24 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         for (index, value) in ["first", "second"].into_iter().enumerate() {
             let claim = format!("pvc/files-db-{index}");
             let bound = kubectl(&["-n", &ns, "get", &claim, "-o", "jsonpath={.status.phase}"]);
+            let check = if kept {
+                format!(r#"test "$(cat /files/value)" = {value}"#)
+            } else {
+                "test ! -e /files/value".into()
+            };
             let file = kubectl(&[
                 "-n",
                 &ns,
                 "exec",
                 &format!("db-{index}"),
                 "--",
-                "cat",
-                "/files/value",
+                "sh",
+                "-c",
+                &check,
             ]);
-            if !bound.0 || bound.1 != "Bound" || !file.0 || file.1.trim() != value {
+            if !bound.0 || bound.1 != "Bound" || !file.0 {
                 verdict.unexpected.push(format!(
-                    "{claim} lost its binding or contents: {bound:?} {file:?}"
+                    "{claim} expected Bound and {check}: {bound:?} {file:?}"
                 ));
             }
         }

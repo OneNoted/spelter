@@ -472,10 +472,10 @@ before [running the reclaim policy](https://github.com/kubernetes/kubernetes/blo
 A write that would delete the very volume it declares is refused.
 
 Changing `podManagementPolicy` requires a new StatefulSet under the same
-name. The program keeps a StatefulSet on removal by default. To allow
-replacement, first put `.destroy()` on the set and deploy that change
-alone. Then change `podManagementPolicy`. Check the live `whenDeleted`
-policy first. `Retain` keeps the claims and `Delete` deletes them.
+name. The program keeps a StatefulSet on removal by default. To replace it, first put
+`.destroy()` on the set and deploy without replacing it. If `whenDeleted`
+is `Delete`, set it to `Retain` in that same deploy or the claims and
+their data go with the old set. Then change `podManagementPolicy`.
 
 For each object the plan finds, the first applicable tier decides.
 

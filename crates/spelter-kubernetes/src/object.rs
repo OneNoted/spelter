@@ -1444,7 +1444,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                         let claims = if live["spec"]["persistentVolumeClaimRetentionPolicy"]["whenDeleted"]
                             == "Delete"
                         {
-                            "Its whenDeleted policy deletes its claims and any volumes reclaimed with them."
+                            "Set whenDeleted to Retain in the deploy that adds .destroy(), or its claims and their data go with it."
                         } else {
                             "Its whenDeleted policy keeps its claims."
                         };

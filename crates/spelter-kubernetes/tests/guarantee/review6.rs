@@ -369,23 +369,7 @@ pub(super) fn more(book: &mut Book) {
             "go",
         );
         linger(book, 15);
-        let (t, a) = book.names();
-        let mut parallel = stateful_set(&t, "db", 2, "Retain", "Retain");
-        parallel["spec"]["podManagementPolicy"] = json!("Parallel");
-        book.add(
-            "replace: StatefulSet podManagementPolicy to Parallel, whenDeleted=Retain, .destroy() on the set",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("db", &a, stateful_set(&t, "db", 2, "Retain", "Retain")),
-                kubectl(&["-n",&a,"exec","db-0","--","sh","-c","echo first > /files/value"]),
-                kubectl(&["-n",&a,"exec","db-1","--","sh","-c","echo second > /files/value"]),
-                Step::Deploy(vec![obj("db",Some(&a),stateful_set(&t,"db",2,"Retain","Retain"),Some(Pol::Destroy))]),
-            ],
-            Op::Deploy(vec![obj("db", Some(&a), parallel, Some(Pol::Destroy))]),
-            "go",
-        );
-        book.all.last_mut().unwrap().check_files = true;
-        linger(book, 15);
+        replace_set(book, "Retain", "Retain");
         let (t, a) = book.names();
         let mut bigger = stateful_set(&t, "db", 1, "Delete", "Retain");
         bigger["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"] =
@@ -970,7 +954,7 @@ pub(super) fn more(book: &mut Book) {
             if deleted == "Retain" {
                 "Kubernetes sets podManagementPolicy only when it creates a StatefulSet. Its whenDeleted policy keeps its claims. First put .destroy() on db and deploy that change alone. Then make the change that replaces it"
             } else {
-                "Kubernetes sets podManagementPolicy only when it creates a StatefulSet. Its whenDeleted policy deletes its claims and any volumes reclaimed with them. First put .destroy() on db and deploy that change alone. Then make the change that replaces it"
+                "Kubernetes sets podManagementPolicy only when it creates a StatefulSet. Set whenDeleted to Retain in the deploy that adds .destroy(), or its claims and their data go with it. First put .destroy() on db and deploy that change alone. Then make the change that replaces it"
             },
         );
         linger(book, 15);
@@ -1047,6 +1031,9 @@ pub(super) fn more(book: &mut Book) {
             "autoscaler bound scales StatefulSet db from 2 to 1 replicas",
         );
     }
+    book.next = 222;
+    replace_set(book, "Delete", "Delete");
+    replace_set(book, "Delete", "Retain");
     book.next = 225;
     for source in ["Deployment", "StatefulSet", "ConfigMap"] {
         let (t, a) = book.names();
@@ -1086,4 +1073,47 @@ pub(super) fn more(book: &mut Book) {
             "cannot be deleted while apps/Deployment/",
         );
     }
+}
+
+fn replace_set(book: &mut Book, initial: &str, policy: &str) {
+    let (t, a) = book.names();
+    let mut parallel = stateful_set(&t, "db", 2, policy, "Retain");
+    parallel["spec"]["podManagementPolicy"] = json!("Parallel");
+    book.add(
+        format!("replace StatefulSet under .destroy() after whenDeleted {initial} to {policy}"),
+        vec![
+            Step::Create(namespace(&t, &a)),
+            deploy_one("db", &a, stateful_set(&t, "db", 2, initial, "Retain")),
+            kubectl(&[
+                "-n",
+                &a,
+                "exec",
+                "db-0",
+                "--",
+                "sh",
+                "-c",
+                "echo first > /files/value",
+            ]),
+            kubectl(&[
+                "-n",
+                &a,
+                "exec",
+                "db-1",
+                "--",
+                "sh",
+                "-c",
+                "echo second > /files/value",
+            ]),
+            Step::Deploy(vec![obj(
+                "db",
+                Some(&a),
+                stateful_set(&t, "db", 2, policy, "Retain"),
+                Some(Pol::Destroy),
+            )]),
+        ],
+        Op::Deploy(vec![obj("db", Some(&a), parallel, Some(Pol::Destroy))]),
+        "go",
+    );
+    book.all.last_mut().unwrap().check_files = Some(policy == "Retain");
+    linger(book, 15);
 }

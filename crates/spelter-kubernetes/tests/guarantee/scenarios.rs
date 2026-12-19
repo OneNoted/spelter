@@ -241,7 +241,7 @@ impl Book {
             ),
             tag,
             bound: None,
-            check_files: false,
+            check_files: None,
             setup,
             op,
             expect,
