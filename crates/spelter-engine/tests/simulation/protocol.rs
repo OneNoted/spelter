@@ -1,6 +1,3 @@
-//! Project actual writes at the state and provider boundaries. One file line
-//! per lock, including refusals and crashes before the first write.
-//! Intern names within a deploy. No hashing.
 use super::*;
 use std::io::Write;
 use std::sync::OnceLock;
@@ -64,8 +61,6 @@ pub(super) fn begin(
 impl Drop for Capture {
     fn drop(&mut self) {
         let file = FILE.get().unwrap().as_ref().unwrap();
-        // A refusal or a crash before any row or provider write still
-        // checks the actual starting state with an empty event list.
         if self.streams.is_empty() {
             let initial = std::mem::take(&mut self.initial);
             for row in initial.rows.values() {
@@ -96,8 +91,6 @@ impl Capture {
             Naming::Engine => i.physical_name(),
             Naming::Fixed | Naming::Service => i.id.to_owned(),
             Naming::Region => regional_name(&i, region),
-            // The tag uniquely addresses the generated object even before
-            // there is a provider reply containing its cloud-assigned key.
             Naming::Cloud => i.instance.to_owned(),
         };
         json!({"address":self.intern(&key),"owner":self.intern(i.instance)})
@@ -158,7 +151,6 @@ impl Capture {
             } else if d.rows.values().any(|other| names(other, &obj.instance)) {
                 "held"
             } else {
-                // A lost tag is an orphan. Let ready reject it.
                 "managed"
             };
             cloud.push(json!({"name":{"address":self.intern(key),"owner":self.intern(&obj.instance)},"kind":kind}));
@@ -201,8 +193,6 @@ impl Capture {
             let Some(n) = next else {
                 return Some(old["current"].clone());
             };
-            // Reinstating an old name cancels cleanup. Only a genuine Drop
-            // removes its identity from both current and retired positions.
             r.retired()
                 .iter()
                 .position(|o| {
@@ -214,8 +204,6 @@ impl Capture {
         let mut stream = self.streams.remove(id).unwrap();
         let event = match removed {
             Some(x) if prior.unwrap().retain() => json!({"release":{"name":x,"row":row}}),
-            // A nonretaining Drop or Forget without a delete receipt must
-            // prove that it abandoned an unconfirmed, occupied attempt.
             Some(x)
                 if !stream
                     .events

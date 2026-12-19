@@ -1,5 +1,3 @@
-//! Resolve late inputs and reconcile one declared resource.
-
 use super::super::{
     Amendment, Approver, Engine, Event, action_result, can_settle, naming_id, plain_attrs, wording,
 };
@@ -33,7 +31,6 @@ impl Engine<'_> {
         });
     }
 
-    /// Bring one declared resource to its desired state and record it.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_resource(
         &self,
@@ -207,8 +204,6 @@ impl Engine<'_> {
             })
         };
 
-        // An unknown input can resolve to a replacement. Decide that before
-        // checking the target, including when the plan expected an update.
         let (action, delete_first, instance) = if let Some(before) = rows.repair {
             let old = &before[&resource.id];
             let current = identity(old.current().instance());
@@ -275,8 +270,6 @@ impl Engine<'_> {
             };
             let earlier_delete = settled.delete_first && !decided.delete_first;
             if settled.action.weight() > planned.action.weight() || earlier_delete {
-                // Rebuild the disclosure from resolved inputs. In particular,
-                // two replacements can differ in which object disappears first.
                 let candidate = Identity {
                     instance: &instance,
                     naming_id: naming_id(Some(row), &instance),
@@ -338,9 +331,6 @@ impl Engine<'_> {
         };
 
         if matches!(action, Action::Create | Action::Adopt | Action::Replace) {
-            // A name can resolve late, or be taken after plan approval.
-            // Recheck before writing the row or running a delete-first step.
-            // Taken before the call: the rows change while it waits.
             let generations = super::super::generations(rows.rows.borrow().values(), document);
             let target = self
                 .target(
@@ -406,9 +396,6 @@ impl Engine<'_> {
                     ));
                 }
             }
-            // What a write that lands on an object already there takes
-            // with it, asked again just before it is made: only what the
-            // plan showed may go.
             if (action != Action::Replace || !decided.delete_first)
                 && (target.observed.is_some() || decided.takes.recheck || !decided.takes.is_empty())
             {
@@ -449,8 +436,6 @@ impl Engine<'_> {
                 destination: planned.destination.clone(),
                 version: provider.version(),
                 inputs: sealed.clone(),
-                // An explicit adoption can fail before the provider has taken
-                // ownership. Do not treat that observation as a confirmed object.
                 attrs: target
                     .observed
                     .as_ref()
@@ -510,8 +495,6 @@ impl Engine<'_> {
             .rebind(&resource.id, sealed, bound, row.current().instance())?;
         match action {
             Action::Update => {
-                // What the update takes with it, asked again just before it
-                // is made: only what the plan showed may go.
                 if let Some(attrs) = row.current().attrs() {
                     let difference = crate::plan::diff(row.current().inputs(), &veiled);
                     let own = planned
@@ -547,9 +530,6 @@ impl Engine<'_> {
                     .await?;
                 }
                 let since = self.started(resource, Action::Update);
-                // The row keeps the last confirmed inputs and attributes
-                // until the update is confirmed, so a failure is compared
-                // against them next time.
                 rows.record(
                     &resource.id,
                     Transition::Update {

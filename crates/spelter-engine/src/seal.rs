@@ -1,5 +1,3 @@
-//! Sealing a value for state, and comparing it with what state holds.
-
 use serde_json::Value;
 use spelter_core::{Data, Hidden, Inputs, Opaque, Partial, Result, Seal, Sealed, Tree};
 
@@ -7,15 +5,12 @@ use crate::runtime::Runtime;
 
 pub(crate) use spelter_core::Veil;
 
-/// A [`Partial`] with its secrets sealed, ready to compare with state.
 pub(crate) type Veiled = Tree<Veil>;
 
-/// Lift resolved data into a partial value with nothing unknown.
 pub(crate) fn known(data: &Data) -> Partial {
     data.map_leaves(&mut |hidden: &Hidden| Tree::Leaf(Opaque::Secret(hidden.clone())))
 }
 
-/// The value with nothing left unknown, if that is so.
 pub(crate) fn complete(partial: &Partial) -> Option<Data> {
     partial
         .try_map(&mut |leaf| match leaf {
@@ -25,7 +20,6 @@ pub(crate) fn complete(partial: &Partial) -> Option<Data> {
         .ok()
 }
 
-/// The sealed value with nothing left unknown, if that is so.
 pub(crate) fn settled(veiled: &Veiled) -> Option<Sealed> {
     veiled
         .try_map(&mut |leaf| match leaf {
@@ -35,7 +29,6 @@ pub(crate) fn settled(veiled: &Veiled) -> Option<Sealed> {
         .ok()
 }
 
-/// Keep domains disjoint even if a source name equals a generation ID.
 #[derive(Clone, Copy, serde::Serialize)]
 pub(crate) enum Location<'a> {
     Inputs(&'a str, &'a str),
@@ -43,8 +36,6 @@ pub(crate) enum Location<'a> {
     Source(&'a str),
 }
 
-/// Use one traversal for writing, checking and rotating. JSON strings and
-/// numbers distinguish map keys (including "0" and "/") from list indices.
 pub(crate) fn at_paths<L, M>(
     tree: &Tree<L>,
     visit: &mut impl FnMut(&L, &[Value]) -> Result<M>,
@@ -113,7 +104,6 @@ pub(crate) fn seal_inputs(
     )?)
 }
 
-/// The sealed inputs with nothing left unknown, if that is so.
 pub(crate) fn settled_inputs(inputs: &Inputs<Veil>) -> Option<Inputs<Seal>> {
     inputs
         .try_map(&mut |leaf| match leaf {
@@ -123,7 +113,6 @@ pub(crate) fn settled_inputs(inputs: &Inputs<Veil>) -> Option<Inputs<Seal>> {
         .ok()
 }
 
-/// How a sealed value reads in a plan.
 pub(crate) fn show(veiled: &Veiled) -> Value {
     shown(veiled, &mut |leaf| {
         Value::from(match leaf {

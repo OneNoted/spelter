@@ -1,6 +1,3 @@
-//! A saved plan is a closed document plus bounds on provider calls. State is
-//! still observed under the original lock. No serialized closure or old plan
-//! object is executed. Native providers and their target projections are trusted.
 use std::{cell::RefCell, collections::BTreeMap, io::Read};
 
 use serde::{Deserialize, Serialize};
@@ -67,13 +64,8 @@ pub struct AuthorizedEffect {
     pub delete_first: bool,
 }
 
-/// The field whose permission statements hold a private value that an
-/// approval cannot record, if one does.
-///
 fn private_permission(resource: &spelter_core::Resource, inputs: &Inputs<Seal>) -> Option<String> {
     use spelter_core::{Hole, SecretRef, Tree};
-    // Every pointer into a permission statement and whether each source
-    // that flows there is a named secret.
     let mut named_only: BTreeMap<String, bool> = BTreeMap::new();
     resource
         .inputs
@@ -196,8 +188,6 @@ pub struct SavedPlan {
     review: Review,
 }
 
-/// The digest binds the entire row. Keep its public removal policy beside
-/// it so offline review can independently reconstruct lifecycle changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Baseline {
@@ -225,8 +215,6 @@ struct Review {
     document: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection: Option<crate::Selection>,
-    /// The review destroys the stage, rather than deploy a program that
-    /// declares nothing: its refusals say what to do before a destroy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     destroy: bool,
     sources: Sources,
@@ -394,7 +382,6 @@ impl SavedPlan {
             }
         }
         for id in self.review.base.keys().filter(|id| !rows.contains_key(*id)) {
-            // A completed deletion or move has no original row left to stamp.
             if !self.review.changes.iter().any(|change| {
                 (change.id == *id && matches!(change.action, Action::Delete | Action::Forget))
                     || (change.renamed_from.as_ref() == Some(id) && rows.contains_key(&change.id))
@@ -454,8 +441,6 @@ fn subset(approved: &[AuthorizedEffect], requested: &[AuthorizedEffect]) -> Resu
 }
 
 impl Engine<'_> {
-    // The low-level Engine entry points and the typed SDK must check the
-    // same live targets, regardless of the caller's ordinary plan options.
     fn reviewing(&self) -> Self {
         let mut engine = self.clone();
         engine.options.force = true;
@@ -534,8 +519,6 @@ impl Engine<'_> {
                 let row = &rows[&change.id];
                 let first = removal.disposition == Disposition::BeforeReplacement;
                 let old = removal.generation(row)?;
-                // Ordinary cleanup can abandon an unconfirmed attempt.
-                // A saved delete always authorizes an actual provider call.
                 if old.attrs().is_none() {
                     let removed = change.action == Action::Delete;
                     self.check_removal(document, row, &old, removed).await?;
@@ -604,7 +587,6 @@ impl Engine<'_> {
             sha256: fingerprint(&review)?,
             review,
         };
-        // Make sure this exact file will survive a serde round trip.
         SavedPlan::read(serde_json::to_value(&saved)?)?;
         Ok((plan, saved))
     }
@@ -674,9 +656,6 @@ impl Engine<'_> {
 }
 
 impl Engine<'_> {
-    /// Refuse a saved plan whose review named an object going that applying
-    /// it no longer takes, unless that object is gone already: a plan may
-    /// take less than its review showed only because something went first.
     async fn gone_already(&self, saved: &[Change], candidate: &[Change]) -> Result<()> {
         use crate::plan::Going;
         for old in saved {
@@ -734,11 +713,6 @@ impl SavedPlan {
         {
             return Err(Error::conflict("deployment context changed since review"));
         }
-        // A deletion may take with it only what the review showed: what is
-        // in a namespace can change between review and apply, and the base
-        // that the display check compares changes after a partial apply.
-        // What could not be looked into is compared by what it is, not by
-        // the reason a read gave.
         let shown: std::collections::BTreeSet<crate::plan::Going> =
             saved.changes.iter().flat_map(Change::going).collect();
         for change in &candidate.changes {
@@ -755,8 +729,6 @@ impl SavedPlan {
                 return Err(Error::conflict("unapproved resource"));
             };
             let mut expected = pin.clone();
-            // The same reviewed generation may already be live after a
-            // successful step in a partially completed rollout.
             if new.effect.action == Action::Noop {
                 expected.effect.action = Action::Noop;
                 expected.effect.delete_first = false;
@@ -810,9 +782,6 @@ impl Guard<'_> {
     }
 
     pub(super) fn checkpoint(&self, row: &mut Row) -> Result<()> {
-        // A migration or reservation can stamp a live row before its write.
-        // Only a successful provider call counts as completed. Keep that bit
-        // through later checkpoints, including retired-generation cleanup.
         let confirmed = self
             .previous
             .iter()
@@ -862,7 +831,6 @@ mod permission_tests {
         }
     }
 
-    /// A resource given one field whose statement's `text` is `hole`.
     fn given(hole: Hole) -> (Resource, Inputs<Seal>) {
         let resource = Resource {
             id: "Api".into(),
@@ -888,9 +856,6 @@ mod permission_tests {
         (resource, sealed)
     }
 
-    /// A secret named by its source may be in a permission an approval
-    /// records; a private attribute of another resource or a held secret
-    /// may not.
     #[test]
     fn only_a_named_secret_is_approved_in_a_permission() {
         let (resource, sealed) = given(Hole::Secret(SecretRef::Named("TOKEN_SOURCE".into())));
@@ -984,7 +949,6 @@ mod key_tests {
                     .authorize(&candidate, vec![], false, crate::Advice::plain)
                     .is_err()
             );
-            // Only the envelope was installed while the plan waited.
             state
                 .lock("shop", "prod")
                 .await

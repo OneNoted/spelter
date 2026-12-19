@@ -1,4 +1,3 @@
-//! Validate untrusted files before rendering a review or opening a provider.
 use std::collections::BTreeSet;
 
 use super::*;
@@ -67,7 +66,6 @@ impl SavedPlan {
                 .changes
                 .get(index)
                 .ok_or_else(|| Error::invalid("missing reviewed change"))?;
-            // A simultaneous rename can vacate an ID that the stack reuses.
             let prior = match &change.renamed_from {
                 Some(from)
                     if resource.former.contains(from) && plan.review.base.contains_key(from) =>
@@ -122,8 +120,6 @@ impl SavedPlan {
                 )));
             }
         }
-        // Every destructive effect must be visible to the reviewer, including
-        // earlier generations, their original accounts and replacement order.
         let mut cleanup = plan.review.cleanup.iter();
         for (i, change) in plan.changes().iter().enumerate() {
             let orphan = i >= document.resources.len();
@@ -197,9 +193,6 @@ impl SavedPlan {
 }
 
 impl Review {
-    /// Before the first checkpoint we can compare the explanatory diffs
-    /// directly. After a partial apply, the baseline has changed. Check the
-    /// remaining work against the original pins and confirmed rows instead.
     pub(super) fn check_display(&self, candidate: &Self) -> Result<()> {
         if candidate.base != self.base {
             return Ok(());
@@ -210,7 +203,6 @@ impl Review {
             ));
         }
         for (new, old) in candidate.changes.iter().zip(&self.changes) {
-            // An operator may have repaired drift between review and apply.
             let repaired = new.action == Action::Noop
                 && old.action != Action::Noop
                 && new.id == old.id
@@ -229,10 +221,6 @@ impl Review {
     }
 }
 
-/// Whether `new` is the change `old` showed, or the same with less going:
-/// an object the review named going, or what could not be looked into,
-/// is gone already. A plan may take less than its review showed, never
-/// more and never anything else.
 fn fewer(new: &Change, old: &Change) -> bool {
     use crate::plan::{Gone, Line};
     let (mut new, mut old) = (new.compared(), old.compared());

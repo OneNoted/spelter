@@ -1,4 +1,3 @@
-//! Focused edits on the same machine and fault switch as the random walks.
 use super::*;
 use spelter_engine::{ApproveAll, SavedPlan, Selection};
 use std::collections::BTreeSet;
@@ -166,7 +165,6 @@ impl Edit {
             }),
         );
         if self.op == Operation::RenameRetired {
-            // Stop a real replacement just before it deletes the old object.
             let initial = app(json!([thing("Old", 1, 1)]));
             block_on(machine.engine().deploy(&initial, &ApproveAll)).unwrap();
             let original = machine.snapshot();
@@ -200,8 +198,6 @@ impl Edit {
             ),
             Operation::Repair => {
                 let mut world = machine.sim.world();
-                // Both paths in one graph. The producer exists but has drifted,
-                // while the consumer must forget the lost object's attributes.
                 world.durable.cloud.retain(|_, o| o.owner != "Client");
                 world.durable.cloud.values_mut().next().unwrap().size = 99;
             }
@@ -369,8 +365,6 @@ impl Edit {
         match self.op {
             Operation::Saved => block_on(self.run(m, saved))?,
             Operation::Repair => {
-                // A death before the first checkpoint needs another refresh.
-                // A pending row, on the other hand, needs the program.
                 let mut engine = m.engine();
                 engine.options.force = true;
                 block_on(engine.deploy(doc, &ApproveAll))?;
@@ -432,8 +426,6 @@ impl Edit {
             world.durable.clone()
         };
 
-        // B acquires the same stage, writes a distinct object and outputs,
-        // and completes before A is allowed to try its waiting write.
         let mut next = self.after.clone();
         next.resources
             .extend(app(json!([thing("Successor", 7, 42)])).resources);
@@ -452,7 +444,6 @@ impl Edit {
         {
             return Err(Error::msg("successor did not commit its edit"));
         }
-        // Keep the stage occupied to detect a stale drop freeing it.
         let _held = m.sim.lock_probe().lock("sim", "sim").await?;
         let owner = m.sim.world().owner.clone();
         resume
@@ -482,7 +473,6 @@ impl Edit {
         let successor = if lost {
             let (checkpoint, next) = block_on(self.takeover(m, saved, point))?;
             self.check(m, base, &next)?;
-            // Independently keep the original recovery and rollback checks.
             let completed = m.snapshot();
             m.restore(&checkpoint, None);
             Some(completed)

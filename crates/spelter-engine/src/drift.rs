@@ -1,4 +1,3 @@
-//! Inspect deployed intent without evaluating the current stack program.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
@@ -55,8 +54,6 @@ impl Drift {
     }
 }
 
-/// Keep only attribute paths and where they were used. A computed value
-/// cannot be reconstructed if an input to its closure changes.
 pub(crate) fn links(resource: &Resource) -> Vec<InputLink> {
     links_in(&resource.inputs.to_tree())
 }
@@ -227,8 +224,6 @@ impl Engine<'_> {
     ) -> Result<DriftReport> {
         let (rows, _) = self.read_stage(stack, stage).await?;
         let mut report = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
-        // An interrupted repair may have changed a dependency without
-        // confirming its new value. Only a deploy can resume that stage.
         if report.resources.values().any(|d| *d == Drift::Interrupted) {
             return Ok(report);
         }
@@ -248,9 +243,6 @@ impl Engine<'_> {
                 pending.insert(id);
             }
         }
-        // A healthy consumer can still need a new address when its producer
-        // is recreated. Consider it in dependency order, writing only if a
-        // referenced value actually changes.
         let mut consumers = BTreeMap::<&String, BTreeSet<&String>>::new();
         for (id, row) in &rows {
             if report.resources[id] != Drift::Skipped {
@@ -270,8 +262,6 @@ impl Engine<'_> {
                 }
             }
         }
-        // A state-only repair has neither the application nor authority to
-        // regenerate private attributes. Stop before changing any producer.
         for &id in &pending {
             let row = &rows[id];
             if row.current().encrypted_attrs().is_some()

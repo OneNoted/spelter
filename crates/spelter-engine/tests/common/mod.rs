@@ -1,7 +1,3 @@
-//! A pretend cloud that holds widgets and functions, its provider, and a
-//! program that answers the engine. Nothing here knows about Rust types:
-//! the engine is driven by documents alone.
-
 #![allow(dead_code)]
 
 mod entropy;
@@ -23,39 +19,27 @@ use spelter_engine::{
     Provider, Providers, Reporter, Row, Runtime, StateStore,
 };
 
-/// One widget as the pretend cloud stores it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stored {
     pub region: String,
     pub size: u64,
     pub label: String,
-    /// The widget's access token, as the cloud was told it.
     pub token: Option<String>,
-    /// The stack that created it. `None` for a widget made by hand.
     pub owner: Option<String>,
-    /// The generation that last wrote it, by instance.
     pub writer: Option<String>,
-    /// What deleting it destroys of its own, as its `holds` prop said.
     pub holds: Option<String>,
-    /// The other widgets it goes with: it goes only once each goes.
     pub with: Vec<String>,
-    /// What kind of object it is, as a plan counts it.
     pub kind: Option<String>,
 }
 
 #[derive(Default)]
 pub struct CloudState {
-    /// External context used to resolve the same props in different locations.
     pub namespace: String,
     pub widgets: BTreeMap<String, Stored>,
-    /// Every provider call that changes or checks a widget, in order.
     pub log: Vec<String>,
-    /// IDs whose apply fails.
     pub fail: Vec<String>,
-    /// How many more times an ID's apply says it is not ready.
     pub not_ready: HashMap<String, u32>,
     pub observes: usize,
-    /// Say nothing about what the attributes will be.
     pub foresees_nothing: bool,
     pub short_answer: bool,
     pub forecasts_secret: bool,
@@ -65,37 +49,21 @@ pub struct CloudState {
     pub updates_with_prior: Vec<String>,
     pub in_flight: usize,
     pub most_in_flight: usize,
-    /// Why a container could not look into what it names as unseen, if
-    /// not that it may not list it.
     pub why: Option<String>,
-    /// How many times a provider was asked what goes with a deletion.
     pub asked: usize,
-    /// More widgets a container says go with it, by its name, besides
-    /// what is named under it.
     pub extra: BTreeMap<String, Vec<String>>,
-    /// The widgets an update of a widget deletes, by its name.
     pub takes: BTreeMap<String, Vec<String>>,
-    /// What a deletion of a widget waits for, by its name.
     pub waits: BTreeMap<String, Vec<String>>,
-    /// The destination the cloud reports, if any.
     pub destination: Option<String>,
     pub replaced: std::collections::BTreeSet<String>,
     pub planned_adopting: Vec<String>,
-    /// Who else holds a widget, by its name, in a plan's words.
     pub held: BTreeMap<String, String>,
-    /// The controllers that act on a widget as it goes, by its name.
     pub acts: BTreeMap<String, Vec<String>>,
-    /// What a write of a widget takes that could not be looked into, by
-    /// its name.
     pub takes_unseen: BTreeMap<String, Vec<String>>,
-    /// What deleting a widget loses of its own, reported with what goes,
-    /// by its name.
     pub own_loss: BTreeMap<String, String>,
-    /// Every deletion asked what goes with it: the widget and the reason.
     pub reasons: Vec<(String, spelter_core::DeleteReason)>,
 }
 
-/// The pretend cloud, and the provider of everything in it.
 #[derive(Clone, Default)]
 pub struct Cloud(pub Arc<Mutex<CloudState>>);
 
@@ -124,7 +92,6 @@ impl Cloud {
         self.state().fail = ids.iter().map(|id| id.to_string()).collect();
     }
 
-    /// Put a widget in the cloud that no stack created.
     pub fn insert_foreign(&self, name: &str) {
         self.state().widgets.insert(
             name.to_string(),
@@ -147,8 +114,6 @@ impl Cloud {
         self.state().replaced.insert(name.to_owned());
     }
 
-    /// An object an earlier deploy of the stack `stack` kept when it let
-    /// it go: it still says who wrote it.
     pub fn insert_released(&self, name: &str, stack: &str) {
         self.insert_foreign(name);
         let mut state = self.state();
@@ -157,8 +122,6 @@ impl Cloud {
         widget.writer = Some("let-go".to_owned());
     }
 
-    /// An object the stack `stack` holds now, written by its generation
-    /// `writer`.
     pub fn insert_held(&self, name: &str, stack: &str, writer: &str) {
         self.insert_foreign(name);
         let mut state = self.state();
@@ -168,9 +131,6 @@ impl Cloud {
     }
 }
 
-/// Who holds a widget, for the generation `identity`, as a provider reads
-/// it from what the widget says: its stack, and the generation that wrote
-/// it. Another stack's kept widget says nothing more than a foreign one.
 fn holder(live: &Stored, identity: &Identity<'_>) -> Holder {
     let stack = identity.stack;
     let writer = live.writer.clone().unwrap_or_default();
@@ -185,7 +145,6 @@ fn holder(live: &Stored, identity: &Identity<'_>) -> Holder {
     }
 }
 
-/// Lets other futures run once.
 struct Pause(bool);
 
 impl Future for Pause {
@@ -224,7 +183,6 @@ impl Provider for Cloud {
         Box::pin(async move { Ok(destination) })
     }
 
-    /// A widget with a `code` prop names it as content, by digest.
     fn describe(&self, request: &spelter_core::Inspection<'_>) -> spelter_core::Description {
         let mut description = spelter_core::Description::default();
         if let Some(code) = request.props.get("code").and_then(Value::as_str) {
@@ -243,18 +201,10 @@ impl Provider for Cloud {
         ))
     }
 
-    /// A widget says what it holds with `holds`.
     fn holds(&self, _: Identity<'_>, props: &spelter_core::Sealed) -> Result<Option<String>> {
         Ok(text(props.get("holds")))
     }
 
-    /// A widget with `container` is like a namespace: every widget named
-    /// `{name}/...` is in it and goes with it, with whatever else it goes
-    /// with, and `unseen` names what it could not look into, for the
-    /// reason the cloud gives, and `spared` what it could not look into
-    /// and leaves. One with `far` says that what is in it is at the
-    /// destination `far`. What a widget waits for is the cloud's. It only
-    /// reports.
     fn contents<'a>(
         &'a self,
         target: spelter_core::Delete<'a>,
@@ -331,7 +281,6 @@ impl Provider for Cloud {
         })
     }
 
-    /// Whether each widget is still in the cloud.
     fn exists<'a>(
         &'a self,
         _destination: Option<&'a str>,
@@ -367,8 +316,6 @@ impl Provider for Cloud {
 
     fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
         Box::pin(async move {
-            // A widget is replaced when its name or its region changes. A
-            // change to `cosmetic` alone, or to `note`, touches nothing.
             let replaced = request.differences.iter().any(|difference| {
                 difference.known
                     && matches!(difference.path.as_str(), "props.name" | "props.region")
@@ -437,7 +384,6 @@ impl Provider for Cloud {
                     ("arn".to_string(), arn),
                     ("size".to_string(), size),
                 ])),
-                // A widget can say something about a change to it.
                 notes: match props.get("note").or_else(|| {
                     if request.prior.is_none() {
                         props.get("creationNote")
@@ -448,9 +394,6 @@ impl Provider for Cloud {
                     Some(Tree::String(note)) => vec![note.clone()],
                     _ => Vec::new(),
                 },
-                // A write of a widget the cloud says takes others with it
-                // reports those that are there, and what it could not look
-                // into.
                 takes: match props.get("name") {
                     Some(Tree::String(name)) => {
                         let cloud = self.state();
@@ -527,7 +470,6 @@ impl Provider for Cloud {
             }
             let props = &request.inputs.props;
             let name = name_of(props, &request.identity);
-            // A write deletes what the cloud says it takes.
             for taken in cloud.takes.get(&name).cloned().unwrap_or_default() {
                 cloud.widgets.remove(&taken);
             }
@@ -582,7 +524,6 @@ impl Provider for Cloud {
             cloud.log.push(format!("delete {}", request.identity.id));
             cloud.widgets.remove(&name);
             if request.props.get("container") == Some(&Tree::Bool(true)) {
-                // What is in it goes, each once all it goes with is gone.
                 let prefix = format!("{name}/");
                 let extra = cloud.extra.get(&name).cloned().unwrap_or_default();
                 loop {
@@ -611,7 +552,6 @@ impl Provider for Cloud {
     }
 }
 
-/// The pretend cloud reached as another destination, `far`.
 pub struct Far(pub Cloud);
 
 impl Provider for Far {
@@ -640,8 +580,6 @@ impl Provider for Far {
     }
 }
 
-/// A pretend function. It reports what it was given, so a test can see
-/// what a provider is handed.
 #[derive(Default)]
 pub struct Functions(Mutex<BTreeMap<String, Value>>);
 
@@ -726,14 +664,12 @@ impl Provider for Functions {
     }
 }
 
-/// The program side: one function and a table of secrets.
 #[derive(Default)]
 pub struct Answers {
     pub secrets: Mutex<BTreeMap<String, String>>,
 }
 
 impl Program for Answers {
-    /// Function 0 adds one to a number. Function 1 says `size N`.
     fn call<'a>(&'a self, closure: u32, args: Vec<Data>) -> BoxFuture<'a, Result<Data>> {
         Box::pin(async move {
             let number = args
@@ -767,7 +703,6 @@ impl Program for Answers {
     }
 }
 
-/// Records what the engine reports.
 #[derive(Default)]
 pub struct Recorder(pub Mutex<Vec<String>>);
 
@@ -784,7 +719,6 @@ impl Reporter for Recorder {
     }
 }
 
-/// Everything a test needs to drive the engine.
 pub struct World {
     pub cloud: Cloud,
     pub state: MemoryState,
@@ -801,7 +735,6 @@ impl World {
         World::on(Cloud::default(), MemoryState::new())
     }
 
-    /// A world on an existing cloud and state store.
     pub fn on(cloud: Cloud, state: MemoryState) -> World {
         let mut providers = Providers::new();
         providers.insert("Test.Widget", Some("test-cloud"), Arc::new(cloud.clone()));
@@ -812,8 +745,6 @@ impl World {
         );
         let slept = Arc::new(Mutex::new(Vec::new()));
         let record = slept.clone();
-        // Random bytes come from a counter, so every run names things the
-        // same way.
         let runtime = Runtime::new(move |duration| {
             record.lock().unwrap().push(duration);
             Box::pin(async {})
@@ -887,12 +818,10 @@ impl World {
     }
 }
 
-/// A document for the stack `test`, stage `unit`.
 pub fn document(resources: Value) -> Value {
     stage_document("unit", resources, json!({}))
 }
 
-/// A document with outputs.
 pub fn document_with(resources: Value, outputs: Value) -> Value {
     stage_document("unit", resources, outputs)
 }
@@ -907,17 +836,14 @@ pub fn stage_document(stage: &str, resources: Value, outputs: Value) -> Value {
     })
 }
 
-/// A widget with these props.
 pub fn widget(id: &str, props: Value) -> Value {
     json!({ "id": id, "type": "Test.Widget", "props": props })
 }
 
-/// `{"$ref": [id, attribute]}`.
 pub fn reference(id: &str, attribute: &str) -> Value {
     json!({ "$ref": [id, attribute] })
 }
 
-/// One output of a deployment, as plain JSON.
 pub fn output(deployment: &Deployment, name: &str) -> Value {
     deployment
         .outputs

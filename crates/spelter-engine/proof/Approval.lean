@@ -1,7 +1,5 @@
 import Lean.Data.Json
 
-/- The data here is projected by the trusted host. In particular, this
-   theorem does not prove that a native provider implements its contract. -/
 set_option warningAsError true
 #guard Lean.versionString == "4.35.0"
 
@@ -41,8 +39,6 @@ def accepts (a : Authorization) : Bool :=
   decide (a.reviewed = a.claimed ∧ a.approved.Nodup ∧ a.requested.Nodup) &&
   a.approved.all valid && a.requested.all (fun e => a.approved.contains e)
 
-/-- A retry may leave work out. It cannot change a single committed field,
-    substitute a provider, expand permissions, or repeat a completed operation. -/
 theorem exactAuthorization (a : Authorization) : accepts a = true ↔
     ((a.reviewed = a.claimed ∧ a.approved.Nodup ∧ a.requested.Nodup) ∧
      ∀ e ∈ a.approved, valid e = true) ∧
@@ -53,8 +49,6 @@ theorem authorized {a : Authorization} (ok : accepts a = true)
     {e : Effect} (asked : e ∈ a.requested) : e ∈ a.approved :=
   ((exactAuthorization a).mp ok).2 e asked
 
-/-- Include all earlier operations that still have a durable confirmation.
-    Pending work after a lost reply must remain retryable. -/
 def resumes (a : Authorization) (previous : List Effect) : Bool :=
   accepts { a with requested := previous ++ a.requested }
 
@@ -71,8 +65,6 @@ theorem resumedAuthorization {a : Authorization} {previous : List Effect}
   exact authorized (a := { a with requested := previous ++ a.requested }) ok
     (List.mem_append.mpr (Or.inr asked))
 
-/-- Composition of two checks. A receipt checked against a fresh plan
-    is bounded by the original review if the fresh plan passed preflight. -/
 theorem composition {plan receipt : Authorization}
     (checkedPlan : accepts plan = true) (checkedReceipt : accepts receipt = true)
     (link : receipt.approved = plan.requested)
@@ -88,8 +80,6 @@ theorem noPermissionExpansion {a : Authorization} (ok : accepts a = true)
       p.inputs = e.inputs ∧ p.action = e.action :=
   ⟨e, authorized ok asked, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- Preflight is allowed to shrink a review when resuming. After preflight
-    every requested logical operation must have exactly one confirmation. -/
 def finishes (a : Authorization) : Bool :=
   accepts a && a.approved.all (fun e => a.requested.contains e)
 
@@ -101,9 +91,6 @@ theorem exactCompletion {a : Authorization} (ok : finishes a = true) :
   have distinct := ((exactAuthorization a).mp h.1).1.1.2
   exact ⟨distinct.1, distinct.2, fun e => ⟨authorized h.1, h.2 e⟩⟩
 
-/- The runtime policy is separate from the approval. A narrower binding
-   set is allowed. A statement that only looks narrower must be reviewed.
-   Provider statements and import identities are canonical JSON strings. -/
 structure Route where
   name : String
   pointer : String
@@ -185,8 +172,6 @@ theorem exactPolicy (c : Comparison) : permits c = true ↔
        ∀ r ∈ c.requested.resources, ∃ p ∈ c.permitted.resources, covered p r = true := by
   simp [permits, List.all_eq_true, List.any_eq_true]
 
-/-- Every named input is permitted for the exact target and field that
-    receives it, including on read-only resources. -/
 theorem authorizedSecret {c : Comparison} (ok : permits c = true)
     {r : Access} (member : r ∈ c.requested.resources) {s : Route} (used : s ∈ r.secrets) :
     ∃ p ∈ c.permitted.resources, p.subject = r.subject ∧ s ∈ p.secrets := by

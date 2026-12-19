@@ -1,16 +1,3 @@
-//! What a refusal tells a person to write, kept apart from the refusal.
-//!
-//! The engine knows no language, so the advice in a refusal is data: the
-//! engine says what is wrong in its own words and asks
-//! [`Options::advise`](crate::Options::advise) how to say what to write.
-//! The default, [`Advice::plain`], says what to do in words alone. A
-//! language's SDK gives its own function, and every refusal that carries
-//! advice reads in that language.
-//!
-//! Advice must lead somewhere: what it offers, the next plan accepts. So
-//! each kind carries what decides that, such as which [`Deletion`] a
-//! refusal is about.
-
 /// Which deletion of a resource a refusal is about. What may be written
 /// about it, and when it counts, differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,7 +220,6 @@ impl Advice {
     }
 }
 
-/// A sentence that begins with `words`.
 fn sentence(words: &str) -> String {
     let mut chars = words.chars();
     match chars.next() {

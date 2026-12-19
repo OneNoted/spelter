@@ -1,6 +1,3 @@
-//! The engine: compare what a document declares with what state records,
-//! say what will change, then make the cloud match.
-
 pub(crate) mod approval;
 mod claims;
 mod contents;
@@ -33,18 +30,14 @@ use std::time::Duration;
 pub enum Event<'a> {
     /// A provider call is about to start.
     Started {
-        /// The resource's ID.
         id: &'a str,
-        /// Its type.
         kind: &'a str,
         /// What is being done.
         action: Action,
     },
     /// The resource reached its desired state.
     Finished {
-        /// The resource's ID.
         id: &'a str,
-        /// Its type.
         kind: &'a str,
         /// What was done.
         action: Action,
@@ -53,7 +46,6 @@ pub enum Event<'a> {
     },
     /// The provider is not ready yet. The engine waits and tries again.
     Waiting {
-        /// The resource's ID.
         id: &'a str,
         /// What the provider said.
         reason: &'a str,
@@ -61,18 +53,14 @@ pub enum Event<'a> {
     /// The provider failed. State keeps what was in progress, so the next
     /// deploy picks it up.
     Failed {
-        /// The resource's ID.
         id: &'a str,
-        /// Its type.
         kind: &'a str,
         /// Why it failed.
         error: &'a str,
     },
     /// Nothing was attempted, because something this depends on failed.
     Skipped {
-        /// The resource's ID.
         id: &'a str,
-        /// Its type.
         kind: &'a str,
         /// The resource whose failure caused the skip.
         because: &'a str,
@@ -178,7 +166,6 @@ impl Default for Options {
 /// What a deploy did.
 #[derive(Clone, Debug)]
 pub struct Deployment {
-    /// The stage that was deployed.
     pub stage: String,
     /// The outputs the document names, resolved.
     pub outputs: Data,
@@ -205,15 +192,11 @@ impl Deployment {
 pub struct Engine<'a> {
     /// The providers, by resource type.
     pub providers: &'a Providers,
-    /// Where state is kept.
     pub state: &'a dyn StateStore,
     /// Answers for the document's functions and secrets.
     pub program: &'a dyn Program,
-    /// Receives progress.
     pub reporter: &'a dyn Reporter,
-    /// Time and randomness.
     pub runtime: &'a Runtime,
-    /// How to behave.
     pub options: Options,
 }
 
@@ -240,9 +223,6 @@ enum Visit {
     Skipped,
 }
 
-/// Visit every node once everything it depends on is done, at most `limit`
-/// at a time. A node whose visit fails is not followed: what depends on it
-/// is skipped, and `skipped` is told which node was in the way.
 async fn walk<'a>(
     graph: &Graph,
     limit: usize,
@@ -276,8 +256,6 @@ async fn walk<'a>(
                 }
                 continue;
             }
-            // A checkpoint atomically replaces the whole stage. Drain in-flight
-            // writes first, then hold new ones until the checkpoint finishes.
             let exclusive = graph.checkpoint(i).is_some() || exclusive_write(i);
             if exclusive && !running.is_empty() {
                 ready.push_front(i);
@@ -310,24 +288,20 @@ async fn walk<'a>(
         .collect()
 }
 
-/// What new inputs do to a resource that is deployed.
 struct Settled {
     action: Action,
     conditional: bool,
     delete_first: bool,
-    /// What its attributes will be, as far as that is certain.
     attrs: Partial,
     diff: Diff,
 }
 
-/// What planning one declared resource produced.
 struct Planned {
     change: Change,
     decided: Decided,
     attrs: Partial,
 }
 
-/// A physical object admitted for creation, recovery or replacement.
 struct Target {
     delete_first: bool,
     instance: String,
@@ -356,7 +330,6 @@ fn interrupted(row: &Row) -> bool {
     )
 }
 
-/// Only settle a change against a generation that this provider can update.
 fn can_settle(row: &Row, resource: &Resource) -> bool {
     !interrupted(row) && row.current().provider() == &resource.provider
 }
@@ -375,13 +348,11 @@ impl Engine<'_> {
         Error::conflict(format!("{reason} {advice}"))
     }
 
-    /// A protected resource cannot be deleted or replaced.
     pub(crate) fn protected(&self, action: &str) -> Error {
         let advice = (self.options.advise)(&Advice::Unprotect);
         Error::conflict(format!("{}. {advice}", crate::plan::protected(action)))
     }
 
-    /// An object this stack did not create is in the way.
     fn already_exists(&self) -> Error {
         let advice = (self.options.advise)(&Advice::Adopt { kept: false });
         Error::conflict(format!(
@@ -389,7 +360,6 @@ impl Engine<'_> {
         ))
     }
 
-    /// An object this stack and stage let go earlier is in the way.
     fn kept_earlier(&self) -> Error {
         let advice = (self.options.advise)(&Advice::Adopt { kept: true });
         Error::conflict(format!(
@@ -397,14 +367,6 @@ impl Engine<'_> {
         ))
     }
 
-    /// A generation of `row` that the deploy was to delete is no longer
-    /// its resource's: something else holds the object now. `removed`
-    /// says the deploy removes the resource, not one generation of it for
-    /// a replacement.
-    ///
-    /// Giving the object back always works. Forgetting the resource is
-    /// offered only where it leaves nothing else of it behind: the
-    /// resource is going, and this generation is all it has.
     pub(crate) fn lost(&self, row: &Row, removed: bool) -> Error {
         let id = row.id();
         let advice = self.lost_advice(row, removed);
@@ -428,9 +390,6 @@ impl Engine<'_> {
     }
 }
 
-/// The generations of a stage, by instance: which resource each belongs
-/// to, through which provider configuration, and which resources the
-/// program declares.
 pub(crate) struct Generations {
     owners: BTreeMap<String, (String, spelter_core::ProviderConfig)>,
     declared: std::collections::BTreeSet<String>,
@@ -455,8 +414,6 @@ pub(crate) fn generations<'a>(
     Generations { owners, declared }
 }
 
-// A unit action returns JSON null. Wrap results so the serialized row
-// distinguishes success with no value from an unconfirmed attempt.
 fn action_result(row: &Row) -> Result<&Value> {
     row.current()
         .attrs()
@@ -468,7 +425,6 @@ fn plain(attrs: &Value) -> Partial {
     Tree::from(attrs.clone())
 }
 
-/// Observations, lookups and action results must be safe to persist in public.
 pub(crate) fn plain_attrs(kind: &str, attrs: Data) -> Result<Value> {
     attrs.as_plain().ok_or_else(|| {
         Error::invalid(format!(
@@ -529,7 +485,6 @@ impl<'e> Engine<'e> {
         Ok(provider)
     }
 
-    /// The provider of a resource that is only in state.
     pub(crate) fn provider_of(
         &self,
         row: &Row,
@@ -674,8 +629,6 @@ impl<'e> Engine<'e> {
         Ok((rows, outputs))
     }
 
-    /// Call a provider, trying again for as long as it says it is not
-    /// ready and patience lasts.
     pub(crate) async fn patiently<T, Fut>(
         &self,
         id: &str,
@@ -704,8 +657,6 @@ impl<'e> Engine<'e> {
         }
     }
 
-    /// Read every secret the document names. All that are missing are
-    /// reported together, before anything else happens.
     async fn secrets(&self, document: &Document) -> Result<BTreeMap<String, Hidden>> {
         let mut values = BTreeMap::new();
         let mut missing = Vec::new();
@@ -736,8 +687,6 @@ impl<'e> Engine<'e> {
         }
     }
 
-    // Source fingerprints also cover credentials used only in outputs or
-    // inside expressions. Re-check the whole set before the first write.
     fn pin_secrets(
         &self,
         values: &BTreeMap<String, Hidden>,
@@ -760,8 +709,6 @@ impl<'e> Engine<'e> {
         Ok(pins)
     }
 
-    /// Reuse normal planning for an observed drift and for late rewiring.
-    /// A repair is never authority to replace an object.
     pub(crate) async fn repair_action(
         &self,
         identity: Identity<'_>,
@@ -783,7 +730,6 @@ impl<'e> Engine<'e> {
         Ok(decision.action)
     }
 
-    /// What new inputs do to a resource that is live or half updated.
     async fn settle(
         &self,
         identity: Identity<'_>,
@@ -794,14 +740,10 @@ impl<'e> Engine<'e> {
         checked: Option<Drift>,
     ) -> Result<Settled> {
         let diff = diff(row.current().inputs(), veiled);
-        // Two credentials can happen to have identical material today.
-        // Switching the named source still changes the authorization.
         let mut interrupted = row.status() == Status::Pending(Step::Update)
             || row.current().secret_inputs() != &resource.secret_inputs()
             || row.current().permission_text()
                 != &crate::inspection::joined_in_permissions(resource);
-        // Provider updates can expand implicit rights even with identical
-        // authored inputs. Such a change must go through review and apply.
         if diff.is_empty() && row.current().access().is_some() {
             let requested = crate::inspection::confirmed(provider, identity, row.current())?;
             interrupted |=
@@ -818,9 +760,6 @@ impl<'e> Engine<'e> {
             )));
         }
         let before = known(&self.runtime.restore(identity, row.current())?);
-        // A regular deploy may skip reads. A requested refresh compares the
-        // live object with its recorded attributes before deciding to skip it.
-        // Private outputs do not preclude observing public ownership.
         let mut absent = false;
         let observation = provider.observation();
         if observation != spelter_core::Observation::StateOnly
@@ -884,9 +823,6 @@ impl<'e> Engine<'e> {
         let mut diff = diff;
         diff.notes = planned.notes;
         diff.takes = planned.takes;
-        // A missing object requires create authority. Its former attributes
-        // (UID, URL, etc.) cannot be used to forecast this attempt. Still let
-        // the provider request a replacement for a change of identity.
         if absent && !matches!(planned.effect, Effect::Replace { .. }) {
             let forecast = self.foresee(identity, provider, veiled, false).await?;
             diff.notes = forecast.notes;
@@ -900,8 +836,6 @@ impl<'e> Engine<'e> {
             });
         }
         Ok(if !diff.certain() && !interrupted {
-            // Nothing is known to differ. Whether anything does depends on
-            // values that exist only after other resources are deployed.
             match planned.effect {
                 Effect::None => Settled {
                     action: Action::Noop,
@@ -920,9 +854,6 @@ impl<'e> Engine<'e> {
             }
         } else {
             match planned.effect {
-                // An update that was interrupted left the cloud in an
-                // unknown state, so it has to run again even if the
-                // inputs now match.
                 Effect::None if interrupted => Settled {
                     action: Action::Update,
                     conditional: false,
@@ -955,8 +886,6 @@ impl<'e> Engine<'e> {
         })
     }
 
-    // A provider can return a private value even if it omitted the capability
-    // declaration. Inspect the forecast before it can be merged with unknowns.
     fn check_forecast(&self, attrs: &Partial) -> Result<()> {
         let mut private = false;
         attrs.leaves(&mut |leaf| private |= matches!(leaf, Opaque::Secret(_)));
@@ -966,9 +895,6 @@ impl<'e> Engine<'e> {
         Ok(())
     }
 
-    /// What a provider foresees for an instance that does not exist yet,
-    /// or that it takes over when `adopting`: its attributes, and what the
-    /// service deletes because of the write.
     async fn foresee(
         &self,
         identity: Identity<'_>,
@@ -992,11 +918,6 @@ impl<'e> Engine<'e> {
         Ok(planned)
     }
 
-    /// Select the physical generation *before* recording intent or deleting
-    /// anything. The requested address can belong to a retired generation
-    /// when a previous replacement failed, even after its create succeeded.
-    /// `generations` are the stage's, by instance, to tell who holds an
-    /// object that another generation wrote.
     #[allow(clippy::too_many_arguments)]
     async fn target(
         &self,
@@ -1010,8 +931,6 @@ impl<'e> Engine<'e> {
         forecast: Option<(&Inputs<Veil>, &[String])>,
     ) -> Result<Target> {
         let mut identity = candidate;
-        // The retiring generation can own the very address we are about
-        // to use. Its credentials of ownership are not the candidate's.
         let mut retiring = None;
         let mut recreating = false;
         let mut resumed = None;
@@ -1091,9 +1010,6 @@ impl<'e> Engine<'e> {
                         ..candidate
                     };
                     if provider.physical_key(previous, old.props())? == current_key {
-                        // Resuming is held to the rule a fresh replacement
-                        // meets below. Retention may have been turned on
-                        // since the crash, and the old object is still there.
                         if row.retain() || resource.on_removal.retains() {
                             let mut notes = Vec::new();
                             if let Some((inputs, _)) = forecast
@@ -1218,16 +1134,10 @@ impl<'e> Engine<'e> {
         Ok(Target {
             delete_first: retiring.is_some(),
             instance: identity.instance.to_owned(),
-            // Observations of the old generation expire on deletion. A
-            // different replacement address can still require adoption.
             observed: observed.filter(|_| retiring.is_none()),
         })
     }
 
-    /// Whether a plan may take an object that `holder` holds for
-    /// `resource`, decided from the stage's generations. Every refusal
-    /// happens while planning, before anything is written, and again
-    /// before a create or a replacement.
     fn may_take(
         &self,
         resource: &Resource,
@@ -1237,14 +1147,7 @@ impl<'e> Engine<'e> {
         let adopt = resource.adopt.unwrap_or(self.options.adopt);
         match holder {
             Holder::Ours => Ok(()),
-            // Another resource of this stage holds it: taking it would
-            // leave that resource managing an object it no longer has.
             Holder::Generation(instance) => match generations.owners.get(instance) {
-                // The planner resumes or replaces a generation of the same
-                // resource and configuration by its address, so this is one
-                // deployed through another configuration that reaches the
-                // same object. A change of configuration replaces the
-                // resource, and the replacement would be what it replaces.
                 Some((old, config)) if *old == resource.id => Err(Error::conflict(format!(
                     "it was deployed through {}, which reaches the same object as {}, which it is declared with now. A change of configuration replaces a resource, and a replacement cannot be the object it replaces. Declare it with {} again",
                     configuration(config),
@@ -1266,10 +1169,6 @@ impl<'e> Engine<'e> {
                         "it is held by {old}, another resource of this stack and stage, and one object cannot belong to two. {advice}"
                     )))
                 }
-                // No generation of the stage has it: an earlier deploy or
-                // destroy let it go. It is taken back as anything else is,
-                // with adoption, even where the resource disables adoption
-                // of what this stack did not write.
                 None if self.options.adopt || resource.adopt == Some(true) => Ok(()),
                 None => Err(self.kept_earlier()),
             },
@@ -1382,7 +1281,6 @@ impl<'e> Engine<'e> {
     }
 }
 
-/// A provider configuration in words: `provider configuration "east"`.
 fn configuration(config: &spelter_core::ProviderConfig) -> String {
     let local = if config.local { "local " } else { "" };
     match &config.name {

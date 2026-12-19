@@ -1,40 +1,3 @@
-//! What goes with a generation that a plan deletes, and with an update
-//! that deletes something: reported by its provider while planning,
-//! decided here against what the plan keeps and what the program said, and
-//! said under the change.
-//!
-//! The guarantee: what a plan shows is exactly what the deploy deletes.
-//! Every object that goes is named once, under the deletion that takes it
-//! most directly, and nothing else goes: just before it deletes or updates,
-//! the engine asks again and refuses what the plan did not show.
-//!
-//! For each object a provider reports going with a deletion, and that does
-//! go, the engine decides in four tiers:
-//!
-//! 1. The plan keeps it: it declares, retains or forgets it, or leaves it
-//!    alone. Refused, always.
-//! 2. It holds data, as its provider says, and no deletion in the plan
-//!    that takes it carries the program's word ([`OnRemoval::Destroy`]).
-//!    Refused.
-//! 3. Something could not be looked into, and the deletion neither carries
-//!    the word nor goes with a deletion that does. Refused, saying what
-//!    and why.
-//! 4. Anything else the stack does not hold. Named under the change, not
-//!    refused: approving the plan is the consent.
-//!
-//! An object goes only if everything its provider says it goes with goes
-//! too: one with two owners stays while one of them stays. A deletion that
-//! waits for an object the plan does not delete would wait for ever, and
-//! is refused.
-//!
-//! Whose word counts: for a replacement and an update, the program's,
-//! since it still declares the resource; for a removal and a stage
-//! destroy, state's. Objects are matched by exact address at their own
-//! destination, or the destination of what they go with.
-//!
-//! A plan that changes a resource's removal so that it deletes says what a
-//! later destroy of the stage will do to it, by the same decision.
-
 use super::{Claims, Engine, naming_id};
 use crate::plan::{Action, Change, Decided, Gone, Line, Stop, placed as address};
 use crate::{Advice, Deletion, Disposition};
@@ -45,7 +8,6 @@ use spelter_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// An address at a destination.
 type Place = (Option<String>, String);
 
 fn location(inside: &Inside, place: &Option<String>) -> Place {
@@ -55,37 +17,24 @@ fn location(inside: &Inside, place: &Option<String>) -> Place {
     )
 }
 
-/// What the plan keeps at an address, and how.
 #[derive(Clone, Debug)]
 struct Kept {
     id: String,
-    /// The program declares it.
     declared: bool,
-    /// It is kept when it is removed.
     retains: bool,
-    /// It is protected: a destroy of the stage refuses to delete it.
     protected: bool,
 }
 
-/// A generation the plan deletes, or a resource whose update deletes
-/// something, and what its provider says goes with it.
 struct Deleting {
-    /// Its change, by index.
     change: usize,
     generation: String,
-    /// Its destination.
     place: Option<String>,
-    /// Its own address.
     own: String,
-    /// It deletes its own object: not so for an update.
     itself: bool,
-    /// The program said on the resource that it may go with whatever it
-    /// holds.
     consent: bool,
     deletion: Deletion,
     holds: Option<String>,
     contents: Contents,
-    /// Every place its contents name, for what lies inside what.
     reaches: BTreeSet<Place>,
 }
 
@@ -117,13 +66,10 @@ impl Deleting {
         }
     }
 
-    /// Its own place.
     fn place(&self) -> Place {
         (self.place.clone(), self.own.clone())
     }
 
-    /// The object as said under this deletion: its destination only when
-    /// it is not this one's.
     fn object(&self, place: &Place, found: &Found) -> Inside {
         Inside {
             address: place.1.clone(),
@@ -137,42 +83,28 @@ impl Deleting {
     }
 }
 
-/// One object some deletions report going with them.
 #[derive(Default)]
 struct Found {
     loses: Option<String>,
     kind: Option<String>,
     held: Option<String>,
     acts: Vec<String>,
-    /// What else must go for it to go.
     with: Vec<Place>,
-    /// The deletions that report it, in the plan's order.
     by: Vec<usize>,
 }
 
-/// Why a deletion may not go ahead.
 enum Refusal {
-    /// 1. It takes an object the plan keeps.
     Kept(Place, Kept),
-    /// It takes an object another stack holds.
     Held(Inside),
-    /// 2. It takes an object that holds data, without the word.
     Data(Inside),
-    /// 3. It takes what could not be looked into, without the word.
     Unseen(Unseen),
-    /// It waits for an object the plan does not delete.
     Waits(Inside),
 }
 
-/// What the tiers decide about a set of deletions.
 #[derive(Default)]
 struct Decision {
-    /// What is said under each deletion, by index, in order.
     lines: BTreeMap<usize, Vec<Gone>>,
-    /// Why each deletion that may not go ahead may not, by index.
     refusals: BTreeMap<usize, Vec<Refusal>>,
-    /// The deletions that must be made before each, by index: each lets
-    /// go of an object that this one takes, rather than take it too.
     after: BTreeMap<usize, BTreeSet<(usize, String)>>,
 }
 
@@ -186,9 +118,6 @@ impl Decision {
     }
 }
 
-/// Of the deletions `among`, the one that takes something most directly:
-/// none of the others goes with it. The first in the plan's order where
-/// two do not lie inside each other.
 fn innermost(deleting: &[Deleting], among: &[usize]) -> usize {
     let inside = |inner: usize, outer: usize| {
         inner != outer && deleting[outer].reaches.contains(&deleting[inner].place())
@@ -199,10 +128,6 @@ fn innermost(deleting: &[Deleting], among: &[usize]) -> usize {
         .unwrap_or(&among[0])
 }
 
-/// Decide, for every deletion at once, what goes with it and whether it
-/// may: the four tiers, what another stack holds, what goes only with
-/// others and in which order, and what a deletion waits for. Pure, so that
-/// a plan and the later destroy it foretells are decided alike.
 fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
     let mut decision = Decision::default();
     let deleted: BTreeSet<Place> = deleting
@@ -210,9 +135,6 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
         .filter(|d| d.itself)
         .map(Deleting::place)
         .collect();
-    // Which deletions report each object, in the order first reported, and
-    // what reports a deletion's own object: a loss of its own, or, for an
-    // update, that the service deletes the object itself.
     let mut order: Vec<Place> = Vec::new();
     let mut found: BTreeMap<Place, Found> = BTreeMap::new();
     let mut own: Vec<(usize, &Inside)> = Vec::new();
@@ -242,9 +164,6 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
             object.by.push(index);
         }
     }
-    // What goes: what the plan deletes, an object an update has the
-    // service delete, and each object reported once everything it goes
-    // with goes.
     let mut going = deleted.clone();
     going.extend(
         own.iter()
@@ -277,14 +196,11 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
         let d = &deleting[index];
         let at = d.place();
         if !d.itself {
-            // 1. An update that has the service delete the object itself,
-            // which the plan declares.
             if let Some(keeper) = kept.get(&at) {
                 decision.refuse(index, Refusal::Kept(at, keeper.clone()));
             }
             continue;
         }
-        // 2. A deletion whose own object holds data.
         let Some(loses) = &inside.loses else {
             continue;
         };
@@ -296,9 +212,6 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
             decision.refuse(index, Refusal::Data(loss));
         }
     }
-    // What could not be looked into, with the deletions that would take
-    // it: what each provider says, and what acts on an object that goes
-    // with a deletion rather than being deleted by the plan itself.
     let mut unseen: Vec<(Unseen, Vec<usize>)> = Vec::new();
     let mut could_not = |what: Unseen, index: usize| match unseen
         .iter_mut()
@@ -318,15 +231,11 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
     }
     for at in &order {
         let object = &found[at];
-        // What stays while something it goes with stays, and what the plan
-        // deletes itself, which has a change of its own.
         if !going.contains(at) || deleted.contains(at) {
             continue;
         }
         let most = innermost(deleting, &object.by);
         let d = &deleting[most];
-        // What lets this object go, rather than take it, goes first: were
-        // it last, the object would stay.
         for with in &object.with {
             let Some(release) = deleting
                 .iter()
@@ -345,34 +254,25 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
                     .insert((release, at.1.clone()));
             }
         }
-        // 1. What the plan keeps.
         if let Some(keeper) = kept.get(at) {
             decision.refuse(most, Refusal::Kept(at.clone(), keeper.clone()));
             continue;
         }
-        // What another stack holds: never, with the word or without.
         if object.held.is_some() {
             decision.refuse(most, Refusal::Held(d.object(at, object)));
             continue;
         }
-        // 2. What holds data, without the program's word on any deletion
-        // that takes it.
         if object.loses.is_some() && !object.by.iter().any(|&i| deleting[i].consent) {
             decision.refuse(most, Refusal::Data(d.object(at, object)));
             continue;
         }
-        // 4. Anything else: named.
         decision.say(most, Gone::Object(d.object(at, object)));
-        // 3. What acts on it as it goes could not be looked into.
         for act in &object.acts {
             for &index in &object.by {
                 could_not(Unseen::acting(act, &at.1), index);
             }
         }
     }
-    // 3. What could not be looked into: each deletion that would take it
-    // needs the word, unless it goes with one that has it, which takes all
-    // it would.
     let covered = |i: usize| {
         deleting[i].consent
             || deleting
@@ -382,9 +282,6 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
     for (what, by) in unseen {
         let lacking: Vec<usize> = by.iter().copied().filter(|&i| !covered(i)).collect();
         if lacking.is_empty() {
-            // Said under the innermost deletion that has the word, or,
-            // where only one that goes with such a deletion reports it,
-            // under that one.
             let consenting: Vec<usize> = by
                 .iter()
                 .copied()
@@ -404,11 +301,9 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
         }
     }
     for (index, d) in deleting.iter().enumerate() {
-        // What it leaves where it is, because it could not see it.
         for what in &d.contents.spared {
             decision.say(index, Gone::Spared(what.clone()));
         }
-        // What it waits for must go in the same plan.
         for waited in &d.contents.waits {
             let at = location(waited, &d.place);
             if !going.contains(&at)
@@ -425,10 +320,6 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
 }
 
 impl Engine<'_> {
-    /// Ask the provider of every generation the plan deletes, and of every
-    /// resource whose update takes something or whose removal the plan
-    /// changes, what goes with it, and decide what the plan may do. Say it
-    /// under the change.
     pub(super) async fn contents(
         &self,
         document: &Document,
@@ -443,9 +334,6 @@ impl Engine<'_> {
             let Some(row) = rows.get(&change.id) else {
                 continue;
             };
-            // A resource still declared says now what its old objects may
-            // take. One no longer declared, or a destroyed stage, says it
-            // through state.
             let declared = document.resources.get(index);
             let consent = declared.map_or(row.on_removal(), |r| r.on_removal) == OnRemoval::Destroy;
             for removal in deletions(change) {
@@ -466,8 +354,6 @@ impl Engine<'_> {
                 asks.push((index, row, removal, consent, deletion, reason));
             }
         }
-        // Every deletion is asked at once, so that a provider can serve
-        // several from one read.
         let answers = join_all(asks.iter().map(|(_, row, removal, _, _, reason)| {
             let reason = *reason;
             async move {
@@ -502,10 +388,6 @@ impl Engine<'_> {
                 Err(error) => problems.push(error.context(changes[index].id.clone())),
             }
         }
-        // What a write takes, as its provider foresaw it, by the word the
-        // program says now: an update, and a create or an adoption that
-        // lands on an object already there or has the service act on
-        // another.
         for (index, (resource, decision)) in document.resources.iter().zip(decided).enumerate() {
             let change = &changes[index];
             if decision.takes.is_empty() {
@@ -591,16 +473,6 @@ impl Engine<'_> {
         Ok(problems)
     }
 
-    /// For each resource whose removal this deploy changes so that it
-    /// deletes, say what a later destroy of the stage will take with it,
-    /// or that it will be refused and why, as things stand after this
-    /// deploy. Nothing is refused now.
-    ///
-    /// The later destroy is decided as a real one would be: every resource
-    /// the stack then holds and lets go is deleted with its own word,
-    /// what is retained or protected stays, what this deploy deletes is
-    /// gone already, and each object is said under the deletion that
-    /// takes it most directly.
     async fn foretell(
         &self,
         document: &Document,
@@ -628,7 +500,6 @@ impl Engine<'_> {
             return Ok(());
         }
         let later = later(document, rows, claims, decided, changes);
-        // What goes with this deploy is gone by then.
         let gone: BTreeSet<Place> = now
             .iter()
             .filter(|d| d.itself)
@@ -715,8 +586,6 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Ask the provider of one generation what it holds and what goes with
-    /// it.
     async fn ask(
         &self,
         row: &Row,
@@ -731,8 +600,6 @@ impl Engine<'_> {
         Ok((holds, contents))
     }
 
-    /// The errors that say why the deletion `d`, of the resource `id`, may
-    /// not go ahead.
     fn refused(&self, change: &Change, d: &Deleting, refusals: Vec<Refusal>) -> Vec<Error> {
         let id = change.id.as_str();
         let verb = match change.action {
@@ -784,8 +651,6 @@ impl Engine<'_> {
         errors
     }
 
-    /// The plan deletes `d`, of the resource `container`, which takes the
-    /// object at `at` with it, and keeps that object as `keeper`.
     fn keeps_inside(
         &self,
         container: &str,
@@ -820,9 +685,6 @@ impl Engine<'_> {
         .context(container.to_owned())
     }
 
-    /// The plan deletes or updates `d`, of the resource `id`, which takes
-    /// with it what holds data or what could not be looked into, and the
-    /// program has not said that `id` may take it.
     fn takes_without_word(
         &self,
         id: &str,
@@ -876,13 +738,10 @@ impl Engine<'_> {
     }
 }
 
-/// Whether a change of this action writes to an object that may be there
-/// already, so that the service may delete something because of it.
 pub(super) fn takes_anything(action: Action) -> bool {
     matches!(action, Action::Update | Action::Create | Action::Adopt)
 }
 
-/// The generations a change deletes, rather than keeps.
 fn deletions(change: &Change) -> impl Iterator<Item = &crate::Removal> {
     change
         .removals
@@ -936,9 +795,6 @@ fn recorded(claims: &Claims, row: &Row, old: Option<&spelter_core::Retired>) -> 
     ((place, key), kept)
 }
 
-/// Every address the plan keeps, with the resource that keeps it: what the
-/// program declares, and every recorded generation the plan does not
-/// delete, whether it retains it, forgets it or leaves it alone.
 fn kept(
     document: &Document,
     rows: &BTreeMap<String, Row>,
@@ -965,23 +821,15 @@ fn kept(
     kept
 }
 
-/// One resource as a later destroy of the stage finds it.
 struct Later {
     kept: Kept,
-    /// Its change in this plan, if it has one.
     change: Option<usize>,
     instance: String,
     props: Sealed,
     provider: ProviderConfig,
-    /// The word its later removal reads from state.
     consent: bool,
 }
 
-/// What a later destroy of the stage will find, as things stand after this
-/// deploy: each address the stack will hold, with its resource, and
-/// whether that resource keeps its object, by retention or protection.
-/// What the program declares goes by what it says now; what a partial
-/// deploy leaves alone goes by what state records.
 fn later(
     document: &Document,
     rows: &BTreeMap<String, Row>,
@@ -1006,8 +854,6 @@ fn later(
             },
         );
     }
-    // A partial deployment leaves the rest of the stage as it is, to go
-    // with the stage by what state records.
     let planned: BTreeSet<&str> = changes.iter().map(|change| change.id.as_str()).collect();
     for row in rows.values().filter(|row| !planned.contains(row.id())) {
         let current = row.current();
@@ -1062,8 +908,6 @@ mod tests {
             .collect()
     }
 
-    /// An object that two owners hold goes only when both go: one that
-    /// another object still owns stays, and is neither named nor refused.
     #[test]
     fn what_goes_with_two_goes_only_when_both_go() {
         let mut shared = widget("shared");
@@ -1086,8 +930,6 @@ mod tests {
         assert!(named(&both, 1).is_empty());
     }
 
-    /// A deletion that waits for something the plan leaves is refused; one
-    /// that waits for what the plan deletes is not.
     #[test]
     fn a_deletion_that_waits_for_what_stays_is_refused() {
         let mut volume = deleting(0, "volume", true, vec![]);
@@ -1120,10 +962,6 @@ mod tests {
         ));
     }
 
-    /// An update does not delete its own object: another deletion's
-    /// contents that reach its address do not count it as gone. One that
-    /// reports its own address has the service delete the object itself,
-    /// which the plan keeps, and is refused for it, not named.
     #[test]
     fn an_update_that_takes_its_own_object_is_refused() {
         let mut update = deleting(0, "set", true, vec![widget("set"), widget("claim")]);

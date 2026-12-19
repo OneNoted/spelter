@@ -1,6 +1,3 @@
-//! Compare resolved requests with the reviewed policy. Keep the decision and
-//! the explanation together so agents see exactly what apply enforces.
-
 use std::{collections::BTreeMap, fmt};
 
 use serde::{Serialize, Serializer, ser::SerializeStruct};

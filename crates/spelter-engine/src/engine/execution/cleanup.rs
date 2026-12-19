@@ -1,5 +1,3 @@
-//! Recheck ownership and remove superseded or undeclared generations.
-
 use super::super::{Engine, Event, approval};
 use super::{Doomed, Rows};
 use crate::plan::Action;
@@ -11,8 +9,6 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 impl Engine<'_> {
-    /// Delete the replaced generations that cannot exist beside their
-    /// replacement, before the replacement is created.
     pub(super) async fn delete_first(&self, rows: &Rows<'_>, id: &str) -> Result<()> {
         loop {
             let Some(row) = rows.get(id) else {
@@ -35,9 +31,6 @@ impl Engine<'_> {
         }
     }
 
-    /// Ask again what goes with a generation just before deleting it. What
-    /// the plan did not show goes only after another review: an object
-    /// can appear in a namespace between the plan and the deletion.
     async fn recheck_contents(
         &self,
         rows: &Rows<'_>,
@@ -90,8 +83,6 @@ impl Engine<'_> {
         .await
     }
 
-    /// Delete one generation of a resource from the cloud. It is found
-    /// from its identity and props; attributes are only a hint.
     async fn delete_retired(
         &self,
         rows: &Rows<'_>,
@@ -113,9 +104,6 @@ impl Engine<'_> {
             props: old.props(),
             attrs: old.attrs(),
         };
-        // A confirmed object can change hands after deployment. A failed
-        // attempt may only have reserved the name. An absent target can
-        // still have partial side effects for the provider to clean up.
         let observed = self
             .patiently(row.id(), || {
                 provider.observe(Observe {
@@ -162,8 +150,6 @@ impl Engine<'_> {
         .await
     }
 
-    /// Delete everything in `doomed`, dependents before what they depend
-    /// on, independent ones at the same time.
     pub(super) async fn delete_all(
         &self,
         rows: &Rows<'_>,
@@ -185,7 +171,6 @@ impl Engine<'_> {
                 .partition(|item| !needed.contains(item.row.id()));
             doomed = rest;
             if wave.is_empty() {
-                // State records a dependency cycle. Order no longer helps.
                 wave = std::mem::take(&mut doomed);
             }
             let mut failed = false;
@@ -220,8 +205,6 @@ impl Engine<'_> {
         }
     }
 
-    /// Delete one doomed resource, or the replaced generations of a live
-    /// one. Returns the action to report, if any.
     async fn delete_one(&self, rows: &Rows<'_>, item: &Doomed) -> Result<Option<Action>> {
         let row = &item.row;
         let since = Instant::now();
@@ -234,7 +217,6 @@ impl Engine<'_> {
             rows.record(row.id(), Transition::Delete).await?;
         }
         for old in row.retired() {
-            // Retained objects stay in the cloud; only the record goes.
             if !row.retain() {
                 self.delete_retired(rows, row, old, DeleteReason::Replaced)
                     .await?;

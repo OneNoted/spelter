@@ -1,5 +1,3 @@
-//! An operation gets its own runtime scoped to exactly one stage. A plan
-//! can outlive it and carries only the public envelope, never a working key.
 use crate::{
     Engine, Runtime,
     keys::{Keys, invalid},
@@ -119,7 +117,6 @@ impl Runtime {
         })?)
     }
 
-    /// Authenticate at the old logical ID before committing a declared move.
     pub(crate) fn move_row(&self, row: &mut Row, to: &str) -> Result<()> {
         let Some(keys) = &self.keys else {
             return Ok(());
@@ -147,8 +144,6 @@ impl Runtime {
         )
     }
 
-    /// A provider schema upgrade can rename a property. Only fingerprints
-    /// authenticated in this generation's original props may move with it.
     pub(crate) fn rebind_props(
         &self,
         id: &str,
@@ -201,7 +196,6 @@ impl Runtime {
         }
     }
 
-    /// Authenticate every record, including those outside a partial selection.
     pub(crate) fn project(
         &self,
         stack: &str,
@@ -394,7 +388,6 @@ impl Engine<'_> {
         }
     }
 
-    /// Read-only inspection and drift repair must never mint an unused key.
     pub(crate) async fn existing_runtime(&self, stack: &str, stage: &str) -> Result<Runtime> {
         match self.state.wrapped_key(stack, stage).await? {
             Some(key) => self.runtime.open(stack, stage, &key, false).await,

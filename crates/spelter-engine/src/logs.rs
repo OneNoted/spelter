@@ -1,4 +1,3 @@
-//! Read logs from the current, confirmed generations in a stage.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::SystemTime;
@@ -112,8 +111,6 @@ impl Providers {
         if query.tail {
             return Ok(merged.take(limit).boxed());
         }
-        // Keep only the newest entries across all streams. Sequence numbers
-        // preserve duplicates and provider order at identical timestamps.
         let mut latest = BinaryHeap::new();
         let mut sequence = 0u64;
         while let Some(line) = merged.try_next().await? {

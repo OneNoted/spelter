@@ -1,6 +1,3 @@
-//! Schedule a binding cycle as one unit. Every member waits for all the
-//! external prerequisites, and every consumer waits for all members.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Engine, Providers};
@@ -73,8 +70,6 @@ impl Graph {
         Self::build(document, |r| r.upstream())
     }
 
-    /// Recorded edges include computed inputs whose original expressions
-    /// are no longer available. Only schedule producers in this repair.
     pub fn recorded(document: &Document, rows: &BTreeMap<String, Row>) -> Result<Self> {
         let ids: BTreeSet<_> = document.resources.iter().map(|r| &r.id).collect();
         Self::build(document, |r| {
@@ -144,8 +139,6 @@ impl Graph {
         &self.groups[self.component[index]]
     }
 
-    /// Add a single checkpoint between a cycle's external prerequisites and
-    /// its members. Only cycles with unresolved inputs need this extra step.
     pub fn defer_cycle(&mut self, leader: usize) {
         let checkpoint = self.upstream.len();
         let peers = self.group(leader).to_vec();
@@ -237,7 +230,6 @@ pub(crate) fn stable(
         })
 }
 
-// Iterative Kosaraju avoids consuming the process stack on long chains.
 pub(crate) fn components(
     edges: &[Vec<usize>],
     reverse: &[Vec<usize>],

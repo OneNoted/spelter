@@ -1,11 +1,7 @@
-// Seeded walks with stable physical names. Binding cycles need a provider
-// with reservable names, and a saved deployment needs a closed document.
 use super::*;
 use spelter_engine::{ApproveAll, SavedPlan, Selection};
 use std::collections::BTreeSet;
 
-// Keep the original move-only seeds as well. Drawing a rename changes
-// every subsequent random edit and would otherwise lose those cases.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Walk {
     Engine,
@@ -50,8 +46,6 @@ fn change_policy(t: &mut ThingSpec, retain: bool, coverage: &mut Coverage) {
     }
 }
 
-// Compose edits on the same live graph. A partial deploy can change size
-// and policy, but cannot move IDs or detach unselected consumers.
 fn change(
     rng: &mut Rng,
     spec: &mut Spec,
@@ -72,8 +66,6 @@ fn change(
     if rng.below(4) == 0 {
         return vec![spec[i].id.clone()];
     }
-    // A replacement in a reversible walk must not destroy a protected
-    // object or intentionally leave an unmanaged generation on rollback.
     if rng.below(4) == 0 && replaceable && !spec[i].lifecycle.protect && !spec[i].lifecycle.retain {
         spec[i].region += 1;
     }
@@ -83,9 +75,7 @@ fn change(
         target.lifecycle.former = Some(std::mem::replace(&mut target.id, format!("T{next}")));
         *next += 1;
     }
-    // Binding cycles need names the engine can reserve.
     if rng.below(3) == 0 && walk == Walk::Engine {
-        // Form, rewire or break a cycle. Labels can add other members.
         if let Some(j) = spec[i].lifecycle.peer.take() {
             spec[j].lifecycle.peer = None;
         } else {
@@ -100,19 +90,14 @@ fn change(
     Vec::new()
 }
 
-/// Where a thing's object is under regional names.
 fn address(thing: &ThingSpec) -> String {
     format!("{}-{}", thing.id, thing.region)
 }
 
-/// Let a thing's object go by retaining it while the thing moves to
-/// another region, or move a thing back to an address where an object of
-/// it was let go, retaining or not what it has now.
 fn release_or_return(rng: &mut Rng, spec: &mut Spec, released: &BTreeSet<String>) {
     for thing in spec.iter_mut() {
         thing.lifecycle.former = None;
     }
-    // The regions each thing was let go in, other than where it is.
     let back = |thing: &ThingSpec| -> Vec<u64> {
         released
             .iter()
@@ -141,9 +126,6 @@ fn release_or_return(rng: &mut Rng, spec: &mut Spec, released: &BTreeSet<String>
     }
 }
 
-// A leaf has no unselected consumers. Remove it and put it back, then
-// move it between two renames. The generation keeps its naming ID across
-// each rename, but a fresh generation uses the ID in the new program.
 fn return_edits(step: usize, rng: &mut Rng, spec: &mut Spec, leaf: &ThingSpec) -> Vec<String> {
     for thing in spec.iter_mut() {
         thing.lifecycle.former = None;
@@ -184,8 +166,6 @@ fn adoption_refused(machine: &Machine, base: &Durable, error: Error, case: &str)
         error
             .message()
             .contains("kept by an earlier deploy or destroy")
-            // The engine names no command line: it says a deploy that
-            // allows adoption takes the object back.
             && error.message().contains("allowing adoption"),
         "{case}: {error}"
     );
@@ -193,9 +173,6 @@ fn adoption_refused(machine: &Machine, base: &Durable, error: Error, case: &str)
     assert!(machine.snapshot() == *base, "{case} refused, yet wrote");
 }
 
-// Run both alternatives from the very same crash snapshot. A successful
-// retry may release more objects, but may not even temporarily write one
-// that was already released.
 fn without_adoption(
     machine: &Machine,
     base: &Durable,
@@ -227,8 +204,6 @@ fn without_adoption(
     true
 }
 
-/// A seeded walk. With regional names a thing's address follows its
-/// region, so objects are also let go and returned to.
 fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
     let regional = walk != Walk::Engine;
     let naming = if regional {
@@ -260,8 +235,6 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
             while spec.len() < count {
                 edit(&mut rng, &mut spec, &mut next);
             }
-            // The original generator also makes program callbacks. In this
-            // walk a later save or cycle must be able to resolve every edge.
             for thing in &mut spec {
                 if let Uses::SizeOf(index) = thing.uses {
                     thing.uses = Uses::NameOf(index);
@@ -283,13 +256,9 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
                 change(&mut rng, &mut spec, &mut next, walk, coverage)
             };
             for (old, new) in before.iter_mut().zip(&spec) {
-                // Undo a move at either side of the migration checkpoint.
                 old.lifecycle.former = (old.id != new.id).then(|| new.id.clone());
                 coverage.renames += usize::from(old.id != new.id);
                 coverage.replacements += usize::from(old.region != new.region);
-                // The move-only generator samples every address a forward
-                // edit or its rollback could release. Verification always
-                // uses the actual cloud, independent of this candidate set.
                 if walk == Walk::Moves && old.region != new.region {
                     if new.lifecycle.retain {
                         visited.insert(address(old));
@@ -304,8 +273,6 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
         coverage.selections += usize::from(!include.is_empty());
         let mut released = base.released.clone();
         let mut returned = BTreeSet::new();
-        // Predict releases from the document and physical names in the
-        // previous deployment, independently of the checkpoint observer.
         if regional {
             for (i, t) in spec.iter().enumerate() {
                 let prior = before.get(i);
@@ -346,7 +313,6 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
         let mut engine = machine.engine();
         engine.options.selection = Selection::project(&mut doc, &include, &[]).unwrap();
         let wants_save = rng.below(10) == 0;
-        // A saved plan cannot take anything over.
         let save = wants_save && !returning;
         let case = |point| {
             format!(
@@ -431,8 +397,6 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
                 }
             }
             for t in &spec {
-                // Partial deploys preserve the entire previous output map,
-                // even when a selected producer now has a different name.
                 let published = if include.is_empty() { &state } else { &base };
                 let name = &published.rows[&t.id].current().attrs().unwrap()["name"];
                 assert_eq!(
@@ -484,8 +448,6 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
             apply().unwrap_or_else(|e| panic!("{} retry: {e}", case(point)));
             check(point);
             coverage.deploys += 3;
-            // A rollback can release a newly created generation, or
-            // restore a retirement. Count only the former as an exception.
             let mut rollback = released.clone();
             for row in interrupted.rows.values() {
                 if before.iter().any(|t| {
@@ -654,8 +616,6 @@ fn destroy_then_redeploy_checks_both_sources_of_adoption_and_all_removal_policie
         }
     }
 
-    // A crash after reservation leaves the released object in place.
-    // Even Destroy must abandon the empty attempt, without deleting it.
     machine.restore(&released, Some(1));
     doc.resources[0].on_removal = OnRemoval::Destroy;
     doc.resources[0].adopt = None;
@@ -678,8 +638,6 @@ fn destroy_then_redeploy_checks_both_sources_of_adoption_and_all_removal_policie
     assert!(world.durable == released);
 }
 
-// Two identical clouds, both missing the consumer's row. Only a
-// retained Forget should excuse the dangling reference at deletion.
 #[test]
 fn deletion_counts_lost_consumers_but_not_released_ones() {
     let machine = Machine::new(
@@ -724,7 +682,6 @@ fn returning_to_a_released_address_should_require_adoption() {
     machine.deploy(&original, &ApproveAll).unwrap();
     let mut next = data(2);
     next[0].lifecycle.retain = true;
-    // Save intent, drop the retained row, crash before applying the successor.
     let base = machine.snapshot();
     machine.restore(&base, Some(2));
     assert!(machine.deploy(&next, &ApproveAll).is_err());
@@ -737,8 +694,6 @@ fn returning_to_a_released_address_should_require_adoption() {
     adoption_refused(&machine, &crash, retry, "delete-first rollback");
 }
 
-// Branch from each crash on a seeded walk. Don't restore the clean state
-// until every retry has run against the exact interrupted cloud and rows.
 #[test]
 fn edit_the_replacement_and_its_policies_before_retrying_a_physical_name() {
     let mut coverage = Coverage::default();
@@ -776,9 +731,6 @@ fn edit_the_replacement_and_its_policies_before_retrying_a_physical_name() {
                     coverage.crashes += 1;
                     let crash = machine.snapshot();
                     let row = &crash.rows["Data"];
-                    // Also retry a rollback that would take back the
-                    // released predecessor. Keep the random policy edits
-                    // below on their original sequence of named targets.
                     let original = address(&before[0]);
                     if crash.released.contains(&original) {
                         machine.restore(&crash, None);

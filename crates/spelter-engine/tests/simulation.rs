@@ -1,31 +1,3 @@
-//! The engine under random documents and a process that dies at every
-//! possible point.
-//!
-//! A deploy has durable effects: calls that change the cloud and writes to
-//! state. The process can die between any two of them. This test generates
-//! random stacks and random edits to them, and for every edit kills the
-//! deploy after each number of effects in turn. After each death it deploys
-//! again, as a person would, and separately puts the old document back and
-//! deploys that. It checks what must always hold:
-//!
-//! - the next deploy succeeds;
-//! - the cloud holds exactly what the document declares: nothing missing,
-//!   nothing left over, every reference pointing at the live object;
-//! - state records exactly that, with nothing half-finished;
-//! - planning again finds nothing to do;
-//! - at no moment was an object deleted while another still pointed at it.
-//!
-//! Without a crash it also checks that the plan was a promise: the deploy
-//! did to each resource what the plan said, or, where the plan said
-//! "may update", that or nothing.
-//!
-//! Names can come from the engine, the cloud or user input. The providers
-//! can forecast exactly, give no forecast or get the forecast wrong. Each
-//! naming scheme is also tested with stalls and lost replies.
-//!
-//! A failure prints the seed, the step and the crash point. Run one case
-//! again with `SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,30 +25,19 @@ mod protocol;
 
 const PASSWORD: &str = "generated-secret-78425";
 
-/// How the pretend cloud names its objects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Naming {
-    /// By the name the engine's identity gives. It can be foreseen.
     Engine,
-    /// The user selects a region. Rolling back selects the same name again,
-    /// even if the engine has allocated a new instance in the meantime.
     Region,
-    /// Replacements at the same address require the old object to leave first.
     Fixed,
     Service,
-    /// By a key the cloud picks when the object is created. It cannot be
-    /// foreseen, and the provider finds its objects by a tag.
     Cloud,
 }
 
-/// What the provider says while planning.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Forecast {
-    /// Everything it can know.
     Exact,
-    /// Nothing.
     Nothing,
-    /// That an update never changes an attribute, which is false for size.
     Wrong,
 }
 
@@ -84,19 +45,14 @@ enum Forecast {
 struct Shape {
     naming: Naming,
     forecast: Forecast,
-    /// Every third provider call says it is not ready, and every fifth
-    /// does its work and then fails as if the answer was lost.
     faults: bool,
-    /// Some providers cannot have two generations side by side.
     delete_first: bool,
 }
 
-/// One object in the pretend cloud.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 struct Object {
     #[serde(default)]
     uid: u64,
-    /// The resource it belongs to, and the instance: the tag it is found by.
     owner: String,
     instance: String,
     region: u64,
@@ -105,21 +61,15 @@ struct Object {
     peer: Option<String>,
 }
 
-/// Everything durable: the cloud and the state store, plus the switch that
-/// kills the process.
 #[derive(Clone, Default, PartialEq)]
 struct Durable {
     cloud: BTreeMap<String, Object>,
-    /// Addresses of objects actually left behind by a retained Drop or
-    /// Forget. A missing row alone is never evidence of a release.
     released: BTreeSet<String>,
     rows: BTreeMap<String, Row>,
     outputs: Option<Sealed>,
     envelope: Option<spelter_core::WrappedKey>,
     action: Option<Value>,
-    /// Keys the cloud has handed out.
     keys: u64,
-    /// Provider calls so far, which decides the faults.
     calls: u64,
 }
 
@@ -128,8 +78,6 @@ fn names(row: &Row, instance: &str) -> bool {
 }
 
 impl Durable {
-    // Count even a lost object. Only an intentional release ends
-    // our responsibility for what its label points to.
     fn pointing_at(&self, key: &str) -> Vec<String> {
         self.cloud
             .iter()
@@ -140,8 +88,6 @@ impl Durable {
             .collect()
     }
 
-    // A rollback can promote a retired generation. Only a tag that leaves
-    // both positions through a retained cleanup releases an actual object.
     fn checkpoint(&mut self, id: &str, next: Option<&Row>) {
         let Some(row) = self.rows.get(id).filter(|row| row.retain()) else {
             return;
@@ -178,16 +124,12 @@ struct World {
     captured: usize,
     capture: Option<protocol::Capture>,
     permission: protocol::Permission,
-    /// Provider effects at an address the stack had released.
     touched: BTreeSet<String>,
     trace: Vec<&'static str>,
     durable: Durable,
-    /// Durable effects performed so far in this run.
     effects: usize,
-    /// Die when about to perform the effect after this many.
     crash_after: Option<usize>,
     dead: bool,
-    /// Moments where something a live object pointed at was deleted.
     violations: Vec<String>,
 }
 
@@ -207,7 +149,6 @@ impl World {
         Ok(())
     }
 
-    /// Called just before every durable effect.
     fn effect(&mut self, kind: &'static str) -> Result<()> {
         self.alive()?;
         if self.crash_after == Some(self.effects) {
@@ -215,8 +156,6 @@ impl World {
             return Err(Error::msg("the process died"));
         }
         if self.lose_at == Some(self.effects) {
-            // B takes the stage. A can finish an in-flight cloud call, but
-            // cannot change the checkpoint B started from, even on drop.
             self.owner = None;
             self.takeover = Some(self.durable.clone());
         }
@@ -235,7 +174,6 @@ struct Sim {
     shape: Shape,
 }
 
-/// What a faulty provider does with one call.
 enum Fault {
     None,
     NotReady,
@@ -243,7 +181,6 @@ enum Fault {
 }
 
 impl Sim {
-    // Direct lock tests share capture with deploys. Count them separately.
     fn lock_probe(&self) -> Self {
         Self {
             lock_probe: true,
@@ -269,7 +206,6 @@ impl Sim {
         }
     }
 
-    /// The key of the object an identity stands for, if it exists.
     fn find(&self, world: &World, identity: &Identity<'_>, region: u64) -> Option<String> {
         match self.shape.naming {
             Naming::Engine => {
@@ -297,11 +233,6 @@ impl Sim {
     }
 }
 
-/// The one place the pretend cloud says who holds `object`, from what the
-/// object itself carries: nobody Spelter knows of, the instance asking, or
-/// another instance of the stack. Whether that other instance still
-/// belongs to a resource, or the stack let the object go, is the engine's
-/// to decide from its rows.
 fn holder(object: &Object, identity: &Identity<'_>) -> Holder {
     if object.owner.is_empty() {
         Holder::Foreign
@@ -401,7 +332,6 @@ impl Provider for Sim {
     fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
         Box::pin(async move {
             self.world().alive()?;
-            // Changing the region replaces the thing.
             let replaced = request
                 .differences
                 .iter()
@@ -558,8 +488,6 @@ impl Provider for Sim {
         })
     }
 
-    /// Finds the object from its identity. The attributes it is handed are
-    /// never read: a crash can lose them.
     fn delete<'a>(&'a self, request: Delete<'a>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut world = self.world();
@@ -620,8 +548,6 @@ impl StageLock {
         let resume = {
             let mut world = self.sim.world();
             world.effect("write")?;
-            // Let any in-flight call finish, then suspend the stale writer
-            // immediately before its next atomic ownership check.
             if world.owner.is_none() {
                 world.resume.clone()
             } else {
@@ -826,7 +752,6 @@ impl spelter_core::StateWriter for StageLock {
     }
 }
 
-/// The program side: function 1 turns a size into a label.
 impl Program for Sim {
     fn action<'a>(&'a self, _: &'a str, input: Data) -> BoxFuture<'a, Result<Data>> {
         Box::pin(async move {
@@ -850,8 +775,6 @@ impl Program for Sim {
     }
 }
 
-/// Approves everything, and remembers which resources needed more than
-/// their plan showed.
 #[derive(Default)]
 struct Asked(Mutex<Vec<String>>);
 
@@ -866,14 +789,10 @@ impl Approver for Asked {
     }
 }
 
-/// What another thing's label points at.
 #[derive(Clone, Debug, PartialEq)]
 enum Uses {
     Nothing,
-    /// The name of another thing: stable while that thing is updated.
     NameOf(usize),
-    /// The size of another thing, through a function of the program:
-    /// changes when that thing is updated.
     SizeOf(usize),
 }
 
@@ -896,7 +815,6 @@ struct Lifecycle {
 
 type Spec = Vec<ThingSpec>;
 
-/// A small deterministic generator, so a failing case can be run again.
 struct Rng(u64);
 
 impl Rng {
@@ -912,8 +830,6 @@ impl Rng {
     }
 }
 
-/// A thing may point at any thing before it in the list, which keeps the
-/// references free of cycles.
 fn random_uses(rng: &mut Rng, earlier: usize) -> Uses {
     if earlier == 0 {
         return Uses::Nothing;
@@ -940,15 +856,11 @@ fn shift(uses: &Uses, from: usize, by: isize) -> Uses {
     }
 }
 
-/// Change the document the way a person edits one: add, remove, resize,
-/// move to another region, or point a label somewhere else.
 fn edit(rng: &mut Rng, spec: &mut Spec, next_id: &mut usize) {
     let edits = 1 + rng.below(3);
     for _ in 0..edits {
         match rng.below(6) {
             0 | 1 if spec.len() < 6 => {
-                // A new thing goes anywhere in the list, so that an old
-                // thing can later point at a newer one.
                 let position = rng.below(spec.len() + 1);
                 for thing in spec.iter_mut() {
                     thing.uses = shift(&thing.uses, position, 1);
@@ -967,7 +879,6 @@ fn edit(rng: &mut Rng, spec: &mut Spec, next_id: &mut usize) {
                 *next_id += 1;
             }
             2 if !spec.is_empty() => {
-                // Remove one, and unhook whatever pointed at it.
                 let removed = rng.below(spec.len());
                 spec.remove(removed);
                 for thing in spec.iter_mut() {
@@ -1039,7 +950,6 @@ fn document(spec: &Spec) -> Document {
     .expect("the generator makes valid documents")
 }
 
-/// One simulated machine: a cloud, a state store and an engine on them.
 struct Machine {
     sim: Sim,
     providers: Providers,
@@ -1078,8 +988,6 @@ impl Machine {
         }
     }
 
-    // Carry the caller's permission independently of Apply::adopting.
-    // The default for a lock is no permission.
     async fn deploy_document(
         &self,
         engine: &Engine<'_>,
@@ -1098,9 +1006,6 @@ impl Machine {
         block_on(self.deploy_document(&self.engine(), &document(spec), approver))
     }
 
-    /// Deploy as a person would after a failure: again, until it works. A
-    /// provider that loses answers makes a deploy fail without anything
-    /// being wrong, so a few attempts are allowed.
     fn deploy_until_done(&self, spec: &Spec, approver: &dyn Approver) -> Result<Deployment> {
         let attempts = if self.sim.shape.faults { 12 } else { 1 };
         let mut last = None;
@@ -1141,13 +1046,10 @@ impl Machine {
         world.owner = None;
     }
 
-    /// What must hold after any successful deploy of `spec`.
     fn check_converged(&self, spec: &Spec) -> Result<(), String> {
         self.check_converged_releasing(spec, &BTreeSet::new())
     }
 
-    /// [`Machine::check_converged`], where an object at an address in
-    /// `released` may remain without a row: the stack let it go there.
     fn check_converged_releasing(
         &self,
         spec: &Spec,
@@ -1243,27 +1145,18 @@ impl Machine {
     }
 }
 
-/// What kind of promise a finding breaks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
-    /// A deploy after a crash did not reach what the document declares.
     Convergence,
-    /// The deploy did something other than what the plan said.
     Plan,
 }
 
-/// What one configuration explored and found.
 #[derive(Default)]
 struct Explored {
     findings: Vec<(Kind, String)>,
-    /// Edits to the document, each deployed once without a crash.
     edits: usize,
-    /// Points at which a deploy was killed. Each is recovered twice: by
-    /// deploying again, and by rolling back.
     crash_points: usize,
-    /// Plan entries that said "may update".
     conditional: usize,
-    /// Resources that needed more than their plan showed.
     amendments: usize,
 }
 
@@ -1276,7 +1169,6 @@ struct Case<'a> {
 }
 
 impl Case<'_> {
-    /// One finding, with everything needed to see it again.
     fn finding(&self, what: &str) -> String {
         format!(
             "seed {}, step {}, {}: {what}\n  from: {:?}\n  to:   {:?}",
@@ -1292,7 +1184,6 @@ impl Case<'_> {
     }
 }
 
-/// Did the deploy do to one resource what the plan said?
 fn kept(change: &Change, did: Option<Action>, amended: bool) -> bool {
     match (change.conditional, did) {
         (_, None) => false,
@@ -1301,8 +1192,6 @@ fn kept(change: &Change, did: Option<Action>, amended: bool) -> bool {
     }
 }
 
-/// Run one seed. Returns every finding instead of stopping at the first,
-/// so one run shows how many distinct things are wrong.
 fn run_seed(seed: u64, steps: usize, shape: Shape, explored: &mut Explored) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let machine = Machine::new(seed, shape);
@@ -1322,8 +1211,6 @@ fn run_seed(seed: u64, steps: usize, shape: Shape, explored: &mut Explored) {
             after: &spec,
         };
 
-        // Without a crash: the deploy succeeds, converges, and did what
-        // the plan said.
         machine.restore(&base, None);
         let asked = Asked::default();
         let outcome = machine.plan(&spec).and_then(|plan| {
@@ -1352,7 +1239,6 @@ fn run_seed(seed: u64, steps: usize, shape: Shape, explored: &mut Explored) {
                 }
             }
             Err(error) if shape.faults => {
-                // A lost answer fails a deploy. The next one finishes it.
                 if let Err(error) = machine.deploy_until_done(&spec, &Asked::default()) {
                     findings.push((
                         Kind::Convergence,
@@ -1383,7 +1269,6 @@ fn run_seed(seed: u64, steps: usize, shape: Shape, explored: &mut Explored) {
         }
         let clean = machine.snapshot();
 
-        // With the process dying after every possible number of effects.
         explored.edits += 1;
         for crash in 0..effects {
             explored.crash_points += 1;
@@ -1421,8 +1306,6 @@ fn run_seed(seed: u64, steps: usize, shape: Shape, explored: &mut Explored) {
                 )),
             }
 
-            // The other thing a person does after a failed deploy: put the
-            // old document back and deploy that.
             machine.restore(&base, Some(crash));
             let _ = machine.deploy(&spec, &Asked::default());
             machine.revive();
@@ -1440,7 +1323,6 @@ fn run_seed(seed: u64, steps: usize, shape: Shape, explored: &mut Explored) {
         machine.restore(&clean, None);
     }
 
-    // Destroy, dying at every point, must end with nothing anywhere.
     let base = machine.snapshot();
     let nothing: Spec = Vec::new();
     machine.restore(&base, None);
@@ -1479,7 +1361,6 @@ fn run_seed(seed: u64, steps: usize, shape: Shape, explored: &mut Explored) {
     explored.findings.extend(findings);
 }
 
-/// Run every seed against one shape of provider.
 fn explore(shape: Shape, seeds: u64) -> Explored {
     let seeds: Vec<u64> = match std::env::var("SIM_SEED") {
         Ok(seed) => vec![seed.parse().expect("SIM_SEED is a number")],
@@ -1504,8 +1385,6 @@ fn explore(shape: Shape, seeds: u64) -> Explored {
     explored
 }
 
-/// Fail with the findings, grouped so the number of distinct problems is
-/// visible.
 fn assert_nothing_found(explored: &Explored) {
     if explored.findings.is_empty() {
         return;
@@ -1558,7 +1437,6 @@ fn standard_walk(naming: Naming, forecast: Forecast) -> Explored {
 #[test]
 fn a_deploy_converges_from_every_crash_point_and_does_exactly_what_its_plan_said() {
     let explored = standard_walk(Naming::Engine, Forecast::Exact);
-    // This provider says everything, so nothing is left to "may".
     assert_eq!(explored.conditional, 0);
     assert_eq!(explored.amendments, 0);
 }
@@ -1629,7 +1507,6 @@ fn retry_cannot_overwrite_a_retained_object_at_the_same_address() {
     machine.deploy(&spec, &ApproveAll).unwrap();
     let base = machine.snapshot();
 
-    // Save the replacement intent and crash before deleting the original.
     spec[0].region = 2;
     machine.restore(&base, Some(1));
     assert!(machine.deploy(&spec, &ApproveAll).is_err());
@@ -1638,7 +1515,6 @@ fn retry_cannot_overwrite_a_retained_object_at_the_same_address() {
     assert_eq!(pending.cloud, base.cloud);
     assert!(pending.rows["Data"].retired()[0].delete_first());
 
-    // Retaining the old object now conflicts with reusing its address.
     machine.revive();
     spec[0].lifecycle.retain = true;
     let retry = machine.deploy(&spec, &ApproveAll);
@@ -1647,8 +1523,6 @@ fn retry_cannot_overwrite_a_retained_object_at_the_same_address() {
     assert_eq!(machine.snapshot().rows, pending.rows);
 }
 
-/// Stop at every state or cloud write and then load the original bytes into
-/// a fresh engine. No reapproval or replacement program is available.
 #[test]
 fn the_same_saved_plan_recovers_at_every_durable_boundary() {
     use spelter_engine::SavedPlan;
@@ -1675,7 +1549,6 @@ fn the_same_saved_plan_recovers_at_every_durable_boundary() {
                 uses: Uses::Nothing,
                 lifecycle: Lifecycle::default(),
             }];
-            // Deleting first is only safe on a standalone object.
             if !delete_first {
                 things.push(ThingSpec {
                     id: "Api".into(),

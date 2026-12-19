@@ -1,5 +1,3 @@
-//! The plan: what a deploy will do.
-
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -9,13 +7,8 @@ use spelter_core::{Difference, Given, Inputs, Seal, Sealed, Tree};
 use crate::Advice;
 use crate::seal::{SECRET, UNKNOWN, Veil, Veiled, show};
 
-/// How many objects of one kind a plan names in its text before it counts
-/// the rest.
 const HANDFUL: usize = 5;
 
-/// The kind of object a line names going, and whether it goes later, for a
-/// line a plan may count rather than print: one that names an object
-/// without data, here, of a kind its provider gave.
 fn countable(line: &Line) -> Option<(bool, &str)> {
     let (later, object) = match line {
         Line::Goes {
@@ -31,7 +24,6 @@ fn countable(line: &Line) -> Option<(bool, &str)> {
     Some((later, object.kind.as_deref()?))
 }
 
-/// The one word a plan uses for what it keeps in the cloud and forgets.
 const RETAINED: &str = "retained";
 
 /// What a deploy does to one resource.
@@ -104,7 +96,6 @@ impl Action {
         }
     }
 
-    /// How much an action changes: nothing, in place, or a new resource.
     pub(crate) fn weight(self) -> u8 {
         match self {
             Action::Read | Action::Noop => 0,
@@ -163,7 +154,6 @@ pub struct GrantChange {
     pub may: Option<String>,
     /// The resources it is on.
     pub on: Vec<String>,
-    /// What happens to it.
     pub kind: GrantKind,
     /// Permissions the binding requests from the host, or the ones being
     /// revoked. Public statements only. Wiring is never part of a grant diff.
@@ -174,7 +164,6 @@ pub struct GrantChange {
 }
 
 impl fmt::Display for GrantChange {
-    /// `may read Notes`, `may no longer write Notes`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let on = self.on.join(", ");
         match (&self.may, self.kind) {
@@ -252,7 +241,6 @@ pub enum Gone {
 pub enum Stop {
     /// It would delete an object that the stack keeps, as `by`.
     Kept {
-        /// The object.
         #[serde(flatten)]
         object: spelter_core::Inside,
         /// The resource of this stack that keeps it.
@@ -287,7 +275,6 @@ pub enum Line {
     Goes {
         /// The generation, by instance.
         generation: String,
-        /// What goes.
         #[serde(flatten)]
         what: Gone,
     },
@@ -304,8 +291,6 @@ pub enum Line {
     Note(String),
 }
 
-/// An object that goes with another, in words: its address, where it is
-/// when that is elsewhere, and that this stack does not declare it.
 fn undeclared(object: &spelter_core::Inside) -> String {
     let mut words = placed(object);
     words.push_str(", not declared by this stack");
@@ -315,7 +300,6 @@ fn undeclared(object: &spelter_core::Inside) -> String {
     words
 }
 
-/// What could not be looked into and stays, in words.
 fn spared(what: &spelter_core::Unseen) -> String {
     format!(
         "what could not be looked into stays: {} ({})",
@@ -323,13 +307,10 @@ fn spared(what: &spelter_core::Unseen) -> String {
     )
 }
 
-/// Why a protected resource is not deleted or replaced, in the words of
-/// the refusal and of a plan that foretells it.
 pub(crate) fn protected(action: &str) -> String {
     format!("cannot {action} a protected resource")
 }
 
-/// What could not be looked into, in words.
 fn unseen(what: &spelter_core::Unseen) -> String {
     format!(
         "what could not be looked into: {} ({})",
@@ -337,7 +318,6 @@ fn unseen(what: &spelter_core::Unseen) -> String {
     )
 }
 
-/// An object and where it is, when that is elsewhere.
 pub(crate) fn placed(object: &spelter_core::Inside) -> String {
     match &object.destination {
         Some(place) => format!("{} at {place}", object.address),
@@ -346,7 +326,6 @@ pub(crate) fn placed(object: &spelter_core::Inside) -> String {
 }
 
 impl Line {
-    /// Where the line goes in a change's one list.
     pub(crate) fn order(&self) -> u8 {
         match self {
             Line::Goes { .. } => 0,
@@ -426,7 +405,6 @@ impl Line {
 /// What a deploy does to one resource, and why.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
-    /// The resource's ID.
     pub id: String,
     /// Its type, for example `AWS.S3.Bucket`.
     pub kind: String,
@@ -442,7 +420,6 @@ pub struct Change {
     pub target: Option<String>,
     /// Previous logical ID when this deploy moves the object.
     pub renamed_from: Option<String>,
-    /// What happens to it.
     pub action: Action,
     /// Applying this change takes ownership of an existing object. A
     /// replacement can also adopt its new target.
@@ -483,18 +460,10 @@ pub struct Change {
     pub after: Vec<String>,
 }
 
-/// Something a plan shows going with what it deletes, besides what each
-/// generation holds of its own: a deletion may take only what the review
-/// showed.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Going {
-    /// Another object, by its destination and address.
     Object(Option<String>, String),
-    /// What a provider could not look into, by its identity alone: a read
-    /// that gives other reasons for the same thing is the same thing.
     Unseen(String),
-    /// A controller that acts on a deleted object itself, by the object's
-    /// destination and address and the controller's name.
     Acts(Option<String>, String, String),
 }
 
@@ -510,9 +479,6 @@ impl fmt::Display for Going {
 }
 
 impl Going {
-    /// What goes with the generation at `own` and its destination
-    /// `place`, from its provider's answer, each with what else must go
-    /// for it to go.
     pub(crate) fn of(
         contents: &spelter_core::Contents,
         place: Option<&str>,
@@ -530,7 +496,6 @@ impl Going {
                 .map(|address| Going::Object(at.clone(), address.clone()))
                 .collect();
             let object = Going::Object(at, inside.address.clone());
-            // What acts on an object goes as it goes.
             for act in &inside.acts {
                 let mut when = with.clone();
                 when.push(object.clone());
@@ -558,9 +523,6 @@ impl Going {
 }
 
 impl Change {
-    /// Where the generation `generation` of this change is, and its
-    /// address: a removal's, or the change's own for an update, whose
-    /// generation is the current one, which no removal names.
     pub(crate) fn generation(&self, generation: &str) -> (Option<String>, String) {
         match self
             .removals
@@ -592,7 +554,6 @@ impl Change {
         }
     }
 
-    /// What the change shows going with the generations it deletes.
     pub(crate) fn going(&self) -> impl Iterator<Item = Going> {
         self.losses().map(|(_, _, loss)| loss)
     }
@@ -615,9 +576,6 @@ impl Change {
         })
     }
 
-    /// The change as a review compares it with what applying it plans:
-    /// what could not be looked into by what it is, not by the reason a
-    /// read gave, which can differ from one read to the next.
     pub(crate) fn compared(&self) -> Change {
         let mut change = self.clone();
         for line in &mut change.lines {
@@ -658,7 +616,6 @@ impl Change {
     ) -> String {
         let paint = Paint { color };
         let note = match (self.action, self.conditional) {
-            // The same word as everywhere else the plan keeps something.
             (Action::Forget, _) => " retained",
             (Action::Adopt, _) => " exists already",
             _ if self.adopting => " adopting an existing target",
@@ -721,7 +678,6 @@ impl Change {
             };
             text.push_str(&format!("    {}\n", paint.dim(&line)));
         }
-        // A direct deletion already names the current target above.
         let count = match self.action {
             Action::Delete | Action::Forget => self.leftovers,
             _ => self.removals.len(),
@@ -748,10 +704,6 @@ impl Change {
             }
             text.push_str(&format!("    {line}\n"));
         }
-        // Each thing is said once, though several generations that go hold
-        // the same: one sentence for what goes, under the removals. Many
-        // objects of one kind are counted beyond a handful; the plan as
-        // data still names each.
         let mut said = Vec::new();
         let mut counted: BTreeMap<(bool, &str), usize> = BTreeMap::new();
         for line in &self.lines {
@@ -826,8 +778,6 @@ impl Change {
                 text.push_str("    permissions depend on unresolved inputs\n");
             } else if !new_without_access && !crate::inspection::same_statement(before, after) {
                 if let (Some(before), Some(after)) = (before, after) {
-                    // Show exactly which provider requests changed, even for
-                    // two large policies that would otherwise abbreviate alike.
                     let mut changes = Vec::new();
                     collect(
                         Some(&Tree::from(before.clone())),
@@ -877,27 +827,18 @@ impl Change {
     }
 }
 
-/// One declared resource, as the plan decided it.
 #[derive(Clone, Debug)]
 pub(crate) struct Decided {
     pub(crate) adoption: Option<Value>,
-    /// Fresh instance to use unless the resolved address belongs to a saved generation.
     pub(crate) instance: String,
-    /// For a replacement: delete the old generation first.
     pub(crate) delete_first: bool,
-    /// The sealed inputs the decision was made for, if all were known. A
-    /// deploy that arrives at the same inputs does what was decided.
     pub(crate) expect: Option<Inputs<Seal>>,
-    /// What an update deletes along with it, as its provider foresaw it.
     pub(crate) takes: spelter_core::Contents,
 }
 
-/// What the engine keeps from planning so that a deploy does what was
-/// planned.
 pub(crate) struct Work {
     pub(crate) key: Option<spelter_core::WrappedKey>,
     pub(crate) installing: bool,
-    /// A repair replays only the recorded subgraph and preserves stack outputs.
     pub(crate) repair: bool,
     pub(crate) document: spelter_core::Document,
     pub(crate) claims: crate::engine::Claims,
@@ -907,7 +848,6 @@ pub(crate) struct Work {
     pub(crate) rows: BTreeMap<String, spelter_core::Row>,
     pub(crate) outputs: Option<spelter_core::Sealed>,
     pub(crate) decided: Vec<Decided>,
-    // Plans outlive the resolution pass. Keep no readable credential bytes.
     pub(crate) secret_pins: BTreeMap<String, Sealed>,
 }
 
@@ -918,9 +858,7 @@ pub(crate) struct Work {
 /// than was shown, the deploy stops before that resource and asks.
 #[derive(serde::Serialize)]
 pub struct Plan {
-    /// The name of the stack.
     pub stack: String,
-    /// The stage the plan is for.
     pub stage: String,
     /// One entry per resource, declared ones first in declaration order.
     pub changes: Vec<Change>,
@@ -1115,9 +1053,7 @@ fn compact(value: &Value, advise: fn(&Advice) -> String) -> String {
     };
     match value {
         Value::String(text) if text == SECRET || text == UNKNOWN => text.clone(),
-        // Shortened inside its quotes, so it still reads as text.
         Value::String(text) => Value::String(shorten(text)).to_string(),
-        // Keep small structured values such as artifact descriptors intact.
         Value::Array(_) | Value::Object(_) => {
             let json = value.to_string();
             if json.chars().count() <= 256 {
@@ -1144,7 +1080,6 @@ fn compact(value: &Value, advise: fn(&Advice) -> String) -> String {
 /// ANSI styling that can be switched off.
 #[derive(Clone, Copy, Debug)]
 pub struct Paint {
-    /// Whether to emit color codes.
     pub color: bool,
 }
 
@@ -1157,32 +1092,26 @@ impl Paint {
         }
     }
 
-    /// Bold.
     pub fn bold(&self, text: &str) -> String {
         self.wrap("1", text)
     }
 
-    /// Dim.
     pub fn dim(&self, text: &str) -> String {
         self.wrap("2", text)
     }
 
-    /// Underlined.
     pub fn underline(&self, text: &str) -> String {
         self.wrap("4", text)
     }
 
-    /// Red.
     pub fn red(&self, text: &str) -> String {
         self.wrap("31", text)
     }
 
-    /// Green.
     pub fn green(&self, text: &str) -> String {
         self.wrap("32", text)
     }
 
-    /// The color of an action.
     pub fn action(&self, action: Action, text: &str) -> String {
         match action {
             Action::Create | Action::Adopt => self.wrap("32", text),
@@ -1194,25 +1123,20 @@ impl Paint {
     }
 }
 
-/// Everything that differs between the last deploy and new inputs.
 #[derive(Default)]
 pub(crate) struct Diff {
     pub(crate) props: Vec<PropChange>,
     pub(crate) grants: Vec<GrantChange>,
     pub(crate) differences: Vec<Difference>,
-    /// What the provider said about the change beside the props.
     pub(crate) notes: Vec<String>,
-    /// What the provider said an update deletes along with it.
     pub(crate) takes: spelter_core::Contents,
 }
 
 impl Diff {
-    /// True if something is known to differ.
     pub(crate) fn certain(&self) -> bool {
         self.differences.iter().any(|difference| difference.known)
     }
 
-    /// True if nothing differs and nothing is unknown.
     pub(crate) fn is_empty(&self) -> bool {
         self.differences.is_empty()
     }
@@ -1235,7 +1159,6 @@ struct Leaf {
     known: bool,
 }
 
-/// List the leaves that differ between two values.
 fn collect(before: Option<&Veiled>, after: Option<&Veiled>, path: String, out: &mut Vec<Leaf>) {
     match (before, after) {
         (Some(Tree::Map(before)), Some(Tree::Map(after))) => {
@@ -1261,8 +1184,6 @@ fn collect(before: Option<&Veiled>, after: Option<&Veiled>, path: String, out: &
                 );
             }
         }
-        // JSON equality alone equates +0.0 and -0.0. The policy and
-        // approved-input digests distinguish their encodings.
         (Some(Tree::Number(a)), Some(Tree::Number(b))) if a.to_string() == b.to_string() => {}
         (Some(a), Some(b)) if !matches!(a, Tree::Number(_)) && a == b => {}
         (None, None) => {}
@@ -1293,7 +1214,6 @@ fn grant<L>(
     }
 }
 
-/// Compare new inputs with those of the last deploy.
 pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
     let mut diff = Diff::default();
     let mut leaves = Vec::new();
@@ -1342,8 +1262,6 @@ pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
                 for (before, after) in [(&old.allow, &new.allow), (&old.wiring, &new.wiring)] {
                     collect(Some(&lift(before)), Some(after), String::new(), &mut leaves);
                 }
-                // The same field now holds another capability, or the same
-                // one on another resource: one grant goes and one comes.
                 if old.capability != new.capability || old.on != new.on {
                     diff.grants.push(revoke(old));
                     diff.grants.push(add(new));
@@ -1352,9 +1270,6 @@ pub(crate) fn diff(before: &Inputs<Seal>, after: &Inputs<Veil>) -> Diff {
                     continue;
                 } else {
                     let known = leaves.iter().any(|leaf| leaf.known);
-                    // A grant whose values are merely not known yet is not
-                    // shown as changed; the resource is planned as "may
-                    // update".
                     if known {
                         diff.grants.push(grant(
                             field,
@@ -1482,10 +1397,6 @@ mod tests {
         assert!(diff.props.is_empty());
     }
 
-    /// Every kind of line, as the JSON plan writes it, reads back as it was
-    /// written, which a saved plan's exact round trip needs, and reads as a
-    /// plan prints it. Each is printed: a line no plan prints cannot be
-    /// built.
     #[test]
     fn lines_read_back_as_written_and_print_as_sentences() {
         let goes = |what| Line::Goes {
@@ -1586,7 +1497,6 @@ mod tests {
             lines[0].text(Action::Replace),
             "this also deletes its log history; none of it is copied to the replacement"
         );
-        // The list is in the order a plan prints it.
         assert!(
             lines
                 .windows(2)
