@@ -1,6 +1,3 @@
-//! A secret passed where a prop holds an ordinary value. Such a prop would
-//! be shown in plans and written to state, so it must not accept one.
-
 #[path = "../common/mod.rs"]
 mod common;
 

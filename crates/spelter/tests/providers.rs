@@ -355,8 +355,6 @@ async fn an_alias_cannot_silently_change_its_account_or_mask_a_collision() {
         .provide_as("primary", a.clone())
         .provide_as("another", a.clone())
         .program(|cx| async move {
-            // Even explicit adoption cannot give the same physical object
-            // to a second client while the first still owns it.
             cx.add(
                 Widget::new("Db")
                     .name("data")
@@ -423,8 +421,6 @@ async fn upgrades_preserve_references_and_only_commit_after_approval() {
 
 #[tokio::test]
 async fn aliases_do_not_split_a_globally_addressed_object() {
-    // A provider returning no destination promises its physical key already
-    // names the service. This includes Files and Cloudflare's scoped keys.
     let provider = Cloud::default();
     for local in [false, true] {
         let stack = Stack::new("claims")
@@ -531,7 +527,6 @@ async fn delete_first_does_not_discard_ownership_information_for_a_different_add
     cloud.insert_foreign("replacement");
     cloud.clear_log();
     let next = program("replacement");
-    // A transfer always needs an explicit, ordinary deployment.
     assert!(next.save_plan(&options()).await.is_err());
     assert!(cloud.log().is_empty());
     next.deploy(&options()).await.unwrap();
@@ -539,7 +534,6 @@ async fn delete_first_does_not_discard_ownership_information_for_a_different_add
     assert!(cloud.get("replacement").unwrap().owner.is_some());
 }
 
-// Reproduce a deployment by a different version of the provider.
 fn schema(row: &spelter::Row, kind: &str, version: u32, legacy_name: bool) -> spelter::Row {
     let current = row.current();
     let mut inputs = current.inputs().clone();

@@ -1,5 +1,3 @@
-//! A pretend cloud that holds widgets, and the provider that manages them.
-
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -12,15 +10,12 @@ use spelter::{
     Provider,
 };
 
-/// One widget as the pretend cloud stores it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stored {
     pub region: String,
     pub size: u32,
     pub label: String,
-    /// The widget's access token, as the cloud was told it.
     pub token: Option<String>,
-    /// The generation that created it. `None` for a widget made by hand.
     pub owner: Option<String>,
 }
 
@@ -36,14 +31,10 @@ pub struct CloudState {
     pub messages: BTreeMap<String, Vec<spelter::LogLine>>,
     pub readers: Vec<String>,
     pub widgets: BTreeMap<String, Stored>,
-    /// Every provider call that changes or checks a widget, in order:
-    /// `create Name`, `update Name`, `delete Name`.
     pub log: Vec<String>,
-    /// IDs whose apply fails.
     pub fail: Vec<String>,
 }
 
-/// The pretend cloud. It is also the provider of everything in it.
 #[derive(Clone, Default)]
 pub struct Cloud(pub Arc<Mutex<CloudState>>);
 
@@ -68,7 +59,6 @@ impl Cloud {
         self.0.lock().unwrap().fail = ids.iter().map(|id| id.to_string()).collect();
     }
 
-    /// Put a widget in the cloud that no stack created.
     pub fn insert_foreign(&self, name: &str) {
         self.0.lock().unwrap().widgets.insert(
             name.to_string(),
@@ -85,19 +75,15 @@ impl Cloud {
 
 #[spelter::attrs]
 pub struct WidgetAttrs {
-    /// The name the pretend cloud knows the widget by.
     pub name: String,
     pub arn: String,
     pub size: u32,
 }
 
-/// A thing in the pretend cloud.
 #[spelter::resource("Test.Widget", attrs = WidgetAttrs, provider = Cloud)]
 pub struct Widget {
-    /// An explicit name. Generated from the stack, stage and ID if omitted.
     #[prop(immutable)]
     pub name: Option<String>,
-    /// Changing the region replaces the widget.
     #[prop(immutable)]
     pub region: Option<String>,
     pub size: Option<u32>,
@@ -205,8 +191,6 @@ impl Provider<Widget> for Cloud {
         }))
     }
 
-    /// A widget's name, ARN and size follow from its identity and props, so
-    /// a plan can say what they will be before anything exists.
     async fn plan(&self, request: Planning<'_, Widget>) -> Result<Forecast<Widget>> {
         if self.0.lock().unwrap().ignore_token_changes
             && request.prior.is_some()
@@ -238,8 +222,6 @@ impl Provider<Widget> for Cloud {
         if cloud.fail.iter().any(|failing| failing == id) {
             bail!("the pretend cloud refused {id}");
         }
-        // State holds a fingerprint of the old token: enough for spelter
-        // to say that it changed.
         if !request.adopting
             && cloud
                 .widgets
@@ -303,7 +285,6 @@ impl Provider<Widget> for Cloud {
     }
 }
 
-/// A stack named `test` that deploys to the pretend cloud.
 pub fn app<F, Fut, O>(cloud: &Cloud, state: &MemoryState, program: F) -> App
 where
     F: Fn(Scope) -> Fut + 'static,

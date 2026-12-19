@@ -1,10 +1,3 @@
-//! A Rust program, end to end: what it declares becomes a document, the
-//! engine plans and applies it, and typed providers do the work.
-//!
-//! The engine has its own tests, driven by documents alone. These check the
-//! Rust side: typed props and attributes, outputs, secrets, and resources
-//! declared as types.
-
 mod common;
 
 use std::sync::Arc;
@@ -102,8 +95,6 @@ async fn mandatory_observation_overlaps_a_build_and_is_fresh_each_plan() {
     let build = spelter::Output::compute(move || {
         let service = service.clone();
         async move {
-            // Yield once so a concurrent read can complete. A sequential
-            // planner would still be waiting for this build to return.
             tokio::task::yield_now().await;
             assert_eq!(service.0.lock().unwrap().observations, ["site"]);
             Ok(2_u32)
@@ -222,8 +213,6 @@ async fn the_program_is_a_document_before_it_is_anything_else() {
         );
         Ok(outputs! { second: second.name, held: Secret::new("x".to_string()) })
     });
-    // Plain data, the same whatever language wrote the program. Nothing
-    // was read from the environment and no function was called to make it.
     assert_eq!(
         app.document(&options()).await.unwrap().write(),
         json!({
@@ -296,8 +285,6 @@ async fn an_immutable_prop_replaces_and_dependents_move_before_the_old_one_is_de
     let old_base: String = first.output("base").unwrap();
     cloud.clear_log();
 
-    // The provider foresees the replacement's name, so the plan knows that
-    // User's label changes, and to what, before anything exists.
     *region.lock().unwrap() = "us".to_string();
     let plan = app.plan(&options()).await.unwrap();
     assert_eq!(plan.change("Base").unwrap().action, Action::Replace);
@@ -577,7 +564,6 @@ async fn an_existing_foreign_resource_is_refused_while_planning_unless_adopted()
 }
 
 spelter::secret! {
-    /// A token read from the environment of whoever deploys.
     WidgetToken = "SPELTER_TEST_WIDGET_TOKEN";
 }
 
@@ -600,7 +586,6 @@ async fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
         Some("first-token"),
         "the provider gets the value"
     );
-    // An output that is a secret is read as one, and nothing else.
     let read: Secret<String> = deployment.output("token").unwrap();
     assert_eq!(read.expose(), "first-token");
     assert!(deployment.output::<String>("token").is_err());
@@ -613,13 +598,11 @@ async fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
     );
     assert!(recorded.contains("$sealed"), "{recorded}");
 
-    // Unchanged, the secret is recognized from its fingerprint alone.
     cloud.clear_log();
     assert!(app.plan(&options()).await.unwrap().is_noop());
     app.deploy(&options()).await.unwrap();
     assert!(cloud.log().is_empty(), "{:?}", cloud.log());
 
-    // Changed, it is an update that shows that it changed and not what to.
     *token.lock().unwrap() = "second-token".to_string();
     let plan = app.plan(&options()).await.unwrap();
     assert_eq!(
@@ -721,7 +704,6 @@ async fn named_secrets_resolve_before_any_provider_write() {
     );
 }
 
-/// Where widgets go to be remembered. Other types can name it.
 #[derive(Default)]
 struct Archive;
 
@@ -738,7 +720,6 @@ async fn a_type_declares_a_resource_and_can_vary_it_by_stage() {
     let (cloud, state) = setup();
     let app = app(&cloud, &state, |cx| async move {
         let archive = cx.add(Archive);
-        // Declaring it again, from anywhere, is the same resource.
         let again = cx.scope("elsewhere").root().add(Archive);
         Ok(outputs! { name: archive.name, again: again.name })
     });
@@ -764,7 +745,6 @@ async fn a_provider_is_built_for_what_is_declared_unless_the_program_hands_one_o
         Ok(())
     };
 
-    // Nothing handed over: the stack builds a `Cloud` of its own.
     let own = Stack::new("test").state(state.clone()).program(program);
     own.deploy(&options()).await.unwrap();
     assert!(handed.names().is_empty());
@@ -796,9 +776,6 @@ async fn the_last_resource_of_a_type_can_still_be_deleted() {
     app.deploy(&options()).await.unwrap();
     declared.store(false, Ordering::SeqCst);
 
-    // Nothing declares a widget any more. A stack that was never told
-    // about the cloud cannot know how to delete one, and says what is
-    // missing, down to the package the type came from.
     let unaware = Stack::new("test").state(state.clone()).program(program);
     let error = unaware.deploy(&options()).await.unwrap_err().to_string();
     assert_eq!(
@@ -807,7 +784,6 @@ async fn the_last_resource_of_a_type_can_still_be_deleted() {
     );
     assert_eq!(cloud.names().len(), 1, "nothing was deleted");
 
-    // A stack that holds the provider knows every type it manages.
     let deployment = app.deploy(&options()).await.unwrap();
     assert_eq!(deployment.action("Main"), Some(Action::Delete));
     assert!(cloud.names().is_empty());
@@ -865,7 +841,6 @@ async fn local_state_round_trips_through_the_disk() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-/// Everything a stage has in state, as text: rows and outputs.
 async fn everything_recorded(app: &spelter::App) -> String {
     let rows = app.resources(&options()).await.unwrap();
     let outputs = app.outputs(&options()).await.unwrap();

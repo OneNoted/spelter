@@ -1,7 +1,7 @@
 error[E0599]: the method `id` exists for struct `Handle<Widget, Unsettled>`, but its trait bounds were not satisfied
-  --> tests/ui/resolved_handle_has_no_id.rs:16:31
+  --> tests/ui/resolved_handle_has_no_id.rs:12:31
    |
-16 |     cx.resolve::<Inventory>().id().to_owned()
+12 |     cx.resolve::<Inventory>().id().to_owned()
    |                               ^^ method cannot be called on `Handle<Widget, Unsettled>` due to unsatisfied trait bounds
    |
   ::: tests/ui/../common/mod.rs

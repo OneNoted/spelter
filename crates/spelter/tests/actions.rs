@@ -224,7 +224,6 @@ fn artifact_digests_are_compatible_with_saved_builds() -> spelter::Result<()> {
     std::fs::write(&app, b"abc")?;
     let file = Artifact::from_path(&app)?;
     let folder = Artifact::from_path(dir.path())?;
-    // SHA-256 over raw bytes, a length-prefixed file, and a tree with one entry.
     assert_eq!(
         Artifact::content_digest(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

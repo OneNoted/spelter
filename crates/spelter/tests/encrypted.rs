@@ -418,9 +418,6 @@ fn generated_attributes_never_surface_private_serialization_diagnostics() {
     assert!(!format!("{error:?}").contains(VALUE));
 }
 
-/// Types keep a secret out of a plain prop. A secret exposed by hand, here
-/// inside `map`, is refused when the stack is declared, by name, with what
-/// to do instead.
 #[tokio::test]
 async fn a_secret_exposed_into_a_plain_prop_is_refused_by_name() {
     let app =
@@ -631,7 +628,6 @@ async fn rotation_recovers_at_every_file_write() -> Result<()> {
                 .join(format!("{rewrap}-{}", file.replace('/', "-")));
             copy_state(&base, &copy);
             let dir = copy.join("vault/unit");
-            // Refuse the next atomic write after every possible durable prefix.
             let blocked = dir.join(format!("{file}.json.tmp"));
             if file != "done" {
                 fs::create_dir(&blocked)?;
@@ -870,7 +866,6 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
     let row = dir.join("resources/Site.json");
     let old = fs::read(&row)?;
     cloud.clear_log();
-    // Interrupted before commit, then after publication but before any row.
     fs::create_dir(dir.join("restore.json.tmp"))?;
     assert!(keyed.deploy(&opts).await.is_err());
     fs::remove_dir(dir.join("restore.json.tmp"))?;
@@ -938,7 +933,6 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
     assert!(!written.contains("v1:") && written.contains("v3:"));
     assert!(keyed.plan(&opts).await?.is_noop());
 
-    // A surviving v3 attribute is sufficient even with no seals left.
     let generated = program(root.path(), &cloud, Some(7), "First");
     generated.deploy(&opts).await?;
     let mut only = spelter::StateArchive::empty("vault", "unit");
@@ -1018,8 +1012,6 @@ async fn drift_and_export_authenticate_outputs_even_without_rows() -> Result<()>
 async fn every_install_checks_the_source_before_publishing() -> Result<()> {
     use spelter::{BoxFuture, DataKey, KeySource, serde_json::Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    // Each generate returns the chosen test key. The envelope is an opaque
-    // slot number. Unwrap can disagree, repeat a key or fail on verification.
     struct Slot {
         next: u8,
         opens: AtomicUsize,
@@ -1087,8 +1079,6 @@ async fn every_install_checks_the_source_before_publishing() -> Result<()> {
     let before = good.export_state(&opts).await?;
     assert!(good.rewrap_state(&opts, &slot(1, 0, true)).await.is_err());
     assert!(good.rotate_state_key(&opts).await.is_err());
-    // Opening the old key and checking generate succeed. Reopening the
-    // projected replacement for final verification fails.
     let error = app(slot(2, 3, false))
         .rotate_state_key(&opts)
         .await

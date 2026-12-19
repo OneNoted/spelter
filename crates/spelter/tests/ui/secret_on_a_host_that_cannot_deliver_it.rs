@@ -1,6 +1,5 @@
 use spelter::{Bindings, Grant, Host, Result, Scope, SecretValue};
 
-/// A host whose provider delivers variables only: no secret reaches it.
 pub struct Site;
 
 impl Host for Site {
@@ -12,7 +11,6 @@ spelter::secret! {
     pub WriteToken = "WRITE_TOKEN";
 }
 
-/// What only this host can be given.
 pub struct Title(String);
 
 impl Bindings<Site> for Title {

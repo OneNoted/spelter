@@ -1,13 +1,13 @@
 error[E0277]: `MaxNoteBytes` is not a declared variable
- --> tests/ui/variable_never_declared.rs:7:25
+ --> tests/ui/variable_never_declared.rs:6:25
   |
-7 |     pub max_note_bytes: Var<MaxNoteBytes>,
+6 |     pub max_note_bytes: Var<MaxNoteBytes>,
   |                         ^^^^^^^^^^^^^^^^^ not declared with `spelter::vars!`
   |
 help: the trait `Variable` is not implemented for `MaxNoteBytes`
- --> tests/ui/variable_never_declared.rs:4:1
+ --> tests/ui/variable_never_declared.rs:3:1
   |
-4 | pub struct MaxNoteBytes;
+3 | pub struct MaxNoteBytes;
   | ^^^^^^^^^^^^^^^^^^^^^^^
   = note: declare it once, as `spelter::vars! { pub MaxNoteBytes: TYPE = VALUE; }`, and read it through a `spelter::Var<MaxNoteBytes>` field
 note: required by a bound in `Var`

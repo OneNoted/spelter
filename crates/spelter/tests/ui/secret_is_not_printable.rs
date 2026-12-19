@@ -1,5 +1,3 @@
-//! A secret cannot be formatted into text by accident.
-
 use spelter::prelude::*;
 
 fn main() {

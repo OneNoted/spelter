@@ -1,7 +1,7 @@
 error[E0277]: `Pencil` is not in the list of resource types its provider manages
-  --> tests/ui/resource_not_listed.rs:16:8
+  --> tests/ui/resource_not_listed.rs:13:8
    |
-16 | struct Pencil {}
+13 | struct Pencil {}
    |        ^^^^^^ missing from the provider's `spelter::manages!` list
    |
    = help: the trait `spelter::Listed<Pencil, _>` is not implemented for `()`

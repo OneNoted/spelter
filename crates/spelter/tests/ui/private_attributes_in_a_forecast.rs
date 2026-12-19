@@ -1,5 +1,3 @@
-//! Planning sees the public subset of generated attributes.
-
 use spelter::{Apply, Delete, Found, Observe, Planning, Provider, Result, Secret};
 
 #[spelter::attrs]

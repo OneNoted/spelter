@@ -1,7 +1,7 @@
 error[E0609]: no field `password` on type `&PublicIssued`
-  --> tests/ui/private_attributes_in_a_forecast.rs:38:30
+  --> tests/ui/private_attributes_in_a_forecast.rs:36:30
    |
-38 |         let _ = &prior.attrs.password;
+36 |         let _ = &prior.attrs.password;
    |                              ^^^^^^^^ unknown field
    |
    = note: available field is: `id`

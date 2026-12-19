@@ -208,7 +208,6 @@ async fn stale_targets_backends_state_and_late_conflicts_stop_before_writes() {
     )
     .unwrap()
     .unwrap();
-    // Replay the original commitment against different contents.
     let row = spelter_core::step(
         Some(&changed),
         spelter_core::Transition::Checkpoint {
@@ -327,8 +326,6 @@ async fn lean_and_rust_agree_on_all_committed_fields_and_composition() {
     assert!(saved.prove_receipt(&receipt).is_err());
 }
 
-/// A named source can be read during authoring. The host must provide
-/// independently matching material by name, never an embedded secret.
 #[tokio::test]
 async fn a_rotated_or_missing_secret_stops_the_whole_apply_and_never_appears_in_evidence() {
     const TEST: &str =
@@ -828,7 +825,6 @@ async fn a_closed_host_only_reviews_registered_sources_and_never_reruns_authorin
     assert!(!to_value(&receipt)?.to_string().contains(VALUE));
     assert_eq!(cloud.get("storage").unwrap().token.as_deref(), Some(VALUE));
 
-    // The automatic reader and an explicit registration of the same type agree.
     let both = common::keyed(&cloud, &state)
         .provide_secret::<PrivateSource>()
         .program(|cx| async move {
@@ -1054,8 +1050,6 @@ async fn management_changes_cannot_hide_behind_a_provider_noop() -> Result<()> {
     assert!(review.effects().is_empty());
     assert!(review.render(false).contains("disable deletion protection"));
     assert!(review.render(false).contains("deleted on removal"));
-    // The program's word to destroy is a change of its own, though it
-    // deletes on removal as before.
     assert!(
         review
             .render(false)
