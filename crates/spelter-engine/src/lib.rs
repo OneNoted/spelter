@@ -69,3 +69,42 @@ pub use spelter_core::{
     Prior, Program, Provider, Retired, Row, Seal, Sealed, StateStore, StateWriter, Status, Step,
     Transition, Unseen, Veil, physical_name, step,
 };
+
+std::thread_local! {
+    static PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+static NEXT_PASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn pass_id() -> Option<u64> {
+    let id = PASS.with(std::cell::Cell::get);
+    (id != 0).then_some(id)
+}
+
+pub(crate) fn with_pass<F: Future>(id: u64, future: F) -> impl Future<Output = F::Output> {
+    struct Scoped<F>(u64, std::pin::Pin<Box<F>>);
+    struct Reset(u64);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PASS.with(|p| p.set(self.0));
+        }
+    }
+    impl<F: Future> Future for Scoped<F> {
+        type Output = F::Output;
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let _reset = Reset(PASS.with(|p| p.replace(self.0)));
+            self.1.as_mut().poll(cx)
+        }
+    }
+    Scoped(id, Box::pin(future))
+}
+
+pub(crate) fn in_pass<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    with_pass(
+        NEXT_PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        future,
+    )
+}

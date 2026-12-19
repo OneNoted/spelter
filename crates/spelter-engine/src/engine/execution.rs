@@ -547,6 +547,16 @@ impl Engine<'_> {
         approver: &dyn Approver,
         guard: Option<&approval::Guard<'_>>,
     ) -> Result<Deployment> {
+        crate::in_pass(self.execute_in_pass(writer, plan, approver, guard)).await
+    }
+
+    async fn execute_in_pass(
+        &self,
+        writer: &dyn spelter_core::StateWriter,
+        plan: Plan,
+        approver: &dyn Approver,
+        guard: Option<&approval::Guard<'_>>,
+    ) -> Result<Deployment> {
         let Plan {
             stack,
             stage,

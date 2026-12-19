@@ -519,6 +519,14 @@ impl Engine<'_> {
         document: &Document,
         approval: Option<&crate::SavedPlan>,
     ) -> Result<Plan> {
+        crate::in_pass(self.plan_in_pass(document, approval)).await
+    }
+
+    async fn plan_in_pass(
+        &self,
+        document: &Document,
+        approval: Option<&crate::SavedPlan>,
+    ) -> Result<Plan> {
         document.check()?;
         if let Some(selection) = &self.options.selection {
             selection.check(document)?;

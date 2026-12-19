@@ -112,6 +112,8 @@ pub use spelter_core::{
     BoxFuture, DataKey, KeySource, WrappedKey, cargo_environment, cargo_output_directory,
     tool_environment,
 };
+#[cfg(not(spelter_function))]
+pub use spelter_engine::pass_id;
 pub use stack::{App, FUNCTION_ENV, Options, STAGE_ENV, Stack};
 pub use value::{__Interpolate, Computation, Input, Output, Outputs, Secret, Value};
 #[doc(hidden)]

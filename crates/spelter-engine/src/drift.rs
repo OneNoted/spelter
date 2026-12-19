@@ -177,7 +177,7 @@ impl Engine<'_> {
     pub async fn drift(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let runtime = self.existing_runtime(stack, stage).await?;
         let (rows, _) = self.scoped(&runtime).read_stage(stack, stage).await?;
-        self.inspect_rows(stack, stage, &rows).await
+        crate::in_pass(self.inspect_rows(stack, stage, &rows)).await
     }
 
     async fn inspect_rows(
@@ -226,7 +226,7 @@ impl Engine<'_> {
         stage: &str,
     ) -> Result<DriftReport> {
         let (rows, _) = self.read_stage(stack, stage).await?;
-        let mut report = self.inspect_rows(stack, stage, &rows).await?;
+        let mut report = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
         // An interrupted repair may have changed a dependency without
         // confirming its new value. Only a deploy can resume that stage.
         if report.resources.values().any(|d| *d == Drift::Interrupted) {
