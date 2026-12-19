@@ -176,14 +176,17 @@ async fn owner(
         return Ok(Some(claim));
     }
     let function = props.function.as_deref();
-    let ours = match evidence(identity, function, recorded, tags) {
+    let evidence = evidence(identity, function, recorded, tags);
+    let ours = match evidence {
         Evidence::Is(Owner::This) => true,
         Evidence::Is(Owner::Other) => false,
-        Evidence::Is(Owner::Made) => return Ok(None),
-        Evidence::MadeByLambda => {
+        Evidence::Is(Owner::Made) | Evidence::MadeByLambda => {
             this_stacks_function(aws.config().await, identity, function.unwrap_or_default()).await?
         }
     };
+    if ours && evidence == Evidence::Is(Owner::Made) {
+        return Ok(None);
+    }
     Ok(Some(if ours { Holder::Ours } else { Holder::Foreign }))
 }
 

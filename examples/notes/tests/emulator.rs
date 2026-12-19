@@ -2263,20 +2263,25 @@ async fn untagged_group() -> Result<()> {
         .set_tag_keys(Some(keys))
         .send()
         .await?;
-    refuse(
-        unique("notes-untagged-other"),
-        "ApiLogs",
-        group.clone(),
-        function.clone(),
-    )
-    .await;
-    assert_eq!(tags_of().await?, [arn]);
-    let found = client
-        .describe_log_groups()
-        .log_group_name_prefix(&group)
-        .send()
-        .await?;
-    assert_eq!(found.log_groups()[0].retention_in_days(), Some(7));
+    let made_for = "spelter:made-for-function".to_owned();
+    for left in [vec![made_for.clone()], vec![]] {
+        if left.is_empty() {
+            let untag = client.untag_resource().tag_keys(&made_for);
+            untag.resource_arn(&arn).send().await?;
+        } else {
+            let tag = client.tag_resource().tags(&made_for, &function);
+            tag.resource_arn(&arn).send().await?;
+        }
+        let other = unique("notes-untagged-other");
+        refuse(other, "ApiLogs", group.clone(), function.clone()).await;
+        assert_eq!(tags_of().await?, [left, vec![arn.clone()]].concat());
+        let found = client
+            .describe_log_groups()
+            .log_group_name_prefix(&group)
+            .send()
+            .await?;
+        assert_eq!(found.log_groups()[0].retention_in_days(), Some(7));
+    }
     app().forget_state(&options, "ApiLogs").await?;
     let plan = app().plan(&options).await?;
     assert_eq!(
