@@ -9,8 +9,8 @@ authority to create a Worker, move a domain or acquire a new binding.
 
 Use Lean 4.35.0, installed directly or through elan. Run these commands
 from the Spelter checkout pinned by the deployment workflow. The input is
-a format 2 directory from `cargo spelter build --stage prod --out DIR` in
-the app. Rebuild any format 1 release with the matching SDK.
+a format 3 directory from `cargo spelter build --stage prod --out DIR` in
+the app. Rebuild older releases with the matching SDK.
 
 ```sh
 cargo build --locked -p spelter-cloudflare --bin spelter-publish
@@ -27,39 +27,19 @@ and the artifact digests. The replay should print `verified`. Neither
 command needs credentials. The receipt is unsigned and conveys no right
 to deploy. Treat text, numeric and boolean values in the release as public.
 
-## What Lean checks during publication
+## Permit scope
 
-The publisher embeds this policy at compile time. It checks the release
-before requesting a state session. Under the stage lock the engine
-passes its plan to the [approver](../src/remote/website/proof.rs). The
-approver sends a projection of that plan and the same release evidence
-to Lean. Only an `update` decision creates a permit. Before opening an
-asset session or uploading code the provider sends the same review back
-to Lean, together with the proposed operation and live URL settings. Only
-the exact `upload` response lets it proceed. A denial, malformed response
-or missing checker stops the deployment. A plan amendment requires a new run.
-
-| Theorem | Consequence |
-| --- | --- |
-| `exactBindings` | The handler identities agree. Each required name occurs once, with its declared public kind. No unrequested variables or resource bindings occur. |
-| `confinedWrites` | An approved plan belongs to the expected production stack. It contains at most one resource write, an update of the specified Worker. |
-| `unchangedDomain` | The approved plan has exactly one custom domain. Its hostname is the expected hostname and its action is a no-op. |
-| `noSideEffects` | Every approved row, including a no-op, has no rename, conditional action, pending cleanup, removal, change to protection or retention, or grant change. |
-| `updateAuthorized` | An update decision requires exactly one such write. Changes are confined to the bundle, assets, public variables, CPU or subrequest limits and compatibility date. |
-| `unchangedIsReadOnly` | An unchanged decision requires an approved plan with zero resource writes. |
-| `uploadMatchesPlan` | A permitted operation targets the one approved Worker, has the release digest and exactly the required public variables, and finds an active version with preview and workers.dev URLs disabled. |
-
-The policy requires exactly the expected Worker and an unchanged custom
-domain, in either order. The [provider](../src/remote/mod.rs) also checks
-the actual destination and intended inputs against the permit before an
-upload. It checks the live version and digest after applying. A logical
-resource write can involve several API requests. Locking and persisting
-deployment state remain separate operations.
-
-Run `scripts/check proof` to compile the theorems, inspect their axiom
-dependencies, run [concrete examples](Checks.lean) and exercise the real
-approver and provider against a simulated API. The check rejects any
-axiom dependencies beyond Lean’s `propext` and `Quot.sound`.
+The publisher checks the release before requesting state. Under lock,
+[Lean](Worker.lean) permits only an unchanged production site or one
+Worker update with an unchanged custom domain. Only the bundle, assets,
+public variables, CPU or subrequest limits and compatibility date can change.
+No grant, cleanup, rename, protection or retention changes are allowed.
+An unchanged decision permits no writes. Before an asset session or upload,
+the provider rechecks the exact operation, target, digest, typed bindings
+and active version with preview and workers.dev URLs disabled. A denial,
+missing checker or malformed reply stops publication. Rerun after any
+amendment. The provider checks the live version and digest afterwards.
+State writes are separate.
 
 ## Trust boundary
 

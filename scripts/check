@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -147,7 +148,45 @@ def conformance(build):
             env=dict(env, SPELTER_TRIPLES=str(build / name)))
 
 
+def commands(path):
+    return re.findall(r"^```sh\n(.*?)^```", (ROOT / path).read_text(), re.M | re.S)
+
+
+def files_walkthrough(script):
+    with tempfile.TemporaryDirectory(prefix="spelter-files-") as directory:
+        root = Path(directory)
+        for name in ("Cargo.toml", "Cargo.lock"):
+            shutil.copyfile(ROOT / name, root / name)
+        (root / "crates").symlink_to(ROOT / "crates", target_is_directory=True)
+        project = root / "examples/files"
+        shutil.copytree(ROOT / "examples/files/src", project / "src")
+        shutil.copyfile(ROOT / "examples/files/Cargo.toml", project / "Cargo.toml")
+        env = dict(os.environ, SPELTER_DIR=str(root / "state"), TMPDIR=directory,
+                   PATH=str(built()) + os.pathsep + os.environ["PATH"], CARGO_TARGET_DIR=str(built().parent))
+        subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root, env=env, check=True)
+        assert not list(project.glob("target/files-example/*/*.txt"))
+
+
+def review():
+    run("cargo", "build", "--locked", "-p", "cargo-spelter", "-p", "links")
+    plan, apply, retry, remove, graph, query = commands("docs/approvals.md")
+    files_walkthrough(plan + apply + """
+jq -e '.effects | length == 2 and all(.action == "create")' "$review/result.json"
+""" + retry + """
+jq -e '.effects == [] and (.previous | length == 2)' "$review/retry.json"
+jq -e '.effects | length == 2 and all(.action == "delete")' "$review/remove.json"
+""" + remove)
+    env = dict(os.environ, PATH=str(built()) + os.pathsep + os.environ["PATH"])
+    row = subprocess.check_output(["bash", "-euo", "pipefail", "-c", "{ " + graph + "} >/dev/null\n" + query],
+                                  cwd=ROOT / "examples/links", env=env, text=True)
+    workload, field, source, line = row.strip().split("\t")
+    assert (workload, field) == ("redirect", "clicks.password"), row
+    assert source.endswith("links/src/storage.rs") and "password:" in (ROOT / source).read_text().splitlines()[int(line) - 1]
+
+
 def proof():
+    review()
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--test", "publisher", "--", "--ignored")
     check_lean("spelter-core", "Recovery", {
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
         "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "recreationNeedsPermission", "availability",
