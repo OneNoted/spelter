@@ -6,7 +6,7 @@ pub(crate) use components::log_group_name;
 use release::ALIAS;
 
 use crate::ownership::INSTANCE;
-use components::Components;
+use components::{Components, OwnedParameter};
 use release::{Draining, LONGEST_TIMEOUT};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
@@ -360,51 +360,44 @@ async fn sync_secrets(
     function: &str,
     secrets: &BTreeMap<String, serde_json::Value>,
     instance: &str,
-    owned: bool,
+    owned: Option<&OwnedParameter>,
 ) -> Result<Option<i64>> {
     let parameter = secrets_parameter(function);
     if secrets.is_empty() {
         return Ok(None);
     }
     let desired = serde_json::to_string(secrets)?;
-    let live = if owned {
-        let response = ssm
-            .get_parameter()
-            .name(&parameter)
-            .with_decryption(true)
-            .send()
-            .await
-            .map_err(|error| {
-                describe(&error).context(format!("reading the secrets of {function}"))
-            })?;
-        Some(
-            response
-                .parameter
-                .ok_or_else(|| Error::invalid("SSM omitted the parameter"))?,
-        )
-    } else {
-        None
-    };
-    if let Some(live) = &live
-        && live.value() == Some(desired.as_str())
-    {
-        return Ok(Some(live.version()));
-    }
-    let mut store = ssm
+    let store = ssm
         .put_parameter()
         .name(&parameter)
         .description("Secrets of a Lambda function deployed with spelter")
-        .value(desired)
-        .r#type(ParameterType::SecureString)
-        .overwrite(owned);
-    if !owned {
-        store = store.tags(
+        .value(&desired)
+        .r#type(ParameterType::SecureString);
+    let store = match owned {
+        Some(_) => {
+            let live = ssm
+                .get_parameter()
+                .name(&parameter)
+                .with_decryption(true)
+                .send()
+                .await
+                .map_err(|error| {
+                    describe(&error).context(format!("reading the secrets of {function}"))
+                })?
+                .parameter
+                .ok_or_else(|| Error::invalid("SSM omitted the parameter"))?;
+            if live.value() == Some(desired.as_str()) {
+                return Ok(Some(live.version()));
+            }
+            store.overwrite(true)
+        }
+        None => store.overwrite(false).tags(
             aws_sdk_ssm::types::Tag::builder()
                 .key(INSTANCE)
                 .value(instance)
                 .build()?,
-        );
-    }
+        ),
+    };
     let stored = store
         .send()
         .await
@@ -970,7 +963,7 @@ where
                 }
             }
         }
-        if parts.parameter {
+        if parts.parameter.is_some() {
             delete_secrets(&ssm, name).await?;
         }
         crate::logs::delete_unclaimed(&logs, name).await?;
@@ -1089,7 +1082,7 @@ impl<'a> Deploy<'a> {
     }
 
     async fn store_secrets(&mut self) -> Result<()> {
-        let owned = self.parts.parameter;
+        let owned = self.parts.parameter.as_ref();
         let stored = sync_secrets(&self.ssm, &self.name, &self.secrets, self.instance, owned);
         if let Some(version) = stored.await? {
             self.env
@@ -1241,7 +1234,7 @@ impl<'a> Deploy<'a> {
                 Error::not_ready(format!("the alias of {name} changed during the deploy"))
             })?;
         let shrink = policy_document(&self.widened.statements) != policy_document(&self.needed);
-        let unneeded = self.secrets.is_empty() && self.parts.parameter;
+        let unneeded = self.secrets.is_empty() && self.parts.parameter.is_some();
         let drained = alias
             .draining
             .as_ref()
