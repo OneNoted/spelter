@@ -134,7 +134,7 @@ pub(super) fn event(
     context.apiid = Some("local".into());
     context.domain_name = Some(DOMAIN.into());
     context.domain_prefix = Some("local".into());
-    context.time = Some(clock(now.as_secs()));
+    context.time = Some(clock(now.as_secs())?);
     context.time_epoch = now.as_millis() as i64;
     context.http = http;
     let mut event = ApiGatewayV2httpRequest::default();
@@ -207,29 +207,10 @@ pub(super) fn response(reply: &[u8]) -> Result<HttpResponse> {
 }
 
 /// A time as function URL events give it: `12/Mar/2020:19:03:58 +0000`.
-fn clock(seconds: u64) -> String {
-    let days = (seconds / 86_400) as i64;
-    let rest = seconds % 86_400;
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!(
-        "{day:02}/{}/{year}:{:02}:{:02}:{:02} +0000",
-        MONTHS[(month - 1) as usize],
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
+fn clock(seconds: u64) -> Result<String> {
+    let time = jiff::Timestamp::from_second(seconds.try_into()?)
+        .map_err(|e| Error::invalid(e.to_string()))?;
+    Ok(time.strftime("%d/%b/%Y:%H:%M:%S +0000").to_string())
 }
 
 #[cfg(test)]
@@ -238,8 +219,11 @@ mod tests {
 
     #[test]
     fn times_read_as_function_urls_write_them() {
-        assert_eq!(clock(1_583_348_638), "04/Mar/2020:19:03:58 +0000");
-        assert_eq!(clock(0), "01/Jan/1970:00:00:00 +0000");
+        assert_eq!(clock(1_583_348_638).unwrap(), "04/Mar/2020:19:03:58 +0000");
+        assert_eq!(clock(0).unwrap(), "01/Jan/1970:00:00:00 +0000");
+        assert_eq!(clock(1_709_164_800).unwrap(), "29/Feb/2024:00:00:00 +0000");
+        assert!(clock(253_402_300_800).is_err());
+        assert!(clock(u64::MAX).is_err());
     }
 
     #[test]

@@ -4034,6 +4034,7 @@ dependencies = [
  "aws-smithy-types",
  "axum",
  "base64 0.22.1",
+ "jiff",
  "lambda_http",
  "lambda_runtime",
  "md-5",
