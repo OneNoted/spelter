@@ -100,6 +100,8 @@ pub struct Kill {
 }
 
 fn cut(config: &aws_config::SdkConfig, calls: isize, after: Option<&str>) -> Kill {
+    // The SDK's rustls client loads the emulator certificate from SSL_CERT_FILE.
+    // https://docs.rs/rustls-native-certs/latest/rustls_native_certs/
     let inner = config.http_client().unwrap_or_else(|| {
         use aws_smithy_http_client::tls;
         aws_smithy_http_client::Builder::new()
@@ -183,6 +185,8 @@ pub async fn managed_logging(iam: &aws_sdk_iam::Client, role: &str) -> Result<bo
     }))
 }
 
+// IAM percent-encodes the policy document in GetRolePolicy responses.
+// https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetRolePolicy.html
 pub(super) fn percent_decode(text: &str) -> String {
     percent_encoding::percent_decode_str(text)
         .decode_utf8_lossy()

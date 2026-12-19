@@ -11,6 +11,8 @@ const env = {
   REPOSITORY: "acme/site", REPOSITORY_ID: "23", OWNER_ID: "42", STACK: "site", STAGE: "prod",
   DB: { prepare(sql) {
     return { bind(...args) {
+      // D1 binds ?1 to the first argument even when ?2 appears first in the SQL.
+      // https://developers.cloudflare.com/d1/worker-api/prepared-statements/#bind
       const params = Object.fromEntries(args.map((v, i) => ["?" + (i + 1), v]))
       return { all: () => ({ success: true, results: db.prepare(sql).all(params) }) }
     } }

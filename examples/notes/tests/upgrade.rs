@@ -222,6 +222,8 @@ async fn upgrade() -> Result<()> {
             (true, Reached::Startable)
         );
         assert!(kill::managed_logging(&iam, &function).await?);
+        // CloudWatch creates the default log group on the first invocation, which the emulator skips.
+        // https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-loggroups.html
         let lambda_made = calls % 2 == 1;
         if lambda_made {
             logs.create_log_group()

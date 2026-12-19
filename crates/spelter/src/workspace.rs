@@ -127,6 +127,8 @@ impl CargoWorkspace {
     pub fn runtime_build(&self, command: &mut Command) {
         spelter_core::cargo_environment(command);
         spelter_core::cargo_output_directory(command, &self.target_directory());
+        // Cargo uses only the first source of rustflags (encoded, plain, target, build).
+        // https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags
         if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
             let mut flags: Vec<&str> = encoded
                 .split('\x1f')
