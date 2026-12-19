@@ -22,30 +22,6 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}-{}", std::process::id(), nanos % 1_000_000)
 }
 
-/// IAM returns policy documents percent-encoded.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let hex = (bytes[index] == b'%')
-            .then(|| text.get(index + 1..index + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match hex {
-            Some(byte) => {
-                decoded.push(byte);
-                index += 3;
-            }
-            None => {
-                decoded.push(bytes[index]);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&decoded).into_owned()
-}
-
 /// Every `(action, resource)` pair the function's role is allowed.
 async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, String)> {
     let policy = iam
@@ -56,7 +32,7 @@ async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, String)>
         .await
         .unwrap();
     let document: Value =
-        spelter::serde_json::from_str(&percent_decode(policy.policy_document())).unwrap();
+        spelter::serde_json::from_str(&kill::percent_decode(policy.policy_document())).unwrap();
     let mut pairs = Vec::new();
     for statement in document["Statement"].as_array().unwrap() {
         assert_eq!(statement["Effect"], "Allow");

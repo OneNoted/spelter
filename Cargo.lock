@@ -2812,6 +2812,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "base64 0.22.1",
+ "percent-encoding",
  "spelter",
  "spelter-aws",
  "tokio",
