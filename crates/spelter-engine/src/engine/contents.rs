@@ -891,6 +891,52 @@ fn deletions(change: &Change) -> impl Iterator<Item = &crate::Removal> {
         .filter(|removal| removal.disposition != Disposition::Retain)
 }
 
+fn planned<'a>(
+    claims: &Claims,
+    resource: &spelter_core::Resource,
+    decision: &'a Decided,
+    declared: bool,
+) -> Option<(Place, Kept, &'a Sealed)> {
+    let inputs = decision.expect.as_ref()?;
+    if resource.lookup || resource.kind == spelter_core::ACTION {
+        return None;
+    }
+    let key = claims
+        .planned
+        .get(&resource.id)
+        .cloned()
+        .unwrap_or_else(|| decision.instance.clone());
+    let place = claims.destination(&resource.kind, &resource.provider);
+    let kept = Kept {
+        id: resource.id.clone(),
+        declared,
+        retains: resource.on_removal.retains(),
+        protected: resource.protect,
+    };
+    Some(((place, key), kept, &inputs.props))
+}
+
+fn recorded(claims: &Claims, row: &Row, old: Option<&spelter_core::Retired>) -> (Place, Kept) {
+    let now = row.current();
+    let (instance, config, place) = match old {
+        Some(g) => (g.instance(), g.provider(), g.destination()),
+        None => (now.instance(), now.provider(), now.destination()),
+    };
+    let key = claims
+        .address(row, instance)
+        .unwrap_or_else(|| instance.to_owned());
+    let place = place
+        .map(str::to_owned)
+        .or_else(|| claims.destination(row.kind(), config));
+    let kept = Kept {
+        id: row.id().to_owned(),
+        declared: false,
+        retains: row.retain(),
+        protected: row.protect(),
+    };
+    ((place, key), kept)
+}
+
 /// Every address the plan keeps, with the resource that keeps it: what the
 /// program declares, and every recorded generation the plan does not
 /// delete, whether it retains it, forgets it or leaves it alone.
@@ -903,52 +949,18 @@ fn kept(
 ) -> BTreeMap<Place, Kept> {
     let mut kept = BTreeMap::new();
     for (resource, decision) in document.resources.iter().zip(decided) {
-        // Unresolved inputs have no address to keep yet.
-        if resource.lookup || resource.kind == spelter_core::ACTION || decision.expect.is_none() {
-            continue;
+        if let Some((place, holder, _)) = planned(claims, resource, decision, true) {
+            kept.insert(place, holder);
         }
-        let key = claims
-            .planned
-            .get(&resource.id)
-            .cloned()
-            .unwrap_or_else(|| decision.instance.clone());
-        let place = claims.destination(&resource.kind, &resource.provider);
-        kept.insert(
-            (place, key),
-            Kept {
-                id: resource.id.clone(),
-                declared: true,
-                retains: resource.on_removal.retains(),
-                protected: resource.protect,
-            },
-        );
     }
     for row in rows.values() {
-        let current = std::iter::once((
-            row.current().instance(),
-            row.current().provider(),
-            row.current().destination(),
-        ));
-        let retired = row
-            .retired()
-            .iter()
-            .map(|old| (old.instance(), old.provider(), old.destination()));
-        for (instance, config, place) in current.chain(retired) {
+        for old in std::iter::once(None).chain(row.retired().iter().map(Some)) {
+            let instance = old.map_or_else(|| row.current().instance(), |g| g.instance());
             if deleted.contains(&(row.id().to_owned(), instance.to_owned())) {
                 continue;
             }
-            let key = claims
-                .address(row, instance)
-                .unwrap_or_else(|| instance.to_owned());
-            let place = place
-                .map(str::to_owned)
-                .or_else(|| claims.destination(row.kind(), config));
-            kept.entry((place, key)).or_insert_with(|| Kept {
-                id: row.id().to_owned(),
-                declared: false,
-                retains: row.retain(),
-                protected: row.protect(),
-            });
+            let (place, holder) = recorded(claims, row, old);
+            kept.entry(place).or_insert(holder);
         }
     }
     kept
@@ -980,30 +992,16 @@ fn later(
 ) -> BTreeMap<Place, Later> {
     let mut later = BTreeMap::new();
     for (index, (resource, decision)) in document.resources.iter().zip(decided).enumerate() {
-        let Some(inputs) = decision.expect.as_ref() else {
+        let Some((place, kept, props)) = planned(claims, resource, decision, false) else {
             continue;
         };
-        if resource.lookup || resource.kind == spelter_core::ACTION {
-            continue;
-        }
-        let key = claims
-            .planned
-            .get(&resource.id)
-            .cloned()
-            .unwrap_or_else(|| decision.instance.clone());
-        let place = claims.destination(&resource.kind, &resource.provider);
         later.insert(
-            (place, key),
+            place,
             Later {
-                kept: Kept {
-                    id: resource.id.clone(),
-                    declared: false,
-                    retains: resource.on_removal.retains(),
-                    protected: resource.protect,
-                },
+                kept,
                 change: Some(index),
                 instance: decision.instance.clone(),
-                props: inputs.props.clone(),
+                props: props.clone(),
                 provider: resource.provider.clone(),
                 consent: resource.on_removal == OnRemoval::Destroy,
             },
@@ -1013,26 +1011,14 @@ fn later(
     // with the stage by what state records.
     let planned: BTreeSet<&str> = changes.iter().map(|change| change.id.as_str()).collect();
     for row in rows.values().filter(|row| !planned.contains(row.id())) {
-        let instance = row.current().instance();
-        let key = claims
-            .address(row, instance)
-            .unwrap_or_else(|| instance.to_owned());
-        let place = row
-            .current()
-            .destination()
-            .map(str::to_owned)
-            .or_else(|| claims.destination(row.kind(), row.current().provider()));
-        later.entry((place, key)).or_insert_with(|| Later {
-            kept: Kept {
-                id: row.id().to_owned(),
-                declared: false,
-                retains: row.retain(),
-                protected: row.protect(),
-            },
+        let current = row.current();
+        let (place, kept) = recorded(claims, row, None);
+        later.entry(place).or_insert_with(|| Later {
+            kept,
             change: None,
-            instance: instance.to_owned(),
-            props: row.current().inputs().props.clone(),
-            provider: row.current().provider().clone(),
+            instance: current.instance().to_owned(),
+            props: current.inputs().props.clone(),
+            provider: current.provider().clone(),
             consent: row.on_removal() == OnRemoval::Destroy,
         });
     }
