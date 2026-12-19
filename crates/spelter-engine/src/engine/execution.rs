@@ -594,6 +594,7 @@ impl Engine<'_> {
                 let mut archive = spelter_core::StateArchive::empty(&stack, &stage);
                 archive.set_key(key);
                 archive.rows = initial.clone();
+                archive.outputs = self.state.outputs(&stack, &stage).await?;
                 writer.replace_stage(&archive).await?;
             } else {
                 writer.put_key(&key).await?;

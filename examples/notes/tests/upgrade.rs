@@ -240,18 +240,9 @@ async fn upgrade() -> Result<()> {
         let options = Options::stage(&stage);
         deploy_earlier(&stage);
         let app = now(config.clone());
-        let error = app.export_state(&options).await.unwrap_err();
-        assert!(error.to_string().contains("earlier build"), "{error}");
-        let path = PathBuf::from(std::env::var_os("SPELTER_DIR").unwrap())
-            .join("state/notes")
-            .join(&stage)
-            .join("resources/Api.json");
-        let mut row: Value = spelter::serde_json::from_slice(&std::fs::read(&path)?)?;
-        let instance = row["current"]["instance"].as_str().unwrap().to_owned();
-        let token = &mut row["current"]["inputs"]["given"]["token"]["wiring"];
-        assert!(token.take()["$sealed"].is_string());
-        std::fs::write(path, spelter::serde_json::to_vec(&row)?)?;
-        app.protect_state(&options).await?;
+        let before = app.export_state(&options).await?;
+        assert!(before.key.is_none());
+        let instance = before.rows["Api"].current().instance().to_owned();
         let prefix = format!("notes-Api-{}-", stage.replace('_', "-"));
         let function = kill::function_named(&lambda_client, &prefix)
             .await?

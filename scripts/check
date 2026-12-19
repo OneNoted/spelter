@@ -2,8 +2,8 @@
 """Check Spelter with private local services. Select a suite to run it alone."""
 import argparse
 import os
-import secrets
 import re
+import secrets
 import shlex
 import subprocess
 import tempfile

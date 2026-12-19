@@ -68,7 +68,11 @@ fn scratch_runtime() -> Result<&'static Runtime> {
         return Ok(runtime);
     }
     let key = scratch_key()?;
-    Ok(LOCAL.get_or_init(|| runtime().state_key(key)))
+    Ok(LOCAL.get_or_init(|| {
+        let mut runtime = runtime().state_key(key);
+        runtime.state_context = Some("App::deploy_dev uses a process-local key. Reuse the original process or pass a fresh private store. For reuse across processes use App::deploy_dev_cached".into());
+        runtime
+    }))
 }
 
 fn cached_runtime(directory: &Path) -> Result<Runtime> {
@@ -204,7 +208,7 @@ impl App {
         state: &dyn StateStore,
     ) -> Result<Deployment> {
         self.deploy_dev_with(stage, provider, state, scratch_runtime()?)
-            .await.context("App::deploy_dev uses a process-local key. If the store cannot be opened, reuse the original process or pass a fresh private store. For reuse across processes use App::deploy_dev_cached")
+            .await
     }
 
     pub async fn deploy_dev_cached<P: crate::Manages>(
@@ -227,17 +231,15 @@ impl App {
         let root = directory.join("state");
         let state = LocalState::new(&root);
         let path = root.join(&self.name).join(stage);
-        let advice = || {
-            format!(
-                "Dev cache {}. If it cannot be opened and you only ran local tools, delete that directory. Otherwise stop. Its state may track remote objects",
-                path.display()
-            )
-        };
-        let runtime = cached_runtime(keys)
-            .with_context(|| format!("opening the dev key in {}. {}", keys.display(), advice()))?;
+        let advice = format!(
+            "Dev cache {}. If you only ran local tools, delete that directory. Otherwise stop. Its state may track remote objects",
+            path.display()
+        );
+        let mut runtime = cached_runtime(keys)
+            .with_context(|| format!("opening the dev key in {}. {advice}", keys.display()))?;
+        runtime.state_context = Some(advice);
         self.deploy_dev_with(stage, provider, &state, &runtime)
             .await
-            .with_context(advice)
     }
 
     async fn deploy_dev_with<P: crate::Manages>(
@@ -644,24 +646,6 @@ impl App {
         }
         self.inspect_state(options, &archive);
         Ok(archive.key.map(|k| (k.source, k.wrapped_at)))
-    }
-
-    /// Bring a trusted, existing stage under its first wrapping source.
-    pub async fn protect_state(&self, options: &Options) -> Result<()> {
-        options.require_full("state protect")?;
-        if options.stage.is_none() {
-            return Err(Error::invalid("state protect requires an explicit --stage"));
-        }
-        let stage = self.stage(options)?;
-        let state = self.deploy.state.as_ref();
-        state
-            .lock(&self.name, &stage)
-            .await?
-            .run(async |writer| {
-                let archive = self.snapshot(state, &stage).await?;
-                self.deploy.runtime.protect(writer, archive).await
-            })
-            .await
     }
 
     async fn rotate(

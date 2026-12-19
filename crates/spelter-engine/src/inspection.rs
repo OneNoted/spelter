@@ -30,20 +30,11 @@ pub struct AccessChange {
 
 impl AccessChange {
     pub(crate) fn compare(
-        previous: Option<&spelter_core::Generation>,
-        resource: Option<&Resource>,
+        before: Option<AccessReport>,
         after: Option<AccessReport>,
         unresolved: bool,
         retargeted: bool,
     ) -> Option<Self> {
-        let before = previous.map(|row| {
-            AccessReport::from_inputs(
-                row.inputs(),
-                row.access().map(ToOwned::to_owned),
-                row.secret_inputs().clone(),
-                &previous_text(row, resource),
-            )
-        });
         let empty = |a: &AccessReport| {
             a.bindings.is_empty()
                 && a.secrets.is_empty()
@@ -103,45 +94,21 @@ pub struct AccessReport {
 pub(crate) fn name_secrets_in_grants(
     grants: &mut [crate::plan::GrantChange],
     resource: Option<&Resource>,
-    previous: Option<&spelter_core::Generation>,
+    before: Option<&AccessReport>,
 ) {
-    fn rename(value: &mut Value, pointer: &str, name: &dyn Fn(&str) -> String) {
-        match value {
-            Value::Object(map) => {
-                for (key, child) in map {
-                    let escaped = key.replace('~', "~0").replace('/', "~1");
-                    rename(child, &format!("{pointer}/{escaped}"), name);
-                }
-            }
-            Value::Array(items) => {
-                for (index, child) in items.iter_mut().enumerate() {
-                    rename(child, &format!("{pointer}/{index}"), name);
-                }
-            }
-            Value::String(text) if text == crate::SECRET => *text = name(pointer),
-            _ => {}
-        }
-    }
     let now = resource.map(|r| (r.secret_inputs(), joined_in_permissions(r)));
-    let named_now = |pointer: &str| match &now {
-        Some((secrets, joined)) => permission_at(pointer, secrets, joined),
-        None => crate::SECRET.to_owned(),
-    };
-    let prior = previous.map(|old| (old.secret_inputs(), previous_text(old, resource)));
-    let named_before = |pointer: &str| match &prior {
-        Some((secrets, text)) => permission_at(pointer, secrets, text),
-        None => crate::SECRET.to_owned(),
-    };
     for grant in grants {
-        let escaped = grant.field.replace('~', "~0").replace('/', "~1");
-        let pointer = format!("/given/{escaped}/allow");
-        if grant.kind == crate::plan::GrantKind::Revoked {
-            rename(&mut grant.allow, &pointer, &named_before);
-        } else {
-            rename(&mut grant.allow, &pointer, &named_now);
+        if let Some(old) = before.and_then(|report| report.bindings.get(&grant.field)) {
+            if grant.kind == crate::plan::GrantKind::Revoked {
+                grant.allow = old.clone();
+                continue;
+            }
+            if grant.previous_allow.is_some() {
+                grant.previous_allow = Some(old.clone());
+            }
         }
-        if let Some(previous) = &mut grant.previous_allow {
-            rename(previous, &pointer, &named_before);
+        if let Some((secrets, text)) = &now {
+            name_statement(&mut grant.allow, &grant.field, secrets, text);
         }
     }
 }
@@ -194,10 +161,10 @@ pub(crate) fn secret_at(pointer: &str, secrets: &BTreeSet<SecretUse>) -> String 
     spelter_core::shown::secret(names)
 }
 
-fn previous_text(
+pub(crate) fn previous_access(
     old: &spelter_core::Generation,
     resource: Option<&Resource>,
-) -> BTreeMap<String, String> {
+) -> AccessReport {
     let mut text = old.permission_text().clone();
     if let Some(resource) = resource {
         for pointer in joined_in_permissions(resource).into_keys() {
@@ -211,50 +178,34 @@ fn previous_text(
             }
         }
     }
-    text
+    AccessReport::from_inputs(
+        old.inputs(),
+        old.access().cloned(),
+        old.secret_inputs().clone(),
+        &text,
+    )
 }
 
-fn permission_at(
-    pointer: &str,
+fn name_statement(
+    value: &mut Value,
+    field: &str,
     secrets: &BTreeSet<SecretUse>,
     joined: &BTreeMap<String, String>,
-) -> String {
-    joined
-        .get(pointer)
-        .cloned()
-        .unwrap_or_else(|| secret_at(pointer, secrets))
-}
-
-fn public_named(
-    value: &Sealed,
-    pointer: &str,
-    secrets: &BTreeSet<SecretUse>,
-    joined: &BTreeMap<String, String>,
-) -> Value {
-    match value {
-        Tree::Map(map) => Value::Object(
-            map.iter()
-                .map(|(key, child)| {
-                    let escaped = key.replace('~', "~0").replace('/', "~1");
-                    (
-                        key.clone(),
-                        public_named(child, &format!("{pointer}/{escaped}"), secrets, joined),
-                    )
-                })
-                .collect(),
-        ),
-        Tree::List(items) => Value::Array(
-            items
-                .iter()
-                .enumerate()
-                .map(|(index, child)| {
-                    public_named(child, &format!("{pointer}/{index}"), secrets, joined)
-                })
-                .collect(),
-        ),
-        Tree::Leaf(_) => Value::String(permission_at(pointer, secrets, joined)),
-        Tree::String(text) => Value::String(spelter_core::shown::literal(text)),
-        plain => public(plain),
+) {
+    let field = field.replace('~', "~0").replace('/', "~1");
+    let prefix = format!("/given/{field}/allow");
+    for pointer in secrets.iter().map(|s| &s.pointer).chain(joined.keys()) {
+        if let Some(path) = pointer.strip_prefix(&prefix)
+            && let Some(slot) = value.pointer_mut(path)
+            && slot == crate::SECRET
+        {
+            *slot = Value::String(
+                joined
+                    .get(pointer)
+                    .cloned()
+                    .unwrap_or_else(|| secret_at(pointer, secrets)),
+            );
+        }
     }
 }
 
@@ -283,12 +234,10 @@ impl AccessReport {
                 .given
                 .iter()
                 .map(|(field, g)| {
-                    let escaped = field.replace('~', "~0").replace('/', "~1");
-                    let pointer = format!("/given/{escaped}/allow");
-                    (
-                        field.clone(),
-                        public_named(&g.allow, &pointer, &secrets, joined),
-                    )
+                    let mut allow =
+                        crate::seal::shown(&g.allow, &mut |_| Value::from(crate::SECRET));
+                    name_statement(&mut allow, field, &secrets, joined);
+                    (field.clone(), allow)
                 })
                 .collect(),
             secrets,

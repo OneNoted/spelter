@@ -126,6 +126,7 @@ struct Terminal<'a> {
     stack: &'a str,
     color: bool,
     yes: bool,
+    json: bool,
     question: &'static str,
     declined: AtomicBool,
 }
@@ -133,6 +134,12 @@ struct Terminal<'a> {
 impl Approver for Terminal<'_> {
     fn plan<'a>(&'a self, plan: &'a Plan) -> BoxFuture<'a, bool> {
         Box::pin(async move {
+            if self.json {
+                if plan.first_key {
+                    eprintln!("{}", Plan::FIRST_KEY);
+                }
+                return self.yes;
+            }
             if !display_plan(|out| write_plan(out, self.stack, plan, self.color)) {
                 return false;
             }
@@ -147,14 +154,16 @@ impl Approver for Terminal<'_> {
 
     fn amendment<'a>(&'a self, amendment: Amendment<'a>) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            if !display_plan(|out| {
-                writeln!(out, "\n{}\n", amended(&amendment))?;
-                writeln!(
-                    out,
-                    "{}",
-                    amendment.now.render_with(self.color, crate::advice::rust)
-                )
-            }) {
+            if self.json
+                || !display_plan(|out| {
+                    writeln!(out, "\n{}\n", amended(&amendment))?;
+                    writeln!(
+                        out,
+                        "{}",
+                        amendment.now.render_with(self.color, crate::advice::rust)
+                    )
+                })
+            {
                 return false;
             }
             if self.yes {
@@ -582,25 +591,26 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-            if json {
-                if !yes {
-                    return Err(Error::invalid("deploy --json requires --yes or --dry-run"));
-                }
-                let result = app.deploy_with(&options, &Silent, &ApprovePlanned).await?;
-                deployment_json(app, &options, result)?;
-                return Ok(ExitCode::SUCCESS);
-            }
             let terminal = Terminal {
                 stack: app.name(),
                 color,
                 yes,
+                json,
                 question: "Proceed?",
                 declined: AtomicBool::new(false),
             };
-            let result = app.deploy_with(&options, &console, &terminal).await;
+            if json && !yes {
+                return Err(Error::invalid("deploy --json requires --yes or --dry-run"));
+            }
+            let reporter: &dyn Reporter = if json { &Silent } else { &console };
+            let result = app.deploy_with(&options, reporter, &terminal).await;
             let Some(deployment) = cancelled(&terminal, result)? else {
                 return Ok(ExitCode::FAILURE);
             };
+            if json {
+                deployment_json(app, &options, deployment)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let outputs = deployment.outputs.redacted();
             if outputs
                 .as_object()
@@ -648,6 +658,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 stack: app.name(),
                 color,
                 yes,
+                json,
                 question: "Delete these resources?",
                 declined: AtomicBool::new(false),
             };
@@ -730,21 +741,6 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             }
         }
         Command::State { command } => match command.unwrap_or(StateCommand::Protection) {
-            StateCommand::Protect { yes } => {
-                let stage = options
-                    .stage
-                    .as_deref()
-                    .ok_or_else(|| Error::invalid("state protect requires an explicit --stage"))?;
-                let question = format!(
-                    "Give stage {stage} its first key? If it ever had a key, restore a complete protected backup instead."
-                );
-                if yes {
-                    eprintln!("{question}");
-                } else if !ask(&question) {
-                    return Ok(ExitCode::FAILURE);
-                }
-                app.protect_state(&options).await?;
-            }
             StateCommand::Protection => {
                 let info = app.state_protection(&options).await?;
                 let metadata = match info {
@@ -969,6 +965,7 @@ mod tests {
                 "{stdout} {stderr}"
             );
             assert!(stdout.contains("passphrase") && stdout.contains("wrapped_at"));
+            assert!(stdout.contains(Plan::FIRST_KEY), "{stdout}");
             return Ok(());
         }
         struct Original;
@@ -984,17 +981,15 @@ mod tests {
         let mut original = stack()
             .state_passphrase::<Original>()
             .program(|_| async { Ok(()) });
-        assert!(
-            execute(
-                &mut original,
-                Cli::parse_from(["app", "state", "protect", "--yes"]),
-                false
-            )
-            .await
-            .is_err()
-        );
-        let protect = Cli::parse_from(["app", "state", "protect", "--stage", "unit", "--yes"]);
-        execute(&mut original, protect, false).await?;
+        stack()
+            .program(|cx| async move {
+                cx.action("Once", 0, |n: i32| async move { Ok(n) });
+                Ok(())
+            })
+            .deploy(&opts)
+            .await?;
+        let deploy = Cli::parse_from(["app", "deploy", "--stage", "unit", "--yes"]);
+        execute(&mut original, deploy, false).await?;
         let before = original.export_state(&opts).await?;
         let kdf = &before.key.as_ref().unwrap().payload["kdf"];
         assert_eq!(kdf["algorithm"], "argon2id");
@@ -1048,6 +1043,7 @@ mod tests {
             stack: "test",
             color: false,
             yes: true,
+            json: false,
             question: "Proceed?",
             declined: AtomicBool::new(false),
         };

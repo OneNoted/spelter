@@ -332,15 +332,20 @@ it again before the first write and refuses a changed value. The in-memory
 plan and saved approval retain fingerprints. Resolution still handles
 the plaintext transiently.
 
-A stage that holds a secret needs a key. Configure a key source before
-using a supplied secret in any input or output, or declaring a resource
-with secret attributes. Without a source, Spelter refuses those declarations
-before calling a provider or writing state. A stage without secrets can
-use plain state. Dev sessions use their own scratch key.
+A deploy that uses a secret needs a key. Configure a key source for secret
+inputs, outputs or resource attributes. Without one, Spelter stops before
+calling a provider or writing state. A partial deploy that uses no secrets
+can use plain state. Dev sessions use their own scratch key.
 
-If the stage holds secret data but has no key record, stop. If an earlier
-build wrote it without a key, use that build to destroy the stage or to
-remove its secrets first. Otherwise restore a complete protected backup.
+On a plain stage, the first plan with a key source prepares an envelope.
+A saved plan carries it. Deploy installs it, even on an existing stage.
+If the stage has rows, the plan warns you. If it had a key before, stop
+and restore a complete protected backup.
+
+Spelter ignores old `v1:` fingerprints. The plan shows an update and
+deploy sends the supplied secret again. If the stage holds secret
+fingerprints or encrypted records but has no key record, restore a
+complete protected backup.
 
 Code reads a declared secret through a `spelter::SecretValue<S>` field of
 the struct its handler is given, on every host. It dereferences to a
@@ -389,14 +394,6 @@ Generate an independent random 256-bit key each time. Return only public
 parameters and ciphertext in the payload. The default `public_error`
 discards source diagnostics. Override it only with sanitized messages.
 
-A new stage uses the configured source from its first write. The first
-plan prepares an envelope without installing it. A saved first plan
-carries that envelope. Keep the key source configured in the program.
-It tells the deployer to require an envelope on **every populated stage**,
-even one holding only public data. If a protected stage loses its envelope, stop
-deployments and restore a complete protected backup. If an older writer
-exposed fingerprints, rotate those secrets too.
-
 Dev and credential-free builds use their own random keys. Use
 `.key_source_with(move || aws.kms(arn))` to defer even constructing a
 source. Rust evaluates arguments to `.key_source(source)` and
@@ -412,14 +409,6 @@ delete the stage directory named in the error. Otherwise stop. The cache
 may track remote objects that deletion would leave unmanaged. Treat
 the whole cache as private. Ordinary named deployments, including
 `deploy --local`, still use the configured source.
-
-#### Giving a plain stage its first key
-
-Configure a source, then run `cargo spelter state protect --stage prod`.
-Under the lock, Spelter checks that the stage has no key, fingerprints
-or encrypted records and installs the envelope in one write. A deploy
-never gives a populated stage its first key. If the stage ever had one,
-restore a complete protected backup instead.
 
 Declare provider-generated values as direct `Secret<T>` or
 `Option<Secret<T>>` fields of a `#[spelter::attrs]` struct. The engine
@@ -509,7 +498,7 @@ can leave a mixture of two stages. Keep the sources needed for backups.
 | Guarantee | Test |
 | --- | --- |
 | The local marker and archive must agree with the envelope, including during row replacement. The old numeric reader rejects the protected format. PostgreSQL also versions a key-only stage. | `protected_format_blocks_old_readers_even_without_rows`, `protected_row_replacement_keeps_the_archive_barrier_during_recovery`, `postgres_requires_a_versioned_key_even_without_resources` |
-| Secrets require a source. Plain stages need explicit protection before using one. A lost key stops writes. | `supplied_secrets_require_a_key_before_planning_or_writing`, `nonempty_unkeyed_stages_stop_before_source_contact`, `first_protection_is_atomic_and_missing_records_stop_all_writes` |
+| A first key on existing rows gets a warning. A missing key stops writes if protected values remain. | `supplied_secrets_require_a_key_before_planning_or_writing`, `first_protection_is_atomic_and_missing_records_stop_all_writes` |
 | Drift, repair, export and rewrap authenticate output seals even with no resources. Rewrap checks before contacting the destination. | `drift_and_export_authenticate_outputs_even_without_rows` |
 | The first protected cycle records both reservations and the envelope before provider writes. Saved first deploys install the reviewed envelope. Changing the reviewed key or installation state fails the corresponding approval check. | `the_first_protected_deploy_commits_both_reservations_with_the_key`, `a_saved_unkeyed_first_deploy_cannot_install_a_source`, `approval_and_in_memory_apply_check_the_exact_key_transition` |
 | A different resource ID fails authentication for both records and fingerprints even when the instance travels with the data. Empty instances and duplicates across rows or within a row are refused. | `relabelled_records_fail_even_when_the_original_row_is_gone`, `histories_refuse_repeated_instances_before_a_move` |
@@ -718,7 +707,7 @@ refused rows on standard error. Prefer a trusted backup. To give up
 management, run `cargo spelter state delete ID --stage prod`. Check every
 current and retired object and revoke any old credential still live.
 If the resource is still declared and its object exists, the next plan
-asks you to take it back with `deploy --adopt`.
+or deploy asks you to take it back with `deploy --adopt`.
 
 A missing generator blocks its consumers. Forget each named consumer,
 then run `cargo spelter deploy --adopt --stage prod`. If creating the

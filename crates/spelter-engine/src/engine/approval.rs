@@ -237,6 +237,8 @@ struct Review {
     imports: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<spelter_core::WrappedKey>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    first_key: bool,
     secrets: BTreeMap<String, Sealed>,
     resources: BTreeMap<String, Pin>,
     cleanup: Vec<AuthorizedEffect>,
@@ -315,7 +317,13 @@ impl SavedPlan {
 
     /// [`SavedPlan::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&crate::Advice) -> String) -> String {
-        crate::plan::render_changes(&self.review.changes, color, self.is_partial(), advise)
+        crate::plan::render_changes(
+            &self.review.changes,
+            color,
+            self.is_partial(),
+            self.review.first_key,
+            advise,
+        )
     }
 
     pub fn changes(&self) -> &[Change] {
@@ -572,6 +580,7 @@ impl Engine<'_> {
             base,
             imports: fingerprint(&work.imports.iter().collect::<Vec<_>>())?,
             key: work.key.clone(),
+            first_key: plan.first_key,
             secrets: work.secret_pins.clone(),
             resources,
             cleanup,
@@ -720,6 +729,7 @@ impl SavedPlan {
             || candidate.destroy != saved.destroy
             || candidate.executable != saved.executable
             || candidate.key != saved.key
+            || (candidate.first_key && !saved.first_key)
             || candidate.secrets != saved.secrets
         {
             return Err(Error::conflict("deployment context changed since review"));
@@ -936,17 +946,19 @@ mod key_tests {
             let Tree::Leaf(seal) = &pins["token"] else {
                 panic!()
             };
-            assert!(
-                runtime
-                    .matches(seal, &value, Location::Source("token"), &[])
-                    .unwrap()
+            let keys = runtime.keys.as_ref().unwrap();
+            let digest = keys.open(seal, Location::Source("token"), &[]).unwrap();
+            assert_eq!(
+                digest.as_slice(),
+                ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(&value).unwrap())
+                    .as_ref()
             );
             for wrong in [
                 Location::Source("other"),
                 Location::Outputs,
                 Location::Inputs("Site", "token"),
             ] {
-                assert!(runtime.matches(seal, &value, wrong, &[]).is_err());
+                assert!(keys.open(seal, wrong, &[]).is_err());
             }
         });
     }

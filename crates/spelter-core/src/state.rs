@@ -1044,7 +1044,7 @@ impl StateArchive {
 
     pub fn missing_key() -> Error {
         Error::invalid(
-            "This stage holds secret data but has no key record. If an earlier build wrote it without a key, use that build to destroy the stage or to remove its secrets first. Otherwise restore a complete protected backup.",
+            "This stage holds secret fingerprints or encrypted records but has no key record. Restore a complete protected backup.",
         )
     }
 
@@ -1156,7 +1156,7 @@ impl StateArchive {
                 ));
             }
         }
-        question.push_str(" If the resource is still declared and its object exists, the next plan asks you to take it back with deploy --adopt. Continue?");
+        question.push_str(" If the resource is still declared and its object exists, the next plan or deploy asks you to take it back with deploy --adopt. Continue?");
         Ok(question)
     }
 
@@ -2378,6 +2378,42 @@ mod tests {
             .unwrap();
             assert_eq!(replaced.on_removal(), on_removal, "replace");
         }
+    }
+
+    #[test]
+    fn a_resume_never_marks_a_second_generation_for_deletion_first() {
+        let resume = |generation, delete_first| Transition::Resume {
+            delete_first,
+            generation,
+            on_removal: OnRemoval::Delete,
+            protect: false,
+        };
+        let reissued = step(Some(&created()), resume(generation("two"), true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reissued
+                .retired
+                .iter()
+                .filter(|old| old.delete_first)
+                .count(),
+            1
+        );
+        assert!(step(Some(&reissued), resume(generation("three"), true)).is_err());
+        let same = step(Some(&reissued), resume(generation("two"), true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            same.retired.iter().filter(|old| old.delete_first).count(),
+            1
+        );
+        let later = step(Some(&reissued), resume(generation("three"), false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            later.retired.iter().filter(|old| old.delete_first).count(),
+            1
+        );
     }
 
     #[test]
