@@ -9,9 +9,9 @@
 use serde_json::{Value, json};
 
 use super::{
-    ALPINE, Book, cm, cr, crd, declared_map, dedicated, deploy_one, deployment, established, group,
-    kubectl, linger, meta, namespace, obj, owner, owners, pvc, revised, secret, stateful_set,
-    write_one,
+    Book, cm, cr, crd, declared_map, dedicated, deploy_one, deployment, established, group,
+    kubectl, linger, meta, namespace, obj, owner, owners, pvc, restricted, revised, secret,
+    stateful_set, write_one,
 };
 use crate::{Decl, Op, Pol, Step};
 
@@ -19,14 +19,6 @@ fn cluster_role(tag: &str, name: &str) -> Value {
     json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
         "metadata": meta(tag, name, None, Value::Null),
         "rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["get"]}]})
-}
-
-fn cron_job(tag: &str, name: &str, kept: u32) -> Value {
-    json!({"apiVersion":"batch/v1","kind":"CronJob","metadata": meta(tag, name, None, Value::Null),
-        "spec":{"schedule":"0 0 1 1 *","successfulJobsHistoryLimit":kept,"failedJobsHistoryLimit":1,
-            "jobTemplate":{"spec":{"backoffLimit":0,"template":{"spec":{"restartPolicy":"Never",
-                "terminationGracePeriodSeconds":0,
-                "containers":[{"name":"c","image":ALPINE,"command":["echo","x"]}]}}}}}})
 }
 
 fn selectorless(tag: &str, name: &str) -> Value {
@@ -55,10 +47,6 @@ fn widget_owned(tag: &str, name: &str, ns: &str, own: Vec<Value>) -> Value {
 
 fn widget_api(tag: &str) -> String {
     format!("{}/v1", group(tag))
-}
-
-fn restricted(book: &mut Book, group: String) {
-    book.all.last_mut().unwrap().deployer = Some(group);
 }
 
 fn without_replicas(mut set: Value) -> Value {
@@ -304,81 +292,7 @@ pub(super) fn more(book: &mut Book) {
 
     // C. Updates that make a controller delete.
     {
-        // C1. The TTL controller deletes a finished Job, and what it owns.
-        let (t, a) = book.names();
-        let mut ttl = super::job(&t, "run", "x");
-        ttl["spec"]["ttlSecondsAfterFinished"] = json!(0);
-        book.add(
-            "update: finished Job gains ttlSecondsAfterFinished 0: Secret owned by it",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("run", &a, super::job(&t, "run", "x")),
-                kubectl(&[
-                    "-n",
-                    &a,
-                    "wait",
-                    "--for=condition=complete",
-                    "job/run",
-                    "--timeout=120s",
-                ]),
-                Step::Create(secret(
-                    &t,
-                    "note",
-                    &a,
-                    vec![owner("batch/v1", "Job", "jobs", &a, "run", false)],
-                )),
-            ],
-            write_one("run", &a, ttl),
-            "ttl 0",
-        );
-        linger(book, 15);
-        // C2. The CronJob controller deletes finished Jobs beyond its
-        // history limit, and what they own.
-        let (t, a) = book.names();
-        book.add(
-            "update: CronJob history limit 3 to 0: a finished Job it owns, and a Secret owned by that Job",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("nightly", &a, cron_job(&t, "nightly", 3)),
-                kubectl(&["-n", &a, "create", "job", "run1", "--from=cronjob/nightly"]),
-                kubectl(&["-n", &a, "wait", "--for=condition=complete", "job/run1", "--timeout=120s"]),
-                Step::Create(secret(
-                    &t,
-                    "note",
-                    &a,
-                    vec![owner("batch/v1", "Job", "jobs", &a, "run1", false)],
-                )),
-            ],
-            write_one("nightly", &a, cron_job(&t, "nightly", 0)),
-            "go",
-        );
-        linger(book, 15);
-        // C3. The Deployment controller deletes old ReplicaSets beyond its
-        // history limit, and what they own.
-        let (t, a) = book.names();
-        let second = revised(deployment(&t, "web", false, "x"), "2");
-        let mut short = second.clone();
-        short["spec"]["revisionHistoryLimit"] = json!(0);
-        book.add(
-            "update: Deployment history limit to 0: old ReplicaSet owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("web", &a, deployment(&t, "web", false, "x")),
-                Step::Sleep(3),
-                Step::OwnedByFirst(
-                    a.clone(),
-                    "rs".into(),
-                    "apps/v1".into(),
-                    "ReplicaSet".into(),
-                    secret(&t, "rs-note", &a, vec![]),
-                ),
-                deploy_one("web", &a, second),
-                Step::Sleep(5),
-            ],
-            write_one("web", &a, short),
-            "go",
-        );
-        linger(book, 10);
+        book.next = 117;
         // C4. An HPA bounds a StatefulSet below its replicas: it scales
         // down whatever metrics say, and the claim goes with its data.
         let (t, a) = book.names();

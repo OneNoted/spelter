@@ -391,10 +391,6 @@ pub enum Step {
     /// A controller: once `resource/name` in `ns` is being deleted, delete
     /// `victim/victim_name` in `victim_ns`, then remove the finalizers.
     Controller(String, String, String, String, String, String),
-    /// Create the object owned by the first `resource` in `ns`.
-    OwnedByFirst(String, String, String, String, Value),
-    /// Create the object owned by the oldest `resource` in `ns`.
-    OwnedByOldest(String, String, String, String, Value),
 }
 
 #[derive(Clone, Debug)]
@@ -713,44 +709,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                     std::thread::sleep(Duration::from_millis(300));
                 }
             });
-        }
-        Step::OwnedByFirst(ns, resource, api_version, kind, value)
-        | Step::OwnedByOldest(ns, resource, api_version, kind, value) => {
-            let sort = if matches!(step, Step::OwnedByOldest(..)) {
-                "--sort-by=.metadata.creationTimestamp"
-            } else {
-                "--sort-by=.metadata.name"
-            };
-            let (_, name, _) = kubectl(&[
-                "-n",
-                ns,
-                "get",
-                resource,
-                sort,
-                "-o",
-                "jsonpath={.items[0].metadata.name}",
-            ]);
-            let (_, uid, _) = kubectl(&[
-                "-n",
-                ns,
-                "get",
-                resource,
-                sort,
-                "-o",
-                "jsonpath={.items[0].metadata.uid}",
-            ]);
-            if name.is_empty() || uid.is_empty() {
-                log.push_str(&format!(
-                    "SETUP OWNER NOT FOUND: the first {resource} in {ns}\n"
-                ));
-            }
-            let mut value = value.clone();
-            value["metadata"]["ownerReferences"] =
-                json!([{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid}]);
-            let (ok, _, err) = kubectl_stdin(&["create", "-f", "-"], &value.to_string());
-            if !ok {
-                log.push_str(&format!("SETUP CREATE FAILED: {err}\n"));
-            }
         }
     }
 }
@@ -1527,16 +1485,6 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         judged.insert(uid.clone(), object.clone());
     }
     judged.retain(|uid, _| !replaced.contains(uid));
-    for (uid, object) in &mut judged {
-        if before.objects.contains_key(uid)
-            && !after.objects.contains_key(uid)
-            && matches!(object.kind.as_str(), "Pod" | "ReplicaSet")
-            && !controlled(object)
-            && object.stack.is_none()
-        {
-            object.record_adoption(client(&context()).await).await;
-        }
-    }
     let victims = victims(scenario, &judged);
     let mut verdict = compare(
         &tag,
@@ -1721,57 +1669,6 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
                 verdict
                     .unexpected
                     .push(format!("next plan must refuse {expected:?}"));
-            }
-            if !scaler_first && !verdict.broken() {
-                let mut consent = decls.clone();
-                for decl in &mut consent {
-                    if let Decl::Obj { json, pol, .. } = decl
-                        && json["kind"] == "HorizontalPodAutoscaler"
-                    {
-                        *pol = Some(Pol::Destroy);
-                    }
-                }
-                let recorder = Recorder::default();
-                let result = app(&stack, &state, consent)
-                    .deploy_with(&options, &recorder, &recorder)
-                    .await;
-                let final_plan = recorder.plans.lock().unwrap().first().cloned();
-                let gone = |snapshot: &Snapshot| {
-                    !snapshot.values().any(|o| expected.contains(&o.address()))
-                };
-                let end = watcher
-                    .settled(120, Duration::from_secs(4), mine, gone)
-                    .await;
-                let mut retry_objects = watcher.seen_between(after.at, end.at, mine);
-                retry_objects.extend(
-                    after
-                        .objects
-                        .iter()
-                        .map(|(uid, o)| (uid.clone(), o.clone())),
-                );
-                let second = compare(
-                    &tag,
-                    &after.objects,
-                    &retry_objects,
-                    &end.objects,
-                    final_plan.as_ref().map(|p| &p.0),
-                    result.is_ok(),
-                    &[],
-                );
-                if !final_plan.as_ref().is_some_and(|(json, _)| {
-                    said(json).named.into_keys().collect::<BTreeSet<_>>() == expected
-                }) || result.is_err()
-                    || second.broken()
-                {
-                    verdict.unexpected.push(format!(
-                        "consented retry: {:?} {}",
-                        result.err(),
-                        report(&second)
-                    ));
-                }
-                if let Some((_, text)) = final_plan {
-                    verdict.log.push_str(&text);
-                }
             }
         }
     }

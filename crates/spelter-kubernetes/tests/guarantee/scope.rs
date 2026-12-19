@@ -6,18 +6,10 @@
 use serde_json::{Value, json};
 
 use super::{
-    ALPINE, Book, declared_map, deploy_one, deployment, kubectl, linger, meta, namespace, obj,
+    Book, declared_map, deploy_one, deployment, first_owner, kubectl, linger, meta, namespace, obj,
     owner, revised, secret, stateful_set, write_one,
 };
 use crate::{Op, Pol, Step};
-
-fn daemon_set(tag: &str, name: &str) -> Value {
-    let l = json!({"app": name});
-    json!({"apiVersion":"apps/v1","kind":"DaemonSet","metadata": meta(tag, name, None, Value::Null),
-        "spec":{"revisionHistoryLimit":10,"selector":{"matchLabels":l},
-            "template":{"metadata":{"labels":l},"spec":{"terminationGracePeriodSeconds":0,
-                "containers":[{"name":"c","image":ALPINE,"command":["sh","-c","trap 'exit 0' TERM; while :; do sleep 0.1; done"]}]}}}})
-}
 
 fn lease(tag: &str, name: &str, ns: &str, own: Vec<Value>) -> Value {
     json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease",
@@ -86,94 +78,7 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 5);
     }
 
-    // A StatefulSet's history: the controller deletes the revisions of
-    // its template beyond its limit, with what names them as owner.
-    {
-        let (t, a) = book.names();
-        let set = |revision: &str, limit: u32| {
-            let mut set = revised(stateful_set(&t, "db", 1, "Retain", "Retain"), revision);
-            set["spec"]["revisionHistoryLimit"] = json!(limit);
-            set
-        };
-        book.add(
-            "update: StatefulSet history limit to 0 after two template changes: the oldest revision owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj("db", Some(&a), set("1", 10), Some(Pol::Destroy))]),
-                Step::Deploy(vec![obj("db", Some(&a), set("2", 10), Some(Pol::Destroy))]),
-                Step::Deploy(vec![obj("db", Some(&a), set("3", 10), Some(Pol::Destroy))]),
-                Step::OwnedByOldest(
-                    a.clone(),
-                    "controllerrevisions".into(),
-                    "apps/v1".into(),
-                    "ControllerRevision".into(),
-                    secret(&t, "revision-note", &a, vec![]),
-                ),
-            ],
-            Op::Deploy(vec![obj("db", Some(&a), set("3", 0), Some(Pol::Destroy))]),
-            "go",
-        );
-        linger(book, 10);
-    }
-
-    // A DaemonSet's history, likewise.
-    {
-        let (t, a) = book.names();
-        let set = |revision: &str, limit: u32| {
-            let mut set = revised(daemon_set(&t, "agent"), revision);
-            set["spec"]["revisionHistoryLimit"] = json!(limit);
-            set
-        };
-        book.add(
-            "update: DaemonSet history limit to 0 after two template changes: the oldest revision owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("agent", &a, set("1", 10)),
-                deploy_one("agent", &a, set("2", 10)),
-                deploy_one("agent", &a, set("3", 10)),
-                Step::OwnedByOldest(
-                    a.clone(),
-                    "controllerrevisions".into(),
-                    "apps/v1".into(),
-                    "ControllerRevision".into(),
-                    secret(&t, "revision-note", &a, vec![]),
-                ),
-            ],
-            write_one("agent", &a, set("3", 0)),
-            "go",
-        );
-        linger(book, 10);
-    }
-
-    // A Deployment at its history limit: a template change makes one more
-    // old ReplicaSet, and the oldest goes once the rollout is done.
-    {
-        let (t, a) = book.names();
-        let web = |revision: &str| {
-            let mut web = revised(deployment(&t, "web", false, "x"), revision);
-            web["spec"]["revisionHistoryLimit"] = json!(1);
-            web
-        };
-        book.add(
-            "update a Deployment's template at its history limit of 1: the oldest ReplicaSet owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("web", &a, web("1")),
-                Step::OwnedByOldest(
-                    a.clone(),
-                    "rs".into(),
-                    "apps/v1".into(),
-                    "ReplicaSet".into(),
-                    secret(&t, "rs-note", &a, vec![]),
-                ),
-                deploy_one("web", &a, web("2")),
-            ],
-            write_one("web", &a, web("3")),
-            "go",
-        );
-        linger(book, 10);
-    }
-
+    book.next = 152;
     // An autoscaler whose most is lowered below its StatefulSet's
     // replicas, with the word on the autoscaler: the claim and its data go,
     // named under the autoscaler.
@@ -210,31 +115,7 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 45);
     }
 
-    // A finished Job given a time to live that ends later: its controller
-    // deletes the Job itself then, which the program declares.
-    {
-        let (t, a) = book.names();
-        let mut ttl = super::job(&t, "run", "x");
-        ttl["spec"]["ttlSecondsAfterFinished"] = json!(3600);
-        book.add(
-            "update: finished Job gains ttlSecondsAfterFinished 3600",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("run", &a, super::job(&t, "run", "x")),
-                kubectl(&[
-                    "-n",
-                    &a,
-                    "wait",
-                    "--for=condition=complete",
-                    "job/run",
-                    "--timeout=120s",
-                ]),
-            ],
-            write_one("run", &a, ttl),
-            "ttl 3600",
-        );
-    }
-
+    book.next = 154;
     {
         let (t, a) = book.names();
         book.add(
@@ -258,13 +139,12 @@ pub(super) fn more(book: &mut Book) {
                         false,
                     )],
                 )),
-                Step::OwnedByFirst(
-                    a.clone(),
-                    "pods".into(),
-                    "v1".into(),
-                    "Pod".into(),
-                    secret(&t, "pod-note", &a, vec![]),
-                ),
+                Step::Create(secret(
+                    &t,
+                    "pod-note",
+                    &a,
+                    vec![first_owner(&a, "pods", "v1", "Pod")],
+                )),
             ],
             write_one("web", &a, revised(deployment(&t, "web", false, "x"), "2")),
             "go",

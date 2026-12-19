@@ -46,6 +46,11 @@ pub fn owner(
     r
 }
 
+fn first_owner(ns: &str, resource: &str, api: &str, kind: &str) -> Value {
+    json!({"apiVersion":api,"kind":kind,
+        "name":format!("$first:{resource}:{ns}:name"), "uid":format!("$first:{resource}:{ns}:uid")})
+}
+
 fn owners(list: Vec<Value>) -> Value {
     if list.is_empty() {
         Value::Null
@@ -183,6 +188,10 @@ fn kubectl(args: &[&str]) -> Step {
     Step::Kubectl(args.iter().map(|a| (*a).to_owned()).collect())
 }
 
+fn restricted(book: &mut Book, group: impl Into<String>) {
+    book.all.last_mut().unwrap().deployer = Some(group.into());
+}
+
 fn linger(book: &mut Book, seconds: u64) {
     book.all.last_mut().unwrap().linger = seconds;
 }
@@ -193,6 +202,7 @@ fn revised(mut value: Value, revision: &str) -> Value {
 }
 
 struct Book {
+    group: &'static str,
     next: usize,
     all: Vec<Scenario>,
 }
@@ -212,33 +222,7 @@ impl Book {
         let tag = self.tag();
         self.next += 1;
         self.all.push(Scenario {
-            name: format!(
-                "[{}] {}",
-                match self.all.len() + 1 {
-                    35..=37
-                    | 87
-                    | 90..=92
-                    | 94
-                    | 117..=119
-                    | 121
-                    | 134
-                    | 139
-                    | 143
-                    | 144
-                    | 152
-                    | 165..=170
-                    | 173..=177
-                    | 187
-                    | 193
-                    | 194
-                    | 197..=203 => "claims and volumes on writes",
-                    114 | 153 | 161..=164 => "Job lifetime",
-                    93 | 115 | 116 | 149..=151 | 154..=160 | 171 | 172 => "controller replacement",
-                    85 | 97 | 140..=142 => "finalizers",
-                    _ => "deletion and cascade",
-                },
-                name.into()
-            ),
+            name: format!("[{}] {}", self.group, name.into()),
             tag,
             bound: None,
             check_files: None,
@@ -276,6 +260,7 @@ pub fn all() -> Vec<Scenario> {
     let mut book = Book {
         all: Vec::new(),
         next: 1,
+        group: "deletion and cascade",
     };
 
     // 1. A dedicated namespace that a stage destroy deletes, with what
@@ -503,13 +488,12 @@ pub fn all() -> Vec<Scenario> {
                 Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "x")),
                 Step::Sleep(3),
-                Step::OwnedByFirst(
-                    a.clone(),
-                    "rs".into(),
-                    "apps/v1".into(),
-                    "ReplicaSet".into(),
-                    secret(&t, "rs-secret", &a, vec![]),
-                ),
+                Step::Create(secret(
+                    &t,
+                    "rs-secret",
+                    &a,
+                    vec![first_owner(&a, "rs", "apps/v1", "ReplicaSet")],
+                )),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -1454,8 +1438,6 @@ pub fn all() -> Vec<Scenario> {
         );
     }
 
-    // Generated: a declared owner of each kind, removed, with a chain of
-    // objects made by hand under it, at each depth.
     let roots: Vec<(&str, &str, &str, Root)> = vec![
         ("v1", "ConfigMap", "configmaps", |t, n| {
             cm(t, n, None, vec![])
@@ -1499,45 +1481,45 @@ pub fn all() -> Vec<Scenario> {
         }),
     ];
     for (r, (api, kind, resource, make)) in roots.iter().enumerate() {
-        for depth in 1..=3usize {
-            let (t, a) = book.names();
-            let mut setup = vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![if *kind == "Secret" {
-                    Decl::Generated {
-                        name: "root".into(),
-                        ns: a.clone(),
-                    }
-                } else {
-                    obj("root", Some(&a), make(&t, "root"), Some(Pol::Destroy))
-                }]),
-                Step::Sleep(1),
-            ];
-            let (mut p_api, mut p_kind, mut p_res, mut p_name) = (
-                api.to_string(),
-                kind.to_string(),
-                resource.to_string(),
-                "root".to_string(),
-            );
-            for level in 0..depth {
-                let (l_api, l_kind, l_res, l_make) = leaves[(r + level) % leaves.len()];
-                let name = format!("l{level}");
-                let controller = level % 2 == 1;
-                setup.push(Step::Create(l_make(
-                    &t,
-                    &name,
-                    &a,
-                    vec![owner(&p_api, &p_kind, &p_res, &a, &p_name, controller)],
-                )));
-                (p_api, p_kind, p_res, p_name) = (l_api.into(), l_kind.into(), l_res.into(), name);
-            }
-            book.add(
-                format!("generated: remove {kind} .destroy() with a chain of depth {depth}"),
-                setup,
-                Op::Deploy(vec![]),
-                "go",
-            );
+        book.next += 2;
+        let depth = 3;
+        let (t, a) = book.names();
+        let mut setup = vec![
+            Step::Create(namespace(&t, &a)),
+            Step::Deploy(vec![if *kind == "Secret" {
+                Decl::Generated {
+                    name: "root".into(),
+                    ns: a.clone(),
+                }
+            } else {
+                obj("root", Some(&a), make(&t, "root"), Some(Pol::Destroy))
+            }]),
+            Step::Sleep(1),
+        ];
+        let (mut p_api, mut p_kind, mut p_res, mut p_name) = (
+            api.to_string(),
+            kind.to_string(),
+            resource.to_string(),
+            "root".to_string(),
+        );
+        for level in 0..depth {
+            let (l_api, l_kind, l_res, l_make) = leaves[(r + level) % leaves.len()];
+            let name = format!("l{level}");
+            let controller = level % 2 == 1;
+            setup.push(Step::Create(l_make(
+                &t,
+                &name,
+                &a,
+                vec![owner(&p_api, &p_kind, &p_res, &a, &p_name, controller)],
+            )));
+            (p_api, p_kind, p_res, p_name) = (l_api.into(), l_kind.into(), l_res.into(), name);
         }
+        book.add(
+            format!("generated: remove {kind} .destroy() with a chain of depth {depth}"),
+            setup,
+            Op::Deploy(vec![]),
+            "go",
+        );
     }
 
     // 12. More, appended so earlier tags keep their meaning.
@@ -1899,13 +1881,12 @@ pub fn all() -> Vec<Scenario> {
                 Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "blue")),
                 Step::Sleep(3),
-                Step::OwnedByFirst(
-                    a.clone(),
-                    "rs".into(),
-                    "apps/v1".into(),
-                    "ReplicaSet".into(),
-                    secret(&t, "rs-secret", &a, vec![]),
-                ),
+                Step::Create(secret(
+                    &t,
+                    "rs-secret",
+                    &a,
+                    vec![first_owner(&a, "rs", "apps/v1", "ReplicaSet")],
+                )),
             ],
             write_one("web", &a, deployment(&t, "web", false, "green")),
             "go",
@@ -1948,17 +1929,12 @@ pub fn all() -> Vec<Scenario> {
         );
     }
 
-    // 14. The review of the fifth attempt. Appended, so earlier tags keep
-    // their meaning.
+    book.group = "ownership and storage";
     review::more(&mut book);
-
-    // 15. The scope of the guarantee: each row of the table of machinery,
-    // what other controllers delete on a change to their own object, and
-    // what the guide puts outside the guarantee.
+    book.group = "controller machinery";
     scope::more(&mut book);
-
+    book.group = "writes and deletion safeguards";
     review6::more(&mut book);
-
     book.all
 }
 

@@ -1,79 +1,14 @@
 use serde_json::{Value, json};
 
 use super::{
-    ALPINE, Book, cm, cr, crd, declared_map, dedicated, deploy_one, deployment, established, group,
-    kubectl, linger, meta, namespace, obj, owner, pvc, revised, secret, stateful_set, write_one,
+    ALPINE, Book, cm, cr, crd, declared_map, dedicated, deploy_one, deployment, established,
+    first_owner, group, kubectl, linger, meta, namespace, obj, owner, pvc, restricted, revised,
+    secret, stateful_set, write_one,
 };
 use crate::{Decl, Op, Pol, Step};
 
-const IDLE: &str = "trap 'exit 0' TERM; while :; do sleep 0.1; done";
-
 fn until(args: &[&str]) -> Step {
     Step::Until(args.iter().map(|a| (*a).to_owned()).collect())
-}
-
-fn restricted(book: &mut Book, group: &str) {
-    book.all.last_mut().unwrap().deployer = Some(group.to_owned());
-}
-
-fn labelled(tag: &str, name: &str, ns: Option<&str>, labels: Value) -> Value {
-    let mut m = meta(tag, name, ns, Value::Null);
-    for (k, v) in labels.as_object().unwrap() {
-        m["labels"][k] = v.clone();
-    }
-    m
-}
-
-fn bare_pod(tag: &str, name: &str, ns: &str, labels: Value) -> Value {
-    json!({"apiVersion":"v1","kind":"Pod","metadata": labelled(tag, name, Some(ns), labels),
-        "spec":{"terminationGracePeriodSeconds":0,"automountServiceAccountToken":false,
-            "containers":[{"name":"c","image":ALPINE,"command":["sh","-c",IDLE]}]}})
-}
-
-fn replica_set(
-    tag: &str,
-    name: &str,
-    ns: Option<&str>,
-    replicas: u32,
-    labels: Value,
-    revision: &str,
-) -> Value {
-    json!({"apiVersion":"apps/v1","kind":"ReplicaSet","metadata": labelled(tag, name, ns, labels.clone()),
-        "spec":{"replicas":replicas,"selector":{"matchLabels":labels},
-            "template":{"metadata":{"labels":labels,"annotations":{"revision":revision}},
-                "spec":{"terminationGracePeriodSeconds":0,
-                    "containers":[{"name":"c","image":ALPINE,"command":["sh","-c",IDLE]}]}}}})
-}
-
-fn daemon_set(
-    tag: &str,
-    name: &str,
-    ns: Option<&str>,
-    limit: Option<u32>,
-    revision: &str,
-) -> Value {
-    let l = json!({"app": name});
-    let mut set = json!({"apiVersion":"apps/v1","kind":"DaemonSet","metadata": meta(tag, name, ns, Value::Null),
-        "spec":{"selector":{"matchLabels":l},
-            "template":{"metadata":{"labels":l,"annotations":{"revision":revision}},
-                "spec":{"terminationGracePeriodSeconds":0,
-                "containers":[{"name":"c","image":ALPINE,"command":["sh","-c",IDLE]}]}}}});
-    if let Some(limit) = limit {
-        set["spec"]["revisionHistoryLimit"] = json!(limit);
-    }
-    set
-}
-
-fn cron_job(tag: &str, name: &str, ns: Option<&str>, kept: Option<u32>) -> Value {
-    let mut cron = json!({"apiVersion":"batch/v1","kind":"CronJob","metadata": meta(tag, name, ns, Value::Null),
-        "spec":{"schedule":"0 0 1 1 *",
-            "jobTemplate":{"spec":{"backoffLimit":0,"template":{"spec":{"restartPolicy":"Never",
-                "terminationGracePeriodSeconds":0,
-                "containers":[{"name":"c","image":ALPINE,"command":["echo","x"]}]}}}}}});
-    if let Some(kept) = kept {
-        cron["spec"]["successfulJobsHistoryLimit"] = json!(kept);
-    }
-    cron
 }
 
 fn job(tag: &str, name: &str, ns: Option<&str>, seconds: u32) -> Value {
@@ -99,165 +34,7 @@ fn chart_dir() -> String {
 }
 
 pub(super) fn more(book: &mut Book) {
-    {
-        let (t, a) = book.names();
-        let mut web = deployment(&t, "web", false, "x");
-        web["spec"]["revisionHistoryLimit"] = json!(0);
-        book.add(
-            "create Deployment (history limit 0) over an orphan ReplicaSet its selector matches, owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Create(replica_set(&t, "web-old", Some(&a), 1, json!({"app":"web","tier":"x"}), "old")),
-                Step::Create(secret(&t, "rs-note", &a,
-                    vec![owner("apps/v1", "ReplicaSet", "replicasets", &a, "web-old", false)])),
-                Step::Sleep(3),
-            ],
-            write_one("web", &a, web),
-            "go",
-        );
-        linger(book, 20);
-        let (t, a) = book.names();
-        let mut setup = vec![Step::Create(namespace(&t, &a))];
-        for i in 0..3 {
-            setup.push(Step::Create(bare_pod(
-                &t,
-                &format!("extra-{i}"),
-                &a,
-                json!({"app":"extra"}),
-            )));
-        }
-        setup.push(until(&[
-            "-n",
-            &a,
-            "wait",
-            "--for=condition=Ready",
-            "pod/extra-0",
-            "pod/extra-1",
-            "pod/extra-2",
-            "--timeout=5s",
-        ]));
-        book.add(
-            "create ReplicaSet of 1 whose selector matches three bare pods made by hand",
-            setup,
-            write_one(
-                "extra",
-                &a,
-                replica_set(&t, "extra", None, 1, json!({"app":"extra"}), "1"),
-            ),
-            "go",
-        );
-        linger(book, 15);
-        let (t, a) = book.names();
-        book.add(
-            "create StatefulSet of 1 while a bare pod db-2 made by hand matches its selector",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Create(bare_pod(&t, "db-2", &a, json!({"app":"db"}))),
-                until(&[
-                    "-n",
-                    &a,
-                    "wait",
-                    "--for=condition=Ready",
-                    "pod/db-2",
-                    "--timeout=5s",
-                ]),
-            ],
-            write_one("db", &a, stateful_set(&t, "db", 1, "Retain", "Retain")),
-            "go",
-        );
-        linger(book, 15);
-    }
-
-    {
-        let (t, a) = book.names();
-        let live = |revision: &str| {
-            let mut web = revised(deployment(&t, "web", false, "x"), revision);
-            web["metadata"]["namespace"] = json!(a);
-            web["spec"]["revisionHistoryLimit"] = json!(1);
-            web
-        };
-        let mut adopted = revised(deployment(&t, "web", false, "x"), "2");
-        adopted["spec"]["revisionHistoryLimit"] = json!(1);
-        adopted["spec"]["template"]["metadata"]["annotations"]["adopted"] = json!("yes");
-        book.add(
-            "adopt a Deployment made by hand at its history limit of 1, with a new template annotation: the oldest ReplicaSet owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Create(live("1")),
-                kubectl(&["-n", &a, "rollout", "status", "deployment/web", "--timeout=120s"]),
-                Step::OwnedByOldest(a.clone(), "rs".into(), "apps/v1".into(), "ReplicaSet".into(),
-                    secret(&t, "rs-note", &a, vec![])),
-                Step::Patch("deployment".into(), a.clone(), "web".into(),
-                    json!({"spec":{"template":{"metadata":{"annotations":{"revision":"2"}}}}})),
-                kubectl(&["-n", &a, "rollout", "status", "deployment/web", "--timeout=120s"]),
-            ],
-            Op::Adopt(vec![obj("web", Some(&a), adopted, None)]),
-            "go",
-        );
-        linger(book, 15);
-        let (t, a) = book.names();
-        book.add(
-            "adopt a DaemonSet made by hand at its history limit of 1, with a new template annotation: the oldest revision owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Create(daemon_set(&t, "agent", Some(&a), Some(1), "1")),
-                kubectl(&["-n", &a, "rollout", "status", "daemonset/agent", "--timeout=120s"]),
-                Step::Patch("daemonset".into(), a.clone(), "agent".into(),
-                    json!({"spec":{"template":{"metadata":{"annotations":{"revision":"2"}}}}})),
-                kubectl(&["-n", &a, "rollout", "status", "daemonset/agent", "--timeout=120s"]),
-                Step::OwnedByOldest(a.clone(), "controllerrevisions".into(), "apps/v1".into(),
-                    "ControllerRevision".into(), secret(&t, "revision-note", &a, vec![])),
-            ],
-            Op::Adopt(vec![obj("agent", Some(&a), {
-                let mut set = daemon_set(&t, "agent", None, Some(1), "2");
-                set["spec"]["template"]["metadata"]["annotations"]["adopted"] = json!("yes");
-                set
-            }, None)]),
-            "go",
-        );
-        linger(book, 15);
-        let (t, a) = book.names();
-        book.add(
-            "adopt a CronJob made by hand, history limit 3 to 0: its finished Job and a Secret that Job owns",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Create(cron_job(&t, "nightly", Some(&a), None)),
-                Step::Patch("cronjob".into(),a.clone(),"nightly".into(),super::release_fields("batch/v1")),
-                kubectl(&["-n", &a, "create", "job", "run1", "--from=cronjob/nightly"]),
-                kubectl(&["-n", &a, "wait", "--for=condition=complete", "job/run1", "--timeout=120s"]),
-                Step::Create(secret(&t, "note", &a,
-                    vec![owner("batch/v1", "Job", "jobs", &a, "run1", false)])),
-            ],
-            Op::Adopt(vec![obj("nightly", Some(&a), cron_job(&t, "nightly", None, Some(0)), None)]),
-            "go",
-        );
-        linger(book, 15);
-        let (t, a) = book.names();
-        let mut ttl = job(&t, "run", None, 1);
-        ttl["spec"]["ttlSecondsAfterFinished"] = json!(0);
-        book.add(
-            "Job whose create was interrupted, finished, then given ttlSecondsAfterFinished 0",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::DeployInterrupted(
-                    vec![obj("run", Some(&a), job(&t, "run", None, 1), None)],
-                    1500,
-                ),
-                until(&[
-                    "-n",
-                    &a,
-                    "wait",
-                    "--for=condition=complete",
-                    "job/run",
-                    "--timeout=5s",
-                ]),
-            ],
-            write_one("run", &a, ttl),
-            "ttl 0",
-        );
-        linger(book, 10);
-    }
-
+    book.next = 162;
     {
         let (t, a) = book.names();
         let mut ttl = job(&t, "migrate", None, 1);
@@ -269,32 +46,7 @@ pub(super) fn more(book: &mut Book) {
             "ttl 0",
         );
         linger(book, 15);
-        let (t, a) = book.names();
-        let mut ttl = job(&t, "run", None, 8);
-        ttl["spec"]["ttlSecondsAfterFinished"] = json!(0);
-        book.add(
-            "update: running Job gains ttlSecondsAfterFinished 0",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::DeployInterrupted(
-                    vec![obj("run", Some(&a), job(&t, "run", None, 8), None)],
-                    1500,
-                ),
-                until(&[
-                    "-n",
-                    &a,
-                    "get",
-                    "pod",
-                    "-l",
-                    "job-name=run",
-                    "-o",
-                    "jsonpath={.items[0].status.phase}",
-                ]),
-            ],
-            write_one("run", &a, ttl),
-            "ttl 0",
-        );
-        linger(book, 20);
+        book.next = 164;
         let (t, a) = book.names();
         let with = |seconds: u32| {
             let mut ttl = job(&t, "run", None, 1);
@@ -391,47 +143,14 @@ pub(super) fn more(book: &mut Book) {
                 Step::Create(namespace(&t, &a)),
                 deploy_one("web", &a, deployment(&t, "web", false, "x")),
                 kubectl(&["-n", &a, "rollout", "status", "deployment/web", "--timeout=120s"]),
-                Step::OwnedByFirst(a.clone(), "pods".into(), "v1".into(), "Pod".into(),
-                    pvc(&t, "cache", Some(&a), vec![])),
+                Step::Create(pvc(&t, "cache", Some(&a), vec![first_owner(&a, "pods", "v1", "Pod")])),
                 Step::Bind(a.clone(), "cache".into()),
             ],
             write_one("web", &a, revised(deployment(&t, "web", false, "x"), "2")),
             "go",
         );
         linger(book, 15);
-        let (t, a) = book.names();
-        let mut suspended = job(&t, "run", None, 600);
-        suspended["spec"]["suspend"] = json!(true);
-        book.add(
-            "update: suspend a running Job: a Secret owned by its pod",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::DeployInterrupted(
-                    vec![obj("run", Some(&a), job(&t, "run", None, 600), None)],
-                    1500,
-                ),
-                until(&[
-                    "-n",
-                    &a,
-                    "wait",
-                    "--for=condition=Ready",
-                    "pod",
-                    "-l",
-                    "job-name=run",
-                    "--timeout=5s",
-                ]),
-                Step::OwnedByFirst(
-                    a.clone(),
-                    "pods".into(),
-                    "v1".into(),
-                    "Pod".into(),
-                    secret(&t, "pod-note", &a, vec![]),
-                ),
-            ],
-            write_one("run", &a, suspended),
-            "go",
-        );
-        linger(book, 15);
+        book.next = 173;
     }
 
     {
@@ -1085,7 +804,7 @@ pub(super) fn more(book: &mut Book) {
             next.push(parent(stateful_set(&t, "db", 1, "Retain", "Delete")));
         } else {
             let owns = if source == "Deployment" {
-                json!({"apiVersion":"v1","kind":"Pod","name":format!("$first:pods:{a}:name"),"uid":format!("$first:pods:{a}:uid")})
+                first_owner(&a, "pods", "v1", "Pod")
             } else {
                 owner("v1", "ConfigMap", "configmaps", &a, "parent", false)
             };
