@@ -73,7 +73,6 @@ use crate::worker::{self, Answer, Draft, Env, Trigger, Worker, slot};
 /// What a deployed queue reports.
 #[spelter::attrs]
 pub struct QueueAttrs {
-    /// The queue's name.
     pub name: String,
     /// Its ID on Cloudflare. `None` in local Wrangler, where a queue is
     /// known by name.
@@ -414,8 +413,6 @@ pub struct Consumer {
     pub dead_letter_queue: Option<String>,
 }
 
-/// Refuse a consumer whose settings Cloudflare does not take, or that
-/// sends a queue's failed messages back to the same queue.
 #[cfg(not(spelter_function))]
 pub(crate) fn check_consumer(props: &ConsumerProps) -> spelter::Result<()> {
     Settings {
@@ -436,11 +433,8 @@ pub(crate) fn check_consumer(props: &ConsumerProps) -> spelter::Result<()> {
     Ok(())
 }
 
-/// The name of a dead-letter queue, settled from where its Worker was
-/// added.
 type DeadLetter = fn(&Scope) -> spelter::Output<String>;
 
-/// How a queue's messages reach the Worker that consumes it.
 #[derive(Clone, Default)]
 pub(crate) struct Settings {
     batch_size: Option<u32>,
@@ -448,9 +442,7 @@ pub(crate) struct Settings {
     max_retries: Option<u32>,
     retry_delay: Option<u32>,
     max_concurrency: Option<u32>,
-    /// The dead-letter queue's name, once the program settles its type.
     dead_letter: Option<DeadLetter>,
-    /// The Workers that consumed the queue before, by ID.
     former: Vec<String>,
 }
 
@@ -489,17 +481,10 @@ impl Settings {
     }
 }
 
-/// A queue a Worker consumes: the handler's key, and how the queue is
-/// delivered.
 #[derive(Clone)]
 pub(crate) struct Consumption {
-    /// The queue's binding name, such as `CHANGES`. The Worker is told
-    /// which queue a batch is from by it.
     pub(crate) key: String,
-    /// The queue's declared name, such as `Changes`, which names its
-    /// consumer.
     name: &'static str,
-    /// The queue's Rust type, for messages.
     pub(crate) queue_type: &'static str,
     pub(crate) settings: Settings,
     grant: fn(&Scope, &Consumption) -> spelter::Result<Given>,
@@ -507,14 +492,10 @@ pub(crate) struct Consumption {
 }
 
 impl Consumption {
-    /// What the Worker is given to consume the queue: the right to, which
-    /// the plan shows, and how the queue is delivered.
     pub(crate) fn grant(&self, cx: &Scope) -> spelter::Result<Given> {
         (self.grant)(cx, self)
     }
 
-    /// Declare the consumer of the queue beside the Worker whose ID is
-    /// `worker`, `name` in its scope, and whose script is `script`.
     pub(crate) fn declare(
         &self,
         cx: &Scope,
@@ -533,8 +514,6 @@ where
 {
     consumption.settings.check(consumption.queue_type)?;
     let queue = cx.resolve::<Q>();
-    // How the queue is delivered is the consumer's alone: a change to it
-    // changes the consumer, and the Worker is left as it is.
     let fields = vec![
         ("type", Input::from("queue_consumer".to_owned()).erase()),
         ("queue_name", Input::from(&queue.name).erase()),
@@ -548,7 +527,6 @@ where
     )
 }
 
-/// The refusal of a program in which two Workers consume one queue.
 fn consumed_twice(first: &str, second: &str, queue: &str) -> String {
     let from = if first.contains('/') {
         format!("/{first}")
@@ -679,8 +657,6 @@ where
     }
 }
 
-/// A batch as Cloudflare delivered it, before it is read as a queue's
-/// messages.
 #[doc(hidden)]
 pub struct Delivered {
     pub(crate) queue: String,
@@ -737,12 +713,10 @@ pub struct Batch<Q> {
     queue: PhantomData<fn() -> Q>,
 }
 
-/// What the handler said of each message, by ID: the first call wins.
 #[derive(Clone, Default)]
 struct Marks(std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>>);
 
 impl Marks {
-    /// Record `retry` for `id`, unless something was recorded first.
     fn mark(&self, id: &str, retry: bool) -> bool {
         let mut marks = self.0.borrow_mut();
         if marks.iter().any(|(marked, _)| marked == id) {

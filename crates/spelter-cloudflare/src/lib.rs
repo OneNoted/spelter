@@ -54,8 +54,6 @@
 //! creates the resources and uploads the Workers. The same `main` is the
 //! deployer and, built to WebAssembly, every Worker.
 
-// A Worker module builds its declarations and never reads them: it only
-// looks for the Worker it is.
 #![cfg_attr(spelter_function, allow(dead_code))]
 
 pub mod ai;

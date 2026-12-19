@@ -38,8 +38,6 @@ use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use crate::binding::Allow;
 use crate::worker::{self, Env, Worker};
 
-// Recorded calls answer in local development and in native tests. The
-// Worker module never carries them, nor the code that reads them.
 #[cfg(not(spelter_function))]
 mod fixtures;
 mod search;
@@ -51,7 +49,7 @@ pub use search::{
     SearchResults, SearchStats,
 };
 
-/// The binding name of Workers AI. Cloudflare allows one per Worker.
+/// Cloudflare allows one Workers AI binding per Worker.
 const BINDING: &str = "AI";
 
 /// The capability to run Workers AI models.

@@ -1,10 +1,3 @@
-//! `Website` as a Worker module sees it. Built to run on Cloudflare, a
-//! program whose `main` returns a `Website` is only its Worker: the
-//! module runs `main`, and the site's program declares the Worker so
-//! that the module finds its handlers. Everything about deploying it is
-//! left out of this build, as `--cfg spelter_function` leaves out the
-//! deployer.
-
 use std::path::PathBuf;
 use std::process::{ExitCode, Termination};
 use std::sync::Arc;

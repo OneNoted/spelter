@@ -1,6 +1,3 @@
-//! AI Search: an existing instance, looked up, and the capability to
-//! query it.
-
 use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};

@@ -36,8 +36,6 @@
 //! A Worker has at most one handler per type of event, and at least one:
 //! a second HTTP handler, a second handler for one queue, or a Worker with
 //! none, does not compile.
-//! Several Workers in one stack are one module: Cloudflare tells the
-//! module which Worker it is, and the module runs that one's handlers.
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -66,9 +64,6 @@ use crate::binding::Allow;
 use crate::cron::Tick;
 use crate::queues::{Consumption, Delivered};
 
-/// A capability asks a Worker to be given a binding: what Cloudflare puts
-/// in the Worker's environment under a name, and the code reads from
-/// [`Env`].
 impl Host for Worker {
     type Allow = Allow;
     type Env = Env;
@@ -78,18 +73,13 @@ impl Host for Worker {
 /// handler is not a resource.
 pub struct NoHandler(());
 
-/// How the runtime reaches a handler: borrow what the Worker was given,
-/// hand it one event, and get back what Cloudflare receives.
 #[doc(hidden)]
 pub type Respond<B, E, O> =
     Arc<dyn for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, spelter::Result<O>> + Send + Sync>;
 
-/// What a Worker's handlers are, by type of event.
 #[doc(hidden)]
 pub struct Handlers<B> {
     pub(crate) fetch: Option<Respond<B, Request, Response>>,
-    /// One handler for each queue the Worker consumes, by the queue's
-    /// key: its binding name, such as `CHANGES`.
     pub(crate) queues: Vec<(String, Respond<B, Delivered, ()>)>,
     pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
 }
@@ -128,10 +118,7 @@ pub struct Worker<B = NoHandler> {
     pub(crate) handlers: Handlers<B>,
     crons: Vec<String>,
     domains: Vec<String>,
-    /// The queues it consumes, in the order their handlers were attached.
     pub(crate) consumes: Vec<Consumption>,
-    /// The wiring, worked out inside the running Worker from the same
-    /// declarations the deploy used.
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
@@ -148,7 +135,6 @@ pub struct Draft<B, F = slot::Free, Q = (), S = slot::Free> {
     slots: Slots<F, Q, S>,
 }
 
-/// Which events a [`Draft`] handles, as types only.
 type Slots<F, Q, S> = PhantomData<fn() -> (F, Q, S)>;
 
 /// Which events a [`Draft`] handles. The names appear in the compiler's
@@ -168,8 +154,6 @@ pub mod slot {
     pub struct Schedule;
 }
 
-// `new` gives the builder a Worker becomes once it has a handler, as
-// `lambda::Function::new` gives a function without one.
 #[allow(clippy::new_ret_no_self)]
 impl Worker {
     /// A Worker with this ID. Give it its code with [`Draft::handler`].
@@ -291,8 +275,6 @@ pub trait Fill<Slot> {
     fn fill(self) -> Self::Then;
 }
 
-// Each implementation stays out of the compiler's suggestions, so that a
-// second handler is told only that the Worker has one.
 #[diagnostic::do_not_recommend]
 impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Free, Q, S> {
     type Then = Draft<B, slot::Taken, Q, S>;
@@ -315,9 +297,6 @@ impl<B, F, Q> Fill<slot::Schedule> for Draft<B, F, Q, slot::Free> {
     }
 }
 
-/// A queue's handler joins the list, unless the list holds the queue
-/// already: the compiler compares the keys `declare!` gives each queue,
-/// and a second handler for one queue is refused with [`Fill`]'s message.
 #[diagnostic::do_not_recommend]
 impl<B, F, Q, S, Queue> Fill<slot::Batches<Queue>> for Draft<B, F, Q, S>
 where
@@ -458,7 +437,6 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
         self.with(ResourceExt::protect)
     }
 
-    /// Protect the Worker, or not.
     pub fn protect_if(self, protect: bool) -> Self {
         self.with(|worker| worker.protect_if(protect))
     }
@@ -469,7 +447,6 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
         self.with(ResourceExt::retain)
     }
 
-    /// Retain the Worker, or not.
     pub fn retain_if(self, retain: bool) -> Self {
         self.with(|worker| worker.retain_if(retain))
     }
@@ -552,7 +529,6 @@ impl<B> Worker<B> {
     }
 }
 
-/// Settle a closure's signature as one that works for every borrow.
 fn responder<B, E, O, C>(respond: C) -> C
 where
     C: for<'a> Fn(&'a B, E) -> LocalBoxFuture<'a, spelter::Result<O>>,
@@ -654,8 +630,6 @@ pub struct WorkerProps {
     pub subrequests: Option<u32>,
 }
 
-/// Where a trigger's own grant goes beside the handler's bindings. Neither
-/// can be the name of a Rust field.
 pub(crate) const DELIVERY_FIELD: &str = "@trigger";
 const HANDLER_FIELD: &str = "@handler";
 
@@ -682,12 +656,8 @@ where
         Ok(())
     }
 
-    /// The handlers' bindings, and beside them what the triggers need:
-    /// for each queue it consumes, the queue and how it is delivered.
     fn given(&self, cx: &Scope) -> spelter::Result<Given> {
         let handler = Given::of::<Worker, B>(cx)?;
-        // Every name the Worker is given, checked before anything is
-        // written. The deploy checks again with what it resolved.
         #[cfg(not(spelter_function))]
         crate::binding::check_known(&handler.known_allow())?;
         let mut deliveries = Given::default();
@@ -714,9 +684,6 @@ where
         handler.join(deliveries.nest(DELIVERY_FIELD)?)
     }
 
-    /// Its domains and the consumer of each queue it handles, declared as
-    /// it was: `ApiDomain`, `ApiDomain2` and `ApiChangesConsumer` for the
-    /// Worker `Api`.
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
         let id = this.id().rsplit('/').next().unwrap_or_default();
         for (index, hostname) in self.domains.iter().enumerate() {
@@ -735,8 +702,6 @@ where
         for consumption in &self.consumes {
             consumption.declare(cx, this.id(), id, &this.name);
         }
-        // Inside the running Worker, the wiring follows from the same
-        // declarations: every binding is named after what it reaches.
         if cx.is_runtime() {
             let _ = self
                 .wiring

@@ -113,7 +113,6 @@ enum Backend {
     Memory(std::sync::Arc<std::sync::Mutex<memory::Index>>),
 }
 
-/// An index in memory: every vector, compared with each query.
 #[cfg(all(feature = "testing", not(spelter_function)))]
 mod memory {
     use std::collections::BTreeMap;
@@ -126,9 +125,6 @@ mod memory {
     }
 
     impl Index {
-        /// How alike two vectors are, higher first, as the metric scores
-        /// them: the cosine and the dot product grow with likeness, a
-        /// Euclidean distance shrinks, so it ranks by its negation.
         pub(super) fn score(&self, a: &[f32], b: &[f32]) -> f64 {
             let dot: f64 = a
                 .iter()

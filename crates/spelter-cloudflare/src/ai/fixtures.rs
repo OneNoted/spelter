@@ -1,11 +1,3 @@
-//! Recorded Workers AI, AI Search and Vectorize calls: what answers in
-//! local development, where nothing reaches the account, and in a
-//! handler's native test.
-//!
-//! In local development the data is compiled into the Worker's local
-//! entry module only. A deployed module has neither that entry nor a path
-//! to the developer's fixtures.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -148,14 +140,11 @@ impl Fixtures {
     }
 }
 
-/// The same deep equality the local stand-in uses: objects compare by
-/// keys and values, in any order.
 fn same(a: &Value, b: &Value) -> bool {
     a == b
 }
 
 impl Fixtures {
-    /// The recorded reply to `model` called through `gateway` with `input`.
     pub(crate) fn call(&self, model: &str, gateway: Option<&str>, input: &Value) -> Result<Value> {
         let call = self
             .calls
@@ -175,7 +164,6 @@ impl Fixtures {
         }
     }
 
-    /// The recorded catalog, filtered as Workers AI filters it.
     pub(crate) fn models(&self, filter: &Value) -> Result<Value> {
         let filter = filter.as_object().cloned().unwrap_or_default();
         let supported = ["search", "author", "task", "page", "per_page"];

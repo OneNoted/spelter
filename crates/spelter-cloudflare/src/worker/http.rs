@@ -1,6 +1,3 @@
-//! The request a Worker's HTTP handler takes and the response it gives:
-//! the `http` crate's types, with a body that a test can build from bytes.
-
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -31,7 +28,6 @@ impl Body {
         Body(Inner::Empty)
     }
 
-    /// The body Cloudflare streams in. Reading it waits for the data.
     pub(crate) fn stream(body: ::worker::Body) -> Self {
         Body(Inner::Stream(body))
     }

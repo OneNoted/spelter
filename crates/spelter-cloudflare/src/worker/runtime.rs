@@ -1,14 +1,5 @@
-//! The module's entry points. Cloudflare calls `fetch`, `queue` and
-//! `scheduled`; the first call finds which Worker this is, connects what
-//! it is given once, and every call runs that Worker's handler.
-//!
-//! The module is the program's binary. Its `main` returns the `App` and,
-//! in this build, keeps it instead of serving a command line. wasm-bindgen
-//! runs one start function per module and workers-rs already has one, so
-//! the module calls `main` itself on its first event, and again after
-//! Cloudflare resets a failed instance. Running the stack program then,
-//! as the Worker named by the `SPELTER_FUNCTION` binding, declares
-//! nothing and finds the handlers.
+//! wasm-bindgen runs one start function per module and workers-rs already
+//! has one.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,14 +12,11 @@ use super::{Body, Env, Handlers, Request, Response, Worker};
 use crate::cron::Tick;
 use crate::queues::Delivered;
 
-/// Names the Worker this module serves, set by its provider. A module
-/// without it is a site deployed by `Website`, whose Worker is `Site`.
 const FUNCTION: &str = "SPELTER_FUNCTION";
 const STAGE: &str = "SPELTER_STAGE";
 
 trait Dispatch {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'static, spelter::Result<Response>>;
-    /// A batch for the handler whose key is `key`.
     fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, spelter::Result<()>>;
     fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, spelter::Result<()>>;
 }
@@ -71,13 +59,10 @@ impl<B: 'static> Dispatch for Ready<B> {
 }
 
 thread_local! {
-    /// The environment of the call that is starting the Worker.
     static STARTING: RefCell<Option<Env>> = const { RefCell::new(None) };
     static READY: RefCell<Option<Rc<dyn Dispatch>>> = RefCell::new(None);
 }
 
-/// Connect what the Worker `B` is given and keep its handlers for every
-/// call after this one. The program calls this through `Resource::run`.
 pub(super) async fn install<B: Bindings<Worker>>(
     handlers: Handlers<B>,
     wiring: Arc<OnceLock<spelter::Result<Wired>>>,
@@ -103,8 +88,6 @@ fn text(env: &Env, name: &str) -> Option<String> {
     env.var(name).ok().map(|value| value.to_string())
 }
 
-/// The key of the handler for batches from the queue `queue`, as the
-/// provider recorded it in the Worker's variables.
 fn queue_key(env: &Env, queue: &str) -> spelter::Result<String> {
     let handlers: std::collections::BTreeMap<String, String> =
         serde_json::from_str(&text(env, crate::binding::QUEUES_VAR).unwrap_or_default())
@@ -116,11 +99,9 @@ fn queue_key(env: &Env, queue: &str) -> spelter::Result<String> {
 }
 
 unsafe extern "C" {
-    /// The program's `main`, as rustc exports it from the binary.
     fn main(argc: i32, argv: *const *const u8) -> i32;
 }
 
-/// The program, once its `main` has run.
 fn program() -> Option<&'static App> {
     if App::installed().is_none() {
         // SAFETY: rustc's `main` for this target takes no arguments it
@@ -176,8 +157,7 @@ async fn queue(
 
 /// Cloudflare records a scheduled run as failed when the first promise
 /// handed to `waitUntil` rejects, and as a success otherwise. workers-rs's
-/// own scheduled entry cannot fail, so this one hands the run to
-/// `waitUntil` and rejects with the handler's error.
+/// own scheduled entry cannot fail.
 mod scheduled_export {
     use ::worker::js_sys::{Error as JsError, Promise};
     use ::worker::wasm_bindgen::JsValue;

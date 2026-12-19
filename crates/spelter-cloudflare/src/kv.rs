@@ -33,7 +33,6 @@ use crate::worker::{Env, Worker};
 pub struct NamespaceAttrs {
     /// The namespace's ID, which a binding names.
     pub id: String,
-    /// Its title.
     pub title: String,
     /// The account it is in. `None` in local Wrangler.
     #[serde(default)]
@@ -121,7 +120,6 @@ const LONGEST_KEY: usize = 512;
 #[cfg(all(feature = "testing", not(spelter_function)))]
 const LARGEST_VALUE: usize = 25 * 1024 * 1024;
 
-/// KV's refusal of `key` for the operation `operation`, in its words.
 #[cfg(all(feature = "testing", not(spelter_function)))]
 fn refused(key: &str, operation: &str) -> spelter::Result<()> {
     let refusal = match key {

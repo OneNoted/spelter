@@ -1,6 +1,3 @@
-//! A D1 database in memory: SQLite, with what D1's Worker API adds between
-//! SQLite and a handler.
-//!
 //! D1 hands a Worker every number as a JavaScript number, both ways. A
 //! bound integer is a number, which SQLite stores as `REAL` unless a
 //! column's affinity says otherwise, and an integer past 2^53 is rounded;
@@ -32,10 +29,8 @@ pub(super) fn open() -> rusqlite::Result<rusqlite::Connection> {
     Ok(connection)
 }
 
-/// The largest integer a JavaScript number holds exactly.
 const SAFE: f64 = 9_007_199_254_740_991.0;
 
-/// What D1 binds for a value: every number as a JavaScript number.
 fn bound(params: &[Value]) -> Vec<Sqlite> {
     params
         .iter()
@@ -49,7 +44,6 @@ fn bound(params: &[Value]) -> Vec<Sqlite> {
         .collect()
 }
 
-/// A value as D1 hands it to a Worker.
 #[derive(Clone, Debug)]
 pub(super) enum Js {
     Null,
@@ -71,7 +65,6 @@ fn js(value: ValueRef<'_>) -> Js {
     }
 }
 
-/// A number `serde-wasm-bindgen` reads as an integer.
 fn whole(n: f64) -> Option<i64> {
     (n.fract() == 0.0 && n.abs() <= SAFE).then_some(n as i64)
 }
@@ -163,8 +156,6 @@ impl<'de> de::Deserializer<'de> for Js {
 }
 
 impl Js {
-    /// A number that is a whole number within 2^53 reads as an integer;
-    /// any other is the wrong type.
     fn integer<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self {
             Js::Number(n) => match whole(n) {
@@ -205,8 +196,6 @@ impl<'de> IntoDeserializer<'de, Error> for Js {
     }
 }
 
-/// SQLite's error as D1 words it: the message, then the code, with the
-/// extended code beside a constraint's.
 fn refused(error: rusqlite::Error) -> spelter::Error {
     use rusqlite::ffi;
     let code = |code: ffi::ErrorCode| match code {
@@ -242,9 +231,8 @@ fn refused(error: rusqlite::Error) -> spelter::Error {
     spelter::Error::msg(format!("D1_ERROR: {message}"))
 }
 
-/// Run every statement in `sql`, in order, as SQLite splits it, as one
-/// call: the parameters go to the last statement, and D1 refuses them on
-/// any other. If one statement fails, none has run.
+/// D1 gives the parameters to the last statement and refuses them on any
+/// other.
 fn each<T>(
     connection: &rusqlite::Connection,
     sql: &str,
@@ -257,10 +245,6 @@ fn each<T>(
     let result = (|| {
         let params = bound(params);
         let mut results = Vec::new();
-        // Whether a statement before the one now running had parameters.
-        // A statement is prepared only once the one before it has run, as
-        // it may name what that one made, so the rule is checked as each
-        // statement comes, and what ran before is rolled back.
         let mut parameters_before = false;
         let mut statements = rusqlite::Batch::new(connection, sql);
         while let Some(mut statement) = statements.next().map_err(|mut error| {
@@ -287,7 +271,6 @@ fn each<T>(
             }
             results.push(run(&mut statement, given).map_err(refused)?);
         }
-        // Parameters for a call whose statements take none.
         if !parameters_before && !params.is_empty() {
             return Err(refused(rusqlite::Error::InvalidParameterCount(
                 params.len(),
@@ -308,7 +291,6 @@ fn each<T>(
     result
 }
 
-/// Run every statement in `sql` and return how many rows they changed.
 pub(super) fn execute(
     connection: &rusqlite::Connection,
     sql: &str,
@@ -323,8 +305,6 @@ pub(super) fn execute(
     Ok(changed.into_iter().sum())
 }
 
-/// The rows of the last statement in `sql`, each read as a `T` by column
-/// name, as D1 hands them over.
 pub(super) fn query<T: DeserializeOwned>(
     connection: &rusqlite::Connection,
     sql: &str,

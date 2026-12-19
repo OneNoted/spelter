@@ -1,5 +1,3 @@
-//! A service binding: one Worker calling another declared in the stack.
-
 use std::marker::PhantomData;
 
 #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -62,8 +60,6 @@ pub struct Service<W> {
 /// never be mistaken for a real address.
 pub const SERVICE_ORIGIN: &str = "https://service.invalid";
 
-/// The request with a full URL: a path alone is resolved against
-/// [`SERVICE_ORIGIN`].
 fn absolute(mut request: Request) -> Request {
     if request.uri().scheme().is_none() {
         let path = request
@@ -90,13 +86,8 @@ where
     W: Declare<Resource = Worker<B>> + Default + 'static,
     B: Bindings<Worker>,
 {
-    /// The binding's name.
     type Wiring = String;
 
-    /// The Worker the program settles `W` on must have an HTTP handler.
-    /// That is checked on the Worker it settles on, once the program has
-    /// finished, so a scope that binds `W` to another Worker is checked
-    /// too. The binding then names that Worker's script as it is.
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = binding_name_of::<W>();
         let target = cx.resolve::<W>();
@@ -208,7 +199,6 @@ mod tests {
         );
     }
 
-    /// A service in memory sees the URL the bound Worker would.
     #[cfg(feature = "testing")]
     #[tokio::test]
     async fn an_answering_service_sees_the_url_a_worker_would() {
