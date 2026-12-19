@@ -64,6 +64,9 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
         assert not marker.exists()
     run("triage", "auth", "login", "cloudflare", "--scope", "account:read", "--scope", "workers:write")
     assert marker.read_text().splitlines() == ["login", "--scopes", "account:read", "workers:write"]
+    (root / "wrangler").unlink()
+    error = run("triage", "auth", "login", "cloudflare", "--scope", "account:read", ok=False)
+    assert "npm install -g wrangler@4" in error, error
     (root / "config").write_text(json.dumps({
         "kind": "Config", "apiVersion": "v1", "current-context": "unselected",
         "contexts": [{"name": "dev", "context": {"cluster": "test", "user": "exec"}}],

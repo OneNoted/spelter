@@ -108,7 +108,7 @@ impl Session {
             .iter()
             .map(|file| file.path().to_string_lossy().into_owned())
             .collect();
-        let mut server = local_server(&paths, port, home).spawn()?;
+        let mut server = local_server(&paths, port, home)?;
         drop(super::relay::relay(
             &mut server,
             super::relay::schedules(configs),

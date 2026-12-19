@@ -118,7 +118,7 @@ impl Cloudflare {
                 .output()
         })
         .await?
-        .map_err(|_| Error::invalid("install Wrangler or set CLOUDFLARE_API_TOKEN"))?;
+        .map_err(crate::dev::wrangler_error)?;
         if output.status.success()
             && let Ok(Login { token }) = serde_json::from_slice(&output.stdout)
             && !token.trim().is_empty()
@@ -188,7 +188,7 @@ fn login(scopes: &[String]) -> Result<()> {
         .args(["login", "--scopes"])
         .args(scopes)
         .status()
-        .map_err(|_| Error::invalid("install Wrangler to sign in"))?;
+        .map_err(crate::dev::wrangler_error)?;
     if !status.success() {
         return Err(Error::msg("Wrangler login failed"));
     }
