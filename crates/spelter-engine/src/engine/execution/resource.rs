@@ -544,26 +544,6 @@ impl Engine<'_> {
                     inputs: row.current().inputs(),
                     attrs,
                 });
-                if let Some(previous) = prior
-                    && provider.observation() != spelter_core::Observation::StateOnly
-                {
-                    let current = crate::with_pass(
-                        0,
-                        self.patiently(&resource.id, || {
-                            provider.observe(spelter_core::Observe {
-                                identity: identity(row.current().instance()),
-                                props: &previous.inputs.props,
-                                attrs: Some(previous.attrs),
-                            })
-                        }),
-                    )
-                    .await?;
-                    if !current.is_some_and(|object| object.is_ours()) {
-                        return Err(Error::conflict(
-                            "the update lost its target or ownership. Plan again",
-                        ));
-                    }
-                }
                 let reported = self
                     .patiently(&resource.id, || {
                         rows.dispatch(

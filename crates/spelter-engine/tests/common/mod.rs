@@ -39,7 +39,6 @@ pub struct CloudState {
     pub log: Vec<String>,
     pub fail: Vec<String>,
     pub not_ready: HashMap<String, u32>,
-    pub observes: usize,
     pub foresees_nothing: bool,
     pub short_answer: bool,
     pub forecasts_secret: bool,
@@ -302,8 +301,7 @@ impl Provider for Cloud {
     fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
         Box::pin(async move {
             let name = name_of(request.props, &request.identity);
-            let mut cloud = self.state();
-            cloud.observes += 1;
+            let cloud = self.state();
             if request.attrs.is_some() && cloud.replaced.contains(&name) {
                 return Ok(None);
             }

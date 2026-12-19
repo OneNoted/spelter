@@ -2399,15 +2399,18 @@ fn a_retained_replacement_explains_the_provider_consequence_even_on_resume() {
 }
 
 #[test]
-fn update_retries_do_not_repeat_pre_update_observe() {
-    let world = World::new();
-    world
-        .deploy(&document(json!([widget("Main", json!({"size": 1}))])))
-        .unwrap();
-    world.cloud.state().observes = 0;
-    world.cloud.state().not_ready.insert("Main".to_string(), 3);
-    world
-        .deploy(&document(json!([widget("Main", json!({"size": 2}))])))
-        .unwrap();
-    assert_eq!(world.cloud.state().observes, 2);
+fn every_attempt_of_an_update_checks_that_the_target_is_still_ours() {
+    let mut world = World::new();
+    let app = |size| document(json!([widget("Main", json!({"size":size,"name":"file"}))]));
+    world.deploy(&app(1)).unwrap();
+    world.cloud.state().not_ready.insert("Main".into(), 1);
+    let cloud = world.cloud.clone();
+    world.runtime = spelter_engine::Runtime::new(move |_| {
+        cloud.insert_foreign("file");
+        Box::pin(async {})
+    });
+    let error = world.deploy(&app(2)).unwrap_err().to_string();
+    assert!(error.contains("lost its target or ownership"), "{error}");
+    let after = world.cloud.get("file").unwrap();
+    assert_eq!((after.owner, after.size), (None, 1));
 }
