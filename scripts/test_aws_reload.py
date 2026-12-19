@@ -1,6 +1,7 @@
 """Compile an edit to a real Lambda through cargo spelter dev."""
 import json
 import os
+import secrets
 import re
 import shutil
 import signal
@@ -28,7 +29,7 @@ def exercise(root):
         # A dependency that also names features, such as the testing forms.
         manifest = manifest.replace(f"{crate} = {{ workspace = true,", f"{crate} = {{ path = {path},")
     (root / "Cargo.toml").write_text("[workspace]\n" + manifest)
-    env = dict(os.environ, NOTES_WRITE_TOKEN="local-reload", AWS_PROFILE="unused",
+    env = dict(os.environ, STATE_PASSPHRASE=secrets.token_urlsafe(32), NOTES_WRITE_TOKEN="local-reload", AWS_PROFILE="unused",
                AWS_ENDPOINT_URL="invalid.invalid", SPELTER_DIR=str(root / "unused"))
     for name in ["SPELTER_DEV_BOOTSTRAP", "SPELTER_CARGO_LAUNCHER", "SPELTER_FUNCTION",
                  "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"]:

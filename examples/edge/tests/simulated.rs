@@ -39,17 +39,21 @@ fn public_part(metadata: &serde_json::Value) -> serde_json::Value {
 
 #[tokio::test]
 async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
+    let mut passphrase = [0; 32];
+    getrandom::fill(&mut passphrase).unwrap();
     // SAFETY: the only test in this binary; nothing else reads the
     // environment while it is set.
     unsafe {
         std::env::set_var("SPELTER_WORKER_BIN", "edge-notes");
         std::env::set_var("EDGE_WRITE_TOKEN", CANARY);
+        std::env::set_var("STATE_PASSPHRASE", format!("{:x?}", passphrase));
     }
     let (server, account) = simulator::account().await;
     account.lock().unwrap().subdomain = Some("team".into());
     let state = MemoryState::new();
     let app = || {
         Stack::new("edge-notes")
+            .state_passphrase_env("STATE_PASSPHRASE")
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(state.clone())
             .program(edge_notes::stack)

@@ -63,6 +63,7 @@ pub struct EarlierDeps {
 /// Today's Notes, deploying with `config`.
 fn now(config: aws_config::SdkConfig) -> spelter::App {
     Stack::new("notes")
+        .state_passphrase_env("STATE_PASSPHRASE")
         .provide(spelter_aws::Aws::from_config(config))
         .program(notes::stack)
 }

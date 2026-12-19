@@ -14,6 +14,10 @@ use spelter_aws::s3;
 
 mod kill;
 
+fn keyed(name: &str) -> Stack {
+    Stack::new(name).state_passphrase_env("STATE_PASSPHRASE")
+}
+
 fn unique(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -192,7 +196,7 @@ async fn binding_lifecycle() {
     let stack = unique("notes-deploy");
     let memory = Arc::new(std::sync::atomic::AtomicU32::new(256));
     let program_memory = memory.clone();
-    let app = Stack::new(stack.as_str())
+    let app = keyed(stack.as_str())
         .state(MemoryState::new())
         .program(move |cx| {
             let memory = program_memory.load(std::sync::atomic::Ordering::SeqCst);
@@ -639,7 +643,7 @@ async fn rotate_secret() {
     *ROTATING.lock().unwrap() = "first value".to_string();
 
     let stack = unique("notes-rotate");
-    let app = Stack::new(stack.as_str())
+    let app = keyed(stack.as_str())
         .state(MemoryState::new())
         .program(|cx| async move {
             let vault = cx.add(Function::new("Vault").handler(open));
@@ -767,7 +771,7 @@ async fn change_values() {
     *CHANGING.lock().unwrap() = "first secret".to_string();
 
     let stack = unique("notes-values");
-    let app = Stack::new(stack.as_str())
+    let app = keyed(stack.as_str())
         .state(MemoryState::new())
         .program(|cx| async move {
             let function = cx.add(Function::new("Limits").handler(limits));
@@ -1089,7 +1093,7 @@ async fn check_component_ownership() -> Result<()> {
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |memory| {
-        Stack::new(stack.as_str())
+        keyed(stack.as_str())
             .state(state.clone())
             .program(move |cx| async move {
                 let api = cx.add(notes::api().memory(memory));
@@ -1329,7 +1333,7 @@ impl Rewired {
         *KILL_TOKEN.lock().unwrap() = target.token.to_owned();
         let (reader, writer) = (self.reader.clone(), self.writer.clone());
         let (timeout, finish) = (self.timeout, self.finish);
-        Stack::new(self.stack.as_str())
+        keyed(self.stack.as_str())
             .state(self.state.clone())
             .provide(spelter_aws::Aws::from_config(config))
             .program(move |cx| {

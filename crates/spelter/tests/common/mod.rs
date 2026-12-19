@@ -316,6 +316,13 @@ where
         .program(program)
 }
 
+pub fn keyed(cloud: &Cloud, state: &MemoryState) -> Stack {
+    Stack::new("test")
+        .provide(cloud.clone())
+        .state(state.clone())
+        .state_key(Secret::new([7; 32]))
+}
+
 pub fn options() -> spelter::Options {
     spelter::Options::stage("unit")
 }

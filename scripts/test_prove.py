@@ -1,6 +1,7 @@
 """Run real stack policies and make four independent edits to a copy of Notes."""
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -142,6 +143,7 @@ if __name__ == "__main__":
         print(cli(app, "prove"), end="")
         round_trip(app)
     # Share compiled dependencies with the examples. The copy has a distinct package name.
+    os.environ.setdefault("STATE_PASSPHRASE", secrets.token_urlsafe(32))
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:

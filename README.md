@@ -160,6 +160,13 @@ async fn serve(deps: &ApiDeps, request: lambda::Request) -> Result<lambda::Respo
 }
 ```
 
+For deployments, configure a [stage key](docs/stacks.md#protecting-a-stage)
+and keep the passphrase separate from the write token. Dev has its own key.
+
+```rust
+Stack::new("notes").state_passphrase_env("STATE_PASSPHRASE").program(notes::stack)
+```
+
 Each host delivers the variable and the secret its own way: an environment
 variable and an encrypted parameter on Lambda, a plain text binding and a
 secret uploaded with the Worker on Cloudflare. A unit test builds `ApiDeps`

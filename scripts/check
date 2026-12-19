@@ -2,6 +2,7 @@
 """Check Spelter with private local services. Select a suite to run it alone."""
 import argparse
 import os
+import secrets
 import re
 import shlex
 import subprocess
@@ -197,7 +198,7 @@ def parity():
     scratch = ROOT / "target" / "spelter-tests"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="parity-", dir=scratch) as directory:
-        env = dict(os.environ, SPELTER_DIR=directory, SPELTER_STAGE="local",
+        env = dict(os.environ, SPELTER_DIR=directory, SPELTER_STAGE="local", STATE_PASSPHRASE=secrets.token_urlsafe(32),
                    WRANGLER_SEND_METRICS="false", NO_COLOR="1")
         env.pop("SPELTER_FUNCTION", None)
         env.pop("SPELTER_PARITY_RECORDED", None)

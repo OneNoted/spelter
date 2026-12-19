@@ -62,9 +62,12 @@ async fn read_across_stages_and_stacks_and_destroy_only_the_consumer() {
 #[tokio::test]
 async fn output_only_stages_export_public_values_and_refuse_sealed_ones() {
     let state = MemoryState::new();
-    let owner = Stack::new("demo").state(state.clone()).program(|_| async {
-        Ok(outputs! { label:"test", secret:Secret::new("hidden".to_owned()) })
-    });
+    let owner = Stack::new("demo")
+        .state_key(spelter::Secret::new([7; 32]))
+        .state(state.clone())
+        .program(|_| async {
+            Ok(outputs! { label:"test", secret:Secret::new("hidden".to_owned()) })
+        });
     owner.deploy(&Options::stage("prod")).await.unwrap();
     let read = |field: &'static str| {
         Stack::new("demo")

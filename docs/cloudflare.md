@@ -59,7 +59,9 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
 
 // src/main.rs
 fn main() -> App {
-    Stack::new("edge-notes").program(edge_notes::stack)
+    Stack::new("edge-notes")
+        .state_passphrase_env("STATE_PASSPHRASE")
+        .program(edge_notes::stack)
 }
 ```
 
@@ -512,7 +514,7 @@ below needs a check against a live account, with a token limited to it.
 - **A domain's certificate.** Attach a hostname in an active zone, and time
   how long until HTTPS answers after the deploy finishes.
 - **A secret uploaded with the Worker.** Deploy Edge Notes with
-  `EDGE_WRITE_TOKEN` set: a write with the token should succeed and one
+  `EDGE_WRITE_TOKEN` and `STATE_PASSPHRASE` set: a write with the token should succeed and one
   without should answer 401, the Worker's settings should list
   `WRITE_TOKEN` as a secret without its value, and a deploy with a new
   token should make the old one fail. Then remove the field and deploy: the

@@ -559,7 +559,8 @@ def main():
     stage = "verify_" + secrets.token_hex(6)
     root = Path(os.environ["SPELTER_DIR"]) if args.emulator else ROOT / ".spelter" / stage
     os.environ.update(
-        SPELTER_DIR=str(root), SPELTER_STAGE=stage, NOTES_WRITE_TOKEN=secrets.token_urlsafe(32)
+        SPELTER_DIR=str(root), SPELTER_STAGE=stage, NOTES_WRITE_TOKEN=secrets.token_urlsafe(32),
+        STATE_PASSPHRASE=secrets.token_urlsafe(32),
     )
     print(
         "Testing", "private emulator" if args.emulator else args.profile, "stage", stage, flush=True

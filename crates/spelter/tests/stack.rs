@@ -211,7 +211,7 @@ async fn the_program_is_a_document_before_it_is_anything_else() {
         ApiToken = "SPELTER_TEST_API_TOKEN";
     }
     let (cloud, state) = setup();
-    let app = app(&cloud, &state, |cx| async move {
+    let app = common::keyed(&cloud, &state).program(|cx| async move {
         let first = cx.add(Widget::new("First").size(7u32).region("eu"));
         let second = cx.add(
             Widget::new("Second")
@@ -586,7 +586,7 @@ async fn a_secret_reaches_the_provider_but_never_the_plan_or_the_state() {
     let (cloud, state) = setup();
     let token = Arc::new(std::sync::Mutex::new("first-token".to_string()));
     let program_token = token.clone();
-    let app = app(&cloud, &state, move |cx| {
+    let app = common::keyed(&cloud, &state).program(move |cx| {
         let token = program_token.lock().unwrap().clone();
         async move {
             let widget = cx.add(Widget::new("Main").token(Secret::new(token.clone())));
@@ -656,7 +656,7 @@ async fn reader_errors_show_only_public_guidance() {
         }
     }
     let (cloud, state) = setup();
-    let app = app(&cloud, &state, |cx| async move {
+    let app = common::keyed(&cloud, &state).program(|cx| async move {
         cx.add(Widget::new("Fine"));
         cx.add(Widget::new("Main").token(Custom));
         Ok(())
@@ -693,7 +693,7 @@ async fn named_secrets_resolve_before_any_provider_write() {
         return;
     };
     let (cloud, state) = setup();
-    let app = app(&cloud, &state, |cx| async move {
+    let app = common::keyed(&cloud, &state).program(|cx| async move {
         cx.add(Widget::new("Fine"));
         cx.add(Widget::new("Main").token(WidgetToken));
         Ok(())
