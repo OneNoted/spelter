@@ -686,9 +686,7 @@ impl App {
         variable: Option<String>,
     ) -> Result<()> {
         if let Some(name) = variable {
-            let next = crate::LocalKey::passphrase(move || {
-                crate::lookup_secret(&name).map(crate::Secret::into_exposed)
-            });
+            let next = crate::secret::passphrase(name);
             self.rewrap_state(options, &next).await
         } else {
             let next = self.deploy.next.as_deref().ok_or_else(|| {

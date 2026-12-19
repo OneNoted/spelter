@@ -25,11 +25,15 @@ if [ "$1" = configure ]; then printf 'testing\\ndev\\n'; fi
 
     def run(app, *args, ok=True, **extra):
         marker.unlink(missing_ok=True)
-        result = subprocess.run([target / app, *args], cwd=root, env={**env, **extra},
+        result = subprocess.run([target / app, *args], cwd=root, env={k: v for k, v in (env | extra).items() if v is not None},
                                 timeout=10, capture_output=True, text=True)
         assert (result.returncode == 0) == ok, (args, result.stderr)
         assert "not-for-tools" not in result.stdout + result.stderr
-        return result.stdout
+        return result.stdout if ok else result.stderr
+
+    for value in (None, ""):
+        error = run("notes", "plan", ok=False, STATE_PASSPHRASE=value)
+        assert "could not read secret STATE_PASSPHRASE. Export it or add it to .env" in error, error
 
     metadata = json.loads(run("notes", "providers"))
     assert metadata["auth"]["aws"]["profiles"] and metadata["auth"]["aws"]["login"]

@@ -131,15 +131,27 @@ impl LocalKey {
     }
 
     pub fn passphrase(read: impl Fn() -> Result<String> + Send + Sync + 'static) -> Self {
-        Self(Backing::Passphrase(Arc::new(read)))
+        Self(Backing::Passphrase(Arc::new(move || {
+            read().map_err(|_| invalid())
+        })))
+    }
+
+    pub fn named_passphrase(
+        name: String,
+        read: fn(&str) -> Option<String>,
+        help: fn() -> String,
+    ) -> Self {
+        Self(Backing::Passphrase(Arc::new(move || {
+            read(&name)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid(format!("could not read secret {name}. {}", help())))
+        })))
     }
 
     fn wrapping_key(&self, kdf: Option<&Derivation>) -> Result<LessSafeKey> {
         match (&self.0, kdf) {
             (Backing::Raw(key), None) => Ok(aes(key.expose())),
-            (Backing::Passphrase(read), Some(kdf)) => {
-                kdf.key(&Zeroizing::new(read().map_err(|_| invalid())?))
-            }
+            (Backing::Passphrase(read), Some(kdf)) => kdf.key(&Zeroizing::new(read()?)),
             _ => Err(invalid()),
         }
     }
@@ -164,6 +176,10 @@ impl std::fmt::Debug for LocalKey {
 }
 
 impl KeySource for LocalKey {
+    fn public_error(&self, error: Error) -> Error {
+        error
+    }
+
     fn id(&self) -> &str {
         match self.0 {
             Backing::Raw(_) => "raw",

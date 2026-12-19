@@ -225,11 +225,7 @@ impl Stack {
         #[cfg(not(spelter_function))]
         {
             let name = name.into();
-            self.key_source_with(move || {
-                crate::LocalKey::passphrase(move || {
-                    crate::lookup_secret(&name).map(crate::Secret::into_exposed)
-                })
-            })
+            self.key_source_with(move || crate::secret::passphrase(name))
         }
         #[cfg(spelter_function)]
         {
