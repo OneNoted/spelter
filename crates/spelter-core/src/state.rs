@@ -591,7 +591,6 @@ fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
 
 /// The row after `transition`, or `None` if the transition removes it.
 /// Fails for a transition the lifecycle does not allow.
-#[allow(unexpected_cfgs)]
 pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
     #[cfg(spelter_proof)]
     {
@@ -1305,7 +1304,7 @@ impl Drop for LocalGuard {
     }
 }
 
-const MARKER: &str = "$format.json";
+const LEGACY_READER_BARRIER: &str = "$format.json";
 const PROTECTED: &[u8] = br#""protected-v3""#;
 
 fn decode_state<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
@@ -1321,7 +1320,7 @@ impl LocalState {
     fn marker(&self, stack: &str, stage: &str) -> PathBuf {
         self.stage_directory(stack, stage)
             .join("resources")
-            .join(MARKER)
+            .join(LEGACY_READER_BARRIER)
     }
 
     fn marked(&self, stack: &str, stage: &str) -> Result<bool> {
@@ -1400,7 +1399,7 @@ impl LocalState {
         let directory = self.stage_directory(stack, stage).join("resources");
         let mut rows = Vec::new();
         for path in read_directory(&directory)? {
-            if path.file_name().is_some_and(|s| s == MARKER)
+            if path.file_name().is_some_and(|s| s == LEGACY_READER_BARRIER)
                 || path.extension().is_none_or(|extension| extension != "json")
             {
                 continue;

@@ -273,6 +273,8 @@ async fn left_alone() -> Result<()> {
         .uuid()
         .unwrap()
         .to_owned();
+    // Lambda rejects the mapping if the execution role lacks sqs:ReceiveMessage.
+    // https://github.com/aws/aws-cdk/issues/14532
     let iam = aws_sdk_iam::Client::new(&config);
     iam.put_role_policy()
         .role_name(&consumer)

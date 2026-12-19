@@ -44,6 +44,8 @@ def contracts(root, env):
     offline.pop("SPELTER_KUBE_REPOSITORY", None)
     config = root / ".cargo/config.toml"
     config.parent.mkdir()
+    # Cargo ignores build.rustflags when target rustflags match.
+    # https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags
     config.write_text("[target.'cfg(target_env = \"musl\")']\nrustflags = [\"-Cdebuginfo=0\"]\n")
     try:
         result = subprocess.run(

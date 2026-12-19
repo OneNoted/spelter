@@ -200,6 +200,8 @@ def memory(pid):
         seen.add(child)
         proc = Path("/proc") / str(child)
         try:
+            # Linux lists children per thread and can miss them if a child exits during the read.
+            # https://man7.org/linux/man-pages/man5/proc_tid_children.5.html
             for path in (proc / "task").glob("*/children"):
                 try:
                     todo.extend(map(int, path.read_text().split()))

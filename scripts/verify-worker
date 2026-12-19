@@ -44,6 +44,8 @@ def verify_modules(build, worker, account):
     print("Verified both deployed Worker modules against the local build.")
 
 
+# With EU exclusion enabled, Cloudflare injects its analytics script only outside the EU.
+# https://developers.cloudflare.com/web-analytics/get-started/
 BEACON = re.compile(
     rb'<script (?:type="module"|defer) '
     rb'src="https://static\.cloudflareinsights\.com/beacon\.min\.js/v[0-9a-f]+" '

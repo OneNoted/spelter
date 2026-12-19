@@ -52,6 +52,14 @@ function valid({ op, params }, env) {
   return true
 }
 
+function queryWithoutCIOverride(op) {
+  return queries[op === "write" ? "worker_write" : op]
+}
+
+function withoutLockId({ data }) {
+  return { data }
+}
+
 function error(status) {
   return Response.json({ success: false }, { status })
 }
@@ -68,7 +76,7 @@ export async function handle(request, env, keySet) {
   }
   try {
     const { op, params } = body
-    const sql = queries[op === "write" ? "worker_write" : op]
+    const sql = queryWithoutCIOverride(op)
     const result = await env.DB.prepare(sql).bind(...params).all()
     if (!result.success) return error(500)
     if (op === "write" && !result.results.length) {
@@ -76,7 +84,7 @@ export async function handle(request, env, keySet) {
       if (!current.success) return error(500)
       if (current.results.length) return error(409)
     }
-    const results = op === "read" ? result.results.map(({data}) => ({data})) : result.results
+    const results = op === "read" ? result.results.map(withoutLockId) : result.results
     return Response.json({ success: true, result: [{ success: true, results }] },
       { headers: { "cache-control": "no-store" } })
   } catch {

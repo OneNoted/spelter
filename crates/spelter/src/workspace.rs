@@ -22,7 +22,7 @@ pub const RUNTIME_FLAGS: [&str; 2] = ["--cfg", "spelter_function"];
 /// future that waits for it is dropped.
 pub struct Build {
     child: Option<tokio::process::Child>,
-    group: Option<u32>,
+    unwaited_group: Option<u32>,
 }
 
 impl Build {
@@ -33,7 +33,7 @@ impl Build {
         command.kill_on_drop(true);
         let child = command.spawn()?;
         Ok(Self {
-            group: child.id(),
+            unwaited_group: child.id(),
             child: Some(child),
         })
     }
@@ -42,7 +42,7 @@ impl Build {
     pub async fn output(mut self) -> std::io::Result<std::process::Output> {
         let child = self.child.take().expect("a build is waited for once");
         let output = child.wait_with_output().await?;
-        self.group = None;
+        self.unwaited_group = None;
         Ok(output)
     }
 }
@@ -51,7 +51,7 @@ impl Drop for Build {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(group) = self
-            .group
+            .unwaited_group
             .and_then(|id| rustix::process::Pid::from_raw(id as i32))
         {
             let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
@@ -127,6 +127,8 @@ impl CargoWorkspace {
     pub fn runtime_build(&self, command: &mut Command) {
         spelter_core::cargo_environment(command);
         spelter_core::cargo_output_directory(command, &self.target_directory());
+        // Cargo uses only the first source of rustflags (encoded, plain, target, build).
+        // https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags
         if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
             let mut flags: Vec<&str> = encoded
                 .split('\x1f')

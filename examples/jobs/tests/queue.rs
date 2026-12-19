@@ -619,6 +619,8 @@ async fn batches() {
         0
     );
 
+    // Lambda checks the visibility timeout on mapping changes but skips function-only updates.
+    // https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html
     refused(consumer(60, 20).plan(&options).await.unwrap_err());
 
     let uuid = mapping.uuid().unwrap();
