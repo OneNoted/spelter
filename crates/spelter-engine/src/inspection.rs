@@ -273,12 +273,14 @@ pub(crate) fn inspect(
     for grant in inputs.given.values() {
         grant.wiring.leaves(&mut |_| private_wiring = true);
     }
-    provider.describe(&Inspection {
+    let mut description = provider.describe(&Inspection {
         props: &public(&inputs.props),
         target: Some(target),
         destination,
         private_wiring,
-    })
+    });
+    description.access = description.access.filter(|access| !access.is_null());
+    description
 }
 
 /// A value supplied by a different stack or stage and the JSON pointer

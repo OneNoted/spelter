@@ -645,7 +645,7 @@ impl Engine<'_> {
             }
         }
         // A reservation or rename must commit with its reviewed key.
-        if self.runtime.installing && !self.options.destroying {
+        if self.runtime.installing {
             let key = work.key.ok_or_else(crate::keys::invalid)?;
             if checkpoint {
                 let mut archive = spelter_core::StateArchive::empty(&stack, &stage);

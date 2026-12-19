@@ -1,0 +1,170 @@
+mod common;
+
+use common::{World, document, reference, widget};
+use futures::executor::block_on;
+use serde_json::json;
+use spelter_core::Document;
+use spelter_engine::{ApproveAll, Selection};
+
+#[test]
+fn grant_from_null_allow_saves() {
+    let world = World::new();
+    let with_allow = |allow: Option<serde_json::Value>| {
+        let mut given = json!({"capability": "Test.Call", "on": ["Other"]});
+        if let Some(allow) = allow {
+            given["allow"] = allow;
+        }
+        document(json!([
+            widget("Other", json!({"name": "other"})),
+            {"id": "User", "type": "Test.Widget", "props": {"name": "user"}, "given": {"peer": given}},
+        ]))
+    };
+    world.deploy(&with_allow(None)).unwrap();
+    let next = Document::read(&with_allow(Some(json!(["read"])))).unwrap();
+    let saved = block_on(world.engine().save(&next));
+    assert!(saved.is_ok(), "{}", saved.err().unwrap());
+}
+
+#[test]
+fn update_target_gone_before_write() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget(
+            "W",
+            json!({"name": "w", "size": 1})
+        )])))
+        .unwrap();
+    let plan = world
+        .plan(&document(json!([widget(
+            "W",
+            json!({"name": "w", "size": 2})
+        )])))
+        .unwrap();
+    world.cloud.state().widgets.remove("w");
+    let error = block_on(world.engine().apply(plan, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("lost its target"), "{error}");
+    assert!(world.cloud.get("w").is_none());
+}
+
+#[test]
+fn late_replacement_in_partial_deploy() {
+    let world = World::new();
+    let doc = |name: &str| {
+        document(json!([
+            widget("P", json!({"name": name, "unknown": true})),
+            widget(
+                "C",
+                json!({"name": {"$concat": ["c-", reference("P", "name")]}})
+            ),
+            widget("U", json!({"name": "u"})),
+        ]))
+    };
+    world.deploy(&doc("p1")).unwrap();
+    let mut partial = Document::read(&doc("p2")).unwrap();
+    let selection =
+        Selection::project(&mut partial, &["P".to_owned(), "C".to_owned()], &[]).unwrap();
+    let mut engine = world.engine();
+    engine.options.selection = selection;
+    let result = block_on(engine.deploy(&partial, &ApproveAll));
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("late replacement"), "{error}");
+}
+
+struct NullAccess(common::Cloud);
+
+impl spelter_core::Provider for NullAccess {
+    fn describe(&self, _: &spelter_core::Inspection<'_>) -> spelter_core::Description {
+        spelter_core::Description {
+            access: Some(serde_json::Value::Null),
+            ..Default::default()
+        }
+    }
+    fn physical_key(
+        &self,
+        identity: spelter_core::Identity<'_>,
+        props: &spelter_core::Sealed,
+    ) -> spelter_core::Result<String> {
+        self.0.physical_key(identity, props)
+    }
+    fn observe<'a>(
+        &'a self,
+        request: spelter_core::Observe<'a>,
+    ) -> spelter_core::BoxFuture<'a, spelter_core::Result<Option<spelter_core::Observed>>> {
+        self.0.observe(request)
+    }
+    fn plan<'a>(
+        &'a self,
+        request: spelter_core::PlanRequest<'a>,
+    ) -> spelter_core::BoxFuture<'a, spelter_core::Result<spelter_core::Planned>> {
+        self.0.plan(request)
+    }
+    fn apply<'a>(
+        &'a self,
+        request: spelter_core::Apply<'a>,
+    ) -> spelter_core::BoxFuture<'a, spelter_core::Result<spelter_core::Data>> {
+        self.0.apply(request)
+    }
+    fn delete<'a>(
+        &'a self,
+        request: spelter_core::Delete<'a>,
+    ) -> spelter_core::BoxFuture<'a, spelter_core::Result<()>> {
+        self.0.delete(request)
+    }
+}
+
+#[test]
+fn unreported_access_as_null_applies_a_saved_plan() {
+    let mut world = World::new();
+    world.providers.insert(
+        "Test.Null",
+        Some("test-cloud"),
+        std::sync::Arc::new(NullAccess(world.cloud.clone())),
+    );
+    let doc = |size: u64| {
+        document(json!([{"id": "N", "type": "Test.Null", "props": {"name": "n", "size": size}}]))
+    };
+    world.deploy(&doc(1)).unwrap();
+    let (_, saved) = block_on(world.engine().save(&Document::read(&doc(2)).unwrap())).unwrap();
+    let saved = spelter_engine::SavedPlan::read(serde_json::to_value(&saved).unwrap()).unwrap();
+    let applied = block_on(world.engine().apply_saved(&saved, saved.digest(), false));
+    assert!(applied.is_ok(), "{}", applied.err().unwrap());
+}
+
+#[test]
+fn destroying_a_plain_stage_with_a_key_source() {
+    use spelter_core::StateStore;
+    let mut world = World::new();
+    world
+        .deploy(&document(json!([widget("W", json!({"name": "w"}))])))
+        .unwrap();
+    world.runtime = world.runtime.clone().state_key([7; 32]);
+    let mut engine = world.engine();
+    engine.options.destroying = true;
+    let plan = block_on(engine.plan(&Document::read(&document(json!([]))).unwrap())).unwrap();
+    let text = plan.to_string();
+    world.destroy("unit").unwrap();
+    let key = block_on(world.state.wrapped_key("test", "unit")).unwrap();
+    let stages = block_on(world.state.stages("test")).unwrap();
+    assert!(
+        key.is_none() && stages.is_empty(),
+        "plan said:\n{text}\nkey left: {}, stages: {stages:?}",
+        key.is_some()
+    );
+}
+
+#[test]
+fn retained_delete_first_replacement_keeps_the_old_object() {
+    let world = World::new();
+    let doc = |name: &str| {
+        let mut w = widget("W", json!({"name": name}));
+        w["retain"] = json!(true);
+        document(json!([w]))
+    };
+    world.deploy(&doc("old")).unwrap();
+    world.cloud.state().delete_first = true;
+    world.deploy(&doc("new")).unwrap();
+    assert!(world.cloud.get("old").is_some(), "{:?}", world.cloud.log());
+    assert!(world.cloud.get("new").is_some());
+}

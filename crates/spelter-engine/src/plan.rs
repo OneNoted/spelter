@@ -1287,7 +1287,7 @@ fn grant<L>(
         may: value.may.clone(),
         on: value.on.clone(),
         kind,
-        previous_allow: previous.filter(|old| old != &allow),
+        previous_allow: previous.filter(|old| !old.is_null() && old != &allow),
         allow,
     }
 }

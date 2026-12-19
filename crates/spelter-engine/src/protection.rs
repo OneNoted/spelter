@@ -411,7 +411,9 @@ impl Engine<'_> {
         let stored = self.state.wrapped_key(stack, stage).await?;
         if let Some(expected) = reviewed
             && ((stored.is_some() && &stored != expected)
-                || (expected.is_none() && self.runtime.source.is_some()))
+                || (expected.is_none()
+                    && self.runtime.source.is_some()
+                    && !self.options.destroying))
         {
             return Err(Error::conflict(
                 "the stage key changed since planning. Plan again",
@@ -423,7 +425,9 @@ impl Engine<'_> {
         let pending = reviewed.and_then(Option::as_ref);
         match stored.as_ref().or(pending) {
             Some(key) => self.runtime.open(stack, stage, key, stored.is_none()).await,
-            None if self.runtime.source.is_some() => self.runtime.generate(stack, stage).await,
+            None if self.runtime.source.is_some() && !self.options.destroying => {
+                self.runtime.generate(stack, stage).await
+            }
             None => Ok(self.runtime.clone()),
         }
     }

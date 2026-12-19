@@ -628,12 +628,16 @@ impl Engine<'_> {
         }
         let lock = self.state.lock(&document.stack, &document.stage).await?;
         lock.run(async |writer| {
-            let runtime = self
+            let mut outer = Engine {
+                options: self.options.clone(),
+                ..*self
+            };
+            outer.options.destroying = saved.review.destroy;
+            let runtime = outer
                 .stage_runtime(&document.stack, &document.stage, Some(&saved.review.key))
                 .await?;
-            let mut engine = self.scoped(&runtime).reviewing();
+            let mut engine = outer.scoped(&runtime).reviewing();
             engine.options.selection = saved.review.selection.clone();
-            engine.options.destroying = saved.review.destroy;
             let plan = engine.plan_pinned(&document, Some(saved)).await?;
             let previous = saved.check_base(&plan.work.rows)?;
             let candidate = engine.review(&plan).await?;
