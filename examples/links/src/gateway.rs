@@ -15,7 +15,6 @@ use spelter_kubernetes::{Deployment, Service};
 use crate::{management::ManagementService, redirect::RedirectService, unavailable};
 
 spelter::declare! {
-    /// The one route in: it forwards to the services behind it.
     pub GatewayService: Deployment<Gateway> = Deployment::new("gateway").handler(serve);
 }
 

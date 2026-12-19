@@ -12,12 +12,9 @@ running on Kubernetes.
 
 ```rust
 spelter::declare! {
-    /// Follows a short link and queues the click.
     pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").handler(serve);
 }
 
-/// What the service is given: a database login that may only read, the
-/// cache, and the right to queue clicks. Nothing else reaches its pod.
 #[derive(Bindings)]
 pub struct Redirect {
     database: Database<Reader>,

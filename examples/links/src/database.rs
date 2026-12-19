@@ -23,14 +23,10 @@ spelter::declare! {
         .env("POSTGRES_DB", "links")
         .env("POSTGRES_USER", Migrator::KEY)
         .secret::<Migrator>("POSTGRES_PASSWORD");
-    /// Creates the tables and a login for each role. The program's other
-    /// workloads wait for it.
     pub Migrate: Job<Migration> = Job::new("migrate").handler(migrate).runs_first();
-    /// Expires clicks older than thirty days, nightly.
     pub Cleanup: CronJob<Expiry> = CronJob::new("cleanup", "0 3 * * *").handler(expire);
 }
 
-/// A live client that logs in as `Role`.
 pub type Database<Role> = Connected<Login<Role>>;
 
 #[derive(Bindings)]
@@ -47,7 +43,6 @@ impl<Role: SecretKey> Connector for Login<Role> {
     }
 }
 
-/// The database role that a key logs in as.
 fn role<K: SecretKey>(_: &K) -> String {
     format!("links_{}", K::KEY)
 }

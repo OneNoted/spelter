@@ -1,10 +1,3 @@
-//! Links, a URL shortener on Kubernetes. A gateway routes to two HTTP
-//! services. Each click goes through a Redis stream to an analytics worker,
-//! and a nightly job expires old clicks.
-//!
-//! Each workload is declared beside its handler, and what a handler is
-//! given is a struct of bindings: Spelter grants each field when it
-//! deploys and connects it in the pod.
 use axum::http::StatusCode;
 use spelter::{Outputs, Result, Scope, outputs};
 use spelter_kubernetes::Namespace;
@@ -23,10 +16,6 @@ mod management;
 mod redirect;
 mod storage;
 
-/// A namespace per stage and everything that runs in it. The database and
-/// caches use disposable pod storage, so nothing here is kept and the
-/// namespace goes with its stage. For durable stages supply managed
-/// services and existing Secret keys.
 pub async fn stack(cx: Scope) -> Result<Outputs> {
     let ns = Namespace::stage(&cx)?;
     ns.add(Postgres);

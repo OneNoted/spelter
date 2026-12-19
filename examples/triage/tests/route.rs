@@ -1,6 +1,3 @@
-//! The handler, called natively: no Worker, no account. The model answers
-//! from the same recorded calls local development uses.
-
 use spelter_cloudflare::ai;
 use spelter_cloudflare::worker::{Request, StatusCode};
 use triage::{InboxDeps, route};

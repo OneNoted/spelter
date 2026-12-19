@@ -18,12 +18,9 @@ use crate::{
 };
 
 spelter::declare! {
-    /// Follows a short link and queues the click.
     pub RedirectService: Deployment<Redirect> = Deployment::new("redirect").handler(serve);
 }
 
-/// What the service is given: a database login that may only read, the
-/// cache, and the right to queue clicks. Nothing else reaches its pod.
 #[derive(Bindings)]
 pub struct Redirect {
     database: Database<Reader>,
@@ -56,8 +53,6 @@ async fn ready(State(redirect): State<Arc<Redirect>>) -> StatusCode {
 }
 
 impl Redirect {
-    /// Where `slug` leads: from the cache, otherwise from the database,
-    /// which the cache then keeps for five minutes.
     async fn target(&self, slug: &str) -> Result<String, StatusCode> {
         let key = format!("link:{slug}");
         let mut cache = self.cache.clone();
@@ -77,8 +72,6 @@ impl Redirect {
         Ok(target)
     }
 
-    /// Queue a click on `slug` for analytics. A click that cannot be
-    /// queued fails the redirect, so no visit goes uncounted.
     async fn queue(&self, slug: &str) -> Result<(), StatusCode> {
         let event: String = redis::cmd("XADD")
             .arg("clicks")

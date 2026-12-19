@@ -1,13 +1,3 @@
-//! The definition of correct for every capability's form in memory: each
-//! call below is made once against the AWS Emulator through the live
-//! capability and once against the form in memory, and the two answers
-//! must be the same. Run with `scripts/aws-local --test`.
-//!
-//! Where AWS's documentation says something other than the emulator does,
-//! the case carries the documented answer and the page, the form in memory
-//! must give that answer, and `docs/aws.md` lists the case as not yet
-//! verified on AWS.
-
 use std::collections::HashMap;
 
 use aws_sdk_s3::Client as S3;
@@ -17,15 +7,11 @@ use spelter_aws::lambda::{self, InvokeError};
 use spelter_aws::{Aws, s3, sqs};
 
 spelter::declare! {
-    /// A bucket as a new one is: no versioning.
     pub Plain: s3::Bucket = s3::Bucket::new("Plain").force_destroy(true);
-    /// A bucket that keeps every version.
     pub Versioned: s3::Bucket = s3::Bucket::new("Versioned").versioning(true).force_destroy(true);
-    /// A queue nothing consumes, so what was sent can be read back.
     pub Letters: sqs::Queue<jobs::Job> = sqs::Queue::new("Letters");
 }
 
-/// One answer, as a test of a handler would see it.
 #[derive(Clone, Debug, PartialEq)]
 enum Answer {
     Done,
@@ -33,10 +19,7 @@ enum Answer {
     Missing,
     Keys(Vec<String>),
     Count(usize),
-    /// A message ID, shaped as SQS gives one.
     MessageId,
-    /// A refusal: its kind and the service's code, the first word of its
-    /// message.
     Refused(ErrorKind, String),
 }
 
@@ -62,7 +45,6 @@ fn read(result: Result<Option<Vec<u8>>>) -> Answer {
     })
 }
 
-/// An ETag a condition names, worked out on each side from the object.
 #[derive(Clone, Copy, Debug)]
 enum Tag {
     Current,
@@ -73,27 +55,18 @@ enum Tag {
     Any,
 }
 
-/// A version a read names, worked out on each side from what earlier
-/// calls left.
 #[derive(Clone, Copy, Debug)]
 enum Version {
-    /// The key's version after its first write or delete.
     First,
-    /// The key's version after its last write or delete: a delete marker
-    /// after a delete, with versioning.
     Latest,
-    /// The version of another key, which S3 gave.
     OfKey(&'static str),
     Null,
-    /// An ID S3 could not have given.
     Malformed,
 }
 
-/// One call through a capability.
 #[derive(Clone, Debug)]
 enum Call {
     Put(String, &'static str),
-    /// A write with every option `Put` has beside the bytes.
     PutWithOptions(&'static str, &'static str),
     Get(String),
     Range(&'static str, &'static str),
@@ -103,14 +76,10 @@ enum Call {
     RangeIfMatch(&'static str, &'static str, Tag),
     Version(&'static str, Version),
     VersionRange(&'static str, Version, &'static str),
-    /// `GetObjectVersion::get`, which turns a missing version into an
-    /// error.
     VersionGet(&'static str, Version),
     Delete(String),
     List(&'static str),
-    /// How many versions and delete markers a key has.
     Versions(&'static str),
-    /// The current ETag, which conditions compare against.
     Etag(&'static str),
 }
 
@@ -128,7 +97,6 @@ fn delete(key: &str) -> Call {
     Delete(key.to_owned())
 }
 
-/// Which bucket a case runs on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum On {
     Both,
@@ -139,7 +107,6 @@ enum On {
 struct Case {
     on: On,
     call: Call,
-    /// What AWS documents where the emulator answers otherwise.
     documented: Option<(Answer, &'static str)>,
 }
 
@@ -167,36 +134,28 @@ fn documented(call: Call, answer: Answer, page: &'static str) -> Case {
     }
 }
 
-/// RFC 9110, which the GetObject reference points to for `Range`.
 const RANGE: &str = "https://www.rfc-editor.org/rfc/rfc9110.html#name-range";
 const BYTE_RANGES: &str = "https://www.rfc-editor.org/rfc/rfc9110.html#name-byte-ranges";
 
-/// Every call, in order. Each one runs on both buckets unless it says
-/// which, and later calls see what earlier ones left.
 fn s3_cases() -> Vec<Case> {
     let long = "k".repeat(1100);
     vec![
-        // Writes, and the keys S3 takes.
         both(put("note", "bread and milk")),
         both(put("empty", "")),
         both(PutWithOptions("styled", "<p>hi</p>")),
         both(put("a/1", "one")),
         both(put("a/2", "two")),
         both(put("b/1", "three")),
-        // Beside `a/`: a list of `a/` must leave it out.
         both(put("ab", "beside")),
-        // Keys a listing must encode to carry in XML, and decode.
         both(put("a\u{1}b", "control")),
         both(put("a b", "space")),
         both(put("a+b", "plus")),
         both(put("a%2Bb", "percent")),
         both(put("", "x")),
         both(Put("k".repeat(1024), "longest")),
-        // One byte too long.
         both(Put("j".repeat(1025), "x")),
         both(Put(long.clone(), "x")),
         both(Put("é".repeat(513), "1,026 bytes")),
-        // Reads.
         both(get("note")),
         both(get("empty")),
         both(get("styled")),
@@ -205,7 +164,6 @@ fn s3_cases() -> Vec<Case> {
         both(get("")),
         both(Etag("note")),
         both(Etag("empty")),
-        // Ranges: one applied, one past the end, and those S3 ignores.
         both(Range("note", "bytes=1-2")),
         both(Range("note", "bytes=3-")),
         both(Range("note", "bytes=-4")),
@@ -226,7 +184,6 @@ fn s3_cases() -> Vec<Case> {
             BYTE_RANGES,
         ),
         both(Range("missing", "bytes=0-1")),
-        // Conditions.
         both(IfMatch("note", Tag::Current)),
         both(IfMatch("note", Tag::CurrentUnquoted)),
         both(IfMatch("note", Tag::CurrentWeak)),
@@ -250,7 +207,6 @@ fn s3_cases() -> Vec<Case> {
             refused("PreconditionFailed"),
             RANGE,
         ),
-        // Versions.
         both(put("note", "bread")),
         both(Version("note", Version::First)),
         both(Version("note", Version::Latest)),
@@ -262,7 +218,6 @@ fn s3_cases() -> Vec<Case> {
         both(VersionRange("note", Version::First, "bytes=0-4")),
         both(VersionGet("note", Version::First)),
         both(VersionGet("missing", Version::OfKey("a/1"))),
-        // Deletes, and what they leave.
         both(delete("note")),
         both(get("note")),
         both(Versions("note")),
@@ -282,7 +237,6 @@ fn s3_cases() -> Vec<Case> {
         both(put("note", "again")),
         both(get("note")),
         both(Versions("note")),
-        // Lists: only keys with a current object, in byte order.
         both(List("")),
         both(List("a/")),
         both(List("a")),
@@ -292,7 +246,6 @@ fn s3_cases() -> Vec<Case> {
     ]
 }
 
-/// Every bucket capability over one bucket, live or in memory.
 struct Side<B> {
     get: s3::GetObject<B>,
     version: s3::GetObjectVersion<B>,
@@ -300,7 +253,6 @@ struct Side<B> {
     delete: s3::DeleteObject<B>,
     list: s3::ListObjects<B>,
     store: Store,
-    /// Each key's version after each of its writes and deletes.
     seen: HashMap<String, Vec<String>>,
 }
 
@@ -309,7 +261,6 @@ enum Store {
     Memory(s3::Memory),
 }
 
-/// A key from a listing made with `encoding-type=url`.
 fn decoded(key: Option<&str>) -> String {
     let key = key.unwrap_or_default().replace('+', " ");
     percent_encoding::percent_decode_str(&key)
@@ -319,7 +270,6 @@ fn decoded(key: Option<&str>) -> String {
 }
 
 impl Store {
-    /// The current version ID of `key`, a delete marker's included.
     async fn latest(&self, key: &str) -> Option<String> {
         match self {
             Store::Live(client, bucket) => {
@@ -519,8 +469,6 @@ where
     }
 }
 
-/// Run every case on one bucket, live and in memory, and return each
-/// difference.
 async fn compare<B>(
     name: &str,
     which: On,
@@ -605,11 +553,9 @@ async fn buckets_and_queues_in_memory_answer_as_the_emulator_does() {
         .await,
     );
 
-    // SQS: the message IDs, the refusals, and what arrives.
     let live: sqs::Send<Letters> = aws.client(&deployment, "Letters").await.unwrap();
     let memory = sqs::Send::<Letters>::memory();
     let job = |body: String| jobs::Job { body };
-    // The JSON around the body is `{"body":""}`, 11 bytes.
     let largest = 1_048_576 - 11;
     let letters = [
         job("first".into()),
@@ -687,9 +633,6 @@ async fn buckets_and_queues_in_memory_answer_as_the_emulator_does() {
     );
 }
 
-/// A bucket destroyed with `force_destroy` is emptied of every version and
-/// delete marker, also of keys a listing cannot carry in XML unencoded and
-/// a `DeleteObjects` request cannot name.
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
 async fn a_bucket_holding_keys_xml_cannot_carry_is_destroyed() {
@@ -730,8 +673,6 @@ async fn a_bucket_holding_keys_xml_cannot_carry_is_destroyed() {
     );
 }
 
-/// What a caller of `Invoke` is told, without what only one side can know:
-/// the message ID SQS gave, and the detail of a message after its code.
 fn invoked(result: std::result::Result<String, InvokeError>) -> String {
     match result {
         Ok(id) => format!("Ok({})", id.len()),
@@ -749,8 +690,6 @@ fn invoked(result: std::result::Result<String, InvokeError>) -> String {
     }
 }
 
-/// The Jobs publisher deployed in a local Lambda runtime, called through
-/// `Invoke`, against the same handler called through `Invoke::answering`.
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
 async fn invoke_in_memory_answers_as_a_deployed_call_does() {
@@ -782,11 +721,9 @@ async fn invoke_in_memory_answers_as_a_deployed_call_does() {
         jobs::Job {
             body: "first".into(),
         },
-        // SQS refuses it inside the handler, so the handler fails.
         jobs::Job {
             body: "a\u{FFFE}b".into(),
         },
-        // Over Lambda's 6 MB for an event.
         jobs::Job {
             body: "x".repeat(6 * 1024 * 1024),
         },

@@ -10,7 +10,6 @@ use crate::{
 };
 
 spelter::declare! {
-    /// Counts clicks into the database, as one consumer of the stream.
     pub AnalyticsWorker: Deployment<Analytics> =
         Deployment::new("analytics").handler(count).recreate();
 }
@@ -46,8 +45,6 @@ impl Analytics {
         {
             return Err(error.into());
         }
-        // One logical consumer. Drain unacknowledged entries before new ones.
-        // The stream ID is also the primary key, so retry after COMMIT is safe.
         let mut pending = true;
         println!("analytics ready");
         loop {

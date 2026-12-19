@@ -1,18 +1,11 @@
-//! The example's stack, planned, deployed and destroyed against a
-//! simulated Cloudflare account. Nothing here reaches Cloudflare.
-
 use serde_json::json;
 use spelter::{Action, MemoryState, Options, Stack};
 use spelter_cloudflare::Cloudflare;
 use spelter_cloudflare::simulator::{self, ACCOUNT};
 
-/// The write token while the test runs: a value that must reach the
-/// upload and nothing else.
 const CANARY: &str = "edge-write-token-canary-3b9f1d";
 const ROTATED: &str = "edge-write-token-rotated-8c2e4a";
 
-/// Everything Spelter keeps or shows about the stack: state's rows and
-/// outputs, and the document a review reads.
 async fn everything_recorded(app: &spelter::App, options: &Options) -> String {
     let rows = app.resources(options).await.unwrap();
     let outputs = app.outputs(options).await.unwrap();
@@ -25,8 +18,6 @@ async fn everything_recorded(app: &spelter::App, options: &Options) -> String {
     )
 }
 
-/// The upload of a Worker, with the text of each secret binding left out:
-/// what anyone who can read the Worker's settings could see of it.
 fn public_part(metadata: &serde_json::Value) -> serde_json::Value {
     let mut metadata = metadata.clone();
     for binding in metadata["bindings"].as_array_mut().unwrap() {
@@ -61,7 +52,6 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
     };
     let options = Options::stage("prod");
     let plan = app().plan(&options).await.unwrap();
-    // The stack adds only the gateway: the rest comes with what it names.
     for id in [
         "Notes",
         "Receipts",
@@ -94,7 +84,6 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
             .iter()
             .find(|(name, _)| name.contains("-api-"))
             .unwrap();
-        // Both Workers run the one module; Cloudflare tells each which it is.
         assert!(script.modules.contains(&"index_bg.wasm".to_owned()));
         assert!(!script.workers_dev, "the API must stay private");
         let names: Vec<_> = script.metadata["bindings"]
@@ -118,8 +107,6 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
                 ("WRITE_TOKEN", "secret_text"),
             ]
         );
-        // The variable is public text; the secret travels in the upload
-        // alone, as a secret binding, and nowhere else in it.
         let uploaded = script.uploaded();
         let binding = |name: &str| {
             uploaded["bindings"]
@@ -174,9 +161,6 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
         "an unchanged deploy wrote"
     );
 
-    // A new value of the secret is an update of the API that says a secret
-    // changed, and not to what. The deploy uploads it although nothing
-    // else of the upload changed.
     let annotation = |account: &simulator::Account| {
         let (_, script) = account
             .scripts
@@ -215,8 +199,6 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
             script.secrets.get("WRITE_TOKEN").map(String::as_str),
             Some(ROTATED)
         );
-        // The digest Cloudflare keeps, and state with it, names the secret
-        // and says nothing of its value: a new value leaves it as it was.
         assert_eq!(annotation(&account), before);
     }
     let recorded = everything_recorded(&app(), &options).await;
@@ -227,6 +209,5 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
     let account = account.lock().unwrap();
     assert!(account.scripts.is_empty() && account.kv.is_empty() && account.queues.is_empty());
     assert!(account.consumers.is_empty() && account.buckets.is_empty());
-    // Nothing is left, and nothing the program did not declare was made.
     assert!(account.databases.is_empty());
 }

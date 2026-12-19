@@ -216,7 +216,6 @@ fn closing_the_reader_early_preserves_the_inspection_exit_code() {
     inspect(&["verify", "plan.json"], 0);
     inspect(&["deploy", "--dry-run"], 0);
     inspect(&["explain", "Unknown"], 1);
-    // Closed stdout must never appear to complete an archive or approve a deploy.
     inspect(&["state", "export"], 1);
     inspect(&["deploy", "--yes"], 1);
     assert!(
@@ -378,7 +377,6 @@ fn plans_snapshots_repairs_and_exit_codes_work_from_the_command_line() {
 fn explicit_stage_overrides_environment_file_and_user_defaults() {
     let root = std::env::temp_dir().join(format!("spelter-stage-cli-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
-    // A document must be available even when state cannot be opened.
     fs::write(root.join("no-state"), "").unwrap();
     let run = |user: &str, stage: Option<&str>, args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_files"));

@@ -5,8 +5,6 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Stands in for S3 on a local port: answers every request with 200 and
-/// records each request line.
 fn local_s3() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -91,7 +89,6 @@ async fn lambda_returns_only_failed_ids_and_accepts_a_retry() {
         .await
         .unwrap();
     handler.kill().await.unwrap();
-    // Each job the consumer processed went to the archive under its ID.
     let archived: Vec<_> = requests
         .lock()
         .unwrap()
@@ -173,9 +170,6 @@ async fn queue_lifecycle() {
         .unwrap()
         .to_owned();
     for change in independent_changes {
-        // Callers reach the function's alias, so an edit reaches them
-        // when it is published and the alias moved, as the console's
-        // deploy does.
         change.send().await.unwrap();
         let version = publish(&lambda, &name).await;
         lambda
@@ -191,7 +185,6 @@ async fn queue_lifecycle() {
         app.repair(&options).await.unwrap();
         assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
     }
-    // Pointing the alias back at an older version is drift too.
     let versions = lambda
         .list_versions_by_function()
         .function_name(&name)
@@ -258,7 +251,6 @@ async fn queue_lifecycle() {
     );
     app.repair(&options).await.unwrap();
     assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
-    // A mapping that stops polling is drift, and repair turns it on again.
     set_polling(&lambda, mapping.uuid().unwrap(), false).await;
     let drift = app.drift(&options).await.unwrap();
     assert_eq!(
@@ -408,8 +400,6 @@ async fn http_calls_the_publisher_and_the_queue_retries_only_the_failed_job() {
     }
 }
 
-/// What a consumer was given before its event chose its trigger: the
-/// right to poll the queue, as a binding of its own.
 struct PollJobs;
 
 impl spelter::Bindings<lambda::Function> for PollJobs {
@@ -448,9 +438,6 @@ async fn a_consumer_keeps_the_mapping_its_program_named() {
     with_local_bootstrap(upgrade()).await.unwrap();
 }
 
-/// A consumer deployed when the program named its mapping `Delivery`
-/// upgrades to one whose event declares the mapping: the plan renames the
-/// mapping, replaces nothing, and leaves nothing to do.
 async fn upgrade() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let client = aws_sdk_lambda::Client::new(&config);
@@ -508,7 +495,6 @@ async fn upgrade() {
     after.destroy(&options).await.unwrap();
 }
 
-/// Publish `$LATEST` once Lambda has taken the last change to it.
 async fn publish(lambda: &aws_sdk_lambda::Client, name: &str) -> String {
     loop {
         match lambda.publish_version().function_name(name).send().await {
@@ -525,8 +511,6 @@ async fn publish(lambda: &aws_sdk_lambda::Client, name: &str) -> String {
     }
 }
 
-/// Turn a mapping's polling on or off, as `dev` does for its own stage,
-/// and wait until Lambda has.
 async fn set_polling(lambda: &aws_sdk_lambda::Client, uuid: &str, enabled: bool) {
     lambda
         .update_event_source_mapping()
@@ -538,7 +522,6 @@ async fn set_polling(lambda: &aws_sdk_lambda::Client, uuid: &str, enabled: bool)
     settles(lambda, uuid, if enabled { "Enabled" } else { "Disabled" }).await;
 }
 
-/// Wait up to half a minute for a mapping to reach `wanted`.
 async fn settles(lambda: &aws_sdk_lambda::Client, uuid: &str, wanted: &str) {
     let state = async || {
         lambda
@@ -566,7 +549,6 @@ async fn settles(lambda: &aws_sdk_lambda::Client, uuid: &str, wanted: &str) {
 }
 
 spelter::declare! {
-    /// Hides a message for half a minute.
     Brief: sqs::Queue<jobs::Job> = sqs::Queue::new("Brief").visibility_timeout(30u32);
 }
 
@@ -580,10 +562,6 @@ async fn a_consumer_cannot_outlast_its_queue_and_batches_as_it_says() {
     with_local_bootstrap(batches()).await.unwrap();
 }
 
-/// Planning refuses a consumer whose timeout exceeds its queue's
-/// visibility timeout, when it is first deployed and when its timeout is
-/// raised later, which Lambda itself does not check. What the consumer
-/// says about batches reaches the mapping and stays put.
 async fn batches() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let client = aws_sdk_lambda::Client::new(&config);
@@ -641,11 +619,8 @@ async fn batches() {
         0
     );
 
-    // Raising the timeout later is refused too.
     refused(consumer(60, 20).plan(&options).await.unwrap_err());
 
-    // A new batch size updates the mapping in place, and an update turns
-    // on a mapping that an earlier local deploy left off.
     let uuid = mapping.uuid().unwrap();
     set_polling(&client, uuid, false).await;
     let plan = consumer(20, 40).plan(&options).await.unwrap();
@@ -659,15 +634,12 @@ async fn batches() {
     consumer(20, 40).destroy(&options).await.unwrap();
 }
 
-// The SDK contract is shared with external providers. Use SQS operations
-// directly to inspect the actual objects in the test's private emulator.
 mod conformance {
     use aws_sdk_sqs::{Client, types::QueueAttributeName::VisibilityTimeout};
     use spelter::Result;
     use spelter::testing::{ProviderFixture, Revision, check_approvals, check_provider};
     use spelter_aws::Aws;
 
-    /// The provider suite's queue carries plain text.
     type Queue = spelter_aws::sqs::Queue<String>;
 
     #[derive(Clone)]
@@ -1054,10 +1026,8 @@ async fn read_mapping(
         .unwrap_or_else(|error| panic!("mapping {uuid}: {error}"))
 }
 
-/// Delete a mapping and wait until Lambda has.
 async fn delete_mapping(lambda: &aws_sdk_lambda::Client, uuid: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    // One still being created or enabled cannot be deleted yet.
     while let Err(error) = lambda.delete_event_source_mapping().uuid(uuid).send().await {
         assert!(
             error
@@ -1081,11 +1051,6 @@ async fn delete_mapping(lambda: &aws_sdk_lambda::Client, uuid: &str) {
     }
 }
 
-/// The mapping state recorded is deleted behind the stack's back. The next
-/// deploy that updates the subscription takes the queue's mapping to the
-/// consumer that carries this subscription's tags, makes one when there is
-/// none, and meets one that carries none as a first deploy would: refused,
-/// and taken over when the deploy allows adoption.
 async fn gone() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let client = aws_sdk_lambda::Client::new(&config);
@@ -1153,7 +1118,6 @@ async fn gone() {
             .collect::<Vec<_>>()
     };
 
-    // One with the subscription's tags takes the place of the one recorded.
     delete_mapping(&client, &first).await;
     let tagged = by_hand(&tags).await;
     let deployment = app(6).deploy(&options).await.unwrap();
@@ -1161,7 +1125,6 @@ async fn gone() {
     assert_eq!(on_queue().await, std::slice::from_ref(&tagged));
     assert!(app(6).plan(&options).await.unwrap().is_noop());
 
-    // With none, it is made again.
     delete_mapping(&client, &tagged).await;
     let deployment = app(7).deploy(&options).await.unwrap();
     let made = recorded(&deployment);
@@ -1171,9 +1134,6 @@ async fn gone() {
     assert_eq!(batch, Some(7));
     assert!(app(7).plan(&options).await.unwrap().is_noop());
 
-    // One without this instance's tag is not this subscription's, even
-    // with the stack's, stage's and ID's, as an earlier version wrote
-    // them: refused while planning, and left alone.
     delete_mapping(&client, &made).await;
     let mut labels = tags.clone();
     labels.remove("spelter:instance");

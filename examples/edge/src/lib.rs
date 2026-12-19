@@ -1,48 +1,26 @@
-//! Notes at the edge. A public gateway forwards every request to a private
-//! API, which keeps notes in KV and announces each change on a queue. The
-//! API also consumes that queue: for every change it writes a receipt,
-//! keeps a copy of the note in R2 and records the change in D1. Every
-//! night it counts what changed. Writing a note needs the write token, and
-//! a note may be at most [`MaxNoteBytes`] long.
-//!
-//! Nothing here names a namespace ID, a queue name, a binding or an
-//! environment variable: each field of a struct of capabilities is the
-//! binding and the client. The stack adds only the gateway; the API comes
-//! with it, because the gateway names it, and the stores come with the API.
-
 use spelter::prelude::*;
 use spelter_cloudflare::worker::{Method, Request, Response, Service, Worker};
 use spelter_cloudflare::{cron, d1, kv, log, queues, r2};
 
-/// What the API announces when a note changes.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     key: String,
 }
 
 spelter::secret! {
-    /// Whoever sends this token may write notes. Read from the deployer's
-    /// environment or `.env`, and given to the API as a Worker secret.
     pub WriteToken = "EDGE_WRITE_TOKEN";
 }
 
 vars! {
-    /// The longest note the API keeps, in bytes.
     pub MaxNoteBytes: usize = 4096;
 }
 
 spelter::declare! {
-    /// The notes, by name.
     pub Notes: kv::Namespace = kv::Namespace::new("Notes");
-    /// A receipt for every change the consumer has processed.
     pub Receipts: kv::Namespace = kv::Namespace::new("Receipts");
-    /// One message per saved note.
     pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
-    /// The last processed version of every note.
     pub Archive: r2::Bucket = r2::Bucket::new("Archive");
-    /// When each change was processed, and each nightly count.
     pub History: d1::Database = d1::Database::new("History");
-    /// The private API. Only the gateway can reach it.
     pub Api: Worker<ApiDeps> = Worker::new("Api")
         .handler(fetch)
         .handler(consume)
@@ -51,7 +29,6 @@ spelter::declare! {
         .cron("0 3 * * *");
 }
 
-/// What the API is given.
 #[derive(Bindings)]
 pub struct ApiDeps {
     notes: kv::Store<Notes>,
@@ -63,21 +40,17 @@ pub struct ApiDeps {
     token: SecretValue<WriteToken>,
 }
 
-/// What the gateway is given: the API, and nothing else.
 #[derive(Bindings)]
 pub struct GatewayDeps {
     api: Service<Api>,
 }
 
 spelter::declare! {
-    /// The public entry point.
     pub Gateway: Worker<GatewayDeps> = Worker::new("Gateway").handler(gateway).public();
 }
 
-/// The rows the API's history keeps.
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (kind TEXT NOT NULL, key TEXT NOT NULL)";
 
-/// How many rows of the history are of this kind.
 async fn count(history: &d1::Sql<History>, kind: &str) -> Result<u64> {
     #[derive(serde::Deserialize)]
     struct Count {
@@ -93,8 +66,6 @@ async fn count(history: &d1::Sql<History>, kind: &str) -> Result<u64> {
     Ok(row.map_or(0, |row| row.n))
 }
 
-/// Compare without stopping at the first difference, so the time taken
-/// does not reveal how much of a guess was right.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
@@ -109,10 +80,6 @@ fn may_write(deps: &ApiDeps, request: &Request) -> bool {
     same(sent.as_bytes(), deps.token.expose().as_bytes())
 }
 
-/// `PUT /name` saves a note, with the write token, and `GET /name` reads
-/// it. `GET /processed/name` says whether the consumer has seen its
-/// change, `GET /archive/name` reads its archived copy, and `GET /history`
-/// counts the changes and the nightly runs.
 async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
     let key = request.path().trim_start_matches('/').to_owned();
     if request.method() != Method::GET && request.method() != Method::PUT {
@@ -162,8 +129,6 @@ async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
     Ok(Response::ok("saved"))
 }
 
-/// For every change: archive the note, record the change, and write a
-/// receipt.
 async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> {
     deps.history.execute(SCHEMA, &[]).await?;
     batch
@@ -184,7 +149,6 @@ async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> {
         .await
 }
 
-/// Every night: count the notes.
 async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> Result<()> {
     let notes = deps.notes.list("").await?.len();
     log!("{notes} notes at {}", tick.cron);
@@ -198,8 +162,6 @@ async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> Result<()> {
     Ok(())
 }
 
-/// The public entry point. Its home page is the API's history, asked for
-/// by path alone: a service binding needs no host.
 async fn gateway(deps: &GatewayDeps, request: Request) -> Result<Response> {
     if request.path() == "/" && request.method() == Method::GET {
         return deps.api.fetch(Request::get("/history")).await;
@@ -212,7 +174,6 @@ pub async fn stack(cx: Scope) -> Result<Outputs> {
     Ok(outputs! { url: gateway.url })
 }
 
-/// The handlers, called natively with their capabilities in memory.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,7 +233,6 @@ mod tests {
             }]
         );
 
-        // The queue delivers what was sent.
         consume(&deps, queues::Batch::new(sent)).await.unwrap();
         let processed = fetch(&deps, Request::get("/processed/shopping")).await;
         assert_eq!(text(processed).await, "yes");
@@ -297,8 +257,6 @@ mod tests {
         };
         let missing = gateway(&gateway_deps, Request::get("/nothing")).await;
         assert_eq!(missing.unwrap().into_inner().status(), 404);
-        // The home page asks the API by path alone, and the API sees the
-        // URL a Worker would.
         assert_eq!(
             text(gateway(&gateway_deps, Request::get("/")).await).await,
             "0 changes, 0 nightly runs"

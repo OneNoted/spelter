@@ -1,38 +1,19 @@
-//! A tiny notes service: one bucket, one function, one secret, one
-//! variable.
-//!
-//! `GET /name` returns a note. `PUT /name` stores the request body as a
-//! note, if the request carries the write token and the note is at most
-//! [`MaxNoteBytes`] long.
-//!
-//! Nothing here names a role, a policy or an environment variable.
-//! [`ApiDeps`] lists the handler's dependencies. The provider also sets up
-//! logging.
-
 use spelter::prelude::*;
 use spelter_aws::lambda::{self, Body, Request, Response};
 use spelter_aws::s3;
 
 spelter::declare! {
-    /// Where notes are stored. Demo data, so the bucket may be deleted
-    /// with its contents.
     pub Notes: s3::Bucket = s3::Bucket::new("Notes").force_destroy(true);
 }
 
 spelter::secret! {
-    /// Whoever sends this token may write notes. Read from the deployer's
-    /// environment or `.env`; never stored in the function's configuration
-    /// or in spelter's state.
     pub WriteToken = "NOTES_WRITE_TOKEN";
 }
 
 vars! {
-    /// The longest note the API keeps, in bytes.
     pub MaxNoteBytes: usize = 4096;
 }
 
-/// What the API's handler is given: it reads and writes current notes,
-/// and has no history binding.
 #[derive(Bindings)]
 pub struct ApiDeps {
     read: s3::GetObject<Notes>,
@@ -42,12 +23,9 @@ pub struct ApiDeps {
 }
 
 spelter::declare! {
-    /// The HTTP API in front of the bucket.
     pub Api: lambda::Function<ApiDeps, Request> = api();
 }
 
-/// [`Api`] as a value, for a program that changes it or adds it more than
-/// once.
 pub fn api() -> lambda::Function<ApiDeps, Request> {
     lambda::Function::new("Api").handler(serve).url(true)
 }
@@ -64,8 +42,6 @@ fn respond(status: u16, body: impl Into<Body>) -> Result<Response<Body>> {
         .body(body)?)
 }
 
-/// Compare without stopping at the first difference, so the time taken
-/// does not reveal how much of a guess was right.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
@@ -80,7 +56,6 @@ fn may_write(deps: &ApiDeps, request: &Request) -> bool {
     same(sent.as_bytes(), deps.token.expose().as_bytes())
 }
 
-/// Runs once per request, inside Lambda.
 async fn serve(deps: &ApiDeps, request: Request) -> Result<Response<Body>> {
     let name = request.uri().path().trim_start_matches('/').to_string();
     if name.is_empty() {
@@ -104,15 +79,12 @@ async fn serve(deps: &ApiDeps, request: Request) -> Result<Response<Body>> {
     }
 }
 
-/// The same declarations serve the normal deployer and local development.
 pub async fn stack(cx: Scope) -> Result<spelter::Outputs> {
     let api = cx.add(Api);
     let bucket = cx.add(Notes);
     Ok(outputs! { url: api.url, bucket: bucket.name })
 }
 
-/// The handler, called natively with what it is given in memory: no
-/// Lambda, no bucket, no account.
 #[cfg(test)]
 mod tests {
     use super::*;

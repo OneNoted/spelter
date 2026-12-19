@@ -1,9 +1,3 @@
-//! Killing a deploy part way, and reading from the emulator what it left.
-//!
-//! A deploy runs with an HTTP client that lets some calls that change
-//! something through and then never answers another: the deploying process
-//! was killed. Reads always go through.
-
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
@@ -21,18 +15,13 @@ use tokio::sync::Notify;
 #[derive(Debug)]
 struct Cut {
     inner: SharedHttpConnector,
-    /// Changing calls still let through, while `after` is `None`.
     budget: Arc<AtomicIsize>,
-    /// Let changing calls through until this one has gone through.
     after: Option<String>,
     stopped: Arc<AtomicBool>,
     hung: Arc<Notify>,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
-/// The name of a call that changes something, or `None` for a read: a
-/// JSON or query API's action, or a REST call's method and path, with
-/// Lambda's named.
 fn operation(request: &HttpRequest) -> Option<String> {
     let target = request
         .headers()
@@ -82,7 +71,6 @@ fn operation(request: &HttpRequest) -> Option<String> {
 
 impl HttpConnector for Cut {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        // Killed right after `after`: nothing more goes out, not even a read.
         if self.after.is_some() && self.stopped.load(Ordering::SeqCst) {
             self.hung.notify_one();
             return HttpConnectorFuture::new(std::future::pending());
@@ -105,18 +93,13 @@ impl HttpConnector for Cut {
     }
 }
 
-/// A configuration whose deploys are killed, and what to watch.
 pub struct Kill {
     pub config: aws_config::SdkConfig,
-    /// Fires when a call is held: the deploy is dead from here.
     pub hung: Arc<Notify>,
-    /// The changing calls that went through, in order.
     pub seen: Arc<Mutex<Vec<String>>>,
 }
 
 fn cut(config: &aws_config::SdkConfig, calls: isize, after: Option<&str>) -> Kill {
-    // The client the SDK would choose, which trusts the emulator's
-    // certificate through SSL_CERT_FILE.
     let inner = config.http_client().unwrap_or_else(|| {
         use aws_smithy_http_client::tls;
         aws_smithy_http_client::Builder::new()
@@ -147,19 +130,14 @@ fn cut(config: &aws_config::SdkConfig, calls: isize, after: Option<&str>) -> Kil
     }
 }
 
-/// Let `calls` changing calls through, then kill.
 pub fn after(calls: usize, config: &aws_config::SdkConfig) -> Kill {
     cut(config, calls as isize, None)
 }
 
-/// Kill right after `operation` has gone through: no call after it, read
-/// or write, gets an answer.
 pub fn after_operation(operation: &str, config: &aws_config::SdkConfig) -> Kill {
     cut(config, 0, Some(operation))
 }
 
-/// Every `(action, resource)` pair a role's inline policy allows, or none
-/// without one.
 pub async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> BTreeSet<(String, String)> {
     let Ok(policy) = iam
         .get_role_policy()
@@ -194,7 +172,6 @@ pub async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> BTreeSet<(String,
     pairs
 }
 
-/// Whether the managed policy that allows every log group is attached.
 pub async fn managed_logging(iam: &aws_sdk_iam::Client, role: &str) -> Result<bool> {
     let attached = iam
         .list_attached_role_policies()
@@ -206,15 +183,12 @@ pub async fn managed_logging(iam: &aws_sdk_iam::Client, role: &str) -> Result<bo
     }))
 }
 
-/// IAM returns policy documents percent-encoded.
 pub(super) fn percent_decode(text: &str) -> String {
     percent_encoding::percent_decode_str(text)
         .decode_utf8_lossy()
         .into_owned()
 }
 
-/// What a version of a function needs from its role, in the emulator's
-/// region: to write to its own log group, and what `extra` names.
 pub fn needs(
     account: &str,
     function: &str,
@@ -230,7 +204,6 @@ pub fn needs(
     pairs
 }
 
-/// The function whose name starts with `prefix`, if one exists.
 pub async fn function_named(
     lambda: &aws_sdk_lambda::Client,
     prefix: &str,
@@ -248,7 +221,6 @@ pub async fn function_named(
     Ok(None)
 }
 
-/// Whether the log group exists, and its retention.
 pub async fn log_group(
     logs: &aws_sdk_cloudwatchlogs::Client,
     function: &str,
@@ -266,8 +238,6 @@ pub async fn log_group(
         .map(|g| g.retention_in_days()))
 }
 
-/// The configuration of what callers of `function` reach through its
-/// alias, or `None` without one.
 pub async fn behind_alias(
     lambda: &aws_sdk_lambda::Client,
     function: &str,
@@ -293,7 +263,6 @@ pub async fn behind_alias(
     ))
 }
 
-/// Published versions of `function`.
 pub async fn published(lambda: &aws_sdk_lambda::Client, function: &str) -> Result<Vec<String>> {
     let versions = lambda
         .list_versions_by_function()
@@ -309,7 +278,6 @@ pub async fn published(lambda: &aws_sdk_lambda::Client, function: &str) -> Resul
         .collect())
 }
 
-/// The hex SHA-256 of what a version runs.
 pub fn code_hash(base64: Option<&str>) -> Result<String> {
     use base64::Engine;
     Ok(base64::engine::general_purpose::STANDARD
