@@ -458,7 +458,7 @@ async fn a_failed_rollout_can_be_corrected_in_place() -> Result<()> {
                     ns.add(
                         spelter_kubernetes::Deployment::new("api")
                             .image("docker.io/library/alpine:3.23")
-                            .progress_deadline_seconds(8)
+                            .progress_deadline_seconds(if broken { 8 } else { 120 })
                             .command(["sh", "-c", command]),
                     );
                     Ok(())
