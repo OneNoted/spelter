@@ -117,10 +117,6 @@ impl Deleting {
         }
     }
 
-    fn verb(&self) -> &'static str {
-        if self.itself { "deletes" } else { "updates" }
-    }
-
     /// Its own place.
     fn place(&self) -> Place {
         (self.place.clone(), self.own.clone())
@@ -545,7 +541,7 @@ impl Engine<'_> {
         for (index, refusals) in decision.refusals {
             let d = &deleting[index];
             let change = &changes[d.change];
-            let errors = self.refused(&change.id, d, refusals);
+            let errors = self.refused(change, d, refusals);
             let mut reasons = Vec::new();
             let mut companions = Vec::new();
             if !d.itself {
@@ -740,18 +736,25 @@ impl Engine<'_> {
 
     /// The errors that say why the deletion `d`, of the resource `id`, may
     /// not go ahead.
-    fn refused(&self, id: &str, d: &Deleting, refusals: Vec<Refusal>) -> Vec<Error> {
+    fn refused(&self, change: &Change, d: &Deleting, refusals: Vec<Refusal>) -> Vec<Error> {
+        let id = change.id.as_str();
+        let verb = match change.action {
+            _ if d.itself => "deletes",
+            Action::Create => "creates",
+            Action::Adopt => "adopts",
+            _ => "updates",
+        };
         let mut errors = Vec::new();
         let mut data = Vec::new();
         let mut unseen = Vec::new();
         let mut waits = Vec::new();
         for refusal in refusals {
             match refusal {
-                Refusal::Kept(at, keeper) => errors.push(self.keeps_inside(id, d, &at, &keeper)),
+                Refusal::Kept(at, keeper) => errors.push(self.keeps_inside(id, verb, d, &at, &keeper)),
                 Refusal::Held(object) => errors.push(
                     Error::conflict(format!(
                         "this plan {} {}, which takes {} with it, and that object is held by {}: Spelter deletes nothing another stack holds, with the program's word or without. Delete it from that stack first, or keep {id}",
-                        d.verb(),
+                        verb,
                         d.own,
                         address(&object),
                         object.held.as_deref().unwrap_or("another stack"),
@@ -764,7 +767,7 @@ impl Engine<'_> {
             }
         }
         if !data.is_empty() || !unseen.is_empty() {
-            errors.push(self.takes_without_word(id, d, &data, &unseen));
+            errors.push(self.takes_without_word(id, verb, d, &data, &unseen));
         }
         if !waits.is_empty() {
             let objects: Vec<String> = waits.iter().map(address).collect();
@@ -784,7 +787,14 @@ impl Engine<'_> {
 
     /// The plan deletes `d`, of the resource `container`, which takes the
     /// object at `at` with it, and keeps that object as `keeper`.
-    fn keeps_inside(&self, container: &str, d: &Deleting, at: &Place, keeper: &Kept) -> Error {
+    fn keeps_inside(
+        &self,
+        container: &str,
+        verb: &str,
+        d: &Deleting,
+        at: &Place,
+        keeper: &Kept,
+    ) -> Error {
         let how = if keeper.declared { "declares" } else { "keeps" };
         let advice = (self.options.advise)(&Advice::KeepOrLetGo {
             container: container.to_owned(),
@@ -806,7 +816,7 @@ impl Engine<'_> {
         }
         Error::conflict(format!(
             "this plan {} {}, which takes {address} with it, and the plan {how} that object as {}. {advice}",
-            d.verb(), d.own, keeper.id
+            verb, d.own, keeper.id
         ))
         .context(container.to_owned())
     }
@@ -817,6 +827,7 @@ impl Engine<'_> {
     fn takes_without_word(
         &self,
         id: &str,
+        verb: &str,
         d: &Deleting,
         data: &[Inside],
         unseen: &[Unseen],
@@ -857,7 +868,6 @@ impl Engine<'_> {
             id: id.to_owned(),
             deletion: d.deletion,
         });
-        let verb = d.verb();
         Error::conflict(format!(
             "this plan {verb} {}, which takes with it {}. {advice}",
             d.own,

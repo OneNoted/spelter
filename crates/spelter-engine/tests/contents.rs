@@ -1355,7 +1355,7 @@ fn a_create_that_takes_is_decided_as_an_update() {
     let refused = said(world.plan(&document(json!([scaler.clone()]))));
     assert!(
         refused.starts_with(
-            "Scaler: this plan updates scaler, which takes with it set-claim-1 (the data in it)"
+            "Scaler: this plan creates scaler, which takes with it set-claim-1 (the data in it)"
         ),
         "{refused}"
     );
