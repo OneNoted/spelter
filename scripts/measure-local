@@ -109,7 +109,6 @@ tempfile = "3"
 [features]
 postgres = []
 """)
-        # Match the launcher's lockfile preparation without priming a build.
         shutil.copy(ROOT / "Cargo.lock", app)
         subprocess.run(["cargo", "tree", "--offline", "--target", "host-tuple", "--depth", "0"],
                        env=env, cwd=app, check=True, stdout=subprocess.DEVNULL)
@@ -192,7 +191,6 @@ def get(port):
 
 
 def memory(pid):
-    """Snapshot the dev server and its descendants, including build tools."""
     sizes = Counter()
     todo, seen = [pid], set()
     while todo:
@@ -202,7 +200,6 @@ def memory(pid):
         seen.add(child)
         proc = Path("/proc") / str(child)
         try:
-            # Children may belong to any thread of a multithreaded runtime.
             for path in (proc / "task").glob("*/children"):
                 try:
                     todo.extend(map(int, path.read_text().split()))
@@ -213,14 +210,13 @@ def memory(pid):
             if pss := re.search(r"^Pss:\s+(\d+) kB", rollup, re.M):
                 sizes[name] += int(pss[1])
         except (FileNotFoundError, ProcessLookupError):
-            continue  # A build helper can exit between these reads.
+            continue
     if not sizes:
         raise RuntimeError("no readable memory samples for the dev server")
     return dict(pss_kib=sum(sizes.values()), pss_by_process_kib=sizes)
 
 
 def sample_build(pid, stop):
-    """Include processes that finish before the first successful HTTP reply."""
     largest, count = {}, 0
     while True:
         snapshot = memory(pid)
@@ -274,8 +270,6 @@ def worker(app, tool, env, edits, measure_memory, fresh, port=8777, scenario="wo
     def wait(step, start, wanted, previous=None):
         if not measure_memory:
             return wait_for_body(step, start, wanted, previous)
-        # A request can block throughout a rebuild. Sample independently
-        # and keep these runs separate from the latency measurements.
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             busy = pool.submit(sample_build, server.pid, stop)
@@ -386,8 +380,6 @@ def measure(args, root):
             else:
                 data = run(apps[name], name, n)
             if args.fresh or n == 0:
-                # With dependencies installed, record time to the first plan
-                # or served request with an empty project build directory.
                 data = [dict(data[0], step="first_" + data[0]["step"])]
             for record in data:
                 if name == "spelter":

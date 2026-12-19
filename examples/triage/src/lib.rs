@@ -1,24 +1,16 @@
-//! A private Worker that routes support messages with Workers AI.
-//!
-//! In local development, and in `tests/route.rs`, the model answers from
-//! the calls recorded in `ai.fixtures.json`: no account, no charges.
-
 use spelter::prelude::*;
 use spelter_cloudflare::ai;
 use spelter_cloudflare::worker::{Method, Request, Response, Worker};
 
 spelter::declare! {
-    /// The Worker that routes messages. It has no public address.
     pub Inbox: Worker<InboxDeps> = Worker::new("Inbox").handler(route);
 }
 
-/// What the Worker is given: Workers AI.
 #[derive(Bindings)]
 pub struct InboxDeps {
     pub ai: ai::Run,
 }
 
-/// `POST` a message and get back where it should go.
 pub async fn route(deps: &InboxDeps, request: Request) -> Result<Response> {
     if request.method() != Method::POST {
         return Ok(Response::ok(

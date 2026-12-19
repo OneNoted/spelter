@@ -1,5 +1,3 @@
-//! Run with `scripts/aws-local --test` against a private AWS Emulator.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +24,6 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}-{}", std::process::id(), nanos % 1_000_000)
 }
 
-/// Every `(action, resource)` pair the function's role is allowed.
 async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, String)> {
     let policy = iam
         .get_role_policy()
@@ -53,7 +50,6 @@ async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, String)>
     pairs
 }
 
-/// Everything a stage has in state, as text.
 async fn everything_recorded(app: &spelter::App, options: &Options) -> String {
     let rows = app.resources(options).await.unwrap();
     let outputs = app.outputs(options).await.unwrap();
@@ -64,8 +60,6 @@ async fn everything_recorded(app: &spelter::App, options: &Options) -> String {
     )
 }
 
-// Seed the log API explicitly. Local invocations run in a separate process
-// and do not test Lambda's log delivery to CloudWatch.
 async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_config::SdkConfig) {
     use aws_sdk_cloudwatchlogs::{Client, types::InputLogEvent};
     use spelter::{LogQuery, futures::TryStreamExt};
@@ -74,8 +68,6 @@ async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_confi
     let client = Client::new(config);
     let group = format!("/aws/lambda/{function}");
     let options = Options::stage("test").include("Api");
-    // The group is a resource of its own, declared with the function and
-    // tagged as its own, with Lambda's own retention: none.
     let groups = client
         .describe_log_groups()
         .log_group_name_prefix(&group)
@@ -193,7 +185,6 @@ async fn binding_lifecycle() {
 
     let plan = app.plan(&options).await.unwrap();
     assert_eq!(plan.count(Action::Create), 3, "{plan}");
-    // The function's log group is in the plan, as a resource of its own.
     let logs = plan
         .change("ApiLogs")
         .expect("the plan shows the log group");
@@ -231,8 +222,6 @@ async fn binding_lifecycle() {
     let parameter: String = deployment.output("secrets").unwrap();
     let url: Option<String> = deployment.output("url").unwrap();
     assert!(url.as_ref().is_some_and(|url| url.starts_with("http")));
-    // Callers reach the version behind the alias: its URL is the one
-    // reported, and `$LATEST` has none.
     let alias = lambda_client
         .get_alias()
         .function_name(&function)
@@ -267,7 +256,6 @@ async fn binding_lifecycle() {
         .await
         .expect("the bucket exists");
 
-    // Review the actual requests alongside the human-readable descriptions.
     let grants = &plan.change("Api").unwrap().grants;
     assert_eq!(
         grants.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -295,8 +283,6 @@ async fn binding_lifecycle() {
             .contains(&token)
     );
 
-    // The function was told where its bucket and its secrets are. The
-    // secret itself is nowhere in its configuration.
     let live = lambda_client
         .get_function_configuration()
         .function_name(&function)
@@ -309,7 +295,6 @@ async fn binding_lifecycle() {
         wiring,
         json!({ "read": bucket, "write": bucket, "max_note_bytes": "MAX_NOTE_BYTES" })
     );
-    // The declared variable is an environment variable of its own name.
     assert_eq!(
         variables.get("MAX_NOTE_BYTES").map(String::as_str),
         Some("4096")
@@ -325,7 +310,6 @@ async fn binding_lifecycle() {
     );
     assert_eq!(live.memory_size(), Some(256));
 
-    // The secret is in an encrypted parameter.
     let stored = ssm
         .get_parameter()
         .name(&parameter)
@@ -340,8 +324,6 @@ async fn binding_lifecycle() {
         json!({ "token": token })
     );
 
-    // The inline policy covers current notes, the token parameter and the
-    // function's own log group.
     let objects = format!("{bucket_arn}/*");
     let account = deployment.resources["Api"]["role_arn"]
         .as_str()
@@ -367,7 +349,6 @@ async fn binding_lifecycle() {
         "{}",
         pairs[5].1
     );
-    // Nothing else: no managed policy that writes any log group.
     let attached = iam
         .list_attached_role_policies()
         .role_name(&role)
@@ -376,15 +357,12 @@ async fn binding_lifecycle() {
         .unwrap();
     assert!(attached.attached_policies().is_empty(), "{attached:?}");
 
-    // State knows a secret was deployed, and does not know the secret.
     let recorded = everything_recorded(&app, &options).await;
     assert!(!recorded.contains(&token), "state holds the secret");
     assert!(recorded.contains("$sealed"));
 
-    // Nothing changed, so nothing is planned.
     assert!(app.plan(&options).await.unwrap().is_noop());
 
-    // A changed prop updates the function in place.
     memory.store(512, std::sync::atomic::Ordering::SeqCst);
     let plan = app.plan(&options).await.unwrap();
     assert_eq!(plan.change("Api").unwrap().action, Action::Update, "{plan}");
@@ -399,8 +377,6 @@ async fn binding_lifecycle() {
         .unwrap();
     assert_eq!(live.memory_size(), Some(512));
 
-    // Destroy removes the function, its role, its secrets and the bucket,
-    // objects and all.
     s3_client
         .put_object()
         .bucket(&bucket)
@@ -465,8 +441,6 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
         .await
         .unwrap()
         .version();
-    // Simulate rotation between deployment and a cold start of the old
-    // function. Its bindings must still select the version it approved.
     ssm.put_parameter()
         .name(&parameter)
         .value(json!({ "token": "unreviewed rotation" }).to_string())
@@ -476,9 +450,6 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
         .await
         .unwrap();
 
-    // Start the program the way Lambda does: the same binary, told which
-    // function it is and what a deploy would have wired to each field of
-    // `Api`. The secret is not in its environment; it fetches it.
     let local = LocalLambda::start().await.unwrap();
     let mut function =
         tokio::process::Command::new(
@@ -490,8 +461,6 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
             &json!({ "read": bucket, "write": bucket, "max_note_bytes": "MAX_NOTE_BYTES" }),
         ))
         .envs(local.secret_wiring(&parameter, pinned))
-        // What Lambda sets for the declared variable, smaller than declared
-        // so that the code shows it read this one.
         .env("MAX_NOTE_BYTES", "16")
         .env_remove("NOTES_WRITE_TOKEN")
         .kill_on_drop(true)
@@ -551,7 +520,6 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
         () = tokio::time::sleep(Duration::from_secs(60)) => panic!("the function did not answer within a minute"),
     }
 
-    // The note really is in the bucket, written by the function.
     let stored = s3_client
         .get_object()
         .bucket(&bucket)
@@ -584,8 +552,6 @@ async fn the_deployed_program_serves_requests_with_the_clients_and_secret_it_was
 
 static ROTATING: Mutex<String> = Mutex::new(String::new());
 
-/// A secret whose value the test controls, standing in for one that is
-/// rotated between two deploys.
 struct Rotating;
 
 impl SecretSource for Rotating {
@@ -657,10 +623,8 @@ async fn rotate_secret() {
     );
     let first_version = version_in_function().await;
 
-    // The same secret again is recognized from its fingerprint.
     assert!(app.plan(&options).await.unwrap().is_noop());
 
-    // A new value is an update that says a secret changed, and not to what.
     *ROTATING.lock().unwrap() = "second value".to_string();
     let plan = app.plan(&options).await.unwrap();
     let rendered = plan.to_string();
@@ -701,14 +665,11 @@ async fn rotate_secret() {
 static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 vars! {
-    /// A variable whose value the test controls, standing in for one a
-    /// program changes between two deploys.
     Limit: usize = |_stack| LIMIT.load(std::sync::atomic::Ordering::SeqCst);
 }
 
 static CHANGING: Mutex<String> = Mutex::new(String::new());
 
-/// A secret whose value the test controls.
 struct Changing;
 
 impl SecretSource for Changing {
@@ -735,11 +696,6 @@ async fn a_changed_variable_and_secret_are_planned_and_reach_the_code() -> Resul
     with_local_bootstrap(change_values()).await
 }
 
-/// A deployed function gets its variable as an environment variable and its
-/// secret from its parameter, and a cold start of the deployed version
-/// reads both. A new value of either is an update that the plan shows, the
-/// variable with its value and the secret by name alone, and a cold start
-/// after the deploy reads the new values.
 async fn change_values() {
     let config = spelter_aws::emulator::config().await.unwrap();
     let lambda_client = aws_sdk_lambda::Client::new(&config);
@@ -1078,7 +1034,6 @@ async fn check_component_ownership() -> Result<()> {
     };
     let deployed = app(256_u32).deploy(&options).await?;
     let function: String = deployed.output("name")?;
-    // Tags are the function's, not its alias's.
     let arn: String = deployed.output("arn")?;
     let arn = arn
         .strip_suffix(":live")
@@ -1155,8 +1110,6 @@ async fn check_component_ownership() -> Result<()> {
         }
     }
     change.apply_saved(&review, review.digest(), false).await?;
-    // Even an interrupted create or delete can leave only an auxiliary
-    // object. Its name must never be treated as evidence of ownership.
     lambda
         .delete_function()
         .function_name(&function)
@@ -1184,16 +1137,12 @@ async fn check_component_ownership() -> Result<()> {
     Ok(())
 }
 
-/// Reads notes. One version of the code.
 #[derive(Bindings)]
 struct Reader {
     #[allow(dead_code)]
     read: s3::GetObject<notes::Notes>,
 }
 
-/// Reads and writes notes, with a secret. The other version of the code,
-/// with a binding and a secret more: neither starts with the other's
-/// wiring.
 #[derive(Bindings)]
 struct Writer {
     #[allow(dead_code)]
@@ -1206,11 +1155,8 @@ struct Writer {
 
 static KILL_TOKEN: Mutex<String> = Mutex::new(String::new());
 
-/// Held by each test that deploys the writer, which run one at a time:
-/// each says the secret's value through [`KILL_TOKEN`].
 static KILL_SECRET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The writer's secret, whose value each deploy says.
 struct KillToken;
 
 impl SecretSource for KillToken {
@@ -1235,7 +1181,6 @@ enum Code {
     Writer,
 }
 
-/// What a deploy asks for: which code, and the writer's secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
     code: Code,
@@ -1255,8 +1200,6 @@ const ROTATED: Target = Target {
     token: "second",
 };
 
-/// One stage of a test stack whose `Api` runs one of two prebuilt codes,
-/// each a file of its own, so no placeholder.
 struct Rewired {
     config: aws_config::SdkConfig,
     stack: String,
@@ -1265,7 +1208,6 @@ struct Rewired {
     writer: lambda::Build,
     timeout: u32,
     finish: bool,
-    /// The hash of each code, so a caller reaching either is recognised.
     codes: Vec<(String, Code)>,
 }
 
@@ -1288,7 +1230,6 @@ impl Rewired {
             finish: false,
             codes: Vec::new(),
         };
-        // Both codes' hashes, from plans of a stage that has nothing.
         for target in [READS, WRITES] {
             let plan = rewired
                 .app(target, rewired.config.clone())
@@ -1345,7 +1286,6 @@ impl Rewired {
             .await
     }
 
-    /// Deploy `target` with `kill`, and say whether it finished.
     async fn killable(&self, target: Target, kill: &kill::Kill) -> Result<bool> {
         let app = self.app(target, kill.config.clone());
         let options = Options::stage("test");
@@ -1355,11 +1295,6 @@ impl Rewired {
         })
     }
 
-    /// Whatever a deploy left, what callers reach can start and has what it
-    /// needs: the version the alias points at has wiring that matches its
-    /// code and a secret whose version exists, its role allows every
-    /// statement it needs, and its log group is there to write to. Returns
-    /// the code callers reach, or `None` when nothing reaches the function.
     async fn callers_can_start(&self) -> Result<Option<Code>> {
         let lambda = aws_sdk_lambda::Client::new(&self.config);
         let iam = aws_sdk_iam::Client::new(&self.config);
@@ -1368,7 +1303,6 @@ impl Rewired {
         else {
             return Ok(None);
         };
-        // Callers use the alias and nothing else.
         let Some(live) = kill::behind_alias(&lambda, &function).await? else {
             return Ok(None);
         };
@@ -1412,7 +1346,6 @@ impl Rewired {
         Ok(Some(code))
     }
 
-    /// What the version holding `code` needs from its role.
     fn needs(
         &self,
         code: Code,
@@ -1435,11 +1368,6 @@ impl Rewired {
         kill::needs(account, function, extra)
     }
 
-    /// After a deploy that finished: callers reach `target`, nothing is
-    /// left to do, and nothing is left over. The role allows exactly what
-    /// the code needs, a secret parameter exists only for the writer, there
-    /// are at most three versions, and the URL and log group are the
-    /// alias's and the function's.
     async fn settled(&self, target: Target, when: &str) -> Result<()> {
         let lambda = aws_sdk_lambda::Client::new(&self.config);
         let iam = aws_sdk_iam::Client::new(&self.config);
@@ -1504,21 +1432,10 @@ async fn callers_reach_new_code_and_wiring_together_even_when_a_deploy_is_killed
     rewire().await
 }
 
-/// A deploy that changes a function's code and its bindings never lets a
-/// caller reach a version that cannot start or that lacks a permission,
-/// a secret or a log group it needs: not while it runs, not when it is
-/// killed after any call that changes something, and the next deploy
-/// finishes what the killed one began and leaves nothing over.
-///
-/// Each change is killed at every point: the first deploy; one that adds
-/// a binding and a secret; one that changes the secret; one that removes
-/// the binding and the secret. The function has a URL and a log group with
-/// a retention.
 async fn rewire() -> Result<()> {
     let _alone = KILL_SECRET.lock().await;
     let rewired = Rewired::new("notes-rewire", 1).await?;
 
-    // The first deploy, from nothing.
     let mut points = Vec::new();
     let mut kills = 0;
     for calls in 0.. {
@@ -1547,8 +1464,6 @@ async fn rewire() -> Result<()> {
         }
     }
 
-    // Then round and round: each change killed at the same call, until
-    // each has been killed at every one.
     let changes = [
         ("adding a binding and a secret", READS, WRITES),
         ("changing the secret", WRITES, ROTATED),
@@ -1571,7 +1486,6 @@ async fn rewire() -> Result<()> {
             }
             let kill = kill::after(calls, &rewired.config);
             let finished = rewired.killable(*to, &kill).await?;
-            // Whatever the killed deploy left, callers start.
             let reached = rewired
                 .callers_can_start()
                 .await
@@ -1589,7 +1503,6 @@ async fn rewire() -> Result<()> {
                 );
             } else {
                 killed[index] += 1;
-                // The next deploy finishes what the killed one began.
                 rewired.deploy(*to).await?;
             }
             rewired.settled(*to, &when).await?;
@@ -1632,9 +1545,6 @@ async fn ten_deploys_that_stop_between_publishing_and_pruning_leave_at_most_thre
         .unwrap();
     let mut target = READS;
     for attempt in 0..10 {
-        // Each deploy asks for other code or another secret than the last
-        // two did, so each publishes a version that callers do not reach,
-        // and each one stopped after `UpdateAlias` moved them.
         target = [WRITES, ROTATED, READS][attempt % 3];
         let stop = if attempt % 2 == 0 {
             "PublishVersion"
@@ -1670,8 +1580,6 @@ async fn ten_deploys_that_stop_between_publishing_and_pruning_leave_at_most_thre
 #[ignore = "scripts/aws-local --test"]
 async fn a_deploy_stopped_while_it_waits_is_finished_by_the_next_without_waiting_again()
 -> Result<()> {
-    // A 30 second timeout: a deploy that takes a permission away waits 30
-    // seconds for invocations on the old version.
     let _alone = KILL_SECRET.lock().await;
     let rewired = Rewired::new("notes-drain", 30).await?;
     rewired.deploy(WRITES).await?;
@@ -1685,8 +1593,6 @@ async fn a_deploy_stopped_while_it_waits_is_finished_by_the_next_without_waiting
         granted.iter().any(|(action, _)| action == "s3:PutObject")
     };
 
-    // Removing the writer's binding and secret, interrupted 10 seconds into
-    // the wait, as by Ctrl-C.
     let kill = kill::after(1 << 30, &rewired.config);
     let app = rewired.app(READS, kill.config.clone());
     let options = Options::stage("test");
@@ -1707,14 +1613,12 @@ async fn a_deploy_stopped_while_it_waits_is_finished_by_the_next_without_waiting
         result = deploy => panic!("the deploy did not wait: {:?}", result.map(drop)),
         () = moved => {}
     }
-    // Callers moved, and nothing the old version needs has gone.
     assert_eq!(rewired.callers_can_start().await?, Some(Code::Reader));
     assert!(writes(&kill::granted(&iam, &function).await));
     let parameter = format!("/spelter/{function}/secrets");
     assert!(ssm.get_parameter().name(&parameter).send().await.is_ok());
     assert_eq!(kill::published(&lambda, &function).await?.len(), 2);
 
-    // The next deploy, of the same program, waits only for what remains.
     let started = std::time::Instant::now();
     rewired.deploy(READS).await?;
     let took = started.elapsed();
@@ -1733,7 +1637,6 @@ async fn a_deploy_stopped_while_it_waits_is_finished_by_the_next_without_waiting
     Ok(())
 }
 
-/// The version the alias names as draining, and until when.
 async fn draining(lambda: &aws_sdk_lambda::Client, function: &str) -> Result<(String, u64)> {
     let alias = lambda
         .get_alias()
@@ -1756,7 +1659,6 @@ async fn draining(lambda: &aws_sdk_lambda::Client, function: &str) -> Result<(St
 #[ignore = "scripts/aws-local --test"]
 async fn a_version_still_draining_stays_until_its_time_is_up_when_the_next_deploy_comes_at_once()
 -> Result<()> {
-    // A 20 second timeout: the version callers leave drains for 20 seconds.
     let _alone = KILL_SECRET.lock().await;
     let mut rewired = Rewired::new("notes-early", 20).await?;
     rewired.deploy(READS).await?;
@@ -1765,9 +1667,6 @@ async fn a_version_still_draining_stays_until_its_time_is_up_when_the_next_deplo
         .await?
         .unwrap();
 
-    // Code that needs more, with a shorter timeout: the alias moves,
-    // nothing is removed, and the deploy ends at once with the reader's
-    // version draining for its own timeout, not the new one's.
     rewired.timeout = 5;
     let before = release_now();
     rewired.deploy(WRITES).await?;
@@ -1777,15 +1676,11 @@ async fn a_version_still_draining_stays_until_its_time_is_up_when_the_next_deplo
         "{old} drains until {until}, not 20 seconds after {before}"
     );
 
-    // New code at once. Until the old version's time is up it is there,
-    // whatever the deploy is doing, and after the deploy it is gone.
     let deploy = rewired.deploy(READS);
     let watch = async {
         let mut seen = 0;
         loop {
             let versions = kill::published(&lambda, &function).await?;
-            // Read after the list, so a version missing from it went
-            // before this moment.
             let now = release_now();
             if now >= until {
                 return Ok::<_, spelter::Error>(seen);
@@ -1801,8 +1696,6 @@ async fn a_version_still_draining_stays_until_its_time_is_up_when_the_next_deplo
     };
     let (deployed, watched) = tokio::join!(deploy, watch);
     deployed?;
-    // On a machine so busy that the drain was over before the first look,
-    // nothing was tested: fail rather than pass on that.
     assert!(
         watched? > 0,
         "the drain of {old} was over before the watch first looked; run it again"
@@ -1831,9 +1724,6 @@ async fn a_deploy_waits_at_most_a_minute_for_old_invocations_unless_asked_to_let
         let mut rewired = Rewired::new("notes-cap", 120).await?;
         rewired.finish = finish;
         rewired.deploy(READS).await?;
-        // Code that needs more: the alias moves and nothing is removed, so
-        // the deploy does not wait, and the alias says how long the old
-        // version may run.
         let before = release_now();
         rewired.deploy(WRITES).await?;
         let function = kill::function_named(&lambda_client, &format!("{}-Api-", rewired.stack))
@@ -1871,7 +1761,6 @@ fn release_now() -> u64 {
         .as_secs()
 }
 
-/// A folder under the target directory for files a test writes.
 fn tempfile_folder() -> std::path::PathBuf {
     let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(unique("code"));
     std::fs::create_dir_all(&folder).unwrap();
@@ -1885,12 +1774,6 @@ async fn a_function_deployed_with_the_managed_logging_policy_moves_off_it_and_lo
     with_local_bootstrap(move_off_managed_logging()).await?
 }
 
-/// A function deployed before the provider scoped logging has the managed
-/// `AWSLambdaBasicExecutionRole`, no logging statement of its own, and a
-/// log group Lambda made, untagged. Its next deploy gives it its own
-/// statement first and only then detaches the managed policy, so at no
-/// moment may it not log. The group, named after the function's generated
-/// name, is the function's: it is tagged, and it goes with the function.
 async fn move_off_managed_logging() -> Result<()> {
     let config = spelter_aws::emulator::config().await?;
     let iam = aws_sdk_iam::Client::new(&config);
@@ -1931,11 +1814,8 @@ async fn move_off_managed_logging() -> Result<()> {
         .send()
         .await?;
 
-    // Kill the upgrading deploy at each call that changes something, and
-    // check the role may log whatever it left.
     let mut memory = 256;
     for calls in 0usize.. {
-        // As an earlier version of the provider left it.
         iam.attach_role_policy()
             .role_name(&role)
             .policy_arn(managed)
@@ -1973,8 +1853,6 @@ async fn move_off_managed_logging() -> Result<()> {
         }
     }
 
-    // The group made by hand, untagged, is the function's own by its name:
-    // nothing refused it, and it goes with the function.
     let arn = format!(
         "{}:log-group:{group}",
         deployed_role_arn_prefix(&iam, &role).await?
@@ -2002,10 +1880,6 @@ async fn a_log_group_changed_or_deleted_by_hand_is_drift_and_one_made_by_someone
     with_local_bootstrap(log_group_drift()).await?
 }
 
-/// The function's log group is a resource: a retention changed by hand or
-/// the group deleted by hand is drift, which a plan shows and a deploy
-/// repairs. A group of a name nothing generated, made by someone else, is
-/// taken over only when asked.
 async fn log_group_drift() -> Result<()> {
     use spelter_aws::logs;
     let config = spelter_aws::emulator::config().await?;
@@ -2042,7 +1916,6 @@ async fn log_group_drift() -> Result<()> {
     };
     assert_eq!(retention().await?, Some(7));
 
-    // Retention changed by hand.
     client
         .put_retention_policy()
         .log_group_name(&group)
@@ -2060,7 +1933,6 @@ async fn log_group_drift() -> Result<()> {
     app(false).deploy(&options).await?;
     assert_eq!(retention().await?, Some(7));
 
-    // Deleted by hand.
     client
         .delete_log_group()
         .log_group_name(&group)
@@ -2078,7 +1950,6 @@ async fn log_group_drift() -> Result<()> {
     assert_eq!(retention().await?, Some(7));
     assert!(app(false).plan(&options).await?.is_noop());
 
-    // A group someone else made, under a name nothing generated.
     client
         .create_log_group()
         .log_group_name(&audit)
@@ -2111,8 +1982,6 @@ async fn log_group_drift() -> Result<()> {
     Ok(())
 }
 
-/// The `arn:PARTITION:logs:REGION:ACCOUNT` prefix of the account a role is
-/// in, for the emulator's region.
 async fn deployed_role_arn_prefix(iam: &aws_sdk_iam::Client, role: &str) -> Result<String> {
     let role = iam.get_role().role_name(role).send().await?;
     let account = role
@@ -2126,7 +1995,6 @@ async fn deployed_role_arn_prefix(iam: &aws_sdk_iam::Client, role: &str) -> Resu
     Ok(format!("arn:aws:logs:us-east-1:{account}"))
 }
 
-/// [`granted`], or nothing when the role has no inline policy.
 async fn granted_or_none(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, String)> {
     match iam
         .get_role_policy()
@@ -2140,7 +2008,6 @@ async fn granted_or_none(iam: &aws_sdk_iam::Client, role: &str) -> Vec<(String, 
     }
 }
 
-/// A stack of one function, `Api`, with its log group.
 fn logged(
     stack: &str,
     state: &MemoryState,
@@ -2163,7 +2030,6 @@ fn logged(
         })
 }
 
-/// Every log group whose name starts with `prefix`.
 async fn groups_named(logs: &aws_sdk_cloudwatchlogs::Client, prefix: &str) -> Result<Vec<String>> {
     let found = logs
         .describe_log_groups()
@@ -2183,11 +2049,6 @@ async fn a_log_group_made_before_its_resource_applied_goes_with_the_function() -
     with_local_bootstrap(group_made_early()).await?
 }
 
-/// The function's deploy makes its log group before any version can run,
-/// and the group's own resource takes it over after. A deploy killed in
-/// between leaves a group that no resource in state has applied yet. The
-/// function answers for it until then: removing the function removes it,
-/// whether the function leaves the program or the stage is destroyed.
 async fn group_made_early() -> Result<()> {
     let config = spelter_aws::emulator::config().await?;
     let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
@@ -2239,11 +2100,6 @@ async fn a_function_log_group_tagged_by_another_instance_is_not_touched() -> Res
     with_local_bootstrap(group_of_another_instance()).await?
 }
 
-/// A group is this stack's by evidence: its tag, its record, or Lambda's
-/// own untagged group of a function this stack deployed. One tagged by
-/// another instance is someone else's even under the name of this stack's
-/// function: drift says so, and a deploy and a destroy refuse to touch it.
-/// The refusal names two ways out, and each works.
 async fn group_of_another_instance() -> Result<()> {
     let config = spelter_aws::emulator::config().await?;
     let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
@@ -2289,8 +2145,6 @@ async fn group_of_another_instance() -> Result<()> {
         );
 
         if way_out == "given back" {
-            // Without another instance's tag it is this stack's by its
-            // record, and goes with the stage.
             logs.untag_resource()
                 .resource_arn(&arn)
                 .tag_keys("spelter:instance")
@@ -2300,9 +2154,6 @@ async fn group_of_another_instance() -> Result<()> {
             app().destroy(&options).await?;
             assert!(groups_named(&logs, &group).await?.is_empty());
         } else {
-            // The stack forgets the group. The destroy then takes the
-            // function, whose delete looks for a group it still answers
-            // for, and leaves this one to whoever tagged it.
             app().forget_state(&options, "ApiLogs").await?;
             app().destroy(&options).await?;
             assert!(
@@ -2329,18 +2180,12 @@ async fn an_untagged_group_is_taken_only_under_a_function_spelter_deployed() -> 
     with_local_bootstrap(untagged_group()).await?
 }
 
-/// Lambda tags nothing it makes, so an untagged group under a function's
-/// name says nothing of whose it is. Its function does: under the name of
-/// a function spelter deployed, the group is the one Lambda made for it,
-/// and is taken as the stack's. Under the name of no function it is
-/// someone else's.
 async fn untagged_group() -> Result<()> {
     use spelter_aws::logs;
     let config = spelter_aws::emulator::config().await?;
     let client = aws_sdk_cloudwatchlogs::Client::new(&config);
     let options = Options::stage("test");
 
-    // No such function: a stack that declares the group by hand is refused.
     let stack = unique("notes-untagged");
     let nobody = format!("{stack}-nobody");
     let group = format!("/aws/lambda/{nobody}");
@@ -2375,9 +2220,6 @@ async fn untagged_group() -> Result<()> {
         .send()
         .await?;
 
-    // A function this stack deployed, whose group has no tags and no
-    // record, as one Lambda made before the group was a resource: the
-    // deploy takes it without being asked to adopt, and tags it.
     let stack = unique("notes-untagged-own");
     let state = MemoryState::new();
     let app = || logged(&stack, &state, config.clone(), true);
@@ -2403,7 +2245,6 @@ async fn untagged_group() -> Result<()> {
             .map(|t| t.0.clone())
             .collect();
         keys.sort();
-        // The ARN travels with the keys, for the untag below.
         keys.push(arn);
         Ok(keys)
     };
@@ -2416,8 +2257,6 @@ async fn untagged_group() -> Result<()> {
         .send()
         .await?;
     app().forget_state(&options, "ApiLogs").await?;
-    // It exists already and is this stack's, so the plan takes it, and
-    // the deploy does without `--adopt`.
     let plan = app().plan(&options).await?;
     assert_eq!(
         plan.change("ApiLogs").map(|c| c.action),
@@ -2436,7 +2275,6 @@ async fn untagged_group() -> Result<()> {
     Ok(())
 }
 
-/// One function, `Api`, as the plan-note tests vary it.
 #[derive(Clone, Copy)]
 struct Shape {
     url: bool,
@@ -2479,7 +2317,6 @@ fn shaped(
         })
 }
 
-/// What the plan says under the change of `Api`.
 async fn notes_under(app: &spelter::App) -> Result<Vec<String>> {
     let plan = app.plan(&Options::stage("test")).await?;
     Ok(plan
@@ -2540,7 +2377,6 @@ async fn url_removed() -> Result<()> {
             .contains("FunctionURL")),
         "the alias is still public: {policy:?}"
     );
-    // A URL that is added takes nothing away: no note.
     assert!(
         notes_under(&shaped(&stack, &state, &config, with))
             .await?
@@ -2576,13 +2412,11 @@ async fn capped_wait_noted() -> Result<()> {
     };
     let cut = "an invocation still running on the version callers leave may lose that version and what it needs after 60 of its 120 seconds; .let_old_invocations_finish() waits the whole timeout";
 
-    // New memory moves callers to a new version, removed after a minute.
     let more = Shape {
         memory: 512,
         ..long
     };
     assert_eq!(plan(more).await?, [cut]);
-    // Asked to wait the whole timeout, it does.
     assert!(
         plan(Shape {
             finish: true,
@@ -2591,13 +2425,11 @@ async fn capped_wait_noted() -> Result<()> {
         .await?
         .is_empty()
     );
-    // A URL taken away moves nobody off a version.
     assert_eq!(
         plan(Shape { url: false, ..long }).await?,
         ["its public URL is removed, and the one it has now stops working"]
     );
 
-    // A timeout that fits in the wait: nothing is cut short.
     let short = Shape {
         timeout: 60,
         ..long

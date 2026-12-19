@@ -11,7 +11,6 @@ const env = {
   REPOSITORY: "acme/site", REPOSITORY_ID: "23", OWNER_ID: "42", STACK: "site", STAGE: "prod",
   DB: { prepare(sql) {
     return { bind(...args) {
-      // D1 binds numbered SQLite parameters in the order of the argument list.
       const params = Object.fromEntries(args.map((v, i) => ["?" + (i + 1), v]))
       return { all: () => ({ success: true, results: db.prepare(sql).all(params) }) }
     } }

@@ -1,5 +1,3 @@
-// One protected GitHub environment, one stage and one D1 binding.
-// SQL and Cloudflare credentials never cross the client boundary.
 import { createRemoteJWKSet, jwtVerify } from "jose"
 import queries from "../crates/spelter-cloudflare/src/remote/d1/queries.json" with { type: "json" }
 
@@ -70,19 +68,14 @@ export async function handle(request, env, keySet) {
   }
   try {
     const { op, params } = body
-    // The stored envelope is the protection record. SQLite checks it,
-    // the owner and the last-row rule together. Only the direct D1 client
-    // has authority to rotate or rewrap. Never accept an override from CI.
     const sql = queries[op === "write" ? "worker_write" : op]
     const result = await env.DB.prepare(sql).bind(...params).all()
     if (!result.success) return error(500)
     if (op === "write" && !result.results.length) {
-      // Classify a rejected write without disclosing any other lock ID.
       const current = await env.DB.prepare(queries.read_locked).bind(...params.slice(0, 3)).all()
       if (!current.success) return error(500)
       if (current.results.length) return error(409)
     }
-    // Only the local administrator can discover another session's lock ID.
     const results = op === "read" ? result.results.map(({data}) => ({data})) : result.results
     return Response.json({ success: true, result: [{ success: true, results }] },
       { headers: { "cache-control": "no-store" } })

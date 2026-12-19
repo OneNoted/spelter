@@ -18,17 +18,12 @@ spelter-macros = { path = "crates/spelter-macros", version = "0.1.0" }
 spelter-aws = { path = "crates/spelter-aws", version = "0.1.0" }
 spelter-cloudflare = { path = "crates/spelter-cloudflare", version = "0.1.0" }
 
-# Omit debug symbols for external dependencies in dev builds while keeping
-# full symbols for workspace crates and examples.
 [profile.dev.package."*"]
 debug = 0
 
-# Debug hosts compress release binaries on every plan. Optimize just the
-# compressor so application code still builds with the normal dev profile.
 [profile.dev.package.zlib-rs]
 opt-level = 2
 
-# Keep passphrase derivation usable from a debug deployer.
 [profile.dev.package.argon2]
 opt-level = 3
 

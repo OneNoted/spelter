@@ -1,4 +1,3 @@
-"""Exercise the application through its gateway on an isolated kind cluster."""
 import base64
 import http.client
 import json
@@ -84,7 +83,6 @@ if os.environ.get("SPELTER_TEST_RECOVERY") == "1":
                                "STREAMS", "clicks", ">")
     assert "NOPERM" in stream("consume", "XADD", "clicks", "*", "slug", slug)
     print("Queue publisher and consumer can only perform their respective operations", flush=True)
-    # Reproduce a crash after the INSERT, before XACK. Restart the actual worker.
     kube("scale", "deployment/analytics", "--replicas=0")
     try:
         kube("wait", "--for=delete", "pod", "-l", "app.kubernetes.io/name=analytics", "--timeout=80s")
@@ -107,7 +105,6 @@ if os.environ.get("SPELTER_TEST_RECOVERY") == "1":
     assert request("GET", "/" + slug, 307)[0].getheader("location") == target
     wait_count(4)
     print("Analytics acknowledged a pending event without double counting, then processed a new click", flush=True)
-    # Check permissions at the database, independent of the grant declarations.
     assert sql("""SELECT has_table_privilege('links_reader','links','SELECT')
         AND NOT has_table_privilege('links_reader','links','INSERT')
         AND NOT has_table_privilege('links_writer','clicks','INSERT')

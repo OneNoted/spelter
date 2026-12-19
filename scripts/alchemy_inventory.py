@@ -27,7 +27,6 @@ TEST_PACKAGES = {"cluster": "effect-cluster", "auth": "better-auth", "website": 
 def inventory(repo):
     packages = collections.defaultdict(lambda: {kind: [] for kind in CATEGORIES})
     integration = []
-    # Archive the exact commit, independent of the current branch and untracked files.
     with subprocess.Popen(
         ["git", "-C", str(repo), "archive", BASE, "packages"], stdout=subprocess.PIPE
     ) as proc:

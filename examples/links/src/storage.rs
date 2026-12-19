@@ -8,9 +8,6 @@ generated_key!(pub Consumer, "events-consumer", "consume");
 
 const IMAGE: &str = "docker.io/library/redis:7@sha256:b6b6e3dc0c0952737748e55d5d885272840c7e42ba41ab1d5489f693419882f5";
 
-/// Redis in pod storage. It reads its configuration from stdin, so secret
-/// values never occur in the declaration or process arguments, and each
-/// client authenticates as its key.
 fn redis(id: &str) -> Deployment {
     Deployment::new(id)
         .image(IMAGE)
@@ -21,7 +18,6 @@ fn redis(id: &str) -> Deployment {
 }
 
 spelter::declare! {
-    /// Short links the redirect service has looked up.
     pub CacheServer: Deployment = redis("cache")
         .secret::<CacheUser>("CACHE_PASSWORD")
         .command([
@@ -35,7 +31,6 @@ user default off
 user cache on >$CACHE_PASSWORD ~link:* +get +setex
 EOF"#,
         ]);
-    /// The stream of clicks, from the redirect service to analytics.
     pub EventStream: Deployment = redis("events")
         .secret::<Publisher>("PUBLISH_PASSWORD")
         .secret::<Consumer>("CONSUME_PASSWORD")

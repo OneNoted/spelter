@@ -1,4 +1,3 @@
-"""Verify exact public bytes even in regions with Cloudflare Web Analytics."""
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path

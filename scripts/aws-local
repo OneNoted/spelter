@@ -42,7 +42,6 @@ def sources():
 
 
 def supervise(args):
-    # This process runs inside the same emulator for every restart.
     if "SPELTER_DEV_BOOTSTRAP" not in os.environ:
         raise SystemExit("Missing the provider's dev environment.")
     if args.check:

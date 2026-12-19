@@ -1,5 +1,3 @@
-//! An HTTP entry point calls a publisher. Only the publisher can send to
-//! SQS. A consumer archives each job it processes.
 use spelter::prelude::*;
 use spelter_aws::lambda::{self, Request, Response};
 use spelter_aws::{s3, sqs};
@@ -13,7 +11,6 @@ spelter::declare! {
     pub Jobs: sqs::Queue<Job> = sqs::Queue::new("Jobs").visibility_timeout(180u32);
     pub Publish: lambda::Function<PublishDeps, Job, String> = lambda::Function::new("Publish").handler(publish);
     pub Consume: lambda::Function<ConsumeDeps, sqs::Batch<Jobs>> = lambda::Function::new("Consume").handler(consume);
-    /// Every job the consumer processed. Demo data.
     pub Archive: s3::Bucket = s3::Bucket::new("Archive").force_destroy(true);
 }
 
@@ -32,7 +29,6 @@ pub struct ConsumeDeps {
     archive: s3::PutObject<Archive>,
 }
 
-/// Put a job on the queue, and answer with its message ID.
 pub async fn publish(deps: &PublishDeps, job: Job) -> Result<String> {
     deps.jobs.send(&job).await
 }
@@ -41,8 +37,6 @@ async fn submit(deps: &SubmitDeps, request: Request) -> Result<Response<String>>
     accept(&deps.publish, request).await
 }
 
-/// Where an accepted job goes: through the publisher, or straight to the
-/// queue. Each answers with the message ID.
 pub trait Outbox: Sync {
     fn put(&self, job: &Job) -> impl Future<Output = Result<String>> + Send;
 }
@@ -59,7 +53,6 @@ impl Outbox for sqs::Send<Jobs> {
     }
 }
 
-/// Turn a `POST` into a job and hand it to `outbox`.
 pub async fn accept(outbox: &impl Outbox, request: Request) -> Result<Response<String>> {
     if request.method() != "POST" {
         return Ok(Response::builder().status(405).body("use POST".into())?);
@@ -101,8 +94,6 @@ pub async fn stack(cx: Scope) -> Result<spelter::Outputs> {
     })
 }
 
-/// The handlers, called natively with what each is given in memory: no
-/// Lambda, no queue, no account.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,7 +123,6 @@ mod tests {
         };
         let accepted = submit(&deps, post("first")).await.unwrap();
         assert_eq!(accepted.status(), 202);
-        // A message ID, shaped as SQS gives one.
         assert_eq!(accepted.body().len(), 36, "{}", accepted.body());
         let sent: Vec<String> = publisher
             .jobs

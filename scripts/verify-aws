@@ -39,7 +39,6 @@ def aws(*args, missing=None):
 
 
 def policy(function, expected):
-    """The role allows exactly `expected`, and writing to its own log group."""
     def values(value):
         return value if isinstance(value, list) else [value]
 
@@ -78,7 +77,6 @@ def verify_package(function):
         require(
             archive.read(entry).startswith(b"\x7fELF"), "Lambda bootstrap is not a Linux binary"
         )
-    # Callers reach the version behind the function's alias, never $LATEST.
     require(function["arn"].endswith(":live"), "Callers must use the function's alias")
     alias = aws("lambda", "get-alias", "--function-name", function["name"], "--name", "live")
     require(alias["AliasArn"] == function["arn"], "The recorded ARN is not the alias")
@@ -282,7 +280,6 @@ def check_jobs(resources, live):
 
 
 def verify_absent(resources):
-    # A missing state row alone does not establish that the service deleted the object.
     def gone(*args, missing="ResourceNotFoundException"):
         deadline = time.monotonic() + 90
         while aws(*args, missing=missing) is not None:
@@ -342,8 +339,6 @@ def reviewed_deploy(package, cli):
         options = [plan, "--expect", review["approval"], "--proof", "--policy", policy, "--json"]
         require(cli("verify", *options)["proof"], "AWS approval failed verification")
 
-        # A Lambda is downstream of its bucket or queue. A broken package
-        # must stop the approved deployment before creating either one.
         graph = cli("graph", "--plan", plan, "--json")
         digests = {node["artifacts"]["zip"] for node in graph["nodes"].values()
                    if node["kind"] == "AWS.Lambda.Function"}
@@ -435,7 +430,6 @@ def exercise(package, live):
 
 
 def verify_log_group(function, row):
-    """The function's log group is a resource of its own, declared with it."""
     group = "/aws/lambda/" + function["name"]
     require(row and row["type"] == "AWS.Logs.LogGroup", f"No log group resource for {function['name']}")
     attrs = row["current"]["attrs"]
@@ -449,8 +443,6 @@ def verify_log_group(function, row):
 
 
 def upgrade(previous, cli_binary):
-    """Deploy both examples as the program at `previous`, from before
-    callers reached a function through its alias, and then as this one."""
     if subprocess.run(["git", "cat-file", "-e", previous + "^{commit}"], cwd=ROOT,
                       capture_output=True).returncode:
         print(f"Skipped the upgrade from {previous}: this clone does not have it. "
@@ -465,7 +457,6 @@ def upgrade(previous, cli_binary):
         subprocess.run(["cargo", "build", "--locked", "-p", "notes", "-p", "jobs"], cwd=tree,
                        env=dict(os.environ, CARGO_TARGET_DIR=str(tree / "target")), check=True)
 
-    # Notes: the upgrade killed after each call that changes something.
     result = subprocess.run(
         ["cargo", "test", "--locked", "-p", "notes", "--test", "upgrade", "--", "--ignored",
          "--nocapture"],
@@ -474,8 +465,6 @@ def upgrade(previous, cli_binary):
     )
     print(result.stdout, flush=True)
     require("1 passed" in result.stdout, "The upgrade test did not run")
-    # Jobs: the queue's mapping, killed after each call that changes a
-    # function or the mapping.
     result = subprocess.run(
         ["cargo", "test", "--locked", "-p", "jobs", "--test", "upgrade", "--", "--ignored",
          "--nocapture"],
@@ -485,7 +474,6 @@ def upgrade(previous, cli_binary):
     print(result.stdout, flush=True)
     require("2 passed" in result.stdout, "The Jobs upgrade tests did not run")
 
-    # Jobs: a queue's mapping and an invoke grant move to the alias too.
     stage = "upgrade_" + secrets.token_hex(4)
     env = dict(os.environ, SPELTER_STAGE=stage)
     subprocess.run([tree / "target/debug/jobs", "deploy", "--yes"], check=True,

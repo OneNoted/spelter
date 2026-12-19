@@ -1,17 +1,3 @@
-//! Jobs deployed before callers reached functions through an alias, by the
-//! program as it was then, moved behind the aliases by today's Jobs, with
-//! the deploy killed after each call that changes a function or its queue
-//! mapping.
-//!
-//! The queue's mapping started the consumer at `$LATEST`, which a deploy
-//! changes in two calls: code, then configuration. The first deploy pins
-//! what callers reach before it changes `$LATEST`, and points the mapping
-//! at the alias, so after every kill the mapping starts code and a
-//! configuration that belong together.
-//!
-//! Run by `scripts/verify-aws --emulator`, which builds the earlier
-//! program and says where with `SPELTER_PRE_ALIAS`.
-
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -39,13 +25,9 @@ fn deploy_earlier(stage: &str) {
 }
 
 spelter::vars! {
-    /// What the consumer is given now and was not before.
     pub Retries: u32 = 2;
 }
 
-/// The consumer as today's program has it: given a variable the earlier
-/// consumer was not, so that its code cannot start with the earlier
-/// configuration.
 #[derive(Bindings)]
 #[allow(dead_code)]
 pub struct ConsumeDeps {
@@ -57,8 +39,6 @@ async fn consume(_: &ConsumeDeps, batch: spelter_aws::sqs::Batch<jobs::Jobs>) ->
     batch.process(|_| async { Ok(()) }).await
 }
 
-/// Today's Jobs, its consumer given one variable more, deploying with
-/// `config`. Submit, which nothing here needs, goes.
 fn now(config: aws_config::SdkConfig) -> spelter::App {
     Stack::new("jobs")
         .provide(spelter_aws::Aws::from_config(config))
@@ -70,7 +50,6 @@ fn now(config: aws_config::SdkConfig) -> spelter::App {
         })
 }
 
-/// What a function runs: its code and its environment.
 type Serving = (
     Option<String>,
     Option<std::collections::HashMap<String, String>>,
@@ -96,8 +75,6 @@ async fn serving(
     ))
 }
 
-/// The calls after which the upgrade is killed: each that changes a
-/// function's code, configuration, versions or alias, or a mapping.
 const KILLED_AFTER: [&str; 4] = [
     "UpdateFunctionCode",
     "UpdateFunctionConfiguration",
@@ -118,7 +95,6 @@ async fn upgrade() -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos()
         % 1_000_000;
-    // One whole upgrade first, to learn the calls it makes.
     let mut points = Vec::new();
     for round in 0.. {
         let stage = format!("upj_{round}_{nanos}");
@@ -140,7 +116,6 @@ async fn upgrade() -> Result<()> {
             .to_owned();
 
         let calls = match round {
-            // More calls than the upgrade makes: it is not killed.
             0 => 1_000_000,
             _ => match points.get(round - 1) {
                 Some(&calls) => calls,
@@ -163,8 +138,6 @@ async fn upgrade() -> Result<()> {
                 .iter()
                 .enumerate()
                 .filter(|(_, op)| {
-                    // The harness names an operation without a name of its
-                    // own by its request, as the mapping's update.
                     KILLED_AFTER.contains(&op.as_str()) || op.contains("/event-source-mappings/")
                 })
                 .map(|(index, _)| index + 1)
@@ -173,8 +146,6 @@ async fn upgrade() -> Result<()> {
         }
         let when = format!("after {:?}, call {calls} of the upgrade", seen.last());
 
-        // What the mapping starts: `$LATEST` while it names the function
-        // unqualified, or the version the alias points at.
         let mapping = lambda_client
             .get_event_source_mapping()
             .uuid(&uuid)
@@ -193,9 +164,6 @@ async fn upgrade() -> Result<()> {
             }
             _ => serving(&lambda_client, &consumer, None).await?,
         };
-        // The earlier code with the configuration it was deployed with, or
-        // today's code with a configuration it starts with: never today's
-        // code with the earlier configuration.
         if reached.0 == earlier.0 {
             assert_eq!(
                 reached.1, earlier.1,
@@ -236,8 +204,6 @@ async fn upgrade() -> Result<()> {
     Ok(())
 }
 
-/// A queue and its mapping to `consumer`, made by hand, unqualified, as a
-/// person or another tool makes one: with `tags`, or none.
 async fn mapping_by_hand(
     config: &aws_config::SdkConfig,
     queue: &str,
@@ -284,9 +250,6 @@ async fn a_mapping_the_stack_did_not_make_is_left_where_it_points_and_named() ->
     lambda::testing::with_local_bootstrap(left_alone()).await?
 }
 
-/// The upgrade moves the queue's mapping that this stage made to the alias,
-/// and leaves one made by hand and one another stage made starting
-/// `$LATEST`; its plan names all three and says what happens to each.
 async fn left_alone() -> Result<()> {
     let config = spelter_aws::emulator::config().await?;
     let lambda_client = aws_sdk_lambda::Client::new(&config);
@@ -310,8 +273,6 @@ async fn left_alone() -> Result<()> {
         .uuid()
         .unwrap()
         .to_owned();
-    // Lambda checks that the role may read a queue before it maps it. The
-    // role is named as the function is.
     let iam = aws_sdk_iam::Client::new(&config);
     iam.put_role_policy()
         .role_name(&consumer)

@@ -1,4 +1,3 @@
-//! Inspect the actual S3 grants without building a Lambda or contacting AWS.
 use spelter::serde_json::json;
 use spelter::{Options, Stack};
 
@@ -74,11 +73,9 @@ async fn each_copy_of_notes_uses_its_own_bucket() {
             api.upstream().into_iter().collect::<Vec<_>>(),
             [format!("{tenant}/Notes")]
         );
-        // Each function's log group is in its scope.
         let logs = doc.resource(&format!("{tenant}/ApiLogs")).unwrap();
         assert_eq!(logs.kind, "AWS.Logs.LogGroup");
     }
-    // Two buckets, two functions and their two log groups.
     assert_eq!(doc.resources.len(), 6);
 }
 
@@ -96,15 +93,12 @@ async fn sharing_a_bucket_is_explicit_and_does_not_affect_siblings() {
     for (id, bucket) in [
         ("Alice/Api", "PublicNotes"),
         ("Bob/Api", "PublicNotes"),
-        // Nothing on the way to the root adds Notes for this one, so it
-        // uses the bucket at the root.
         ("Private/Api", "Notes"),
     ] {
         let api = doc.resources.iter().find(|r| r.id == id).unwrap();
         assert_eq!(api.upstream().into_iter().collect::<Vec<_>>(), [bucket]);
         assert_eq!(api.inputs.given["write"].on, [bucket]);
     }
-    // Two buckets, three functions and their three log groups.
     assert_eq!(doc.resources.len(), 8);
 }
 
@@ -118,7 +112,6 @@ async fn explicit_sharing_preserves_the_original_root_bucket_and_its_grants() {
         Ok(())
     });
     let doc = app.document(&Options::stage("test")).await.unwrap();
-    // One bucket, two functions and their two log groups.
     assert_eq!(doc.resources.len(), 5);
     assert_eq!(doc.resource("Notes").unwrap().kind, "AWS.S3.Bucket");
     for id in ["Alice/Api", "Bob/Api"] {
@@ -128,9 +121,6 @@ async fn explicit_sharing_preserves_the_original_root_bucket_and_its_grants() {
     }
 }
 
-/// The reviewer's case: one declared bucket, functions in two scopes, and
-/// the root adds it. Moving a function into a scope keeps its bucket, and
-/// the order of the calls does not matter.
 #[tokio::test]
 async fn functions_in_scopes_share_the_bucket_the_root_adds_in_either_order() {
     for root_first in [true, false] {

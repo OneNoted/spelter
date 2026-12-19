@@ -1,22 +1,3 @@
-//! A function deployed before callers reached it through an alias, by the
-//! program as it was then, moved behind its alias by today's Notes, with
-//! the deploy killed after each call that changes something.
-//!
-//! Until the function is behind its alias, callers reach `$LATEST`, and
-//! Lambda changes its code and its configuration in two calls. Today's
-//! Notes is given a variable the earlier program was not, so its code
-//! cannot start with the earlier configuration. The first deploy pins
-//! what callers reach before it changes anything: it publishes `$LATEST`
-//! as it is and points the new alias at it. Only a caller of the URL from
-//! before aliases still reaches `$LATEST`, and only a deploy killed between
-//! the two calls leaves it running today's code with the earlier
-//! configuration. That is the window `docs/aws.md` describes; each kill
-//! point is checked against the code actually deployed there, and nothing
-//! else may fail to start.
-//!
-//! Run by `scripts/verify-aws --emulator`, which builds the earlier
-//! program and says where with `SPELTER_PRE_ALIAS`.
-
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,14 +9,12 @@ use spelter_aws::{lambda, s3};
 
 mod kill;
 
-/// The earlier source tree, with its `notes` built in `target/debug`.
 fn earlier() -> PathBuf {
     PathBuf::from(std::env::var_os("SPELTER_PRE_ALIAS").expect(
         "SPELTER_PRE_ALIAS names a source tree of the program before aliases, built; scripts/verify-aws --emulator sets it",
     ))
 }
 
-/// Deploy `stage` with the earlier program.
 fn deploy_earlier(stage: &str) {
     let tree = earlier();
     let status = Command::new(tree.join("target/debug/notes"))
@@ -50,8 +29,6 @@ fn deploy_earlier(stage: &str) {
     );
 }
 
-/// What the Notes API was given before aliases, which the earlier code
-/// starts with.
 #[derive(Bindings)]
 #[allow(dead_code)]
 pub struct EarlierDeps {
@@ -60,7 +37,6 @@ pub struct EarlierDeps {
     token: SecretValue<notes::WriteToken>,
 }
 
-/// Today's Notes, deploying with `config`.
 fn now(config: aws_config::SdkConfig) -> spelter::App {
     Stack::new("notes")
         .state_passphrase_env("STATE_PASSPHRASE")
@@ -68,12 +44,10 @@ fn now(config: aws_config::SdkConfig) -> spelter::App {
         .program(notes::stack)
 }
 
-/// What the earlier program deployed: its code and its configuration.
 struct Earlier {
     code_sha256: String,
 }
 
-/// What the notes API needs from its role.
 fn needs(account: &str, function: &str, bucket: &str) -> BTreeSet<(String, String)> {
     let objects = format!("arn:aws:s3:::{bucket}/*");
     kill::needs(
@@ -91,24 +65,12 @@ fn needs(account: &str, function: &str, bucket: &str) -> BTreeSet<(String, Strin
     )
 }
 
-/// What a caller reached after a kill.
 #[derive(Debug, PartialEq)]
 enum Reached {
-    /// Every caller reaches code and configuration that belong together.
     Startable,
-    /// A caller of the URL from before aliases reaches `$LATEST` with
-    /// today's code and the earlier configuration: the documented window.
     Window,
 }
 
-/// Whatever the upgrading deploy left, what each caller reaches can start
-/// and has what it needs: through the alias, once there is one, and
-/// through `$LATEST` while the URL from before aliases is still there or
-/// no alias is. Each is started as the code deployed there would start:
-/// the earlier code with what it was given, today's with today's. The one
-/// exception is the window: `$LATEST`, through the old URL, with today's
-/// code and the earlier configuration. Returns whether the old URL is
-/// still there, and whether the window was open.
 async fn callers_can_start(
     config: &aws_config::SdkConfig,
     function: &str,
@@ -170,9 +132,6 @@ async fn callers_can_start(
         };
         match started {
             Ok(()) => {}
-            // Today's code with a configuration that does not wire what it
-            // is given: the earlier one, through the URL from before
-            // aliases, after a deploy killed between Lambda's two calls.
             Err(error)
                 if caller == "$LATEST"
                     && !earlier_code
@@ -197,8 +156,6 @@ async fn callers_can_start(
             .into_iter()
             .filter(|need| !granted.contains(need))
             .collect();
-        // The managed policy allows logging to any group, and Lambda
-        // makes the group on the first invocation.
         if managed {
             missing.retain(|(action, _)| !action.starts_with("logs:"));
         } else {
@@ -219,8 +176,6 @@ async fn callers_can_start(
 #[ignore = "scripts/verify-aws --emulator"]
 async fn a_function_deployed_before_aliases_moves_behind_its_alias_even_when_the_deploy_is_killed()
 -> Result<()> {
-    // The program now deploys the dev service's placeholder as its code,
-    // so the code changes too, without building it for Lambda in a test.
     lambda::testing::with_local_bootstrap(upgrade()).await?
 }
 
@@ -257,8 +212,6 @@ async fn upgrade() -> Result<()> {
                 .unwrap_or_default()
                 .to_owned(),
         };
-        // As the earlier program left it: callers on `$LATEST`, through a
-        // URL of its own, and the managed logging policy.
         assert!(
             kill::behind_alias(&lambda_client, &function)
                 .await?
@@ -269,9 +222,6 @@ async fn upgrade() -> Result<()> {
             (true, Reached::Startable)
         );
         assert!(kill::managed_logging(&iam, &function).await?);
-        // Lambda makes a function's group, untagged, the first time it
-        // logs. The emulator runs no Rust function, so every other upgrade
-        // starts with the group made here as Lambda would have.
         let lambda_made = calls % 2 == 1;
         if lambda_made {
             logs.create_log_group()
@@ -288,7 +238,6 @@ async fn upgrade() -> Result<()> {
                 plan.change("ApiLogs").map(|c| c.kind.as_str()),
                 Some("AWS.Logs.LogGroup")
             );
-            // Its URL moves to the alias: a new one.
             let api = plan.change("Api").unwrap();
             assert!(!api.adopting);
             let said: Vec<String> = api.lines.iter().map(|l| l.text(api.action)).collect();
@@ -312,8 +261,6 @@ async fn upgrade() -> Result<()> {
             .map_err(|error| error.context(when.clone()))?;
         let seen = kill.seen.lock().unwrap().clone();
         if reached == Reached::Window {
-            // Only between Lambda's two calls, and only through the old
-            // URL: the alias already reaches the version pinned before.
             assert_eq!(
                 seen.last().map(String::as_str),
                 Some("UpdateFunctionCode"),
@@ -325,8 +272,6 @@ async fn upgrade() -> Result<()> {
             );
             windows += 1;
         }
-        // Once the alias moved on from the version pinned first, it says
-        // that version drains until the removals after the wait.
         let moves = seen.iter().filter(|op| *op == "UpdateAlias").count();
         if seen.iter().any(|op| op == "CreateAlias") && moves == 1 {
             let alias = lambda_client
@@ -346,8 +291,6 @@ async fn upgrade() -> Result<()> {
             now(config.clone()).deploy(&options).await?;
         }
 
-        // Behind its alias, with its own URL, logging statement and group,
-        // and nothing of before left.
         assert_eq!(
             callers_can_start(&config, &function, &earlier).await?,
             (false, Reached::Startable),
@@ -376,7 +319,6 @@ async fn upgrade() -> Result<()> {
             "{when}"
         );
         assert!(kill::log_group(&logs, &function).await?.is_some(), "{when}");
-        // The group, Lambda's or the deploy's, is this stack's now.
         let groups = logs
             .describe_log_groups()
             .log_group_name_prefix(format!("/aws/lambda/{function}"))
@@ -422,8 +364,6 @@ async fn upgrade() -> Result<()> {
     }
     println!("killed {kills} upgrading deploys, at every call that changes something");
     assert!(kills >= 10, "the upgrade was killed at {kills} points only");
-    // The kill after Lambda took today's code and before it took today's
-    // configuration is the one that opens the window.
     assert_eq!(windows, 1, "the window opened after {windows} kills");
     Ok(())
 }

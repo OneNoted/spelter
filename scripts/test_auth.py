@@ -1,4 +1,3 @@
-"""Check CLI dispatch with a private home, synthetic context and stand-in tools."""
 import json
 import os
 import secrets

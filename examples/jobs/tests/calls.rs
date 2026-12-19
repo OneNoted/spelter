@@ -25,8 +25,6 @@ async fn the_http_entry_can_only_invoke_the_publisher() {
     );
 }
 
-/// The same request handling, handed the queue instead of the publisher,
-/// needs only the queue's grant.
 #[tokio::test]
 async fn the_same_handler_can_send_directly_with_only_the_queue_grant() {
     #[derive(spelter::Bindings)]
@@ -58,8 +56,6 @@ async fn the_same_handler_can_send_directly_with_only_the_queue_grant() {
     );
 }
 
-/// A consumer's bindings and what its queue needs are granted apart, and
-/// its event source mapping is declared with it.
 #[tokio::test]
 async fn a_consumer_is_granted_its_queue_beside_its_bindings_and_declares_its_mapping() {
     let app = Stack::new("jobs").program(jobs::stack);
@@ -85,9 +81,6 @@ async fn a_consumer_is_granted_its_queue_beside_its_bindings_and_declares_its_ma
         mapping.upstream().into_iter().collect::<Vec<_>>(),
         ["Consume", "Jobs"]
     );
-    // Nothing adds the archive, so it is declared at the root, before the
-    // consumer that writes to it. Each function brings its log group,
-    // named after it, so deployed after it.
     let ids: Vec<_> = doc.resources.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -108,7 +101,6 @@ async fn a_consumer_is_granted_its_queue_beside_its_bindings_and_declares_its_ma
     assert_eq!(logs.upstream().into_iter().collect::<Vec<_>>(), ["Consume"]);
 }
 
-/// A consumer whose bindings are one capability keeps it beside the queue.
 #[tokio::test]
 async fn a_consumer_given_one_capability_keeps_it_beside_its_queue() {
     spelter::declare! {
@@ -176,9 +168,6 @@ async fn drain(_: &(), batch: sqs::Batch<jobs::Jobs>) -> spelter::Result<()> {
     batch.process(|_| async { Ok(()) }).await
 }
 
-/// A consumer's mapping is declared as the consumer is: with the same
-/// provider configuration, kept when the consumer is kept, and renamed
-/// when it is renamed.
 #[tokio::test]
 async fn a_consumers_mapping_follows_the_consumer() {
     use spelter::ResourceExt;
@@ -200,11 +189,9 @@ async fn a_consumers_mapping_follows_the_consumer() {
     assert_eq!(mapping.provider.name.as_deref(), Some("west"));
     assert!(mapping.on_removal.retains());
     assert_eq!(mapping.former, ["SinkSubscription"]);
-    // The queue is not the consumer's companion: it keeps the default.
     assert_eq!(doc.resource("Jobs").unwrap().provider.name, None);
 }
 
-/// A consumer that named its mapping itself says what it was called.
 #[tokio::test]
 async fn a_consumer_names_what_its_mapping_was_called() {
     let app = Stack::new("jobs").program(|cx| async move {
@@ -222,8 +209,6 @@ async fn a_consumer_names_what_its_mapping_was_called() {
     );
 }
 
-/// How messages are batched is said on the consumer, and its mapping is
-/// handed both timeouts so that planning can compare them.
 #[tokio::test]
 async fn a_consumer_says_how_its_queue_delivers() {
     let app = Stack::new("jobs").program(|cx| async move {
