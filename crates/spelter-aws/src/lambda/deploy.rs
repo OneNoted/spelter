@@ -655,12 +655,10 @@ fn cut_short(moves: bool, timeout: u32, full: bool) -> Option<String> {
 }
 
 fn environment_hash(vars: &HashMap<String, String>) -> Result<String> {
-    use sha2::{Digest, Sha256};
     let sorted: BTreeMap<_, _> = vars.iter().collect();
-    Ok(Sha256::digest(serde_json::to_vec(&sorted)?)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(spelter::Artifact::content_digest(serde_json::to_vec(
+        &sorted,
+    )?))
 }
 
 #[derive(PartialEq)]
