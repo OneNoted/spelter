@@ -1,5 +1,3 @@
-//! The same application targets two disposable kind clusters at once.
-
 use std::process::Command;
 
 use spelter::{MemoryState, Options, Result, Stack};

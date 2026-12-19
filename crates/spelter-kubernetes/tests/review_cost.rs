@@ -1,6 +1,3 @@
-//! What a plan and an apply cost with many definitions installed and a
-//! namespace of a few hundred objects. Review probe; prints numbers.
-
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -96,8 +93,6 @@ async fn measure(label: &str, definitions: usize, loose: usize) -> Result<()> {
         });
     let options = Options::stage("test");
     app.deploy(&options).await?;
-    // Objects made by hand in the namespace: ConfigMaps, Secrets, and a
-    // Widget of every definition.
     let mut docs = String::new();
     for i in 0..loose {
         let kind = if i % 2 == 0 { "ConfigMap" } else { "Secret" };
@@ -117,7 +112,6 @@ async fn measure(label: &str, definitions: usize, loose: usize) -> Result<()> {
     if !docs.is_empty() {
         kubectl_stdin(&["create", "-f", "-"], &docs);
     }
-    // Warm the session.
     app.plan(&options).await?;
     let mut plans = Vec::new();
     let mut applies = Vec::new();

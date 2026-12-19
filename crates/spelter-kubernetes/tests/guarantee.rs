@@ -1,35 +1,3 @@
-//! The guarantee, checked on a real cluster: what a plan shows is exactly
-//! what the deploy deletes.
-//!
-//! For each scenario: set it up, wait for what it made to settle, record
-//! every object in the cluster with its UID, take the plan the operation
-//! approves (as JSON), apply it, wait for the garbage collector to settle,
-//! record every object again, and compare what belongs to the scenario,
-//! whatever it had when the operation began and whatever was made while it
-//! ran, as one watcher saw it:
-//!
-//! - everything that disappeared must be named in the plan, be machinery by
-//!   the table below, fall under something the plan said it could not
-//!   look into, or fall under an exclusion the guide states (UNNAMED
-//!   otherwise; what an exclusion covers is recorded as outside the scope);
-//! - nothing the plan keeps may disappear (KEPT-GONE);
-//! - everything the plan named as going must have disappeared (STAYED);
-//! - each object is named once (TWICE);
-//! - a refused or stopped operation deletes nothing (REFUSED-BUT-GONE);
-//! - what a row of the table excuses is never named (MACHINERY-NAMED);
-//! - every step that sets a scenario up succeeds;
-//! - the operation ends as the scenario expects: applied, or refused.
-//!
-//! Scenarios run side by side, each on its own thread, and each judges only
-//! what it made. A last comparison of everything the watcher ever saw with
-//! the cluster after every scenario checks that nothing else went.
-//!
-//! The table of machinery here gives each row the evidence Kubernetes
-//! writes on the object and where it writes it, not the provider's table,
-//! so that it checks the provider instead of repeating it. Each row must
-//! excuse something in a full run. The exclusions are the guide's own
-//! sentences, checked to be there.
-
 #[path = "guarantee/scenarios.rs"]
 mod scenarios;
 #[path = "guarantee/snapshot.rs"]
@@ -106,7 +74,6 @@ pub fn kubectl_stdin(args: &[&str], input: &str) -> (bool, String, String) {
     )
 }
 
-/// Replace `$uid:<resource>:<namespace or ->:<name>` with that object's UID.
 pub fn resolve(value: &mut Value) {
     match value {
         Value::String(s) if s.starts_with("$first:") => {
@@ -161,12 +128,12 @@ impl Pol {
     }
 }
 
-/// What a program declares.
 #[derive(Clone, Debug)]
 pub enum Decl {
-    /// A dedicated namespace.
-    Ns { name: String, pol: Option<Pol> },
-    /// An object, in a namespace (declared or existing) or cluster-scoped.
+    Ns {
+        name: String,
+        pol: Option<Pol>,
+    },
     Obj {
         id: String,
         ns: Option<String>,
@@ -174,18 +141,20 @@ pub enum Decl {
         pol: Option<Pol>,
         from: Option<String>,
     },
-    /// A Secret the program generates, in a namespace.
-    Generated { name: String, ns: String },
-    /// An object whose manifest is given as an input, as one computed
-    /// from another resource's output is.
-    Input { id: String, json: Value },
+    Generated {
+        name: String,
+        ns: String,
+    },
+    Input {
+        id: String,
+        json: Value,
+    },
     Chart {
         id: String,
         ns: String,
         dir: String,
         values: Value,
     },
-    /// A bundle of objects in a namespace.
     Bundle {
         id: String,
         ns: String,
@@ -198,8 +167,6 @@ pub fn app(stack: &str, state: &MemoryState, decls: Vec<Decl>) -> spelter::App {
     app_as(Kubernetes::context(context()), stack, state, decls)
 }
 
-/// A deployer that may do anything but touch the objects of `group`, as a
-/// kubeconfig of its own: made now, labelled for the scenario `tag`.
 pub fn restricted(tag: &str, group: &str, log: &mut String) -> Kubernetes {
     let sys = format!("{tag}-sys");
     let name = format!("{tag}-deployer");
@@ -367,41 +334,26 @@ pub fn app_as(
         })
 }
 
-/// A step that prepares a scenario, or that runs between a saved plan and
-/// its apply.
 #[derive(Clone, Debug)]
 pub enum Step {
     Deploy(Vec<Decl>),
-    /// Deploy, expecting a refusal (to probe what a refusal says).
     TryDeploy(Vec<Decl>),
     Create(Value),
-    /// A merge patch of `resource/name` in `ns` ("-" for cluster-scoped).
     Patch(String, String, String, Value),
-    /// Make a claim bound: a pod mounts it until it is, then goes.
     Bind(String, String),
     Kubectl(Vec<String>),
-    /// Deploy as another stack, with a state of its own.
     DeployAs(String, Vec<Decl>),
     DeployStage(String, Vec<Decl>),
-    /// Deploy, and stop it after so many milliseconds, as an interrupted
-    /// deploy stops.
     DeployInterrupted(Vec<Decl>, u64),
-    /// Run kubectl with these arguments until it succeeds, for three
-    /// minutes at most.
     Until(Vec<String>),
     Sleep(u64),
-    /// A controller: once `resource/name` in `ns` is being deleted, delete
-    /// `victim/victim_name` in `victim_ns`, then remove the finalizers.
     Controller(String, String, String, String, String, String),
 }
 
 #[derive(Clone, Debug)]
 pub enum Op {
     Deploy(Vec<Decl>),
-    /// Deploy, taking over what is in the way.
     Adopt(Vec<Decl>),
-    /// Deploy, running these kubectl commands once the plan is approved
-    /// and before it is applied.
     Between(Vec<Decl>, Vec<Vec<String>>),
     Partial(Vec<Decl>, Vec<String>),
     Destroy,
@@ -418,22 +370,16 @@ pub struct Scenario {
     pub setup: Vec<Step>,
     pub op: Op,
     pub expect: &'static str,
-    /// The operation runs as a deployer that may not touch the objects of
-    /// this API group.
     pub deployer: Option<String>,
-    /// Seconds to wait after the operation before what is left is read:
-    /// for what a controller deletes late.
     pub linger: u64,
 }
 
-/// Records every plan the operation is asked to approve.
 #[derive(Default)]
 struct Recorder {
     plans: Mutex<Vec<(Value, String)>>,
     waits: Mutex<Vec<String>>,
     amendments: Mutex<usize>,
     between: Vec<Vec<String>>,
-    /// What failed of the commands run between approval and apply.
     failed: Mutex<Vec<String>>,
 }
 
@@ -487,8 +433,6 @@ impl spelter::Approver for Recorder {
     }
 }
 
-/// What a controller a scenario started failed to do, by the scenario's
-/// tag: it runs on a thread of its own.
 static CONTROLLERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 fn field(ns: &str, resource: &str, path: &str) -> (bool, String, String) {
@@ -562,7 +506,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
         }
         Step::Bind(ns, claim) => {
             let pod = format!("bind-{claim}");
-            // The harness deletes it itself, and labels it so.
             let value = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":pod,"namespace":ns,
                     "labels":{"review-step":"bind"}},
                 "spec":{"terminationGracePeriodSeconds":0,"restartPolicy":"Never",
@@ -646,8 +589,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                         return;
                     }
                     if !out.trim().is_empty() {
-                        // The victim may not exist: a controller that has
-                        // nothing to drop drops nothing.
                         kubectl(&[
                             "-n",
                             &victim_ns,
@@ -682,23 +623,14 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
     }
 }
 
-/// What a plan says.
 #[derive(Default, Debug)]
 pub struct Said {
-    /// Every address the plan deletes or names going, with how many times.
     expires: BTreeSet<String>,
     named: BTreeMap<String, usize>,
-    /// Addresses the plan deletes as changes of their own.
     deletes: BTreeSet<String>,
-    /// What could not be looked into, as the plan names it going.
     unseen: Vec<String>,
-    /// A controller that acts on a deleted object as it goes, as the plan
-    /// names it under that object's deletion: its address and the
-    /// controller.
     acts: Vec<(String, String)>,
-    /// Addresses the plan keeps.
     kept: BTreeSet<String>,
-    /// Lines about a later removal.
     later: Vec<String>,
 }
 
@@ -764,19 +696,12 @@ fn said(plan: &Value) -> Said {
             }
         }
     }
-    // A deletion's own address is named once by its removal; an object a
-    // replacement recreates at the same address is not kept.
     for address in &said.deletes {
         said.kept.remove(address);
     }
     said
 }
 
-/// One kind of object that goes without being named, and the evidence
-/// Kubernetes writes on each such object, with where it is written. Each
-/// row must excuse something in a full run, and an object a row excuses
-/// that the plan names fails the run, so a row too narrow or too broad
-/// shows.
 pub struct Row {
     pub id: &'static str,
     pub evidence: &'static str,
@@ -883,15 +808,10 @@ pub static MACHINERY: &[Row] = &[
     },
 ];
 
-/// The row of the table that says this object is not named when it goes.
 fn machinery(object: &Obj) -> Option<&'static Row> {
     MACHINERY.iter().find(|row| (row.matches)(object))
 }
 
-/// Something outside the guarantee, as docs/kubernetes.md says it: its
-/// sentence there, word for word, and how the harness tells an object that
-/// went for it. An object that went for one is recorded as outside the
-/// scope, neither failing the run nor passing as named.
 pub struct Exclusion {
     pub id: &'static str,
     pub sentence: &'static str,
@@ -1010,8 +930,6 @@ fn excluded(
     None
 }
 
-/// Whether something the plan said it could not look into covers this
-/// object.
 fn unseen_covers(object: &Obj, unseen: &[String], before: &Snapshot) -> Option<String> {
     for what in unseen {
         let ns = object.ns.as_deref().unwrap_or("-");
@@ -1019,8 +937,6 @@ fn unseen_covers(object: &Obj, unseen: &[String], before: &Snapshot) -> Option<S
             let group = rest.split('/').next().unwrap_or_default();
             object.group == group
         } else if let Some(rest) = what.strip_prefix("what the controller of ") {
-            // What a controller does when an object goes excuses that
-            // object, and nothing else it may delete.
             rest.split(" does when ")
                 .nth(1)
                 .and_then(|tail| tail.strip_suffix(" goes"))
@@ -1031,7 +947,6 @@ fn unseen_covers(object: &Obj, unseen: &[String], before: &Snapshot) -> Option<S
             object.kind == "PersistentVolume"
                 && rest.split(' ').next() == Some(object.name.as_str())
         } else if let Some(rest) = what.strip_prefix("what the ") {
-            // what the {Kind} objects (...) own
             let kind = rest.split(' ').next().unwrap_or_default();
             owned_by_kind(object, kind, before)
         } else if let Some(rest) = what.strip_prefix("the ") {
@@ -1084,14 +999,10 @@ pub struct Verdict {
     pub refused_but_gone: Vec<String>,
     pub unexpected: Vec<String>,
     pub by_unseen: Vec<String>,
-    /// What a row of the table excused, by row, that the plan named: the
-    /// provider and the table disagree.
     pub machinery_named: Vec<String>,
-    /// What went for something the guide puts outside the guarantee.
     pub outside: Vec<String>,
     pub named_gone: usize,
     pub machinery_gone: usize,
-    /// How many objects each row of the table excused.
     pub rows: BTreeMap<&'static str, usize>,
     pub plan_text: String,
     pub log: String,
@@ -1114,11 +1025,6 @@ impl Verdict {
     }
 }
 
-/// Compare what belongs to the scenario `tag` before and after its
-/// operation: `judged` is everything it had when the operation began and
-/// everything made while it ran. `applied` says the operation finished;
-/// one that stopped may leave what it named. `victims` are what each
-/// controller a scenario runs deletes when the object it watches goes.
 pub fn compare(
     tag: &str,
     before: &Snapshot,
@@ -1187,8 +1093,6 @@ pub fn compare(
             if !applied {
                 continue;
             }
-            // What was there when the operation began: a replacement makes
-            // a new object at the same address.
             let stayed: Vec<&Obj> = before
                 .values()
                 .filter(|o| &o.address() == address && after.contains_key(&o.uid))
@@ -1204,8 +1108,6 @@ pub fn compare(
     verdict
 }
 
-/// Take away everything the scenario `tag` made, whatever its operation
-/// left.
 async fn cleanup(watcher: &Watcher, tag: &str) {
     let prefix = format!("{tag}-");
     let spaces: Vec<String> = {
@@ -1230,7 +1132,6 @@ async fn cleanup(watcher: &Watcher, tag: &str) {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         kubectl(&args);
     };
-    // Finalizers a scenario set would hold the deletion.
     let taken = watcher.after(Instant::now()).await;
     for object in taken.objects.values().filter(|o| o.belongs(tag)) {
         if object
@@ -1426,7 +1327,6 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
     if !outcome.starts_with("refused:") && scenario.linger > 0 {
         tokio::time::sleep(Duration::from_secs(scenario.linger)).await;
     }
-    // Until what the plan named has gone, if it applied.
     let named: BTreeSet<String> = plan
         .as_ref()
         .filter(|_| applied)
@@ -1445,10 +1345,6 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             gone,
         )
         .await;
-    // Everything it had when the operation began, and everything made
-    // while it ran.
-    // Each as it was when the operation began, or as last seen if it was
-    // made while it ran.
     let mut judged = watcher.seen_between(before.at, after.at, mine);
     for (uid, object) in before.objects.iter() {
         judged.insert(uid.clone(), object.clone());
@@ -1494,8 +1390,6 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             .unexpected
             .push(format!("a step that sets the scenario up failed: {line}"));
     }
-    // An operation that was approved and then stopped must have stopped
-    // before it deleted anything.
     if !applied && plan.is_some() {
         for (uid, object) in judged.iter() {
             if !after.objects.contains_key(uid)
@@ -1627,8 +1521,6 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
     verdict
 }
 
-/// Whether `object` is what kubectl calls `resource`: its plural, with or
-/// without its group, its kind, or a short name.
 fn called(object: &Obj, resource: &str) -> bool {
     object.resource == resource
         || object.resource.split('.').next() == Some(resource)
@@ -1639,8 +1531,6 @@ fn called(object: &Obj, resource: &str) -> bool {
         )
 }
 
-/// What each controller a scenario runs deletes when the object it watches
-/// goes, by address: the watched object's and the victim's.
 fn victims(scenario: &Scenario, judged: &Snapshot) -> Vec<(String, String)> {
     let find = |resource: &str, ns: &str, name: &str| {
         judged
@@ -1702,9 +1592,6 @@ fn report(verdict: &Verdict) -> String {
     report
 }
 
-/// What went from the whole cluster while the scenarios ran, as everything
-/// the watcher ever saw and the last snapshot tell it, that no scenario
-/// made, that no row of the table excuses and that no exclusion covers.
 fn gone_outside(seen: &Snapshot, after: &Snapshot, tags: &[String]) -> (Vec<String>, Vec<String>) {
     let mut gone = Vec::new();
     let mut outside = Vec::new();
@@ -1723,8 +1610,6 @@ fn gone_outside(seen: &Snapshot, after: &Snapshot, tags: &[String]) -> (Vec<Stri
     (gone, outside)
 }
 
-/// Every scenario, or those `GUARANTEE` names by tag or by a part of its
-/// name, side by side, `GUARANTEE_PARALLEL` at a time.
 #[test]
 #[ignore = "scripts/check kubernetes"]
 fn what_a_plan_shows_is_exactly_what_goes() {
@@ -1747,7 +1632,6 @@ fn what_a_plan_shows_is_exactly_what_goes() {
         })
         .collect();
     assert!(!chosen.is_empty(), "no scenario matches {filter:?}");
-    // Each exclusion is the guide's own sentence.
     let guide = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/kubernetes.md"),
     )
@@ -1772,7 +1656,6 @@ fn what_a_plan_shows_is_exactly_what_goes() {
             .unwrap();
         runtime.block_on(watcher.after(Instant::now()))
     };
-    // Taken from the end: in the order of their tags.
     let queue = Arc::new(Mutex::new(chosen.iter().rev().cloned().collect::<Vec<_>>()));
     let verdicts: Arc<Mutex<Vec<Verdict>>> = Arc::default();
     let workers: Vec<_> = (0..parallel.max(1))
@@ -1807,7 +1690,6 @@ fn what_a_plan_shows_is_exactly_what_goes() {
     for worker in workers {
         worker.join().unwrap();
     }
-    // The whole cluster, once every scenario has cleaned up after itself.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1850,7 +1732,6 @@ fn what_a_plan_shows_is_exactly_what_goes() {
             v.seconds,
         ));
     }
-    // Every row of the table excused something, when every scenario ran.
     let mut rows: BTreeMap<&str, usize> = MACHINERY.iter().map(|row| (row.id, 0)).collect();
     for v in &verdicts {
         for (row, count) in &v.rows {

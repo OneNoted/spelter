@@ -1,5 +1,3 @@
-//! Offline contracts. These must work with neither a kubeconfig nor state.
-
 use serde_json::{Value, json};
 use spelter::{Bindings, Connected, Options, Result, Stack};
 use spelter_kubernetes::{
@@ -11,7 +9,6 @@ service!(Store, "store", 5432);
 secret_key!(Writer, "database", "writer");
 config_key!(Greeting, "settings", "message");
 
-/// A handler for workloads whose code never runs in these tests.
 async fn idle<B>(_: B) -> Result<()> {
     Ok(())
 }
@@ -49,7 +46,6 @@ impl spelter::Connector for Api {
     }
 }
 
-/// What the pod does with its client: say what it was given.
 async fn answer(api: Connected<Api>) -> Result<()> {
     println!("answered {}", api.as_str());
     Ok(())
@@ -125,7 +121,6 @@ async fn typed_bindings_preserve_origins_and_require_only_named_keys() -> Result
     assert_eq!(additional["automountServiceAccountToken"], false);
     assert_eq!(additional["securityContext"]["runAsNonRoot"], true);
     assert!(!additional.to_string().contains("reader"));
-    // The handler's image is this program, built when the stack is planned.
     assert_eq!(node.unpinned, ["containers[0].image"]);
     let store = &graph.nodes["store"];
     assert!(store.unpinned.is_empty());
@@ -169,8 +164,6 @@ async fn injected_config_updates_the_template_and_ambiguous_stage_slugs_do_not_a
     Ok(())
 }
 
-/// What a client of a Service that another owner manages is given. Only
-/// declared: its code never runs here.
 #[allow(dead_code)]
 #[derive(Bindings)]
 struct Client {
@@ -273,14 +266,10 @@ async fn unknown_custom_permissions_are_explicit_and_cluster_objects_are_opt_in(
     Ok(())
 }
 
-/// The pod's half of one program: started with what the deployer put in
-/// the pod spec, the program runs, finds the workload by its ID and runs
-/// its handler with its fields connected, without cluster credentials.
 #[tokio::test]
 async fn the_same_fields_connect_in_the_pod_without_cluster_credentials() -> Result<()> {
     const TEST: &str = "the_same_fields_connect_in_the_pod_without_cluster_credentials";
     if std::env::var_os("SPELTER_TEST_POD").is_some() {
-        // What App::main does when the provider has named the workload.
         let function = std::env::var(spelter::FUNCTION_ENV).unwrap();
         return app("good morning").serve(&function).await;
     }
@@ -319,8 +308,6 @@ async fn the_same_fields_connect_in_the_pod_without_cluster_credentials() -> Res
 
 #[tokio::test]
 async fn inspecting_a_rust_application_never_invokes_the_image_build() -> Result<()> {
-    // This binary intentionally does not exist. Discovery and graph inspection
-    // must succeed before the Rust application can even compile for Linux.
     let app = Stack::new("offline").program(|cx| async move {
         let image = || RustImage::new().binary("unbuilt");
         let protected = cx.with_removal_policy(spelter::RemovalPolicy::Protect);
@@ -504,7 +491,6 @@ async fn calling_a_rust_service_passes_its_address_only() -> Result<()> {
     let find = |name| resources.iter().find(|r| r["id"] == name).unwrap();
     let container =
         &find("account")["props"]["manifest"]["spec"]["template"]["spec"]["containers"][0];
-    // The pod runs this program, which finds the handler by its ID.
     assert!(container["args"].is_null() && container["command"].is_null());
     let env = container["env"].as_array().unwrap();
     for (name, value) in [("SPELTER_FUNCTION", "account"), ("SPELTER_STAGE", "test")] {
@@ -514,8 +500,6 @@ async fn calling_a_rust_service_passes_its_address_only() -> Result<()> {
             "{env:?}"
         );
     }
-    // The name and port are stated once, in the declaration, and the
-    // caller's wiring reads them from there.
     assert_eq!(container["ports"][0]["containerPort"], 8081);
     assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/health");
     assert!(container.to_string().contains("secretKeyRef"));
@@ -612,7 +596,6 @@ async fn only_an_explicit_replica_count_is_declared() -> Result<()> {
     }
     assert_eq!(replicas(|d| d).await?, Value::Null);
     assert_eq!(replicas(|d| d.replicas(3)).await?, 3);
-    // A count in the declaration gives way to a stage's choice.
     assert_eq!(replicas(|d| d.replicas(3).autoscaled()).await?, Value::Null);
     let error = replicas(|d| d.autoscaled().replicas(3)).await.unwrap_err();
     assert!(error.to_string().contains("autoscaled"), "{error}");
@@ -636,7 +619,6 @@ async fn declaration_order_does_not_change_the_document() -> Result<()> {
             Ok(())
         })
     }
-    // The document lists resources in declaration order. Compare by ID.
     async fn resources(consumers_first: bool) -> Result<Value> {
         let doc = app(consumers_first)
             .document(&Options::stage("dev"))
@@ -686,8 +668,6 @@ async fn a_namespace_kept_past_the_program_still_completes_its_workloads() -> Re
                 .config_key("MESSAGE", "settings", "message")
                 .port(8080),
         );
-        // A clone that outlives the program, as a closure that runs at
-        // deploy time keeps it.
         let kept = ns.clone();
         cx.action("audit", "v1", move |_: String| {
             let _ = kept.name();
@@ -723,7 +703,6 @@ async fn work_left_for_the_end_of_the_program_reports_its_own_error() {
             && error.contains("rotate_secret names session"),
         "{error}"
     );
-    // Nothing else: no second, vaguer error about what it did not declare.
     assert_eq!(error.lines().count(), 2, "{error}");
 }
 
@@ -745,13 +724,11 @@ async fn an_undeclared_config_map_must_be_declared_or_borrowed_explicitly() -> R
         let result = app.document(&Options::stage("dev")).await;
         result.err().map(|e| e.to_string())
     }
-    // A near miss of a declared name is probably a typo.
     let typo = error::<Misspelled>(false).await.unwrap();
     assert!(
         typo.contains("setings") && typo.contains("did you mean ConfigMap settings"),
         "{typo}"
     );
-    // Nothing similar is declared, so it probably belongs to someone else.
     let foreign = error::<Shared>(false).await.unwrap();
     assert!(
         foreign.contains(r#"existing_config_map("shared-settings")"#),
@@ -790,7 +767,6 @@ async fn the_programs_workloads_wait_for_a_job_that_runs_first() -> Result<()> {
         ns.add(Deployment::new("web").handler(idle::<()>));
         ns.add(CronJob::new("nightly", "0 3 * * *").handler(idle::<()>));
         ns.add(Job::new("report").handler(idle::<()>));
-        // Added after what waits for it: the order does not matter.
         ns.add(Job::new("migrate").handler(idle::<()>).runs_first());
         ns.add(StoreServer);
         Ok(())
@@ -803,7 +779,6 @@ async fn the_programs_workloads_wait_for_a_job_that_runs_first() -> Result<()> {
             .any(|e| e.from == id && e.to == "migrate")
     };
     assert!(waits("web") && waits("nightly") && waits("report"));
-    // A database from an image is what the migration needs, not a waiter.
     assert!(!waits("store") && !waits("migrate"));
     Ok(())
 }
@@ -886,12 +861,9 @@ async fn what_cannot_be_recreated_is_retained_unless_the_program_says_otherwise(
     assert_eq!(policy("data"), kept);
     assert_eq!(policy("db"), kept);
     assert_eq!(policy("badges.example.org"), kept);
-    // Helm would keep it, so Spelter keeps it too.
     assert_eq!(policy("kept"), kept);
-    // What the program says on the object, and what can be recreated.
     assert_eq!(policy("scratch"), (false, false));
     assert_eq!(policy("settings"), (false, false));
-    // A protecting scope still protects.
     assert_eq!(policy("guarded/claim"), (false, true));
 
     let disposable = app(true).document(&Options::stage("dev")).await?;
@@ -900,10 +872,6 @@ async fn what_cannot_be_recreated_is_retained_unless_the_program_says_otherwise(
     Ok(())
 }
 
-/// A namespace's word to go with whatever it holds is its own: what is
-/// declared in it keeps the removal policy it has without that word, and
-/// the word may be said at any point. A plan that would delete the
-/// namespace with something kept in it is refused while planning.
 #[tokio::test]
 async fn a_namespaces_word_is_its_own() -> Result<()> {
     use spelter::OnRemoval;
@@ -938,7 +906,6 @@ fn claim(name: &str) -> Value {
         "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}})
 }
 
-/// One thing a stage's namespace can hold, for the tests below.
 #[derive(Clone, Copy, Debug)]
 enum Content {
     Settings,
@@ -962,8 +929,6 @@ const CONTENTS: [Content; 8] = [
     Content::KeptByHelm,
 ];
 
-/// A stage whose namespace makes `choice`, on a scope with `scope`, and
-/// holds `content`. Each is declared after the namespace is created.
 fn stage(
     choice: Option<spelter::RemovalPolicy>,
     scope: Option<spelter::RemovalPolicy>,
@@ -1013,9 +978,6 @@ fn stage(
     })
 }
 
-/// A dedicated namespace is kept only when something kept is declared in
-/// it, by default or by the program's choice, and goes with its stage
-/// otherwise.
 #[tokio::test]
 async fn a_namespace_is_kept_only_when_something_kept_is_declared_in_it() -> Result<()> {
     use spelter::RemovalPolicy;
@@ -1039,7 +1001,6 @@ async fn a_namespace_is_kept_only_when_something_kept_is_declared_in_it() -> Res
             "{content:?}"
         );
     }
-    // A scope's policy keeps the namespace as it keeps anything else.
     for (policy, expected) in [
         (RemovalPolicy::Retain, (true, false)),
         (RemovalPolicy::Protect, (false, true)),
@@ -1058,10 +1019,6 @@ async fn a_namespace_is_kept_only_when_something_kept_is_declared_in_it() -> Res
     Ok(())
 }
 
-/// Nothing in a namespace inherits its word. Whatever the namespace
-/// chooses, its scope says and it holds, the program is accepted, and an
-/// object in it is declared with the word only where the program said it
-/// on that object.
 #[tokio::test]
 async fn nothing_in_a_namespace_inherits_its_word() -> Result<()> {
     use spelter::{OnRemoval, RemovalPolicy};
@@ -1126,8 +1083,6 @@ async fn mistakes(program: fn(&Namespace) -> Result<()>) -> String {
         .to_string()
 }
 
-/// A caller that binds `Service<Backend>` while nothing adds `Backend` is
-/// told to add it, and where the caller was added.
 #[tokio::test]
 async fn a_missing_service_names_the_ns_add_that_declares_it() {
     let line = line!() + 2;
@@ -1147,9 +1102,6 @@ async fn a_missing_service_names_the_ns_add_that_declares_it() {
     );
 }
 
-/// `ns.add` collects its mistakes with where each was made and reports them
-/// together, as `cx.add` does, and an ID that is not a Kubernetes name is
-/// refused rather than changed.
 #[tokio::test]
 async fn ns_add_collects_mistakes_and_refuses_ids_that_are_not_names() {
     let error = mistakes(|ns| {
@@ -1178,7 +1130,6 @@ async fn ns_add_collects_mistakes_and_refuses_ids_that_are_not_names() {
     assert!(error.contains("the ConfigMap ID \"Settings\""), "{error}");
 }
 
-/// Two workloads with one name are reported with both places.
 #[tokio::test]
 async fn two_workloads_with_one_name_name_both_places() {
     let first = line!() + 2;
@@ -1197,9 +1148,6 @@ async fn two_workloads_with_one_name_name_both_places() {
     );
 }
 
-/// A stack deployed before workloads were built from handlers had each
-/// workload's object at `ID/Workload`. The workload names that ID as its
-/// former one, so the next deploy moves it without the program saying so.
 #[tokio::test]
 async fn a_workload_claims_the_id_it_had_before_it_was_built_from_a_handler() -> Result<()> {
     let app = Stack::new("web").program(|cx| async move {

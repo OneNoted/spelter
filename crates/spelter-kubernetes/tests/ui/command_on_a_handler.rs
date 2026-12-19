@@ -1,4 +1,3 @@
-// A handler's command is this program: only an image takes another.
 use spelter::prelude::*;
 use spelter_kubernetes::Deployment;
 

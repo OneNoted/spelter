@@ -1,6 +1,3 @@
-//! Every object in the cluster, by UID, read over and over by one watcher
-//! that every scenario shares.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +21,6 @@ pub struct Obj {
     pub uid: String,
     pub group: String,
     pub kind: String,
-    /// The plural resource name, for kubectl.
     pub resource: String,
     pub ns: Option<String>,
     pub name: String,
@@ -33,16 +29,12 @@ pub struct Obj {
     pub reclaiming: bool,
     pub finalizers: Vec<String>,
     pub labels: BTreeMap<String, String>,
-    /// The `spelter.run/stack` annotation.
     pub stack: Option<String>,
-    /// A volume's claim.
     pub claim: Option<(String, String)>,
-    /// The namespace of an IP address's parent.
     pub parent: Option<String>,
 }
 
 impl Obj {
-    /// The address the provider gives an object.
     pub fn address(&self) -> String {
         format!(
             "{}/{}/{}/{}",
@@ -61,9 +53,6 @@ impl Obj {
         self.labels.get(key).map(String::as_str)
     }
 
-    /// Whether the scenario `tag` made this object, or what it made did:
-    /// by its namespace, its name, its label, its API group, or what it
-    /// was made for.
     pub fn belongs(&self, tag: &str) -> bool {
         let prefix = format!("{tag}-");
         let group = format!(".{tag}.");
@@ -85,7 +74,6 @@ impl Obj {
 
 pub type Snapshot = BTreeMap<String, Obj>;
 
-/// Every listable kind, once each, at its preferred version.
 async fn kinds(client: &Client) -> Vec<ApiResource> {
     let mut found: BTreeMap<(String, String), ApiResource> = BTreeMap::new();
     if let Ok(core) = client.list_core_api_resources("v1").await {
@@ -195,7 +183,6 @@ pub async fn take(client: &Client) -> Snapshot {
             }
         }
     }
-    // What an IP address was given to, for which scenario it belongs to.
     let mut parents: BTreeMap<String, String> = BTreeMap::new();
     if let Some(resource) = kinds
         .iter()
@@ -261,15 +248,12 @@ pub async fn take(client: &Client) -> Snapshot {
     snapshot
 }
 
-/// One snapshot, and when the reads that made it started.
 #[derive(Clone)]
 pub struct Taken {
     pub at: Instant,
     pub objects: Arc<Snapshot>,
 }
 
-/// An object as it was last seen, and when it was first and last seen:
-/// the start of the reads that saw it.
 #[derive(Clone)]
 pub struct Seen {
     pub object: Obj,
@@ -277,9 +261,6 @@ pub struct Seen {
     pub last: Instant,
 }
 
-/// Reads the whole cluster again and again, for every scenario at once,
-/// and keeps every object it ever saw, so that what was made and went
-/// between two snapshots a scenario compares is judged too.
 #[derive(Clone, Default)]
 pub struct Watcher {
     last: Arc<Mutex<Vec<Taken>>>,
@@ -287,7 +268,6 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Start reading, on a thread of its own, until the process ends.
     pub fn start(context: String) -> Self {
         let watcher = Watcher::default();
         let shared = watcher.clone();
@@ -306,10 +286,6 @@ impl Watcher {
                         for (uid, object) in objects.iter() {
                             seen.entry(uid.clone())
                                 .and_modify(|seen| {
-                                    // A volume's claim and an address's
-                                    // parent are read apart from the rest,
-                                    // and can be missed when it goes
-                                    // between the reads.
                                     let mut object = object.clone();
                                     object.claim = object.claim.or(seen.object.claim.take());
                                     object.parent = object.parent.or(seen.object.parent.take());
@@ -326,7 +302,6 @@ impl Watcher {
                     {
                         let mut last = shared.last.lock().unwrap();
                         last.push(Taken { at, objects });
-                        // Keep only what a scenario still waiting may need.
                         let keep = last.len().saturating_sub(8);
                         last.drain(..keep);
                     }
@@ -337,8 +312,6 @@ impl Watcher {
         watcher
     }
 
-    /// Every object seen by a read that started between `from` and `to`,
-    /// as it was last seen, that `belongs` selects.
     pub fn seen_between(
         &self,
         from: Instant,
@@ -354,7 +327,6 @@ impl Watcher {
             .collect()
     }
 
-    /// Every object ever seen, as it was last seen.
     pub fn every(&self) -> Snapshot {
         self.seen
             .lock()
@@ -364,7 +336,6 @@ impl Watcher {
             .collect()
     }
 
-    /// The first snapshot whose reads started after `at`.
     pub async fn after(&self, at: Instant) -> Taken {
         loop {
             if let Some(taken) = self
