@@ -749,6 +749,37 @@ pub(super) fn more(book: &mut Book) {
             },
         );
     }
+    let reader = |tag: &str, ns: &str| {
+        let mut pod = super::pod(tag, "reader", false);
+        pod["metadata"]["namespace"] = json!(ns);
+        pod["spec"]["volumes"] =
+            json!([{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]);
+        pod["spec"]["containers"] = json!([super::container(&["data"])]);
+        pod
+    };
+    let ready = |ns: &str| {
+        kubectl(&format!(
+            "-n {ns} wait --for=condition=Ready pod/reader --timeout=120s"
+        ))
+    };
+    book.next = 230;
+    let (t, a) = book.names();
+    book.in_namespace(
+        "remove a mounted claim without permission to list Pods",
+        vec![
+            Step::Deploy(vec![obj(
+                "data",
+                Some(&a),
+                pvc(&t, "data", None, vec![]),
+                Some(Pol::Destroy),
+            )]),
+            Step::Create(reader(&t, &a)),
+            ready(&a),
+        ],
+        Op::Deploy(vec![]),
+        "cannot list Pods",
+    );
+    restricted(book, "=pods");
 }
 
 fn replace_set(book: &mut Book, initial: &str, policy: &str) {

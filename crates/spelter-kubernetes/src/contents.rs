@@ -809,7 +809,13 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
 }
 
 impl Namespaced {
-    fn mounting(&self, claim: &str, going: &BTreeSet<String>) -> Vec<Inside> {
+    fn mounting(&self, claim: &str, going: &BTreeSet<String>) -> Result<Vec<Inside>> {
+        if self.unseen_owner("", "Pod") {
+            return Err(Error::conflict(format!(
+                "cannot list Pods in namespace {} to check which mount claim {claim}. Grant list on pods before deleting it",
+                self.namespace
+            )));
+        }
         let mut keepers = BTreeSet::new();
         for pod in &self.objects {
             if pod.deleting
@@ -839,7 +845,7 @@ impl Namespaced {
             }
             keepers.insert(keeper.address.clone());
         }
-        keepers.into_iter().map(Inside::at).collect()
+        Ok(keepers.into_iter().map(Inside::at).collect())
     }
 
     fn by_uid(&self, uid: &str) -> Option<&Listed> {
@@ -1064,7 +1070,7 @@ impl Going {
                 acts,
             });
             if !freely && object.group.is_empty() && object.kind == "PersistentVolumeClaim" {
-                for mut wait in read.mounting(&object.name, going) {
+                for mut wait in read.mounting(&object.name, going)? {
                     wait.with.push(object.address.clone());
                     self.waits.push(wait);
                 }
@@ -1492,9 +1498,10 @@ impl Kubernetes {
                     _ => Vec::new(),
                 })
             }
-            ("", "PersistentVolumeClaim") => {
-                Ok(read.map_or_else(Vec::new, |r| r.mounting(manifest.name(), &BTreeSet::new())))
-            }
+            ("", "PersistentVolumeClaim") => read.map_or_else(
+                || Ok(Vec::new()),
+                |r| r.mounting(manifest.name(), &BTreeSet::new()),
+            ),
             _ => Ok(Vec::new()),
         }
     }

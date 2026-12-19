@@ -470,7 +470,8 @@ For each object the plan finds, the first applicable tier decides.
 Annotations naming another stack or stage stop the plan even with `.destroy()`.
 An object that would stay can also block deletion. If a Pod that stays
 mounts a claim, the plan refuses the deletion or write that would take
-that claim. A declared object the plan deletes has its own change.
+that claim. If Spelter cannot list Pods in the namespace, it refuses to
+take the claim even with `.destroy()`. A declared object the plan deletes has its own change.
 Objects already being deleted go anyway.
 The text counts objects beyond five of one kind, except those that hold
 data. JSON names each one.
