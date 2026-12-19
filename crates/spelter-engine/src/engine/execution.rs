@@ -518,7 +518,7 @@ impl Engine<'_> {
         approver: &dyn Approver,
         guard: Option<&approval::Guard<'_>>,
     ) -> Result<Deployment> {
-        crate::in_pass(self.execute_in_pass(writer, plan, approver, guard)).await
+        crate::with_pass(0, self.execute_in_pass(writer, plan, approver, guard)).await
     }
 
     async fn execute_in_pass(
