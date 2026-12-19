@@ -366,6 +366,14 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         }
         other => other.map(Some),
     };
+    let terminal = |yes, json, question| Terminal {
+        stack: app.name(),
+        color,
+        yes,
+        json,
+        question,
+        declined: AtomicBool::new(false),
+    };
     match cli.command {
         Command::Build { out } => app.build(&options, out.as_deref()).await?,
         Command::Dev {
@@ -591,14 +599,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-            let terminal = Terminal {
-                stack: app.name(),
-                color,
-                yes,
-                json,
-                question: "Proceed?",
-                declined: AtomicBool::new(false),
-            };
+            let terminal = terminal(yes, json, "Proceed?");
             if json && !yes {
                 return Err(Error::invalid("deploy --json requires --yes or --dry-run"));
             }
@@ -654,14 +655,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 deployment_json(app, &options, result)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            let terminal = Terminal {
-                stack: app.name(),
-                color,
-                yes,
-                json,
-                question: "Delete these resources?",
-                declined: AtomicBool::new(false),
-            };
+            let terminal = terminal(yes, json, "Delete these resources?");
             let result = app.destroy_with(&options, &console, &terminal).await;
             if cancelled(&terminal, result)?.is_none() {
                 return Ok(ExitCode::FAILURE);
