@@ -257,31 +257,14 @@ mod every_binding {
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
         });
-        fs::write(path.join("wrangler.json"), config.to_string()).unwrap();
         // The declared secret, as `wrangler deploy --secrets-file` uploads it.
         fs::write(
             path.join("secrets.json"),
             json!({"TOKEN": spelter::testing::SECRET_CANARY}).to_string(),
         )
         .unwrap();
-        let mut command = std::process::Command::new("wrangler");
-        spelter::tool_environment(&mut command);
-        let status = command
-            .current_dir(path)
-            .env("HOME", path)
-            .env("USERPROFILE", path)
-            .env("WRANGLER_SEND_METRICS", "false")
-            .args(["deploy", "--dry-run", "--no-bundle", "--outfile", "upload"])
-            .args(["--secrets-file", "secrets.json"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let body = fs::read(path.join("upload")).unwrap();
-        let expected = String::from_utf8_lossy(&body)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|json| json.get("main_module").is_some())
-            .expect("Wrangler's metadata");
+        let expected =
+            super::super::tests::dry_run(path, &config, &["--secrets-file", "secrets.json"]);
         // Wrangler still names a D1 database with `id`, which Cloudflare's
         // API reference marks deprecated in favour of `database_id`, the
         // field Spelter sends. That is the one difference, with one value.
