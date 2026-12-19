@@ -361,9 +361,18 @@ fn cache_prefix(path: &str) -> Option<(&str, bool)> {
     .into_iter()
     .find_map(|kind| {
         let exact = tail == kind;
-        let sub = tail.starts_with(kind)
-            && tail.as_bytes().get(kind.len()) == Some(&b'/')
-            && !tail.ends_with("/query");
+        let sub = tail.starts_with(kind) && tail.as_bytes().get(kind.len()) == Some(&b'/');
         (exact || sub).then(|| (&path[..base + kind.len()], exact))
     })
+}
+
+#[test]
+fn a_write_to_anything_under_a_cached_list_evicts_the_list() {
+    for path in [
+        "/client/v4/accounts/a/r2/buckets/query",
+        "/client/v4/accounts/a/vectorize/v2/indexes/query",
+        "/client/v4/accounts/a/d1/database/u/query",
+    ] {
+        assert!(matches!(cache_prefix(path), Some((_, false))), "{path}");
+    }
 }
