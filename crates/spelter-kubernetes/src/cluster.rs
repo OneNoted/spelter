@@ -1,5 +1,8 @@
 #[cfg(not(spelter_function))]
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 use std::{path::PathBuf, time::Duration};
 
 #[cfg(not(spelter_function))]
@@ -13,7 +16,7 @@ use kube::{
 #[cfg(not(spelter_function))]
 use spelter::{Error, Result, ResultExt, bail};
 #[cfg(not(spelter_function))]
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::OnceCell;
 
 #[cfg(not(spelter_function))]
 use crate::{kind::Kind, manifest::Manifest};
@@ -36,7 +39,10 @@ spelter::contribute!(spelter::AuthProvider {
 });
 
 #[cfg(not(spelter_function))]
-type Discovery = BTreeMap<(String, String), (ApiResource, bool)>;
+type Discovery = BTreeMap<String, Arc<OnceCell<BTreeMap<String, (ApiResource, bool)>>>>;
+
+#[cfg(not(spelter_function))]
+type NamespaceCache = Mutex<(u64, BTreeMap<String, Arc<OnceCell<bool>>>)>;
 
 #[cfg(not(spelter_function))]
 pub(crate) struct Session {
@@ -44,7 +50,8 @@ pub(crate) struct Session {
     pub(crate) client: Client,
     /// How many requests the client has sent.
     requests: Arc<std::sync::atomic::AtomicU64>,
-    discovery: RwLock<Discovery>,
+    discovery: Mutex<Discovery>,
+    namespaces: NamespaceCache,
     kind_cluster: OnceCell<(Kind, String)>,
     kind_nodes: OnceCell<Vec<String>>,
     node_architectures: OnceCell<Vec<String>>,
@@ -165,7 +172,8 @@ impl Kubernetes {
                     destination,
                     client,
                     requests,
-                    discovery: RwLock::default(),
+                    discovery: Mutex::default(),
+                    namespaces: Mutex::default(),
                     kind_cluster: OnceCell::new(),
                     kind_nodes: OnceCell::new(),
                     node_architectures: OnceCell::new(),
@@ -288,20 +296,50 @@ impl Kubernetes {
 
     pub(crate) async fn api(&self, manifest: &Manifest) -> Result<Api<DynamicObject>> {
         let session = self.session().await?;
-        let key = (manifest.version().to_owned(), manifest.kind().to_owned());
-        let cached = session.discovery.read().await.get(&key).cloned();
-        let (resource, namespaced) = if let Some(api) = cached {
-            api
-        } else {
-            let (group, version) = manifest.group_version();
-            let gvk = GroupVersionKind::gvk(group, version, manifest.kind());
-            let (resource, capabilities) =
-                pinned_kind(&session.client, &gvk).await.with_context(|| {
+        let (group, version) = manifest.group_version();
+        let cell = session
+            .discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(manifest.version().to_owned())
+            .or_default()
+            .clone();
+        let kinds = cell
+            .get_or_try_init(|| async {
+                let list = if group.is_empty() {
+                    session.client.list_core_api_resources(version).await
+                } else {
+                    session
+                        .client
+                        .list_api_group_resources(manifest.version())
+                        .await
+                }
+                .with_context(|| {
                     format!("discovering {} {}", manifest.version(), manifest.kind())
                 })?;
-            let entry = (resource, capabilities.scope == Scope::Namespaced);
-            session.discovery.write().await.insert(key, entry.clone());
-            entry
+                Ok::<_, Error>(
+                    list.resources
+                        .into_iter()
+                        .filter(|res| !res.name.contains('/'))
+                        .map(|res| {
+                            let gvk = GroupVersionKind::gvk(group, version, &res.kind);
+                            let api = ApiResource::from_gvk_with_plural(&gvk, &res.name);
+                            (res.kind, (api, res.namespaced))
+                        })
+                        .collect(),
+                )
+            })
+            .await?;
+        let (resource, namespaced) = match kinds.get(manifest.kind()) {
+            Some(entry) => entry.clone(),
+            None => {
+                let gvk = GroupVersionKind::gvk(group, version, manifest.kind());
+                let (resource, capabilities) =
+                    pinned_kind(&session.client, &gvk).await.with_context(|| {
+                        format!("discovering {} {}", manifest.version(), manifest.kind())
+                    })?;
+                (resource, capabilities.scope == Scope::Namespaced)
+            }
         };
         match (manifest.namespace(), namespaced) {
             (Some(ns), true) => Ok(Api::namespaced_with(session.client.clone(), ns, &resource)),
@@ -342,9 +380,21 @@ impl Kubernetes {
     }
 
     pub(crate) async fn namespace_exists(&self, name: &str) -> Result<bool> {
-        let api =
-            Api::<k8s_openapi::api::core::v1::Namespace>::all(self.session().await?.client.clone());
-        Ok(api.get_opt(name).await?.is_some())
+        let session = self.session().await?;
+        let api = Api::<k8s_openapi::api::core::v1::Namespace>::all(session.client.clone());
+        let Some(pass) = spelter::pass_id() else {
+            return Ok(api.get_opt(name).await?.is_some());
+        };
+        let cell = {
+            let mut cache = session.namespaces.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.0 != pass {
+                *cache = (pass, BTreeMap::new());
+            }
+            cache.1.entry(name.to_owned()).or_default().clone()
+        };
+        cell.get_or_try_init(|| async { Ok::<_, Error>(api.get_opt(name).await?.is_some()) })
+            .await
+            .copied()
     }
 }
 
