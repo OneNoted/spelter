@@ -19,16 +19,6 @@ pub struct Selection {
 impl Selection {
     /// Match resource IDs without expanding dependencies, for read-only
     /// queries such as listing state or reading a resource's logs.
-    pub fn matching<'a>(
-        ids: impl IntoIterator<Item = &'a str>,
-        include: &[String],
-        exclude: &[String],
-    ) -> Result<BTreeSet<String>> {
-        Self::matching_with(ids, include, exclude, Advice::plain)
-    }
-
-    /// [`Selection::matching`], naming the patterns in the words of
-    /// `advise`.
     pub fn matching_with<'a>(
         ids: impl IntoIterator<Item = &'a str>,
         include: &[String],
