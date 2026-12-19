@@ -40,6 +40,9 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::future::{BoxFuture, FutureExt, Shared, join_all};
 use k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim};
+use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::{
+    CustomResourceDefinition, CustomResourceDefinitionSpec,
+};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{
     Api, Client,
@@ -1174,35 +1177,13 @@ impl Going {
     async fn definition(
         &mut self,
         kubernetes: &Kubernetes,
-        spec: &serde_json::Value,
+        spec: CustomResourceDefinitionSpec,
     ) -> Result<()> {
-        let (Some(group), Some(kind), Some(plural)) = (
-            spec["group"].as_str(),
-            spec["names"]["kind"].as_str(),
-            spec["names"]["plural"].as_str(),
-        ) else {
+        let namespaced = spec.scope != "Cluster";
+        let Some(resource) = served(spec) else {
             return Ok(());
         };
-        let versions = spec["versions"].as_array().cloned().unwrap_or_default();
-        let served = |storage: bool| {
-            versions.iter().find(|version| {
-                version["served"] == true && (!storage || version["storage"] == true)
-            })
-        };
-        let Some(version) = served(true)
-            .or_else(|| served(false))
-            .and_then(|v| v["name"].as_str())
-        else {
-            return Ok(());
-        };
-        let namespaced = spec["scope"] != "Cluster";
-        let resource = ApiResource {
-            group: group.to_owned(),
-            version: version.to_owned(),
-            api_version: format!("{group}/{version}"),
-            kind: kind.to_owned(),
-            plural: plural.to_owned(),
-        };
+        let (group, kind, plural) = (&resource.group, &resource.kind, &resource.plural);
         let api = Api::<DynamicObject>::all_with(self.client.clone(), &resource);
         let Ok(result) =
             list_kind(|| async { api.list_metadata(&ListParams::default()).await }).await
@@ -1308,6 +1289,21 @@ fn conditions(
         }
     }
     with.into_iter().collect()
+}
+
+fn served(spec: CustomResourceDefinitionSpec) -> Option<ApiResource> {
+    let version = spec
+        .versions
+        .iter()
+        .find(|v| v.served && v.storage)
+        .or_else(|| spec.versions.iter().find(|v| v.served))?;
+    Some(ApiResource {
+        version: version.name.clone(),
+        api_version: format!("{}/{}", spec.group, version.name),
+        group: spec.group,
+        kind: spec.names.kind,
+        plural: spec.names.plural,
+    })
 }
 
 fn released_volume(live: &serde_json::Value, spec: &serde_json::Value) -> bool {
@@ -1551,7 +1547,12 @@ impl Kubernetes {
         let mut going = Going::new(self, owner.stack()).await?;
         let mut spared = Vec::new();
         if (group, kind) == ("apiextensions.k8s.io", "CustomResourceDefinition") {
-            going.definition(self, &manifest.as_json()["spec"]).await?;
+            going
+                .definition(
+                    self,
+                    serde_json::from_value(manifest.as_json()["spec"].clone())?,
+                )
+                .await?;
         } else if let Some(shared) = shared {
             let read = shared.await;
             let read = read.as_ref().as_ref().map_err(again)?;
@@ -1980,7 +1981,6 @@ pub(crate) const UNWATCHED: std::time::Duration = std::time::Duration::from_secs
 
 impl Kubernetes {
     pub(crate) async fn definition_safe(&self, object: &DynamicObject) -> Result<()> {
-        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
         let definition: CustomResourceDefinition =
             serde_json::from_value(serde_json::to_value(object)?)?;
         let Some(age) = established_age(&definition) else {
@@ -1992,23 +1992,23 @@ impl Kubernetes {
         }
         let spec = definition.spec;
         let instance = kind_of(&spec.group, &spec.names.kind);
+        let name = format!("{}.{}", spec.names.plural, spec.group);
         let mut found = Going::new(self, String::new()).await?;
-        found.definition(self, &object.data["spec"]).await?;
+        found.definition(self, spec).await?;
         if let Some(child) = found
             .objects
             .iter()
             .find(|inside| inside.kind.as_ref() != Some(&instance) && inside.with.is_empty())
         {
             return Err(Error::not_ready(format!(
-                "waiting up to {remaining}s for the garbage collector to watch {}.{} before deleting its definition. Otherwise {} could survive its owner",
-                spec.names.plural, spec.group, child.address
+                "waiting up to {remaining}s for the garbage collector to watch {name} before deleting its definition. Otherwise {} could survive its owner",
+                child.address
             )));
         }
         Ok(())
     }
 
     pub(crate) async fn orphan_safe(&self, uids: &BTreeSet<String>, what: &str) -> Result<()> {
-        use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
         let client = self.session().await?.client.clone();
         let candidates: Vec<_> = match Api::<CustomResourceDefinition>::all(client.clone())
             .list(&ListParams::default())
@@ -2022,22 +2022,7 @@ impl Kubernetes {
                     if age.is_some_and(|age| age >= UNWATCHED.as_secs()) {
                         return None;
                     }
-                    let spec = definition.spec;
-                    let version = spec
-                        .versions
-                        .iter()
-                        .find(|v| v.served && v.storage)
-                        .or_else(|| spec.versions.iter().find(|v| v.served))?;
-                    Some((
-                        ApiResource {
-                            version: version.name.clone(),
-                            api_version: format!("{}/{}", spec.group, version.name),
-                            group: spec.group,
-                            kind: spec.names.kind,
-                            plural: spec.names.plural,
-                        },
-                        age,
-                    ))
+                    Some((served(definition.spec)?, age))
                 })
                 .collect(),
             Err(kube::Error::Api(status)) if status.code == 403 => {
@@ -2192,9 +2177,7 @@ pub(crate) fn builtin(group: &str) -> bool {
 
 /// How many seconds ago a definition was established, by the API server's
 /// clock as its condition says it and this machine's now.
-fn established_age(
-    definition: &k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition,
-) -> Option<u64> {
+fn established_age(definition: &CustomResourceDefinition) -> Option<u64> {
     let established = definition
         .status
         .as_ref()?
