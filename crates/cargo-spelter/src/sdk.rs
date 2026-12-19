@@ -43,67 +43,82 @@ fn parse_toml(path: &Path) -> Option<toml::Table> {
     fs::read_to_string(path).ok()?.parse().ok()
 }
 
-fn cargo_configs(dir: &Path) -> Vec<toml::Table> {
-    let home = std::env::var_os("CARGO_HOME")
+fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
-    let paths = dir
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+}
+
+fn cargo_configs(dir: &Path, home: Option<&Path>) -> Option<Vec<toml::Table>> {
+    let mut tables = Vec::new();
+    for dir in dir
         .ancestors()
-        .flat_map(|a| [a.join(".cargo/config.toml"), a.join(".cargo/config")])
-        .chain(
-            home.into_iter()
-                .flat_map(|h| [h.join("config.toml"), h.join("config")]),
-        );
-    paths.filter_map(|p| parse_toml(&p)).collect()
+        .map(|a| a.join(".cargo"))
+        .chain(home.map(Path::to_owned))
+    {
+        if let Some(file) = ["config", "config.toml"]
+            .map(|name| dir.join(name))
+            .into_iter()
+            .find(|file| file.exists())
+        {
+            read_config(&file, &mut tables, 0)?;
+        }
+    }
+    Some(tables)
+}
+
+fn read_config(path: &Path, tables: &mut Vec<toml::Table>, depth: usize) -> Option<()> {
+    let table = parse_toml(path).filter(|_| depth < 16)?;
+    let includes = match table.get("include") {
+        None => &Vec::new(),
+        Some(toml::Value::Array(includes)) => includes,
+        Some(_) => return None,
+    };
+    for include in includes {
+        let (file, optional) = match include {
+            toml::Value::String(file) => (file.as_str(), false),
+            toml::Value::Table(t) => (
+                t.get("path")?.as_str()?,
+                t.get("optional").and_then(toml::Value::as_bool) == Some(true),
+            ),
+            _ => return None,
+        };
+        let file = path.parent()?.join(file);
+        if !optional || file.exists() {
+            read_config(&file, tables, depth + 1)?;
+        }
+    }
+    tables.push(table);
+    Some(())
 }
 
 pub fn has_dev_debug_config(dir: &Path) -> bool {
-    let sets_debug = |t: &toml::Table| {
+    ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_DEV_STRIP"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some())
+        || sets_dev_debug(dir, cargo_home().as_deref())
+}
+
+fn sets_dev_debug(dir: &Path, home: Option<&Path>) -> bool {
+    let sets = |t: &toml::Table| {
         t.get("profile")
             .and_then(|p| p.get("dev"))
-            .and_then(|d| d.get("debug"))
-            .is_some()
+            .is_some_and(|d| d.get("debug").is_some() || d.get("strip").is_some())
     };
-    std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_some()
-        || std::env::var_os("CARGO_PROFILE_DEV_STRIP").is_some()
-        || dir
-            .ancestors()
-            .take_while(|a| *a == dir || !a.join(".git").exists() || a.join("Cargo.toml").is_file())
-            .filter_map(|a| parse_toml(&a.join("Cargo.toml")))
-            .any(|t| sets_debug(&t))
-        || cargo_configs(dir).iter().any(sets_debug)
-}
-
-pub fn has_linker_config(dir: &Path) -> bool {
-    std::env::vars_os().any(|(k, _)| {
-        let k = k.to_string_lossy();
-        matches!(
-            k.as_ref(),
-            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
-        ) || (k.starts_with("CARGO_TARGET_")
-            && (k.ends_with("_RUSTFLAGS") || k.ends_with("_LINKER")))
-    }) || cargo_configs(dir).iter().any(|t| {
-        t.get("build").and_then(|b| b.get("rustflags")).is_some()
-            || t.get("target")
-                .and_then(toml::Value::as_table)
-                .is_some_and(|m| {
-                    m.values()
-                        .any(|v| v.get("linker").is_some() || v.get("rustflags").is_some())
-                })
-    })
-}
-
-pub fn has_lld() -> bool {
-    cfg!(target_os = "linux")
-        && std::env::var_os("PATH")
-            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("lld").is_file()))
+    dir.ancestors()
+        .map(|a| a.join("Cargo.toml"))
+        .filter(|manifest| manifest.is_file())
+        .any(|manifest| parse_toml(&manifest).is_none_or(|t| sets(&t)))
+        || cargo_configs(dir, home).is_none_or(|tables| tables.iter().any(sets))
 }
 
 pub fn needs_host_target_flag(dir: &Path) -> bool {
     std::env::var_os("CARGO_BUILD_TARGET").is_some_and(|v| !v.is_empty())
-        || cargo_configs(dir)
-            .iter()
-            .any(|t| t.get("build").and_then(|b| b.get("target")).is_some())
+        || cargo_configs(dir, cargo_home().as_deref()).is_none_or(|tables| {
+            tables
+                .iter()
+                .any(|t| t.get("build").and_then(|b| b.get("target")).is_some())
+        })
 }
 
 pub fn cargo_in(dir: &Path, target_dir: &Path) -> Command {
@@ -218,31 +233,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dev_host_defaults_respect_user_profile_and_linker_config() {
+    fn dev_debug_is_left_alone_wherever_cargo_reads_a_setting() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        fs::create_dir(root.join(".git")).unwrap();
+        let root = tmp.path().join("ws");
+        let app = root.join("group/app");
+        fs::create_dir_all(app.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".cargo")).unwrap();
         fs::write(
-            root.join("Cargo.toml"),
+            app.join("Cargo.toml"),
             "[package]\nname=\"a\"\n[profile.dev.package.\"*\"]\ndebug = 0\n",
         )
         .unwrap();
-        assert!(!has_dev_debug_config(root));
-        assert!(!has_linker_config(root));
-
+        assert!(!sets_dev_debug(&app, None));
+        fs::write(root.join("Cargo.toml"), "[profile.dev]\ndebug = true\n").unwrap();
+        assert!(sets_dev_debug(&app, None));
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let config = root.join(".cargo/config.toml");
+        fs::write(&config, "include = [\"extra.toml\"]\n").unwrap();
+        assert!(sets_dev_debug(&app, None));
         fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname=\"a\"\n[profile.dev]\ndebug = true\n",
+            root.join(".cargo/extra.toml"),
+            "[profile.dev]\nstrip = true\n",
         )
         .unwrap();
-        assert!(has_dev_debug_config(root));
-
-        fs::create_dir(root.join(".cargo")).unwrap();
+        assert!(sets_dev_debug(&app, None));
+        fs::write(root.join(".cargo/extra.toml"), "[build]\njobs = 2\n").unwrap();
+        assert!(!sets_dev_debug(&app, None));
         fs::write(
-            root.join(".cargo/config.toml"),
-            "[target.x86_64-unknown-linux-gnu]\nlinker = \"mold\"\n",
+            &config,
+            "include = [{ path = \"gone.toml\", optional = true }]\n",
         )
         .unwrap();
-        assert!(has_linker_config(root));
+        assert!(!sets_dev_debug(&app, None));
+        let home = tmp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join("config.toml"), "[profile.dev]\ndebug = 1\n").unwrap();
+        assert!(sets_dev_debug(&app, Some(&home)));
     }
 }

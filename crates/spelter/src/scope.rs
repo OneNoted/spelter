@@ -734,7 +734,7 @@ impl Scope {
 
     #[cfg(not(spelter_function))]
     pub(crate) fn recover_providers(&self, rows: &[spelter_core::Row]) -> spelter_core::Result<()> {
-        locked(&self.shared.registry).for_state(rows, None)
+        locked(&self.shared.registry).for_state(rows)
     }
 
     #[cfg(not(spelter_function))]
@@ -751,14 +751,12 @@ impl Scope {
             outputs,
             &targets,
         )?;
-        let mut providers = locked(&self.shared.registry).by_kind.clone();
-        providers.set_recover(crate::registry::recover_for_state);
         Ok(Collected {
             selection: None,
             sources: locked(&self.shared.declared).sources.clone(),
             document,
             kept,
-            providers,
+            providers: locked(&self.shared.registry).by_kind.clone(),
         })
     }
 

@@ -80,12 +80,12 @@ edit time covers nine edits across three warm sessions.
 
 | Application | Operation | Median | Measured |
 | --- | --- | ---: | --- |
-| Worker starter | Cold `dev` | 18.719 s | 19 December 2026 |
-| Worker starter | Warm `dev` | 1.126 s | 19 December 2026 |
-| Worker starter | Edit | 0.807 s | 19 December 2026 |
-| Two Workers (`edge`) | Cold `dev` | 18.571 s | 19 December 2026 |
-| Two Workers (`edge`) | Warm `dev` | 1.369 s | 19 December 2026 |
-| Two Workers (`edge`) | Edit | 1.382 s | 19 December 2026 |
+| Worker starter | Cold `dev` | 18.242 s | 19 December 2026 |
+| Worker starter | Warm `dev` | 1.128 s | 19 December 2026 |
+| Worker starter | Edit | 0.810 s | 19 December 2026 |
+| Two Workers (`edge`) | Cold `dev` | 18.142 s | 19 December 2026 |
+| Two Workers (`edge`) | Warm `dev` | 1.357 s | 19 December 2026 |
+| Two Workers (`edge`) | Edit | 1.397 s | 19 December 2026 |
 | Kubernetes starter | Cold `dev` | 67.760 s | 18 December 2026 |
 | Kubernetes starter | Warm `dev`, disposable cluster | 37.436 s | 18 December 2026 |
 | Kubernetes starter | Warm `dev`, `SPELTER_DEV_CLUSTER` | 3.118 s | 18 December 2026 |
@@ -140,9 +140,9 @@ include command startup and the wait for results. They exclude package
 installation, toolchain setup and generating the projects.
 
 The script clears inherited `CARGO_PROFILE_DEV_DEBUG` and `CARGO_INCREMENTAL`
-overrides. When a project and environment leave them unset, `cargo spelter`
-defaults host dev builds to `debug = 0` and `-fuse-ld=lld` (when `lld` is on
-`PATH`), and the [Worker builder](../crates/spelter-cloudflare/src/build.rs)
+overrides. When no Cargo setting, manifest or environment variable names
+`profile.dev.debug` or `strip`, `cargo spelter` builds the host for `dev` with
+`debug = 0`, and the [Worker builder](../crates/spelter-cloudflare/src/build.rs)
 disables debug information for Wasm in development. `--no-debug` also forces
 `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_INCREMENTAL=1` explicitly.
 

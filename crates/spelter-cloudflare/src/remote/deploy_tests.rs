@@ -1766,7 +1766,7 @@ mod secrets {
 }
 
 #[tokio::test]
-async fn pass_cache_shares_kv_lists_within_a_pass_and_drops_across_passes() {
+async fn a_plan_shares_kv_lists_and_a_deploy_reads_them_again_to_write() {
     use crate::kv::Namespace;
     let (server, account) = simulator::account().await;
     {
@@ -1805,5 +1805,82 @@ async fn pass_cache_shares_kv_lists_within_a_pass_and_drops_across_passes() {
     let before = server.received_requests().await.unwrap().len();
     app.deploy(&opts).await.unwrap();
     let deploy = server.received_requests().await.unwrap().len() - before;
-    assert!(deploy <= 18, "deploy={deploy}");
+    assert_eq!(deploy, 52);
+}
+
+#[tokio::test]
+async fn a_bucket_exchanged_after_approval_is_neither_deleted_nor_adopted() {
+    use crate::r2::{Bucket, StorageClass};
+    use spelter::futures::future::BoxFuture;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    use wiremock::{Mock, MockServer, Request, matchers::any};
+
+    struct Arm(Arc<AtomicUsize>);
+    impl spelter::Approver for Arm {
+        fn plan<'a>(&'a self, _: &'a spelter::Plan) -> BoxFuture<'a, bool> {
+            self.0.store(1, SeqCst);
+            Box::pin(async { true })
+        }
+        fn amendment<'a>(&'a self, _: spelter::Amendment<'a>) -> BoxFuture<'a, bool> {
+            panic!()
+        }
+    }
+
+    for adopt in [false, true] {
+        let server = MockServer::start().await;
+        let account = Arc::new(Mutex::new(simulator::Account::default()));
+        let arm = Arm(Arc::default());
+        let count = arm.0.clone();
+        let cloud = account.clone();
+        Mock::given(any())
+            .respond_with(move |req: &Request| {
+                let mut state = cloud.lock().unwrap();
+                let response = state.respond(req);
+                if req.method.as_str() == "GET"
+                    && req.url.path().ends_with("/r2/buckets")
+                    && count.load(SeqCst) != 0
+                    && count.fetch_add(1, SeqCst) == 1
+                {
+                    let newer = state.now();
+                    state.buckets.get_mut("files").unwrap().created = newer;
+                }
+                response
+            })
+            .mount(&server)
+            .await;
+        let app = |state: MemoryState, class| {
+            Stack::new("stores")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state)
+                .program(move |cx| async move {
+                    cx.add(Bucket::new("Files").name("files").storage_class(class));
+                    Ok(())
+                })
+        };
+        let mut opts = Options::stage("prod");
+        let initial = app(MemoryState::new(), StorageClass::Standard);
+        initial.deploy(&opts).await.unwrap();
+        let result = if adopt {
+            opts.adopt = true;
+            app(MemoryState::new(), StorageClass::InfrequentAccess)
+                .deploy_with(&opts, &spelter::Silent, &arm)
+                .await
+                .map(drop)
+        } else {
+            initial
+                .destroy_with(&opts, &spelter::Silent, &arm)
+                .await
+                .map(drop)
+        };
+        let state = account.lock().unwrap();
+        println!(
+            "adopt={adopt} result={result:?} writes={:?} after={:?}",
+            state.writes, state.buckets
+        );
+        assert_eq!(state.writes, ["POST r2/buckets"], "adopt={adopt}");
+        assert_eq!(state.buckets["files"].storage_class, "Standard");
+    }
 }

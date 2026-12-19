@@ -9,8 +9,8 @@ use crate::seal::{known, seal, settled};
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
-    Apply, Attempt, Data, Document, Error, Identity, Inputs, Provider, Resource, Result, ResultExt,
-    Row, Sealed, Transition, Tree, step,
+    Apply, Attempt, Data, Document, Error, Identity, Inputs, Observe, Provider, Resource, Result,
+    ResultExt, Row, Sealed, Transition, Tree, step,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,6 +140,23 @@ impl Rows<'_> {
         inputs: &Inputs<spelter_core::Seal>,
         request: Apply<'_>,
     ) -> Result<Data> {
+        if action == Action::Update
+            && let Some(previous) = request.prior
+            && provider.observation() != spelter_core::Observation::StateOnly
+        {
+            let current = provider
+                .observe(Observe {
+                    identity: request.identity,
+                    props: &previous.inputs.props,
+                    attrs: Some(previous.attrs),
+                })
+                .await?;
+            if !current.is_some_and(|object| object.is_ours()) {
+                return Err(Error::conflict(
+                    "the update lost its target or ownership. Plan again",
+                ));
+            }
+        }
         let Some(guard) = self.guard else {
             return provider.apply(request).await;
         };
@@ -518,7 +535,7 @@ impl Engine<'_> {
         approver: &dyn Approver,
         guard: Option<&approval::Guard<'_>>,
     ) -> Result<Deployment> {
-        crate::in_pass(self.execute_in_pass(writer, plan, approver, guard)).await
+        crate::with_pass(0, self.execute_in_pass(writer, plan, approver, guard)).await
     }
 
     async fn execute_in_pass(
@@ -852,7 +869,7 @@ impl Engine<'_> {
         if selection.is_none() && !work.repair {
             let recorded: Option<Sealed> = settled(&seal(&known(&outputs), self.runtime)?)
                 .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty());
-            if recorded != work.outputs {
+            if serde_json::to_string(&recorded)? != serde_json::to_string(&work.outputs)? {
                 writer
                     .put_outputs(recorded.as_ref())
                     .await

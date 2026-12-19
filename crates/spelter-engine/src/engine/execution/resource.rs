@@ -399,29 +399,26 @@ impl Engine<'_> {
             if (action != Action::Replace || !decided.delete_first)
                 && (target.observed.is_some() || decided.takes.recheck || !decided.takes.is_empty())
             {
-                crate::with_pass(0, async {
-                    let again = self
-                        .patiently(&resource.id, || {
-                            provider.plan(spelter_core::PlanRequest {
-                                identity: identity(&target.instance),
-                                adopting,
-                                protected: resource.protect,
-                                prior: None,
-                                inputs: &veiled,
-                                differences: &[],
-                            })
+                let again = self
+                    .patiently(&resource.id, || {
+                        provider.plan(spelter_core::PlanRequest {
+                            identity: identity(&target.instance),
+                            adopting,
+                            protected: resource.protect,
+                            prior: None,
+                            inputs: &veiled,
+                            differences: &[],
                         })
-                        .await?;
-                    rows.ask_again(
-                        provider,
-                        (&resource.id, &target.instance),
-                        (&format!("writing {key}"), &key),
-                        &again.takes,
-                        planned.destination.as_deref(),
-                        false,
-                    )
-                    .await
-                })
+                    })
+                    .await?;
+                rows.ask_again(
+                    provider,
+                    (&resource.id, &target.instance),
+                    (&format!("writing {key}"), &key),
+                    &again.takes,
+                    planned.destination.as_deref(),
+                    false,
+                )
                 .await?;
             }
             let sealed = self
@@ -501,32 +498,29 @@ impl Engine<'_> {
                         .target
                         .as_deref()
                         .unwrap_or(row.current().instance());
-                    crate::with_pass(0, async {
-                        let again = self
-                            .patiently(&resource.id, || {
-                                provider.plan(spelter_core::PlanRequest {
-                                    identity: identity(row.current().instance()),
-                                    adopting: false,
-                                    protected: row.protect() || resource.protect,
-                                    prior: Some(Prior {
-                                        inputs: row.current().inputs(),
-                                        attrs,
-                                    }),
-                                    inputs: &veiled,
-                                    differences: &difference.differences,
-                                })
+                    let again = self
+                        .patiently(&resource.id, || {
+                            provider.plan(spelter_core::PlanRequest {
+                                identity: identity(row.current().instance()),
+                                adopting: false,
+                                protected: row.protect() || resource.protect,
+                                prior: Some(Prior {
+                                    inputs: row.current().inputs(),
+                                    attrs,
+                                }),
+                                inputs: &veiled,
+                                differences: &difference.differences,
                             })
-                            .await?;
-                        rows.ask_again(
-                            provider,
-                            (&resource.id, row.current().instance()),
-                            (&format!("updating {own}"), own),
-                            &again.takes,
-                            planned.destination.as_deref(),
-                            false,
-                        )
-                        .await
-                    })
+                        })
+                        .await?;
+                    rows.ask_again(
+                        provider,
+                        (&resource.id, row.current().instance()),
+                        (&format!("updating {own}"), own),
+                        &again.takes,
+                        planned.destination.as_deref(),
+                        false,
+                    )
                     .await?;
                 }
                 let since = self.started(resource, Action::Update);
@@ -550,26 +544,6 @@ impl Engine<'_> {
                     inputs: row.current().inputs(),
                     attrs,
                 });
-                if let Some(previous) = prior
-                    && provider.observation() != spelter_core::Observation::StateOnly
-                {
-                    let current = crate::with_pass(
-                        0,
-                        self.patiently(&resource.id, || {
-                            provider.observe(spelter_core::Observe {
-                                identity: identity(row.current().instance()),
-                                props: &previous.inputs.props,
-                                attrs: Some(previous.attrs),
-                            })
-                        }),
-                    )
-                    .await?;
-                    if !current.is_some_and(|object| object.is_ours()) {
-                        return Err(Error::conflict(
-                            "the update lost its target or ownership. Plan again",
-                        ));
-                    }
-                }
                 let reported = self
                     .patiently(&resource.id, || {
                         rows.dispatch(

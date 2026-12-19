@@ -1524,3 +1524,56 @@ fn replacing_a_missing_object_carries_the_create_forecast() {
         [Line::Note("expires after completion".into())]
     );
 }
+
+#[test]
+fn a_saved_apply_started_inside_a_plan_checks_what_goes_with_a_fresh_read() {
+    struct Nested;
+    impl spelter_engine::Program for Nested {
+        fn call<'a>(
+            &'a self,
+            _: u32,
+            _: Vec<spelter_core::Data>,
+        ) -> futures::future::BoxFuture<'a, spelter_core::Result<spelter_core::Data>> {
+            unreachable!()
+        }
+        fn secret<'a>(
+            &'a self,
+            _: &'a spelter_core::SecretRef,
+        ) -> futures::future::BoxFuture<'a, spelter_core::Result<spelter_core::Hidden>> {
+            assert!(spelter_engine::pass_id().is_some());
+            let inner = World::new();
+            inner.deploy(&resize(2)).unwrap();
+            stray(&inner, "disk", None);
+            inner
+                .cloud
+                .state()
+                .takes
+                .insert("set".into(), vec!["disk".into()]);
+            let (_, saved) =
+                block_on(inner.engine().save(&Document::read(&resize(1)).unwrap())).unwrap();
+            inner.cloud.state().takes.clear();
+            inner.cloud.state().exists_passes.clear();
+            let err =
+                block_on(inner.engine().apply_saved(&saved, saved.digest(), false)).unwrap_err();
+            assert!(err.to_string().contains("would now leave disk"), "{err}");
+            assert_eq!(inner.cloud.state().exists_passes, [None]);
+            Box::pin(async { Ok(spelter_core::Hidden::new(json!("token"))) })
+        }
+    }
+    let outer = World::keyed();
+    let mut engine = outer.engine();
+    engine.program = &Nested;
+    let doc = Document::read(&document(json!([widget(
+        "Main",
+        json!({"token": {"$secret": "TOKEN"}})
+    )])))
+    .unwrap();
+    let mut plan = std::pin::pin!(engine.plan(&doc));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(result) = plan.as_mut().poll(&mut cx) {
+            result.unwrap();
+            break;
+        }
+    }
+}

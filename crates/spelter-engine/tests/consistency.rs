@@ -160,3 +160,16 @@ fn a_partial_deploy_does_not_take_a_protected_resource_it_leaves_out() {
         "{error}"
     );
 }
+
+#[test]
+fn an_output_that_changes_only_its_sign_is_saved_and_fails_an_older_plan() {
+    let w = World::new();
+    let app = |n: f64| document_with(json!([]), json!({"value": n}));
+    w.deploy(&app(0.0)).unwrap();
+    let old = w.plan(&app(7.0)).unwrap();
+    w.deploy(&app(-0.0)).unwrap();
+    let stored = block_on(w.state.outputs("test", "unit")).unwrap().unwrap();
+    assert_eq!(stored.as_plain().unwrap()["value"].to_string(), "-0.0");
+    let error = block_on(w.engine().apply(old, &ApproveAll)).unwrap_err();
+    assert!(error.to_string().contains("state has changed"), "{error}");
+}

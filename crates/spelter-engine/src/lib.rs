@@ -81,25 +81,19 @@ pub fn pass_id() -> Option<u64> {
     (id != 0).then_some(id)
 }
 
-pub(crate) fn with_pass<F: Future>(id: u64, future: F) -> impl Future<Output = F::Output> {
-    struct Scoped<F>(u64, std::pin::Pin<Box<F>>);
+pub(crate) async fn with_pass<F: Future>(id: u64, future: F) -> F::Output {
     struct Reset(u64);
     impl Drop for Reset {
         fn drop(&mut self) {
             PASS.with(|p| p.set(self.0));
         }
     }
-    impl<F: Future> Future for Scoped<F> {
-        type Output = F::Output;
-        fn poll(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Self::Output> {
-            let _reset = Reset(PASS.with(|p| p.replace(self.0)));
-            self.1.as_mut().poll(cx)
-        }
-    }
-    Scoped(id, Box::pin(future))
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let _reset = Reset(PASS.with(|p| p.replace(id)));
+        future.as_mut().poll(cx)
+    })
+    .await
 }
 
 pub(crate) fn in_pass<F: Future>(future: F) -> impl Future<Output = F::Output> {

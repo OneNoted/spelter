@@ -891,3 +891,48 @@ async fn adoption_refuses_an_existing_binding_at_plan_time() {
     let error = app.plan(&options).await.err().unwrap().to_string();
     assert!(error.contains("another hostname"), "{error}");
 }
+
+#[tokio::test]
+async fn a_saved_worker_stays_private_when_the_account_subdomain_changes_during_upload() {
+    let server = MockServer::start().await;
+    let live = Arc::new(Mutex::new(Cloud {
+        account_subdomain: Some("team".into()),
+        expected_bindings: Some(json!([])),
+        ..Default::default()
+    }));
+    let handler = live.clone();
+    Mock::given(any())
+        .respond_with(move |req: &Request| {
+            let mut cloud = handler.lock().unwrap();
+            let reply = cloud.respond(req);
+            if req.method.as_str() == "PUT" {
+                cloud.account_subdomain = Some("changed".into());
+            }
+            reply
+        })
+        .mount(&server)
+        .await;
+    let dir = bundle();
+    let app = Stack::new("web")
+        .state(MemoryState::new())
+        .provide(Cloudflare::mock(server.uri()))
+        .program(move |cx| {
+            let code = Artifact::from_path(dir.path()).unwrap();
+            async move {
+                cx.add(
+                    WorkerScript::new("Worker", ACCOUNT, "demo", code, "2026-10-01")
+                        .workers_dev_subdomain("team"),
+                );
+                Ok(())
+            }
+        });
+    let (_, saved) = app.save_plan(&Options::stage("prod")).await.unwrap();
+    let error = app
+        .apply_saved(&saved, saved.digest(), false)
+        .await
+        .unwrap_err()
+        .to_string();
+    let state = live.lock().unwrap();
+    assert!(!state.public_dev_url, "{error}");
+    assert!(error.contains("subdomain differs"), "{error}");
+}
