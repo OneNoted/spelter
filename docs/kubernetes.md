@@ -432,27 +432,12 @@ deletes along with it:
   names it as owner stays, and only what its ReplicaSets and pods take
   goes, once the replacement retires them.
 
-`Orphan` leaves what names an object as owner only once the garbage
-collector watches that object's kind. It rereads discovery every thirty
-seconds, counted from the end of its last read, and a read that finds new
-kinds waits up to thirty more for their caches
-([`syncPeriod`](https://github.com/kubernetes/kubernetes/blob/v1.36.4/cmd/kube-controller-manager/app/core.go#L734-L746),
-[`Sync`](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/garbagecollector/garbagecollector.go#L190-L264)).
-Until then a dangling owner can cost a custom resource its life. Before an
-`Orphan` deletion, Spelter waits only to protect dependents of a kind the
-collector may not yet watch. It checks definitions established less than
-65 seconds ago for a dependent that should stay. A kind whose objects
-the deployer cannot list could hide one. If the deployer cannot list
-definitions, it looks for actual dependents of non-built-in kinds and
-uses their age as a lower bound on the kind's age. A wait names the
-kind, owner, risk and time remaining.
-
-Deleting a young definition can leave an object that should go if its
-owner disappears before the collector sees the kind. Spelter waits for
-the same discovery interval only when it finds such a dependent and
-names it in the wait message. A definition whose instances own nothing
-can go immediately. A custom resource can go with background propagation,
-without waiting for the collector to start watching its kind.
+Before `Orphan`, Spelter allows 65 seconds for the garbage collector to [discover](https://github.com/kubernetes/kubernetes/blob/v1.36.4/cmd/kube-controller-manager/app/core.go#L734-L746) and [watch](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/garbagecollector/garbagecollector.go#L190-L264) a newly established kind.
+It waits only if a dependent should stay or limited list access could hide one.
+If definitions cannot be listed, the age of an observed custom dependent gives a lower bound on its kind’s age.
+Deleting a young definition waits only for a known dependent that could otherwise survive its owner.
+Definitions whose instances own nothing and background deletions of custom resources need no wait.
+A wait names the kind, owner, risk, time remaining and any dependent blocking definition deletion.
 
 The [StatefulSet controller](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/statefulset/stateful_set_control.go#L530-L635)
 uses the [retention policy](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention)
@@ -482,8 +467,8 @@ For each object the plan finds, the first applicable tier decides.
 | 3 | A kind could not be listed, discovery was stale or an undeclared dependent has an unfamiliar finalizer. | Refuse without the word. With it, say what could not be checked and why. |
 | 4 | Anything else the stack does not hold. | Name it once. Approval is consent. A Pod’s generic ephemeral claim and the volume reclaimed with it are scratch space and need no word. |
 
-An object held by another stack or stage always stops the plan. A deletion
-blocked by an object that would stay also stops it. If a Pod that stays
+Annotations naming another stack or stage stop the plan even with `.destroy()`.
+An object that would stay can also block deletion. If a Pod that stays
 mounts a claim, the plan refuses the deletion or write that would take
 that claim. A declared object the plan deletes has its own change.
 Objects already being deleted go anyway.
@@ -515,24 +500,12 @@ What is not named, and the evidence Kubernetes writes on each:
 | Pod, ReplicaSet, Job, ControllerRevision, Lease | a controller owner reference | what a [controller](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/) made and makes again |
 | ServiceAccount `default`, ConfigMap `kube-root-ca.crt` | by that name | what the [service account controller](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/serviceaccount/serviceaccounts_controller.go#L59) and the [root CA publisher](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/certificates/rootcacertpublisher/publisher.go#L42) put in every namespace |
 
-Kubernetes' own finalizers say nothing: the garbage collector's `orphan`
-and `foregroundDeletion`, `kubernetes.io/pvc-protection`,
-`kubernetes.io/pv-protection`, `kubernetes.io/pv-controller`, the CSI
-provisioner's and attacher's, `customresourcecleanup.apiextensions.k8s.io`,
-`service.kubernetes.io/load-balancer-cleanup`,
-`batch.kubernetes.io/job-tracking`,
-`resource.kubernetes.io/delete-protection`, the service range's and the
-snapshot controller's. Each is in the
-[table](../crates/spelter-kubernetes/src/contents.rs) with what its
-controller does. Any other finalizer belongs to a controller someone
-installed, such as a cloud's load balancer controller on an Ingress, or an
-operator that drops a database when its custom resource goes. On a
-declared object the program removes or replaces, the plan names it under
-that removal, and refuses nothing for it. What the controller of such a
-finalizer does when its object goes is outside the guarantee: it may
-delete a load balancer, a database or an object anywhere, and the plan
-cannot show which. On an object that goes along with another, without
-being declared, it could not be looked into, and needs the word.
+The plan ignores [known Kubernetes finalizers](../crates/spelter-kubernetes/src/contents.rs).
+On a declared object being removed or replaced, it names an unfamiliar
+finalizer without refusing the change. On an undeclared dependent, the
+same finalizer requires `.destroy()`. The guarantee excludes the controller’s
+side effects. It may delete a database, load balancer or other object
+that the plan cannot identify.
 
 For example, removing a ConfigMap normally needs no word. Removing it
 with a dependent claim whose volume is reclaimed does. A namespace that
@@ -568,10 +541,6 @@ once its data may go. A refusal says what to write, for the deletion it
 is: a replacement that takes the old object's place cannot keep it, and is
 not told to, and a saved destroy is advised as a destroy.
 
-Nothing another stack holds goes with a deletion of this one: an object
-whose annotations name another stack or stage refuses the deletion that
-would take it, with the word or without.
-
 A saved plan may take less than the review showed only if the missing
 objects are already gone at their own destinations. It may never take
 more. The deploy checks again just before deletion, before writes to
@@ -581,24 +550,9 @@ what can be seen then. It cannot lock out changes made later by another
 writer. Two failed reads of the same kind count as the same unknown even
 if the reasons differ.
 
-A plan shares one namespace read across deletions. Discovery takes two
-requests, followed by concurrent lists of the kinds in the namespace
-and one read per volume bound to a claim that goes. On Kubernetes 1.36.4
-in kind, planning a destroy of a dedicated namespace with one ConfigMap
-took 35 requests and with twelve took 57. Unchanged plans took 2 and 13.
-A deploy reads again before deletion. An `Orphan` deletion checks for
-young kinds as described above.
-
-The following counts are requests to the API server. The smaller stack
-had a namespace, three Deployments with Services, ServiceAccounts and
-ConfigMaps, a StatefulSet with a claim template, a Job, a Role and a
-RoleBinding. The larger one added 33 ConfigMaps. Only the four workload
-templates changed. Each count is the median of five plans.
-
-| Stack | 4460260 | 4a289a2 | Now |
-| --- | ---: | ---: | ---: |
-| 17 objects | 26 | 61 | 26 |
-| 50 objects | 59 | 94 | 59 |
+Deletions share a namespace read. Two discovery requests precede concurrent
+lists of each kind and one read per volume bound to a departing claim.
+Deploy reads again before deletion and checks young kinds for `Orphan`.
 
 A template change alone needs no additional reads to forecast loss. A
 lower autoscaler bound reads the target set. Enabling deletion on scale-down
