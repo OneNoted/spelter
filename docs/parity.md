@@ -1,7 +1,8 @@
-# Alchemy parity in Rust
+# What Spelter covers of Alchemy
 
-The near-term goal is to replace Alchemy for a whole application on
-supported services. Start with the [workflow comparison](experience.md)
+Spelter is its own tool. Alchemy is the closest thing to compare it with,
+so this list tracks which of Alchemy's workflows an application can run
+with Spelter on supported services. Start with the [workflow comparison](experience.md)
 and [local measurements](benchmarks.md). The number of provider packages
 is a separate inventory. A workflow counts when the app can run it,
 recover from a failure, and produce evidence a person or agent can check.

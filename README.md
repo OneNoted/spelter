@@ -2,10 +2,10 @@
 
 # Spelter
 
-Write infrastructure beside the Rust code that uses it. Spelter takes the
-idea behind [Alchemy](https://alchemy.run) into Rust. A binding is a typed
-dependency that Spelter can inspect at deployment time and connect at
-runtime.
+Write infrastructure beside the Rust code that uses it. A binding is a
+typed dependency that Spelter can inspect at deployment time and connect at
+runtime. If you know [Alchemy](https://alchemy.run), think of that, but in
+Rust, with a plan you can check before it runs.
 
 Here is the redirect service from [Links](examples/links), a URL shortener
 running on Kubernetes.

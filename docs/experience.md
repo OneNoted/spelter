@@ -1,4 +1,4 @@
-# Replacing Alchemy for a Rust application
+# Spelter compared with Alchemy for a Rust application
 
 Use the application as the unit of comparison. Can a new engineer run
 it, change one handler, review the impact, and recover an interrupted

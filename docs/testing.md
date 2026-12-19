@@ -44,7 +44,7 @@ follows both attempts of one job.
 
 ## Evidence and limits
 
-The [Alchemy parity checklist](./parity.md) links the Rust tests
+The [Alchemy coverage checklist](./parity.md) links the Rust tests
 to the upstream behaviours they cover and tracks the remaining work.
 The [two-target build](../scripts/test_links_reload.py) rejects swapped
 nested Redis clients and key references. The [wiring tests](../crates/spelter/tests/wiring.rs)
@@ -174,5 +174,5 @@ charts and admission see the [Kubernetes guide](kubernetes.md).
 | `examples/edge` | Workers, service binding, KV and a queue |
 | `examples/triage` | A private Worker with typed AI decisions and local fixtures |
 | [Provider inventory](./provider-inventory.md) | Source index produced by [the inventory script](../scripts/alchemy_inventory.py) |
-| [Parity checklist](./parity.md) | Tested Alchemy behaviours and the remaining work |
+| [Coverage checklist](./parity.md) | Tested Alchemy behaviours and the remaining work |
 | `docs/foundation.md` | Why the foundation is shaped this way, what was measured, and what is left |

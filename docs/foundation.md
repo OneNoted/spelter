@@ -48,7 +48,8 @@ trade-offs. Measurements below describe the versions tested at the time.
 
 ## What must not be lost
 
-The measure for every design choice here. The words are Sam Goodwin's, from
+The properties the original design was measured against. They come from
+Alchemy, the closest tool to compare with. The words are Sam Goodwin's, from
 [Syntax, 2 December 2026](https://youtu.be/vIJdaBr7K4s), and Alchemy's own
 docs at 2.0.0-beta.88.
 
@@ -664,7 +665,7 @@ a later deployment has already changed the state store.
 
 ## Order of work
 
-First, [match Alchemy’s core workflows in Rust](parity.md). The deferred Go
+First, [cover the workflows Alchemy's users rely on](parity.md). The deferred Go
 SDK milestone is to deploy one bucket, function and capability through the
 same engine, compare the two documents and test closures across languages.
 
