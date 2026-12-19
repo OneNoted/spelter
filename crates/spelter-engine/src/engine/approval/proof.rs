@@ -1,4 +1,3 @@
-//! Project public approval records into the shared Lean checker.
 use std::{path::Path, process::Command};
 
 use serde_json::Value;
@@ -7,7 +6,6 @@ use spelter_core::{Error, Result};
 use super::{AuthorizedEffect, Permissions, Receipt, SavedPlan};
 use crate::Advice;
 
-/// What to write when Lean cannot run, in the words of `advise`.
 fn unavailable(what: &str, advise: fn(&Advice) -> String) -> Error {
     let toolchain = TOOLCHAIN.trim().to_owned();
     Error::invalid(format!(
@@ -70,8 +68,6 @@ fn lean(home: &Path) -> Command {
     lean
 }
 
-/// Run the pinned checker with data only. Never load a proof or import path
-/// supplied in the saved plan, project directory or caller's Lean environment.
 fn run_checker(payload: Value, advise: fn(&Advice) -> String) -> Result<()> {
     use std::{io::Write, process::Stdio};
     let home = tempfile::tempdir()?;

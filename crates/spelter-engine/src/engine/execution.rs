@@ -1,5 +1,3 @@
-//! Execute the locked plan, persisting intent and confirmations around each operation.
-
 use super::{
     Approver, Claims, Deployment, Engine, Event, Planned, approval, interrupted, known_inputs,
     naming_id, walk,
@@ -21,7 +19,6 @@ use std::rc::Rc;
 mod cleanup;
 mod resource;
 
-/// The approved decisions that constrain a cycle when its external inputs arrive.
 struct CyclePlan<'a> {
     document: &'a Document,
     changes: &'a [Change],
@@ -29,7 +26,6 @@ struct CyclePlan<'a> {
     reserved: &'a Reservations,
 }
 
-/// The rows of a stage while a deploy works on them.
 struct Rows<'a> {
     repair: Option<&'a BTreeMap<String, Row>>,
     writer: &'a dyn spelter_core::StateWriter,
@@ -39,22 +35,13 @@ struct Rows<'a> {
     stage: &'a str,
     rows: RefCell<BTreeMap<String, Row>>,
     claims: RefCell<Claims>,
-    /// What the plan showed going: every object it deletes, and every
-    /// object and unseen thing it named going with one.
     shown: BTreeSet<Going>,
-    /// The objects the plan named going with each generation it deletes
-    /// or writes, by resource and generation.
     named: BTreeMap<(String, String), Vec<Going>>,
     lost: BTreeSet<(Going, String)>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
     secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
 }
 
-/// What a plan showed going: each generation it deletes, at its address,
-/// and what it named going with any of them. A deletion may take an object
-/// that another deletion of the plan names, or that the plan deletes
-/// itself, since it is said once, under the deletion that takes it most
-/// directly.
 fn shown(changes: &[Change]) -> BTreeSet<Going> {
     let mut shown = BTreeSet::new();
     for change in changes {
@@ -94,8 +81,6 @@ fn lost(changes: &[Change]) -> BTreeSet<(Going, String)> {
     lost
 }
 
-/// The objects a plan named going with each generation, by resource and
-/// generation.
 fn named(changes: &[Change]) -> BTreeMap<(String, String), Vec<Going>> {
     let mut named: BTreeMap<(String, String), Vec<Going>> = BTreeMap::new();
     for change in changes {
@@ -146,8 +131,6 @@ impl Engine<'_> {
 }
 
 impl Rows<'_> {
-    /// The only dispatch path for provider writes. Re-project the call on every
-    /// retry, including its destination, physical key and sealed permissions.
     async fn dispatch(
         &self,
         provider: &dyn Provider,
@@ -175,14 +158,6 @@ impl Rows<'_> {
         Ok(result)
     }
 
-    /// Refuse what `doing` would now delete, as `contents` reports it for
-    /// the generation `generation` of the resource `id`, at `own` and its
-    /// destination `place`, that the plan did not show: an object that
-    /// goes only with others goes only if the plan showed each of them
-    /// going, and the object at `own` is the one deleted or written
-    /// itself when `deleting`. Refuse too what the plan named going with it
-    /// that it no longer takes and that is still there: less than the plan
-    /// showed only ever means gone already.
     async fn ask_again(
         &self,
         provider: &dyn Provider,
@@ -238,7 +213,6 @@ impl Rows<'_> {
         let unshown: Vec<String> = now
             .iter()
             .filter(|(going, with)| {
-                // A deletion takes its own object; a write must not.
                 (!deleting || *going != itself)
                     && !self.shown.contains(going)
                     && with.iter().all(|with| self.shown.contains(with))
@@ -297,11 +271,7 @@ impl Rows<'_> {
         }
     }
 
-    /// Take one step in a resource's lifecycle and save the result. The
-    /// caller does what the step stands for only after this returns.
     async fn record(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
-        // A consumer cannot look safe to replay if a repair changes its
-        // source and crashes before the consumer is rewired.
         if let Some(before) = self.repair
             && let Transition::Confirm { attrs, .. } = &transition
         {
@@ -356,11 +326,8 @@ impl Rows<'_> {
     }
 }
 
-/// A resource that must leave the cloud: one that is no longer declared,
-/// or the replaced generations of one that is.
 struct Doomed {
     row: Row,
-    /// True for a resource that is no longer declared.
     orphan: bool,
     upstream: BTreeSet<String>,
 }
@@ -370,9 +337,6 @@ impl Engine<'_> {
         resource.provider == Default::default() && self.providers.is_default(&resource.kind)
     }
 
-    /// Reservations and ordinary execution must persist the same intent.
-    /// In particular, recreating a missing object keeps its name and drops
-    /// its stale identity attributes before the service can return a new UID.
     fn intent(
         &self,
         action: Action,
@@ -419,8 +383,6 @@ impl Engine<'_> {
         }
     }
 
-    /// Probe a peer before any member changes its wiring or deletes a generation.
-    /// The caller checkpoints the entire group together before the first write.
     async fn reserve_peer(
         &self,
         document: &Document,
@@ -445,8 +407,6 @@ impl Engine<'_> {
             .as_ref()
             .ok_or_else(|| Error::invalid("unknown inputs in binding cycle"))?;
         let provider = self.provider(&resource.kind, &resource.provider)?;
-        // Probe every target before even one peer can change its wiring
-        // or delete an old generation. Keep the per-write check as well.
         let target = self
             .target(
                 provider,
@@ -484,9 +444,6 @@ impl Engine<'_> {
         step(prior, intent)
     }
 
-    /// Re-evaluate only decisions that depended on late outputs. A change of
-    /// identity would invalidate the other peers' plans, so stop the whole
-    /// group before recording even one intent in that case.
     async fn checkpoint_cycle(
         &self,
         group: &[usize],
@@ -601,15 +558,11 @@ impl Engine<'_> {
         };
         let mut checkpoint = work.migration.is_some();
         let mut initial = work.migration.map_or(work.rows, |m| m.rows);
-        // A provider can resolve identical props differently, for example
-        // after changing directories. Check before even a migration writes.
         if Claims::collect(self, document, &initial, &work.decided).await? != work.claims {
             return Err(Error::conflict(
                 "physical targets changed since planning. Plan again before applying",
             ));
         }
-        // An in-memory plan may have waited for approval since observing
-        // the retiring objects. A saved approval just replanned under lock.
         if guard.is_none() {
             self.check_removals(document, &initial, &planned).await?;
         }
@@ -649,7 +602,6 @@ impl Engine<'_> {
                 guard.checkpoint(row)?;
             }
         }
-        // A reservation or rename must commit with its reviewed key.
         if self.runtime.installing {
             let key = work.key.ok_or_else(crate::keys::invalid)?;
             if checkpoint {
@@ -819,8 +771,6 @@ impl Engine<'_> {
             .collect();
         let mut failures = failures.into_inner();
         let mut done = done.into_inner();
-        // Deletes come last, and only once everything declared is in
-        // place: until then something may still point at what is doomed.
         if failures.is_empty() {
             let mut doomed = Vec::new();
             for (id, row) in rows.rows.borrow().iter() {
@@ -846,8 +796,6 @@ impl Engine<'_> {
                     upstream,
                 });
             }
-            // What lets go of an object another deletion takes goes first,
-            // as if it depended on the one that takes it.
             for change in planned.iter() {
                 for first in &change.after {
                     if let Some(item) = doomed.iter_mut().find(|item| item.row.id() == first) {
@@ -871,7 +819,6 @@ impl Engine<'_> {
             }
         }
         if !failures.is_empty() {
-            // Preserve a lost lock through concurrent resource diagnostics.
             let conflict = failures
                 .iter()
                 .any(|e| e.kind() == spelter_core::ErrorKind::Conflict);
@@ -902,8 +849,6 @@ impl Engine<'_> {
             outputs.insert(name.clone(), value);
         }
         let outputs: Data = Tree::Map(outputs);
-        // An output may be a secret. The record of it is sealed like
-        // everything else in state; the caller still gets the value.
         if selection.is_none() && !work.repair {
             let recorded: Option<Sealed> = settled(&seal(&known(&outputs), self.runtime)?)
                 .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty());

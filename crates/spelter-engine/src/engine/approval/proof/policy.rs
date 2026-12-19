@@ -1,4 +1,3 @@
-//! Check a project-owned Lean file separately from saved-plan verification.
 use std::{fmt::Write, fs, path::Path};
 
 use super::{CHECKER, Permissions, lean, unavailable};
@@ -12,8 +11,6 @@ const REPORT: &str = include_str!("../../../../proof/Report.lean");
 impl Permissions {
     /// Export the same lossless projection used by the approval checker.
     pub fn lean_module(&self) -> Result<String> {
-        // The inner JSON has no raw control characters. Quoting it once more
-        // escapes every backslash and quote for Lean's string literal parser.
         let literal = serde_json::to_string(&self.projection()?.to_string())?;
         Ok(format!(
             "import Report\n\ndef stack : Spelter.Stack := permissions% {literal}\n"
@@ -70,8 +67,6 @@ impl Permissions {
     }
 }
 
-// Lean reports a failed tactic's position but normally omits the enclosing
-// declaration. Include its name so the same failure is searchable in CI.
 fn diagnostic(file: &Path, policy: &str, line: &str) -> String {
     let Ok(message) = serde_json::from_str::<Value>(line) else {
         return line.to_owned();

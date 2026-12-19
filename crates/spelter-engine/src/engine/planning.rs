@@ -1,5 +1,3 @@
-//! Resolve a declaration against a snapshot. Leave the live stage untouched.
-
 use super::{
     Claims, Engine, Generations, Planned, action_result, can_settle, interrupted, known_inputs,
     naming_id, plain, walk,
@@ -36,8 +34,6 @@ impl crate::Removal {
 }
 
 impl Engine<'_> {
-    // Deletion can be last in the schedule. Discover a transfer before any
-    // unrelated work starts or a delete intent invalidates the live state.
     pub(super) async fn check_removals(
         &self,
         document: &Document,
@@ -53,8 +49,6 @@ impl Engine<'_> {
                     .get(&change.id)
                     .ok_or_else(|| Error::invalid("no such resource for cleanup"))?;
                 let old = removal.generation(row)?;
-                // Ordinary cleanup can abandon an unconfirmed attempt without
-                // touching a foreign object. Saved deletes check these too.
                 if old.attrs().is_some() {
                     let removed = change.action == Action::Delete;
                     self.check_removal(document, row, &old, removed).await?;
@@ -94,8 +88,6 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// A mandatory observation depends only on the confirmed generation.
-    /// Authenticate private state in settle before reading those objects.
     fn observe_early(&self, row: &Row, resource: &Resource) -> Result<bool> {
         if resource.lookup || resource.kind == spelter_core::ACTION || !can_settle(row, resource) {
             return Ok(false);
@@ -131,16 +123,12 @@ impl Engine<'_> {
         let (inputs, checked) = if let Some(row) = row
             && self.observe_early(row, resource)?
         {
-            // Complete both operations even if one fails. Resolving inputs
-            // can own a build subprocess that must not be left running.
             let read = self.current_drift(&document.stack, &document.stage, row);
             let (inputs, drift) = futures_util::future::join(inputs, read).await;
             (inputs?, Some(drift?))
         } else {
             (inputs.await?, None)
         };
-        // Compare in the current generation, then bind settled inputs to
-        // the actual target once replacement and rollback are resolved.
         let reviewed = resolver.approval.and_then(|a| a.instance(&resource.id));
         let current = row
             .map(|r| r.current().instance())
@@ -159,8 +147,6 @@ impl Engine<'_> {
             instance,
             naming_id: naming_id(row, instance),
         };
-        // What the provider says about a change that turns out to do
-        // nothing is not said.
         let notes = |action, notes: Vec<String>| -> Vec<Line> {
             if action == Action::Noop {
                 return Vec::new();
@@ -270,8 +256,6 @@ impl Engine<'_> {
             }
             Some(row) if interrupted(row) => {
                 fresh(if row.status() == Status::Pending(Step::Replace) {
-                    // After dropping the retired row the deletion is done,
-                    // but the replacement is still the same approved operation.
                     delete_first = resolver.approval.is_some_and(|plan| {
                         plan.delete_first(&resource.id, row.current().instance())
                     });
@@ -304,8 +288,6 @@ impl Engine<'_> {
                     if let Some(found) = target.observed {
                         adoption = Some(found.attrs);
                         adopting = true;
-                        // Taking over what stands there takes what a
-                        // first create over it would.
                         let forecast = self.foresee(current, provider, &veiled, true).await?;
                         result.attrs = forecast.attrs;
                         result.diff.notes = forecast.notes;
@@ -322,8 +304,6 @@ impl Engine<'_> {
                         .push("The previous permission text was not recorded.".into());
                 }
                 if result.action != Action::Replace {
-                    // A write that lands on the object takes what its
-                    // provider foresaw; nothing else does.
                     let takes = std::mem::take(&mut result.diff.takes);
                     return Ok(Planned {
                         decided: Decided {
@@ -358,8 +338,6 @@ impl Engine<'_> {
             }
         };
 
-        // The first pass of a cycle starts with the live identities. Once
-        // a member needs replacement, reuse its new identity on every pass.
         let mut instance = match reservation {
             Some(r)
                 if !row.is_some_and(|row| {
@@ -409,10 +387,6 @@ impl Engine<'_> {
                 )
                 .await?;
             instance = target.instance;
-            // A create that lands on an object already there, or that has
-            // the service act on another, takes what its write deletes, and
-            // so does a replacement written while the old object stands. One
-            // written where the old object was just deleted takes nothing.
             if super::contents::takes_anything(change.action) {
                 takes = forecast.takes;
                 change.lines.extend(notes(change.action, forecast.notes));
@@ -421,7 +395,6 @@ impl Engine<'_> {
             }
             forecast.attrs
         } else if row.is_some_and(|row| interrupted(row) || !row.retired().is_empty()) {
-            // The address will decide which saved generation to resume.
             Tree::Leaf(Opaque::Unknown)
         } else {
             let forecast = self.foresee(candidate, provider, &veiled, false).await?;
@@ -442,9 +415,6 @@ impl Engine<'_> {
         })
     }
 
-    /// Replan a binding component until every peer sees the generation
-    /// that will actually be created. A change to a peer's wiring can itself
-    /// require replacement. Ordinary resources take just one pass.
     #[allow(clippy::too_many_arguments)]
     async fn plan_group(
         &self,
@@ -542,8 +512,6 @@ impl Engine<'_> {
         self.check_providers(document)?;
         let graph = Graph::new(document)?;
         let (saved, outputs) = self.read_stage(&document.stack, &document.stage).await?;
-        // Compare with the original snapshot, before a rename or removal
-        // can vacate an address that aliases a declared ID on disk.
         let declared: BTreeMap<_, _> = document
             .resources
             .iter()
@@ -588,8 +556,6 @@ impl Engine<'_> {
         let problems: RefCell<Vec<Error>> = RefCell::new(Vec::new());
 
         let visit = |i: usize| -> LocalBoxFuture<'_, bool> {
-            // Every downstream node already waits for every member, so
-            // only the first member needs to plan the whole component.
             let group = graph.group(i);
             let (resolver, attrs, planned, problems, reserved) =
                 (&resolver, &attrs, &planned, &problems, &reserved);
@@ -769,8 +735,6 @@ impl Engine<'_> {
                     target,
                     change.destination.as_deref(),
                 );
-                // Content the provider names, such as a container image,
-                // that this change replaces: a plan says so in words.
                 if let Some(previous) = previous {
                     let before = crate::inspection::inspect(
                         provider,
@@ -804,8 +768,6 @@ impl Engine<'_> {
                 change.action == Action::Replace,
             );
         }
-        // What goes with what the plan deletes. What is kept in the cloud
-        // loses nothing.
         let problems = self
             .contents(document, rows, &claims, &decided, &mut changes)
             .await?;
@@ -843,9 +805,6 @@ impl Engine<'_> {
     }
 }
 
-/// The problems of a plan, one line for each different problem, naming
-/// every resource that has it: five resources that miss the same
-/// credential make one line, not five.
 fn summarize(problems: Vec<Error>) -> String {
     let mut lines: Vec<(String, Vec<String>)> = Vec::new();
     for problem in problems {
@@ -863,8 +822,6 @@ fn summarize(problems: Vec<Error>) -> String {
             None => lines.push((rest, id.into_iter().collect())),
         }
     }
-    // Resources are planned side by side, so the problems arrive in whatever
-    // order they finished. The same mistakes must read the same every time.
     for (_, ids) in &mut lines {
         ids.sort();
     }
@@ -879,7 +836,6 @@ fn summarize(problems: Vec<Error>) -> String {
         .join("\n")
 }
 
-/// `A`, `A and B`, `A, B and C`.
 pub(super) fn list(items: &[impl AsRef<str>]) -> String {
     match items {
         [] => String::new(),
@@ -896,8 +852,6 @@ pub(super) fn list(items: &[impl AsRef<str>]) -> String {
 }
 
 impl Engine<'_> {
-    /// Refuse a program that declares a resource no provider manages,
-    /// once for the whole program and before anything is planned or built.
     fn check_providers(&self, document: &Document) -> Result<()> {
         let mut missing: Vec<(&str, &spelter_core::ProviderConfig, Vec<&str>)> = Vec::new();
         for resource in &document.resources {
@@ -933,7 +887,6 @@ impl Engine<'_> {
                 None => lines.push(format!("{ids}: this program has no provider for {kind}")),
             }
         }
-        // Every local kind at once, with what to do about them.
         if !local.is_empty() {
             lines.push(format!(
                 "no local provider for {}. {}",

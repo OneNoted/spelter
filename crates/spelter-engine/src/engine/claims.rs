@@ -1,18 +1,10 @@
-//! Resolve provider destinations and enforce exclusive ownership of physical targets.
-
 use super::{Engine, naming_id};
 use crate::plan::Decided;
 use spelter_core::{Document, Error, Identity, Provider, Result, Row};
 use std::collections::BTreeMap;
 
-// Resource kind, destination and physical key. If the provider omits a
-// destination its key is already fully qualified. Configuration labels
-// select a client and never create independent ownership domains.
 type Address = (String, Option<String>, String);
 
-/// A rename can free a logical ID while its physical object still belongs
-/// to the moved generation. Ownership tags alone cannot distinguish this
-/// case. Keep claims for retired objects until cleanup has finished too.
 #[derive(Default, PartialEq, Eq)]
 pub(crate) struct Claims {
     owners: BTreeMap<Address, (String, spelter_core::ProviderConfig)>,
@@ -73,8 +65,6 @@ impl Claims {
             .cloned()
     }
 
-    /// Show every target that will leave management. A rollback can keep a
-    /// retired generation and retire the failed attempt in the same step.
     pub(super) fn removals(
         &self,
         row: &Row,
@@ -129,10 +119,6 @@ impl Claims {
             .as_ref()
             .map(|s| s.kinds(engine.providers));
         for row in rows.values() {
-            // An unselected resource can own the same physical address.
-            // Keep those claims without resolving unrelated providers. A
-            // row of another kind still gives its address, so that a
-            // selected write cannot take it unnoticed.
             let other = kinds.as_ref().is_some_and(|k| !k.contains(row.kind()));
             let cur = row.current();
             let generations = std::iter::once((
@@ -200,8 +186,6 @@ impl Claims {
             if key != identity.instance {
                 claims.planned.insert(resource.id.clone(), key.clone());
             }
-            // Lookups must pin the physical address too. Several readers can
-            // legitimately share the same target without claiming ownership.
             if !resource.lookup {
                 claims.claim(&resource.kind, &resource.provider, key, &resource.id)?;
             }
