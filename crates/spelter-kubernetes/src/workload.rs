@@ -1,12 +1,3 @@
-//! What runs in a namespace: a [`Deployment`], a [`Job`] or a [`CronJob`].
-//! Each is built from a handler, a plain `async fn` of what it is given, or
-//! from a container image built elsewhere, such as a database.
-//!
-//! A workload is a resource like any other, declared as a type when
-//! something else must name it. The program that declares it is the program
-//! its pod runs: the provider gives the pod the workload's ID, and the pod
-//! finds the handler the way the program declared it.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
@@ -36,18 +27,13 @@ pub struct NoHandler(());
 /// such as a database. It is the default, so `Deployment` alone is one.
 pub struct Image(());
 
-/// The port an HTTP handler is served on, unless the workload says another.
 const HTTP_PORT: u16 = 8080;
-/// The path the readiness probe asks, unless the workload says another.
 const READY_PATH: &str = "/ready";
 
-/// What every workload has, whatever its kind and code.
 #[doc(hidden)]
 pub struct Parts {
     declaration: Declaration,
-    /// The image of a workload whose code was built elsewhere.
     image: Option<String>,
-    /// How this program is built into the image its handler runs in.
     build: RustImage,
     env: BTreeMap<String, Variable>,
     command: Vec<String>,
@@ -58,13 +44,10 @@ pub struct Parts {
     read_maps: BTreeSet<String>,
     user: Option<i64>,
     writable: bool,
-    /// What its code is given, once a namespace has completed it.
     given: Option<Given>,
-    /// Where it runs, once a namespace has completed it.
     placed: Option<Placed>,
 }
 
-/// What a workload's companions need from the namespace it was added to.
 struct Placed {
     namespace: Namespace,
     labels: Value,
@@ -94,7 +77,6 @@ impl Parts {
         self.declaration.id()
     }
 
-    /// What its code is given, or why it has nothing yet.
     fn given(&self) -> Result<Given> {
         self.given.clone().ok_or_else(|| {
             Error::invalid(
@@ -142,7 +124,6 @@ pub struct Deployment<B = Image> {
     rollout: Rollout,
 }
 
-/// What a Deployment's code is.
 enum Handler<B> {
     Serve(runtime::Serve<B>),
     Run(runtime::Process<B>),
@@ -163,7 +144,6 @@ pub trait Returns: Sized + 'static {
 #[doc(hidden)]
 pub type Code<T, B> = Box<dyn FnOnce(B) -> LocalBoxFuture<'static, Result<T>> + Send>;
 
-/// How a pod runs a Deployment's handler.
 #[doc(hidden)]
 pub struct Kinds<B>(Handler<B>);
 
@@ -400,7 +380,6 @@ impl<B> Job<B> {
     }
 }
 
-/// Methods every workload has.
 macro_rules! common {
     ($($kind:ident),+) => {$(
         impl<B> $kind<B> {
@@ -506,30 +485,22 @@ macro_rules! common {
 
 common!(Deployment, Job, CronJob);
 
-/// What a namespace needs of a workload. Sealed: only the three kinds have it.
 #[doc(hidden)]
 pub trait Kind: ObjectKind + Send {
     fn parts(&self) -> &Parts;
     fn parts_mut(&mut self) -> &mut Parts;
-    /// What its code is given, as the deployer grants it.
     fn grants(cx: &Scope) -> Result<Given>;
-    /// Whether its code is this program, built into its image.
     fn rust(&self) -> bool;
-    /// The port of its Service.
     fn port(&self) -> Option<u16> {
         None
     }
-    /// A long-running process with no network check: it marks itself ready.
     fn reports_ready(&self) -> bool {
         false
     }
-    /// What the program's other workloads in its namespace wait for.
     fn runs_first(&self) -> bool {
         false
     }
-    /// The object around the pod template.
     fn render(&self, name: &str, template: Value, dev: bool) -> Result<Value>;
-    /// The name and port a caller reaches it at.
     fn endpoint(&self) -> Result<(String, u16)> {
         bail!("{} has no Service", self.parts().id())
     }
@@ -558,9 +529,6 @@ pub trait Runs {
     fn workload(self, stack: &spelter::StackInfo) -> Self::Workload;
 }
 
-// Report what ns.add was given, not the bound inside: a Deployment
-// without code would otherwise be reported as bindings a pod cannot be
-// given.
 #[diagnostic::do_not_recommend]
 impl<D: Declare> Runs for D
 where
@@ -640,8 +608,6 @@ impl Kind for Deployment<Image> {
     }
 }
 
-/// A Deployment's name and port, which callers use. One without a port
-/// has no Service.
 fn endpoint(deployment: &impl Kind) -> Result<(String, u16)> {
     let id = deployment.parts().id();
     match deployment.port() {
@@ -753,9 +719,6 @@ macro_rules! resource_items {
     };
 }
 
-/// A workload is one Kubernetes object, managed like any other. Its
-/// ServiceAccount, its Role and RoleBinding when it reads ConfigMaps
-/// through the API, and its Service when it has a port, go with it.
 macro_rules! resources {
     ($($kind:ident),+) => {$(
         impl<B: Bindings<Pod>> Resource for $kind<B> {
@@ -779,7 +742,6 @@ macro_rules! resources {
 resources!(Deployment, Job, CronJob);
 
 impl<B: Bindings<Pod>> Deployment<B> {
-    /// What the pod runs: the routes on the Service's port, or the process.
     fn code(self) -> Option<Run> {
         let port = Kind::port(&self).unwrap_or(HTTP_PORT);
         let ready = self.rollout.ready.unwrap_or_else(|| READY_PATH.into());
@@ -860,8 +822,6 @@ impl Namespace {
             Err(error) => {
                 let error = error.context(added);
                 self.cx.on_settle(move || Err(error));
-                // Callers are told what is wrong here, not that the
-                // workload they bind is missing.
                 let service = port.and_then(|port| self.service(&id, &dns(&id), port).ok());
                 Deployed {
                     workload: self.cx.reference::<Object>(&id),
@@ -874,23 +834,16 @@ impl Namespace {
         }
     }
 
-    /// Check a workload and declare it once the program has finished.
     #[track_caller]
     fn place<W: Workload>(&self, workload: W, added: &str) -> Result<Deployed> {
         let id = workload.parts().id().to_owned();
         let name = crate::namespace::named("workload", &id)?;
-        // Before a workload was built from a handler, its object had the ID
-        // `{id}/Workload`. A stack deployed then moves to this ID by itself,
-        // and its companions, whose IDs did not change, stay where they are.
         let mut workload = workload.renamed_from(format!("{id}/Workload"));
-        // What is completed at the settle step keeps this source location.
         let scope = at_caller(&self.cx);
         self.note(&workload);
         let (rust, port, ready) = (workload.rust(), workload.port(), workload.reports_ready());
         let first = workload.runs_first();
         let given = W::grants(&self.cx);
-        // The declared types that bindings named as Service<T>, for a
-        // Service that is missing at the end.
         let named = crate::bindings::named_services();
         let given = given?;
         self.catalog.lock().unwrap().named.extend(named);
@@ -912,7 +865,6 @@ impl Namespace {
         }
         let handle = self.cx.reference::<Object>(&id);
         if rust {
-            // The pod runs this program, which finds its handler by this ID.
             for (variable, value) in [
                 (spelter::FUNCTION_ENV, handle.id()),
                 (spelter::STAGE_ENV, self.cx.stage()),
@@ -938,7 +890,6 @@ impl Namespace {
         let ns = self.clone();
         let added = added.to_owned();
         self.cx.on_settle(move || {
-            // The pod needs only the handler. Its object is the deployer's.
             if !scope.is_runtime() {
                 let catalog = ns.catalog.lock().unwrap();
                 complete(&mut workload, &ns, given, accesses, &catalog)
@@ -956,7 +907,6 @@ impl Namespace {
         })
     }
 
-    /// Register the Service of the workload `id`, which goes with it.
     fn service(&self, id: &str, name: &str, port: u16) -> Result<Handle<Object>> {
         let service = self.cx.scope(id).reference::<Object>("Service");
         let mut catalog = self.catalog.lock().unwrap();
@@ -1008,8 +958,6 @@ impl Namespace {
     }
 }
 
-/// Resolve what a workload binds against everything its namespace
-/// declared, and give it its manifest.
 fn complete<K: Kind>(
     workload: &mut K,
     ns: &Namespace,
@@ -1051,8 +999,6 @@ fn complete<K: Kind>(
         .clone()
         .into_iter()
         .map(|(key, value)| match value {
-            // A rotated generated Secret has a new name. Pods that read
-            // it change with it, so Deployments roll and Jobs run again.
             Variable::Secret {
                 name,
                 key: secret_key,
@@ -1099,8 +1045,6 @@ fn complete<K: Kind>(
     if let Some(digest) = config_digest {
         template["metadata"]["annotations"]["spelter.run/config"] = json!(digest);
     }
-    // Programs and libraries write temporary files. The root stays
-    // read-only, and the scratch space goes with the pod.
     mount(&mut template, "tmp", "/tmp", json!({}));
     let dev = matches!(ns.cx.phase(), spelter::Phase::Dev);
     let reports_ready = rust && workload.reports_ready();
@@ -1122,18 +1066,14 @@ fn complete<K: Kind>(
     Ok(())
 }
 
-/// Declare the objects that go with a workload, below its ID.
 fn companions<K: Kind>(workload: &K, cx: &Scope, this: &Handle<K>) {
     let parts = workload.parts();
     let Some(Placed { namespace, labels }) = &parts.placed else {
-        // A running pod declares no objects.
         return;
     };
     let name = dns(parts.id());
     let below = cx.scope(parts.id());
     let declare = |id: &str, object: Value, after: Vec<Output<String>>| {
-        // A mistake here is one in the namespace's own objects, which the
-        // workload's completion already checked.
         if let Err(error) = namespace.object(&below, id, object, after) {
             cx.on_settle(move || Err(error));
         }
@@ -1182,17 +1122,12 @@ fn companions<K: Kind>(workload: &K, cx: &Scope, this: &Handle<K>) {
 }
 
 impl Parts {
-    /// Wire the binding requests that need no other declaration: injected
-    /// variables, ConfigMap reads, the wiring table and generated keys.
-    /// Return each binding's access, to resolve once the namespace is complete.
     #[track_caller]
     fn request(&mut self, bindings: &Given, ns: &Namespace) -> Result<Vec<(String, Access)>> {
         if self.env.keys().any(|key| key.starts_with("SPELTER_")) {
             bail!("SPELTER_ environment variables are reserved for pod bindings");
         }
         let grants = bindings.static_grants::<Pod>()?;
-        // A typed Rust binding and a third-party image can request the
-        // same key. Resolve it once in the namespace, before wiring either.
         let generated = grants
             .values()
             .flat_map(|grant| &grant.allow)
@@ -1279,9 +1214,6 @@ impl Parts {
         Ok(accesses)
     }
 
-    /// Resolve names against everything the program declared in the
-    /// namespace: targets and dependencies for the graph, and a digest of
-    /// managed ConfigMaps so that a change rolls the workload.
     fn link(
         &mut self,
         bindings: &mut Given,
@@ -1318,7 +1250,6 @@ impl Parts {
                         self.dependencies.push(handle.name.clone());
                     }
                 }
-                // A key defined with secret_key! names an existing Secret.
                 Access::SecretKey { name, .. } => {
                     if let Some(source) = catalog.secrets.get(&name) {
                         bindings.target(&field, &source.handle)?;
@@ -1400,8 +1331,6 @@ fn key_source<'a, R: Resource>(
     Ok(source)
 }
 
-/// A managed ConfigMap, nothing for a borrowed one, or an error for a name
-/// that the namespace neither declares nor borrows.
 fn config_source<'a>(
     who: &str,
     name: &str,
@@ -1423,8 +1352,6 @@ fn config_source<'a>(
     ))
 }
 
-/// Say whether an unknown name is probably a typo of something declared in
-/// the namespace, or an object that someone else manages.
 fn missing<'a>(
     who: &str,
     kind: &str,
@@ -1488,14 +1415,10 @@ impl Variable {
     }
 }
 
-/// How often kubelet checks readiness. Deployments wait one more second.
 const PROBE_SECONDS: u32 = 2;
 const RUNTIME_VOLUME: &str = "spelter-runtime";
 const RUNTIME_DIRECTORY: &str = "/run/spelter";
 
-/// A process has no port to probe. It creates a file once what it is
-/// given has connected and its code has started, and kubelet checks that
-/// file by running the same program.
 fn runtime_readiness(template: &mut Value, dev: bool) {
     let container = &mut template["spec"]["containers"][0];
     container["readinessProbe"] = json!({
@@ -1530,8 +1453,6 @@ fn mount(template: &mut Value, volume: &str, path: &str, empty_dir: Value) {
         .push(json!({"name":volume,"emptyDir":empty_dir}));
 }
 
-/// A type's name as a program writes it: each path without its modules,
-/// as `Deployment<Redirect>` for `spelter_kubernetes::workload::Deployment<links::redirect::Redirect>`.
 pub(crate) fn plain(name: &str) -> String {
     let mut out = String::new();
     let mut word = String::new();
@@ -1549,8 +1470,6 @@ pub(crate) fn plain(name: &str) -> String {
     out
 }
 
-/// Pod labels and selectors. The common name label alone is shared with
-/// charts and other releases. Spelter's own labels keep their pods out.
 fn labels(cx: &Scope, name: &str) -> Value {
     json!({
         "app.kubernetes.io/name":name,
@@ -1560,8 +1479,6 @@ fn labels(cx: &Scope, name: &str) -> Value {
     })
 }
 
-/// A label value of at most 63 characters. Names that do not fit keep a
-/// readable prefix and a digest, as dns() does for object names.
 fn label_value(value: &str) -> String {
     let valid = value.len() <= 63
         && value
@@ -1592,7 +1509,6 @@ fn label_value(value: &str) -> String {
     }
 }
 
-/// A Deployment around the pod template, with its Service port and probe.
 fn rollout(
     rollout: &Rollout,
     port: Option<u16>,
@@ -1620,9 +1536,6 @@ fn rollout(
         bail!("declare a port for the readiness check");
     }
     // Pod Ready transition timestamps have whole-second precision.
-    // Without the extra second, a crashing process can count as
-    // available before a single probe interval has elapsed. Local dev
-    // sessions trade that extra soak window for faster rollout feedback.
     const MIN_READY: u32 = PROBE_SECONDS + 1;
     if rollout.progress_deadline_seconds <= MIN_READY {
         bail!("progress deadline must exceed {MIN_READY} seconds");

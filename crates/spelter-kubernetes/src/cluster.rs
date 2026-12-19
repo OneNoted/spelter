@@ -48,7 +48,6 @@ type NamespaceCache = Mutex<(u64, BTreeMap<String, Arc<OnceCell<bool>>>)>;
 pub(crate) struct Session {
     pub destination: String,
     pub(crate) client: Client,
-    /// How many requests the client has sent.
     requests: Arc<std::sync::atomic::AtomicU64>,
     discovery: Mutex<Discovery>,
     namespaces: NamespaceCache,
@@ -67,8 +66,6 @@ pub struct Kubernetes {
     path: Option<PathBuf>,
     #[cfg(not(spelter_function))]
     session: Arc<OnceCell<Session>>,
-    /// Reads of a namespace in flight, which every deletion in it asked
-    /// about at the same time shares.
     #[cfg(not(spelter_function))]
     pub(crate) reads: crate::contents::Reads,
     pub(crate) timeout: Duration,
@@ -182,8 +179,6 @@ impl Kubernetes {
             .await
     }
 
-    /// How many requests this provider's client has sent to the API
-    /// server, to measure what a plan costs.
     #[doc(hidden)]
     pub async fn requests(&self) -> Result<u64> {
         Ok(self
@@ -197,8 +192,6 @@ impl Kubernetes {
         if config.accept_invalid_certs || config.cluster_url.scheme_str() != Some("https") {
             bail!("Kubernetes requires a verified HTTPS endpoint");
         }
-        // Pin the API endpoint and trust roots. Do not copy credentials,
-        // kubeconfig paths or URL query parameters to plans or state.
         let origin = config
             .cluster_url
             .authority()
@@ -219,9 +212,6 @@ impl Kubernetes {
         Ok(destination)
     }
 
-    /// Verify that the runtime about to receive an archive serves the same
-    /// cluster as the kubeconfig client, even if a context was renamed.
-    /// Cached per session because the session's context and endpoint are fixed.
     pub(crate) async fn kind_cluster(&self) -> Result<(Kind, String)> {
         let session = self.session().await?;
         session
@@ -265,7 +255,6 @@ impl Kubernetes {
             .cloned()
     }
 
-    /// Nodes belonging to this session's kind cluster, cached per session.
     pub(crate) async fn kind_nodes(&self) -> Result<(Kind, String, Vec<String>)> {
         let (kind, name) = self.kind_cluster().await?;
         let session = self.session().await?;
@@ -360,7 +349,6 @@ impl Kubernetes {
         let api = Api::<CustomResourceDefinition>::all(self.session().await?.client.clone());
         Ok(api.get_opt(name).await?.is_some())
     }
-    /// The architecture of each node, as kubelet reports it. Cached per session.
     pub(crate) async fn node_architectures(&self) -> Result<Vec<String>> {
         let session = self.session().await?;
         session
@@ -398,7 +386,6 @@ impl Kubernetes {
     }
 }
 
-/// Counts the requests a client sends.
 #[cfg(not(spelter_function))]
 struct Counted(Arc<std::sync::atomic::AtomicU64>);
 

@@ -1,7 +1,3 @@
-//! Project requested Kubernetes access from the very manifests sent to the
-//! API. Do not infer privileges from a role's name or a client type. Admission
-//! webhooks, cluster roles bound by other owners and network reachability
-//! outside this stack are not part of this report.
 use serde_json::{Value, json};
 use spelter::{Description, Inspection};
 
@@ -54,8 +50,6 @@ fn references(container: &Value) -> Vec<Value> {
         .collect()
 }
 
-// Preserve complete sets for authorization. Matching only elements by
-// name hides new recipients or grants introduced by a different manager.
 fn authorization(m: &Value) -> Option<Value> {
     match (m["apiVersion"].as_str()?, m["kind"].as_str()?) {
         ("rbac.authorization.k8s.io/v1", "Role" | "ClusterRole") => {
@@ -94,8 +88,7 @@ fn authorization(m: &Value) -> Option<Value> {
     }
 }
 
-// Canonicalize protocol and direction defaults without dropping rules
-// or peers. An empty egress list with an explicit Egress type denies all.
+// An empty egress list with an explicit Egress type denies all.
 fn network_policy(spec: &Value) -> Value {
     if !spec.is_object() {
         return spec.clone();
@@ -134,7 +127,6 @@ fn network_policy(spec: &Value) -> Value {
 }
 
 // Kubernetes defaults these fields on both dry runs and persisted objects.
-// Hooks and probes can execute a command independently of the entry point.
 fn handler_defaults(handler: &mut Value) {
     if handler["httpGet"].is_object() {
         let get = &mut handler["httpGet"];
@@ -207,10 +199,8 @@ fn executable_fields(container: &Value) -> Value {
     item
 }
 
-/// Drop empty lists and maps, and nulls, at every depth. The API server
-/// writes an empty list or map as nothing at all, or as null where its
-/// field is not optional, so a program that declares one and an object
-/// that has none are the same.
+/// The API server writes an empty list or map as nothing at all, or as
+/// null where its field is not optional.
 fn pruned(value: Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
@@ -242,11 +232,6 @@ fn token_volume() -> Value {
             "path":"namespace"}]}}]}})
 }
 
-/// The admitted projection of a pod without what Kubernetes' own
-/// ServiceAccount admission plugin adds to it, when the program's
-/// projection `declared` did not turn that off: the token volume, exactly
-/// as the plugin writes it, and its read-only mount in each container. A
-/// pod template is not admitted this way: its pods are.
 pub(crate) fn without_token(manifest: &Value, declared: Option<&Value>, admitted: &mut Value) {
     if manifest["apiVersion"] != "v1"
         || manifest["kind"] != "Pod"
@@ -288,10 +273,6 @@ pub(crate) fn without_token(manifest: &Value, declared: Option<&Value>, admitted
     *admitted = pruned(admitted.clone());
 }
 
-// Compare the entry point as well as its authority. A webhook that changes
-// executable code without changing a single grant still changes who has it.
-// This projection is for admission and drift. Image and command updates
-// belong in the plan's inputs, not in the runtime permissions allowlist.
 pub(crate) fn admission_fields(m: &Value) -> Option<Value> {
     projection(m).map(pruned)
 }
@@ -301,8 +282,6 @@ fn projection(m: &Value) -> Option<Value> {
         return Some(auth);
     }
     if m["apiVersion"] == "v1" && m["kind"] == "ConfigMap" {
-        // A consumer can mount the entire map. Extra keys change the
-        // program's configuration even when all requested keys match.
         let mut contents = json!({"immutable": m["immutable"].as_bool().unwrap_or(false)});
         for key in ["data", "binaryData"] {
             if m[key].as_object().is_some_and(|fields| !fields.is_empty()) {
@@ -319,8 +298,6 @@ fn projection(m: &Value) -> Option<Value> {
         }
     }
     if m["apiVersion"] == "v1" && m["kind"] == "Service" {
-        // A server-allocated ClusterIP or node port is not a request for
-        // new exposure. A changed type, selector or port set is.
         let spec = &m["spec"];
         let mut service = select(
             spec,
@@ -374,8 +351,6 @@ fn projection(m: &Value) -> Option<Value> {
         .or_else(|| spec["serviceAccount"].as_str())
         .unwrap_or("default");
     routes["account"] = json!(account);
-    // Keep diagnostic paths keyed by name, and separately retain startup
-    // order. Sorting init containers by name would mask a changed sequence.
     if let Some(init) = spec["initContainers"].as_array() {
         routes["initOrder"] = init.iter().map(|c| c["name"].clone()).collect();
     }
@@ -383,8 +358,7 @@ fn projection(m: &Value) -> Option<Value> {
         for container in spec[field].as_array().into_iter().flatten() {
             let name = container["name"].as_str()?;
             let mut item = executable_fields(container);
-            // Order matters for $(NAME) expansion, and literal variables can
-            // also select the command, service, or credential to use.
+            // Order matters for $(NAME) expansion.
             let mut env = Vec::new();
             for mut var in container["env"].as_array().into_iter().flatten().cloned() {
                 if var["valueFrom"].is_null() && var["value"].is_null() {
@@ -459,7 +433,6 @@ fn pod(template: &Value, description: &mut Description) -> Value {
                         "resources",
                     ],
                 );
-                // CPU and memory tuning do not change resource claims.
                 if let Some(resources) = container.get("resources") {
                     item["resources"] = select(resources, &["claims"]);
                 }
@@ -536,10 +509,6 @@ mod tests {
     use super::*;
 
     #[test]
-    /// Finding 17 of the guarantee review: a bare pod with the service
-    /// account's token, and one that declares empty lists, deploy. What
-    /// the ServiceAccount plugin adds, exactly, is Kubernetes' own; a
-    /// changed copy of it, or a pod that turned the token off, is not.
     fn a_bare_pod_is_what_kubernetes_admits() {
         let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"runner"},
             "spec":{"containers":[{"name":"c","image":"alpine","volumeMounts":[]}],"volumes":[]}});
@@ -562,13 +531,11 @@ mod tests {
         let mut off = pod.clone();
         off["spec"]["automountServiceAccountToken"] = json!(false);
         assert_ne!(admission_fields(&off), Some(admitted(&live, &off)));
-        // An empty list the server drops is the same as none.
         let role = json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
             "metadata":{"name":"reader"},"rules":[]});
         let mut stored = role.clone();
         stored.as_object_mut().unwrap().remove("rules");
         assert_eq!(admission_fields(&role), admission_fields(&stored));
-        // Or as null, where the field is not optional.
         stored["rules"] = Value::Null;
         assert_eq!(admission_fields(&role), admission_fields(&stored));
     }

@@ -22,8 +22,6 @@
 //! image tools and cluster credentials out of the pod's binary, and the
 //! provider tells each pod which workload it is through `SPELTER_FUNCTION`.
 
-// A pod's program builds its declarations and never reads them: it only
-// looks for the workload it is.
 #![cfg_attr(spelter_function, allow(dead_code))]
 
 mod bindings;
@@ -65,9 +63,6 @@ mod rollout;
 
 spelter::manages!(Kubernetes: Object, Delivery, RandomSecret);
 
-/// The SHA-256 of `bytes`, in hex: the same digest a deploy records for an
-/// artifact. Uses the hardware-accelerated digest in deployer builds and
-/// pure-Rust `sha2` inside pod binaries where `ring` is not linked.
 #[cfg(not(spelter_function))]
 fn sha(bytes: &[u8]) -> String {
     spelter::Artifact::content_digest(bytes)

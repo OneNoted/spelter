@@ -1,5 +1,3 @@
-//! Roll out a Deployment: report a container that cannot start, and hand
-//! its pods over when a changed selector replaces it.
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::{
@@ -26,34 +24,11 @@ pub(crate) fn rolling_deployment(manifest: &Manifest) -> bool {
     deployment(manifest) && manifest.as_json()["spec"]["strategy"]["type"] != "Recreate"
 }
 
-/// Restart counts of a Deployment's current containers, by pod UID and
-/// container name, taken before a write. Only later restarts count, and
-/// a new revision's pods start from zero.
 pub(crate) type Restarts = BTreeMap<(String, String), i32>;
 
 impl Kubernetes {
-    // A Deployment's selector is fixed, so changing it replaces the
-    // Deployment, deleting the old one first. The old pods then:
-    //
-    //   old        new        new ready            new never ready
-    //   rolling    rolling    serve until then     keep serving, deploy fails
-    //   rolling    recreate   stop before it starts; nothing serves if it fails
-    //   recreate   any        stop with the old Deployment, before the new starts
-    //
-    // The engine says when a replacement follows (`DeleteReason::MakingWay`).
-    // A rolling Deployment is then deleted without its ReplicaSets, which keep
-    // running without a controller (`left_behind`). Every apply of a
-    // Deployment of that name releases them, whatever its strategy, so a
-    // deploy stopped at any point converges on the next. A Deployment that is
-    // removed, or whose stage is destroyed, takes its pods with it, and so
-    // does any later delete of that name. A new Deployment that leaves its
-    // count to kubectl or an autoscaler starts with as many pods as they ran,
-    // so an autoscaled workload keeps its capacity through the change.
+    // A Deployment's selector is fixed.
 
-    /// The ReplicaSets that a deleted Deployment of this name left running:
-    /// no controller, the owner and stack annotations that the Deployment
-    /// controller copied from this stack's Deployment, and the name it
-    /// gives them. Another stack's leftovers in the namespace are its own.
     pub(crate) async fn left_behind(
         &self,
         manifest: &Manifest,
@@ -87,8 +62,6 @@ impl Kubernetes {
         Ok((api, sets))
     }
 
-    /// Delete these ReplicaSets and their pods, and with `wait`, wait until
-    /// the pods have stopped.
     pub(crate) async fn release(
         &self,
         manifest: &Manifest,
@@ -126,7 +99,6 @@ impl Kubernetes {
         .await
     }
 
-    /// The pods of a Deployment's current revision that are not being removed.
     pub(crate) async fn revision_pods(
         &self,
         manifest: &Manifest,
@@ -147,13 +119,11 @@ impl Kubernetes {
         let pods =
             crate::logs::controlled_pods(client, namespace, "Deployment", uid.clone(), current);
         let pods = pods.await.map_err(classify)?.into_iter();
-        // A pod being removed, for example by a scale-down, stops on purpose.
         Ok(pods
             .filter(|pod| pod.metadata.deletion_timestamp.is_none())
             .collect())
     }
 
-    /// Restart counts before a write to this Deployment.
     pub(crate) async fn restarts(
         &self,
         manifest: &Manifest,
@@ -177,8 +147,6 @@ impl Kubernetes {
         Ok(counts)
     }
 
-    /// A container that exits during a rollout does not become healthy by
-    /// waiting for the progress deadline. Report its exit and last output.
     pub(crate) async fn check_containers(
         &self,
         manifest: &Manifest,
@@ -195,9 +163,6 @@ impl Kubernetes {
         Ok(())
     }
 
-    /// Why a Job failed: Kubernetes' reason, and what one of its containers
-    /// wrote before it stopped, as a rollout reports a Deployment's. A pod
-    /// whose program fails as it starts says so there.
     pub(crate) async fn failed_job(
         &self,
         manifest: &Manifest,
@@ -224,8 +189,6 @@ impl Kubernetes {
         }
     }
 
-    /// The first container among `pods` that stopped with an error, or
-    /// restarted since `baseline`: how it stopped, and its last lines.
     async fn stopped(
         &self,
         manifest: &Manifest,
@@ -269,10 +232,6 @@ impl Kubernetes {
     }
 }
 
-/// The last lines a container wrote in the run that stopped. That is the
-/// current run while it is still the one that stopped, and the previous
-/// one once kubelet has started it again, which can happen between reading
-/// its status and reading its log.
 async fn last_lines(pods: &Api<Pod>, pod: &str, status: &ContainerStatus, current: bool) -> String {
     use kube::api::LogParams;
     let read = |previous| LogParams {
@@ -283,12 +242,6 @@ async fn last_lines(pods: &Api<Pod>, pod: &str, status: &ContainerStatus, curren
         ..Default::default()
     };
     let output = if current {
-        // Give containerd a moment to flush the stopped container's last
-        // lines. Then read the current run, and only afterwards look for a
-        // restart: if kubelet started the container again at any point up
-        // to that look, what was read may be the new run's, and the run
-        // that stopped is now the previous one. Looking first would leave a
-        // moment after it in which a restart goes unseen.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let output = pods.logs(pod, &read(false)).await.unwrap_or_default();
         let restarted = pods.get(pod).await.ok().and_then(|pod| {

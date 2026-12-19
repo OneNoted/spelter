@@ -1,5 +1,3 @@
-//! An isolated kind session. Only the parent owns the cluster, credentials
-//! and state. Rebuilt programs supply closed declarations, not apply commands.
 use std::{env, path::PathBuf, process::Stdio, time::Duration};
 
 use serde_json::Value;
@@ -56,9 +54,6 @@ fn reusable_cluster_name() -> Result<Option<String>> {
     Ok(Some(name))
 }
 
-/// The ConfigMap, in `kube-system`, that says `cargo spelter dev` made a
-/// cluster. A dev session deploys into a cluster and destroys what it
-/// deployed, so it reuses only a cluster made for that.
 const MADE_BY_DEV: &str = "spelter-dev-cluster";
 
 impl Cluster {
@@ -394,14 +389,6 @@ impl Service {
     }
 }
 
-/// Keep the user's loopback port open across rollouts while `kubectl
-/// port-forward` is replaced by one to the newly rolled pods.
-///
-/// Between a pod stopping and the switch to the forward for its
-/// replacement, a connection through the old forward is closed without an
-/// answer. A request is sent again after the switch only if that can do
-/// no harm: see [`repeatable`]. Everything else is passed through as it
-/// comes, in both directions at once.
 struct ForwardProxy {
     port: u16,
     upstream: tokio::sync::watch::Sender<(u64, std::net::SocketAddr)>,
@@ -442,10 +429,6 @@ impl Drop for ForwardProxy {
     }
 }
 
-/// Whether what a client sent first is a whole request that may be sent a
-/// second time: a GET, HEAD or OPTIONS whose headers are complete and end
-/// what was sent. A request with a body, one still arriving, or one that
-/// changes something is sent once.
 fn repeatable(sent: &[u8]) -> bool {
     [&b"GET "[..], b"HEAD ", b"OPTIONS "]
         .iter()
@@ -454,7 +437,6 @@ fn repeatable(sent: &[u8]) -> bool {
         && sent.windows(4).filter(|w| w == b"\r\n\r\n").count() == 1
 }
 
-/// Wait for the forward to be switched away from `generation`, for at
 /// most two seconds.
 async fn switched(
     rx: &mut tokio::sync::watch::Receiver<(u64, std::net::SocketAddr)>,
@@ -477,8 +459,6 @@ async fn proxy_connection(
     mut rx: tokio::sync::watch::Receiver<(u64, std::net::SocketAddr)>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // What the client sends first, if it sends at once. A protocol where
-    // the server speaks first sends nothing here.
     let mut sent = vec![0u8; 16 * 1024];
     let length = match timeout(Duration::from_millis(50), client.read(&mut sent)).await {
         Ok(Ok(0)) | Ok(Err(_)) => return,
@@ -491,8 +471,6 @@ async fn proxy_connection(
     for attempt in 0..2 {
         let (generation, addr) = *rx.borrow_and_update();
         let last = attempt == 1;
-        // A connection that is refused has taken nothing: any request may
-        // go to the next forward.
         let Ok(mut backend) = tokio::net::TcpStream::connect(addr).await else {
             if last || !switched(&mut rx, generation).await {
                 return;
@@ -506,9 +484,6 @@ async fn proxy_connection(
             continue;
         }
         if again {
-            // The old pod may have stopped just before the rollout switched
-            // the forward: it then closes without a byte. Only a request
-            // that may be sent twice waits to see.
             match backend.read(&mut reply).await {
                 Ok(length) if length > 0 => {
                     if client.write_all(&reply[..length]).await.is_err() {
@@ -606,9 +581,6 @@ async fn session(
         if !cluster.reusable {
             return error;
         }
-        // Nothing here deletes what it cannot show to be this session's.
-        // What an earlier session left, killed before it could clean up,
-        // is refused like anything else that exists already.
         error.context(format!(
             "deploying into the reused kind cluster {name}. If a dev session that was killed left objects there, delete the cluster with `kind delete cluster --name {name}` and start again",
             name = cluster.name
@@ -720,21 +692,16 @@ mod tests {
         assert!(repeatable(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n"));
         assert!(repeatable(b"HEAD /a HTTP/1.1\r\n\r\n"));
         assert!(repeatable(b"OPTIONS * HTTP/1.1\r\n\r\n"));
-        // It changes something.
         assert!(!repeatable(b"POST / HTTP/1.1\r\ncontent-length: 0\r\n\r\n"));
         assert!(!repeatable(b"DELETE /a HTTP/1.1\r\n\r\n"));
-        // Its headers are still arriving, or more follows them.
         assert!(!repeatable(b"GET / HTTP/1.1\r\nhost: x\r\n"));
         assert!(!repeatable(
             b"GET / HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n"
         ));
         assert!(!repeatable(b"GET / HTTP/1.1\r\n\r\nbody"));
-        // The server speaks first.
         assert!(!repeatable(b""));
     }
 
-    /// A backend that reads a request with a `content-length` body and
-    /// answers with the number of body bytes it read.
     async fn counting(listener: TcpListener, requests: Arc<AtomicUsize>) {
         while let Ok((mut stream, _)) = listener.accept().await {
             let requests = requests.clone();
@@ -779,8 +746,6 @@ mod tests {
         }
     }
 
-    /// A backend as a forward to a pod that has stopped: it takes the
-    /// request and closes without a byte.
     async fn gone(listener: TcpListener, requests: Arc<AtomicUsize>) {
         while let Ok((mut stream, _)) = listener.accept().await {
             let requests = requests.clone();
