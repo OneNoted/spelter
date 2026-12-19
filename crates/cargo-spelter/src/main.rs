@@ -497,14 +497,15 @@ fn run() -> io::Result<ExitCode> {
             .iter()
             .take_while(|a| *a != "--")
             .any(|a| a == "--prepare" || a == "--help" || a == "-h");
-    let (exe, prebuilt_wasm, prebuilt_kube) = if is_dev && project.worker {
-        let (exe, wasm) = build_worker_dev(&project)?;
-        (exe, wasm, None)
-    } else if is_dev && project.kubernetes {
-        let (exe, kube) = build_kubernetes_dev(&project)?;
-        (exe, None, kube)
+    let (exe, prebuilt) = if is_dev && (project.worker || project.kubernetes) {
+        build_dev(&project)?
     } else {
-        (build(&project)?, None, None)
+        (build(&project)?, None)
+    };
+    let (prebuilt_wasm, prebuilt_kube) = if project.worker {
+        (prebuilt, None)
+    } else {
+        (None, prebuilt)
     };
     let mut stack = Command::new(exe);
     stack
@@ -533,86 +534,26 @@ fn run() -> io::Result<ExitCode> {
     Ok(ExitCode::from(stack.status()?.code().unwrap_or(1) as u8))
 }
 
-/// Compile the native stack binary and its Worker Wasm binary in parallel on
-/// `cargo spelter dev`. Any Wasm failure is ignored here so the stack binary's
-/// own builder re-runs and prints its crate-level diagnostic.
-fn build_worker_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
-    let bin = project.entry.binary().to_owned();
-    let mut wasm_cmd = project.worker_build()?;
-    let mut wasm_child = wasm_cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok();
-    let stdout = wasm_child.as_mut().and_then(|child| child.stdout.take());
-    let reader = stdout.map(|out| {
-        std::thread::spawn(move || {
-            let mut module = None;
-            for line in io::BufReader::new(out)
-                .lines()
-                .map_while(std::result::Result::ok)
-            {
-                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
-                    continue;
-                };
-                if message["reason"] == "compiler-artifact"
-                    && message["target"]["name"] == bin.as_str()
-                    && message["target"]["kind"][0] == "bin"
-                    && let Some(files) = message["filenames"].as_array()
-                {
-                    module = files
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(PathBuf::from)
-                        .find(|path| path.extension().is_some_and(|e| e == "wasm"));
-                }
-            }
-            module
-        })
-    });
-    let exe = match build(project) {
-        Ok(exe) => exe,
-        Err(err) => {
-            if let Some(child) = wasm_child.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            if let Some(handle) = reader {
-                let _ = handle.join();
-            }
-            return Err(err);
-        }
-    };
-    let wasm = match (wasm_child, reader) {
-        (Some(mut child), Some(handle)) => {
-            let ok = child.wait().is_ok_and(|status| status.success());
-            let path = handle.join().ok().flatten();
-            ok.then_some(path).flatten()
-        }
-        _ => None,
-    };
-    Ok((exe, wasm))
-}
-
-/// Compile the native stack binary and its Linux musl pod binary in parallel on
-/// `cargo spelter dev`. Any musl failure is ignored here so the stack binary's
-/// own builder re-runs and prints its crate-level diagnostic.
-fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
-    let Some(mut kube_cmd) = project.kubernetes_build()? else {
+fn build_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let wasm = project.worker;
+    let mut command = if wasm {
+        project.worker_build()?
+    } else if let Some(command) = project.kubernetes_build()? {
+        command
+    } else {
         return Ok((build(project)?, None));
     };
     let bin = project.entry.binary().to_owned();
-    let mut kube_child = kube_cmd
+    let mut runtime = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok();
-    let stdout = kube_child.as_mut().and_then(|child| child.stdout.take());
+    let stdout = runtime.as_mut().and_then(|child| child.stdout.take());
     let reader = stdout.map(|out| {
         std::thread::spawn(move || {
-            let mut executable = None;
+            let mut artifact = None;
             for line in io::BufReader::new(out)
                 .lines()
                 .map_while(std::result::Result::ok)
@@ -623,18 +564,25 @@ fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<Pa
                 if message["reason"] == "compiler-artifact"
                     && message["target"]["name"] == bin.as_str()
                     && message["target"]["kind"][0] == "bin"
-                    && let Some(path) = message["executable"].as_str()
                 {
-                    executable = Some(PathBuf::from(path));
+                    if wasm && let Some(files) = message["filenames"].as_array() {
+                        artifact = files
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(PathBuf::from)
+                            .find(|path| path.extension().is_some_and(|e| e == "wasm"));
+                    } else if !wasm && let Some(path) = message["executable"].as_str() {
+                        artifact = Some(PathBuf::from(path));
+                    }
                 }
             }
-            executable
+            artifact
         })
     });
     let exe = match build(project) {
         Ok(exe) => exe,
         Err(err) => {
-            if let Some(child) = kube_child.as_mut() {
+            if let Some(child) = runtime.as_mut() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -644,7 +592,7 @@ fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<Pa
             return Err(err);
         }
     };
-    let kube = match (kube_child, reader) {
+    let artifact = match (runtime, reader) {
         (Some(mut child), Some(handle)) => {
             let ok = child.wait().is_ok_and(|status| status.success());
             let path = handle.join().ok().flatten();
@@ -652,7 +600,7 @@ fn build_kubernetes_dev(project: &Project<'_>) -> io::Result<(PathBuf, Option<Pa
         }
         _ => None,
     };
-    Ok((exe, kube))
+    Ok((exe, artifact))
 }
 
 fn main() -> ExitCode {
