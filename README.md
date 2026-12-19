@@ -77,8 +77,8 @@ fn main() -> App {
 
 ## Try it
 
-Use a checkout of this repository and Rust 1.94.1 or later, the minimum the
-workspace declares. The suites and CI run on 1.96.1; nothing tests 1.94.1.
+Use a checkout of this repository and Rust 1.100.1 or later. The suites and
+CI run on that version, and the checkout selects it by itself.
 Install the command once or use a
 [checkout-local launcher](docs/stacks.md#run-a-stack-from-the-app).
 

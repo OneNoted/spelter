@@ -979,7 +979,7 @@ mod tests {
             .deploy(&opts)
             .await?;
         let deploy = Cli::parse_from(["app", "deploy", "--stage", "unit", "--yes"]);
-        execute(&mut original, deploy, false).await?;
+        let _ = execute(&mut original, deploy, false).await?;
         let before = original.export_state(&opts).await?;
         let kdf = &before.key.as_ref().unwrap().payload["kdf"];
         assert_eq!(kdf["algorithm"], "argon2id");
@@ -996,11 +996,11 @@ mod tests {
             )
         };
         let mut metadata = stack().program(|_| async { Ok(()) });
-        execute(&mut metadata, command(&[]), false).await?;
+        let _ = execute(&mut metadata, command(&[]), false).await?;
         let (source, wrapped) = metadata.state_protection(&opts).await?.unwrap();
         assert_eq!(source, "passphrase");
         assert!(wrapped > 0);
-        execute(
+        let _ = execute(
             &mut original,
             command(&["rewrap", "--yes", "--passphrase-env", VAR]),
             false,
@@ -1017,7 +1017,7 @@ mod tests {
             kdf["salt"],
             after.key.as_ref().unwrap().payload["kdf"]["salt"]
         );
-        execute(&mut next, command(&["rotate-key", "--yes"]), false).await?;
+        let _ = execute(&mut next, command(&["rotate-key", "--yes"]), false).await?;
         let rotated = next.export_state(&opts).await?;
         assert_ne!(rotated.key, after.key);
         for snapshot in [&before, &after, &rotated] {

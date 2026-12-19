@@ -19,7 +19,6 @@ note: required by a bound in `spelter::listed`
   --> src/registry.rs
    |
    | pub const fn listed<R, Position>()
-   |              ------ required by a bound in this function
 ...
    |     <R::Provider as Manages>::Kinds: Listed<R, Position>,
    |                                      ^^^^^^^^^^^^^^^^^^^ required by this bound in `listed`

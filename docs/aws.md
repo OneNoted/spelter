@@ -226,8 +226,8 @@ spelter-aws = { version = "0.1", features = ["invoke", "sqs"] }
 Without `sqs`, `spelter_aws::sqs` does not exist, and without `invoke`,
 neither does `lambda::Invoke`. The compiler says each is gated behind its
 feature, and those are the only errors: `#[derive(Bindings)]` adds none of
-its own for a field whose type is missing. Checked with Rust 1.96.1 and
-with 1.94.1, the workspace's `rust-version`.
+its own for a field whose type is missing. Checked with Rust 1.100.1, the
+workspace's `rust-version`.
 
 ```sh
 cargo run --locked -p jobs -- dev Submit

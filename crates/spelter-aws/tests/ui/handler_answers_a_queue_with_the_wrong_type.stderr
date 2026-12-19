@@ -31,8 +31,9 @@ help: the following other types implement trait `Answer<E, R>`
 note: required by a bound in `Function::handler`
   --> src/lambda/function.rs
    |
+   | impl Function {
+...
    |     pub fn handler<B, E, R, F, O>(self, handler: F) -> Function<B, E, R>
-   |            ------- required by a bound in this associated function
 ...
    |         O: Answer<E, R>,
    |            ^^^^^^^^^^^^ required by this bound in `Function::handler`

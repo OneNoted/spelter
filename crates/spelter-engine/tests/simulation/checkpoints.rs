@@ -487,11 +487,11 @@ fn single_field_edits_disclose_provider_work_or_leave_a_readable_refusal() -> Re
                 } else {
                     planned
                 };
-                let plan = planned.unwrap_or_else(|e| panic!("{e}: {:?}", &state.rows));
+                let plan = planned.unwrap_or_else(|e| panic!("{e}: {:?}", state.rows));
                 let change = plan.change("Item").unwrap();
                 let state = machine.snapshot();
                 let result = block_on(engine.deploy(&doc, &spelter_engine::ApprovePlanned))
-                    .unwrap_or_else(|e| panic!("{e}: {:?}, {plan}", &state.rows));
+                    .unwrap_or_else(|e| panic!("{e}: {:?}, {plan}", state.rows));
                 assert!(kept(change, result.action("Item"), false));
                 let done = machine.snapshot();
                 let issued = private

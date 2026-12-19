@@ -374,8 +374,8 @@ esac
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     };
     for (name, version) in [
-        ("rustc", "1.96.1"),
-        ("cargo", "1.96.1"),
+        ("rustc", "1.100.1"),
+        ("cargo", "1.100.1"),
         ("node", "v24.11.0"),
         ("wrangler", "4.156.0"),
         ("workerd", "1.20261011.0"),

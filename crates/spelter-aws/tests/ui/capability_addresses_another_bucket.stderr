@@ -1,13 +1,10 @@
 error[E0599]: no method named `bucket` found for struct `Get<'a>` in the current scope
   --> tests/ui/capability_addresses_another_bucket.rs:20:10
    |
-17 |        let bytes = api
-   |   _________________-
-   |  |_________________|
-18 | ||         .photos
-   | ||_______________- method `bucket` is available on `&GetObject<Photos>`
-19 | |          .request("cat.jpg")
-20 | |          .bucket("somebody-elses-bucket")
-   | |          -^^^^^^ private field, not a method
-   | |__________|
-   |
+17 |       let bytes = api
+   |  _________________-
+18 | |         .photos
+   | |_______________- method `bucket` is available on `&GetObject<Photos>`
+19 |           .request("cat.jpg")
+20 |           .bucket("somebody-elses-bucket")
+   |            ^^^^^^ private field, not a method

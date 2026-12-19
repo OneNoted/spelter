@@ -5,7 +5,7 @@ members = ["crates/*", "crates/spelter-cloudflare/parity", "crates/spelter-kuber
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94.1"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
@@ -16,7 +16,6 @@ spelter-engine = { path = "crates/spelter-engine", version = "0.1.0" }
 spelter-macros = { path = "crates/spelter-macros", version = "0.1.0" }
 spelter-aws = { path = "crates/spelter-aws", version = "0.1.0" }
 spelter-cloudflare = { path = "crates/spelter-cloudflare", version = "0.1.0" }
-spelter-kubernetes = { path = "crates/spelter-kubernetes", version = "0.1.0" }
 
 # Omit debug symbols for external dependencies in dev builds while keeping
 # full symbols for workspace crates and examples.

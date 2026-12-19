@@ -12,6 +12,10 @@ from pathlib import Path
 from local_services import handle_cancellation, run_suite
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault(
+    "RUSTUP_TOOLCHAIN",
+    re.search(r'channel = "(.+)"', (ROOT / "rust-toolchain.toml").read_text())[1],
+)
 
 
 def built():
