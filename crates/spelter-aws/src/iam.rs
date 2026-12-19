@@ -19,7 +19,6 @@ pub enum Effect {
 /// One statement of an IAM policy: these actions, on these resources.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Statement {
-    /// Grant or deny.
     pub effect: Effect,
     /// The actions, for example `s3:GetObject`.
     pub actions: Vec<String>,
@@ -48,9 +47,6 @@ impl Statement {
     }
 }
 
-/// The policy document for a set of resolved statements, or `None` if
-/// there are none. Statements are sorted and deduplicated so the same
-/// bindings always give the same document.
 #[cfg(not(spelter_function))]
 pub(crate) fn policy_document(statements: &[Statement]) -> Option<String> {
     use serde_json::{Value, json};

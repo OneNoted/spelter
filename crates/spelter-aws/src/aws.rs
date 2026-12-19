@@ -1,5 +1,3 @@
-//! The AWS account and region a stack deploys to.
-
 use std::sync::Arc;
 
 use aws_config::{BehaviorVersion, SdkConfig};
@@ -9,7 +7,6 @@ use spelter::Result;
 use spelter::{Error, ErrorKind};
 use tokio::sync::OnceCell;
 
-/// Where the credentials deploy to.
 #[cfg(not(spelter_function))]
 #[derive(Clone, Debug)]
 pub(crate) struct Identity {
@@ -39,7 +36,6 @@ pub struct Aws {
     inner: Arc<Inner>,
     #[cfg(all(not(spelter_function), feature = "sqs"))]
     pub(crate) local_delivery: bool,
-    /// Handlers run on this machine, against an emulator, not in Lambda.
     #[cfg(not(spelter_function))]
     pub(crate) local: bool,
     #[cfg(not(spelter_function))]
@@ -54,7 +50,6 @@ pub trait DeploymentClient: spelter::Bindings<crate::lambda::Function> {
 }
 
 impl Default for Aws {
-    /// [`Aws::from_env`].
     fn default() -> Self {
         Aws::from_env()
     }
@@ -116,8 +111,6 @@ impl Aws {
         let mut destination = format!("{}:{}:{}", id.partition, id.account_id, id.region);
         if let Some(endpoint) = self.config().await.endpoint_url() {
             use sha2::{Digest, Sha256};
-            // Two private emulators can have identical account IDs. Never
-            // include endpoint credentials in state or user-facing evidence.
             use std::fmt::Write;
             destination.push(':');
             for byte in Sha256::digest(endpoint.as_bytes()) {
@@ -208,8 +201,6 @@ impl Aws {
                             "no AWS region is configured; set AWS_REGION or a region in your AWS profile",
                         )
                     })?;
-                // Fails here, with advice, rather than deep inside the
-                // first resource that happens to call AWS.
                 let caller = aws_sdk_sts::Client::new(config)
                     .get_caller_identity()
                     .send()
@@ -239,7 +230,6 @@ impl Aws {
     }
 }
 
-/// The error code AWS returned, such as `NoSuchBucket`.
 pub(crate) fn code<E: ProvideErrorMetadata, R>(error: &SdkError<E, R>) -> Option<&str> {
     match error {
         SdkError::ServiceError(service) => service.err().code(),
@@ -247,7 +237,6 @@ pub(crate) fn code<E: ProvideErrorMetadata, R>(error: &SdkError<E, R>) -> Option
     }
 }
 
-/// True if the error is AWS saying the thing does not exist.
 pub(crate) fn is_missing<E: ProvideErrorMetadata>(
     error: &SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
 ) -> bool {
@@ -257,9 +246,6 @@ pub(crate) fn is_missing<E: ProvideErrorMetadata>(
     kind_of(code(error), status) == ErrorKind::NotFound
 }
 
-/// What kind of failure an AWS error code stands for. This is the one
-/// place the provider tells the engine how to treat a failure: one that is
-/// not ready is tried again, and a missing thing counts as deleted.
 fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
     match code {
         Some(
@@ -280,8 +266,7 @@ fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
             | "ThrottlingException"
             | "TooManyRequestsException"
             | "RequestLimitExceeded"
-            // SQS reserves a deleted name for at least 60 seconds. Retry
-            // through the engine so each attempt rechecks ownership.
+            // SQS reserves a deleted name for at least 60 seconds.
             | "QueueDeletedRecently"
             | "AWS.SimpleQueueService.QueueDeletedRecently"
             | "SlowDown"
@@ -311,16 +296,10 @@ fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
     }
 }
 
-/// True if Lambda refused a call only because an IAM change it depends on
-/// has not reached it yet: a role created moments ago that it cannot
-/// assume, or a policy written moments ago that it cannot see.
-///
-/// This is the one place the provider reads an error's message. Lambda
-/// reports both with `InvalidParameterValueException`, the code it uses for
-/// every invalid parameter, and IAM has no call that says a change has
-/// propagated, so the wording is all AWS leaves. The engine retries, with
-/// backoff and for a bounded time, so a role that really is wrong is still
-/// reported, with Lambda's message, once that time is up.
+/// Lambda reports a role it cannot assume yet, and a policy it cannot see
+/// yet, with `InvalidParameterValueException`, the code it uses for every
+/// invalid parameter, and IAM has no call that says a change has
+/// propagated, so the wording is all AWS leaves.
 fn waits_for_iam(code: Option<&str>, message: Option<&str>) -> bool {
     code == Some("InvalidParameterValueException")
         && message.is_some_and(|message| {
@@ -336,9 +315,6 @@ fn waits_for_iam(code: Option<&str>, message: Option<&str>) -> bool {
 
 const AWS_SETUP: &str = "Check the selected AWS profile and region. For SSO, run cargo spelter auth login aws --profile NAME.";
 
-/// An AWS SDK error as a spelter error: the service's code and message
-/// rather than the SDK's generic "service error", and the kind of failure
-/// it is.
 pub(crate) fn describe<E>(error: &SdkError<E, aws_sdk_s3::config::http::HttpResponse>) -> Error
 where
     E: ProvideErrorMetadata + std::error::Error + 'static,
@@ -371,7 +347,6 @@ where
                 message.push_str(&cause.to_string());
                 source = cause.source();
             }
-            // A request that never got an answer may work the next time.
             let kind = match other {
                 SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => ErrorKind::NotReady,
                 _ => ErrorKind::Other,

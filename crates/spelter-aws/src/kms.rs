@@ -1,4 +1,3 @@
-//! Client-side stage encryption using an existing symmetric KMS key.
 use crate::Aws;
 #[cfg(not(spelter_function))]
 use {
@@ -98,8 +97,6 @@ impl Kms {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
-        // Whitelist the shape of the service code. Never render the error,
-        // service message, request, response body or transport diagnostics.
         // https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html#API_Decrypt_Errors
         let code = error
             .as_service_error()
@@ -184,7 +181,6 @@ impl KeySource for Kms {
     }
 
     fn public_error(&self, error: Error) -> Error {
-        // All three operations construct only sanitized public errors.
         error
     }
 
@@ -219,7 +215,6 @@ impl KeySource for Kms {
         key: &'a DataKey,
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
-            // Only rewrap sends an existing data key, never a user's secret.
             // https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html
             let client = self.client().await?;
             let response = client
@@ -241,7 +236,6 @@ impl KeySource for Kms {
         payload: &'a Value,
     ) -> BoxFuture<'a, Result<DataKey>> {
         Box::pin(async move {
-            // Pin KeyId even for a symmetric blob so state cannot select another key.
             // https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html
             let bytes = STANDARD
                 .decode(payload.as_str().ok_or_else(failed)?)

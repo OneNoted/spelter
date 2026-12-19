@@ -213,7 +213,6 @@ pub(crate) async fn dev(app: &App, dev: Dev) -> Result<()> {
                 .await
                 .map_err(|error| Error::msg(error.to_string()));
             }
-            // Re-enter the CLI under the emulator's SDK and trust settings.
             (
                 env::current_exe()?.into_os_string(),
                 env::args_os().skip(1).collect(),
